@@ -8,6 +8,7 @@ import type { Lang } from '../../i18n';
 
 qrcode.stringToBytes = v => Array.from(new TextEncoder().encode(v));
 const BTN = 'te-key inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45';
+const BTN_PRIMARY = 'te-key-primary inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-xs font-semibold disabled:opacity-45';
 const CARD_ROW = 'flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2';
 const INSTALL = 'brew install cloudflared';
 const TAG = { base: 'inline-flex items-center rounded-[4px] border px-1.5 py-px font-mono text-[10px] font-medium leading-4', ok: 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok-ink)]', warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]', plain: 'border-[var(--border)] text-[var(--ink-muted)]' };
@@ -15,9 +16,9 @@ const LEVELS = { view: ['보기 전용', 'View only'], chat: ['채팅만', 'Chat
 const isDeviceOnline = (d: RemoteDeviceInfo, now: number) => (typeof d.connected === 'boolean' ? d.connected : !!d.last_seen_at && now - Date.parse(d.last_seen_at) < 60_000);
 function lastSeen(value: string | undefined, now: number, ko: boolean) {
   const at = value ? Date.parse(value) : NaN; if (Number.isNaN(at)) return ko ? '활동 기록 없음' : 'No activity yet';
-  const age = Math.max(0, now - at); if (age < 60_000) return ko ? '마지막 활동 · 방금' : 'Last active just now';
+  const age = Math.max(0, now - at); if (age < 60_000) return ko ? '방금 활동' : 'Active just now';
   const m = Math.floor(age / 60_000), [n, u] = m < 60 ? [m, ko ? '분' : 'm'] : m < 1440 ? [Math.floor(m / 60), ko ? '시간' : 'h'] : [Math.floor(m / 1440), ko ? '일' : 'd'];
-  return ko ? `마지막 활동 · ${n}${u} 전` : `Last active ${n}${u} ago`;
+  return ko ? `${n}${u} 전` : `${n}${u} ago`;
 }
 const PROBLEMS: [RegExp, string, string][] = [
   [/rate.?limit|\b429\b/i, 'Cloudflare 빠른 터널 생성 제한 중입니다. 1–2분 뒤 다시 시도하거나 Tailscale HTTPS를 사용하세요.', 'Cloudflare is rate-limiting quick tunnels. Retry shortly or use Tailscale HTTPS.'],
@@ -36,7 +37,12 @@ const bare = (raw: string) => raw.replace(/^\w*Error:\s*/, ''), failedRevocation
 const Tag = ({ tone, cls = '', children }: { tone: string; cls?: string; children: ReactNode }) => <span className={`${TAG.base} ${tone} ${cls}`}>{children}</span>;
 function Problem({ raw, ko, children }: { raw: string; ko: boolean; children?: ReactNode }) {
   const detail = bare(raw), hit = PROBLEMS.find(([re]) => re.test(detail));
-  return <div role="alert" className="mt-2 flex items-start justify-between gap-2 text-[var(--danger-ink)]"><p className="min-w-0">{hit ? hit[ko ? 1 : 2] : detail}{hit && <small className="block break-words text-[10px] opacity-70">{detail}</small>}</p>{children}</div>;
+  return (
+    <div role="alert" className="flex items-start justify-between gap-2 rounded-[7px] border border-[var(--danger-border,var(--border))] bg-[var(--danger-bg,var(--surface-subtle))] px-3 py-2 text-[var(--danger-ink)]">
+      <p className="min-w-0 leading-snug">{hit ? hit[ko ? 1 : 2] : detail}{hit && <small className="block break-words text-[10px] opacity-70">{detail}</small>}</p>
+      {children}
+    </div>
+  );
 }
 function validEndpoint(value: string) {
   try {
@@ -58,13 +64,13 @@ const PairingQR = memo(function PairingQR({ uri, ko }: { uri: string; ko: boolea
       return { size: size + 8, path: mods.join('') };
     } catch { return null; }
   }, [uri]);
-  if (!matrix) return <p role="status">{ko ? 'URL이 너무 길어 QR을 만들 수 없습니다. 아래 링크를 복사하세요.' : 'URL too long for QR. Copy the link below.'}</p>;
-  return <svg viewBox={`0 0 ${matrix.size} ${matrix.size}`} role="img" aria-label={ko ? '페어링 QR 코드' : 'Pairing QR code'} shapeRendering="crispEdges" className="mx-auto h-60 w-60 max-w-full rounded-lg"><rect width="100%" height="100%" fill="white"/><path d={matrix.path} fill="black"/></svg>;
+  if (!matrix) return <p role="status" className="text-[11px] text-[var(--ink-muted)]">{ko ? 'URL이 너무 길어 QR을 만들 수 없습니다. 오른쪽 링크를 복사하세요.' : 'URL too long for QR. Copy the link.'}</p>;
+  return <svg viewBox={`0 0 ${matrix.size} ${matrix.size}`} role="img" aria-label={ko ? '페어링 QR 코드' : 'Pairing QR code'} shapeRendering="crispEdges" className="h-[168px] w-[168px] shrink-0 rounded-[8px] border border-[var(--border)] bg-white shadow-sm"><rect width="100%" height="100%" fill="white"/><path d={matrix.path} fill="black"/></svg>;
 });
 
 export default function RemotePairingModal({ lang, privacy, onClose }: { lang: Lang; privacy: boolean; onClose: () => void }) {
   const ko = lang === 'ko', t = (k: string, e: string) => (ko ? k : e);
-  const gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null);
+  const gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null), qrStageRef = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null), [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
   const [pairing, setPairing] = useState<{ invite: RemotePairingInvite; known: string[]; joinedId: string | null } | null>(null);
   const [cfg, setCfg] = useState<{ choice?: RemoteStatus['tunnel_mode']; bind: string; endpoint: string; write: boolean; approvals: boolean }>({ bind: '', endpoint: '', write: true, approvals: true });
@@ -88,6 +94,15 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   useEffect(() => { const id = window.setInterval(load, awaiting ? 1500 : 5000); return () => clearInterval(id); }, [awaiting, load]);
   useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), invite ? 1000 : 10_000); return () => clearInterval(id); }, [invite]);
   useEffect(() => { if (!pairing) return; if (detectedId && pairing.joinedId === null) setPairing(p => p && { ...p, joinedId: detectedId }); else if (pairing.joinedId !== null && !detectedId) setPairing(null); }, [pairing, detectedId]);
+  useEffect(() => {
+    if (invite && window.innerWidth < 768) qrStageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [invite]);
+  useEffect(() => {
+    if (!op.feedback) return;
+    const id = window.setTimeout(() => setOp(s => (s.feedback === op.feedback ? { ...s, feedback: '' } : s)), 2600);
+    return () => clearTimeout(id);
+  }, [op.feedback]);
+
   const setStage = (stage: string) => setOp(s => ({ ...s, stage })), setFeedback = (feedback: string) => setOp(s => ({ ...s, feedback }));
   async function act(fn: () => Promise<void>) {
     if (locked.current) return;
@@ -101,145 +116,343 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   const listenAddr = status?.enabled ? status.bind_address : bindAddr, suggested = listenAddr && listenAddr === status?.tailscale_ip ? `http://${listenAddr}:${port}` : '';
   const phoneEndpoint = cfg.endpoint.trim() || suggested, grant = { allow_write: cfg.write, allow_approvals: cfg.write && cfg.approvals };
   const level = !cfg.write ? 'view' : cfg.approvals ? 'approve' : 'chat', actionError = bare(op.error);
+  const canGenerateQr = !((direct && !validEndpoint(phoneEndpoint)) || (status?.enabled && !status.listening) || needsInstall);
   const deviceList = useMemo(() => { const m = new Map(status?.devices.map(d => [d.device_id, d])); for (const [id, d] of failedRevocations) if (!m.has(id)) m.set(id, { ...d, connected: false }); return Array.from(m.values()); }, [status?.devices]);
   const copy = async (v: string) => { try { await navigator.clipboard.writeText(v); setFeedback(t('복사됨', 'Copied')); } catch { setOp(s => ({ ...s, error: t('복사 실패', 'Copy failed') })); } };
-  const copyRow = (lbl: string, val: string) => <div className="flex items-center gap-2"><div className="min-w-0 flex-1"><p className="text-[10px] text-[var(--ink-muted)]">{lbl}</p><code className="break-all">{val}</code></div><button type="button" className={BTN} aria-label={t('복사 ', 'Copy ') + lbl} onClick={() => copy(val)}><Copy size={13}/></button></div>;
-  const isoRows = isolation && [
+  const copyRow = (lbl: string, val: string, monoBold = false) => (
+    <div className="flex items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5">
+      <div className="min-w-0 flex-1">
+        <p className="text-[10px] leading-tight text-[var(--ink-muted)]">{lbl}</p>
+        <code title={val} className={`block truncate font-mono ${monoBold ? 'text-[13px] font-bold tracking-wider text-[var(--ink)]' : 'text-[11px] text-[var(--ink-secondary)]'}`}>{val}</code>
+      </div>
+      <button type="button" className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px]" aria-label={t('복사 ', 'Copy ') + lbl} onClick={() => copy(val)}><Copy size={12}/></button>
+    </div>
+  );
+  const handleGenerateQr = () => {
+    if (!status) return;
+    void act(async () => {
+      setPairing(null); let remote = status;
+      if (!status.enabled) { setStage(direct ? t('게이트웨이 시작 중…', 'Starting gateway…') : t('터널 및 DNS 준비 중… 최대 25초', 'Preparing tunnel… up to 25s')); remote = await api.enableRemote({ bind_addr: direct ? bindAddr : '127.0.0.1', port, tunnel: mode }); setStatus(remote); }
+      else setStage(mode === 'cloudflare' && !status.tunnel_url ? t('Cloudflare 터널 확인 중…', 'Verifying tunnel…') : t('페어링 QR 생성 중…', 'Generating QR…'));
+      const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined, ...grant });
+      if (mode === 'cloudflare' && !remote.tunnel_url) setStatus(await api.getRemoteStatus().catch(() => remote));
+      setNow(Date.now()); setPairing({ invite: value, known: remote.devices.map(d => d.device_id), joinedId: null });
+    });
+  };
+  const isoRows = isolation?.claude && isolation?.codex && isolation?.antigravity && [
     { key: 'claude' as const, title: 'Claude', ok: isolation.claude.cli_locked && isolation.claude.desktop_configs_locked && !isolation.claude.active_remote_pids.length && !isolation.claude.needs_desktop_restart,
-      badge: !isolation.claude.cli_locked || !isolation.claude.desktop_configs_locked ? t('잠금 필요', 'Unlocked') : isolation.claude.active_remote_pids.length > 0 ? t(`CLI 원격 ${isolation.claude.active_remote_pids.length}개`, `${isolation.claude.active_remote_pids.length} CLI remote`) : isolation.claude.needs_desktop_restart ? t('Claude.app 재시작 필요', 'Restart Claude.app') : t('로컬 전용 잠금됨', 'Locked local-only'),
-      detail: isolation.claude.needs_desktop_restart ? t('Claude.app을 재시작해야 클라우드 연결이 완전히 끊깁니다.', 'Restart Claude.app to drop the active bridge.') : t('CLI · Claude.app · 격리 프로필 자동 차단 유지', 'CLI, Claude.app, and isolated profiles auto-locked'),
+      badge: !isolation.claude.cli_locked || !isolation.claude.desktop_configs_locked ? t('잠금 필요', 'Unlocked') : isolation.claude.active_remote_pids.length > 0 ? t(`CLI 원격 ${isolation.claude.active_remote_pids.length}개`, `${isolation.claude.active_remote_pids.length} CLI remote`) : isolation.claude.needs_desktop_restart ? t('재시작 필요', 'Restart app') : t('로컬 잠금', 'Local-only'),
+      detail: isolation.claude.needs_desktop_restart ? t('Claude.app 재시작 시 클라우드 브리지 해제', 'Restart Claude.app to drop bridge') : t('CLI · Claude.app · 격리 프로필 차단', 'CLI, app & isolated profiles locked'),
       canAct: !isolation.claude.cli_locked || !isolation.claude.desktop_configs_locked || isolation.claude.active_remote_pids.length > 0, actLabel: t('잠금 적용', 'Lock down'), doneMsg: t('Claude 로컬 전용 잠금을 적용했습니다.', 'Applied Claude local-only lockdown.') },
     { key: 'codex' as const, title: 'OpenAI Codex', ok: !isolation.codex.active_remote_pids.length,
-      badge: isolation.codex.active_remote_pids.length > 0 ? t(`원격 실행 중 (${isolation.codex.active_remote_pids.length})`, `Remote active (${isolation.codex.active_remote_pids.length})`) : t('꺼짐', 'Off'),
-      detail: isolation.codex.active_remote_pids.length > 0 ? t('Codex 원격 제어 데몬이 실행 중입니다.', 'Codex remote-control daemon running.') : isolation.codex.app_local_executor_pids.length > 0 ? t('원격 제어 꺼짐 · ChatGPT.app 내장 실행기만 동작 중', 'Remote off · ChatGPT.app local executor active') : isolation.codex.remote_projects_count > 0 ? t(`외부 원격 프로젝트 기록 ${isolation.codex.remote_projects_count}건 (데몬 꺼짐)`, `${isolation.codex.remote_projects_count} remote project(s) (inactive)`) : t('순수 로컬 stdio 모드만 사용 중', 'Local stdio only'),
+      badge: isolation.codex.active_remote_pids.length > 0 ? t(`원격 실행 (${isolation.codex.active_remote_pids.length})`, `Remote (${isolation.codex.active_remote_pids.length})`) : t('꺼짐', 'Off'),
+      detail: isolation.codex.active_remote_pids.length > 0 ? t('Codex 원격 제어 데몬 실행 중', 'Codex remote daemon running') : isolation.codex.app_local_executor_pids.length > 0 ? t('원격 꺼짐 · 로컬 실행기만 동작', 'Remote off · local executor only') : isolation.codex.remote_projects_count > 0 ? t(`원격 기록 ${isolation.codex.remote_projects_count}건 (비활성)`, `${isolation.codex.remote_projects_count} record(s) (inactive)`) : t('순수 로컬 stdio 모드', 'Local stdio only'),
       canAct: isolation.codex.active_remote_pids.length > 0, actLabel: t('원격 중지', 'Stop remote'), doneMsg: t('Codex 원격 프로세스를 중지했습니다.', 'Stopped Codex remote process.') },
     { key: 'antigravity' as const, title: 'Google Antigravity', ok: !isolation.antigravity.active_remote_pids.length,
-      badge: isolation.antigravity.active_remote_pids.length > 0 ? t(`원격 데몬 (${isolation.antigravity.active_remote_pids.length})`, `Remote active (${isolation.antigravity.active_remote_pids.length})`) : t('꺼짐', 'Off'),
-      detail: t('agy 원격 제어 데몬 및 /remote-control 차단됨', 'agy remote daemon off; /remote-control blocked'),
+      badge: isolation.antigravity.active_remote_pids.length > 0 ? t(`원격 데몬 (${isolation.antigravity.active_remote_pids.length})`, `Remote (${isolation.antigravity.active_remote_pids.length})`) : t('꺼짐', 'Off'),
+      detail: t('agy 원격 데몬 · /remote-control 차단', 'agy remote daemon blocked'),
       canAct: isolation.antigravity.active_remote_pids.length > 0, actLabel: t('원격 중지', 'Stop remote'), doneMsg: t('Antigravity 원격 데몬을 중지했습니다.', 'Stopped Antigravity remote daemon.') },
   ];
   const modes = [
-    ['tailscale_serve', 'Tailscale HTTPS', t('영구', 'Permanent'), TAG.ok, t('영구 HTTPS 주소 · Mac 재시작 후 자동 재연결 (폰에 Tailscale 필요)', 'Permanent HTTPS · reconnects after restart (needs Tailscale)')],
-    ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('임시 주소 · 앱 설치 없이 5G/Wi-Fi 접속 (Mac 재부팅 시에만 재페어링)', 'Temporary URL · 5G/Wi-Fi with no extra app (re-pair after Mac reboot)')],
-    ['none', t('로컬/직접 지정', 'Local / custom endpoint'), '', '', t('직접 준비한 HTTPS 주소나 Tailscale IP 입력', 'Enter your own HTTPS URL or Tailscale IP')],
+    ['tailscale_serve', 'Tailscale HTTPS', t('영구', 'Permanent'), TAG.ok, t('재시작 후 자동 재연결 (폰에 Tailscale 필요)', 'Reconnects after restart (needs Tailscale)')],
+    ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('앱 설치 없이 5G/Wi-Fi 접속 · Mac 재부팅 시 재페어링', '5G/Wi-Fi with no extra app · re-pair after reboot')],
+    ['none', t('로컬/직접 지정', 'Local / custom'), '', '', t('HTTPS 주소나 Tailscale IP 직접 입력', 'Enter your own HTTPS URL or Tailscale IP')],
   ] as const;
+
+  const gatewayPill = status && (status.listening
+    ? { tone: TAG.ok, text: status.bind_address.startsWith('unix:') ? t('실행 중 · remote.sock', 'Active · remote.sock') : `${status.bind_address}:${status.port}` }
+    : status.enabled
+      ? { tone: TAG.warn, text: t('연결 대기 중', 'Waiting for listener') }
+      : { tone: TAG.plain, text: t('꺼짐', 'Off') });
+
   useEscape(true, onClose, () => locked.current);
-  return <ModalShell framed labelledBy="pair-title" className="max-w-lg text-xs" onClose={onClose} canClose={() => !locked.current}>
-    <header className={modalHeader}>
-      <Smartphone size={17}/><h2 id="pair-title" className="flex-1 text-base font-semibold">{t('모바일 페어링', 'Mobile pairing')}</h2>
-      <CloseButton onClick={onClose} disabled={op.busy} label={t('닫기', 'Close')}/>
-    </header>
-    <div className={modalBody}>
-    {!visible ? <button className={BTN} onClick={() => setReveal(true)}>{t('이 창에서 페어링 정보 표시', 'Show pairing details in this window')}</button>
-    : status ? <fieldset disabled={op.busy} className="space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <strong>{t('원격 게이트웨이', 'Remote gateway')}</strong>
-          <p className="text-[var(--ink-muted)]">{status.listening ? (status.bind_address.startsWith('unix:') ? t('비공개 소켓 · remote.sock', 'Private socket · remote.sock') : `${status.bind_address}:${status.port}`) : status.enabled ? t('연결 대기 중', 'Waiting for listener') : t('꺼짐', 'Off')}</p>
-          {status.enabled && status.tunnel_url && <p className="truncate font-mono text-[11px] text-[var(--ok-ink)]">{status.tunnel_url}</p>}
-          {status.enabled && mode === 'cloudflare' && !status.tunnel_url && <p className="text-[11px] text-[var(--warn-ink)]">{t('Cloudflare 터널 연결 확인 중…', 'Verifying Cloudflare tunnel…')}</p>}
-        </div>
-        {status.enabled && <button type="button" className={BTN} onClick={() => act(async () => { setStatus(await api.disableRemote()); setCfg(c => ({ ...c, endpoint: '' })); setPairing(null); })}>{t('원격 접속 끄기', 'Disable')}</button>}
-      </div>
-      <fieldset disabled={status.enabled} className="space-y-2.5">
-        <legend className="mb-1 font-semibold">{t('접속 방식', 'Connection mode')}</legend>
-        {modes.map(([val, lbl, badge, tone, desc]) => {
-          const missing = val === 'tailscale_serve' && !tsReady && !status.enabled;
-          return <div key={val} className="space-y-1.5">
-            <label className={`flex items-start gap-2 ${missing ? 'text-[var(--ink-muted)]' : ''}`}>
-              <input type="radio" name="remote-mode" className="mt-0.5" checked={mode === val} disabled={missing} onChange={() => { setCfg(c => ({ ...c, choice: val })); setPairing(null); }}/>
-              <span className="min-w-0"><span className="font-medium">{lbl}</span>{badge && <Tag tone={tone} cls="ml-1.5">{badge}</Tag>}<small className="block text-[var(--ink-muted)]">{desc}</small>
-                {missing && <small className="block text-[var(--warn-ink)]">{t('Tailscale MagicDNS를 찾지 못했습니다. 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜 주세요.', 'No Tailscale MagicDNS on this Mac. Enable MagicDNS and HTTPS certs in Tailscale admin.')}</small>}</span>
-            </label>
-            {val === 'cloudflare' && !cfReady && !status.enabled && <div className="ml-5 space-y-1.5 rounded-lg border border-dashed border-[var(--border-strong)] p-2.5">
-              <p className="text-[var(--ink-secondary)]">{t('cloudflared 설치 후 다시 확인하세요.', 'Install cloudflared, then check again.')}</p>
-              <div className="flex items-center gap-1.5"><code className="min-w-0 flex-1 truncate rounded-[7px] bg-[var(--chat-term-bg,var(--btn-primary-bg))] px-2.5 py-1.5 font-mono text-[11px] text-[var(--chat-term-ink,var(--btn-primary-ink))]">{INSTALL}</code>
-                <button type="button" className={BTN} aria-label={t('복사 ', 'Copy ') + INSTALL} onClick={() => copy(INSTALL)}><Copy size={13}/></button>
-                <button type="button" className={BTN} onClick={() => act(async () => { const r = await api.getRemoteStatus(); setStatus(r); setFeedback(r.cloudflared_installed ? t('cloudflared를 찾았습니다.', 'cloudflared found.') : t('아직 미설치 상태입니다.', 'cloudflared not found yet.')); })}><RefreshCw size={13}/>{t('다시 확인', 'Check again')}</button>
-              </div>
-            </div>}
-          </div>;
-        })}
-      </fieldset>
-      <div className="space-y-1.5 text-[11px] text-[var(--ink-muted)]">
-        <p>{t('한 번 켜 두면 재시작 후에도 자동으로 다시 켜집니다.', 'Once enabled, remote access restarts automatically.')}{mode === 'cloudflare' && t(' Cloudflare 주소는 비공개 소켓(remote.sock)으로 유지되며 Mac 재부팅 시에만 재페어링합니다.', ' Cloudflare URL persists across app restarts via remote.sock; re-pair only after a Mac reboot.')}</p>
-        {status.tunnel_mode === 'cloudflare' && tsReady && <button type="button" className={BTN} onClick={() => act(async () => { setStage(t('Tailscale HTTPS로 전환 중…', 'Switching to Tailscale HTTPS…')); if (status.enabled) setStatus(await api.disableRemote()); setPairing(null); setCfg(c => ({ ...c, endpoint: '', choice: 'tailscale_serve' })); setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' })); })}>{t('Tailscale HTTPS로 전환', 'Switch to Tailscale HTTPS')}</button>}
-      </div>
-      {direct && !status.enabled && <label className="flex items-center justify-between">{t('수신 주소', 'Listen address')}<select value={bindAddr} className={`${BTN} bg-[var(--surface)]`} onChange={e => setCfg(c => ({ ...c, bind: e.target.value }))}><option>127.0.0.1</option>{status.tailscale_ip && <option>{status.tailscale_ip}</option>}</select></label>}
-      {status.last_error && status.last_error !== actionError && <Problem raw={status.last_error} ko={ko}>
-        {status.enabled && mode === 'cloudflare' && !status.tunnel_url && <button type="button" className={`${BTN} shrink-0`} onClick={() => act(async () => { setStage(t('Cloudflare 터널 다시 확인 중…', 'Re-checking Cloudflare tunnel…')); const r = await api.ensureRemote(); setStatus(r); if (r.tunnel_url) setFeedback(t('Cloudflare 터널이 연결되었습니다.', 'Cloudflare tunnel ready.')); })}><RefreshCw size={13}/>{t('다시 확인', 'Check again')}</button>}
-      </Problem>}
-      <div className="space-y-2.5">
-        {direct && <label className="block">{t('휴대전화에서 접속할 주소', 'Endpoint reachable from phone')}<input value={cfg.endpoint} onChange={e => setCfg(c => ({ ...c, endpoint: e.target.value }))} placeholder={suggested || 'https://…'} className="mt-1 block w-full rounded-lg border border-[var(--border)] px-2.5 py-2"/></label>}
-        {direct && !validEndpoint(phoneEndpoint) && <p role="status" className={cfg.endpoint.trim() ? '' : 'text-[var(--ink-muted)]'}>{cfg.endpoint.trim() ? t('HTTPS 또는 Tailscale IPv4 HTTP 주소를 입력하세요.', 'Enter an HTTPS URL or Tailscale IPv4 HTTP URL.') : t('접속할 주소를 입력하면 QR을 만들 수 있습니다.', 'Enter an endpoint to generate a QR.')}</p>}
-        <fieldset className="space-y-1.5">
-          <legend className="mb-1 font-medium">{t('새 페어링 권한', 'New pairing permissions')}<Tag tone={level === 'approve' ? TAG.ok : level === 'chat' ? TAG.warn : TAG.plain} cls="ml-1.5">{LEVELS[level][ko ? 0 : 1]}</Tag></legend>
-          <div className="grid grid-cols-2 gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5">
-            {([[false, LEVELS.view], [true, ['채팅', 'Chat']]] as const).map(([v, lbl]) => <label key={String(v)} className="cursor-pointer rounded-md py-1.5 text-center font-medium text-[var(--ink-muted)] has-[:checked]:bg-[var(--surface)] has-[:checked]:text-[var(--ink)] has-[:checked]:shadow-sm has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ink)]"><input type="radio" name="pair-level" className="sr-only" checked={cfg.write === v} onChange={() => { setCfg(c => ({ ...c, write: v })); setPairing(null); }}/>{lbl[ko ? 0 : 1]}</label>)}
-          </div>
-          <button type="button" role="switch" aria-checked={grant.allow_approvals} disabled={!cfg.write} onClick={() => { setCfg(c => ({ ...c, approvals: !c.approvals })); setPairing(null); }} className="flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--border)] px-2.5 py-2 text-left hover:bg-[var(--surface-hover)] disabled:opacity-45">
-            <span className="font-medium">{t('휴대전화에서 도구 승인 허용', 'Allow tool approvals from phone')}</span>
-            <span aria-hidden="true" className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${grant.allow_approvals ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}><span className={`absolute top-0.5 size-4 rounded-full bg-white shadow-sm transition-[left] ${grant.allow_approvals ? 'left-[18px]' : 'left-0.5'}`}/></span>
+  return (
+    <ModalShell framed labelledBy="pair-title" className={visible ? 'max-w-[900px] text-xs' : 'max-w-md text-xs'} onClose={onClose} canClose={() => !locked.current}>
+      <header className={`${modalHeader} py-3`}>
+        <Smartphone size={16} className="shrink-0"/>
+        <h2 id="pair-title" className="text-[15px] font-semibold tracking-tight">{t('모바일 페어링', 'Mobile pairing')}</h2>
+        {visible && gatewayPill && <Tag tone={gatewayPill.tone} cls="hidden sm:inline-flex">{gatewayPill.text}</Tag>}
+        <div className="flex-1"/>
+        {visible && op.feedback && <Tag tone={TAG.ok} cls="animate-pulse">{op.feedback}</Tag>}
+        {visible && status?.enabled && (
+          <button type="button" disabled={op.busy} className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
+            onClick={() => act(async () => { setStatus(await api.disableRemote()); setCfg(c => ({ ...c, endpoint: '' })); setPairing(null); })}>
+            {t('원격 접속 끄기', 'Disable')}
           </button>
-          <p className={level === 'chat' ? 'text-[var(--warn-ink)]' : 'text-[var(--ink-muted)]'}>{level === 'view' ? t('대화를 볼 수만 있습니다.', 'Watch conversations only.') : level === 'chat' ? t('메시지 전송은 가능하지만 도구 승인은 Mac에서만 합니다.', 'Can send messages; tool approvals stay on Mac.') : t('메시지 전송과 도구 승인을 모두 휴대전화에서 할 수 있습니다.', 'Can send messages and approve tools from phone.')}</p>
-        </fieldset>
-        <button type="button" className={BTN} disabled={(direct && !validEndpoint(phoneEndpoint)) || (status.enabled && !status.listening) || needsInstall} onClick={() => act(async () => {
-          setPairing(null); let remote = status;
-          if (!status.enabled) { setStage(direct ? t('게이트웨이 시작 중…', 'Starting gateway…') : t('터널 및 DNS 준비 중… 최대 25초', 'Preparing tunnel… up to 25s')); remote = await api.enableRemote({ bind_addr: direct ? bindAddr : '127.0.0.1', port, tunnel: mode }); setStatus(remote); }
-          else setStage(mode === 'cloudflare' && !status.tunnel_url ? t('Cloudflare 터널 확인 중…', 'Verifying tunnel…') : t('페어링 QR 생성 중…', 'Generating QR…'));
-          const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined, ...grant });
-          if (mode === 'cloudflare' && !remote.tunnel_url) setStatus(await api.getRemoteStatus().catch(() => remote));
-          setNow(Date.now()); setPairing({ invite: value, known: remote.devices.map(d => d.device_id), joinedId: null });
-        })}><QrCode size={15}/>{status.enabled ? t('페어링 QR 생성', 'Generate pairing QR') : t('원격 접속 켜기 & QR 생성', 'Enable remote access & generate QR')}</button>
-        {needsInstall && <p role="status" className="text-[var(--warn-ink)]">{t('cloudflared를 설치하고 ‘다시 확인’을 누르세요.', 'Install cloudflared and press “Check again”.')}</p>}
-        {op.busy && <p role="status" className="flex items-center gap-1.5"><LoaderCircle size={13} aria-hidden="true" className="shrink-0 animate-spin"/>{op.stage || t('처리 중…', 'Working…')}</p>}
+        )}
+        <CloseButton onClick={onClose} disabled={op.busy} label={t('닫기', 'Close')}/>
+      </header>
+      <div className={`${modalBody} space-y-3 py-3.5`}>
+        {!visible ? (
+          <div className="space-y-3 py-2 text-center">
+            <p className="text-[var(--ink-muted)]">{t('프라이버시 모드가 켜져 있어 페어링 주소와 기기 목록이 숨겨져 있습니다.', 'Privacy mode is on — pairing URLs and devices are hidden.')}</p>
+            <button type="button" className={BTN_PRIMARY} onClick={() => setReveal(true)}>{t('이 창에서 페어링 정보 표시', 'Show pairing details in this window')}</button>
+          </div>
+        ) : (
+          <>
+            {loadError && <Problem raw={loadError} ko={ko}><button className={`${BTN} shrink-0`} type="button" onClick={load}>{t('다시 시도', 'Retry')}</button></Problem>}
+            {op.error && <Problem raw={op.error} ko={ko}/>}
+            {status ? (
+              <fieldset disabled={op.busy} className="min-w-0 space-y-3">
+                {status.last_error && status.last_error !== actionError && (
+                  <Problem raw={status.last_error} ko={ko}>
+                    {status.enabled && mode === 'cloudflare' && !status.tunnel_url && (
+                      <button type="button" className={`${BTN} shrink-0`} onClick={() => act(async () => { setStage(t('Cloudflare 터널 다시 확인 중…', 'Re-checking Cloudflare tunnel…')); const r = await api.ensureRemote(); setStatus(r); if (r.tunnel_url) setFeedback(t('Cloudflare 터널이 연결되었습니다.', 'Cloudflare tunnel ready.')); })}>
+                        <RefreshCw size={12}/>{t('다시 확인', 'Check again')}
+                      </button>
+                    )}
+                  </Problem>
+                )}
+
+                <div className="grid grid-cols-1 gap-3.5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.14fr)]">
+                  {/* Left column: Connection mode, permissions, and QR generation */}
+                  <div className="min-w-0 space-y-3">
+                    {status.enabled && (status.tunnel_url || mode === 'cloudflare') && (
+                      <div className="flex items-center gap-2 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="font-mono text-[10px] uppercase tracking-wider text-[var(--ink-muted)]">{t('원격 게이트웨이 주소', 'Gateway URL')}</p>
+                          {status.tunnel_url
+                            ? <p title={status.tunnel_url} className="truncate font-mono text-[11px] font-medium text-[var(--ok-ink)]">{status.tunnel_url}</p>
+                            : <p className="text-[11px] text-[var(--warn-ink)]">{t('Cloudflare 터널 연결 확인 중…', 'Verifying Cloudflare tunnel…')}</p>}
+                        </div>
+                        {status.tunnel_url && <button type="button" className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px]" aria-label={t('게이트웨이 주소 복사', 'Copy gateway URL')} onClick={() => copy(status.tunnel_url!)}><Copy size={12}/></button>}
+                        {status.tunnel_mode === 'cloudflare' && tsReady && (
+                          <button type="button" className="te-key shrink-0 cursor-pointer rounded-[5px] px-2 py-1 text-[10.5px] font-medium" onClick={() => act(async () => { setStage(t('Tailscale HTTPS로 전환 중…', 'Switching to Tailscale HTTPS…')); if (status.enabled) setStatus(await api.disableRemote()); setPairing(null); setCfg(c => ({ ...c, endpoint: '', choice: 'tailscale_serve' })); setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' })); })}>
+                            {t('Tailscale로 전환', 'Switch to Tailscale')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <fieldset disabled={status.enabled} className="min-w-0 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <legend className="font-semibold text-[var(--ink)]">{t('접속 방식', 'Connection mode')}</legend>
+                        <span className="text-[10.5px] text-[var(--ink-muted)]">{status.enabled ? t('재시작 시 자동 복구', 'Auto-restores on restart') : t('끄고 변경 가능', 'Select before enabling')}</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {modes.map(([val, lbl, badge, tone, desc]) => {
+                          const missing = val === 'tailscale_serve' && !tsReady && !status.enabled;
+                          const selected = mode === val;
+                          const activeRunning = selected && status.enabled;
+                          return (
+                            <div key={val} data-active={selected ? 'true' : undefined}
+                              className={`rounded-[7px] border px-2.5 py-1.5 transition-colors ${activeRunning ? 'border-[var(--ok-border)] bg-[var(--ok-bg)]' : selected ? 'border-[var(--border-strong)] bg-[var(--surface-subtle)]' : 'border-[var(--border)] bg-transparent'} ${missing ? 'opacity-65' : ''}`}>
+                              <label className={`flex items-start gap-2 ${missing || status.enabled ? '' : 'cursor-pointer'}`}>
+                                <input type="radio" name="remote-mode" className="mt-0.5 shrink-0 accent-[var(--ok-ink)]" checked={selected} disabled={missing} onChange={() => { setCfg(c => ({ ...c, choice: val })); setPairing(null); }}/>
+                                <span className="min-w-0 flex-1">
+                                  <span className="flex flex-wrap items-center gap-1.5 leading-tight">
+                                    <span className="font-medium text-[var(--ink)]">{lbl}</span>
+                                    {badge && <Tag tone={tone}>{badge}</Tag>}
+                                    {activeRunning && <Tag tone={TAG.ok}>{t('사용 중', 'Active')}</Tag>}
+                                  </span>
+                                  <small className="mt-0.5 block leading-snug text-[var(--ink-muted)]">{desc}</small>
+                                  {missing && <small className="mt-0.5 block leading-snug text-[var(--warn-ink)]">{t('Tailscale MagicDNS 미감지 · 관리 콘솔에서 MagicDNS/HTTPS를 켜세요.', 'No MagicDNS detected · enable MagicDNS & HTTPS in Tailscale admin.')}</small>}
+                                </span>
+                              </label>
+                              {val === 'cloudflare' && !cfReady && !status.enabled && (
+                                <div className="mt-1.5 ml-5 space-y-1 rounded-[6px] border border-dashed border-[var(--border-strong)] p-2">
+                                  <div className="flex items-center gap-1.5">
+                                    <code className="min-w-0 flex-1 truncate rounded-[5px] bg-[var(--chat-term-bg,var(--btn-primary-bg))] px-2 py-1 font-mono text-[10.5px] text-[var(--chat-term-ink,var(--btn-primary-ink))]">{INSTALL}</code>
+                                    <button type="button" className={BTN} aria-label={t('복사 ', 'Copy ') + INSTALL} onClick={() => copy(INSTALL)}><Copy size={12}/></button>
+                                    <button type="button" className={BTN} onClick={() => act(async () => { const r = await api.getRemoteStatus(); setStatus(r); setFeedback(r.cloudflared_installed ? t('cloudflared를 찾았습니다.', 'cloudflared found.') : t('아직 미설치 상태입니다.', 'cloudflared not found yet.')); })}><RefreshCw size={12}/>{t('확인', 'Check')}</button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </fieldset>
+
+                    {direct && (
+                      <div className="space-y-2 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] p-2.5">
+                        {!status.enabled && (
+                          <label className="flex items-center justify-between gap-2">
+                            <span className="text-[var(--ink-secondary)]">{t('수신 주소', 'Listen address')}</span>
+                            <select value={bindAddr} className={`${BTN} bg-[var(--surface)] py-1`} onChange={e => setCfg(c => ({ ...c, bind: e.target.value }))}>
+                              <option>127.0.0.1</option>
+                              {status.tailscale_ip && <option>{status.tailscale_ip}</option>}
+                            </select>
+                          </label>
+                        )}
+                        <label className="block">
+                          <span className="text-[11px] text-[var(--ink-secondary)]">{t('휴대전화에서 접속할 주소', 'Endpoint reachable from phone')}</span>
+                          <input value={cfg.endpoint} onChange={e => setCfg(c => ({ ...c, endpoint: e.target.value }))} placeholder={suggested || 'https://…'} className="mt-1 block w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"/>
+                        </label>
+                        {!validEndpoint(phoneEndpoint) && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{cfg.endpoint.trim() ? t('HTTPS 또는 Tailscale IPv4 HTTP 주소를 입력하세요.', 'Enter an HTTPS URL or Tailscale IPv4 HTTP URL.') : t('접속할 주소를 입력하면 QR을 만들 수 있습니다.', 'Enter an endpoint to generate a QR.')}</p>}
+                      </div>
+                    )}
+
+                    <fieldset className="min-w-0 space-y-2 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <legend className="font-semibold text-[var(--ink)]">{t('새 페어링 권한', 'New pairing permissions')}</legend>
+                        <Tag tone={level === 'approve' ? TAG.ok : level === 'chat' ? TAG.warn : TAG.plain}>{LEVELS[level][ko ? 0 : 1]}</Tag>
+                      </div>
+                      <div className="grid grid-cols-2 gap-0.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-0.5">
+                        {([[false, LEVELS.view], [true, ['채팅', 'Chat']]] as const).map(([v, lbl]) => (
+                          <label key={String(v)} className="cursor-pointer rounded-[5px] py-1 text-center font-medium text-[var(--ink-muted)] has-[:checked]:bg-[var(--btn-primary-bg)] has-[:checked]:text-[var(--btn-primary-ink)] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ink)]">
+                            <input type="radio" name="pair-level" className="sr-only" checked={cfg.write === v} onChange={() => { setCfg(c => ({ ...c, write: v })); setPairing(null); }}/>
+                            {lbl[ko ? 0 : 1]}
+                          </label>
+                        ))}
+                      </div>
+                      <button type="button" role="switch" aria-checked={grant.allow_approvals} disabled={!cfg.write}
+                        onClick={() => { setCfg(c => ({ ...c, approvals: !c.approvals })); setPairing(null); }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--surface-hover)] disabled:cursor-default disabled:opacity-45">
+                        <span className="font-medium">{t('휴대전화에서 도구 승인 허용', 'Allow tool approvals from phone')}</span>
+                        <span aria-hidden="true" className={`relative h-4 w-8 shrink-0 rounded-full transition-colors ${grant.allow_approvals ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}>
+                          <span className={`absolute top-0.5 size-3 rounded-full bg-white shadow-sm transition-[left] ${grant.allow_approvals ? 'left-[18px]' : 'left-0.5'}`}/>
+                        </span>
+                      </button>
+                      <p className={`text-[11px] leading-snug ${level === 'chat' ? 'text-[var(--warn-ink)]' : 'text-[var(--ink-muted)]'}`}>
+                        {level === 'view' ? t('대화를 볼 수만 있습니다.', 'Watch conversations only.') : level === 'chat' ? t('메시지 전송만 가능 · 도구 승인은 Mac에서만 처리합니다.', 'Can send messages; tool approvals stay on Mac.') : t('메시지 전송과 도구 승인을 모두 휴대전화에서 처리할 수 있습니다.', 'Can send messages and approve tools from phone.')}
+                      </p>
+                    </fieldset>
+
+                    <div className="space-y-1.5">
+                      <button type="button" className={`${BTN_PRIMARY} w-full`} disabled={!canGenerateQr} onClick={handleGenerateQr}>
+                        {op.busy ? <LoaderCircle size={14} aria-hidden="true" className="shrink-0 animate-spin"/> : <QrCode size={14}/>}
+                        <span>{op.busy ? (op.stage || t('처리 중…', 'Working…')) : status.enabled ? (invite ? t('새 페어링 QR 다시 생성', 'Regenerate pairing QR') : t('페어링 QR 생성', 'Generate pairing QR')) : t('원격 접속 켜기 & QR 생성', 'Enable remote access & generate QR')}</span>
+                      </button>
+                      {needsInstall && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{t('cloudflared 설치 후 [확인]을 눌러 주세요.', 'Install cloudflared and press Check.')}</p>}
+                    </div>
+                  </div>
+
+                  {/* Right column: Always-visible QR stage + paired devices */}
+                  <div className="flex min-w-0 flex-col gap-3">
+                    <div ref={qrStageRef} className="te-well rounded-[8px] p-3">
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <span className="te-label flex items-center gap-1.5"><QrCode size={12}/>{t('QR 스캔 스테이지', 'QR Pairing Stage')}</span>
+                        {invite && status.enabled && !joined && seconds > 0 && (
+                          <Tag tone={seconds < 60 ? TAG.warn : TAG.ok}>{t('만료', 'Expires')} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</Tag>
+                        )}
+                      </div>
+
+                      {invite && status.enabled ? (
+                        joined ? (
+                          <div role="status" className={`flex items-center gap-3 rounded-[7px] border p-3.5 ${joined.connected === true ? TAG.ok : TAG.warn}`}>
+                            {joined.connected === true ? <CircleCheck size={26} aria-hidden="true" className="shrink-0"/> : <Smartphone size={26} aria-hidden="true" className="shrink-0"/>}
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-semibold">{joined.connected === true ? t('✓ 연결됨', '✓ Connected') : joined.connected === false ? t('페어링 완료 · 앱 연결 대기 중…', 'Paired · waiting for socket…') : t('페어링 완료', 'Paired')}</p>
+                              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? t('채팅', 'Chat') : t('보기 전용', 'View only'), joined.allow_approvals && t('도구 승인', 'Tool approvals')].filter(Boolean).join(' · ')}</p>
+                            </div>
+                            <button type="button" className={BTN} onClick={() => setPairing(null)}>{t('완료', 'Done')}</button>
+                          </div>
+                        ) : seconds > 0 ? (
+                          <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-stretch">
+                            <PairingQR uri={invite.pair_uri} ko={ko}/>
+                            <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 self-stretch">
+                              <div className="space-y-1.5">
+                                {copyRow(t('주소', 'Endpoint'), invite.endpoint)}
+                                {copyRow(t('페어링 코드', 'Pairing code'), invite.code, true)}
+                              </div>
+                              <button type="button" className={`${BTN} w-full`} onClick={() => copy(invite.pair_uri)}>
+                                <Copy size={12}/>{t('페어링 링크 복사', 'Copy Pairing Link')}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 rounded-[7px] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2.5 text-[var(--warn-ink)]">
+                            <span>{t('초대가 만료되었습니다. 새 QR을 생성하세요.', 'Invite expired. Generate a new QR.')}</span>
+                            <button type="button" className={BTN} disabled={!canGenerateQr} onClick={handleGenerateQr}>{t('새 QR', 'New QR')}</button>
+                          </div>
+                        )
+                      ) : (
+                        <div className="flex min-h-[146px] flex-col items-center justify-center gap-2 rounded-[7px] border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-4 py-4 text-center">
+                          <div className="flex size-10 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)]">
+                            <QrCode size={20}/>
+                          </div>
+                          <p className="max-w-[260px] text-[11.5px] leading-relaxed text-[var(--ink-muted)]">
+                            {t('왼쪽에서 권한을 선택한 뒤 [페어링 QR 생성]을 누르면 스캔용 QR 코드가 스크롤 없이 바로 여기에 표시됩니다.', 'Choose permissions on the left and press Generate QR — the scannable code appears right here.')}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    <section className="flex min-h-0 flex-1 flex-col space-y-2 rounded-[8px] border border-[var(--border)] bg-[var(--surface)] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-semibold text-[var(--ink)]">{t('페어링된 기기', 'Paired devices')}</h3>
+                        <Tag tone={deviceList.some(d => isDeviceOnline(d, now)) ? TAG.ok : TAG.plain}>{ko ? `${deviceList.length}대` : `${deviceList.length}`}</Tag>
+                      </div>
+                      {!deviceList.length ? (
+                        <p className="py-2 text-[var(--ink-muted)]">{t('등록된 기기가 없습니다.', 'No paired devices.')}</p>
+                      ) : (
+                        <ul className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">{deviceList.map(d => {
+                          const revoking = failedRevocations.has(d.device_id), online = isDeviceOnline(d, now);
+                          return (
+                            <li key={d.device_id} className={CARD_ROW}>
+                              <div className="min-w-0 flex-1">
+                                <p className="flex items-center gap-1.5 font-medium">
+                                  <span aria-hidden="true" className="relative flex size-2 shrink-0">
+                                    {online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}
+                                    <span className={`relative inline-flex size-2 rounded-full ${online ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/>
+                                  </span>
+                                  <span className="truncate">{d.name}</span>
+                                </p>
+                                <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                                  <span className={online ? 'font-medium text-[var(--ok-ink)]' : ''}>{online ? t('온라인', 'Online') : t('오프라인', 'Offline')}</span>
+                                  <span>· {lastSeen(d.last_seen_at, now, ko)}</span>
+                                  {!d.allow_write && !d.allow_approvals && <span>· {t('보기 전용', 'View only')}</span>}
+                                  {!d.allow_approvals && <Tag tone={TAG.warn}>{t('승인 Mac 전용', 'Mac approvals')}</Tag>}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {([['allow_write', t('채팅', 'Chat'), d.allow_write], ['allow_approvals', t('도구 승인', 'Approvals'), d.allow_approvals]] as const).map(([field, lbl, on]) => (
+                                  <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--border)] py-1 pl-1.5 pr-2 text-[10.5px] font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-border)] aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
+                                    onClick={() => act(async () => { const saved = await api.updateRemoteDevicePermissions(d.device_id, field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on }); setStatus(c => c && { ...c, devices: c.devices.map(dev => (dev.device_id === saved.device_id ? saved : dev)) }); })}>
+                                    <span aria-hidden="true" className={`size-1.5 rounded-full ${on ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/>{lbl}
+                                  </button>
+                                ))}
+                                <button type="button" className="te-key inline-flex cursor-pointer items-center rounded-[5px] px-2 py-1 text-[10.5px] font-medium disabled:opacity-45" onClick={() => act(async () => {
+                                  failedRevocations.set(d.device_id, d); const res = await api.revokeRemoteDevice(d.device_id); setStatus(res.status);
+                                  if (joined?.device_id === d.device_id) setPairing(null);
+                                  if (!res.ok) throw Error(t('해제 저장을 확인하지 못했습니다. 다시 시도하세요.', 'Revocation could not be confirmed. Retry.'));
+                                  for (const id of failedRevocations.keys()) if (!res.status.devices.some(dev => dev.device_id === id)) failedRevocations.delete(id);
+                                })}>{revoking ? t('재시도', 'Retry') : t('해제', 'Revoke')}</button>
+                              </div>
+                            </li>
+                          );
+                        })}</ul>
+                      )}
+                    </section>
+                  </div>
+                </div>
+
+                {isoRows && (
+                  <section className="space-y-2 border-t border-dashed border-[var(--border)] pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <h3 className="flex items-center gap-1.5 font-semibold"><ShieldCheck size={14} aria-hidden="true"/>{t('계정 공유 안전 보호 (로컬 전용)', 'Shared-account privacy guard (local only)')}</h3>
+                        <Tag tone={isolation.any_cloud_bridge_active ? TAG.warn : TAG.ok}>{isolation.any_cloud_bridge_active ? t('외부 원격 감지', 'Cloud bridge active') : t('안전', 'Protected')}</Tag>
+                      </div>
+                      <span className="hidden text-[10.5px] text-[var(--ink-muted)] sm:inline">{t('이 Mac 전용 게이트웨이로만 직접 연결됩니다', 'Connects directly to this Mac only')}</span>
+                    </div>
+                    <ul className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      {isoRows.map(r => (
+                        <li key={r.key} className="flex items-center justify-between gap-2 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2">
+                          <div className="min-w-0 flex-1">
+                            <p className="flex flex-wrap items-center gap-1.5 font-medium leading-tight">
+                              <span className="truncate">{r.title}</span>
+                              <Tag tone={r.ok ? TAG.ok : TAG.warn}>{r.badge}</Tag>
+                            </p>
+                            <p className="mt-0.5 truncate text-[10.5px] text-[var(--ink-muted)]" title={r.detail}>{r.detail}</p>
+                          </div>
+                          {r.canAct && (
+                            <button type="button" className="te-key shrink-0 cursor-pointer rounded-[5px] px-2 py-1 text-[10.5px] font-medium" onClick={() => act(async () => { setIsolation(await api.runLocalIsolationAction(r.key)); setFeedback(r.doneMsg); })}>
+                              {r.actLabel}
+                            </button>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+              </fieldset>
+            ) : <p hidden={!!loadError} className="py-6 text-center text-[var(--ink-muted)]">{t('게이트웨이 상태 확인 중…', 'Checking gateway status…')}</p>}
+          </>
+        )}
       </div>
-      {invite && status.enabled && (joined ? <div role="status" className={`flex items-center gap-3 rounded-[7px] border p-4 ${joined.connected === true ? TAG.ok : TAG.warn}`}>
-        {joined.connected === true ? <CircleCheck size={28} aria-hidden="true" className="shrink-0"/> : <Smartphone size={28} aria-hidden="true" className="shrink-0"/>}
-        <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold">{joined.connected === true ? t('✓ 연결됨', '✓ Connected') : joined.connected === false ? t('페어링 완료 · 앱 연결 대기 중…', 'Paired · waiting for socket…') : t('페어링 완료', 'Paired')}</p>
-          <p className="text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? t('채팅', 'Chat') : t('보기 전용', 'View only'), joined.allow_approvals && t('도구 승인', 'Tool approvals')].filter(Boolean).join(' · ')}{t(' — 아래에서 권한 변경 가능', ' — change permissions below')}</p>
-        </div>
-        <button type="button" className={BTN} onClick={() => setPairing(null)}>{t('완료', 'Done')}</button>
-      </div> : seconds > 0 ? <div className="space-y-2 rounded-[7px] border border-[var(--border)] p-3">
-        <PairingQR uri={invite.pair_uri} ko={ko}/><p className="text-center text-[var(--ink-muted)]">{t('만료까지', 'Expires in')} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</p>
-        {copyRow(t('주소', 'Endpoint'), invite.endpoint)}{copyRow(t('페어링 코드', 'Pairing code'), invite.code)}
-        <button type="button" className={BTN} onClick={() => copy(invite.pair_uri)}><Copy size={13}/>{t('페어링 링크 복사', 'Copy Pairing Link')}</button>
-      </div> : <p>{t('초대가 만료되었습니다. 새 QR을 생성하세요.', 'Invite expired. Generate a new QR.')}</p>)}
-      <section className="space-y-2 border-t border-dashed border-[var(--border)] pt-3">
-        <h3 className="font-semibold">{t('페어링된 기기', 'Paired devices')}</h3>
-        {!deviceList.length ? <p className="text-[var(--ink-muted)]">{t('등록된 기기가 없습니다.', 'No paired devices.')}</p> : <ul className="space-y-1.5">{deviceList.map(d => {
-          const revoking = failedRevocations.has(d.device_id), online = isDeviceOnline(d, now);
-          return <li key={d.device_id} className={CARD_ROW}>
-            <div className="min-w-0 flex-1">
-              <p className="flex items-center gap-1.5 font-medium"><span aria-hidden="true" className="relative flex size-2 shrink-0">{online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}<span className={`relative inline-flex size-2 rounded-full ${online ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/></span><span className="truncate">{d.name}</span></p>
-              <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[10.5px] text-[var(--ink-muted)]"><span className={online ? 'font-medium text-[var(--ok-ink)]' : ''}>{online ? t('온라인', 'Online') : t('오프라인', 'Offline')}</span><span>· {lastSeen(d.last_seen_at, now, ko)}</span>{!d.allow_write && !d.allow_approvals && <span>· {t('보기 전용', 'View only')}</span>}{!d.allow_approvals && <Tag tone={TAG.warn}>{t('승인은 Mac에서만', 'Approvals on Mac only')}</Tag>}</p>
-            </div>
-            {([['allow_write', t('채팅', 'Chat'), d.allow_write], ['allow_approvals', t('도구 승인', 'Approvals'), d.allow_approvals]] as const).map(([field, lbl, on]) => (
-              <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking} className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--border)] py-1 pl-1.5 pr-2.5 text-[11px] font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-border)] aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
-                onClick={() => act(async () => { const saved = await api.updateRemoteDevicePermissions(d.device_id, field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on }); setStatus(c => c && { ...c, devices: c.devices.map(dev => (dev.device_id === saved.device_id ? saved : dev)) }); })}><span aria-hidden="true" className={`size-2 rounded-full ${on ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/>{lbl}</button>
-            ))}
-            <button type="button" className={BTN} onClick={() => act(async () => {
-              failedRevocations.set(d.device_id, d); const res = await api.revokeRemoteDevice(d.device_id); setStatus(res.status);
-              if (joined?.device_id === d.device_id) setPairing(null);
-              if (!res.ok) throw Error(t('해제 저장을 확인하지 못했습니다. 다시 시도하세요.', 'Revocation could not be confirmed. Retry.'));
-              for (const id of failedRevocations.keys()) if (!res.status.devices.some(dev => dev.device_id === id)) failedRevocations.delete(id);
-            })}>{revoking ? t('해제 재시도', 'Retry revoke') : t('해제', 'Revoke')}</button>
-          </li>;
-        })}</ul>}
-      </section>
-      {isoRows && <section className="space-y-2 border-t border-dashed border-[var(--border)] pt-3">
-        <div className="flex items-center justify-between gap-2"><h3 className="flex items-center gap-1.5 font-semibold"><ShieldCheck size={14} aria-hidden="true"/>{t('계정 공유 안전 보호 (로컬 전용)', 'Shared-account privacy guard (local only)')}</h3><Tag tone={isolation.any_cloud_bridge_active ? TAG.warn : TAG.ok}>{isolation.any_cloud_bridge_active ? t('외부 원격 감지', 'Cloud bridge active') : t('안전', 'Protected')}</Tag></div>
-        <p className="text-[11px] text-[var(--ink-muted)]">{t('nocap 모바일은 이 Mac 전용 게이트웨이로만 직접 연결됩니다. 각 사 자체 클라우드 원격 상태:', 'nocap Mobile connects directly to this Mac only. Vendor remote-control status:')}</p>
-        <ul className="space-y-1.5">{isoRows.map(r => <li key={r.key} className={`${CARD_ROW} justify-between`}>
-          <div className="min-w-0 flex-1"><p className="flex items-center gap-1.5 font-medium"><span>{r.title}</span><Tag tone={r.ok ? TAG.ok : TAG.warn}>{r.badge}</Tag></p><p className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">{r.detail}</p></div>
-          {r.canAct && <button type="button" className={BTN} onClick={() => act(async () => { setIsolation(await api.runLocalIsolationAction(r.key)); setFeedback(r.doneMsg); })}>{r.actLabel}</button>}
-        </li>)}</ul>
-      </section>}
-    </fieldset> : <p hidden={!!loadError}>{t('게이트웨이 상태 확인 중…', 'Checking gateway status…')}</p>}
-    {loadError && visible && <Problem raw={loadError} ko={ko}><button className={`${BTN} shrink-0`} type="button" onClick={load}>{t('다시 시도', 'Retry')}</button></Problem>}
-    {op.error && visible && <Problem raw={op.error} ko={ko}/>}
-    {op.feedback && <p role="status">{op.feedback}</p>}
-    </div>
-  </ModalShell>;
+    </ModalShell>
+  );
 }
