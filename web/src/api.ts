@@ -3,7 +3,7 @@ import type {
   AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
   DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
   NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
-  ProviderCapabilities, ProviderKind, ProviderSettings, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
+  ProtectedCapacityPolicy, ProviderCapabilities, ProviderKind, ProviderSettings, RelayExecuteReply, RelayExecuteRequest, RelayPreview, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
   SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse, ThreadSnapshot,
   UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
@@ -76,7 +76,19 @@ const post = (b?: unknown) => send('POST', b);
 const patch = (b: unknown) => send('PATCH', b);
 const del = (b?: unknown) => send('DELETE', b);
 
+export interface RelayPreviewRequest {
+  source_thread_id?: string;
+  source_provider?: ProviderKind;
+  source_session_id?: string;
+  target_provider?: ProviderKind;
+}
+
 export const api = {
+  updateProtectedCapacity: (policies: ProtectedCapacityPolicy[]) =>
+    request<{ ok: boolean; protected_capacity: ProtectedCapacityPolicy[] }>('/api/policies/protected-capacity', post({ policies })),
+  previewRelayHandoff: (req: RelayPreviewRequest) => request<RelayPreview>('/api/relay/preview', post(req)),
+  executeRelayHandoff: (req: RelayExecuteRequest) => request<RelayExecuteReply>('/api/relay/execute', post(req), SLOW),
+
   getHarnessCapabilities: () => request<ProviderCapabilities[]>('/api/harness/capabilities'),
   getHarnessCommands: (provider: ProviderKind, cwd?: string) => request<SlashCommandInfo[]>(`/api/harness/commands?${new URLSearchParams(cwd ? { provider, cwd } : { provider })}`),
   getHarnessFiles: (cwd: string, q: string) => request<WorkspaceFileEntry[]>(`/api/harness/files?${new URLSearchParams({ cwd, q })}`),

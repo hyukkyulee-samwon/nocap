@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 
 /** Bilingual picker: `const t = tr(ko); t('한국어', 'English')`. */
@@ -32,25 +32,42 @@ export function useLatest<T>(value: T) {
   return ref;
 }
 
-/** Calls `onClose` on Escape while `active`, unless `blocked()` returns true. */
+// Dispatch once per keystroke, including when the top dialog refuses dismissal.
+const modalStack: (() => void)[] = [];
+export const isModalOpen = () => modalStack.length > 0 || !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
+
+function dismissTop(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+  if (document.querySelector('dialog[open]')) return; // Native dialogs handle cancel themselves.
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (!e.repeat) modalStack.at(-1)?.();
+}
+
 export function useEscape(active: boolean, onClose: () => void, blocked?: () => boolean) {
   const close = useLatest(onClose);
   const block = useLatest(blocked);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !block.current?.()) close.current();
+    const dismiss = () => { if (!block.current?.()) close.current(); };
+    if (!modalStack.length) window.addEventListener('keydown', dismissTop, true);
+    modalStack.push(dismiss);
+    return () => {
+      modalStack.splice(modalStack.indexOf(dismiss), 1);
+      if (!modalStack.length) window.removeEventListener('keydown', dismissTop, true);
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
   }, [active, close, block]);
 }
+
+export const modalHeader = 'flex shrink-0 items-center gap-2 border-b border-dashed border-[var(--border)] px-5 py-3.5';
+export const modalBody = 'min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-4';
+export const modalWell = 'rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)]';
 
 type Tone = 'danger' | 'ok' | 'warn' | 'muted';
 
 export function Notice({ tone, children, className = 'mt-3' }: { tone: Tone; children: ReactNode; className?: string }) {
   return (
-    <div role={tone === 'danger' ? 'alert' : undefined} data-tone={tone} className={`te-chip ${className} rounded-[6px] border px-3 py-2 text-xs`}>
+    <div role={tone === 'danger' ? 'alert' : undefined} data-tone={tone} className={`te-chip ${className} rounded-[7px] border px-3 py-2 text-xs`}>
       {children}
     </div>
   );
@@ -131,13 +148,15 @@ export function Segmented<T extends string>({
   );
 }
 
-export function CloseButton({ onClick, label = 'Close' }: { onClick: () => void; label?: string }) {
+export function CloseButton({ onClick, label = 'Close', disabled }: { onClick: () => void; label?: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       aria-label={label}
-      className="rounded-[5px] p-1 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
+      title={label + ' · Esc'}
+      className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px] disabled:cursor-default disabled:opacity-40"
       style={{ color: 'var(--ink-muted)' }}
     >
       <X className="h-4 w-4" />
@@ -152,15 +171,33 @@ export function CloseButton({ onClick, label = 'Close' }: { onClick: () => void;
 export function ModalShell({
   onClose,
   children,
-  className = 'max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-[10px] border p-5 shadow-2xl',
+  className = 'max-w-lg overflow-y-auto p-5 [&>:first-child]:sticky [&>:first-child]:-top-5 [&>:first-child]:z-10 [&>:first-child]:bg-[var(--surface)]',
+  label, labelledBy, framed = false,
   canClose,
 }: {
   onClose: () => void;
   children: ReactNode;
   className?: string;
   canClose?: () => boolean;
+  label?: string;
+  labelledBy?: string;
+  framed?: boolean;
 }) {
   const pressed = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  // Capture before React commits any autoFocus controls inside the dialog.
+  const [previous] = useState(() => typeof document === 'undefined' ? null : document.activeElement);
+  useLayoutEffect(() => {
+    const el = dialog.current;
+    if (!el) return;
+    if (!el.contains(document.activeElement)) (el.querySelector<HTMLElement>('[data-autofocus]') ?? el).focus({ preventScroll: true });
+    return () => {
+      if (previous instanceof HTMLElement && previous.isConnected && (el.contains(document.activeElement) || document.activeElement === document.body)) {
+        previous.focus({ preventScroll: true });
+      }
+    };
+  }, [previous]);
+  const shell = framed ? 'flex flex-col overflow-hidden' : '';
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
@@ -172,7 +209,18 @@ export function ModalShell({
         pressed.current = false;
       }}
     >
-      <div role="dialog" aria-modal="true" className={className} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
+      <div ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={label} aria-labelledby={labelledBy}
+        onKeyDown={e => {
+          if (e.key !== 'Tab' || e.defaultPrevented) return;
+          const controls = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('a[href], button, input, textarea, select, [tabindex]'))
+            .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+          const first = controls[0], last = controls.at(-1);
+          if (!first || (e.shiftKey ? e.target === first || e.target === e.currentTarget : e.target === last)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first)?.focus();
+          }
+        }}
+        className={`max-h-[90dvh] w-full rounded-[10px] border text-[var(--ink)] shadow-2xl outline-none ${shell} ${className}`} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
         {children}
       </div>
     </div>

@@ -1,4 +1,4 @@
-import { memo, useId, useMemo, type CSSProperties } from 'react';
+import { memo, useId, useMemo, type CSSProperties, type ReactNode } from 'react';
 import { ArrowUpRight, Brain, ChevronDown, Cpu, Gauge, KeyRound, LockKeyhole, Shield, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api';
 import type { ModelOption, ProviderCapabilities, ProviderKind, ProviderSettings } from '../../types';
@@ -15,9 +15,9 @@ export const ProviderMark = memo(function ProviderMark({ provider, size = 20, st
   const grad = 'agy-mark-' + useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const common = { width: size, height: size, viewBox: '0 0 24 24', role: 'img' as const, 'aria-label': providerStyle[provider].name, className: `shrink-0 ${streaming ? 'chat-mark-streaming ' : ''}${className}` };
   if (provider === 'codex') return <svg {...common} fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinejoin="round">{[0, 60, 120].map(a => <rect key={a} x="7.5" y="2.7" width="9" height="18.6" rx="4.5" transform={`rotate(${a} 12 12)`}/>)}</svg>;
-  if (provider === 'claude') return <svg {...common} fill="#D97757">{[0, 45, 90, 135, 180, 225, 270, 315].map((a, i) => <path key={a} transform={`rotate(${a} 12 12)`} d={i % 2 ? 'M12 12.4 10.95 4.7Q12 3.8 13.05 4.7Z' : 'M12 12.4 10.8 2.6Q12 1.6 13.2 2.6Z'}/>)}</svg>;
+  if (provider === 'claude') return <svg {...common} fill="var(--provider-claude-mark, #D97757)">{[0, 45, 90, 135, 180, 225, 270, 315].map((a, i) => <path key={a} transform={`rotate(${a} 12 12)`} d={i % 2 ? 'M12 12.4 10.95 4.7Q12 3.8 13.05 4.7Z' : 'M12 12.4 10.8 2.6Q12 1.6 13.2 2.6Z'}/>)}</svg>;
   return <svg {...common} fill="none">
-    <defs><linearGradient id={grad} x1="3" y1="4" x2="21" y2="20" gradientUnits="userSpaceOnUse"><stop stopColor="#4285F4"/><stop offset="1" stopColor="#8AB4F8"/></linearGradient></defs>
+    <defs><linearGradient id={grad} x1="3" y1="4" x2="21" y2="20" gradientUnits="userSpaceOnUse"><stop stopColor="var(--provider-antigravity-mark, #4285F4)"/><stop offset="1" stopColor="var(--provider-antigravity-mark-end, #8AB4F8)"/></linearGradient></defs>
     <ellipse cx="12" cy="12" rx="10.6" ry="4.1" transform="rotate(-32 12 12)" stroke={`url(#${grad})`} strokeWidth="1.25" opacity="0.6"/>
     <path fill={`url(#${grad})`} d="M12 3.6c.55 4.6 3.8 7.85 8.4 8.4-4.6.55-7.85 3.8-8.4 8.4-.55-4.6-3.8-7.85-8.4-8.4 4.6-.55 7.85-3.8 8.4-8.4Z"/>
   </svg>;
@@ -144,10 +144,11 @@ const BILLING_HINTS: Record<ProviderKind, [string, string]> = {
 
 export default memo(function ProviderControlsBar({
   settings, runningModel, cap, onChange, disabled, ko, observedModels = EMPTY_STR, allowModelInput,
-  privacy = false, billingDisabled, apiCreditChoices, apiModelChoices = EMPTY_STR, apiModelsForAccount,
+  privacy = false, renderSecondary, billingDisabled, apiCreditChoices, apiModelChoices = EMPTY_STR, apiModelsForAccount,
 }: {
   settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities; onChange: (next: ProviderSettings) => void;
   disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean; privacy?: boolean;
+  renderSecondary?: (controls: ReactNode) => ReactNode;
   billingDisabled?: boolean; apiCreditChoices?: Choice[]; apiModelChoices?: string[]; apiModelsForAccount?: (selector: string) => string[];
 }) {
   const t = (k: string, e: string) => (ko ? k : e), suggestionsId = useId(), provider = settings.provider, agy = provider === 'antigravity';
@@ -208,24 +209,12 @@ export default memo(function ProviderControlsBar({
     onChange(next);
   }
   const unavailable = t('사용 불가', 'Unavailable'), hiddenModel = t('모델 숨김', 'Model hidden'), resolved = (s: string) => s + t(' (기본)', ' (default)');
-  const runningLabel = runningId && (!nativeApi || modelsById.has(runningId)) ? modelsById.get(runningId) ?? (agy && privacy ? hiddenModel : reportedModel) : undefined;
+  const runningLabel = runningId && (!nativeApi || modelsById.has(runningId)) ? modelsById.get(runningId) ?? (privacy ? hiddenModel : reportedModel) : undefined;
   const modelFallback = runningLabel ?? (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model');
   const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : 'auto';
   const glyph = (icon: LucideIcon) => (agy ? icon : undefined);
-  return <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
-    <fieldset disabled={disabled || !cap?.available} aria-label={t('모델 설정', 'Model settings')} className={`flex min-w-0 flex-wrap items-center disabled:opacity-55 ${agy ? 'gap-1' : 'gap-px'}`}>
-      {agy && !nativeApi && allowModelInput && cap?.available && !models.length ? (
-        <label className={`inline-flex min-w-0 items-center gap-1 border focus-within:ring-2 focus-within:ring-current ${TRIGGER.antigravity.shape} ${TINTED}`}>
-          <Cpu size={13} aria-hidden="true" className="shrink-0"/>
-          <input key={privacy ? 'private' : 'visible'} aria-label={t('모델', 'Model')} type={privacy ? 'password' : 'text'} list={privacy ? undefined : suggestionsId}
-            value={privacy ? undefined : settings.model ?? ''} autoComplete="off" spellCheck={false} placeholder={privacy && settings.model ? hiddenModel : modelFallback}
-            className="w-28 min-w-0 bg-transparent outline-none placeholder:text-current"
-            onFocus={e => { if (privacy) { e.currentTarget.value = settings.model ?? ''; e.currentTarget.select(); } }}
-            onBlur={e => { if (privacy) e.currentTarget.value = ''; }} onChange={e => changeModel(e.target.value || undefined)}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
-          {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
-        </label>
-      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model} advertisedOnly={nativeApi || (agy && privacy)} unavailable={agy && privacy ? hiddenModel : unavailable} fallback={modelFallback} choices={modelChoices} onChange={changeModel}/>}
+  const secondary = <>
+    <fieldset disabled={disabled || !cap?.available} aria-label={t('실행 설정', 'Execution settings')} className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
       {optLists.effort.length > 0 && <Select variant={provider} icon={glyph(Brain)} name={t('추론 강도', 'Reasoning effort')} choices={optLists.effort} fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : t('자동 강도', 'Auto effort')} value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
       {provider === 'codex' && <>
         {!nativeApi && optLists.speed.length > 0 && <Select variant={provider} icon={Zap} name={t('속도', 'Speed')} value={settings.service_tier} advertisedOnly unavailable={unavailable} fallback={resolved(t('표준', 'Standard'))} choices={optLists.speed} onChange={service_tier => onChange({ ...settings, service_tier })}/>}
@@ -238,5 +227,22 @@ export default memo(function ProviderControlsBar({
     {(!!apiCreditChoices?.length || apiMode) && <fieldset disabled={billingDisabled} className="min-w-0 disabled:opacity-55">
       <Select variant={provider} icon={KeyRound} accent={apiMode} name={t('과금 방식', 'Billing mode')} fallback={t('구독 쿼터', 'Subscription quota')} unavailable={t('키 삭제/소진됨 · 구독으로 전환', 'Key unavailable · switch to subscription')} advertisedOnly hint={BILLING_HINTS[provider][ko ? 1 : 0]} value={settings.api_credit_account_id} choices={apiCreditChoices ?? EMPTY_CHOICES} onChange={changeBilling}/>
     </fieldset>}
+  </>;
+  return <div className={renderSecondary ? 'flex min-w-0 flex-1 items-center gap-1' : 'flex min-w-0 max-w-full flex-wrap items-center gap-1'}>
+    <fieldset disabled={disabled || !cap?.available} aria-label={t('모델 설정', 'Model settings')} className="flex min-w-0 max-w-full items-center disabled:opacity-55">
+      {agy && !nativeApi && allowModelInput && cap?.available && !models.length ? (
+        <label className={`inline-flex min-w-0 items-center gap-1 border focus-within:ring-2 focus-within:ring-current ${TRIGGER.antigravity.shape} ${TINTED}`}>
+          <Cpu size={13} aria-hidden="true" className="shrink-0"/>
+          <input key={privacy ? 'private' : 'visible'} aria-label={t('모델', 'Model')} type={privacy ? 'password' : 'text'} list={privacy ? undefined : suggestionsId}
+            value={privacy ? undefined : settings.model ?? ''} autoComplete="off" spellCheck={false} placeholder={privacy && settings.model ? hiddenModel : modelFallback}
+            className="w-28 min-w-0 bg-transparent outline-none placeholder:text-current"
+            onFocus={e => { if (privacy) { e.currentTarget.value = settings.model ?? ''; e.currentTarget.select(); } }}
+            onBlur={e => { if (privacy) e.currentTarget.value = ''; }} onChange={e => changeModel(e.target.value || undefined)}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
+          {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
+        </label>
+      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} choices={modelChoices} onChange={changeModel}/>}
+    </fieldset>
+    {renderSecondary ? renderSecondary(secondary) : secondary}
   </div>;
 });

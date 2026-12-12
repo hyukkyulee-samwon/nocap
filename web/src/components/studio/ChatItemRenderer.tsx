@@ -1,10 +1,11 @@
-import { Children, createContext, memo, useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Square, Terminal, TriangleAlert, Volume2, Wrench, type LucideIcon } from 'lucide-react';
 import type { ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
 import type { useVoice } from './useVoice';
+import { TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
 import { replySpeechId } from './voiceText';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
@@ -317,9 +318,24 @@ function Step({ ko, streaming, icon: Icon, name, detail, call, status, denied, d
   </div>;
 }
 
+// A jump may cross the history window, a folded activity and nested tool calls.
+const RevealContext = createContext<{ selection: TapeSelection; path: Set<string> } | null>(null);
+function useReveal(items: ChatItem[], expand: (open: boolean) => void) {
+  const reveal = useContext(RevealContext);
+  const hit = reveal && items.some(it => reveal.path.has(it.id)) ? reveal.selection : undefined;
+  useLayoutEffect(() => { if (hit) expand(true); }, [hit, expand]);
+  return !!hit;
+}
+
+function ItemAnchor({ id, children }: { id: string; children: ReactNode }) {
+  const reveal = useContext(RevealContext);
+  return <TapeAnchor selected={reveal?.selection.id === id ? reveal.selection : undefined}>{children}</TapeAnchor>;
+}
+
 const outCls = 'overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]';
 const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; streaming: boolean; children?: ReactNode }) {
   const [choice, setChoice] = useState<boolean>(), [raw, setRaw] = useState(false), hasChildren = Children.count(children) > 0;
+  useReveal([item], setChoice);
   const { icon, name, detail, call, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
   const text = item.text || legacyOut || '', phase = phaseOf(item.status), patch = itemDiff(item), stats = subagentStats(item, ko);
   const open = choice ?? (hasChildren || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase)) || phase === 'failed')));
@@ -392,6 +408,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider
   items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; streaming: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState<boolean>(), panel = useId();
+  const revealing = useReveal(items, setOpen);
   const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
   const halted = failed || denied || stopped, Icon = halted ? TriangleAlert : Check;
   const outcome = items.every(isSubagentCall) ? subagentsLabel(items.length, ko) : L(ko, `${count} steps`, `${count}개 단계${halted ? '' : ' 완료'}`);
@@ -408,7 +425,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider
       </span>
       <ChevronRight size={14} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (open ? 'rotate-90' : '')}/>
     </button>
-    <div id={panel} aria-hidden={!open} className={'grid transition-[grid-template-rows,visibility] duration-200 motion-reduce:transition-none ' + (open ? 'visible grid-rows-[1fr]' : 'invisible grid-rows-[0fr]')}>
+    <div id={panel} aria-hidden={!open} className={'grid ' + (revealing ? '' : 'transition-[grid-template-rows,visibility] duration-200 motion-reduce:transition-none ') + (open ? 'visible grid-rows-[1fr]' : 'invisible grid-rows-[0fr]')}>
       <div className="min-h-0 overflow-hidden">{open !== undefined && <ol className="mx-3 mb-2.5 space-y-2 border-l border-[var(--chat-card-border)] pl-3 pt-1">{Children.map(children, child => <li className="min-w-0">{child}</li>)}</ol>}</div>
     </div>
   </section>;
@@ -416,6 +433,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider
 
 const SubagentFold = memo(function SubagentFold({ items, ko, streaming, children }: { items: ChatItem[]; ko: boolean; streaming: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(false), phases = items.map(it => phaseOf(it.status));
+  useReveal(items, setOpen);
   const status = phases.some(isActivePhase) ? 'in_progress' : phases.includes('failed') ? 'failed' : phases.every(p => p === 'done') ? 'completed' : undefined;
   return <Step ko={ko} streaming={streaming} icon={Bot} name={subagentsLabel(items.length, ko)} status={status} open={open} onToggle={() => setOpen(v => !v)}>{children}</Step>;
 });
@@ -433,7 +451,7 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live
   const stepStreaming = (it: ChatItem) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
   const renderItem = (it: ChatItem, bare: boolean, iLead?: boolean, iLive?: boolean): ReactNode => {
     const nested = childrenMap.get(it.id);
-    return <Block key={it.id} item={it} provider={provider} ko={ko} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block>;
+    return <ItemAnchor key={it.id} id={it.id}><Block item={it} provider={provider} ko={ko} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block></ItemAnchor>;
   };
   const renderRun = (items: ChatItem[], bare: boolean, rLead?: boolean, rLive?: boolean): ReactNode => {
     if (items.length === 1) return renderItem(items[0], bare, rLead, rLive);
@@ -448,11 +466,13 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live
 }, (a, b) => a.provider === b.provider && a.ko === b.ko && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
-export default memo(function ChatItemRenderer({ items, provider, ko, streaming, activeTurnId }: {
+export default memo(function ChatItemRenderer({ items, provider, ko, streaming, activeTurnId, selection }: {
+  selection?: TapeSelection;
   items: ChatItem[]; provider: ProviderKind; ko: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
   const [limit, setLimit] = useState(WINDOW_STEP);
-  const { rows, children, focus } = useMemo(() => {
+  const { rows, children, focus, parentIds } = useMemo(() => {
+    const parentIds = new Map<string, string>();
     const parents = new Map<string, ChatItem>(), roots: ChatItem[] = [], childMap = new Map<string, ChatItem[]>();
     for (const it of items) {
       if (it.kind !== 'tool_call' && it.kind !== 'subagent') continue;
@@ -465,13 +485,24 @@ export default memo(function ChatItemRenderer({ items, provider, ko, streaming, 
       if (isHiddenArtifact(it)) continue;
       const parent = it.parent_tool_use_id && parents.get(it.parent_tool_use_id);
       if (!parent || parent === it) roots.push(it);
-      else { const g = childMap.get(parent.id); if (g) g.push(it); else childMap.set(parent.id, [it]); }
+      else { parentIds.set(it.id, parent.id); const g = childMap.get(parent.id); if (g) g.push(it); else childMap.set(parent.id, [it]); }
     }
-    return { rows: activityRuns(roots), children: childMap, focus: curFocus };
+    return { rows: activityRuns(roots), children: childMap, focus: curFocus, parentIds };
   }, [items]);
+  const reveal = useMemo(() => {
+    if (!selection) return null;
+    const path = new Set<string>();
+    let id: string | undefined = selection.id;
+    while (id && !path.has(id)) { path.add(id); id = parentIds.get(id); }
+    return { selection, path };
+  }, [selection, parentIds]);
+  const targetRow = reveal ? rows.findIndex(run => run.some(item => reveal.path.has(item.id))) : -1;
+  useLayoutEffect(() => {
+    if (targetRow >= 0) setLimit(n => Math.max(n, rows.length - targetRow));
+  }, [selection, targetRow, rows.length]);
   let latest = -1; if (streaming) for (let i = rows.length - 1; i >= 0 && !isBreak(rows[i][0]); i--) latest = i;
   const start = Math.max(0, rows.length - limit), visible = start > 0 ? rows.slice(start) : rows;
-  return <div>
+  return <RevealContext.Provider value={reveal}><div>
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
     {visible.map((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
@@ -479,5 +510,5 @@ export default memo(function ChatItemRenderer({ items, provider, ko, streaming, 
         gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>;
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}
-  </div>;
+  </div></RevealContext.Provider>;
 });
