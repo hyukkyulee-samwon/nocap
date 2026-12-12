@@ -954,7 +954,15 @@ impl RemoteRequest<'_> {
                         if !limit.is_empty() { ser.append_pair("limit", limit); }
                         ser.finish()
                     };
-                    http.get(&format!("{base}/api/remote/sessions/search?{q}"), &auth).await
+                    let url = format!("{base}/api/remote/sessions/search?{q}");
+                    let first = http.get(&url, &auth).await;
+                    match first {
+                        Ok(r) if matches!(r.status().as_u16(), 502 | 503 | 504 | 530) => {
+                            sleep(Duration::from_millis(250)).await;
+                            http.get(&url, &auth).await
+                        }
+                        other => other,
+                    }
                 }
                 Self::Action { route, body } => http.post_json(&format!("{base}/api/remote/{route}"), &auth, body).await,
             }.map_err(|e| http_transport_err(&e))?;
@@ -966,7 +974,8 @@ impl RemoteRequest<'_> {
     fn parse_reply(&self, status: reqwest::StatusCode, body: Value) -> Result<Value, String> {
         if !status.is_success() || body["ok"] == false {
             if let Some(err) = body["error"].as_str().or_else(|| body["message"].as_str()) { return Err(err.into()); }
-            return Err(match status.as_u16() { 401 => "unauthorized".into(), 403 => "write access required".into(), 200..300 => "action_failed".into(), c => format!("http_{c}") });
+            let forbidden = if matches!(self, Self::Action { .. }) { "write access required" } else { "access denied" };
+            return Err(match status.as_u16() { 401 => "unauthorized".into(), 403 => forbidden.into(), 200..300 => "action_failed".into(), c => format!("http_{c}") });
         }
         match self {
             Self::Quotas { .. } if body["generated_at"].is_string() => Ok(json!({"ok": true, "quotas": body})),
@@ -1091,7 +1100,10 @@ mod tests {
         use reqwest::StatusCode;
         use DohOutcome::{Error, NxDomain, Resolved};
         let fetch = RemoteRequest::Quotas { lang: "ko", range: "30d" };
+        let search_req = RemoteRequest::SearchSessions { query: "세로바", provider: "", limit: "50" };
         let action = RemoteRequest::Action { route: "quotas/refresh", body: json!({}) };
+        assert_eq!(search_req.parse_reply(StatusCode::FORBIDDEN, Value::Null), Err("access denied".into()));
+        assert_eq!(fetch.parse_reply(StatusCode::FORBIDDEN, Value::Null), Err("access denied".into()));
         let quotas = json!({"generated_at": "now", "future_field": 123});
         let reply = json!({"ok": true, "quotas": quotas});
         assert_eq!(fetch.parse_reply(StatusCode::OK, quotas), Ok(reply.clone()));

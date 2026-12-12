@@ -203,6 +203,10 @@
     <string name="search_match_title">제목</string>
     <string name="search_match_project">프로젝트</string>
     <string name="search_searching_mac">Mac 대화 내용 검색 중…</string>
+    <string name="search_no_results_title">“%1$s”에 일치하는 대화가 없습니다</string>
+    <string name="search_no_results_body">다른 검색어를 입력하거나 검색을 지우고 모든 대화를 확인하세요.</string>
+    <string name="search_clear">검색 지우기</string>
+    <string name="search_retry">다시 시도</string>
     <string name="close_chat">대화 닫기</string>
     <string name="desktop_only_badge">Mac 앱</string>
     <string name="desktop_only_banner">휴대폰에서는 이 Antigravity 데스크톱 대화의 기록만 볼 수 있습니다.</string>

@@ -738,16 +738,59 @@ internal data class InboxSections(
     val isEmpty get() = needsYou.isEmpty() && working.isEmpty() && doneUnread.isEmpty() && idleLive.isEmpty()
 }
 
+internal object SearchQueryRules {
+    // Kotlin's isWhitespace covers Unicode separators, but not NEXT LINE.
+    fun isSpace(char: Char) = char.isWhitespace() || char == '\u0085'
+
+    fun normalized(rawQuery: String) = GroupingText.nfc(rawQuery).trim(::isSpace)
+
+    fun isDeepSearchable(rawQuery: String): Boolean {
+        val trimmed = normalized(rawQuery)
+        return trimmed.length >= 2 || (trimmed.length == 1 && isCompleteCjkOrHangul(trimmed[0]))
+    }
+
+    // Standalone compatibility and conjoining Jamo are still being composed by the IME.
+    private fun isCompleteCjkOrHangul(c: Char) = when (c) {
+        in '\uAC00'..'\uD7A3', in '\u4E00'..'\u9FFF', in '\u3040'..'\u309F', in '\u30A0'..'\u30FF' -> true
+        else -> false
+    }
+
+    fun compactFold(text: String): String = compact(GroupingText.fold(text))
+
+    fun compact(folded: String): String = if (folded.any(::isSpace)) folded.filterNot(::isSpace) else folded
+
+    private val spaces = Regex("[\\s\\p{Z}\u0085\u001C-\u001F]+")
+    fun terms(folded: String) = folded.split(spaces).filter { it.isNotEmpty() }
+}
+
 /** Text and time helpers shared by the inbox and the project list. */
 internal object GroupingText {
     /** macOS hands out decomposed Hangul in paths; composed, "프로젝트" equals itself wherever it came from. */
     fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
 
-    fun fold(text: String): String = nfc(text).trim().lowercase()
+    fun fold(text: String): String = SearchQueryRules.normalized(text).lowercase()
 
-    /** Whether any of [fields] contains [needle], which is already folded. An empty needle matches everything. */
-    fun matches(needle: String, vararg fields: String?): Boolean =
-        needle.isEmpty() || fields.any { it != null && needle in fold(it) }
+    /** Terms may span fields, but removing spaces must never join two unrelated fields. */
+    fun matches(needle: String, vararg fields: String?): Boolean {
+        if (needle.isEmpty()) return true
+        val compact = SearchQueryRules.compact(needle)
+        if (compact == needle) {
+            // The common single-term path only needs one pass and no list of folded fields.
+            return fields.any { field ->
+                val value = fold(field ?: return@any false)
+                needle in value || (needle.length >= 2 && value.length > needle.length &&
+                    needle in SearchQueryRules.compact(value))
+            }
+        }
+        val folded = fields.mapNotNull { field ->
+            val value = field?.let(::fold) ?: return@mapNotNull null
+            if (needle in value) return true
+            value
+        }
+        val terms = SearchQueryRules.terms(needle)
+        if (terms.all { term -> folded.any { term in it } }) return true
+        return compact.length >= 2 && folded.any { compact in SearchQueryRules.compact(it) }
+    }
 
     /** Epoch milliseconds of an RFC 3339 timestamp, or 0 for one that is missing or unreadable. */
     fun millis(timestamp: String?): Long {
@@ -917,7 +960,7 @@ internal object ProjectGroupRules {
      * together. The name is the one the Mac reports for the folder, else the
      * folder's own; a worktree counts as the repository it was cut from. An
      * archived session already open as a live thread is listed once, live.
-     * Projects come most urgent first, then by newest activity.
+     * Search relevance takes precedence over urgency and newest activity.
      */
     fun build(
         threads: List<HarnessThreadSummary>,
@@ -928,6 +971,8 @@ internal object ProjectGroupRules {
         providerFilter: Provider? = null,
         extraMatchedThreadIds: Set<String> = emptySet(),
         extraMatchedSessionKeys: Set<String> = emptySet(),
+        searchRankByThreadId: Map<String, Int> = emptyMap(),
+        searchRankBySessionKey: Map<String, Int> = emptyMap(),
     ): List<ProjectGroup> {
         // The Mac's own name for each folder. A workspace entry wins over a session's.
         val named = HashMap<String, String>()
@@ -986,29 +1031,43 @@ internal object ProjectGroupRules {
         }
         val macActive = InboxRules.macActiveThreads(threads, recents)
         val needle = GroupingText.fold(query)
+        val ranked = needle.isNotEmpty() && (searchRankByThreadId.isNotEmpty() || searchRankBySessionKey.isNotEmpty())
+        fun threadRank(thread: HarnessThreadSummary) =
+            if (ranked) searchRankByThreadId[thread.threadId] ?: Int.MAX_VALUE else Int.MAX_VALUE
+        fun sessionRank(session: RemoteRecentSession) =
+            if (ranked) searchRankBySessionKey[session.rowKey] ?: Int.MAX_VALUE else Int.MAX_VALUE
+        // Each list is sorted by rank, so its head is its best match.
+        fun minRank(group: ProjectGroup) = minOf(
+            group.liveThreads.firstOrNull()?.let(::threadRank) ?: Int.MAX_VALUE,
+            group.recentSessions.firstOrNull()?.let(::sessionRank) ?: Int.MAX_VALUE,
+        )
         return buckets.entries.mapNotNull { (key, group) ->
             // A query that names the project keeps all of it; otherwise only the chats that match.
             val whole = GroupingText.matches(needle, group.name)
             val liveThreads = group.threads
                 .filter {
-                    whole || it.threadId in extraMatchedThreadIds || GroupingText.matches(
+                    whole || it.threadId in extraMatchedThreadIds || it.threadId in searchRankByThreadId || GroupingText.matches(
                         needle,
                         it.title,
+                        group.name,
+                        it.provider.label,
                         InboxRules.worktreeBadge(it.cwd),
                         macActive[it.threadId]?.liveActivity,
                     )
                 }
                 .sortedWith(
-                    compareBy<HarnessThreadSummary> { InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
+                    compareBy<HarnessThreadSummary> { threadRank(it) }
+                        .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
                         .thenByDescending { GroupingText.millis(it.updatedAt) }
                 )
             val sessions = group.recents
                 .filter {
-                    whole || "${it.provider}:${it.id}" in extraMatchedSessionKeys ||
-                        GroupingText.matches(needle, it.title, it.preview, it.liveActivity)
+                    whole || it.rowKey in extraMatchedSessionKeys || it.rowKey in searchRankBySessionKey ||
+                        GroupingText.matches(needle, it.title, group.name, it.providerKind?.label, it.preview, it.liveActivity)
                 }
                 .sortedWith(
-                    compareByDescending<RemoteRecentSession> { it.isActive }
+                    compareBy<RemoteRecentSession> { sessionRank(it) }
+                        .thenByDescending { it.isActive }
                         .thenByDescending { GroupingText.millis(it.updatedAt) }
                 )
             if (!whole && liveThreads.isEmpty() && sessions.isEmpty()) return@mapNotNull null
@@ -1050,7 +1109,8 @@ internal object ProjectGroupRules {
                 macActiveByThreadId = groupMacActive,
             )
         }.sortedWith(
-            compareBy<ProjectGroup> { it.status }
+            compareBy<ProjectGroup> { minRank(it) }
+                .thenBy { it.status }
                 .thenByDescending { group ->
                     maxOf(group.liveThreads.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0,
                         group.recentSessions.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0)
@@ -1068,7 +1128,8 @@ internal object SearchHighlightRules {
      */
     fun ranges(snippet: String, query: String): List<IntRange> {
         val text = GroupingText.nfc(snippet)
-        val terms = GroupingText.fold(query).split(Regex("\\s+")).filter { it.isNotEmpty() }.distinct().take(12)
+        val foldedQuery = GroupingText.fold(query)
+        val terms = SearchQueryRules.terms(foldedQuery).distinct().take(12)
         if (text.isEmpty() || terms.isEmpty()) return emptyList()
         val lower = StringBuilder(text.length)
         val startMap = ArrayList<Int>(text.length)
@@ -1087,16 +1148,37 @@ internal object SearchHighlightRules {
         }
         val lowerStr = lower.toString()
         val raw = ArrayList<IntRange>()
-        for (term in terms) {
-            var pos = lowerStr.indexOf(term)
-            while (pos >= 0 && pos + term.length <= lowerStr.length) {
-                val origStart = startMap[pos]
-                val origEnd = endMap[pos + term.length - 1]
-                if (origStart <= origEnd && origEnd < text.length) {
-                    raw.add(origStart..origEnd)
+        fun collect(source: String, term: String, offsets: IntArray? = null): Boolean {
+            var pos = source.indexOf(term)
+            if (pos < 0) return false
+            while (pos >= 0) {
+                val last = pos + term.length - 1
+                // The direct pass already recorded matches that didn't cross a space.
+                if (offsets == null || offsets[last] - offsets[pos] > last - pos) {
+                    raw.add(startMap[offsets?.get(pos) ?: pos]..endMap[offsets?.get(last) ?: last])
                 }
-                pos = lowerStr.indexOf(term, pos + term.length)
+                pos = source.indexOf(term, pos + term.length)
             }
+            return true
+        }
+
+        val missing = terms.filterNot { collect(lowerStr, it) }
+        val joined = SearchQueryRules.compact(foldedQuery)
+        // A spaced query can be a single word in the snippet. Keep direct, separated terms separate.
+        if (joined != foldedQuery && joined.length >= 2) collect(lowerStr, joined)
+        if (joined.length >= 2 && lowerStr.any(SearchQueryRules::isSpace)) {
+            // Map each retained UTF-16 unit through the same codepoint bounds as the exact matches.
+            val offsets = IntArray(lowerStr.length)
+            val compact = buildString {
+                lowerStr.forEachIndexed { index, char ->
+                    if (!SearchQueryRules.isSpace(char)) {
+                        offsets[length] = index
+                        append(char)
+                    }
+                }
+            }
+            for (term in terms) if (term.length >= 2) collect(compact, term, offsets)
+            if (missing.isNotEmpty() && terms.size > 1) collect(compact, joined, offsets)
         }
         if (raw.isEmpty()) return emptyList()
         raw.sortWith(compareBy<IntRange> { it.first }.thenByDescending { it.last })

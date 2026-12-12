@@ -21,6 +21,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -49,11 +52,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -197,8 +203,12 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     } ?: listed
     val thread = linkedThread?.takeIf { preview == null }
     val snapshot = selectedSnapshot?.takeIf { thread != null && it.epoch == thread.epoch }
-    val matchingMacSession = remember(linkedThread, state.recentSessions) {
-        linkedThread?.let { t -> state.recentSessions.firstOrNull { listOf(t).liveThreadFor(it) != null } }
+    val rememberedMacSession = linkedThread?.let(studio::rememberedSessionFor)
+    val matchingMacSession = remember(linkedThread, state.recentSessions, rememberedMacSession) {
+        linkedThread?.let { t ->
+            state.recentSessions.firstOrNull { listOf(t).liveThreadFor(it) != null }
+                ?: rememberedMacSession
+        }
     }
     val macKey = if (linkedThread?.status == "idle" && matchingMacSession != null)
         MacSessionWatch(linkedThread.provider, matchingMacSession.id, linkedThread.threadId, linkedThread.epoch) else null
@@ -614,69 +624,64 @@ private fun ChatActions(
     }
 }
 
-private data class SearchHitIndex(
-    val byThread: Map<String, RemoteSessionSearchHit>,
-    val bySession: Map<String, RemoteSessionSearchHit>,
-    val threadRank: Map<String, Int>,
-    val allRank: Map<String, Int>,
-)
-
-private class SessionGroups(
+/** Keep the same row identities, prompt ranks and live/archived deduplication on all three surfaces. */
+internal class SessionGroups(
     state: MobileUiState,
     unread: Set<String>,
     query: String,
     searchHits: List<RemoteSessionSearchHit> = emptyList(),
+    providerFilter: Provider? = null,
+    knownProvidersOnly: Boolean = false,
 ) {
     private val threads = state.threads.distinctBy { it.threadId }
-    val hitsByThread: Map<String, RemoteSessionSearchHit>
-    val hitsBySession: Map<String, RemoteSessionSearchHit>
-    val rankByThread: Map<String, Int>
+    private val needle = GroupingText.fold(query)
+    val hitsByThread = LinkedHashMap<String, RemoteSessionSearchHit>()
+    val hitsBySession = LinkedHashMap<String, RemoteSessionSearchHit>()
+    val rankByThread = LinkedHashMap<String, Int>()
+    val rankBySession = LinkedHashMap<String, Int>()
+
     init {
-        val byThread = LinkedHashMap<String, RemoteSessionSearchHit>()
-        val bySession = LinkedHashMap<String, RemoteSessionSearchHit>()
-        val ranks = LinkedHashMap<String, Int>()
-        searchHits.forEachIndexed { idx, h ->
-            h.threadId?.let { tid ->
-                byThread.putIfAbsent(tid, h)
-                ranks.putIfAbsent(tid, idx)
+        searchHits.forEachIndexed { index, hit ->
+            fun matchThread(id: String) {
+                hitsByThread.putIfAbsent(id, hit)
+                rankByThread.putIfAbsent(id, index)
             }
-            h.sessionKey?.let { bySession.putIfAbsent(it, h) }
-            // Transfer disk hit to live thread if the user already resumed that session
-            h.session?.let { s ->
-                threads.liveThreadFor(s)?.let { live ->
-                    byThread.putIfAbsent(live.threadId, h)
-                    ranks.putIfAbsent(live.threadId, idx)
-                }
+            hit.threadId?.let(::matchThread)
+            (hit.sessionKey ?: hit.session?.rowKey)?.let { key ->
+                hitsBySession.putIfAbsent(key, hit)
+                rankBySession.putIfAbsent(key, index)
             }
-        }
-        hitsByThread = byThread
-        hitsBySession = bySession
-        rankByThread = ranks
-    }
-    private val mergedRecents = buildList {
-        val seen = HashSet<String>()
-        for (r in state.recentSessions) if (seen.add(r.rowKey)) add(r)
-        if (GroupingText.nfc(query).trim().length >= 2) {
-            for (h in searchHits) {
-                val s = h.session ?: continue
-                if (seen.add(s.rowKey)) add(s)
-            }
+            // A resumed Mac session is displayed once, on its live thread.
+            val live = hit.session?.let { threads.liveThreadFor(it) }
+                ?: hit.sessionId?.let { threads.liveThreadFor(hit.provider, it) }
+            live?.let { matchThread(it.threadId) }
         }
     }
+
+    val mergedRecents = (state.recentSessions + searchHits.mapNotNull { it.session }).distinctBy { it.rowKey }
     val twins = InboxRules.macActiveThreads(threads, mergedRecents)
     val live = InboxRules.partition(
-        threads, unread, query,
+        threads, unread, query, providerFilter,
         macActiveThreadIds = twins.keys,
         extraMatchedThreadIds = hitsByThread.keys,
         searchRankByThreadId = rankByThread,
     )
-    private val needle = GroupingText.fold(query)
-    private val archived = mergedRecents.filter {
-        it.providerKind != null && threads.liveThreadFor(it) == null &&
-            (it.rowKey in hitsBySession || GroupingText.matches(needle, it.title, it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity))
+    val archived: List<RemoteRecentSession> = mergedRecents.filter {
+        (!knownProvidersOnly || it.providerKind != null) &&
+            (providerFilter == null || it.providerKind == providerFilter) && threads.liveThreadFor(it) == null &&
+            (it.rowKey in hitsBySession || GroupingText.matches(
+                needle, it.title, it.providerKind?.label ?: it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity,
+            ))
+    }.let { rows ->
+        if (needle.isEmpty() || rankBySession.isEmpty()) rows
+        else rows.sortedWith(
+            compareBy<RemoteRecentSession> { rankBySession[it.rowKey] ?: Int.MAX_VALUE }
+                .thenByDescending { GroupingText.millis(it.updatedAt) }
+        )
     }
     val active = archived.filter { it.isActive }
     val recent = archived.filterNot { it.isActive }
+    val isEmpty: Boolean get() = live.isEmpty && archived.isEmpty()
 }
 
 @Composable
@@ -724,9 +729,11 @@ private fun SessionSwitcher(
     LaunchedEffect(query, online) {
         studio.updateSwitcherSearch(if (online) query else "")
     }
+    val searchLoading = online && searchUi.isSearching(query)
+    val activeSearchError = searchUi.errorFor(query)
     val activeHits = remember(searchUi, query) { searchUi.hitsForQuery(query) }
     val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds, query, activeHits) {
-        SessionGroups(state, session.unreadDoneIds, query, activeHits)
+        SessionGroups(state, session.unreadDoneIds, query, activeHits, knownProvidersOnly = true)
     }
     val live = groups.live
     val allowWrite = session.effectiveAllowWrite(state)
@@ -735,11 +742,17 @@ private fun SessionSwitcher(
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             Text(stringResource(R.string.sessions), style = MaterialTheme.typography.titleLarge, fontFamily = skin.titleFont)
             Spacer(Modifier.height(10.dp))
-            SearchField(query, searching = searchUi.loading && searchUi.query == GroupingText.nfc(query).trim()) { query = it }
-            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
-                if (live.isEmpty && groups.active.isEmpty() && groups.recent.isEmpty()) {
-                    item { Text(stringResource(R.string.session_no_results), Modifier.padding(16.dp)) }
+            SearchField(query, onSubmit = { if (online) studio.updateSwitcherSearch(query, immediate = true) }) { query = it }
+            if (activeSearchError != null) {
+                SearchErrorStrip(activeSearchError, Modifier.padding(top = 8.dp)) { studio.retrySwitcherSearch(query) }
+            }
+            if (groups.isEmpty) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    if (searchLoading) SearchProgress()
+                    else Text(stringResource(R.string.session_no_results), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            } else LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
+                if (searchLoading) item(key = "searching") { SearchProgress(compact = true) }
                 for ((status, title, rows) in listOf(
                     Triple(AgentInboxStatus.NeedsYou, R.string.needs_approval, live.needsYou),
                     Triple(AgentInboxStatus.Working, R.string.inbox_working, live.working),
@@ -805,112 +818,52 @@ private fun HomeScreen(
     // The Mac should never repeat one, but the lists must not depend on that.
     val threads = remember(state.threads) { state.threads.distinctBy { it.threadId } }
 
-    LaunchedEffect(home.query, filter, online, home.tab) {
-        if (home.tab != 2) {
-            studio.updateSessionSearch(if (online) home.query else "", filter)
+    LaunchedEffect(home.query, filter, online, home.tab, session.homeVisible, state.epoch) {
+        if (home.tab != 2 && session.homeVisible) {
+            studio.updateSessionSearch(if (online) home.query else "", filter, epoch = state.epoch)
         }
     }
-    val activeSearchHits = remember(searchUi, home.query, filter) { searchUi.hitsForQuery(home.query, filter) }
-    val (searchHitsByThread, searchHitsBySession, searchRankByThread, searchHitRank) = remember(activeSearchHits, threads) {
-        val byThread = LinkedHashMap<String, RemoteSessionSearchHit>()
-        val bySession = LinkedHashMap<String, RemoteSessionSearchHit>()
-        val threadRank = LinkedHashMap<String, Int>()
-        val allRank = HashMap<String, Int>(activeSearchHits.size * 2)
-        activeSearchHits.forEachIndexed { idx, h ->
-            h.threadId?.let { tid ->
-                byThread.putIfAbsent(tid, h)
-                threadRank.putIfAbsent(tid, idx)
-                allRank.putIfAbsent("live:$tid", idx)
-            }
-            h.sessionKey?.let { sk ->
-                bySession.putIfAbsent(sk, h)
-                allRank.putIfAbsent("recent:$sk", idx)
-            }
-            // If a matched disk session was just resumed into a live thread, keep its match on the live row!
-            h.session?.let { s ->
-                threads.liveThreadFor(s)?.let { live ->
-                    byThread.putIfAbsent(live.threadId, h)
-                    threadRank.putIfAbsent(live.threadId, idx)
-                    allRank.putIfAbsent("live:${live.threadId}", idx)
-                }
-            }
-        }
-        listOf(byThread, bySession, threadRank, allRank)
-    }.let {
-        @Suppress("UNCHECKED_CAST")
-        SearchHitIndex(
-            it[0] as Map<String, RemoteSessionSearchHit>,
-            it[1] as Map<String, RemoteSessionSearchHit>,
-            it[2] as Map<String, Int>,
-            it[3] as Map<String, Int>,
-        )
-    }
-    val searchLoading = searchUi.loading && searchUi.query == GroupingText.nfc(home.query).trim() && searchUi.provider == filter
-
-    // A session that is already live is listed once, as the live chat.
-    val dedupedRecents = remember(state.recentSessions, activeSearchHits, home.query) {
-        val base = state.recentSessions.distinctBy { it.rowKey }
-        if (GroupingText.nfc(home.query).trim().length < 2 || activeSearchHits.isEmpty()) base
-        else {
-            val seen = base.mapTo(HashSet()) { it.rowKey }
-            val extra = activeSearchHits.mapNotNull { it.session }.filter { seen.add(it.rowKey) }
-            if (extra.isEmpty()) base else base + extra
-        }
-    }
-    val macActiveAll = remember(threads, dedupedRecents) { InboxRules.macActiveThreads(threads, dedupedRecents) }
-    val archived = remember(dedupedRecents, threads) { dedupedRecents.filter { threads.liveThreadFor(it) == null } }
-    val activeMacRecentsAll = remember(archived) { archived.filter { it.isActive } }
     val needle = remember(home.query) { GroupingText.fold(home.query) }
-    val matchedLive = remember(threads, unread, home.query, macActiveAll, searchHitsByThread, searchRankByThread) {
-        InboxRules.partition(
-            threads, unread, home.query,
-            macActiveThreadIds = macActiveAll.keys,
-            extraMatchedThreadIds = searchHitsByThread.keys,
-            searchRankByThreadId = searchRankByThread,
-        )
-    }
-    val matchedRecent = remember(archived, needle, searchHitsBySession, searchHitRank) {
-        val list = archived.filter { row ->
-            row.rowKey in searchHitsBySession ||
-                GroupingText.matches(needle, row.title, DrawerRules.projectLabel(row), row.preview, row.liveActivity)
-        }
-        if (needle.isEmpty() || searchHitRank.isEmpty()) list
-        else list.sortedWith(
-            compareBy<RemoteRecentSession> { searchHitRank["recent:${it.rowKey}"] ?: Int.MAX_VALUE }
-                .thenByDescending { GroupingText.millis(it.updatedAt) }
-        )
-    }
-    val sections = remember(matchedLive, threads, unread, home.query, filter, macActiveAll, searchHitsByThread, searchRankByThread) {
-        if (filter == null) matchedLive else InboxRules.partition(
-            threads, unread, home.query, filter,
-            macActiveThreadIds = macActiveAll.keys,
-            extraMatchedThreadIds = searchHitsByThread.keys,
-            searchRankByThreadId = searchRankByThread,
-        )
-    }
-    val recents = remember(matchedRecent, filter) { matchedRecent.filter { filter == null || it.providerKind == filter } }
-    val activeRecents = remember(recents) { recents.filter { it.isActive } }
-    val idleRecents = remember(recents) { recents.filterNot { it.isActive } }
+    val searchLoading = online && searchUi.isSearching(home.query, filter)
+    val activeSearchError = searchUi.errorFor(home.query, filter)
+    val allHits = remember(searchUi, home.query) { searchUi.allHitsForQuery(home.query) }
+    val activeSearchHits = remember(searchUi, home.query, filter) { searchUi.hitsForQuery(home.query, filter) }
     // The tab's badge counts everything that wants a look, whatever is being searched for.
-    val attention = remember(threads, unread, macActiveAll) {
-        InboxRules.partition(threads, unread, macActiveThreadIds = macActiveAll.keys)
+    val attention = remember(threads, state.recentSessions, unread) {
+        SessionGroups(state, unread, "")
     }
-    val allGroups = remember(threads, state.recentSessions, state.recentCwds, unread) {
-        ProjectGroupRules.build(threads, state.recentSessions.distinctBy { it.rowKey }, state.recentCwds, unread)
+    // Count actual rows (including local matches and resumed twins) before applying the selected pill.
+    val allMatches = remember(attention, home.query, allHits) {
+        if (needle.isEmpty()) attention else SessionGroups(state, unread, home.query, allHits)
     }
-    val groups = remember(threads, dedupedRecents, state.recentCwds, unread, home.query, filter, searchHitsByThread, searchHitsBySession) {
-        if (needle.isEmpty() && filter == null) allGroups
+    val matches = remember(allMatches, activeSearchHits, filter) {
+        if (filter == null && activeSearchHits == allHits) allMatches
+        else SessionGroups(state, unread, home.query, activeSearchHits, filter)
+    }
+    val searchHitsByThread = matches.hitsByThread
+    val searchHitsBySession = matches.hitsBySession
+    val macActiveAll = matches.twins
+    val sections = matches.live
+    val activeRecents = matches.active
+    val idleRecents = matches.recent
+    val allGroups = remember(threads, attention, state.recentCwds, unread) {
+        ProjectGroupRules.build(threads, attention.mergedRecents, state.recentCwds, unread)
+    }
+    val groups = remember(matches, state.recentCwds, home.query, filter, home.tab) {
+        if (home.tab != 1 || (needle.isEmpty() && filter == null)) allGroups
         else ProjectGroupRules.build(
-            threads, dedupedRecents, state.recentCwds, unread, home.query, filter,
+            threads, matches.mergedRecents, state.recentCwds, unread, home.query, filter,
             extraMatchedThreadIds = searchHitsByThread.keys,
             extraMatchedSessionKeys = searchHitsBySession.keys,
+            searchRankByThreadId = matches.rankByThread,
+            searchRankBySessionKey = matches.rankBySession,
         )
     }
     val activeProjectsCount = allGroups.count { it.status == AgentInboxStatus.NeedsYou || it.status == AgentInboxStatus.Working }
     val refused = studio.createAck?.takeUnless { it.ok }
     val readOnly = { Toast.makeText(context, R.string.read_only_hint, Toast.LENGTH_SHORT).show() }
     val openRecent: (RemoteRecentSession) -> Unit = { row ->
-        if (allowWrite) studio.resumeSession(row) else studio.openSessionPreview(row)
+        if (allowWrite && online) studio.resumeSession(row) else studio.openSessionPreview(row)
     }
     val closeLive: (HarnessThreadSummary) -> Unit = { row ->
         // A chat that is still working is not closed on a stray tap.
@@ -945,11 +898,13 @@ private fun HomeScreen(
         if (studio.opening) OpeningBar()
 
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            SegmentedTabs(home.tab, attention.needsYou.size + attention.working.size + activeMacRecentsAll.size + attention.doneUnread.size,
-                urgent = attention.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
+            SegmentedTabs(home.tab, attention.live.needsYou.size + attention.live.working.size + attention.active.size + attention.live.doneUnread.size,
+                urgent = attention.live.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
                 hasWorking = allGroups.any { it.workingCount > 0 }, dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
             if (home.tab != 2) {
-                SearchField(home.query, searching = searchLoading) { home.query = it }
+                SearchField(home.query, onSubmit = {
+                    if (online) studio.updateSessionSearch(home.query, filter, immediate = true)
+                }) { home.query = it }
             } else {
                 Spacer(Modifier.height(2.dp))
             }
@@ -957,6 +912,8 @@ private fun HomeScreen(
         if (home.tab != 2) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val matchedLive = allMatches.live
+                val matchedRecent = allMatches.archived
                 val live = matchedLive.needsYou + matchedLive.working + matchedLive.doneUnread + matchedLive.idleLive
                 FilterPill(stringResource(R.string.filter_all), live.size + matchedRecent.size, filter == null, null) { home.filter = null }
                 for (provider in Provider.entries) {
@@ -966,6 +923,11 @@ private fun HomeScreen(
                     }
                 }
             }
+            if (activeSearchError != null) {
+                SearchErrorStrip(activeSearchError, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) {
+                    studio.retrySessionSearch(home.query, filter)
+                }
+            }
         }
         HorizontalDivider()
         if (!allowWrite) ReadOnlyHint()
@@ -973,9 +935,20 @@ private fun HomeScreen(
         Box(Modifier.weight(1f).fillMaxWidth()) {
             // Room under the last row for the + button.
             val listPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 96.dp)
-            when (home.tab) {
+            val emptySearch = needle.isNotEmpty() &&
+                ((home.tab == 0 && matches.isEmpty) || (home.tab == 1 && groups.isEmpty()))
+            if (emptySearch) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (searchLoading) SearchProgress()
+                    else EmptySearch(home.query) {
+                        home.query = ""
+                        home.filter = null
+                    }
+                }
+            } else when (home.tab) {
                 0 -> LazyColumn(Modifier.fillMaxSize(), inboxList, listPadding) {
-                    if (sections.isEmpty && recents.isEmpty()) item(key = "empty") { EmptyHome(online) }
+                    if (searchLoading) item(key = "searching") { SearchProgress(compact = true) }
+                    if (matches.isEmpty) item(key = "empty") { EmptyHome(online) }
                     val live = listOf(
                         Triple(AgentInboxStatus.NeedsYou, R.string.inbox_needs_you, sections.needsYou),
                         Triple(AgentInboxStatus.Working, R.string.inbox_working, sections.working),
@@ -1006,17 +979,49 @@ private fun HomeScreen(
                     if (sections.idleLive.isNotEmpty() || idleRecents.isNotEmpty()) {
                         item(key = "header:recent") { SectionHeader(R.string.inbox_recent, sections.idleLive.size + idleRecents.size, null, dark) }
                     }
-                    items(sections.idleLive, key = { "live:" + it.threadId }) { row ->
-                        liveChatRow(row, null, Modifier.animateItem())
-                    }
-                    items(idleRecents, key = { "recent:" + it.rowKey }) { row ->
-                        RecentChatRow(
-                            row, studio, refused, allowWrite, Modifier.animateItem(),
-                            searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
-                        ) { openRecent(row) }
+                    if (needle.isNotEmpty() && (matches.rankByThread.isNotEmpty() || matches.rankBySession.isNotEmpty())) {
+                        val rankedRecent: List<Pair<Int, Any>> = buildList {
+                            for (t in sections.idleLive) add((matches.rankByThread[t.threadId] ?: Int.MAX_VALUE) to t)
+                            for (s in idleRecents) add((matches.rankBySession[s.rowKey] ?: Int.MAX_VALUE) to s)
+                        }.sortedWith(
+                            compareBy<Pair<Int, Any>> { it.first }
+                                .thenByDescending { (_, item) ->
+                                    when (item) {
+                                        is HarnessThreadSummary -> GroupingText.millis(item.updatedAt)
+                                        is RemoteRecentSession -> GroupingText.millis(item.updatedAt)
+                                        else -> 0L
+                                    }
+                                }
+                        )
+                        items(rankedRecent, key = { (_, item) ->
+                            when (item) {
+                                is HarnessThreadSummary -> "live:" + item.threadId
+                                is RemoteRecentSession -> "recent:" + item.rowKey
+                                else -> item.hashCode().toString()
+                            }
+                        }) { (_, item) ->
+                            when (item) {
+                                is HarnessThreadSummary -> liveChatRow(item, null, Modifier.animateItem())
+                                is RemoteRecentSession -> RecentChatRow(
+                                    item, studio, refused, allowWrite, Modifier.animateItem(),
+                                    searchHit = searchHitsBySession[item.rowKey], searchQuery = home.query,
+                                ) { openRecent(item) }
+                            }
+                        }
+                    } else {
+                        items(sections.idleLive, key = { "live:" + it.threadId }) { row ->
+                            liveChatRow(row, null, Modifier.animateItem())
+                        }
+                        items(idleRecents, key = { "recent:" + it.rowKey }) { row ->
+                            RecentChatRow(
+                                row, studio, refused, allowWrite, Modifier.animateItem(),
+                                searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
+                            ) { openRecent(row) }
+                        }
                     }
                 }
                 1 -> LazyColumn(Modifier.fillMaxSize(), projectList, listPadding) {
+                    if (searchLoading) item(key = "searching") { SearchProgress(compact = true) }
                     if (groups.isEmpty()) item(key = "empty") { EmptyHome(online) }
                     for (group in groups) {
                         // A search lists its matches without a tap on every project.
@@ -1170,9 +1175,16 @@ private fun SegmentedTabs(
     }
 }
 
+// Include the frame before LaunchedEffect starts the new request, so "no results" never flashes.
+private fun SessionSearchUiState.isSearching(rawQuery: String, filter: Provider? = null): Boolean =
+    SearchQueryRules.isDeepSearchable(rawQuery) && (query != SearchQueryRules.normalized(rawQuery) ||
+        (filter != null && scopedProvider != filter) || isLoadingFor(rawQuery, filter))
+
 @Composable
-private fun SearchField(query: String, searching: Boolean = false, onChange: (String) -> Unit) {
+private fun SearchField(query: String, onSubmit: () -> Unit = {}, onChange: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp), color = Color.Transparent,
         border = BorderStroke(1.dp, colors.outlineVariant)) {
         Row(Modifier.height(40.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically,
@@ -1182,19 +1194,56 @@ private fun SearchField(query: String, searching: Boolean = false, onChange: (St
                 if (query.isEmpty()) Text(stringResource(R.string.search_chats), style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 BasicTextField(query, onChange, Modifier.fillMaxWidth(), singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = {
+                        focusManager.clearFocus()
+                        keyboard?.hide()
+                        onSubmit()
+                    }),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.onSurface))
             }
-            if (searching) {
-                CircularProgressIndicator(
-                    Modifier.size(14.dp),
-                    strokeWidth = 1.8.dp,
-                    color = LocalInstrumentTokens.current.signalOrange,
-                )
-            }
             if (query.isNotEmpty()) IconButton(onClick = { onChange("") }, Modifier.size(36.dp)) {
-                Icon(Icons.Default.Close, stringResource(R.string.dismiss), Modifier.size(16.dp), tint = colors.onSurfaceVariant)
+                Icon(Icons.Default.Close, stringResource(R.string.search_clear), Modifier.size(16.dp), tint = colors.onSurfaceVariant)
             }
         }
+    }
+}
+
+@Composable
+private fun SearchErrorStrip(error: String, modifier: Modifier = Modifier, onRetry: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp),
+        color = colors.errorContainer, contentColor = colors.onErrorContainer) {
+        Row(Modifier.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(errorText(error), Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = onRetry) {
+                Text(stringResource(R.string.search_retry), color = colors.onErrorContainer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchProgress(compact: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, if (compact) Alignment.Start else Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(if (compact) 14.dp else 22.dp), strokeWidth = 2.dp,
+            color = LocalInstrumentTokens.current.signalOrange)
+        Text(stringResource(R.string.search_searching_mac), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun EmptySearch(query: String, onClear: () -> Unit) {
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(R.string.search_no_results_title, query.trim()), style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(stringResource(R.string.search_no_results_body), style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        TextButton(onClick = onClear) { Text(stringResource(R.string.search_clear)) }
     }
 }
 
