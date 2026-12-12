@@ -2,6 +2,7 @@ package com.nocap.mobile.ui
 
 import com.nocap.mobile.R
 import com.nocap.mobile.core.ChatItem
+import com.nocap.mobile.core.ConnectionStatus
 import com.nocap.mobile.core.HarnessThreadSummary
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.ProviderSettings
@@ -91,7 +92,103 @@ internal object SettingsRules {
         if (reason == "cli_missing") R.string.unavailable_hint_cli_missing else R.string.unavailable_hint_default
 }
 
+internal enum class RuntimeStatus { Offline, Reconnecting, Stale, NeedsApproval, Working, Idle }
+
+internal object RuntimeRules {
+    const val STALE_AFTER_MS = 120_000L
+
+    fun status(
+        connection: ConnectionStatus, lastSyncedAt: Long?, now: Long,
+        needsApproval: Boolean, working: Boolean,
+    ): RuntimeStatus = when {
+        connection.status in setOf("connecting", "reconnecting") -> RuntimeStatus.Reconnecting
+        connection.status != "connected" -> RuntimeStatus.Offline
+        lastSyncedAt != null && now - lastSyncedAt >= STALE_AFTER_MS -> RuntimeStatus.Stale
+        needsApproval -> RuntimeStatus.NeedsApproval
+        working -> RuntimeStatus.Working
+        else -> RuntimeStatus.Idle
+    }
+}
+
+internal enum class TapeStep { Plan, Read, Edit, Test, Run, Tool }
+
+/** Only observed operations get a label. The approval marker is driven separately by the live queue. */
+internal object TapeRules {
+    private val test = Regex("""\b(test\w*|pytest|jest|vitest|check|lint|verify|build|assemble\w*)\b""")
+    private val read = Regex("""\b(read\w*|view\w*|grep|rg|search\w*|find|cat|ls|glob|head|tail|sed|list\w*)\b""")
+    private val edit = Regex("""\b(edit\w*|multiedit|write\w*|apply_patch|patch|replace\w*)\b""")
+
+    fun activity(text: String?): TapeStep? {
+        val line = text?.lowercase()?.replace('_', ' ') ?: return null
+        return when {
+            line.startsWith("plan") -> TapeStep.Plan
+            read.containsMatchIn(line) -> TapeStep.Read
+            edit.containsMatchIn(line) || "apply patch" in line -> TapeStep.Edit
+            test.containsMatchIn(line) -> TapeStep.Test
+            else -> null
+        }
+    }
+
+    fun steps(items: List<ChatItem>, turnId: String? = null): List<TapeStep> {
+        val latest = turnId ?: items.lastOrNull { it.turnId != null }?.turnId
+        val result = mutableListOf<TapeStep>()
+        for (item in items.asReversed()) {
+            if (latest != null && item.turnId != latest) continue
+            if (item.role == "user") break
+            val step = when (item.kind) {
+                "plan" -> TapeStep.Plan
+                "file_change", "diff" -> TapeStep.Edit
+                "command", "tool_call", "subagent" -> {
+                    val tool = ToolCallRules.toolName(item)
+                    val command = ToolCallRules.details(item).command
+                    activity(tool) ?: activity(command ?: item.title)
+                        ?: if (command != null || item.kind == "command") TapeStep.Run else TapeStep.Tool
+                }
+                else -> continue
+            }
+            if (step != result.lastOrNull()) result.add(step)
+            if (result.size == 4) break
+        }
+        return result.reversed()
+    }
+}
+
+internal data class OutputPreview(val head: String, val omitted: Int, val tail: String)
+
+internal fun outputPreview(output: String): OutputPreview {
+    val lines = output.trimEnd('\r', '\n').lineSequence()
+    val head = ArrayList<String>(5)
+    val tail = ArrayDeque<String>(7)
+    var omitted = 0
+    for (line in lines) {
+        if (head.size < 5) head.add(line) else {
+            if (tail.size == 7) {
+                tail.removeFirst()
+                omitted++
+            }
+            tail.addLast(line)
+        }
+    }
+    return if (omitted == 0) OutputPreview(output, 0, "")
+    else OutputPreview(head.joinToString("\n"), omitted, tail.joinToString("\n"))
+}
+
 internal object RateLimitRules {
+    private val exhausted = Regex(
+        """rate[ _-]?limit|quota|usage[ _-]?limit|limit (reached|exceeded)|too many requests|\b429\b|out of credits|insufficient credits|사용량.*한도|한도.*(초과|도달)|할당량""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun failedTurn(items: List<ChatItem>, lastError: String?): Boolean {
+        if (lastError != null && exhausted.containsMatchIn(lastError)) return true
+        val latest = items.lastOrNull { it.turnId != null }?.turnId
+        return items.asReversed().asSequence().takeWhile { it.role != "user" }.any {
+            (it.turnId == null || it.turnId == latest) &&
+                (it.kind == "error" || it.status in setOf("failed", "error")) &&
+                (exhausted.containsMatchIn(it.text) || exhausted.containsMatchIn(it.title.orEmpty()))
+        }
+    }
+
     /** A string for a Claude rate-limit status, or null for one this build has no word for. */
     fun statusResId(status: String): Int? = when (status) {
         "allowed" -> R.string.rate_limit_allowed
@@ -500,6 +597,34 @@ internal object DiffRules {
 
     /** How many of [lines] a folded diff leaves out. */
     fun hidden(lines: Int): Int = (lines - FOLD_LINES).coerceAtLeast(0)
+
+    /** Split on structural headers only. A removed line can itself look like a file header. */
+    fun files(diff: String, title: String? = null): List<Pair<String?, String>> {
+        val kinds = summarize(diff).kinds
+        val lines = diff.split('\n')
+        val starts = mutableListOf<Int>()
+        var gitHeaderPending = false
+        for ((index, line) in lines.withIndex()) {
+            if (kinds[index] != DiffLine.Header) continue
+            when {
+                line.startsWith("diff --git ") -> {
+                    starts.add(index)
+                    gitHeaderPending = true
+                }
+                line.startsWith("--- ") && lines.getOrNull(index + 1)?.startsWith("+++") == true -> {
+                    if (!gitHeaderPending) starts.add(index)
+                    gitHeaderPending = false
+                }
+                line.startsWith("*** ") && line.contains(" File: ") -> starts.add(index)
+            }
+        }
+        if (starts.isEmpty()) return listOf(title to diff)
+        return starts.mapIndexed { i, start ->
+            val chunk = lines.subList(if (i == 0) 0 else start, starts.getOrNull(i + 1) ?: lines.size).joinToString("\n")
+            val name = summarize(chunk).files.firstOrNull() ?: lines[start].substringAfter(" File: ", "").ifBlank { title }
+            name to chunk
+        }
+    }
 
     private val gitHeader = Regex("^diff --git a/(.+) b/(.+)$")
 

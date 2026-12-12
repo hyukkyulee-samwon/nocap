@@ -12,7 +12,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DesktopMac
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,6 +20,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
@@ -64,24 +64,51 @@ internal fun ApprovalRequest.wireAnswers(
 internal fun ApprovalBottomSheet(
     approvals: List<ApprovalRequest>, allowApprovals: Boolean, enabled: Boolean, onDismiss: () -> Unit,
     submitted: ApprovalRequest?, ack: CommandAckState?, skin: ProviderChatSkin? = null,
-    initialApprovalId: String? = null,
+    initialApprovalId: String? = null, workspace: String? = null,
     onResolve: (ApprovalRequest, String, Map<String, List<String>>?) -> Unit,
 ) {
-    var selected by rememberSaveable(initialApprovalId) { mutableStateOf(initialApprovalId) }
+    var selected by remember(initialApprovalId) { mutableStateOf(initialApprovalId) }
+    // Never put answers (including passwords) or plan feedback in an Android saved-state bundle.
+    val answersByRequestId: MutableMap<String, MutableMap<String, List<String>>> = remember { mutableMapOf() }
+    val feedbackByRequestId = remember { mutableStateMapOf<String, String>() }
+    val revisions = remember { mutableMapOf<String, ULong>() }
     val choices = ApprovalChoices(approvals, selected, submitted, ack)
     val request = choices.request
     if (choices.remaining.isEmpty() && (submitted == null || ack?.ok == true)) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
+    val remaining = choices.remaining
+    val liveIds = remaining.mapTo(mutableSetOf()) { it.approvalId }
+    answersByRequestId.keys.retainAll(liveIds)
+    revisions.keys.retainAll(liveIds)
+    feedbackByRequestId.keys.retainAll(liveIds)
+    for (pending in remaining) {
+        val id = pending.approvalId
+        if (revisions.put(id, pending.revision) != pending.revision) {
+            answersByRequestId.remove(id)
+            feedbackByRequestId.remove(id)
+        }
+    }
     val buttonShape = skin?.buttonShape ?: ButtonDefaults.shape
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            if (request != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.approval_position, remaining.indexOf(request) + 1, remaining.size),
+                        style = MaterialTheme.typography.labelLarge, color = amber())
+                    if (skin != null) ProviderEmblem(request.provider, size = 18.dp, dark = skin.dark)
+                    Text(request.provider.label, style = MaterialTheme.typography.labelMedium)
+                }
+                (request.cwd ?: workspace)?.let {
+                    Text(ToolCallRules.shortPath(it), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             choices.rejected?.let { failed ->
                 val reason = errorText(ack?.error ?: stringResource(R.string.approval_declined_by_mac))
-                Text("${failed.title} — $reason", color = MaterialTheme.colorScheme.error)
+                Text("${failed.title} — $reason", color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (request == null && choices.remaining.isNotEmpty()) Text(stringResource(R.string.approval_choose_next))
             if (choices.remaining.size > 1 || (request == null && choices.remaining.isNotEmpty())) {
@@ -95,8 +122,8 @@ internal fun ApprovalBottomSheet(
             }
             if (submitted != null && ack == null) Text(stringResource(R.string.waiting_for_mac), color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (request == null) return@Column
-            val answers = remember(request.approvalId, request.revision) { mutableStateMapOf<String, List<String>>() }
-            var feedback by key(request.approvalId, request.revision) { rememberSaveable { mutableStateOf("") } }
+            val answers = answersByRequestId.getOrPut(request.approvalId) { mutableStateMapOf() }
+            val feedback = feedbackByRequestId[request.approvalId].orEmpty()
             val offered = request.options.map { it.id }.ifEmpty { standardDecisions }
             val editable = enabled && allowApprovals
             val answered = request.questions.all { it.wireAnswers(answers[it.id].orEmpty()).isNotEmpty() }
@@ -104,69 +131,77 @@ internal fun ApprovalBottomSheet(
                 selected = request.approvalId
                 onResolve(request, decision, request.wireAnswers(decision, answers, feedback))
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // The asking provider's mark, so a request is never answered for the wrong agent.
-                if (skin != null) ProviderEmblem(request.provider, size = 22.dp, dark = skin.dark)
-                Pill(stringResource(R.string.approval_needed_for, request.provider.label), amber())
-            }
-            // Claude sends only a tool name and its JSON input. The command or edit inside is what is being approved.
-            val derived = remember(request.toolName, request.toolInput) { ToolCallRules.approvalView(request.toolName, request.toolInput) }
-            Text(request.title, style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
-            (request.description ?: derived?.note)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-            request.cwd?.let {
-                Text(stringResource(R.string.workspace), style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                CodeBlock(it)
-            }
-            (request.command ?: derived?.command)?.let { Terminal(it, null, "", skin) }
-            (request.diff ?: derived?.diff)?.let { diff ->
-                Surface(shape = skin?.cardShape ?: MaterialTheme.shapes.medium, color = skin?.card ?: MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, skin?.cardBorder ?: MaterialTheme.colorScheme.outlineVariant)) {
-                    Box(Modifier.padding(12.dp)) { DiffView(diff) }
-                }
-            }
-            request.toolName?.takeIf { it != request.title }?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
-            // Raw input is the fallback: questions are asked below, and a derived view already says what the input does.
-            request.toolInput?.takeIf { request.questions.isEmpty() && derived == null && it !is JsonNull }?.let { input ->
-                FencedCode("json", remember(input) { PrettyInput.encodeToString(JsonElement.serializer(), input) }, skin)
-            }
-
-            for (question in request.questions) {
-                if (question.header.isNotBlank()) Text(question.header, style = MaterialTheme.typography.titleSmall)
-                Text(question.question)
-                val chosen = answers[question.id].orEmpty()
-                if (question.options.isNotEmpty()) {
-                    if (question.multiSelect) Text(stringResource(R.string.approval_choose_many),
-                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    // Closed options: the Mac rejects any other value, so there is no free-text field.
-                    for (option in question.options) {
-                        val on = option.label in chosen
-                        val pick = if (question.multiSelect) Modifier.toggleable(on, enabled = editable, role = Role.Checkbox) {
-                            answers[question.id] = if (it) chosen + option.label else chosen - option.label
-                        } else Modifier.selectable(on, enabled = editable, role = Role.RadioButton) {
-                            answers[question.id] = listOf(option.label)
-                        }
-                        Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).then(pick).padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            if (question.multiSelect) Checkbox(on, null, enabled = editable) else RadioButton(on, null, enabled = editable)
-                            Column(Modifier.padding(start = 10.dp).weight(1f)) {
-                                Text(option.label)
-                                option.description?.let {
-                                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
+            HorizontalDivider()
+            key(request.approvalId, request.revision) {
+                Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Claude sends only a tool name and its JSON input. The command or edit inside is what is being approved.
+                    val derived = remember(request.toolName, request.toolInput) { ToolCallRules.approvalView(request.toolName, request.toolInput) }
+                    Text(request.title, style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
+                    (request.description ?: derived?.note)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    (request.cwd ?: workspace)?.let {
+                        Text(stringResource(R.string.workspace), style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        CodeBlock(it)
+                    }
+                    (request.command ?: derived?.command)?.let { ProposedCommandCard(it, skin) }
+                    (request.diff ?: derived?.diff)?.let { diff ->
+                        Surface(shape = skin?.cardShape ?: MaterialTheme.shapes.medium, color = skin?.card ?: MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, skin?.cardBorder ?: MaterialTheme.colorScheme.outlineVariant)) {
+                            Box(Modifier.padding(12.dp)) { DiffView(diff) }
                         }
                     }
-                } else {
-                    OutlinedTextField(chosen.firstOrNull().orEmpty(), { answers[question.id] = listOf(it) }, Modifier.fillMaxWidth(),
-                        readOnly = !editable, label = { Text(stringResource(R.string.approval_answer)) },
-                        colors = if (skin == null) OutlinedTextFieldDefaults.colors() else OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = skin.accent, focusedLabelColor = skin.accentInk, cursorColor = skin.accent),
-                        visualTransformation = if (question.isSecret) PasswordVisualTransformation() else VisualTransformation.None,
-                        keyboardOptions = KeyboardOptions(keyboardType = if (question.isSecret) KeyboardType.Password else KeyboardType.Text))
+                    request.toolName?.takeIf { it != request.title }?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
+                    // Raw input is the fallback: questions are asked below, and a derived view already says what the input does.
+                    request.toolInput?.takeIf { request.questions.isEmpty() && derived == null && it !is JsonNull }?.let { input ->
+                        FencedCode("json", remember(input) { PrettyInput.encodeToString(JsonElement.serializer(), input) }, skin)
+                    }
+
+                    for (question in request.questions) {
+                        if (question.header.isNotBlank()) Text(question.header, style = MaterialTheme.typography.titleSmall)
+                        Text(question.question)
+                        val chosen = answers[question.id].orEmpty()
+                        if (question.options.isNotEmpty()) {
+                            if (question.multiSelect) Text(stringResource(R.string.approval_choose_many),
+                                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            // Closed options: the Mac rejects any other value, so there is no free-text field.
+                            for (option in question.options) {
+                                val on = option.label in chosen
+                                val pick = if (question.multiSelect) Modifier.toggleable(on, enabled = editable, role = Role.Checkbox) {
+                                    answers[question.id] = if (it) chosen + option.label else chosen - option.label
+                                } else Modifier.selectable(on, enabled = editable, role = Role.RadioButton) {
+                                    answers[question.id] = listOf(option.label)
+                                }
+                                Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).then(pick).padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    if (question.multiSelect) Checkbox(on, null, enabled = editable) else RadioButton(on, null, enabled = editable)
+                                    Column(Modifier.padding(start = 10.dp).weight(1f)) {
+                                        Text(option.label)
+                                        option.description?.let {
+                                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            OutlinedTextField(chosen.firstOrNull().orEmpty(), { answers[question.id] = listOf(it) }, Modifier.fillMaxWidth(),
+                                readOnly = !editable, label = { Text(stringResource(R.string.approval_answer)) },
+                                colors = if (skin == null) OutlinedTextFieldDefaults.colors() else OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = skin.accent, focusedLabelColor = skin.accentInk, cursorColor = skin.accent),
+                                visualTransformation = if (question.isSecret) PasswordVisualTransformation() else VisualTransformation.None,
+                                keyboardOptions = KeyboardOptions(keyboardType = if (question.isSecret) KeyboardType.Password else KeyboardType.Text))
+                        }
+                    }
+                    if (allowApprovals && request.isExitPlan && "decline" in offered) {
+                        OutlinedTextField(feedback, { feedbackByRequestId[request.approvalId] = it },
+                            Modifier.fillMaxWidth(), enabled = editable, maxLines = 4, placeholder = { Text(stringResource(R.string.plan_feedback_hint)) })
+                    }
+                    if (allowApprovals) for (option in request.options.filter { it.id !in standardDecisions }) {
+                        OutlinedButton(onClick = { resolve(option.id) }, enabled = enabled && answered,
+                            modifier = Modifier.fillMaxWidth(), shape = buttonShape) { Text(option.label) }
+                    }
                 }
             }
-
             HorizontalDivider(Modifier.padding(vertical = 2.dp))
             if (!allowApprovals) {
                 Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
@@ -180,10 +215,6 @@ internal fun ApprovalBottomSheet(
                     }
                 }
             } else {
-                if (request.isExitPlan && "decline" in offered) {
-                    OutlinedTextField(feedback, { feedback = it }, Modifier.fillMaxWidth(), enabled = editable, maxLines = 4,
-                        placeholder = { Text(stringResource(R.string.plan_feedback_hint)) })
-                }
                 // Emphasis and colour come from the decision id alone. The Mac's style hint is
                 // ignored so a mislabelled option can never make the risky choice look safe.
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -195,23 +226,22 @@ internal fun ApprovalBottomSheet(
                     }
                     if ("accept" in offered) Button(onClick = { resolve("accept") }, enabled = enabled && answered,
                         modifier = Modifier.weight(1f).heightIn(min = 52.dp), shape = buttonShape) {
-                        Text(stringResource(if (request.questions.isEmpty()) R.string.allow else R.string.submit_answer))
+                        Text(stringResource(if (request.questions.isEmpty()) R.string.allow_once else R.string.submit_answer))
                     }
                 }
-                if ("accept_session" in offered) FilledTonalButton(onClick = { resolve("accept_session") }, enabled = enabled && answered,
-                    modifier = Modifier.fillMaxWidth(), shape = buttonShape) { Text(stringResource(R.string.allow_session)) }
-                // Decisions this build has no layout for still need a way to be chosen.
-                for (option in request.options.filter { it.id !in standardDecisions }) {
-                    OutlinedButton(onClick = { resolve(option.id) }, enabled = enabled && answered, modifier = Modifier.fillMaxWidth(),
-                        shape = buttonShape, colors = ButtonDefaults.outlinedButtonColors(contentColor = skin?.ink ?: MaterialTheme.colorScheme.primary)) {
-                        Text(option.label)
+                if ("accept_session" in offered || "cancel" in offered) {
+                    HorizontalDivider(Modifier.padding(top = 6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if ("accept_session" in offered) TextButton(onClick = { resolve("accept_session") },
+                            enabled = enabled && answered, modifier = Modifier.weight(1f), shape = buttonShape,
+                            contentPadding = PaddingValues(horizontal = 4.dp)) { Text(stringResource(R.string.allow_session)) }
+                        // Cancel stops the agent's turn. Dismissing the sheet does not.
+                        if ("cancel" in offered) TextButton(onClick = { resolve("cancel") }, enabled = enabled,
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                            Text(stringResource(R.string.stop_turn))
+                        }
                     }
-                }
-                // "Cancel" on a sheet reads as "close", but this decision stops the agent's turn.
-                if ("cancel" in offered) TextButton(onClick = { resolve("cancel") }, enabled = enabled,
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
-                    Text(stringResource(R.string.stop_turn))
                 }
             }
         }
@@ -224,11 +254,25 @@ internal fun ApprovalBottomSheet(
 internal fun DiffBottomSheet(diffs: List<Pair<String?, String>>, skin: ProviderChatSkin? = null, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = skin?.sheet ?: BottomSheetDefaults.ContainerColor, contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(stringResource(R.string.diff_sheet_title), style = MaterialTheme.typography.titleLarge, fontFamily = skin?.titleFont)
-            if (diffs.isEmpty()) Text(stringResource(R.string.diff_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            for ((title, diff) in diffs) DiffView(diff, title)
+        val files = remember(diffs) { diffs.flatMap { (title, patch) -> DiffRules.files(patch, title) } }
+        var selected by remember(files) { mutableIntStateOf(0) }
+        var wrap by remember { mutableStateOf(true) }
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.diff_sheet_title), Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge, fontFamily = skin?.titleFont)
+                WrapToggle(wrap) { wrap = !wrap }
+            }
+            if (files.isEmpty()) Text(stringResource(R.string.diff_empty), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else {
+                DiffFileChips(files, selected) { selected = it }
+                val (title, patch) = files[selected]
+                key(selected) {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                        DiffView(patch, title, wrapOverride = wrap)
+                    }
+                }
+            }
         }
     }
 }

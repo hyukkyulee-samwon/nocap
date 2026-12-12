@@ -24,19 +24,17 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.automirrored.filled.VolumeOff
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Inbox
-import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
@@ -68,6 +66,7 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import java.time.OffsetDateTime
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 
@@ -236,6 +235,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     var preferences by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var confirmUnpair by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var showDiff by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
+    var switcher by remember(thread?.threadId, preview?.rowKey, studio.linkVersion) { mutableStateOf(false) }
+    val relaySource = when {
+        thread != null -> RemoteRelayPreviewReq(sourceThreadId = thread.threadId, sourceProvider = thread.provider)
+        preview != null && previewProvider != null -> RemoteRelayPreviewReq(sourceProvider = previewProvider, sourceSessionId = preview.id)
+        else -> null
+    }
+    val relay = studio.relay?.takeIf { it.source == relaySource }
+    val openRelay = { if (relaySource != null) studio.previewRelayHandoff(relaySource) }
     val review = studio.review?.takeIf { it.threadId == thread?.threadId }
     // Held here, above the screen switch, so the inbox is as it was left on the way back.
     val home = rememberSaveable(saver = HomeState.Saver) { HomeState() }
@@ -255,7 +262,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val approvals = snapshot?.pendingApprovals.orEmpty()
     var showApprovals by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
     var lastAutoShownApprovalId by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf<String?>(null) }
-    val chatOpen = !session.homeVisible && preview == null
+    val chatOpen = !session.homeVisible && preview == null && !switcher && relay == null
     LaunchedEffect(thread?.threadId, approvals.firstOrNull()?.approvalId, chatOpen, effectiveAllowApprovals) {
         val headId = approvals.firstOrNull()?.approvalId
         if (approvals.isEmpty()) {
@@ -282,6 +289,16 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     // Codex reports one diff per turn. Claude and Antigravity report edits as items (Claude as
     // Edit/Write tool calls), so the latest turn's items stand in when there is no turn diff.
     val items = if (preview != null) previewTranscript?.items.orEmpty() else displaySnapshot?.items.orEmpty()
+    val rejected = state.lastCommandAck?.takeUnless { it.ok }
+    val turnError = thread?.let { current ->
+        current.lastError ?: studio.commandFor("composer:${current.threadId}")?.ack?.takeUnless { it.ok }?.error
+            ?: rejected?.takeIf { it.threadId == current.threadId }?.error
+            ?: state.lastError?.takeIf { current.status == "error" }
+    }
+    val quotaFailure = remember(items, turnError, snapshot?.rateLimit, thread?.status) {
+        RateLimitRules.failedTurn(items, turnError) ||
+            (thread?.status == "error" && snapshot?.rateLimit?.status in setOf("rejected", "blocked"))
+    }
     val changes = remember(items) { items.filter(ChangeRules::isChange) }
     val diffs = remember(snapshot?.latestDiff, changes) {
         val turnDiff = snapshot?.latestDiff?.takeIf { it.isNotBlank() }
@@ -291,7 +308,6 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val workspaces = remember(state.recentCwds, state.threads, state.recentSessions) {
         WorkspaceRules.merge(state.recentCwds, state.threads, state.recentSessions)
     }
-    val rejected = state.lastCommandAck?.takeUnless { it.ok }
     val problem = (session.error ?: state.lastError ?: rejected?.let { it.error ?: stringResource(R.string.command_declined) }
         ?: thread?.lastError)?.takeUnless { it == studio.dismissedProblem }
     val needsRepair = DrawerRules.needsRepair(state.connection)
@@ -312,7 +328,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         } else MaterialTheme(colorScheme = chatColors) {
             val voice = key(thread?.threadId, preview?.rowKey) { rememberVoiceController() }
             val replies = remember(voice, thread?.epoch) { VoiceReplyTracker() }
-            val voicePaused = sideSheetVisible || approvalSheetVisible
+            val lastSyncedAt = studio.lastSyncedAt
+            val now = runtimeClock(state.connection, lastSyncedAt)
+            val live = RuntimeRules.status(state.connection, lastSyncedAt, now, false, false) == RuntimeStatus.Idle
+            val voicePaused = sideSheetVisible || approvalSheetVisible || switcher || relay != null || showDiff
             if (thread != null) ThreadVoiceReplies(thread, snapshot, voice, replies, voicePaused)
             LaunchedEffect(voice, voicePaused) {
                 if (voicePaused) {
@@ -345,19 +364,6 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     }
                                 },
                                 actions = {
-                                    if (thread != null) {
-                                        val label = stringResource(if (voice.autoSpeak) R.string.voice_mode_disable else R.string.voice_mode_enable)
-                                        VoiceTooltip(label) {
-                                            IconToggleButton(checked = voice.autoSpeak, onCheckedChange = voice::changeVoiceMode) {
-                                                Icon(if (voice.autoSpeak) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                                                    label, tint = if (voice.autoSpeak) skin.accent else skin.inkMuted)
-                                            }
-                                        }
-                                    }
-                                    if (thread != null && effectiveAllowWrite) IconButton(
-                                        onClick = { studio.openSideChat(thread) }, enabled = canWrite && capability?.available == true) {
-                                        Icon(Icons.Outlined.Forum, sideChatTitle(thread.provider))
-                                    }
                                     // Read-only pairings are explained where the composer would be; this one still needs saying.
                                     if (!effectiveAllowWrite && effectiveAllowApprovals) Pill(stringResource(R.string.approvals_only), amber())
                                     if (thread != null && approvals.isNotEmpty()) {
@@ -379,7 +385,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(changedLines.toString()) }
                                     }
-                                    Spacer(Modifier.width(8.dp))
+                                    ChatActions(thread, capability, effectiveAllowWrite, canWrite, voice, studio, openRelay)
                                 },
                                 expandedHeight = 56.dp, windowInsets = WindowInsets(0, 0, 0, 0),
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = skin.topBar, scrolledContainerColor = skin.topBar,
@@ -391,19 +397,19 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 val lastUpdated = remember(thread.updatedAt, syncedMac?.updatedAt, matchingMacSession?.updatedAt) {
                                     listOfNotNull(thread.updatedAt, syncedMac?.updatedAt, matchingMacSession?.updatedAt).maxByOrNull(GroupingText::millis)
                                 }
-                                ChatRuntimeBanner(skin, thread = thread, items = items, pendingApproval = approvals.isNotEmpty(),
+                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, thread = thread, items = items, pendingApproval = approvals.isNotEmpty(),
                                     macLive = externalMacWorking, activity = externalMacActivity, usage = snapshot?.tokenUsage,
                                     cwd = thread.cwd, lastUpdated = lastUpdated)
                             } else if (preview != null) {
                                 val transcript = previewTranscript
-                                ChatRuntimeBanner(skin, items = transcript?.items.orEmpty(), macLive = resolveMacLiveness(preview, transcript),
+                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, items = transcript?.items.orEmpty(), macLive = resolveMacLiveness(preview, transcript),
                                     activity = resolveMacActivity(preview, transcript), cwd = transcript?.cwd ?: preview.cwd,
                                     lastUpdated = transcript?.updatedAt ?: preview.updatedAt)
                             }
                         }
                     }) { bars ->
                     Column(Modifier.fillMaxSize().padding(bars)) {
-                        if (!online) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (!online && status !in setOf("connecting", "reconnecting")) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             ConnectionPill(state.connection)
                             Spacer(Modifier.weight(1f))
                             // A button fill is not always readable as bare text, so these take the skin's text accent.
@@ -438,15 +444,17 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         if (preview != null && previewProvider != null) {
                             key(preview.rowKey) {
                                 SessionPreview(preview, previewProvider, previewTranscript, session.previewError.takeIf { previewTranscript == null }, skin,
-                                    effectiveAllowWrite, canWrite, onRetry = { studio.openSessionPreview(preview) },
+                                    effectiveAllowWrite, canWrite, live, onRetry = { studio.openSessionPreview(preview) },
                                     onResumeInCli = { studio.resumeInCli(it) })
                             }
+                            SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }
                         } else if (thread != null) {
                             key(thread.threadId) {
                                 ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
-                                    externalActivity = externalMacActivity, showWorkingFooter = false)
+                                    externalActivity = externalMacActivity, showWorkingFooter = false, live = live)
                             }
                             UnavailableBanner(capability)
+                            SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }
                             val liveSettings = capability?.supportsLiveSettings == true
                             drafts.SaveableStateProvider(thread.threadId) {
                                 val draft = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
@@ -490,7 +498,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         }
                                     })
                                 if (side != null && !side.returning) {
-                                    SideChatBottomSheet(side, state, studio, skin, canWrite) { reply ->
+                                    SideChatBottomSheet(side, state, studio, skin, canWrite, lastSyncedAt, now, live) { reply ->
                                         val old = draft.value
                                         val start = old.selection.min
                                         val prefix = if (start == old.text.length && old.text.lastOrNull()?.isWhitespace() == false) "\n" else ""
@@ -506,14 +514,16 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 }
 
                 // Sheets opened from a chat belong to it, so they wear its skin too.
+                if (switcher) SessionSwitcher(state, session, studio, skin) { switcher = false }
+                if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff, studio::executeRelayHandoff)
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 if (showApproval) {
-                    key(review, studio.linkVersion) {
+                    key(thread?.threadId, review, studio.linkVersion) {
                         ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
                             showApprovals = false
                             studio.closeApproval()
                         }, submitted = submittedApproval, ack = approvalAck, skin = skin, initialApprovalId = review?.approvalId,
-                            onResolve = studio::resolveApproval)
+                            workspace = thread?.cwd, onResolve = studio::resolveApproval)
                     }
                 }
             }
@@ -577,12 +587,149 @@ internal fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): 
     return this
 }
 
+private val VoiceController.voiceSpeakReplies get() = autoSpeak
+
+@Composable
+private fun ChatActions(
+    thread: HarnessThreadSummary?, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
+    voice: VoiceController, studio: NocapViewModel, onRelay: () -> Unit,
+) {
+    if (thread == null && !allowWrite) return
+    var expanded by remember(thread?.threadId) { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(Icons.Default.MoreVert, stringResource(R.string.chat_actions))
+        }
+        DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+            if (allowWrite) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.relay_title)) }, enabled = canWrite,
+                    onClick = { expanded = false; onRelay() })
+                if (thread != null) DropdownMenuItem(text = { Text(sideChatTitle(thread.provider)) },
+                    enabled = canWrite && capability?.available == true,
+                    onClick = { expanded = false; studio.openSideChat(thread) })
+            }
+            if (thread != null) {
+                if (allowWrite) HorizontalDivider()
+                DropdownMenuItem(text = { Text(stringResource(R.string.voice_read_aloud)) },
+                    trailingIcon = { Switch(voice.voiceSpeakReplies, onCheckedChange = null) },
+                    onClick = { voice.changeVoiceMode(!voice.voiceSpeakReplies) })
+                if (allowWrite) DropdownMenuItem(text = { Text(stringResource(R.string.voice_auto_send)) },
+                    trailingIcon = { Switch(studio.voiceAutoSend, onCheckedChange = null, enabled = !voice.inputActive) },
+                    enabled = !voice.inputActive, onClick = { studio.changeVoiceAutoSend(!studio.voiceAutoSend) })
+            }
+        }
+    }
+}
+
+private class SessionGroups(state: MobileUiState, unread: Set<String>, query: String) {
+    private val threads = state.threads.distinctBy { it.threadId }
+    val twins = InboxRules.macActiveThreads(threads, state.recentSessions)
+    val live = InboxRules.partition(threads, unread, query, macActiveThreadIds = twins.keys)
+    private val needle = GroupingText.fold(query)
+    private val archived = state.recentSessions.distinctBy { it.rowKey }.filter {
+        it.providerKind != null && threads.liveThreadFor(it) == null &&
+            GroupingText.matches(needle, it.title, it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity)
+    }
+    val active = archived.filter { it.isActive }
+    val recent = archived.filterNot { it.isActive }
+}
+
+@Composable
+private fun SessionBar(
+    state: MobileUiState, session: SessionUi, quotaFailure: Boolean, canWrite: Boolean,
+    onRelay: () -> Unit, onSwitch: () -> Unit,
+) {
+    val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds) {
+        SessionGroups(state, session.unreadDoneIds, "")
+    }
+    val pending = groups.live.needsYou.size
+    val working = groups.live.working.size + groups.active.size
+    val offerRelay = quotaFailure && session.effectiveAllowWrite(state)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Surface(onClick = onSwitch, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Outlined.Inbox, if (offerRelay) stringResource(R.string.sessions) else null, Modifier.size(16.dp))
+                if (!offerRelay) Text(stringResource(R.string.sessions), style = MaterialTheme.typography.labelMedium)
+                if (pending > 0) StatusPill(pending.toString(), AgentInboxStatus.NeedsYou, isSystemInDarkTheme(), pulse = false)
+                if (working > 0 && state.connection.status == "connected") StatusPill(
+                    if (offerRelay) working.toString() else stringResource(R.string.status_working_count, working),
+                    AgentInboxStatus.Working, isSystemInDarkTheme(), pulse = false)
+                Icon(Icons.Default.ExpandMore, null, Modifier.size(16.dp))
+            }
+        }
+        if (offerRelay) {
+            FilledTonalButton(onClick = onRelay, enabled = canWrite, shape = CircleShape,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+                Text(stringResource(R.string.relay_title), style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionSwitcher(
+    state: MobileUiState, session: SessionUi, studio: NocapViewModel, skin: ProviderChatSkin, onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds, query) {
+        SessionGroups(state, session.unreadDoneIds, query)
+    }
+    val live = groups.live
+    val allowWrite = session.effectiveAllowWrite(state)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = skin.sheet, contentColor = skin.ink) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
+            Text(stringResource(R.string.sessions), style = MaterialTheme.typography.titleLarge, fontFamily = skin.titleFont)
+            Spacer(Modifier.height(10.dp))
+            SearchField(query) { query = it }
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
+                if (live.isEmpty && groups.active.isEmpty() && groups.recent.isEmpty()) {
+                    item { Text(stringResource(R.string.session_no_results), Modifier.padding(16.dp)) }
+                }
+                for ((status, title, rows) in listOf(
+                    Triple(AgentInboxStatus.NeedsYou, R.string.needs_approval, live.needsYou),
+                    Triple(AgentInboxStatus.Working, R.string.inbox_working, live.working),
+                    Triple(AgentInboxStatus.Idle, R.string.sessions_recent, live.doneUnread + live.idleLive),
+                )) {
+                    val archived = when (status) {
+                        AgentInboxStatus.Working -> groups.active
+                        AgentInboxStatus.Idle -> groups.recent
+                        else -> emptyList()
+                    }
+                    if (rows.isEmpty() && archived.isEmpty()) continue
+                    item(key = "heading:$status") { SectionHeader(title, rows.size + archived.size, status, skin.dark) }
+                    items(rows, key = { "thread:" + it.threadId }) { row ->
+                        ChatRow(row.provider, row.title, projectName(row.cwd), row.updatedAt, status = status,
+                            macTwin = groups.twins[row.threadId], tape = studio.tapeFor(row), openIdle = true,
+                            trailing = if (state.selectedThreadId == row.threadId && session.previewSource == null) ({
+                                Pill(stringResource(R.string.selected), skin.accentInk)
+                            }) else null) {
+                            onDismiss()
+                            if (status == AgentInboxStatus.NeedsYou) studio.reviewThread(row.threadId) else studio.selectThread(row.threadId)
+                        }
+                    }
+                    items(archived, key = { "session:" + it.rowKey }) { row ->
+                        RecentChatRow(row, studio, studio.createAck?.takeUnless { it.ok }, allowWrite) {
+                            onDismiss()
+                            if (allowWrite && state.connection.status == "connected") studio.resumeSession(row)
+                            else studio.openSessionPreview(row)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ThreadVoiceReplies(
     thread: HarnessThreadSummary, snapshot: ThreadSnapshot?, voice: VoiceController, tracker: VoiceReplyTracker, paused: Boolean,
 ) {
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
-    val enabled = voice.autoSpeak && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    val enabled = voice.voiceSpeakReplies && lifecycleState.isAtLeast(Lifecycle.State.STARTED)
     val defer = paused || voice.inputActive
     LaunchedEffect(tracker, thread.status, thread.activeTurnId, snapshot?.items, enabled, defer) {
         val reply = tracker.update(thread.status, thread.activeTurnId, snapshot?.items, enabled, paused = defer)
@@ -659,7 +806,7 @@ private fun HomeScreen(
         ChatRow(row.provider, row.title, if (group == null) projectName(row.cwd) else null, row.updatedAt, modifier,
             worktree = InboxRules.worktreeBadge(row.cwd), openIdle = true,
             status = if (group == null) AgentInboxStatus.Idle else InboxRules.statusOf(row, unread, group.macActiveByThreadId.keys),
-            macTwin = macTwin, macLive = row.status == "idle" && macTwin != null,
+            macTwin = macTwin, tape = studio.tapeFor(row), macLive = row.status == "idle" && macTwin != null,
             trailing = if (allowWrite) ({ CloseAction(studio.closingThread == row.threadId, canWrite) { closeLive(row) } }) else null,
             onOpen = { studio.selectThread(row.threadId) })
     }
@@ -723,12 +870,12 @@ private fun HomeScreen(
                         if (count == 0) continue
                         item(key = "header:$status") { SectionHeader(title, count, status, dark) }
                         items(rows, key = { "live:" + it.threadId }) { row ->
-                            AgentCard(row, status, dark, Modifier.padding(bottom = 8.dp).animateItem(), macTwin = macActiveAll[row.threadId],
+                            AgentCard(row, status, dark, studio.tapeFor(row), Modifier.padding(bottom = 8.dp).animateItem(), macTwin = macActiveAll[row.threadId],
                                 onOpen = { studio.selectThread(row.threadId) }, onApprove = { onApprove(row.threadId) })
                         }
                         if (status == AgentInboxStatus.Working) {
                             items(activeRecents, key = { "recent:" + it.rowKey }) { row ->
-                                MacWorkingSessionCard(row, enabled = !allowWrite || !studio.commandPending,
+                                MacWorkingSessionCard(row, studio.tapeFor(row), enabled = !allowWrite || !studio.commandPending,
                                     modifier = Modifier.padding(bottom = 8.dp).animateItem()) { openRecent(row) }
                             }
                         }
@@ -947,7 +1094,7 @@ private fun SectionHeader(@StringRes title: Int, count: Int, status: AgentInboxS
 /** A live thread that wants a look: waiting on an approval, running, or just finished. */
 @Composable
 private fun AgentCard(
-    thread: HarnessThreadSummary, status: AgentInboxStatus, dark: Boolean, modifier: Modifier = Modifier,
+    thread: HarnessThreadSummary, status: AgentInboxStatus, dark: Boolean, tape: List<TapeStep>, modifier: Modifier = Modifier,
     macTwin: RemoteRecentSession?, onOpen: () -> Unit, onApprove: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -980,6 +1127,7 @@ private fun AgentCard(
                     Text(macTwin?.liveActivity.orEmpty(), style = MaterialTheme.typography.labelSmall, color = StatusColors.ink(status, dark),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                PunchedTape(tape, urgent, macTwin?.liveActivity)
                 InboxRules.worktreeBadge(thread.cwd)?.let { WorktreeBadge(it) }
             }
             // One tap opens the chat with its approval sheet already up.
@@ -1005,9 +1153,9 @@ private fun WorktreeBadge(slug: String) {
 internal val ColorScheme.recentChatPreviewColor get() = onSurfaceVariant
 
 @Composable
-private fun MacWorkingSessionCard(row: RemoteRecentSession, enabled: Boolean, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+private fun MacWorkingSessionCard(row: RemoteRecentSession, tape: List<TapeStep>, enabled: Boolean, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     ChatRow(row.providerKind, row.title, DrawerRules.projectLabel(row), row.updatedAt, modifier,
-        status = AgentInboxStatus.Working, macLive = true, liveStep = row.liveActivity,
+        status = AgentInboxStatus.Working, macLive = true, liveStep = row.liveActivity, tape = tape,
         enabled = row.providerKind != null && enabled, onOpen = onOpen)
 }
 
@@ -1017,7 +1165,7 @@ private fun ChatRow(
     provider: Provider?, title: String, project: String?, time: String?, modifier: Modifier = Modifier, snippet: String? = null,
     desktopOnly: Boolean = false, worktree: String? = null, status: AgentInboxStatus = AgentInboxStatus.Idle,
     macTwin: RemoteRecentSession? = null, macLive: Boolean = false, liveStep: String? = macTwin?.liveActivity,
-    openIdle: Boolean = false, archivedIdle: Boolean = false, enabled: Boolean = true,
+    tape: List<TapeStep> = emptyList(), openIdle: Boolean = false, archivedIdle: Boolean = false, enabled: Boolean = true,
     opening: Boolean = false, problem: String? = null, trailing: (@Composable () -> Unit)? = null, onOpen: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1057,6 +1205,7 @@ private fun ChatRow(
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (worktree != null) WorktreeBadge(worktree)
                 }
+                PunchedTape(tape, status == AgentInboxStatus.NeedsYou, liveStep)
                 if (active && !liveStep.isNullOrBlank()) {
                     Text(liveStep, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold,
                         color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1088,7 +1237,7 @@ private fun RecentChatRow(
         snippet = remember(row.preview) { row.preview?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() },
         desktopOnly = !row.cliResumable, worktree = InboxRules.worktreeBadge(row.cwd),
         status = if (row.isActive) AgentInboxStatus.Working else AgentInboxStatus.Idle,
-        macLive = row.isActive, liveStep = row.liveActivity, archivedIdle = !row.isActive,
+        macLive = row.isActive, liveStep = row.liveActivity, tape = studio.tapeFor(row), archivedIdle = !row.isActive,
         enabled = row.providerKind != null && (!allowWrite || !row.cliResumable || !studio.commandPending), opening = target && studio.opening,
         problem = refused?.takeIf { target }?.let { it.error ?: stringResource(R.string.command_declined) }, onOpen = onOpen)
 }
@@ -1240,7 +1389,7 @@ private fun OpeningBar() {
 @Composable
 private fun ColumnScope.SessionPreview(
     source: RemoteRecentSession, provider: Provider, transcript: RemoteSessionTranscript?, error: String?, skin: ProviderChatSkin,
-    allowWrite: Boolean, canWrite: Boolean, onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
+    allowWrite: Boolean, canWrite: Boolean, live: Boolean, onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
 ) {
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
     val previewWorking = resolveMacLiveness(source, transcript)
@@ -1267,7 +1416,7 @@ private fun ColumnScope.SessionPreview(
     when {
         snapshot != null || (transcript == null && error == null) -> {
             ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking,
-                externalActivity = previewActivity, showWorkingFooter = false)
+                externalActivity = previewActivity, showWorkingFooter = false, live = live)
         }
         else -> Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
@@ -1295,33 +1444,51 @@ private fun Notice(text: String, color: Color) {
     }
 }
 
-// The side-chat sheet shares the thread banner.
 @Composable
-internal fun ThreadStatusLine(thread: HarnessThreadSummary, skin: ProviderChatSkin, usage: TurnTokenUsage?) {
-    ChatRuntimeBanner(skin, thread = thread, usage = usage, cwd = thread.cwd, lastUpdated = thread.updatedAt)
+private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): Long {
+    val now by produceState(System.currentTimeMillis(), connection, lastSyncedAt) {
+        while (true) {
+            value = System.currentTimeMillis()
+            if (connection.status !in setOf("connected", "reconnecting")) break
+            delay(if (connection.status == "reconnecting") 1_000L else 15_000L)
+        }
+    }
+    return now
 }
 
 @Composable
-private fun ChatRuntimeBanner(
-    skin: ProviderChatSkin, cwd: String?, lastUpdated: String?, thread: HarnessThreadSummary? = null,
+internal fun ChatRuntimeBanner(
+    skin: ProviderChatSkin, connection: ConnectionStatus, lastSyncedAt: Long?, now: Long,
+    cwd: String?, lastUpdated: String?, thread: HarnessThreadSummary? = null,
     items: List<ChatItem> = emptyList(), pendingApproval: Boolean = false, macLive: Boolean = false,
     activity: String? = null, usage: TurnTokenUsage? = null,
 ) {
     val status = thread?.let { InboxRules.statusOf(it, emptySet()) }
     val needsApproval = pendingApproval || status == AgentInboxStatus.NeedsYou
-    val working = !needsApproval && (status == AgentInboxStatus.Working || isRunningStatus(thread?.status) || macLive)
-    val bannerStatus = when {
-        needsApproval -> AgentInboxStatus.NeedsYou
-        working -> AgentInboxStatus.Working
+    val runtime = RuntimeRules.status(connection, lastSyncedAt, now, needsApproval,
+        status == AgentInboxStatus.Working || isRunningStatus(thread?.status) || macLive)
+    val working = runtime == RuntimeStatus.Working
+    val bannerStatus = when (runtime) {
+        RuntimeStatus.NeedsApproval -> AgentInboxStatus.NeedsYou
+        RuntimeStatus.Working -> AgentInboxStatus.Working
         else -> AgentInboxStatus.Idle
     }
     val tone = StatusColors.ink(bannerStatus, skin.dark)
-    val label = when {
-        needsApproval -> R.string.chat_banner_needs_approval
-        macLive -> R.string.chat_banner_working_mac
-        thread?.status == "stopping" -> R.string.chat_banner_stopping
-        working -> R.string.chat_banner_working
-        else -> R.string.chat_banner_idle
+    val retryStarted = remember(connection) { System.currentTimeMillis() }
+    val label = when (runtime) {
+        RuntimeStatus.Offline -> stringResource(R.string.banner_offline)
+        RuntimeStatus.Reconnecting -> {
+            val remaining = ((connection.retryInMs ?: 0uL).toLong() - (now - retryStarted).coerceAtLeast(0)).coerceAtLeast(0)
+            stringResource(R.string.banner_reconnecting, (remaining + 999) / 1000, (connection.attempt ?: 1u).toInt())
+        }
+        RuntimeStatus.Stale -> stringResource(R.string.banner_stale, (now - (lastSyncedAt ?: now)) / 60_000)
+        RuntimeStatus.NeedsApproval -> stringResource(R.string.chat_banner_needs_approval)
+        RuntimeStatus.Working -> stringResource(when {
+            macLive -> R.string.chat_banner_working_mac
+            thread?.status == "stopping" -> R.string.chat_banner_stopping
+            else -> R.string.chat_banner_working
+        })
+        RuntimeStatus.Idle -> stringResource(R.string.chat_banner_idle)
     }
     val activeTurnId = if (macLive) items.lastOrNull { it.turnId != null }?.turnId else thread?.activeTurnId
     val liveStep = remember(working, items, activeTurnId, activity) {
@@ -1330,15 +1497,17 @@ private fun ChatRuntimeBanner(
     Surface(Modifier.fillMaxWidth(), color = StatusColors.of(bannerStatus).copy(alpha = .10f), contentColor = tone) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PulseDot(if (bannerStatus == AgentInboxStatus.Idle) StatusColors.Done else StatusColors.of(bannerStatus), active = working)
-                Text(stringResource(label), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                if (runtime == RuntimeStatus.Idle || working) PulseDot(if (working) StatusColors.Working else StatusColors.Done, active = working)
+                Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold)
             }
             if (!liveStep.isNullOrBlank()) Text(liveStep, style = MaterialTheme.typography.bodySmall, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
-            if (bannerStatus == AgentInboxStatus.Idle) relativeTime(lastUpdated)?.let {
+            if (runtime == RuntimeStatus.Idle) relativeTime(lastUpdated)?.let {
                 Text(stringResource(R.string.chat_last_active, it), color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
             }
+            val steps = remember(items, activeTurnId) { TapeRules.steps(items, activeTurnId) }
+            PunchedTape(steps, needsApproval, activity.takeIf { working })
             RuntimeMetadata(usage, cwd, skin.inkMuted)
         }
     }
