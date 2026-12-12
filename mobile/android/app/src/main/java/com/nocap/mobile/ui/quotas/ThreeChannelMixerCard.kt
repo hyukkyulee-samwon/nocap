@@ -394,9 +394,9 @@ private fun VerticalChannelColumn(
                 showPinGutter = true,
             )
 
-            // 4. Always-visible 5H readout (explicit red when exhausted so full 7D never misleads!)
+            // 4. 5H readout (omit for weekly-only accounts while keeping baseline height aligned)
             val sessionLabel = when {
-                channel.weeklyOnly -> "5h ∞"
+                channel.weeklyOnly -> "\u00A0"
                 sessionExhausted -> "5h 0%"
                 channel.sessionIdle -> if (dense) tr("대기", "RDY") else tr("5h 대기", "5h RDY")
                 channel.sessionLeft == null -> "5h —"
@@ -562,29 +562,29 @@ internal fun SelectedChannelInspector(
                     detailColor = if (behindPace || ch.syncFailed) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.mutedInk,
                 )
 
-                val sessionExhausted = !ch.weeklyOnly && ch.sessionLeft != null && ch.sessionLeft <= 0.5 && !ch.sessionIdle
-                val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true) && !ch.weeklyOnly
-                val sessionVal = when {
-                    ch.weeklyOnly -> tr("제한 없음", "No cap")
-                    ch.sessionIdle -> tr("100% 대기", "100% RDY")
-                    sessionExhausted -> tr("0% 소진", "0% Exhausted")
-                    else -> pct(ch.sessionLeft)
+                if (!ch.weeklyOnly) {
+                    val sessionExhausted = ch.sessionLeft != null && ch.sessionLeft <= 0.5 && !ch.sessionIdle
+                    val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true)
+                    val sessionVal = when {
+                        ch.sessionIdle -> tr("100% 대기", "100% RDY")
+                        sessionExhausted -> tr("0% 소진", "0% Exhausted")
+                        else -> pct(ch.sessionLeft)
+                    }
+                    val sessionDetail = when {
+                        ch.sessionIdle -> if (canStart5h) tr("아직 미시작 · 5h 시작으로 타이머 개시", "Idle · Tap Start 5h to begin clock")
+                        else tr("5시간 타이머 미시작", "5h clock not started")
+                        else -> ch.session?.resetsAt?.let {
+                            humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")"
+                        } ?: tr("5시간 세션 한도", "5h rolling window")
+                    }
+                    InspectorMetricRow(
+                        tag = "5H",
+                        value = sessionVal,
+                        valueColor = if (sessionExhausted) dangerInk else tokens.ink,
+                        detail = sessionDetail,
+                        detailColor = if (sessionExhausted) dangerInk else tokens.mutedInk,
+                    )
                 }
-                val sessionDetail = when {
-                    ch.weeklyOnly -> tr("5시간 제한 없는 요금제", "Weekly-only plan")
-                    ch.sessionIdle -> if (canStart5h) tr("아직 미시작 · 5h 시작으로 타이머 개시", "Idle · Tap Start 5h to begin clock")
-                    else tr("5시간 타이머 미시작", "5h clock not started")
-                    else -> ch.session?.resetsAt?.let {
-                        humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")"
-                    } ?: tr("5시간 세션 한도", "5h rolling window")
-                }
-                InspectorMetricRow(
-                    tag = "5H",
-                    value = sessionVal,
-                    valueColor = if (sessionExhausted) dangerInk else tokens.ink,
-                    detail = sessionDetail,
-                    detailColor = if (sessionExhausted) dangerInk else tokens.mutedInk,
-                )
 
                 // Always reserve this 3rd line so switching between channels never jumps height!
                 val est = ch.account?.tokenEstimate

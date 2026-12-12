@@ -1321,18 +1321,19 @@ private fun AccountAccordionCard(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         TnumText("7D ${pct(weeklyLeft)}", style = type.labelMedium)
-                        Text(
-                            when {
-                                weeklyOnly -> "5H ∞"
-                                sessionExhausted -> tr("5H 소진", "5H 0%")
-                                sessionIdle -> tr("5H 대기", "5H RDY")
-                                else -> "5H ${pct(sessionLeft)}"
-                            },
-                            style = type.labelMedium.telemetry(),
-                            fontWeight = if (sessionExhausted) FontWeight.Bold else FontWeight.Medium,
-                            color = if (sessionExhausted) colors.error else tokens.mutedInk,
-                            maxLines = 1,
-                        )
+                        if (!weeklyOnly) {
+                            Text(
+                                when {
+                                    sessionExhausted -> tr("5H 소진", "5H 0%")
+                                    sessionIdle -> tr("5H 대기", "5H RDY")
+                                    else -> "5H ${pct(sessionLeft)}"
+                                },
+                                style = type.labelMedium.telemetry(),
+                                fontWeight = if (sessionExhausted) FontWeight.Bold else FontWeight.Medium,
+                                color = if (sessionExhausted) colors.error else tokens.mutedInk,
+                                maxLines = 1,
+                            )
+                        }
                         val nearestIso = nearestResetIso(weekly, session, weeklyOnly, sessionIdle, sessionLeft)
                         val cd = VerticalQuotaFormatting.compactCountdown(nearestIso, now)
                         if (cd.isNotBlank()) {

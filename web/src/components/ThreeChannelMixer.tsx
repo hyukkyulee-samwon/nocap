@@ -104,16 +104,15 @@ const keyStyle = 'inline-flex items-center justify-center gap-1 cursor-pointer r
 const key = 'te-key ' + keyStyle;
 const signalKey = 'te-key-signal ' + keyStyle;
 
-function WindowMeter({ label, meter, value, uncapped, provider, now, at, reserved, lang }: {
-  label: '5H' | '7D'; meter?: Meter; value: number | null; uncapped?: boolean; provider: ProviderKind;
+function WindowMeter({ label, meter, value, provider, now, at, reserved, lang }: {
+  label: '5H' | '7D'; meter?: Meter; value: number | null; provider: ProviderKind;
   now: number; at: number; reserved: number; lang: Lang;
 }) {
   const t = tr(lang);
   const reset = meter?.reset;
   const resetIn = reset != null ? reset - at : 0;
   const pin = meter && resetIn > 0 ? Math.min(100, resetIn / meter.duration * 100) : null;
-  const countdown = uncapped ? t('제한 없음', 'Uncapped')
-    : meter && recovered(meter, now, at) ? t('충전 예상', 'Refilled')
+  const countdown = meter && recovered(meter, now, at) ? t('충전 예상', 'Refilled')
     : reset != null && resetIn > 0 ? formatCountdown(new Date(reset).toISOString(), lang, at)
     : label === '5H' && value != null && value >= 99 ? t('대기', 'Idle') : '—';
   return (
@@ -210,8 +209,9 @@ function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId,
   const running = rows.filter(row => row.account.enabled && !row.closed && (row.quota.five.reset ?? 0) > at).length;
   const status = !rows.length ? t('미연결', 'Offline') : !focus.account.enabled ? t('비활성', 'Disabled')
     : focus.closed ? t('종료', 'Ended') : focus.eligible == null ? t('측정 중', 'Measuring') : focus.name;
+  const hide5h = Boolean(focus?.quota.weeklyOnly);
   return (
-    <article className="te-mixer-channel" data-provider={provider} data-next={next} data-expanded={expanded}>
+    <article className="te-mixer-channel flex flex-col" data-provider={provider} data-next={next} data-expanded={expanded}>
       <button type="button" className="block w-full cursor-pointer rounded-t-[6px] px-3 pt-3 pb-2.5 text-left"
         onClick={onExpand} aria-expanded={expanded} aria-controls={panelId}>
         <span className="flex items-center gap-1.5 font-mono-num text-xs font-bold tracking-wide">
@@ -238,9 +238,11 @@ function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId,
           <strong className="te-readout shrink-0 text-[28px]">{percent(focus?.eligible ?? null)}</strong>
         </span>
       </button>
-      <div className="te-well mx-2.5 space-y-2.5 px-2.5 pt-2 pb-3">
-        <WindowMeter label="5H" meter={focus?.quota.five} value={focus?.five ?? null} uncapped={focus?.quota.weeklyOnly}
-          provider={provider} now={now} at={at} reserved={reserved} lang={lang} />
+      <div className="te-well mx-2.5 flex flex-1 flex-col justify-center space-y-2.5 px-2.5 pt-2 pb-3" data-single={hide5h || undefined}>
+        {!hide5h && (
+          <WindowMeter label="5H" meter={focus?.quota.five} value={focus?.five ?? null}
+            provider={provider} now={now} at={at} reserved={reserved} lang={lang} />
+        )}
         <WindowMeter label="7D" meter={focus?.quota.week} value={focus?.week ?? null}
           provider={provider} now={now} at={at} reserved={reserved} lang={lang} />
       </div>
