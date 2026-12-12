@@ -1,13 +1,14 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal } from 'lucide-react';
-import { api } from './api';
+import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal } from 'lucide-react';
+import { api, type RelayPreviewRequest } from './api';
+import { CloseButton, isModalOpen, modalBody, modalHeader, ModalShell, useEscape } from './components/modalShared';
 import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, tr, type Lang } from './i18n';
 import { countryLabel, type PerkActionTarget } from './perksMeta';
 import type {
   AnalyticsRange, ApiCreditAccountSummary, ApiCreditBalanceSyncPayload, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings,
-  BillingSyncPayload, DashboardResponse, InstalledBrowser, MenuBarMode, NotificationHistoryItem, NotificationSettings, ProviderKind,
+  BillingSyncPayload, DashboardResponse, HarnessThreadSummary, ProtectedCapacityPolicy, InstalledBrowser, MenuBarMode, NotificationHistoryItem, NotificationSettings, ProviderKind,
   PublicAccount, SetupStatus, UpdateStatus, UsageAnalytics,
 } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
@@ -19,6 +20,7 @@ import { CommandPalette, HardwareLed, type CommandItem } from './components/Inst
 import type { SettingsTab } from './components/SetupGuideModal';
 
 const NewsPanel = lazy(() => import('./components/NewsPanel').then(m => ({ default: m.NewsPanel })));
+const RelayHandoffModal = lazy(() => import('./components/studio/RelayHandoffModal'));
 const RemotePairingModal = lazy(() => import('./components/studio/RemotePairingModal'));
 const SessionsView = lazy(() => import('./components/SessionsView'));
 const ApiStudioView = lazy(() => import('./components/ApiStudioView'));
@@ -85,7 +87,7 @@ function reuseIfUnchanged<T>(prev: T, next: T): T {
 }
 
 const DASH_KEYS = [
-  'summary', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
+  'summary', 'protected_capacity', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
   'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
 const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count'] as const;
@@ -155,6 +157,47 @@ function PaceMarkerPopover({ lang }: { lang: Lang }) {
   );
 }
 
+const alias = (index: number) => 'AGENT ' + String(index + 1).padStart(2, '0');
+
+// Project display-only data before passing it to dashboard panels, including tooltips.
+function demoDashboard(data: DashboardResponse): DashboardResponse {
+  const labels = new Map(data.accounts.map((a, i) => [a.id, alias(i)]));
+  return {
+    ...data,
+    accounts: data.accounts.map((a, i) => ({
+      ...a, label: alias(i), email: null, external_account_id: null, native_app_note: '', task_tags: [],
+      last_error: null, burn_reasons: [], preferred_browser: null,
+      windows: a.windows.map(w => ({ ...w, extra_note: null })),
+      billing: { ...a.billing, plan_name: a.token_estimate.tier_label }, plan: a.token_estimate.tier_label,
+      banked_resets: a.banked_resets.map((reset, index) => ({ ...reset, label: 'RESET ' + (index + 1) })),
+      api_credit_vault: a.api_credit_vault && { ...a.api_credit_vault, key_hint: null, last_error: null },
+    })),
+    recommendations: data.recommendations.map(r => ({
+      ...r, label: labels.get(r.account_id) ?? 'AGENT', email: null, native_app_note: '', task_tags: [],
+      headline: r.provider_name + ' · ' + r.tier_label, action_tip: '', policy_note: null, reasons: [],
+    })),
+    timeline: data.timeline.map(e => ({
+      ...e, account_label: labels.get(e.account_id ?? '') ?? '', title: e.kind.replaceAll('_', ' '), detail: '', policy_note: null,
+    })),
+    auto_redeem_status: data.auto_redeem_status && {
+      ...data.auto_redeem_status, next_account_label: null, next_credit_label: null, last_attempt_error: null, next_skip_reason: null,
+    },
+    protected_capacity: data.protected_capacity?.map(p => ({ ...p, note: null })),
+  };
+}
+
+function DemoNotice({ lang, onClose }: { lang: Lang; onClose: () => void }) {
+  const t = tr(lang);
+  useEscape(true, onClose);
+  return <ModalShell framed className="max-w-sm" label="Demo mode" onClose={onClose}>
+    <header className={modalHeader}>
+      <Presentation size={15}/><strong className="flex-1 font-mono text-xs">DEMO MODE</strong>
+      <CloseButton onClick={onClose} label={t('닫기', 'Close')}/>
+    </header>
+    <p className={modalBody + ' text-xs'}>{t('개인 정보가 포함된 화면입니다. 데모 모드를 끈 후 열어 주세요.', 'Turn off Demo mode to open this view. It contains private information.')}</p>
+  </ModalShell>;
+}
+
 interface ConfirmState { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
 
 export default function App() {
@@ -167,7 +210,12 @@ export default function App() {
 
   const [dark, setDark] = useState(() => localStorage.getItem('nocap-theme') === 'dark');
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en'));
-  const [privacy, setPrivacy] = useStoredState('nocap-privacy', s => s === '1', boolStr);
+  const [privacyMask, setPrivacy] = useStoredState('nocap-privacy', s => s === '1', boolStr);
+  const [presentationMode, setPresentationMode] = useStoredState('nocap-presentation', s => s === '1', boolStr);
+  const privacy = privacyMask || presentationMode;
+  const [previewOffsetMins, setPreviewOffsetMins] = useState(0);
+  const [relaySource, setRelaySource] = useState<RelayPreviewRequest | null>(null);
+  const [relayThreads, setRelayThreads] = useState<HarnessThreadSummary[]>([]);
   const [filter, setFilter] = useStoredState<'all' | ProviderKind>('nocap-quotas-filter', s => (s === 'codex' || s === 'claude' || s === 'antigravity' ? s : 'all'), idStr);
   const [groupByProvider, setGroupByProvider] = useStoredState('nocap-quotas-group', s => s === '1', boolStr);
   const [analyticsRange, setAnalyticsRange] = useState<AnalyticsRange>(() => {
@@ -177,6 +225,12 @@ export default function App() {
 
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
+  const displayData = useMemo(() => presentationMode && data ? demoDashboard(data) : data, [data, presentationMode]);
+  const displayAnalytics = useMemo(() => presentationMode && analytics ? {
+    ...analytics,
+    by_account: analytics.by_account?.map((a, i) => ({ ...a, label: alias(i), email: null })),
+    top_projects: analytics.top_projects.map((p, i) => ({ ...p, project: 'WORKSPACE ' + String(i + 1).padStart(2, '0') })),
+  } : analytics, [analytics, presentationMode]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -286,6 +340,55 @@ export default function App() {
       if (seq === refs.current.dashboardSeq) setLoading(false);
     }
   }, [lang]);
+
+  useEffect(() => {
+    if (view !== 'quotas') return;
+    let alive = true;
+    const refresh = () => {
+      if (document.hidden) return;
+      void api.getHarnessThreads().then(threads => { if (alive) setRelayThreads(threads); }).catch(() => {});
+    };
+    refresh();
+    const id = window.setInterval(refresh, 15000);
+    window.addEventListener('focus', refresh);
+    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', refresh); };
+  }, [view]);
+
+  const onOpenRelay = useCallback((source: RelayPreviewRequest) => setRelaySource(source), []);
+  const openAdvisorRelay = (source?: ProviderKind | RelayPreviewRequest) => {
+    if (typeof source === 'object' && (source.source_thread_id || source.source_session_id)) {
+      onOpenRelay(source);
+      return;
+    }
+    const provider = typeof source === 'string' ? source : source?.source_provider;
+    const candidates = relayThreads.filter(t => !provider || t.provider === provider);
+    const thread = candidates.find(t => t.status === 'error') ?? candidates.find(t => t.status === 'running') ?? candidates[0];
+    if (thread) onOpenRelay({ source_thread_id: thread.thread_id, source_provider: thread.provider,
+      target_provider: typeof source === 'object' ? source.target_provider : undefined });
+    else setView('sessions');
+  };
+  const protectedCapacity = useMemo(() => displayData?.protected_capacity ?? [], [displayData?.protected_capacity]);
+  const saveProtectedCapacity = useCallback(async (next: ProtectedCapacityPolicy[] | ProtectedCapacityPolicy) => {
+    if (presentationMode) return;
+    try {
+      const policies = Array.isArray(next) ? next : [...protectedCapacity.filter(p => p.provider !== next.provider), next];
+      const reply = await api.updateProtectedCapacity(policies);
+      if (!reply.ok) throw Error(t('보호 용량을 저장하지 못했습니다.', 'Could not save protected capacity.'));
+      setData(prev => prev && { ...prev, protected_capacity: reply.protected_capacity });
+      void loadDashboard();
+    } catch (e) {
+      showToast(safeErrorMessage(e, t('보호 용량을 저장하지 못했습니다.', 'Could not save protected capacity.')));
+    }
+  }, [lang, loadDashboard, presentationMode, protectedCapacity, safeErrorMessage, showToast]);
+  // Optional channel controls also work with the pre-bridge panel signatures.
+  const mixerExtras: Record<string, unknown> = {
+    previewOffsetMins, onClearPreview: () => setPreviewOffsetMins(0),
+    protectedCapacity, onUpdateProtectedCapacity: saveProtectedCapacity, presentationMode,
+    activeRunningCount: relayThreads.filter(t => t.status === 'running' || t.status === 'stopping').length,
+    pendingApprovalsCount: relayThreads.reduce((n, t) => n + t.pending_approval_count, 0),
+    onOpenRelay: openAdvisorRelay,
+  };
+  const timelineExtras: Record<string, unknown> = { previewOffsetMins, onPreviewOffsetChange: setPreviewOffsetMins, presentationMode };
 
   // Theme & lang DOM sync
   useEffect(() => {
@@ -409,7 +512,13 @@ export default function App() {
     window.__nocapOnGoogleBillingSynced = billingBridge('nocap-google-billing-synced');
     window.__nocapOnClaudeBillingSynced = billingBridge('nocap-claude-billing-synced');
     window.__nocapOnApiCreditBalanceSynced = billingBridge('nocap-api-credit-balance-synced');
-    const onKeyDown = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); setCmdkOpen(false); setNotifHistoryOpen(false); openSettings('general', false); } };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key !== ',' || e.isComposing || e.defaultPrevented) return;
+      e.preventDefault();
+      if (e.repeat || isModalOpen()) return;
+      setCmdkOpen(false);
+      openSettings('general', false);
+    };
     window.addEventListener('keydown', onKeyDown);
     return () => {
       delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenThread;
@@ -419,13 +528,7 @@ export default function App() {
     };
   }, [openSettings, loadDashboard, setView]);
 
-  // Confirm modal Escape key
-  useEffect(() => {
-    if (!confirmDialog) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !confirmBusy) setConfirmDialog(null); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [confirmDialog, confirmBusy]);
+  useEscape(!!confirmDialog, () => setConfirmDialog(null), () => confirmBusy);
 
   const perksAccount = useMemo(() => (perksAccountId ? data?.accounts.find(a => a.id === perksAccountId) ?? null : null), [perksAccountId, data?.accounts]);
   useEffect(() => { if (perksAccountId && data && !perksAccount) setPerksAccountId(null); }, [perksAccountId, data, perksAccount]);
@@ -487,7 +590,7 @@ export default function App() {
   }, [lang, applyDashboard, showToast, safeErrorMessage]);
 
   // Explicit overlay guard shared across global shortcuts (covers Vault & Recap too)
-  const otherOverlayOpen = addOpen || Boolean(setupOpen) || pairingOpen || notifHistoryOpen || vaultOpen || recapOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog);
+  const otherOverlayOpen = !!relaySource || addOpen || Boolean(setupOpen) || pairingOpen || notifHistoryOpen || vaultOpen || recapOpen || Boolean(editing) || Boolean(perksAccountId) || Boolean(confirmDialog);
 
   // Cmd+Enter quick-switch to #1 (properly scoped deps!)
   const shortcutBlocked = view !== 'quotas' || cmdkOpen || otherOverlayOpen || Boolean(activatingId);
@@ -914,7 +1017,7 @@ export default function App() {
   const latestCardHandlers = useRef<AccountCardActions>(null!);
   useLayoutEffect(() => {
     latestCardHandlers.current = {
-      onRefresh: handleRefreshOne, onEdit: setEditing, onToggleAutoRenew: handleToggleAutoRenew,
+      onRefresh: handleRefreshOne, onEdit: acc => selectAccount(acc.id), onToggleAutoRenew: handleToggleAutoRenew,
       onDelete: handleDeleteAccount, onActivate: handleActivateProvider, onOpenClaudeApp: handleOpenClaudeApp,
       onProbeReset: handleProbeReset, onOpenUsage: handleOpenUsage, onUseBankedReset: handleUseBankedReset,
       onStart5hWindow: handleStart5hWindow, onOpenPerks: setPerksAccountId,
@@ -928,9 +1031,9 @@ export default function App() {
 
   const rankByAccountId = useMemo(() => new Map((data?.recommendations ?? []).map((r, i) => [r.account_id, i + 1])), [data?.recommendations]);
   const filteredAccounts = useMemo(() => {
-    const list = data?.accounts ?? EMPTY_ACCOUNTS;
+    const list = displayData?.accounts ?? EMPTY_ACCOUNTS;
     return filter === 'all' ? list : list.filter(a => a.provider === filter);
-  }, [data?.accounts, filter]);
+  }, [displayData?.accounts, filter]);
 
   const groupedAccounts = useMemo(() => (
     [['codex', 'OpenAI Codex'], ['claude', 'Claude'], ['antigravity', 'Antigravity']] as const
@@ -996,17 +1099,19 @@ export default function App() {
       { id: 'act-pair', group: t('도구 & 리포트', 'Tools & Reports'), label: t('모바일 페어링', 'Mobile Pairing'), icon: <Smartphone className="h-3.5 w-3.5" />, onRun: () => setPairingOpen(true) },
       { id: 'act-settings', group: t('환경 설정', 'Preferences'), label: t('설정 열기', 'Open Settings'), shortcut: '⌘,', icon: <Settings className="h-3.5 w-3.5" />, onRun: () => openSettings() },
       { id: 'act-theme', group: t('환경 설정', 'Preferences'), label: dark ? t('라이트 모드(스톤)로 전환', 'Switch to Light Mode (Stone)') : t('다크 모드(건메탈)로 전환', 'Switch to Dark Mode (Gunmetal)'), icon: dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />, onRun: () => setDark(d => !d) },
-      { id: 'act-privacy', group: t('환경 설정', 'Preferences'), label: privacy ? t('프라이버시 마스킹 끄기', 'Disable Privacy Mask') : t('프라이버시 마스킹 켜기', 'Enable Privacy Mask'), icon: privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />, onRun: () => setPrivacy(p => !p) },
+      { id: 'act-privacy', group: t('환경 설정', 'Preferences'), label: privacyMask ? t('프라이버시 마스킹 끄기', 'Disable Privacy Mask') : t('프라이버시 마스킹 켜기', 'Enable Privacy Mask'), icon: privacyMask ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />, onRun: () => setPrivacy(p => !p) },
       { id: 'act-lang', group: t('환경 설정', 'Preferences'), label: lang === 'ko' ? 'Switch Language → English' : '언어 전환 → 한국어', onRun: () => setLang(l => (l === 'ko' ? 'en' : 'ko')) },
     );
     return items;
-  }, [lang, counts.all, apiNavBadge, topRecId, data?.accounts, privacy, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
+  }, [lang, counts.all, apiNavBadge, topRecId, data?.accounts, privacy, privacyMask, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
 
+  // The projection already contains aliases. Avoid hashing them again in legacy cards.
+  const maskDashboardLabels = privacyMask && !presentationMode;
   const renderCards = (items: PublicAccount[]) => (
     <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
       {items.map(acc => (
         <AccountCard
-          key={acc.id} account={acc} rank={rankByAccountId.get(acc.id)} lang={lang} privacy={privacy}
+          key={acc.id} account={acc} rank={rankByAccountId.get(acc.id)} lang={lang} privacy={maskDashboardLabels}
           refreshing={refreshingIds.has(acc.id)} togglingAutoRenew={togglingAutoRenewId === acc.id}
           activating={activatingId === acc.id} activatingAny={Boolean(activatingId)} probingReset={probingId === acc.id}
           redeemingCreditId={scopedId(redeemingCreditKey, acc.id)} starting5hIds={starting5h.get(acc.id)?.join('\0') ?? ''}
@@ -1045,6 +1150,7 @@ export default function App() {
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setView(id)}
                     className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-semibold ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
                   >
@@ -1181,11 +1287,22 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setPrivacy(p => !p)}
-                title={privacy ? txt.privacyOn : txt.privacyOff}
+                aria-pressed={privacyMask}
+                title={privacyMask ? txt.privacyOn : txt.privacyOff}
                 className="cursor-pointer rounded-[4px] p-1.5 transition-colors hover:bg-[var(--surface-hover)]"
-                style={privacy ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: 'var(--ink-secondary)' }}
+                style={privacyMask ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' } : { color: 'var(--ink-secondary)' }}
               >
-                {privacy ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                {privacyMask ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button" aria-pressed={presentationMode}
+                aria-label={t('데모 / 프레젠테이션 모드', 'Demo / Presentation Mode')}
+                title={t('데모 / 프레젠테이션 모드', 'Demo / Presentation Mode')}
+                onClick={() => { setToast(null); setPresentationMode(v => !v); }}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] p-1.5 font-mono text-[10px] font-semibold tracking-[0.06em] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]"
+              >
+                <Presentation size={14} aria-hidden/>
+                {presentationMode && <span>DEMO MODE</span>}
               </button>
               <button
                 type="button"
@@ -1229,14 +1346,26 @@ export default function App() {
         </div>
       </header>
 
-      {toast && (
+      {toast && !presentationMode && (
         <div className="fixed top-15 right-5 z-50 flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
           <HardwareLed tone="signal" size="xs" />
           <span>{toast}</span>
         </div>
       )}
 
-      {pairingOpen && <LazySlot lang={lang}><RemotePairingModal lang={lang} privacy={privacy} onClose={() => setPairingOpen(false)} /></LazySlot>}
+      {relaySource && <LazySlot lang={lang}>
+        <RelayHandoffModal source={relaySource} ko={lang === 'ko'} privacy={privacy} onClose={() => setRelaySource(null)}
+          onCreated={threadId => {
+            setRelaySource(null);
+            setView('sessions');
+            setSessionsNavigation({ kind: 'thread', threadId });
+          }}/>
+      </LazySlot>}
+      {presentationMode && (editing || addOpen || vaultOpen || recapOpen || pairingOpen || perksAccount) &&
+        <DemoNotice lang={lang} onClose={() => {
+          setEditing(null); setAddOpen(false); setVaultOpen(false); setRecapOpen(false); setPairingOpen(false); setPerksAccountId(null);
+        }}/>}
+      {!presentationMode && pairingOpen && <LazySlot lang={lang}><RemotePairingModal lang={lang} privacy={privacy} onClose={() => setPairingOpen(false)} /></LazySlot>}
 
       {apiStudioVisited && (
         <div className={view === 'api' ? '' : 'hidden'}>
@@ -1254,8 +1383,9 @@ export default function App() {
       {view === 'sessions' ? (
         <LazySlot lang={lang} fallback={loadFallback}>
           <SessionsView
-            lang={lang} privacy={privacy} accounts={data?.accounts ?? EMPTY_ACCOUNTS}
-            recommendations={data?.recommendations ?? EMPTY_RECS} apiCreditSummaries={data?.api_credit_summaries}
+            lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenRelay={onOpenRelay}
+            accounts={displayData?.accounts ?? EMPTY_ACCOUNTS}
+            recommendations={displayData?.recommendations ?? EMPTY_RECS} apiCreditSummaries={data?.api_credit_summaries}
             apiCreditPins={apiCreditPins} pendingApiSessionLaunch={pendingApiSessionLaunch}
             onApiSessionLaunchConsumed={handleApiSessionLaunchConsumed}
             onActivateCodex={handleActivateProvider} onActivateClaude={handleActivateProvider}
@@ -1268,10 +1398,10 @@ export default function App() {
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (
             <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{txt.loading}</div>
-          ) : !data ? (
+          ) : !data || !displayData ? (
             <div className="bento-card mx-auto my-16 max-w-md space-y-3 px-6 py-10 text-center">
               <p className="text-sm font-semibold">{t('nocap 로컬 서버에 연결하지 못했습니다', 'Could not connect to nocap server')}</p>
-              {loadError && <p className="font-mono-num text-xs text-[var(--ink-muted)]">{loadError}</p>}
+              {loadError && !privacy && <p className="font-mono-num text-xs text-[var(--ink-muted)]">{loadError}</p>}
               <button type="button" onClick={() => { setLoading(true); void loadDashboard(); }}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-semibold text-[var(--btn-primary-ink)] transition hover:opacity-90">
                 <RefreshCw className="h-3.5 w-3.5" />{t('다시 시도', 'Retry')}
@@ -1282,7 +1412,8 @@ export default function App() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
                 <div className="flex flex-col gap-3 lg:col-span-8">
                   <AdvisorHero
-                    recommendations={data.recommendations} accounts={data.accounts} lang={lang} privacy={privacy}
+                    {...mixerExtras}
+                    recommendations={displayData.recommendations} accounts={displayData.accounts} lang={lang} privacy={maskDashboardLabels}
                     activatingId={activatingId} onDiscover={handleDiscover} onAddAccount={openAddAccount}
                     onSelectAccount={selectAccount} onActivateCodex={handleActivateProvider}
                     onActivateClaude={handleActivateProvider} onOpenClaudeApp={handleOpenClaudeApp}
@@ -1316,12 +1447,13 @@ export default function App() {
                   )}
                 </div>
                 <div className="lg:col-span-4">
-                  <AlertsStrip summary={data.summary} analytics={analytics} lang={lang} onJumpToValue={analytics ? jumpToAnalytics : undefined} />
+                  <AlertsStrip summary={data.summary} analytics={displayAnalytics} lang={lang} onJumpToValue={analytics ? jumpToAnalytics : undefined} />
                 </div>
               </div>
 
               <TimelineStrip
-                events={data.timeline} accounts={data.accounts} lang={lang} privacy={privacy} autoRedeem={data.auto_redeem_status}
+                {...timelineExtras}
+                events={displayData.timeline} accounts={displayData.accounts} lang={lang} privacy={maskDashboardLabels} autoRedeem={displayData.auto_redeem_status}
                 onSelectAccount={selectAccount} onToggleAutoRenew={handleToggleAutoRenew}
                 activatingId={activatingId} onActivateAccount={handleActivateProvider}
               />
@@ -1386,10 +1518,10 @@ export default function App() {
                     </div>
                   ) : renderCards(filteredAccounts)}
 
-                  {analytics && (
+                  {displayAnalytics && (
                     <div id="nocap-analytics-anchor" className="scroll-mt-16">
                       <LazySlot lang={lang}>
-                        <AnalyticsPanel analytics={analytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onOpenRecap={() => setRecapOpen(true)} onOpenVault={() => setVaultOpen(true)} onToast={showToast} lang={lang} privacy={privacy} />
+                        <AnalyticsPanel analytics={displayAnalytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onOpenRecap={() => setRecapOpen(true)} onOpenVault={() => setVaultOpen(true)} onToast={showToast} lang={lang} privacy={privacy} />
                       </LazySlot>
                     </div>
                   )}
@@ -1398,7 +1530,7 @@ export default function App() {
                 <aside className="space-y-4 lg:col-span-4">
                   <LazySlot lang={lang}>
                     <NewsPanel
-                      news={data.news} promos={data.promo_events} lang={lang} refreshing={refreshingNews}
+                      news={data.news} promos={presentationMode ? [] : data.promo_events} lang={lang} refreshing={refreshingNews}
                       onRefreshNews={handleRefreshNews} onAddPromo={handleAddPromo} onDeletePromo={handleDeletePromo}
                     />
                   </LazySlot>
@@ -1409,14 +1541,14 @@ export default function App() {
         </main>
       ) : null}
 
-      {addOpen && (
+      {!presentationMode && addOpen && (
         <LazySlot lang={lang}>
           <AddAccountModal open={addOpen} browsers={installedBrowsers} lang={lang} onClose={() => setAddOpen(false)}
             onSuccess={() => { void loadDashboard(); refreshAnalytics(); }} />
         </LazySlot>
       )}
 
-      {editing && (
+      {!presentationMode && editing && (
         <LazySlot lang={lang}>
           <EditAccountModal account={editing} browsers={installedBrowsers} lang={lang} privacy={privacy}
             resolvedDefaultCountry={data?.resolved_default_country} onClose={() => setEditing(null)}
@@ -1424,7 +1556,7 @@ export default function App() {
         </LazySlot>
       )}
 
-      {perksAccount && (
+      {!presentationMode && perksAccount && (
         <LazySlot lang={lang}>
           <PerksModal
             account={perksAccount} lang={lang} privacy={privacy} browsers={installedBrowsers}
@@ -1447,7 +1579,7 @@ export default function App() {
             lang={lang} dark={dark} privacy={privacy} menuBarMode={data?.menu_bar_mode ?? 'overall'}
             syncIntervalMins={data?.sync_interval_mins ?? 10} serviceStatus={data?.service_status ?? EMPTY_STATUS}
             notifications={data?.notifications ?? null} autoStart5h={data?.auto_start_5h ?? null}
-            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={data?.auto_redeem_status} autoFailover={data?.auto_failover ?? null}
+            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={displayData?.auto_redeem_status} autoFailover={data?.auto_failover ?? null}
             updateStatus={updateStatus} onUpdateStatusChange={setUpdateStatus} onChangeLang={setLang}
             onToggleDark={setDark} onTogglePrivacy={setPrivacy} onChangeMenuBarMode={handleChangeMenuBarMode}
             onChangeSyncInterval={handleChangeSyncInterval} onUpdateNotifications={handleUpdateNotifications}
@@ -1461,12 +1593,9 @@ export default function App() {
       )}
 
       {confirmDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
-          onMouseDown={e => { if (e.target === e.currentTarget && !confirmBusy) setConfirmDialog(null); }}>
-          <div role="dialog" aria-modal="true"
-            className="w-full max-w-md rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-5 text-[var(--ink)] shadow-2xl">
-            <h3 className="text-sm font-bold tracking-tight">{confirmDialog.title}</h3>
-            <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-[var(--ink-secondary)]">{confirmDialog.body}</p>
+        <ModalShell framed labelledBy="confirm-title" onClose={() => setConfirmDialog(null)} canClose={() => !confirmBusy} className="max-w-md p-5">
+            <h3 id="confirm-title" className="shrink-0 text-sm font-bold tracking-tight">{confirmDialog.title}</h3>
+            <p className="mt-2 min-h-0 overflow-y-auto whitespace-pre-line text-xs leading-relaxed text-[var(--ink-secondary)]">{confirmDialog.body}</p>
             <div className="mt-5 flex items-center justify-end gap-2">
               <button type="button" disabled={confirmBusy} onClick={() => setConfirmDialog(null)}
                 className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] disabled:opacity-45">
@@ -1481,20 +1610,19 @@ export default function App() {
                   finally { setConfirmBusy(false); }
                 }}
                 className={`cursor-pointer rounded-[6px] px-3.5 py-1.5 text-xs font-bold disabled:opacity-50 ${confirmDialog.danger ? '' : 'te-key-signal'}`}
-                style={confirmDialog.danger ? { backgroundColor: '#c82323', color: '#ffffff' } : undefined}>
+                style={confirmDialog.danger ? { backgroundColor: 'var(--danger-solid, #b91c1c)', color: 'var(--danger-solid-ink, white)' } : undefined}>
                 {confirmBusy ? t('처리 중...', 'Working...') : confirmDialog.confirmLabel}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalShell>
       )}
       <CommandPalette open={cmdkOpen} lang={lang} items={commandItems} onClose={() => setCmdkOpen(false)} />
-      {recapOpen && (
+      {!presentationMode && recapOpen && (
         <LazySlot lang={lang}>
           <RecapModal open={recapOpen} onClose={() => setRecapOpen(false)} onToast={showToast} lang={lang} />
         </LazySlot>
       )}
-      {vaultOpen && (
+      {!presentationMode && vaultOpen && (
         <LazySlot lang={lang}>
           <VaultModal open={vaultOpen} onClose={() => setVaultOpen(false)} onToast={showToast} lang={lang} />
         </LazySlot>
@@ -1502,7 +1630,7 @@ export default function App() {
       {notifHistoryOpen && (
         <LazySlot lang={lang}>
           <NotificationHistoryPanel
-            open={notifHistoryOpen} lang={lang} privacy={privacy} accountLabels={accountLabels} notifEnabled={notifEnabled} togglingNotif={togglingNotif}
+            open={notifHistoryOpen} lang={lang} privacy={privacy} presentationMode={presentationMode} accountLabels={accountLabels} notifEnabled={notifEnabled} togglingNotif={togglingNotif}
             onClose={handleCloseNotifHistory} onToggleNotifications={handleToggleNotifications}
             onOpenSettings={() => openSettings('notifications', false)} onUnreadCountChange={handleUnreadNotifsChange}
             onAction={handleNotificationAction} onToast={showToast}

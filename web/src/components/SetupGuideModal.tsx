@@ -148,7 +148,8 @@ const formatCheckedAt = (iso: string | null, ko: boolean) => {
   } catch { return iso; }
 };
 const indicatorDotColor = (ind: ServiceStatusItem['indicator']) =>
-  ind === 'none' ? '#16a34a' : ind === 'major' || ind === 'critical' ? '#dc2626' : ind === 'minor' ? '#d97706' : '#a1a1aa';
+  ind === 'none' ? 'var(--ok-ink, #15803d)' : ind === 'major' || ind === 'critical' ? 'var(--danger-ink, #b91c1c)'
+    : ind === 'minor' ? 'var(--warn-ink, #b45309)' : 'var(--ink-muted, #71717a)';
 
 function usePoll(active: boolean, ms: number, tick: (cancelled: () => boolean) => Promise<void>, onFocus = false) {
   const tickRef = useLatest(tick);
@@ -421,8 +422,8 @@ export default function SetupGuideModal({
   ];
 
   return (
-    <ModalShell onClose={onClose} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[10px] border shadow-2xl">
-      <div className="border-b border-dashed border-(--border) px-6 pt-5 pb-3.5">
+    <ModalShell onClose={onClose} framed label={t('설정', 'Settings')} className="max-w-2xl">
+      <div className="shrink-0 border-b border-dashed border-(--border) px-6 pt-5 pb-3.5">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <LogoMark size={32} className="shrink-0" />
@@ -464,7 +465,7 @@ export default function SetupGuideModal({
         </div>
       </div>
 
-      <div className="flex-1 space-y-3 overflow-y-auto p-6">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-6">
         {activeTab === 'general' && (
           <>
             <SectionCard
@@ -489,7 +490,7 @@ export default function SetupGuideModal({
                   <LazyMarkdownContent text={updateStatus.release_notes} compact />
                 </div>
               )}
-              {updateStatus?.progress && <p className="mt-2.5 font-mono-num text-[11px] font-medium text-(--ok-ink)">{updateStatus.progress}</p>}
+              {!privacy && updateStatus?.progress && <p className="mt-2.5 font-mono-num text-[11px] font-medium text-(--ok-ink)">{updateStatus.progress}</p>}
               {updateErr && <p className="mt-2 text-[11px] text-(--danger-ink)" title={updateStatus?.last_error ?? undefined}>{updateErr.hint ? `${updateErr.title} — ${updateErr.hint}` : updateErr.title}</p>}
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 {updateStatus?.update_available && updateStatus.can_self_update && (
@@ -857,14 +858,14 @@ export default function SetupGuideModal({
 
             <SectionCard
               icon={Terminal} indentBody title={t('채팅 안 바로 실행 (nocap CLI + Skill)', 'In-Chat CLI & Agent Skill')}
-              pill={[Boolean(status?.cli_installed && (status?.skills_installed.length ?? 0) > 0), status?.skills_installed.length ? status.skills_installed.join(' · ') : t('설치됨', 'Installed'), t('미설치', 'Not installed')]}
+              pill={[Boolean(status?.cli_installed && (status?.skills_installed.length ?? 0) > 0), !privacy && status?.skills_installed.length ? status.skills_installed.join(' · ') : t('설치됨', 'Installed'), t('미설치', 'Not installed')]}
               description={t('Claude Code · Codex · Antigravity 채팅창에서 "뭐부터 쓸까?"만 쳐도 즉시 잔여량과 만료 임박 리셋권을 알려줍니다.', 'Ask "what should I cook?" inside Claude Code, Codex, or Antigravity chat with zero MCP token overhead.')}
             >
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <ActionBtn variant="secondary" disabled={busy.cli} onClick={handleInstallCli}>
                   {busy.cli ? t('설치 중...', 'Installing...') : status?.cli_installed ? t('CLI + Skill 다시 동기화', 'Re-sync CLI & Skills') : t('원클릭 CLI + Skill 설치', '1-Click Install CLI & Skills')}
                 </ActionBtn>
-                {status?.cli_path && <span className="font-mono-num text-[10px] text-(--ink-muted)">{status.cli_path}</span>}
+                {!privacy && status?.cli_path && <span className="font-mono-num text-[10px] text-(--ink-muted)">{status.cli_path}</span>}
               </div>
             </SectionCard>
 
@@ -885,7 +886,7 @@ export default function SetupGuideModal({
               </div>
             </SectionCard>
 
-            <div className="flex items-center gap-2 rounded-xl bg-(--surface-subtle) px-3.5 py-2.5 text-[11px] text-(--ink-muted)">
+            <div className="flex items-center gap-2 rounded-[7px] bg-(--surface-subtle) px-3.5 py-2.5 text-[11px] text-(--ink-muted)">
               <ShieldCheck className="h-4 w-4 shrink-0" />
               <span>{t('100% 로컬 전용 — 자격 증명과 대화 기록은 외부 서버로 전송되지 않습니다.', '100% local-first — credentials and session logs never leave your Mac.')}</span>
             </div>
