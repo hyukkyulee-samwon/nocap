@@ -365,14 +365,14 @@ fn parse_routing_args(args: &[String], task: Option<String>) -> Result<(RoutingQ
     let mut prompt = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--task" => query.task = Some(option_value(&mut args, arg)?.to_owned()),
+            "--task" | "-t" => query.task = Some(option_value(&mut args, arg)?.to_owned()),
             "--model" => query.model = Some(option_value(&mut args, arg)?.to_owned()),
             "--duration" => query.duration_mins = Some(option_value(&mut args, arg)?.parse::<u32>().ok()
                 .filter(|m| *m > 0).ok_or("Expected --duration in positive whole minutes")?),
             "--provider" => query.provider = Some(parse_provider_arg(option_value(&mut args, arg)?)?),
             "--fallback" => query.allow_fallback = true,
-            "--lang" => { option_value(&mut args, arg)?; }
-            "--dry-run" | "--bar" | "--refresh" | "--full" => {}
+            "--lang" | "-l" => { option_value(&mut args, arg)?; }
+            "--ko" | "--dry-run" | "--bar" | "-b" | "--refresh" | "-r" | "--full" => {}
             "--prompt" => prompt.push(option_value(&mut args, arg)?),
             "--" => { prompt.extend(args.map(String::as_str)); break; }
             other if other.starts_with("--") => return Err(format!("Unknown routing option {other}")),

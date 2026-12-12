@@ -565,6 +565,18 @@ impl RemoteBridge for AppRemoteBridge {
     fn resolve_approval(&self, dev: AuthenticatedDevice, aid: String, res: ApprovalResolution) -> Bf<'_, Result<(), String>> {
         Box::pin(async move { self.acting_for(&dev).resolve_approval(&aid, res) })
     }
+    fn relay_preview(&self, dev: AuthenticatedDevice, req: RemoteRelayPreviewReq) -> Bf<'_, Result<RemoteRelayPreview, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("gateway stopped")?;
+            handle_remote_relay_preview(&state, Some(&dev), &req).await
+        })
+    }
+    fn relay_execute(&self, dev: AuthenticatedDevice, req: RemoteRelayExecuteReq) -> Bf<'_, Result<RemoteRelayExecuteReply, String>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or("gateway stopped")?;
+            handle_remote_relay_execute(&state, Some(&dev), &req).await
+        })
+    }
     fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("gateway stopped")?;
@@ -605,7 +617,6 @@ async fn relay_dashboard(state: &AppState) -> Result<models::DashboardResponse, 
 
 // Host route entry points. Pass the authenticated device from the gateway
 // extension for /api/remote/relay/* and None only for local desktop routes.
-#[allow(dead_code)]
 pub async fn handle_remote_relay_preview(
     state: &AppState, device: Option<&AuthenticatedDevice>, req: &RemoteRelayPreviewReq,
 ) -> Result<RemoteRelayPreview, String> {
@@ -613,7 +624,6 @@ pub async fn handle_remote_relay_preview(
     crate::relay::build_relay_preview(&state.harness, &dash, req, device.is_some()).await
 }
 
-#[allow(dead_code)]
 pub async fn handle_remote_relay_execute(
     state: &AppState, device: Option<&AuthenticatedDevice>, req: &RemoteRelayExecuteReq,
 ) -> Result<RemoteRelayExecuteReply, String> {
@@ -624,6 +634,26 @@ pub async fn handle_remote_relay_execute(
     };
     let dash = relay_dashboard(state).await?;
     crate::relay::execute_relay_handoff(&harness, &dash, req, device.is_some()).await
+}
+
+pub async fn post_relay_preview(State(state): App, Json(req): Json<RemoteRelayPreviewReq>) -> impl IntoResponse {
+    match handle_remote_relay_preview(&state, None, &req).await {
+        Ok(preview) => Json(preview).into_response(),
+        Err(e) => {
+            let code = if e == "thread_not_found" || e == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+            (code, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+    }
+}
+
+pub async fn post_relay_execute(State(state): App, Json(req): Json<RemoteRelayExecuteReq>) -> impl IntoResponse {
+    match handle_remote_relay_execute(&state, None, &req).await {
+        Ok(reply) => Json(reply).into_response(),
+        Err(e) => {
+            let code = if e == "thread_not_found" || e == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+            (code, Json(serde_json::json!({ "error": e }))).into_response()
+        }
+    }
 }
 
 pub mod desktop_harness {

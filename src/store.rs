@@ -306,6 +306,20 @@ impl Store {
         v.lead_minutes = v.normalized_lead_minutes();
         self.mutate(|s| { s.auto_redeem_banked = v.clone(); v }).await
     }
+    pub async fn update_protected_capacity(&self, policies: Vec<crate::models::ProtectedCapacityPolicy>) -> Result<Vec<crate::models::ProtectedCapacityPolicy>, String> {
+        let mut by_provider: Vec<crate::models::ProtectedCapacityPolicy> = Vec::new();
+        for mut p in policies {
+            p.protected_pct = if p.protected_pct.is_finite() { p.protected_pct.clamp(0.0, 80.0).round() } else { 0.0 };
+            if p.protected_pct <= 0.0 {
+                by_provider.retain(|existing| existing.provider != p.provider);
+            } else if let Some(existing) = by_provider.iter_mut().find(|existing| existing.provider == p.provider) {
+                *existing = p;
+            } else {
+                by_provider.push(p);
+            }
+        }
+        self.mutate(|s| { s.protected_capacity = by_provider.clone(); by_provider }).await
+    }
     pub async fn update_auto_failover(&self, v: AutoFailoverSettings) -> Result<AutoFailoverSettings, String> {
         self.mutate(|s| {
             s.auto_failover = v.clone();

@@ -227,6 +227,7 @@ export interface RelayPreview {
   suggested_prompt: string;
   total_redactions: number;
   preserve_remote_shared: boolean;
+  preview_id?: string | null;
 }
 export interface RelayExecuteRequest {
   source_thread_id?: string | null;
@@ -238,6 +239,7 @@ export interface RelayExecuteRequest {
   custom_prompt?: string | null;
   create_worktree?: boolean;
   preserve_remote_shared?: boolean | null;
+  preview_id?: string | null;
 }
 export interface RelayExecuteReply {
   ok: boolean;

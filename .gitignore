@@ -22,3 +22,5 @@ mobile/android/.idea/
 *.env.local
 store.json
 data/
+
+mobile/android/.kotlin/

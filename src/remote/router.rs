@@ -50,6 +50,8 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn steer_turn(&self, device: AuthenticatedDevice, thread_id: String, expected_turn_id: String, prompt: String, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn interrupt_turn(&self, device: AuthenticatedDevice, thread_id: String, turn_id: Option<String>, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn resolve_approval(&self, device: AuthenticatedDevice, approval_id: String, resolution: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>>;
+    fn relay_preview(&self, _device: AuthenticatedDevice, _req: RemoteRelayPreviewReq) -> BridgeFuture<'_, Result<RemoteRelayPreview, String>> { ready!(Err("unavailable".into())) }
+    fn relay_execute(&self, _device: AuthenticatedDevice, _req: RemoteRelayExecuteReq) -> BridgeFuture<'_, Result<RemoteRelayExecuteReply, String>> { ready!(Err("unavailable".into())) }
     fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>>;
     fn handle_ws(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> BridgeFuture<'_, ()>;
 }
@@ -82,6 +84,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/quotas/start-5h", post(start_5h))
         .route("/api/remote/accounts/activate", post(activate_account))
         .route("/api/remote/notifications", post(toggle_notifications))
+        .route("/api/remote/relay/execute", post(relay_execute))
         .route_layer(middleware::from_fn(require_write));
     let approvals = Router::new()
         .route("/api/remote/approvals/{id}", post(resolve_approval))
@@ -92,6 +95,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/bootstrap", get(bootstrap))
         .route("/api/remote/sessions", get(recent_sessions))
         .route("/api/remote/sessions/{provider}/{id}", get(session_transcript))
+        .route("/api/remote/relay/preview", post(relay_preview))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/ws/chat", get(chat))
@@ -350,6 +354,20 @@ async fn send_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Pa
     if !ids.iter().all(|i| valid_attachment_id(i)) { return error(StatusCode::BAD_REQUEST, "attachment_not_allowed"); }
     match s.bridge.send_turn_with_attachments(d, id, p.prompt, p.settings, ids, p.command_id).await {
         Ok(turn_id) => json(json!({"turn_id": turn_id})),
+        Err(e) => command_failed(&e),
+    }
+}
+
+async fn relay_preview(State(s): S, Extension(d): Device, Payload(p): Payload<RemoteRelayPreviewReq>) -> Response {
+    match s.bridge.relay_preview(d, p).await {
+        Ok(preview) => json(preview),
+        Err(e) => command_failed(&e),
+    }
+}
+
+async fn relay_execute(State(s): S, Extension(d): Device, Payload(p): Payload<RemoteRelayExecuteReq>) -> Response {
+    match s.bridge.relay_execute(d, p).await {
+        Ok(reply) => json(reply),
         Err(e) => command_failed(&e),
     }
 }

@@ -24,7 +24,12 @@ struct TRDashboard: Decodable {
     let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
     let unread_notifications_count: Int?
 }
-struct TRRec: Decodable, Identifiable { var id: String { account_id }; let account_id, provider, label, tier_label, headline: String; let weekly_remaining: Double? }
+struct TRRec: Decodable, Identifiable {
+    var id: String { account_id }
+    let account_id, provider, label, tier_label, headline: String
+    let weekly_remaining, protected_pct, eligible_remaining_pct: Double?
+    var isEligible: Bool { (eligible_remaining_pct ?? 100) > 0 }
+}
 struct TRBillingInfo: Decodable { let plan_name, renewal_source: String? }
 struct TRTokenEstimate: Decodable { let tier_label: String; let weekly_capacity_tokens: UInt64; let remaining_weekly_tokens: UInt64? }
 struct TRBanked: Decodable { let id: String }
@@ -259,7 +264,7 @@ func formatMenuBarTitle(_ dash: TRDashboard) -> String {
         }
         if !parts.isEmpty { return prefix + parts.joined(separator: " ") }
     case "top", "cook_first":
-        if let top = dash.recommendations.first,
+        if let top = dash.recommendations.first(where: \.isEligible),
            let pct = top.weekly_remaining ?? dash.accounts.first(where: { $0.id == top.account_id }).flatMap(primaryWindowPercent) {
             return "\(prefix)#1 \(Int(pct.rounded()))%"
         }
@@ -1141,7 +1146,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func mixer(_ dash: TRDashboard, now: Date) -> some View {
-        let best = dash.recommendations.first
+        let best = dash.recommendations.first(where: \.isEligible)
         return VStack(spacing: 0) {
             ForEach(MixerChannel.allCases, id: \.self) { channel in
                 let accounts = channel.accounts(in: dash)
