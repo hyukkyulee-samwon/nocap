@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -37,11 +38,11 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -62,21 +63,59 @@ private val PrettyJson = Json { prettyPrint = true }
 // Titles every harness gives a reasoning item. Only a real summary is worth showing beside the label.
 private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
 
+/** An operation occupies one punch. No animation, even while the queue is waiting. */
+@Composable
+internal fun PunchedTape(steps: List<TapeStep>, waiting: Boolean, activity: String? = null, modifier: Modifier = Modifier) {
+    val current = remember(activity) { TapeRules.activity(activity) }
+    val labels = if (current == null || current == steps.lastOrNull()) steps else (steps + current).takeLast(4)
+    if (labels.isEmpty() && !waiting) return
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (labels.isNotEmpty()) Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            for (step in labels) {
+                Box(Modifier.size(4.dp).border(1.dp, muted.copy(alpha = .6f), CircleShape))
+                Text(stringResource(when (step) {
+                    TapeStep.Plan -> R.string.tape_plan
+                    TapeStep.Read -> R.string.tape_read
+                    TapeStep.Edit -> R.string.tape_edit
+                    TapeStep.Test -> R.string.tape_test
+                    TapeStep.Run -> R.string.tape_run
+                    TapeStep.Tool -> R.string.tape_tool
+                }), style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = muted)
+            }
+        }
+        if (waiting) {
+            val label = stringResource(R.string.needs_approval)
+            Text("◆", Modifier.semantics { contentDescription = label }, style = MaterialTheme.typography.labelMedium,
+                color = Color(0xFFF97316))
+        }
+    }
+}
+
 @Composable
 internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     speakingItemId: String? = null, onSpeakItem: ((ChatItem) -> Unit)? = null,
     externalWorking: Boolean = false, externalActivity: String? = null,
-    showWorkingFooter: Boolean = true,
+    showWorkingFooter: Boolean = true, live: Boolean = true,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
-    val rows = remember(snapshot?.items) { ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible)) }
+    val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
+        val pending = snapshot?.pendingApprovals.orEmpty()
+        ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
+            if (item.kind == "command" && pending.any { request ->
+                    request.itemId == item.id || (request.itemId == null && request.command != null &&
+                        request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
+                }) item.copy(status = "pending") else item
+        })
+    }
     val latestTurnId = remember(snapshot?.items) { snapshot?.items?.lastOrNull { it.turnId != null }?.turnId }
     val activeTurnId = if (externalWorking) latestTurnId else snapshot?.thread?.activeTurnId
     val threadStatus = snapshot?.thread?.status?.lowercase().orEmpty()
     val threadWorking = (activeTurnId != null && threadStatus !in setOf("idle", "error")) ||
         threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
-    val isWorking = threadWorking || externalWorking
+    val isWorking = live && (threadWorking || externalWorking)
     val planTurnId = if (isWorking) activeTurnId ?: latestTurnId else latestTurnId
     val fallbackPlan = remember(snapshot?.latestPlan, rows, planTurnId) {
         val plan = snapshot?.latestPlan.orEmpty()
@@ -170,8 +209,7 @@ internal fun ChatCanvas(
                 if (fallbackPlan.isNotEmpty()) {
                     item(key = "fallback:plan") {
                         ChatCard(skin) {
-                            Text(stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
-                            fallbackPlan.forEachIndexed { index, step -> PlanRow(index + 1, step, skin, isWorking) }
+                            PlanContent(stringResource(R.string.plan), fallbackPlan, skin, isWorking)
                         }
                     }
                 }
@@ -385,9 +423,8 @@ private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Bool
         "command" -> CommandStep(item, skin, isWorking)
         "diff", "file_change" -> ChangeStep(item, skin, isWorking)
         "plan" -> ChatCard(skin) {
-            Text(item.title ?: stringResource(R.string.plan), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
+            PlanContent(item.title ?: stringResource(R.string.plan), item.planSteps, skin, isWorking)
             if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
-            item.planSteps.forEachIndexed { index, step -> PlanRow(index + 1, step, skin, isWorking) }
         }
         else -> ChatCard(skin) {
             val error = item.kind == "error"
@@ -436,7 +473,7 @@ private fun StepBody(item: ChatItem, heading: String?, detail: ToolDetails = rem
         MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
     if (detail.output.isNotBlank()) {
         if (item.kind == "reasoning") MarkdownText(detail.output, style = MaterialTheme.typography.bodyMedium)
-        else CodeBlock(detail.output)
+        else OutputBlock(detail.output)
     }
     detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
     item.metadata?.let { RawDetails(it) }
@@ -544,10 +581,13 @@ private fun TreeStep(
     }
 }
 
-/** The line under a Claude Code tool call: its state while running, else the first line of what came back. */
+/** Keep the failure visible even before opening a collapsed tool call. */
 @Composable
 private fun treeResult(status: String?, output: String, isWorking: Boolean): String? {
     if (isRunningStatus(status)) return if (isWorking) statusLabel(status) else null
+    if (status?.lowercase() in failedStatuses) {
+        return remember(output) { output.lineSequence().lastOrNull { it.isNotBlank() }?.trim() } ?: statusLabel(status)
+    }
     val (line, more) = remember(output) { ToolCallRules.firstLine(output) } ?: return statusLabel(status)
     return if (more > 0) "$line  … +$more" else line
 }
@@ -616,8 +656,7 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean)
         StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }
                 .padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                // Codex's own word for a tool call, as "Ran" is for a command.
-                Text("Called", color = skin.inkMuted, style = MaterialTheme.typography.bodyMedium)
+                Text(stringResource(R.string.history_called), color = skin.inkMuted, style = MaterialTheme.typography.bodyMedium)
                 Text(name, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 Text(argument.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, fontFamily = FontFamily.Monospace,
@@ -637,7 +676,12 @@ private fun CommandStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boole
     val details = remember(item) { ToolCallRules.details(item) }
     val command = details.command ?: item.title ?: stringResource(R.string.command)
     val body: @Composable ColumnScope.() -> Unit = {
-        Terminal(command, item.cwd, details.output, skin)
+        if (item.status?.lowercase() in setOf("pending", "proposed", "needs_approval", "waiting_for_approval", "awaiting_approval")) {
+            ProposedCommandCard(command, skin)
+        } else {
+            Terminal(command, item.cwd, details.output, skin, ran = !isRunningStatus(item.status) &&
+                (item.status?.lowercase() in completedStatuses || details.output.isNotEmpty()))
+        }
         details.summary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         ToolOperands(details)
         details.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
@@ -663,7 +707,7 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolea
         detail.summary?.takeIf { it != title }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         ToolOperands(detail)
         if (diff != null) ChangeBlock(diff, title, item.status, skin, isWorking) else Text(title, style = MaterialTheme.typography.labelLarge)
-        detail.output.takeIf { it.isNotBlank() && it != diff }?.let { CodeBlock(it) }
+        detail.output.takeIf { it.isNotBlank() && it != diff }?.let { OutputBlock(it) }
         detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
     }
 }
@@ -672,7 +716,7 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolea
 @Composable
 private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, isWorking: Boolean, treeVerb: String = "Update") {
     when (skin.stepStyle) {
-        StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = "Edited") }
+        StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = stringResource(R.string.history_edited)) }
         StepStyle.Tree -> {
             val summary = remember(diff) { DiffRules.summarize(diff) }
             val file = when (summary.files.size) {
@@ -682,7 +726,7 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}, isWorking) {}
-                Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffText(diff, summary) } }
+                Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffView(diff, title) } }
             }
         }
         StepStyle.Card -> ChatCard(skin) { DiffView(diff, title) }
@@ -698,6 +742,25 @@ private fun RawDetails(metadata: JsonElement) {
         Text(stringResource(if (shown) R.string.raw_hide else R.string.raw_show), style = MaterialTheme.typography.labelMedium)
     }
     if (shown) FencedCode("json", remember(metadata) { PrettyJson.encodeToString(JsonElement.serializer(), metadata) })
+}
+
+@Composable
+private fun PlanContent(title: String, steps: List<PlanStep>, skin: ProviderChatSkin, isWorking: Boolean) {
+    val done = steps.count { it.status.lowercase() in completedStatuses }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, fontFamily = skin.titleFont)
+        if (done > 2) Surface(onClick = { expanded = !expanded }, color = skin.chip, contentColor = skin.ink,
+            border = BorderStroke(1.dp, skin.chipBorder), shape = CircleShape) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.plan_done, done, steps.size), style = MaterialTheme.typography.labelMedium)
+                Chevron(expanded, skin.inkMuted)
+            }
+        }
+    }
+    steps.forEachIndexed { index, step ->
+        if (done <= 2 || expanded || step.status.lowercase() !in completedStatuses) PlanRow(index + 1, step, skin, isWorking)
+    }
 }
 
 @Composable
@@ -727,16 +790,23 @@ private fun ChatCard(skin: ProviderChatSkin, content: @Composable ColumnScope.()
     }
 }
 
-// Output longer than this folds to its first lines until tapped.
-private const val TERMINAL_PREVIEW_LINES = 10
-
-/**
- * A command and its output in the active skin's code block. Codex labels the
- * command "Ran", as its own transcript does. Without a skin it is the neutral
- * dark terminal.
- */
 @Composable
-internal fun Terminal(command: String, cwd: String?, output: String, skin: ProviderChatSkin? = LocalChatSkin.current) {
+internal fun ProposedCommandCard(command: String, skin: ProviderChatSkin?) {
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = amber().copy(alpha = .08f),
+        border = BorderStroke(1.dp, amber().copy(alpha = .45f)), contentColor = skin?.ink ?: MaterialTheme.colorScheme.onSurface) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.proposed_command), Modifier.weight(1f), color = amber(),
+                    style = MaterialTheme.typography.labelLarge)
+                CopyButton(command, compact = true)
+            }
+            CodeBlock(command, wrap = true)
+        }
+    }
+}
+
+@Composable
+private fun Terminal(command: String, cwd: String?, output: String, skin: ProviderChatSkin?, ran: Boolean) {
     val muted = skin?.codeMuted ?: Color(0xFFA1A1AA)
     val rule = skin?.let { active -> active.codeBorder.takeIf { it != active.code } ?: active.codeHeader } ?: Color(0xFF3F3F46)
     Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = skin?.code ?: Color(0xFF18181B),
@@ -746,52 +816,62 @@ internal fun Terminal(command: String, cwd: String?, output: String, skin: Provi
             // A one-line command centres on the copy button; a longer one keeps the button at its first line.
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = if ('\n' in command.trim()) Alignment.Top else Alignment.CenterVertically) {
-                if (skin?.stepStyle == StepStyle.Inline) Text("Ran", color = muted, fontFamily = FontFamily.Monospace,
+                if (skin?.stepStyle == StepStyle.Inline && ran) Text(stringResource(R.string.history_ran), color = muted, fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                 CodeBlock(command, Modifier.weight(1f))
                 CopyButton(command, color = muted, compact = true)
             }
             if (output.isNotEmpty()) {
                 HorizontalDivider(color = rule)
-                val lines = remember(output) { output.trimEnd('\n').split('\n') }
-                var all by rememberSaveable { mutableStateOf(false) }
-                val hidden = lines.size - TERMINAL_PREVIEW_LINES
-                CodeBlock(if (all || hidden <= 0) output else lines.take(TERMINAL_PREVIEW_LINES).joinToString("\n"))
-                if (hidden > 0) TextButton(onClick = { all = !all }, modifier = Modifier.heightIn(min = 32.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp), colors = ButtonDefaults.textButtonColors(contentColor = muted)) {
-                    Text(if (all) "−$hidden" else "… +$hidden", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium)
-                    Icon(if (all) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null, Modifier.size(16.dp))
-                }
+                OutputBlock(output, muted)
             }
         }
     }
 }
 
-/** A unified diff with a "file  +N −M" header above it. [verb] leads the header, as in Codex's "Edited file". */
 @Composable
-internal fun DiffView(diff: String, title: String? = null, verb: String? = null) {
-    val summary = remember(diff) { DiffRules.summarize(diff) }
-    val name = when (summary.files.size) {
-        0 -> title ?: stringResource(R.string.diff)
-        1 -> summary.files[0].substringAfterLast('/')
-        else -> stringResource(R.string.diff_files, summary.files.size)
-    }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            verb?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge) }
-            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            DiffCount(summary)
-            CopyButton(diff, compact = true)
+internal fun DiffFileChips(files: List<Pair<String?, String>>, selected: Int, onSelect: (Int) -> Unit) {
+    if (files.size <= 1) return
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        files.forEachIndexed { index, (path, _) ->
+            FilterChip(selected = index == selected, onClick = { onSelect(index) }, label = {
+                Text(path?.let(ToolCallRules::shortPath) ?: stringResource(R.string.diff_file_n, index + 1),
+                    Modifier.widthIn(max = 220.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            })
         }
-        DiffText(diff, summary)
     }
 }
 
 @Composable
+internal fun DiffView(diff: String, title: String? = null, verb: String? = null, wrapOverride: Boolean? = null) {
+    val files = remember(diff, title) { DiffRules.files(diff, title) }
+    var selected by remember(files) { mutableIntStateOf(0) }
+    var wrap by rememberSaveable { mutableStateOf(true) }
+    val (path, patch) = files[selected]
+    val summary = remember(patch) { DiffRules.summarize(patch) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            verb?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge) }
+            Text(path ?: stringResource(R.string.diff), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            DiffCount(summary)
+            CopyButton(patch, compact = true)
+        }
+        if (wrapOverride == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            WrapToggle(wrap) { wrap = !wrap }
+            DiffFileChips(files, selected) { selected = it }
+        }
+        key(selected) { DiffText(patch, summary, wrapOverride ?: wrap) }
+    }
+}
+
+@Composable
+private fun additionInk() = if (isSystemInDarkTheme()) Color(0xFF4ADE80) else Color(0xFF16A34A)
+
+@Composable
 internal fun DiffCount(summary: DiffSummary) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("+${summary.added}", color = Provider.Codex.accent(), fontFamily = FontFamily.Monospace,
+        Text("+${summary.added}", color = additionInk(), fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
         Text("−${summary.removed}", color = MaterialTheme.colorScheme.error, fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -799,11 +879,11 @@ internal fun DiffCount(summary: DiffSummary) {
 }
 
 @Composable
-internal fun DiffText(diff: String, summary: DiffSummary = remember(diff) { DiffRules.summarize(diff) }) {
-    val plus = Provider.Codex.accent()
+private fun DiffText(diff: String, summary: DiffSummary, wrap: Boolean) {
+    val plus = additionInk()
     val minus = MaterialTheme.colorScheme.error
     val meta = MaterialTheme.colorScheme.secondary
-    val plusWash = Provider.Codex.brand.copy(alpha = .12f)
+    val plusWash = plus.copy(alpha = .12f)
     val minusWash = minus.copy(alpha = .12f)
     val lines = remember(diff) { diff.split('\n') }
     // A trailing newline is not a line to fold away.
@@ -818,31 +898,17 @@ internal fun DiffText(diff: String, summary: DiffSummary = remember(diff) { Diff
                 when (summary.kinds.getOrNull(index)) {
                     // File headers and hunk markers are structure, not changes.
                     DiffLine.Header, DiffLine.Hunk -> withStyle(SpanStyle(color = meta, fontWeight = FontWeight.SemiBold)) { append(line) }
-                    DiffLine.Added -> withStyle(SpanStyle(color = plus)) { append(line) }
-                    DiffLine.Removed -> withStyle(SpanStyle(color = minus)) { append(line) }
+                    DiffLine.Added -> withStyle(SpanStyle(color = plus, background = plusWash)) { append(line) }
+                    DiffLine.Removed -> withStyle(SpanStyle(color = minus, background = minusWash)) { append(line) }
                     else -> append(line)
                 }
             }
         }
     }
-    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     Column {
         SelectionContainer {
-            // fillMaxWidth before the scroll gives the text a minimum width, so the
-            // line tints reach the edge even when every line is short.
-            Text(rendered, Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).drawBehind {
-                val result = layout ?: return@drawBehind
-                for (line in 0 until minOf(result.lineCount, summary.kinds.size)) {
-                    val wash = when (summary.kinds[line]) {
-                        DiffLine.Added -> plusWash
-                        DiffLine.Removed -> minusWash
-                        else -> continue
-                    }
-                    val top = result.getLineTop(line)
-                    drawRect(wash, Offset(0f, top), Size(size.width, result.getLineBottom(line) - top))
-                }
-            }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = false,
-                onTextLayout = { layout = it })
+            Text(rendered, if (wrap) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, softWrap = wrap)
         }
         if (hidden > 0) TextButton(onClick = { all = !all }, modifier = Modifier.heightIn(min = 32.dp),
             contentPadding = PaddingValues(horizontal = 6.dp),

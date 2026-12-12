@@ -122,6 +122,65 @@ data class HarnessThreadSummary(
     val model: String? = null,
     @SerialName("last_error") val lastError: String? = null,
     @SerialName("remote_shared") val remoteShared: Boolean = false,
+    @SerialName("parent_thread_id") val parentThreadId: String? = null,
+)
+
+@Serializable
+data class RemoteRelaySection(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val content: String,
+    val included: Boolean,
+    @SerialName("redacted_count") val redactedCount: Int = 0,
+)
+
+@Serializable
+data class RemoteRelayPreviewReq(
+    @SerialName("source_thread_id") val sourceThreadId: String? = null,
+    @SerialName("source_provider") val sourceProvider: Provider? = null,
+    @SerialName("source_session_id") val sourceSessionId: String? = null,
+    @SerialName("target_provider") val targetProvider: Provider? = null,
+)
+
+@Serializable
+data class RemoteRelayPreview(
+    @SerialName("source_provider") val sourceProvider: Provider,
+    @SerialName("source_label") val sourceLabel: String,
+    @SerialName("source_thread_id") val sourceThreadId: String? = null,
+    @SerialName("source_session_id") val sourceSessionId: String? = null,
+    val cwd: String? = null,
+    @SerialName("git_branch") val gitBranch: String? = null,
+    @SerialName("git_revision") val gitRevision: String? = null,
+    @SerialName("changed_files") val changedFiles: List<String> = emptyList(),
+    @SerialName("recommended_target") val recommendedTarget: Provider,
+    @SerialName("target_candidates") val targetCandidates: List<Provider> = emptyList(),
+    val reason: String,
+    val sections: List<RemoteRelaySection> = emptyList(),
+    @SerialName("suggested_prompt") val suggestedPrompt: String,
+    @SerialName("total_redactions") val totalRedactions: Int = 0,
+    @SerialName("preserve_remote_shared") val preserveRemoteShared: Boolean = false,
+)
+
+@Serializable
+data class RemoteRelayExecuteReq(
+    @SerialName("source_thread_id") val sourceThreadId: String? = null,
+    @SerialName("source_provider") val sourceProvider: Provider? = null,
+    @SerialName("source_session_id") val sourceSessionId: String? = null,
+    @SerialName("target_provider") val targetProvider: Provider,
+    val cwd: String? = null,
+    @SerialName("included_section_ids") val includedSectionIds: List<String> = emptyList(),
+    @SerialName("custom_prompt") val customPrompt: String? = null,
+    @SerialName("create_worktree") val createWorktree: Boolean = false,
+    @SerialName("preserve_remote_shared") val preserveRemoteShared: Boolean? = null,
+)
+
+@Serializable
+data class RemoteRelayExecuteReply(
+    val ok: Boolean,
+    @SerialName("thread_id") val threadId: String? = null,
+    @SerialName("target_provider") val targetProvider: Provider,
+    val message: String? = null,
 )
 
 @Serializable
