@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
 /** Bilingual picker: `const t = tr(ko); t('한국어', 'English')`. */
@@ -198,9 +199,9 @@ export function ModalShell({
     };
   }, [previous]);
   const shell = framed ? 'flex flex-col overflow-hidden' : '';
-  return (
+  const overlay = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-center justify-center overflow-hidden overscroll-contain bg-black/50 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         pressed.current = e.target === e.currentTarget;
       }}
@@ -220,9 +221,10 @@ export function ModalShell({
             (e.shiftKey ? last : first)?.focus();
           }
         }}
-        className={`max-h-[90dvh] w-full rounded-[10px] border text-[var(--ink)] shadow-2xl outline-none ${shell} ${className}`} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
+        className={`max-h-[min(90dvh,calc(100vh-2rem))] w-full rounded-[10px] border text-[var(--ink)] shadow-2xl outline-none ${shell} ${className}`} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
         {children}
       </div>
     </div>
   );
+  return typeof document === 'undefined' ? overlay : createPortal(overlay, document.body);
 }
