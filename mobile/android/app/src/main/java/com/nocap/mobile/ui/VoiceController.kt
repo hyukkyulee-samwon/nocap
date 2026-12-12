@@ -7,15 +7,12 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.*
@@ -35,19 +32,9 @@ internal class VoiceController(
     private val launchFallback: (Intent) -> Unit,
 ) {
     private val main = Handler(Looper.getMainLooper())
-    private val appContext = context.applicationContext
     // LocalContext can be a themed wrapper. Prefer the Activity for recognizer binding on One UI.
     private val recognizerContext = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
         .firstOrNull { it is Activity } ?: context
-    private val prefs = appContext.getSharedPreferences("nocap_voice", Context.MODE_PRIVATE)
-    var autoSpeak by mutableStateOf(prefs.getBoolean("auto_speak", false))
-        private set
-    var ttsReady by mutableStateOf(false)
-        private set
-    var speakingItemId by mutableStateOf<String?>(null)
-        private set
-    var isSpeaking by mutableStateOf(false)
-        private set
     var isListening by mutableStateOf(false)
         private set
     var partialText by mutableStateOf("")
@@ -58,98 +45,6 @@ internal class VoiceController(
         private set
 
     private var disposed = false
-    private var tts: TextToSpeech? = null
-    private var ttsFailed = false
-    private var speechSerial = 0L
-    private var queuedSpeech: String? = null
-    private var automaticSpeech = false
-
-    fun changeVoiceMode(enabled: Boolean) {
-        autoSpeak = enabled
-        prefs.edit().putBoolean("auto_speak", enabled).apply()
-        if (!enabled) stopSpeaking()
-    }
-
-    fun initialize() {
-        tts = TextToSpeech(appContext) { status ->
-            main.post {
-                if (disposed) return@post
-                ttsReady = status == TextToSpeech.SUCCESS
-                ttsFailed = !ttsReady
-                if (ttsReady) tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) = onSpeechEvent(id) { isSpeaking = true }
-                    override fun onDone(id: String?) = onSpeechEvent(id) { clearSpeech() }
-                    override fun onError(id: String?) = onSpeechEvent(id) { playbackFailed() }
-                    override fun onStop(id: String?, interrupted: Boolean) = onSpeechEvent(id) { clearSpeech() }
-                })
-                if (queuedSpeech != null) playQueuedSpeech()
-            }
-        }
-    }
-
-    private fun onSpeechEvent(id: String?, update: () -> Unit) {
-        main.post { if (!disposed && speakingItemId != null && id == speechSerial.toString()) update() }
-    }
-
-    fun speak(itemId: String, rawMarkdown: String, automatic: Boolean = false) {
-        if (disposed) return
-        if (automatic && (inputActive || speakingItemId != null)) return
-        if (speakingItemId == itemId) {
-            stopSpeaking()
-            return
-        }
-        val cueLocale = if (VoiceText.containsHangul(rawMarkdown)) Locale.KOREAN else Locale.US
-        val config = Configuration(context.resources.configuration).apply { setLocale(cueLocale) }
-        val cue = context.createConfigurationContext(config).getString(R.string.voice_code_omitted)
-        val cleaned = VoiceText.forSpeech(rawMarkdown, cue)
-        if (cleaned.isBlank()) return
-        commitNow()
-        stopSpeaking()
-        voiceError = null
-        automaticSpeech = automatic
-        speakingItemId = itemId
-        queuedSpeech = cleaned
-        if (ttsReady || ttsFailed) playQueuedSpeech()
-    }
-
-    private fun playQueuedSpeech() {
-        val text = queuedSpeech ?: return
-        queuedSpeech = null
-        val engine = tts
-        if (!ttsReady || engine == null) {
-            playbackFailed()
-            return
-        }
-        val preferred = if (VoiceText.containsHangul(text)) Locale.KOREAN else Locale.US
-        if (engine.setLanguage(preferred) < TextToSpeech.LANG_AVAILABLE &&
-            engine.setLanguage(Locale.getDefault()) < TextToSpeech.LANG_AVAILABLE) {
-            playbackFailed()
-            return
-        }
-        if (engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, speechSerial.toString()) == TextToSpeech.ERROR) playbackFailed()
-    }
-
-    private fun playbackFailed() {
-        clearSpeech()
-        voiceError = context.getString(R.string.voice_playback_error)
-    }
-
-    private fun clearSpeech() {
-        speakingItemId = null
-        queuedSpeech = null
-        isSpeaking = false
-        automaticSpeech = false
-        speechSerial++
-    }
-
-    fun stopSpeaking() {
-        clearSpeech()
-        tts?.stop()
-    }
-
-    fun stopAutoSpeaking() {
-        if (automaticSpeech) stopSpeaking()
-    }
 
     private class Dictation(val onResult: (String, Boolean) -> Unit)
     private var request by mutableStateOf<Dictation?>(null)
@@ -162,7 +57,6 @@ internal class VoiceController(
 
     fun startListening(onResult: (text: String, isFinal: Boolean) -> Unit) {
         if (disposed || inputActive || permissionSession != null || fallbackSession != null) return
-        stopSpeaking()
         voiceError = null
         val session = Dictation(onResult)
         request = session
@@ -320,7 +214,6 @@ internal class VoiceController(
     fun clearError() { voiceError = null }
 
     fun onBackground() {
-        stopSpeaking()
         // The permission dialog and the external recognizer need their activity result.
         if (recognizer != null) commitNow()
     }
@@ -330,14 +223,8 @@ internal class VoiceController(
         permissionSession = null
         fallbackSession = null
         cancelListening()
-        stopSpeaking()
-        tts?.shutdown()
-        tts = null
-        ttsReady = false
     }
 }
-
-internal val LocalReplyVoice = staticCompositionLocalOf<VoiceController?> { null }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -360,7 +247,6 @@ internal fun rememberVoiceController(): VoiceController {
     }
     DisposableEffect(voice) {
         target.value = voice
-        voice.initialize()
         onDispose {
             target.value = null
             voice.dispose()

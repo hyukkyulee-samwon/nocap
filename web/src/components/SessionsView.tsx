@@ -2,7 +2,7 @@ import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayo
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpRight, Bot, ChevronDown, Columns2, Copy, Download, FileText, Flame,
   Folder, FolderOpen, GitBranch, GitFork, KeyRound, Maximize2, MessageSquareDashed, Mic, MicOff, Minimize2,
-  PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, Volume2, VolumeX, X,
+  PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, X,
 } from 'lucide-react';
 import { api, HttpError, type RelayPreviewRequest } from '../api';
 import type { Lang } from '../i18n';
@@ -17,8 +17,7 @@ import { CloseButton, ModalShell, useEscape } from './modalShared';
 import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { isCompletedReply, itemDiff, PlanCard, PriorConversation, reconcileHistory, ReplyAudioProvider, type HistoryBoundary } from './studio/ChatItemRenderer';
-import { replySpeechId } from './studio/voiceText';
+import ChatItemRenderer, { itemDiff, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
 import { ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
@@ -407,8 +406,7 @@ interface Workspace {
   onOpenRelay: SessionsViewProps['onOpenRelay'];
   selection?: TapeSelection & { paneKey: string };
   selectEvent: (paneKey: string, id: string) => void;
-  voice: ReturnType<typeof useVoice>; voiceSubmit: React.RefObject<((id: string | null) => void) | null>;
-  voiceSteerHandoff: React.RefObject<HarnessThreadSummary | null>; ko: boolean; privacy: boolean; onToast: (m: string) => void;
+  voice: ReturnType<typeof useVoice>; ko: boolean; privacy: boolean; onToast: (m: string) => void;
   accounts: PublicAccount[]; onActivateCodex: (a: PublicAccount) => void; capabilities: ProviderCapabilities[]; connected: boolean;
   refreshStream: () => Promise<void>; rememberThread: (t: HarnessThreadSummary) => void; observedModels: string[];
   creditControlsFor: (s: ProviderSettings) => CreditControls; setArchiveLinks: React.Dispatch<React.SetStateAction<Record<string, HistoryBoundary & { threadId: string }>>>;
@@ -530,11 +528,9 @@ export default function SessionsView({
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({}), [privateDrafts, setPrivateDrafts] = useState<Record<string, boolean>>({});
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({}), [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
   const setDraftFor = useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => { const cur = p[k] ?? '', next = typeof u === 'function' ? u(cur) : u; return next === cur ? p : { ...p, [k]: next }; }), []);
-  const voiceSubmit = useRef<((id: string | null) => void) | null>(null), voiceSteerHandoff = useRef<HarnessThreadSummary | null>(null);
-  const voice = useVoice({ ko, onError: onToast, onLiveDraft: d => { if (focusKey) setDraftFor(focusKey, d); }, onFinalAutoSend: id => voiceSubmit.current?.(id) });
-  const { commitForImmediateSend, stopSpeaking } = voice;
-  useLayoutEffect(() => () => { commitForImmediateSend(); stopSpeaking(); }, [focusKey, privacy, commitForImmediateSend, stopSpeaking]);
-  useLayoutEffect(() => { if (privacy || !voice.voiceMode || voiceSteerHandoff.current?.thread_id !== liveIdOf(focusKey)) voiceSteerHandoff.current = null; }, [focusKey, privacy, voice.voiceMode]);
+  const voice = useVoice({ ko, onError: onToast, onLiveDraft: d => { if (focusKey) setDraftFor(focusKey, d); } });
+  const { commitForImmediateSend } = voice;
+  useLayoutEffect(() => () => { commitForImmediateSend(); }, [focusKey, privacy, commitForImmediateSend]);
   useEffect(() => { setPrivateDrafts(p => { const s = Object.keys(p).filter(k => !draftsByKey[k]); if (!s.length) return p; const n = { ...p }; for (const k of s) delete n[k]; return n; }); }, [draftsByKey]);
   const rememberPrior = useCallback((id: string, msgs: SessionMessage[]) => { setPriorMessagesByThreadId(p => (p[id]?.length ? p : Object.fromEntries([...Object.entries(p).filter(([k]) => k !== id).slice(-29), [id, msgs]]))); }, []);
   const creditData = useMemo(() => Object.fromEntries(providerOrder.map(p => [p, buildProviderCredits(p, accounts, apiCreditSummaries, apiCreditPins, ko, privacy)])) as Record<ProviderKind, ReturnType<typeof buildProviderCredits>>, [accounts, apiCreditSummaries, apiCreditPins, ko, privacy]);
@@ -702,7 +698,7 @@ export default function SessionsView({
   const reloadSessionsCb = useCallback(() => void loadSessions(false), [loadSessions]);
   const workspace = useMemo<Workspace>(() => ({
     presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
-    voice, voiceSubmit, voiceSteerHandoff, ko, privacy, onToast, accounts, onActivateCodex, capabilities: stream.capabilities, connected: stream.connected,
+    voice, ko, privacy, onToast, accounts, onActivateCodex, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, setDraftsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
@@ -816,9 +812,9 @@ export default function SessionsView({
   useLayoutEffect(() => { opsRef.current = { toggleSide, runLocal, openNewChat, setPrimaryKey, setSecondaryKey, setSplitOpen, setFocusedPane, setSideKey, setDiffOpen, setSidebarOpen }; });
   const chromeA = usePaneChrome('a', primaryKey, splitOpen, focus, find, sideKey, diffOpen, privateDrafts, sidebarOpen, wide, toggleWide, closeFind, openFind, panes, opsRef);
   const chromeB = usePaneChrome('b', paneBKey, splitOpen, focus, find, sideKey, diffOpen, privateDrafts, sidebarOpen, wide, toggleWide, closeFind, openFind, panes, opsRef);
-  const navigateArchive = useCallback((fromKey: string, liveKey: string, steered?: HarnessThreadSummary) => {
+  const navigateArchive = useCallback((fromKey: string, liveKey: string) => {
     const now = panes.current, dest = now.primaryKey === fromKey ? 'a' : now.splitOpen && now.secondaryKey === fromKey ? 'b' : null;
-    if (dest) { voiceSteerHandoff.current = steered ?? null; place(dest, liveKey, fromKey); }
+    if (dest) place(dest, liveKey, fromKey);
   }, [place]);
   const newChatInA = useCallback((p?: ProviderKind) => { if (panes.current.splitOpen) setFocusedPane('a'); opsRef.current.openNewChat(p); }, []);
   const newChatInB = useCallback((p?: ProviderKind) => { if (panes.current.splitOpen) setFocusedPane('b'); opsRef.current.openNewChat(p); }, []);
@@ -827,16 +823,12 @@ export default function SessionsView({
   function renderPane(pane: PaneId) {
     const key = pane === 'a' ? primaryKey : paneBKey, chrome = pane === 'a' ? chromeA : chromeB, lid = liveIdOf(key);
     if (key && lid) {
-      return <ReplyAudioProvider key={pane + key} scope={key} voice={voice}>
-        <LivePane paneKey={key} threadId={lid} workspace={workspace} chrome={chrome} snapshot={stream.snapshotsById[lid] ?? null} synchronized={!!stream.synchronizedById[lid]}
-          streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}/>
-      </ReplyAudioProvider>;
+      return <LivePane key={pane + key} paneKey={key} threadId={lid} workspace={workspace} chrome={chrome} snapshot={stream.snapshotsById[lid] ?? null} synchronized={!!stream.synchronizedById[lid]}
+        streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}/>;
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
-      return <ReplyAudioProvider key={pane + key} scope={key} voice={voice}>
-        <ArchivePane paneKey={key} summary={summary} linkedThread={linkedThreads.get(key)} workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} navigate={navigateArchive}/>
-      </ReplyAudioProvider>;
+      return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linkedThreads.get(key)} workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} navigate={navigateArchive}/>;
     }
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts} cookProvider={cookProvider} onNewChat={pane === 'a' ? newChatInA : newChatInB}/>;
   }
@@ -1271,7 +1263,6 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), content = useRef<HTMLDivElement>(null), pending = useRef(false);
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]), pendingApprovals = snapshot?.pending_approvals ?? [];
   const ready = !!(connected && synchronized && cap?.available && snapshot), active = !!thread && isActiveThread(thread);
-  useAutoSpeakReply(connected && synchronized ? snapshot : null, paneKey, chrome.focused && !privacy, workspace.voice, workspace.voiceSteerHandoff);
   const timeline = useMemo(() => { const live = snapshot?.items ?? []; return live.some(it => it.id.startsWith('hist:')) ? { prior: [], items: live } : reconcileHistory(priorMessages ?? [], live, boundary); }, [priorMessages, snapshot?.items, boundary]);
   const canSteer = !!steerTurnId(thread, cap), canSend = ready && !busy && (!active || canSteer);
   useLayoutEffect(() => {
@@ -1369,27 +1360,6 @@ const statusLabels: Record<ThreadRunStatus, [string, string]> = { idle: ['Ready'
 const statusLabel = (s: ThreadRunStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
 const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => t.provider === s.provider && (t.thread_id === lid || [s.resume_id, s.id].some(id => !!id && (t.thread_id === id || t.native_resume_id === id)));
 
-function useAutoSpeakReply(snap: StudioSnapshot | null, scope: string, focused: boolean, voice: Workspace['voice'], handoff: Workspace['voiceSteerHandoff']) {
-  const prev = useRef<HarnessThreadSummary | null>(null), pending = useRef<ChatItem | undefined>(undefined), { voiceMode, ttsSupported, listening, speakingId, speak } = voice;
-  useEffect(() => {
-    if (!focused || !snap || !voiceMode || !ttsSupported) { prev.current = null; pending.current = undefined; return; }
-    const t = snap.thread, seed = handoff.current?.thread_id === t.thread_id ? handoff.current : null; if (seed) handoff.current = null;
-    const before = prev.current ?? seed; prev.current = t;
-    if (!before || before.epoch !== snap.epoch || t.status !== 'idle' || t.active_turn_id) { pending.current = undefined; return; }
-    if ((t.last_completed_seq ?? 0) > (before.last_completed_seq ?? 0)) {
-      let reply: ChatItem | undefined;
-      for (let i = snap.items.length - 1; i >= 0; i--) {
-        const it = snap.items[i]; if (it.kind !== 'message' || it.parent_tool_use_id || it.id.startsWith('hist:')) continue;
-        if (it.role === 'user') { if (reply?.turn_id !== it.turn_id) reply = undefined; break; }
-        if (!reply && it.turn_id && (!before.active_turn_id || it.turn_id === before.active_turn_id) && isCompletedReply(it)) reply = it;
-      }
-      pending.current = before.active_turn_id ? reply : undefined;
-    }
-    if (listening || !pending.current) return;
-    const r = pending.current; pending.current = undefined; if (!speakingId) speak(replySpeechId(scope, 'item', r.id), r.text);
-  }, [snap, scope, focused, voiceMode, ttsSupported, listening, speakingId, speak, handoff]);
-}
-
 async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, cap: ProviderCapabilities | undefined, turn: ComposedTurn, ko: boolean, allowFallback = thread.provider === 'antigravity') {
   requireApiWorkspace(thread.settings, thread.cwd); const id = thread.thread_id;
   if (isActiveThread(thread) && (turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt))) {
@@ -1467,13 +1437,12 @@ const StudioComposer = memo(function StudioComposer({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  const { voice, voiceSubmit, observedModels, ko, privacy, onToast: onNotice, privacyRef } = workspace, { focused, wide, runCommand: onCommand, privateDraft } = chrome;
+  const { voice, observedModels, ko, privacy, onToast: onNotice, privacyRef } = workspace, { focused, wide, runCommand: onCommand, privateDraft } = chrome;
   const onError = useCallback((m: string) => onNotice(failText(m, ko, privacyRef.current)), [onNotice, ko, privacyRef]);
   const creditControls = workspace.creditControlsFor(settings), provider = settings.provider, nativeApi = usesNativeApi(settings), brand = providerStyle[provider];
   const guard = useComposerGuard(), field = useRef<HTMLTextAreaElement>(null), sendingRef = useRef(false), queuedInline = useRef<string | null>(null);
-  const [spokenSubmit, setSpokenSubmit] = useState<{ startedTurnId: string | null } | null>(null), [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || draft.includes('[Attached image:')), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
-  useLayoutEffect(() => { if (!focused || hiddenDraft) return; voiceSubmit.current = id => setSpokenSubmit({ startedTurnId: id }); return () => { voiceSubmit.current = null; }; }, [focused, hiddenDraft, voiceSubmit]);
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
   const images = useComposerImages(ko, privacy, onError);
@@ -1510,7 +1479,6 @@ const StudioComposer = memo(function StudioComposer({
     finally { sendingRef.current = false; setSubmitting(false); }
   }
   const submitRef = useRef(submit); submitRef.current = submit;
-  useEffect(() => { if (spokenSubmit === null) return; setSpokenSubmit(null); if (focused && voice.voiceMode && spokenSubmit.startedTurnId === (activeTurnId ?? null)) void submitRef.current(); }, [spokenSubmit, focused, voice.voiceMode, activeTurnId]);
   useEffect(() => { if (queuedInline.current === null) return; if (!parsed.inline || draft !== queuedInline.current || hiddenDraft) queuedInline.current = null; else if (!active && !parsed.disabled) { queuedInline.current = null; void submitRef.current(); } }, [parsed.inline, parsed.disabled, draft, hiddenDraft, active]);
   const changeSettings = async (next: ProviderSettings) => { if (sendingRef.current) return; sendingRef.current = true; setSubmitting(true); try { await onSettingsChange(next); } catch (e) { onError(errorMessage(e)); } finally { sendingRef.current = false; setSubmitting(false); } };
   const tokTotal = tokenUsage && tokenUsage.total_tokens > 0 ? compactNum.format(tokenUsage.total_tokens) : '';
@@ -1518,10 +1486,9 @@ const StudioComposer = memo(function StudioComposer({
   const tokDetail = tokenUsage && tokTotal ? [[L(ko, 'Input', '입력'), tokenUsage.input_tokens], [L(ko, 'Output', '출력'), tokenUsage.output_tokens], [L(ko, 'Cached', '캐시'), tokenUsage.cached_input_tokens], [L(ko, 'Reasoning', '추론'), tokenUsage.reasoning_tokens], ...(tokPct ? [[L(ko, 'Context', '컨텍스트'), tokPct + ' (' + tokenUsage.model_context_window?.toLocaleString() + ' tok)']] : [])].map(([n, v]) => n + ' ' + v.toLocaleString()).join(' · ') : '';
   const extras = !workspace.presentationMode && (nativeApi ? images.button : <ComposerToolbar tools={picker.tools} attach={images.button}/>);
   const location = !workspace.presentationMode && cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill + (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}><FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span></span>;
-  const voiceTools = !workspace.presentationMode && <>
-    <ToolBtn label={L(ko, 'Voice mode', '음성 모드')} pressed={voice.voiceMode} disabled={!voice.sttSupported && !voice.ttsSupported} onClick={() => { if (voice.voiceMode) voice.stopSpeaking(); voice.setVoiceMode(!voice.voiceMode); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--chat-pill-bg)] aria-pressed:text-[var(--chat-accent-ink)]'}>{voice.voiceMode ? <Volume2 size={16}/> : <VolumeX size={16}/>}</ToolBtn>
-    <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft, activeTurnId ?? null); field.current?.focus(); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
-  </>;
+  const voiceTools = !workspace.presentationMode && (
+    <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft); field.current?.focus(); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
+  );
   return <div ref={composer} className={compact ? 'shrink-0 px-2 py-1.5' : 'shrink-0 px-4 pb-3 pt-2'}>
     <form {...guard.formEvents} {...(!hiddenDraft && images.events)} onSubmit={e => guard.submit(e, () => void submit())} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>

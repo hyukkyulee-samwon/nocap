@@ -1,12 +1,10 @@
 import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Square, Terminal, TriangleAlert, Volume2, Wrench, type LucideIcon } from 'lucide-react';
+import { Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal, TriangleAlert, Wrench, type LucideIcon } from 'lucide-react';
 import type { ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
-import type { useVoice } from './useVoice';
 import { TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
-import { replySpeechId } from './voiceText';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
 const card = 'min-w-0 rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]';
@@ -60,14 +58,6 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = tr
 });
 
 const msgAction = 'inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 enabled:cursor-pointer enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--ink)] focus-visible:outline focus-visible:outline-1 disabled:opacity-50';
-type ReplyAudio = Pick<ReturnType<typeof useVoice>, 'speakingId' | 'ttsSupported' | 'speak' | 'stopSpeaking'>;
-const ReplyAudioContext = createContext<(ReplyAudio & { scope: string }) | null>(null);
-
-export function ReplyAudioProvider({ scope, voice, children }: { scope: string; voice: ReplyAudio; children: ReactNode }) {
-  const { speakingId, ttsSupported, speak, stopSpeaking } = voice;
-  const audio = useMemo(() => ({ scope, speakingId, ttsSupported, speak, stopSpeaking }), [scope, speakingId, ttsSupported, speak, stopSpeaking]);
-  return <ReplyAudioContext.Provider value={audio}>{children}</ReplyAudioContext.Provider>;
-}
 
 function CopyButton({ text, ko }: { text: string; ko: boolean }) {
   const [fb, setFb] = useState<{ copied: boolean }>();
@@ -76,15 +66,6 @@ function CopyButton({ text, ko }: { text: string; ko: boolean }) {
   return <button type="button" className={msgAction} onClick={async () => { try { await navigator.clipboard.writeText(text); setFb({ copied: true }); } catch { setFb({ copied: false }); } }}>
     <Icon size={12} aria-hidden="true"/><span aria-live="polite">{fb?.copied ? L(ko, 'Copied', '복사됨') : fb ? L(ko, 'Copy failed', '복사 실패') : L(ko, 'Copy', '복사')}</span>
   </button>;
-}
-
-function SpeakButton({ messageId, archived, text, ko }: { messageId: string; archived?: boolean; text: string; ko: boolean }) {
-  const audio = useContext(ReplyAudioContext); if (!audio) return null;
-  const id = replySpeechId(audio.scope, archived ? 'archive' : 'item', messageId), speaking = audio.speakingId === id;
-  const label = speaking ? L(ko, 'Stop', '중지') : L(ko, 'Speak', '답변 듣기'), Icon = speaking ? Square : Volume2;
-  return <button type="button" className={msgAction + (speaking ? ' text-[var(--chat-accent-ink)]' : '')} disabled={!audio.ttsSupported}
-    title={!audio.ttsSupported ? L(ko, 'Speech playback unavailable.', '음성 재생 미지원') : label}
-    onClick={() => { if (speaking) audio.stopSpeaking(); else audio.speak(id, text); }}><Icon size={12} aria-hidden="true"/>{label}</button>;
 }
 
 const AssistantRow = memo(function AssistantRow({ provider, lead, streaming, className = '', children }: {
@@ -97,8 +78,8 @@ const AssistantRow = memo(function AssistantRow({ provider, lead, streaming, cla
   </div>;
 });
 
-export const ChatMessage = memo(function ChatMessage({ messageId, archived, role, text, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, completed = !incomplete, bare }: {
-  messageId: string; archived?: boolean; incomplete?: boolean; completed?: boolean; role: ChatItem['role']; text: string;
+export const ChatMessage = memo(function ChatMessage({ role, text, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, bare }: {
+  messageId?: string; archived?: boolean; incomplete?: boolean; completed?: boolean; role: ChatItem['role']; text: string;
   provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean; lead?: boolean; streaming?: boolean; bare?: boolean;
 }) {
   const [full, setFull] = useState(false), user = role === 'user', limit = user ? 4000 : 16000, clipped = !full && text.length > limit;
@@ -110,7 +91,7 @@ export const ChatMessage = memo(function ChatMessage({ messageId, archived, role
     </button>}
     {time && <span className={'font-mono-num px-1 ' + quiet}>{time}</span>}
     {!redacted && !incomplete && !!text.trim() && <div className={'inline-flex items-center gap-0.5 ' + quiet}>
-      {role === 'assistant' && completed && <SpeakButton messageId={messageId} archived={archived} text={text} ko={ko}/>}<CopyButton text={text} ko={ko}/>
+      <CopyButton text={text} ko={ko}/>
     </div>}
   </footer>;
   if (user) {
