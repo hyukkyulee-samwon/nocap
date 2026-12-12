@@ -97,6 +97,9 @@ data class RemoteBurnRecommendation(
     @SerialName("subscription_cutoff_risk") val subscriptionCutoffRisk: Boolean = false,
     @SerialName("surviving_banked_count") val survivingBankedCount: Int = 0,
     @SerialName("session_5h_mode") val session5hMode: String? = null,
+    @SerialName("protected_pct") val protectedPct: Double = 0.0,
+    @SerialName("eligible_remaining_pct") val eligibleRemainingPct: Double? = null,
+    @SerialName("policy_note") val policyNote: String? = null,
 )
 
 @Serializable
@@ -363,6 +366,31 @@ data class RemoteUsageAnalytics(
 )
 
 @Serializable
+data class RemoteAutoRedeemStatus(
+    @SerialName("armed_count") val armedCount: Int = 0,
+    @SerialName("keep_awake_active") val keepAwakeActive: Boolean = false,
+    @SerialName("next_credit_label") val nextCreditLabel: String? = null,
+    @SerialName("next_account_label") val nextAccountLabel: String? = null,
+    @SerialName("next_provider") val nextProvider: Provider? = null,
+    @SerialName("next_expires_at") val nextExpiresAt: String? = null,
+    @SerialName("next_trigger_at") val nextTriggerAt: String? = null,
+    @SerialName("next_usable_now") val nextUsableNow: Boolean = false,
+    @SerialName("next_has_usage") val nextHasUsage: Boolean = false,
+    @SerialName("next_skip_reason") val nextSkipReason: String? = null,
+    @SerialName("last_attempt_at") val lastAttemptAt: String? = null,
+    @SerialName("last_attempt_outcome") val lastAttemptOutcome: String? = null,
+    @SerialName("last_attempt_error") val lastAttemptError: String? = null,
+)
+
+@Serializable
+data class RemoteProtectedCapacity(
+    val provider: String = "",
+    @SerialName("protected_pct") val protectedPct: Double = 0.0,
+    @SerialName("protected_until") val protectedUntil: String? = null,
+    val note: String? = null,
+)
+
+@Serializable
 data class RemoteQuotas(
     @SerialName("generated_at") val generatedAt: String,
     val range: String = "30d",
@@ -375,4 +403,6 @@ data class RemoteQuotas(
     val accounts: List<RemoteAccountCard> = emptyList(),
     val timeline: List<RemoteTimelineEvent> = emptyList(),
     val analytics: RemoteUsageAnalytics? = null,
+    @SerialName("auto_redeem_status") val autoRedeemStatus: RemoteAutoRedeemStatus? = null,
+    @SerialName("protected_capacity") val protectedCapacity: List<RemoteProtectedCapacity> = emptyList(),
 )
