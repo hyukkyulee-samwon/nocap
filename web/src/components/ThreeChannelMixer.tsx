@@ -139,10 +139,11 @@ function mixerRows(props: AdvisorHeroProps, policies: ProtectedCapacityPolicy[],
     const { available, closed } = projection;
     const policy = policies.find(p => p.provider === account.provider);
     const reserved = protection(policy, at);
-    const eligible = available == null ? null : Math.max(0, available - reserved);
+    const reserveBase = projection.week ?? projection.five;
+    const eligible = reserveBase == null ? null : Math.max(0, reserveBase - reserved);
     const restored = recovered(quota.week, now, at) || recovered(quota.five, now, at);
     const name = props.presentationMode ? aliases.get(account.id)! : maskIdentity(account.label, props.privacy);
-    const usable = account.enabled && !closed && (available == null ? reserved === 0 : available > Math.max(1, reserved));
+    const usable = account.enabled && !closed && (available == null ? reserved === 0 : available > 1 && (eligible == null || eligible > 0));
     return { account, rec, index, quota, ...projection, name, eligible,
       candidate: usable && (!!rec || (restored && available != null)) };
   });
@@ -197,9 +198,9 @@ function AccountLine({ row, next, props, now }: { row: Row; next: boolean; props
   );
 }
 
-function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId, reserved, adjust, saving, lang, now, at }: {
+function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId, reserved, adjust, saving, previewing, lang, now, at }: {
   provider: ProviderKind; rows: Row[]; preferred?: Row; next: boolean; expanded: boolean; onExpand: () => void; panelId: string;
-  reserved: number; adjust: (amount: number) => void; saving: boolean; lang: Lang; now: number; at: number;
+  reserved: number; adjust: (amount: number) => void; saving: boolean; previewing: boolean; lang: Lang; now: number; at: number;
 }) {
   const t = tr(lang);
   const { name } = providerMeta(provider);
@@ -247,10 +248,10 @@ function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId,
         <span className="te-label inline-flex items-center gap-1"><i aria-hidden className="te-hatch-key" />{t('보호', 'Protected')}</span>
         <div className="flex items-center font-mono-num" role="group" aria-label={t(`${name} 보호 용량`, `${name} protected capacity`)}>
           <button type="button" className={key} aria-label={t(`${name} 보호 5% 감소`, `Decrease ${name} protection by 5%`)}
-            disabled={reserved <= 0 || saving} onClick={() => adjust(reserved - 5)}>−</button>
+            disabled={reserved <= 0 || saving || previewing} onClick={() => adjust(reserved - 5)}>−</button>
           <output className="w-10 text-center text-xs font-bold">{reserved}%</output>
           <button type="button" className={key} aria-label={t(`${name} 보호 5% 증가`, `Increase ${name} protection by 5%`)}
-            disabled={reserved >= 80 || saving} onClick={() => adjust(reserved + 5)}>+</button>
+            disabled={reserved >= 80 || saving || previewing} onClick={() => adjust(reserved + 5)}>+</button>
         </div>
       </div>
     </article>
@@ -278,10 +279,11 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   useEffect(() => { setDraft(null); }, [protectedCapacity]);
 
   const adjust = async (provider: ProviderKind, value: number) => {
+    if (offset > 0) return;
     const protected_pct = Math.min(80, Math.max(0, Math.round(value / 5) * 5));
     const previous = policies.find(p => p.provider === provider);
     const policy: ProtectedCapacityPolicy = { ...previous, provider, protected_pct };
-    if (policy.protected_until && Date.parse(policy.protected_until) <= at) delete policy.protected_until;
+    if (policy.protected_until && Date.parse(policy.protected_until) <= now) delete policy.protected_until;
     const updated = previous ? policies.map(p => p.provider === provider ? policy : p) : [...policies, policy];
     setFailed(false);
     setDraft(updated);
@@ -345,7 +347,7 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
               preferred={candidates.find(row => row.account.provider === provider)} next={next?.account.provider === provider}
               expanded={selected} onExpand={() => setExpanded(selected ? null : provider)}
               panelId={panelId} reserved={protection(policies.find(p => p.provider === provider), at)}
-              adjust={value => void adjust(provider, value)} saving={saving} lang={lang} now={now} at={at} />
+              adjust={value => void adjust(provider, value)} saving={saving} previewing={offset > 0} lang={lang} now={now} at={at} />
           );
         })}
       </div>

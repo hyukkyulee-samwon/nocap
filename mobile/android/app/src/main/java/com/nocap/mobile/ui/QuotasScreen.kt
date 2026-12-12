@@ -1355,7 +1355,7 @@ private enum class Horizon(val label: String, val hours: Int) {
 }
 
 private val sessionResetKinds = setOf("session_reset", "five_hour_reset")
-private val resetKinds = sessionResetKinds + setOf("weekly_reset", "global_reset", "final_cycle")
+private val resetKinds = sessionResetKinds + setOf("weekly_reset", "global_reset")
 
 private data class Deadline(val event: RemoteTimelineEvent, val time: Instant, val day: Long, val position: Float) {
     val guide get() = event.accountId == null || event.kind == "global_reset" || event.kind == "promo_expiry"

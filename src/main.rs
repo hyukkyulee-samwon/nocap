@@ -90,9 +90,10 @@ fn respond_cached(entry: CachedEntry, headers: &HeaderMap) -> Resp {
 
 async fn cached_get<F, Fut>(state: &AppState, headers: &HeaderMap, key: String, ver: impl Fn(&AppState) -> u64, ttl: Duration, build: F) -> Resp
 where F: FnOnce() -> Fut, Fut: std::future::Future<Output = (&'static str, Bytes)> {
-    if let Some(hit) = state.read_cache.get(&key, ver(state), ttl) { return respond_cached(hit, headers); }
+    let gen_key = ver(state);
+    if let Some(hit) = state.read_cache.get(&key, gen_key, ttl) { return respond_cached(hit, headers); }
     let (ct, body) = build().await;
-    respond_cached(state.read_cache.put(key, ver(state), ct, body), headers)
+    respond_cached(state.read_cache.put(key, gen_key, ct, body), headers)
 }
 
 fn mix_gen(parts: &[u64]) -> u64 {
@@ -256,9 +257,10 @@ fn main() {
             "--help" | "-h" | "help" => return println!(
                 "nocap {} — Multi-account AI quota & burn-priority advisor\n\nUSAGE:\n  \
                  nocap                       Start local server (http://127.0.0.1:4747)\n  \
-                 nocap cook [--task T] [--bar] [--ko] [--refresh]\n  nocap status [--ko]\n  \
+                 nocap cook [--task T] [--model M] [--duration MINS] [--fallback] [--bar] [--ko] [--refresh]\n  nocap status [--ko]\n  \
+                 nocap sessions [--active] [--provider P] [--limit N] [--json]\n  \
                  nocap perks [--country CODE] [--json] [--lang ko|en]\n  nocap refresh [--ko]\n  \
-                 nocap run [--task T] [--dry-run] [prompt]\n  nocap switch [email|label|id]   List or switch local accounts\n  \
+                 nocap run [--task T] [--model M] [--duration MINS] [--fallback] [--dry-run] [prompt]\n  nocap switch [email|label|id]   List or switch local accounts\n  \
                  nocap open                  Open dashboard in browser\n  nocap update [--check]      Check or install latest update\n  \
                  nocap --mcp                 Run stdio MCP server\n  nocap --version             Print version & commit",
                 updater::CURRENT_VERSION
@@ -273,6 +275,7 @@ fn main() {
                 Err(e) => { eprintln!("{e}"); std::process::exit(2); }
             },
             "api" => return run_cli_async(mcp::run_cli_api(args.get(1).map(String::as_str).unwrap_or("status"))),
+            "sessions" => return run_cli_async(mcp::run_cli_sessions(&args[1..])),
             "recap" => {
                 let (mut range_arg, mut as_json, mut url_only, mut i) = (None::<String>, false, false, 1);
                 while i < args.len() {
@@ -843,6 +846,10 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/auto-start-5h", patch(patch_auto_start_5h))
         .route("/auto-redeem-banked", patch(patch_auto_redeem_banked))
         .route("/auto-failover", patch(patch_auto_failover))
+        .route("/policies/protected-capacity", post(post_protected_capacity))
+        .route("/quotas/simulate", get(get_quotas_simulate))
+        .route("/relay/preview", post(chat_api::post_relay_preview))
+        .route("/relay/execute", post(chat_api::post_relay_execute))
         .route("/news/refresh", post(post_refresh_news))
         .route("/promos", post(post_promo))
         .route("/promos/{id}", delete(delete_promo))
@@ -2203,6 +2210,48 @@ async fn patch_auto_failover(State(state): State<Arc<AppState>>, Json(req): Json
     }
 }
 
+#[derive(Deserialize)]
+struct ProtectedCapacityUpdateReq {
+    #[serde(default)]
+    policies: Vec<ProtectedCapacityPolicy>,
+}
+
+async fn post_protected_capacity(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ProtectedCapacityUpdateReq>,
+) -> Resp {
+    match state.store.update_protected_capacity(req.policies).await {
+        Ok(saved) => {
+            Json(serde_json::json!({ "ok": true, "protected_capacity": saved })).into_response()
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct QuotasSimulateQuery {
+    #[serde(default)]
+    offset_mins: i64,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+async fn get_quotas_simulate(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<QuotasSimulateQuery>,
+) -> Resp {
+    let snapshot = state.store.snapshot_arc().await;
+    let news = state.news.read().await.clone();
+    let lang = q.lang.unwrap_or_else(|| "en".to_owned());
+    let offset = q.offset_mins.clamp(0, 1440);
+    match tokio::task::spawn_blocking(move || {
+        routing::simulate_dashboard_at_offset(&snapshot, &news, &lang, Utc::now(), offset)
+    }).await {
+        Ok(sim) => Json(sim).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("simulation failed: {e}")),
+    }
+}
+
 const SERVICE_STATUS_TTL: Duration = Duration::from_secs(90);
 fn is_service_status_fresh(state: &AppState) -> bool {
     state.status_updated_at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < SERVICE_STATUS_TTL)
@@ -3169,10 +3218,6 @@ fn failover_primary_windows(provider: ProviderKind, windows: &[QuotaWindow]) -> 
     windows.iter().filter(|w| w.remaining_percent.is_some()).collect()
 }
 
-fn is_account_depleted_for_failover(provider: ProviderKind, windows: &[QuotaWindow]) -> bool {
-    failover_primary_windows(provider, windows).iter().any(|w| w.remaining_percent.is_some_and(|r| r <= 1.0))
-}
-
 fn has_failover_candidate(store: &PersistedStore, _now: DateTime<Utc>) -> bool {
     [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity].into_iter().any(|p| {
         if !store.auto_failover_enabled(p) && !store.notifications.enabled { return false; }
@@ -3180,7 +3225,7 @@ fn has_failover_candidate(store: &PersistedStore, _now: DateTime<Utc>) -> bool {
         let mut any_depleted = false;
         for a in store.accounts.iter().filter(|a| a.enabled && a.provider == p && a.credentials.is_some()) {
             eligible += 1;
-            if is_account_depleted_for_failover(p, &a.windows) { any_depleted = true; }
+            if routing::is_account_depleted_for_failover(a, None) { any_depleted = true; }
         }
         eligible >= 2 && any_depleted
     })
@@ -3230,8 +3275,12 @@ async fn telegram_notification_keyboard(state: &AppState, action: &str, allow_re
     }))
 }
 
-fn select_failover_backup<'a>(provider: ProviderKind, accounts: &'a [PublicAccount], cur: &PublicAccount, active_codex_aid: Option<&str>) -> Option<&'a PublicAccount> {
+fn select_failover_backup<'a>(
+    provider: ProviderKind, accounts: &'a [PublicAccount], cur: &PublicAccount,
+    active_codex_aid: Option<&str>, protected: &[ProtectedCapacityPolicy],
+) -> Option<&'a PublicAccount> {
     let cur_email = cur.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let reserve_pct = protected.iter().find(|p| p.provider == provider).map(|p| p.protected_pct).unwrap_or(0.0);
     accounts.iter().filter(|a| {
         if !(a.enabled && a.provider == provider && a.id != cur.id && a.has_credentials && !a.is_active_local) { return false; }
         if a.last_error.as_deref().is_some_and(is_auth_error) { return false; }
@@ -3240,8 +3289,16 @@ fn select_failover_backup<'a>(provider: ProviderKind, accounts: &'a [PublicAccou
         if provider == ProviderKind::Antigravity && let (Some(ce), Some(ae)) = (cur_email, a.email.as_deref().map(str::trim).filter(|s| !s.is_empty())) && ce.eq_ignore_ascii_case(ae) {
             return false;
         }
-        let prim = failover_primary_windows(provider, &a.windows);
-        !prim.is_empty() && prim.iter().all(|w| w.remaining_percent.is_none_or(|r| r > 5.0)) && prim.iter().any(|w| w.remaining_percent.is_some_and(|r| r > 5.0))
+        let quota = routing::resolve_model_quota(a, None);
+        if quota.depleted { return false; }
+        let eligible = quota.remaining_pct.map(|r| (r - reserve_pct).max(0.0));
+        if eligible.is_some_and(|r| r <= 5.0) { return false; }
+        if provider == ProviderKind::Antigravity {
+            quota.remaining_pct.is_some_and(|r| (r - reserve_pct) > 5.0)
+        } else {
+            let prim = failover_primary_windows(provider, &a.windows);
+            !prim.is_empty() && prim.iter().all(|w| w.remaining_percent.is_none_or(|r| r > 5.0)) && prim.iter().any(|w| w.remaining_percent.is_some_and(|r| (r - reserve_pct) > 5.0))
+        }
     }).max_by(|a, b| a.burn_score.partial_cmp(&b.burn_score).unwrap_or(std::cmp::Ordering::Equal))
 }
 
@@ -3277,11 +3334,11 @@ async fn run_auto_failover(state: &Arc<AppState>) {
             state.failover_suggested.lock().await.remove(&provider);
             continue;
         };
-        if !is_account_depleted_for_failover(provider, &cur.windows) {
+        if !routing::resolve_model_quota(cur, None).depleted {
             state.failover_suggested.lock().await.remove(&provider);
             continue;
         }
-        let Some(backup) = select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref()) else { continue };
+        let Some(backup) = select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref(), &dash.protected_capacity) else { continue };
         let backup_rem = failover_primary_windows(provider, &backup.windows).into_iter()
             .find(|w| is_aggregate_weekly_window(w))
             .or_else(|| failover_primary_windows(provider, &backup.windows).into_iter().next())
@@ -3603,7 +3660,17 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
         }
         "/start" | "/cook" | "/status" => {
             let dash = build_dashboard_full(state, "ko").await;
-            let body = if cmd == "/status" { mcp::format_full_status_text(&dash, "ko") } else { mcp::format_cook_order_text(&dash, None, "ko") };
+            let body = if cmd == "/status" {
+                mcp::format_full_status_text(&dash, "ko")
+            } else {
+                let task = (cmd == "/cook").then(|| words.next()).flatten();
+                let plan = mcp::select_cook_for_telegram(&dash, task);
+                if task.is_some() && plan.selected.is_none() {
+                    plan.blocking_reason.unwrap_or_else(|| mcp::format_cook_order_text(&dash, task, "ko"))
+                } else {
+                    mcp::format_cook_order_text(&dash, task, "ko")
+                }
+            };
             tg_send(state, token, chat_id, &telegram::format_pre_block_safe(&body, 3750), kb).await;
         }
         "/refresh" => {
@@ -4423,8 +4490,8 @@ mod account_switch_tests {
         let mut dash_c = advisor::build_dashboard(&store_c, NewsSnapshot::default(), "en");
         mark_active(&mut dash_c, "claude-cur");
         let cur_c = dash_c.accounts.iter().find(|a| a.id == "claude-cur").unwrap();
-        assert!(is_account_depleted_for_failover(ProviderKind::Claude, &cur_c.windows));
-        let picked = select_failover_backup(ProviderKind::Claude, &dash_c.accounts, cur_c, None);
+        assert!(routing::resolve_model_quota(cur_c, None).depleted);
+        let picked = select_failover_backup(ProviderKind::Claude, &dash_c.accounts, cur_c, None, &dash_c.protected_capacity);
         assert_eq!(picked.map(|a| a.id.as_str()), Some("claude-bak"));
 
         // Manual mode (default): auto_failover_enabled is false, yet suggestion candidate is detected when notifications are enabled
@@ -4464,7 +4531,7 @@ mod account_switch_tests {
         let mut dash_a = advisor::build_dashboard(&store_a, NewsSnapshot::default(), "en");
         mark_active(&mut dash_a, "agy-cur");
         let cur_a = dash_a.accounts.iter().find(|a| a.id == "agy-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Antigravity, &dash_a.accounts, cur_a, None).map(|a| a.id.as_str()), Some("agy-bak"));
+        assert_eq!(select_failover_backup(ProviderKind::Antigravity, &dash_a.accounts, cur_a, None, &dash_a.protected_capacity).map(|a| a.id.as_str()), Some("agy-bak"));
 
         // Codex: duplicate external_account_id must be skipped; spark 0% does not disqualify healthy backup
         let mut x_cur = account("codex-cur", ProviderKind::Codex);
@@ -4483,7 +4550,7 @@ mod account_switch_tests {
         let mut dash_x = advisor::build_dashboard(&store_x, NewsSnapshot::default(), "en");
         mark_active(&mut dash_x, "codex-cur");
         let cur_x = dash_x.accounts.iter().find(|a| a.id == "codex-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Codex, &dash_x.accounts, cur_x, Some("acct-1")).map(|a| a.id.as_str()), Some("codex-bak"));
+        assert_eq!(select_failover_backup(ProviderKind::Codex, &dash_x.accounts, cur_x, Some("acct-1"), &dash_x.protected_capacity).map(|a| a.id.as_str()), Some("codex-bak"));
 
         // ActiveRequestGuard RAII counter test
         let counter = Arc::new(AtomicUsize::new(0));

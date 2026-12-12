@@ -139,6 +139,7 @@ internal fun RelayHandoffSheet(
                     sourceSessionId = state.source.sourceSessionId, targetProvider = chosen, cwd = preview.cwd,
                     includedSectionIds = preview.sections.map { it.id }.filter { it in included },
                     customPrompt = prompt.trim().ifEmpty { null }, preserveRemoteShared = preview.preserveRemoteShared,
+                    previewId = preview.previewId,
                 ))
             }, enabled = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || (preview.sections.isEmpty() && prompt.isNotBlank())),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = skin.buttonShape) {

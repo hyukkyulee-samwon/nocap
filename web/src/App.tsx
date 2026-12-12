@@ -378,6 +378,7 @@ export default function App() {
       void loadDashboard();
     } catch (e) {
       showToast(safeErrorMessage(e, t('보호 용량을 저장하지 못했습니다.', 'Could not save protected capacity.')));
+      throw e;
     }
   }, [lang, loadDashboard, presentationMode, protectedCapacity, safeErrorMessage, showToast]);
   // Optional channel controls also work with the pre-bridge panel signatures.
@@ -594,7 +595,7 @@ export default function App() {
 
   // Cmd+Enter quick-switch to #1 (properly scoped deps!)
   const shortcutBlocked = view !== 'quotas' || cmdkOpen || otherOverlayOpen || Boolean(activatingId);
-  const topRecId = data?.recommendations[0]?.account_id;
+  const topRecId = data?.recommendations.find(r => (r.eligible_remaining_pct ?? 100) > 0)?.account_id;
   useEffect(() => {
     if (shortcutBlocked || !topRecId) return;
     const onKey = (e: KeyboardEvent) => {

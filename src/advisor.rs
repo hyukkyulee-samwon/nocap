@@ -1194,7 +1194,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         resolved_default_country: crate::perks::resolve_default_country(store.default_country.as_deref(), host_tz).to_owned(),
         active_api_accounts: store.active_api_accounts.clone(), api_credit_summaries,
         unread_notifications_count: 0,
-        protected_capacity: store.protected_capacity.clone(),
+        protected_capacity: store.protected_capacity.iter()
+            .filter(|p| p.protected_pct > 0.0 && p.protected_until.map_or(true, |u| u > now))
+            .cloned()
+            .collect(),
     }
 }
 

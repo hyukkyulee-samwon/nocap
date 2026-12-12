@@ -160,6 +160,7 @@ data class RemoteRelayPreview(
     @SerialName("suggested_prompt") val suggestedPrompt: String,
     @SerialName("total_redactions") val totalRedactions: Int = 0,
     @SerialName("preserve_remote_shared") val preserveRemoteShared: Boolean = false,
+    @SerialName("preview_id") val previewId: String? = null,
 )
 
 @Serializable
@@ -173,6 +174,7 @@ data class RemoteRelayExecuteReq(
     @SerialName("custom_prompt") val customPrompt: String? = null,
     @SerialName("create_worktree") val createWorktree: Boolean = false,
     @SerialName("preserve_remote_shared") val preserveRemoteShared: Boolean? = null,
+    @SerialName("preview_id") val previewId: String? = null,
 )
 
 @Serializable

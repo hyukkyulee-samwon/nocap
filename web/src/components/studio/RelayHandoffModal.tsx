@@ -62,6 +62,7 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
         custom_prompt: prompt,
         create_worktree: isolate,
         preserve_remote_shared: preview.preserve_remote_shared,
+        preview_id: preview.preview_id,
       });
       if (!reply.ok || !reply.thread_id) throw Error(reply.message || t('다음 대화를 열 수 없습니다.', 'No successor thread was returned.'));
       onCreated(reply.thread_id);

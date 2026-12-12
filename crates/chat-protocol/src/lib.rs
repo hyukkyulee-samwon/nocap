@@ -526,6 +526,7 @@ wire! {
         pub reason: String, #[serde(default)] pub sections: Vec<RemoteRelaySection>,
         pub suggested_prompt: String, #[serde(default)] pub total_redactions: usize,
         #[serde(default)] pub preserve_remote_shared: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub preview_id: Option<String>,
     }
     #[derive(Eq)]
     pub struct RemoteRelayExecuteReq {
@@ -534,6 +535,7 @@ wire! {
         pub cwd: Option<String>, #[serde(default)] pub included_section_ids: Vec<String>,
         pub custom_prompt: Option<String>, #[serde(default)] pub create_worktree: bool,
         pub preserve_remote_shared: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub preview_id: Option<String>,
     }
     #[derive(Eq)]
     pub struct RemoteRelayExecuteReply {
