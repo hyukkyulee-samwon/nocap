@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AtSign, DollarSign, File, Folder, Image as ImageIcon, Paperclip, Slash, X } from 'lucide-react';
+import { AtSign, DollarSign, Ellipsis, File, Folder, Image as ImageIcon, Paperclip, Settings, Slash, X } from 'lucide-react';
 import { api } from '../../api';
 import type { AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
 
@@ -180,6 +180,38 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
   };
 }
 
+// Position against the pane header or form so the panel stays within its split.
+export function ControlsPopover({ ko, header = false, children }: { ko: boolean; header?: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId(), host = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null);
+  const label = header ? (ko ? '대화 도구' : 'Conversation tools') : (ko ? '설정' : 'Controls');
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => { if (!host.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('pointerdown', away);
+    document.addEventListener('focusin', away);
+    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('focusin', away); };
+  }, [open]);
+  return <div ref={host} className="shrink-0" onKeyDown={e => {
+    if (!open || e.key !== 'Escape') return;
+    e.preventDefault(); e.stopPropagation(); setOpen(false); trigger.current?.focus();
+  }}>
+    <button ref={trigger} type="button" aria-expanded={open} aria-controls={panelId} aria-label={label} title={label}
+      className="te-key inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium aria-expanded:text-[var(--signal)]"
+      onClick={() => setOpen(v => !v)}>{header ? <Ellipsis size={14}/> : <><Settings size={13}/>{label}</>}</button>
+    <div id={panelId} role="group" aria-label={label} hidden={!open} data-controls-open={open || undefined}
+      onClick={e => {
+        if (e.target instanceof Element && e.target.closest('button') && !e.target.closest('[role="switch"]')) setOpen(false);
+      }}
+      className={'absolute z-30 max-h-[min(42vh,20rem)] max-w-[calc(100%-1rem)] overflow-auto rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface)] p-2 shadow-xl ' +
+        (header ? 'right-2 top-full mt-1 w-60' : 'bottom-full left-2 mb-2 w-80')}>
+      <div className={header
+        ? 'flex flex-col items-stretch gap-0.5 [&>button]:justify-start [&>button]:gap-2 [&>button]:text-left [&>button]:after:content-[attr(aria-label)] [&>button[role=switch]]:h-auto [&>button[role=switch]]:py-1.5'
+        : 'flex flex-wrap items-center gap-1.5'}>{children}</div>
+    </div>
+  </div>;
+}
+
 export function ComposerToolbar({ tools: { provider, locked, privacy, filesAllowed, ko, trigger }, attach }: { tools: ReturnType<typeof useComposerPicker>['tools']; attach: React.ReactNode }) {
   const labels = toolLabels(ko);
   return <>
@@ -222,7 +254,7 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     },
     button: <><button type="button" title={label} aria-label={label} onClick={() => input.current?.click()} className={TOOL_CLS}><Paperclip size={15}/></button>
       <input hidden ref={input} type="file" multiple accept="image/*" onChange={e => { Array.from(e.currentTarget.files ?? []).forEach(f => void upload(f)); e.currentTarget.value = ''; }}/></>,
-    previews: chips.length > 0 && <ul className="mb-2 flex flex-wrap gap-1.5">{chips.map(c => <li key={c.id} aria-busy={!c.path} className="flex max-w-52 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-1 text-xs">
+    previews: chips.length > 0 && <ul className="mb-2 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">{chips.map(c => <li key={c.id} aria-busy={!c.path} className="flex max-w-52 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-1 text-xs">
       {privacy ? <ImageIcon size={14}/> : <img src={c.preview} alt="" className="size-7 rounded-[4px] object-cover"/>}
       <span className="truncate">{privacy ? (ko ? '이미지' : 'Image') : c.name}</span>
       {!c.path && <span role="status" aria-label={ko ? '업로드 중' : 'Uploading'}>…</span>}

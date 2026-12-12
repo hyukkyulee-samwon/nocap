@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CircleCheck, Copy, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone, X } from 'lucide-react';
+import { CircleCheck, Copy, LoaderCircle, QrCode, RefreshCw, ShieldCheck, Smartphone } from 'lucide-react';
 import qrcode from 'qrcode-generator';
+import { CloseButton, ModalShell, modalBody, modalHeader, useEscape } from '../modalShared';
 import { api } from '../../api';
 import type { LocalIsolationReport, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus } from '../../types';
 import type { Lang } from '../../i18n';
@@ -63,7 +64,7 @@ const PairingQR = memo(function PairingQR({ uri, ko }: { uri: string; ko: boolea
 
 export default function RemotePairingModal({ lang, privacy, onClose }: { lang: Lang; privacy: boolean; onClose: () => void }) {
   const ko = lang === 'ko', t = (k: string, e: string) => (ko ? k : e);
-  const dialog = useRef<HTMLDialogElement>(null), bgPressed = useRef(false), gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null);
+  const gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null);
   const [status, setStatus] = useState<RemoteStatus | null>(null), [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
   const [pairing, setPairing] = useState<{ invite: RemotePairingInvite; known: string[]; joinedId: string | null } | null>(null);
   const [cfg, setCfg] = useState<{ choice?: RemoteStatus['tunnel_mode']; bind: string; endpoint: string; write: boolean; approvals: boolean }>({ bind: '', endpoint: '', write: true, approvals: true });
@@ -77,7 +78,6 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     finally { if (polling.current === ticket) polling.current = null; }
   }, []);
   useEffect(() => {
-    if (dialog.current && !dialog.current.open) dialog.current.showModal();
     let alive = true; void load();
     api.getLocalIsolation().then(iso => { if (alive) setIsolation(iso); }, () => {});
     return () => { alive = false; ++gen.current; polling.current = null; };
@@ -123,13 +123,13 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('임시 주소 · 앱 설치 없이 5G/Wi-Fi 접속 (Mac 재부팅 시에만 재페어링)', 'Temporary URL · 5G/Wi-Fi with no extra app (re-pair after Mac reboot)')],
     ['none', t('로컬/직접 지정', 'Local / custom endpoint'), '', '', t('직접 준비한 HTTPS 주소나 Tailscale IP 입력', 'Enter your own HTTPS URL or Tailscale IP')],
   ] as const;
-  return <dialog ref={dialog} aria-labelledby="pair-title" onClose={onClose}
-    onPointerDown={e => { bgPressed.current = e.target === dialog.current; }}
-    onClick={e => { if (bgPressed.current && e.target === dialog.current) onClose(); bgPressed.current = false; }}
-    className="fixed inset-0 m-auto max-h-[88dvh] w-[min(32rem,94vw)] overflow-hidden rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface)] p-0 text-xs text-[var(--ink)] shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-[2px]">
-    <div className="flex max-h-[88dvh] flex-col overflow-hidden">
-    <header className="flex shrink-0 items-center gap-2 border-b border-dashed border-[var(--border)] px-5 py-3.5"><Smartphone size={17}/><h2 id="pair-title" className="flex-1 text-base font-semibold">{t('모바일 페어링', 'Mobile pairing')}</h2><button type="button" aria-label={t('닫기', 'Close')} onClick={onClose} className="cursor-pointer rounded-[6px] p-1 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={16}/></button></header>
-    <div className="flex-1 overflow-y-auto p-5">
+  useEscape(true, onClose, () => locked.current);
+  return <ModalShell framed labelledBy="pair-title" className="max-w-lg text-xs" onClose={onClose} canClose={() => !locked.current}>
+    <header className={modalHeader}>
+      <Smartphone size={17}/><h2 id="pair-title" className="flex-1 text-base font-semibold">{t('모바일 페어링', 'Mobile pairing')}</h2>
+      <CloseButton onClick={onClose} disabled={op.busy} label={t('닫기', 'Close')}/>
+    </header>
+    <div className={modalBody}>
     {!visible ? <button className={BTN} onClick={() => setReveal(true)}>{t('이 창에서 페어링 정보 표시', 'Show pairing details in this window')}</button>
     : status ? <fieldset disabled={op.busy} className="space-y-4">
       <div className="flex items-center justify-between gap-3">
@@ -153,7 +153,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
             </label>
             {val === 'cloudflare' && !cfReady && !status.enabled && <div className="ml-5 space-y-1.5 rounded-lg border border-dashed border-[var(--border-strong)] p-2.5">
               <p className="text-[var(--ink-secondary)]">{t('cloudflared 설치 후 다시 확인하세요.', 'Install cloudflared, then check again.')}</p>
-              <div className="flex items-center gap-1.5"><code className="min-w-0 flex-1 truncate rounded-md bg-zinc-900 px-2.5 py-1.5 font-mono text-[11px] text-zinc-100">{INSTALL}</code>
+              <div className="flex items-center gap-1.5"><code className="min-w-0 flex-1 truncate rounded-[7px] bg-[var(--chat-term-bg,var(--btn-primary-bg))] px-2.5 py-1.5 font-mono text-[11px] text-[var(--chat-term-ink,var(--btn-primary-ink))]">{INSTALL}</code>
                 <button type="button" className={BTN} aria-label={t('복사 ', 'Copy ') + INSTALL} onClick={() => copy(INSTALL)}><Copy size={13}/></button>
                 <button type="button" className={BTN} onClick={() => act(async () => { const r = await api.getRemoteStatus(); setStatus(r); setFeedback(r.cloudflared_installed ? t('cloudflared를 찾았습니다.', 'cloudflared found.') : t('아직 미설치 상태입니다.', 'cloudflared not found yet.')); })}><RefreshCw size={13}/>{t('다시 확인', 'Check again')}</button>
               </div>
@@ -194,14 +194,14 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
         {needsInstall && <p role="status" className="text-[var(--warn-ink)]">{t('cloudflared를 설치하고 ‘다시 확인’을 누르세요.', 'Install cloudflared and press “Check again”.')}</p>}
         {op.busy && <p role="status" className="flex items-center gap-1.5"><LoaderCircle size={13} aria-hidden="true" className="shrink-0 animate-spin"/>{op.stage || t('처리 중…', 'Working…')}</p>}
       </div>
-      {invite && status.enabled && (joined ? <div role="status" className={`flex items-center gap-3 rounded-xl border p-4 ${joined.connected === true ? TAG.ok : TAG.warn}`}>
+      {invite && status.enabled && (joined ? <div role="status" className={`flex items-center gap-3 rounded-[7px] border p-4 ${joined.connected === true ? TAG.ok : TAG.warn}`}>
         {joined.connected === true ? <CircleCheck size={28} aria-hidden="true" className="shrink-0"/> : <Smartphone size={28} aria-hidden="true" className="shrink-0"/>}
         <div className="min-w-0 flex-1">
           <p className="text-sm font-semibold">{joined.connected === true ? t('✓ 연결됨', '✓ Connected') : joined.connected === false ? t('페어링 완료 · 앱 연결 대기 중…', 'Paired · waiting for socket…') : t('페어링 완료', 'Paired')}</p>
           <p className="text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? t('채팅', 'Chat') : t('보기 전용', 'View only'), joined.allow_approvals && t('도구 승인', 'Tool approvals')].filter(Boolean).join(' · ')}{t(' — 아래에서 권한 변경 가능', ' — change permissions below')}</p>
         </div>
         <button type="button" className={BTN} onClick={() => setPairing(null)}>{t('완료', 'Done')}</button>
-      </div> : seconds > 0 ? <div className="space-y-2 rounded-xl border border-[var(--border)] p-3">
+      </div> : seconds > 0 ? <div className="space-y-2 rounded-[7px] border border-[var(--border)] p-3">
         <PairingQR uri={invite.pair_uri} ko={ko}/><p className="text-center text-[var(--ink-muted)]">{t('만료까지', 'Expires in')} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</p>
         {copyRow(t('주소', 'Endpoint'), invite.endpoint)}{copyRow(t('페어링 코드', 'Pairing code'), invite.code)}
         <button type="button" className={BTN} onClick={() => copy(invite.pair_uri)}><Copy size={13}/>{t('페어링 링크 복사', 'Copy Pairing Link')}</button>
@@ -240,6 +240,6 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     {loadError && visible && <Problem raw={loadError} ko={ko}><button className={`${BTN} shrink-0`} type="button" onClick={load}>{t('다시 시도', 'Retry')}</button></Problem>}
     {op.error && visible && <Problem raw={op.error} ko={ko}/>}
     {op.feedback && <p role="status">{op.feedback}</p>}
-    </div></div>
-  </dialog>;
+    </div>
+  </ModalShell>;
 }

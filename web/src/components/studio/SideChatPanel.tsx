@@ -41,7 +41,7 @@ const ToolGroup = memo(function ToolGroup({ items, provider, ko }: { items: Chat
     <summary className="flex cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden"><Wrench size={12} className="shrink-0"/>{ko ? `도구 ${items.length}회 호출` : `Called ${items.length} tool${items.length === 1 ? '' : 's'}`}</summary>
     <ul className="mt-1.5 space-y-1">{items.map(item => <li key={item.id} className="flex min-w-0 items-baseline gap-1.5">
       <span className="shrink-0 font-mono text-[var(--ink)]">{item.tool_name || item.kind}</span><span className="min-w-0 truncate text-[var(--ink-muted)]">{item.command || item.title}</span>
-      {provider === 'antigravity' && item.status?.toLowerCase() === 'denied' && <span className="shrink-0 rounded bg-amber-500/10 px-1.5 text-[10px] text-[var(--warn-ink)]">{ko ? '자동 거부됨' : 'Auto-denied'}</span>}
+      {provider === 'antigravity' && item.status?.toLowerCase() === 'denied' && <span className="shrink-0 rounded bg-[var(--warn-bg,var(--surface-subtle))] px-1.5 text-[10px] text-[var(--warn-ink)]">{ko ? '자동 거부됨' : 'Auto-denied'}</span>}
     </li>)}</ul>
   </details>;
 });

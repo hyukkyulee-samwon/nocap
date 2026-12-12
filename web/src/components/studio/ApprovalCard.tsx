@@ -56,7 +56,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   latest.current = { decide, allow, decline, answering };
   useEffect(() => {
     if (!hotkeys) return;
-    const usable = (e: KeyboardEvent) => !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]') && !card.current?.contains(e.target)) && !document.querySelector(MODAL_SEL) && !shown('[role="listbox"]');
+    const usable = (e: KeyboardEvent) => !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]') && !card.current?.contains(e.target)) && !document.querySelector(MODAL_SEL) && !shown('[role="listbox"], [data-controls-open]');
     const onEnter = (e: KeyboardEvent) => { const { decide: run, allow: ok, decline: no, answering: ans } = latest.current; if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || !ok || !usable(e)) return; e.preventDefault(); e.stopPropagation(); void (no && e.target === feedbackBox.current ? run(no.id, false) : run(ok.id, ans(ok.rank))); };
     const onEscape = (e: KeyboardEvent) => { const { decide: run, decline: no } = latest.current; if (e.key !== 'Escape' || !no || !usable(e)) return; e.preventDefault(); void run(no.id, false); };
     window.addEventListener('keydown', onEnter, true); window.addEventListener('keydown', onEscape);
@@ -64,16 +64,16 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   }, [hotkeys]);
   const toggle = (id: string, value: string, many: boolean) => setAnswers(prev => { const cur = prev[id] ?? []; return { ...prev, [id]: !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value] }; });
   const skin = SKINS[approval.provider];
-  return <section ref={card} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`flex max-h-[min(52vh,30rem)] flex-col overflow-hidden border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
-    <div className="min-h-0 space-y-3 overflow-y-auto p-4 pb-3">
+  return <section ref={card} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`@container flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
+    <div className="min-h-16 space-y-2 overflow-y-auto p-2.5 @[461px]:space-y-3 @[461px]:p-4">
       <header className="space-y-1.5 border-b border-dashed border-[var(--border)] pb-2.5">
         <p className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--chat-accent-ink)]"><ProviderMark provider={approval.provider} size={15}/>{planning ? t('Claude’s plan', 'Claude의 플랜') : (asking ? skin.input : skin.ask)[ko ? 1 : 0]}</p>
         <h3 className={`text-[15px] font-semibold ${approval.provider === 'claude' ? 'font-serif' : ''}`}>{planning ? t('Ready to code?', '코드 작성을 시작할까요?') : approval.title}</h3>
       </header>
-      {planning ? plan && <div className="chat-prose rounded-[8px] border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)] px-3.5 py-2.5 text-[13px]"><LazyMarkdownContent compact text={plan} ko={ko}/></div> : <>
+      {planning ? plan && <div className="chat-prose rounded-[7px] border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)] px-3.5 py-2.5 text-[13px]"><LazyMarkdownContent compact text={plan} ko={ko}/></div> : <>
         {approval.description && <p className="whitespace-pre-wrap text-[var(--ink-secondary)]">{approval.description}</p>}
         {approval.cwd && <p className="break-all font-mono text-[11.5px] text-[var(--ink-muted)]">{approval.cwd}</p>}
-        {(heading || formattedInput != null) && <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] text-[var(--chat-term-ink)]">
+        {(heading || formattedInput != null) && <div className="overflow-hidden rounded-[7px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] text-[var(--chat-term-ink)]">
           {heading && <p className="whitespace-pre-wrap break-all border-b border-dashed border-[var(--chat-term-border)] px-3 py-2 last:border-b-0">{heading}</p>}
           {formattedInput != null && <pre className="max-h-64 overflow-auto p-3">{formattedInput}</pre>}
         </div>}
@@ -92,7 +92,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
       })}
       {op.error && <p role="alert" className="text-[var(--danger-ink)]">{op.error}</p>}
     </div>
-    <footer className="flex shrink-0 flex-wrap items-center gap-2 border-t border-dashed border-[var(--border)] px-4 py-2.5">
+    <footer className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-dashed border-[var(--border)] px-2.5 py-2 @[461px]:gap-2 @[461px]:px-4">
       {choices.map(o => {
         if (planning && o === decline) return null;
         const withAnswers = answering(o.rank);
