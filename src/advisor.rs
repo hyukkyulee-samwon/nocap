@@ -924,18 +924,43 @@ fn push_global_and_promo_timeline(news: &NewsSnapshot, promos: &[PromoEvent], no
 }
 
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
-    build_dashboard_at(store, news, lang, Utc::now())
-}
-
-fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, now: DateTime<Utc>) -> DashboardResponse {
-    let (host_tz, ko) = (host_iana_tz(), lang.eq_ignore_ascii_case("ko"));
-    let notes = PolicyNotes::new(ko);
+    let mut dashboard = build_dashboard_at(store, news, lang, Utc::now());
     #[cfg(not(test))]
     let (active_codex_id, active_claude_identity) = (crate::providers::codex::read_active_local_account_id(), crate::providers::claude::read_active_local_full_identity());
     #[cfg(test)]
     let (active_codex_id, active_claude_identity) = (None::<String>, ActiveLocalIdentity::default());
     let active_claude_id = resolve_active_claude_account_id(&store.accounts, &active_claude_identity);
     let active_ag_id = resolve_active_antigravity_account_id(&store.accounts, crate::providers::antigravity::cached_active_local_email().as_deref());
+    for acc in &mut dashboard.accounts {
+        acc.is_active_local = match acc.provider {
+            ProviderKind::Codex => active_codex_id.as_ref().is_some_and(|id| acc.external_account_id.as_ref() == Some(id)),
+            ProviderKind::Claude => active_claude_id.as_ref() == Some(&acc.id),
+            ProviderKind::Antigravity => active_ag_id.as_ref() == Some(&acc.id),
+        };
+    }
+    dashboard
+}
+
+pub(crate) fn active_policy(policies: &[ProtectedCapacityPolicy], provider: ProviderKind, now: DateTime<Utc>) -> Option<&ProtectedCapacityPolicy> {
+    policies.iter().filter(|p| p.provider == provider && p.protected_pct > 0.0 && p.protected_until.is_none_or(|end| end > now))
+        .max_by(|a, b| a.protected_pct.total_cmp(&b.protected_pct))
+}
+
+fn protection_note(policy: &ProtectedCapacityPolicy, ko: bool) -> String {
+    let pct = policy.protected_pct;
+    if let Some(until) = policy.protected_until {
+        let local = until.with_timezone(&Local);
+        let time = local.format("%H:%M");
+        lfmt!(ko, ("{time}까지 {pct}% 보호 중"), ("Protected {pct}% until {time}"))
+    } else {
+        lfmt!(ko, ("{pct}% 보호 중"), ("Protected {pct}%"))
+    }
+}
+
+/// Snapshot-only scoring for replay and simulation. Local sign-in detection belongs to the live dashboard.
+pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, now: DateTime<Utc>) -> DashboardResponse {
+    let (host_tz, ko) = (host_iana_tz(), lang.eq_ignore_ascii_case("ko"));
+    let notes = PolicyNotes::new(ko);
 
     let n = store.accounts.len();
     let (mut public_accounts, mut recommendations, mut raw_scores, mut timeline) =
@@ -1073,7 +1098,23 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
             has_usable_quota, has_usable_banked_now, missing_primary_quota, active_global_reset, native_app_note: &native_app_note,
         };
 
-        let (raw_score, reasons, headline, action_tip) = score_account(&state, &notes, &signals);
+        let (mut raw_score, mut reasons, mut headline, mut action_tip) = score_account(&state, &notes, &signals);
+        let policy = active_policy(&store.protected_capacity, acc.provider, now);
+        let protected_pct = policy.map_or(0.0, |p| p.protected_pct);
+        let policy_note = policy.map(|p| protection_note(p, ko));
+        let remaining = weekly_rem.or(session_rem);
+        let eligible_remaining_pct = policy.and(remaining).map(|rem| (rem - protected_pct).max(0.0));
+        if let Some(note) = &policy_note {
+            reasons.push(note.clone());
+            if let (Some(rem), Some(eligible)) = (remaining, eligible_remaining_pct) {
+                // Scale the unrounded sort key as well as the displayed score.
+                raw_score *= if rem > 0.0 { eligible / rem } else { 0.0 };
+                if eligible == 0.0 {
+                    headline = note.clone();
+                    action_tip = loc(ko, "보호된 한도입니다. 다른 계정을 사용하세요.", "Capacity reserved. Use another account.").into();
+                }
+            }
+        }
         raw_scores.insert(acc.id.clone(), raw_score);
         let score = raw_score.clamp(0.0, 100.0);
         let rounded_score = round1(score);
@@ -1094,15 +1135,10 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
                 banked_count: banked.len(), earliest_banked_expiry_hours: earliest_banked_hours,
                 renewal_days_left, auto_renew: acc.billing.auto_renew,
                 subscription_cutoff_risk: ending_within_14d && !subscription_ended, surviving_banked_count,
-                protected_pct: 0.0, eligible_remaining_pct: None, policy_note: None,
+                protected_pct, eligible_remaining_pct, policy_note,
             });
         }
 
-        let is_active_local = match acc.provider {
-            ProviderKind::Codex => active_codex_id.as_deref().is_some_and(|aid| acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()) == Some(aid)),
-            ProviderKind::Claude => active_claude_id.as_ref() == Some(&acc.id),
-            ProviderKind::Antigravity => active_ag_id.as_ref() == Some(&acc.id),
-        };
         public_accounts.push(PublicAccount {
             id: acc.id.clone(), provider: acc.provider, provider_name: acc.provider.display_name().to_owned(),
             source: acc.source, label: acc.label.clone(), email: acc.email.clone(),
@@ -1119,7 +1155,7 @@ fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lang: &str, no
                 v
             }),
             last_synced_at: acc.last_synced_at, last_error: acc.last_error.clone(),
-            has_credentials: acc.credentials.is_some(), is_active_local,
+            has_credentials: acc.credentials.is_some(), is_active_local: false,
             is_active_api_credit: store.active_api_accounts.get(&acc.provider).map(String::as_str) == Some(acc.id.as_str()),
             enabled: acc.enabled, burn_score: rounded_score, burn_reasons: reasons,
         });
@@ -1186,6 +1222,38 @@ mod tests {
     }
     fn make_account(id: &str, p: ProviderKind, plan: &str, wk_rem: f64, wk_hrs: i64, banked: &[i64]) -> AccountRecord { make_account_at(Utc::now(), id, p, plan, wk_rem, wk_hrs, banked) }
     fn policy_now() -> DateTime<Utc> { local_end_of_day_utc("2030-05-10").unwrap() }
+
+    #[test]
+    fn protected_capacity_scales_score_then_releases_at_the_deadline() {
+        let now = policy_now();
+        let mut store = PersistedStore { accounts: vec![
+            make_account_at(now, "urgent", Codex, "Pro", 80.0, 3, &[]),
+            make_account_at(now, "other", Claude, "Pro", 70.0, 96, &[]),
+        ], ..Default::default() };
+        let build = |store: &PersistedStore, lang| build_dashboard_at(store, NewsSnapshot::default(), lang, now);
+        let before = build(&store, "en");
+        let first = &before.recommendations[0];
+        assert_eq!(first.account_id, "urgent");
+        assert!(first.policy_note.is_none());
+        let until = now + Duration::hours(1);
+        store.protected_capacity.push(serde_json::from_value(serde_json::json!({
+            "provider": "codex", "protected_pct": 40.0, "protected_until": until
+        })).unwrap());
+        let partial = build(&store, "en");
+        let rec = &partial.recommendations[0];
+        assert_eq!((rec.protected_pct, rec.eligible_remaining_pct), (40.0, Some(40.0)));
+        assert!(rec.score < first.score && rec.score > 0.0);
+        assert!(rec.policy_note.as_deref().unwrap().contains("Protected 40% until"));
+        store.protected_capacity[0].protected_pct = 90.0;
+        let protected = build(&store, "ko");
+        assert_eq!(protected.recommendations[0].account_id, "other");
+        let last = &protected.recommendations[1];
+        assert_eq!((last.score, last.eligible_remaining_pct), (0.0, Some(0.0)));
+        assert!(last.policy_note.as_deref().unwrap().contains("까지 90% 보호 중"));
+        let released = build_dashboard_at(&store, NewsSnapshot::default(), "en", until);
+        assert_eq!(released.recommendations[0].account_id, "urgent");
+        assert!(released.recommendations[0].policy_note.is_none());
+    }
     fn billing_iso(days: i64) -> String { (policy_now().with_timezone(&Local).date_naive() + Duration::days(days)).to_string() }
     fn ending(p: ProviderKind, days: i64, resets: &[i64]) -> AccountRecord {
         let mut acc = make_account_at(policy_now(), p.as_str(), p, "Plus", 50.0, 192, resets);
