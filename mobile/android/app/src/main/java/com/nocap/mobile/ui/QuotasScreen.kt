@@ -612,23 +612,24 @@ fun QuotasScreen(
 
     Column(modifier.fillMaxSize().background(colors.background)) {
         // Distinct Underline Sub-Tabs (visually subordinate to the parent SegmentedTabs, saving ~52dp of fixed header!)
+        val koLocale = Locale.getDefault().language == "ko"
         val subTabs = listOf(
-            tr("한눈에", "Overview"),
-            tr("계정 ${roster.size}", "Accounts ${roster.size}"),
-            tr("일정", "Deadlines"),
-            tr("본전 달성률", "Value"),
+            tr("한눈에", "Overview") to if (koLocale) 1.0f else 1.05f,
+            tr("계정 ${roster.size}", "Accounts ${roster.size}") to if (koLocale) 1.05f else 1.28f,
+            tr("일정", "Deadlines") to if (koLocale) 0.78f else 1.15f,
+            tr("본전 달성률", "Value") to if (koLocale) 1.42f else 0.78f,
         )
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(Modifier.weight(1f)) {
-                subTabs.forEachIndexed { idx, title ->
+                subTabs.forEachIndexed { idx, (title, weight) ->
                     val selected = pagerState.currentPage == idx
                     val indicator = LocalInstrumentTokens.current.signalOrange
                     Box(
                         Modifier
-                            .weight(1f)
+                            .weight(weight)
                             .clickable { scope.launch { pagerState.animateScrollToPage(idx) } }
                             .drawBehind {
                                 if (selected) {
