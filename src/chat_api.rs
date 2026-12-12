@@ -25,7 +25,7 @@ type Bf<'a, T> = BridgeFuture<'a, T>;
 pub(crate) fn map_provider(kind: models::ProviderKind) -> Provider {
     match kind { models::ProviderKind::Codex => Provider::Codex, models::ProviderKind::Claude => Provider::Claude, models::ProviderKind::Antigravity => Provider::Antigravity }
 }
-fn provider_kind(provider: Provider) -> models::ProviderKind {
+pub(crate) fn provider_kind(provider: Provider) -> models::ProviderKind {
     match provider { Provider::Codex => models::ProviderKind::Codex, Provider::Claude => models::ProviderKind::Claude, Provider::Antigravity => models::ProviderKind::Antigravity }
 }
 fn provider_idx(p: Provider) -> usize { match p { Provider::Codex => 0, Provider::Claude => 1, Provider::Antigravity => 2 } }
@@ -254,9 +254,28 @@ mod quota_projection {
         news
     }
 
+    fn map_auto_redeem_status(s: &models::AutoRedeemStatusSummary) -> RemoteAutoRedeemStatus {
+        RemoteAutoRedeemStatus {
+            armed_count: s.armed_count,
+            keep_awake_active: s.keep_awake_active,
+            next_credit_label: s.next_credit_label.as_deref().map(public_text),
+            next_account_label: s.next_account_label.as_deref().map(public_text),
+            next_provider: s.next_provider.map(map_provider),
+            next_expires_at: iso(s.next_expires_at),
+            next_trigger_at: iso(s.next_trigger_at),
+            next_usable_now: s.next_usable_now,
+            next_has_usage: s.next_has_usage,
+            next_skip_reason: s.next_skip_reason.as_deref().map(public_text),
+            last_attempt_at: iso(s.last_attempt_at),
+            last_attempt_outcome: s.last_attempt_outcome.as_deref().map(public_text),
+            last_attempt_error: s.last_attempt_error.as_deref().map(public_text),
+        }
+    }
+
     pub(super) fn project(
         snapshot: &models::PersistedStore, dash: models::DashboardResponse,
         usage: analytics::UsageAnalytics, monthly: Option<&analytics::UsageAnalytics>,
+        auto_redeem: Option<&models::AutoRedeemStatusSummary>,
     ) -> RemoteQuotas {
         let baseline = monthly.unwrap_or(&usage);
         let by_id: HashMap<_, _> = snapshot.accounts.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -276,7 +295,7 @@ mod quota_projection {
                 | "credit_expiry" | "perk_credit_expiry" | "global_reset" | "promo_expiry"
             )).map(Into::into).collect(),
             analytics: Some(usage.into()),
-            auto_redeem_status: None,
+            auto_redeem_status: auto_redeem.map(map_auto_redeem_status),
             protected_capacity: dash.protected_capacity.into_iter().map(|p| RemoteProtectedCapacity {
                 provider: map_provider(p.provider),
                 protected_pct: p.protected_pct,
@@ -422,12 +441,16 @@ impl RemoteBridge for AppRemoteBridge {
             let (snapshot, news) = (state.store.snapshot().await, state.news.read().await.clone());
             let lang = if query.lang.as_deref() == Some("ko") { "ko" } else { "en" };
             let range = AnalyticsRange::from_str_lossy(query.range.as_deref());
+            let attempts = state.auto_redeem_state.lock().await.clone();
+            let last = state.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()).clone();
             tokio::task::spawn_blocking(move || {
                 let dash = crate::advisor::build_dashboard(&snapshot, quota_projection::dashboard_news(news, lang), lang);
+                let awake = crate::should_keep_awake_for_banked_redeem(&snapshot, &attempts, dash.generated_at);
+                let status = crate::auto_redeem_status_summary(&snapshot, &attempts, last, awake, lang, dash.generated_at);
                 let usage = crate::analytics_for_dashboard(&snapshot, &dash, range);
                 let monthly = (range != AnalyticsRange::Days30)
                     .then(|| crate::analytics_for_dashboard(&snapshot, &dash, AnalyticsRange::Days30));
-                quota_projection::project(&snapshot, dash, usage, monthly.as_ref())
+                quota_projection::project(&snapshot, dash, usage, monthly.as_ref(), status.as_ref())
             }).await.map_err(|_| "unavailable".into())
         })
     }
@@ -572,6 +595,36 @@ pub async fn ws_chat(State(state): App, headers: HeaderMap, ws: WebSocketUpgrade
 
 pub async fn get_harness_capabilities(State(state): App) -> impl IntoResponse { Json(state.harness.probe_capabilities_fresh().await) }
 pub async fn get_harness_threads(State(state): App) -> impl IntoResponse { Json(state.harness.list_threads()) }
+
+async fn relay_dashboard(state: &AppState) -> Result<models::DashboardResponse, String> {
+    let snapshot = state.store.snapshot().await;
+    let news = state.news.read().await.clone();
+    tokio::task::spawn_blocking(move || crate::advisor::build_dashboard(&snapshot, news, "en"))
+        .await.map_err(|_| "unavailable".into())
+}
+
+// Host route entry points. Pass the authenticated device from the gateway
+// extension for /api/remote/relay/* and None only for local desktop routes.
+#[allow(dead_code)]
+pub async fn handle_remote_relay_preview(
+    state: &AppState, device: Option<&AuthenticatedDevice>, req: &RemoteRelayPreviewReq,
+) -> Result<RemoteRelayPreview, String> {
+    let dash = relay_dashboard(state).await?;
+    crate::relay::build_relay_preview(&state.harness, &dash, req, device.is_some()).await
+}
+
+#[allow(dead_code)]
+pub async fn handle_remote_relay_execute(
+    state: &AppState, device: Option<&AuthenticatedDevice>, req: &RemoteRelayExecuteReq,
+) -> Result<RemoteRelayExecuteReply, String> {
+    let harness = match device {
+        Some(dev) if !dev.allow_write => return Err("permission_denied".into()),
+        Some(dev) => state.harness.with_remote_scope(dev.allow_write, dev.allow_approvals),
+        None => state.harness.clone(),
+    };
+    let dash = relay_dashboard(state).await?;
+    crate::relay::execute_relay_handoff(&harness, &dash, req, device.is_some()).await
+}
 
 pub mod desktop_harness {
     use super::*;
@@ -793,12 +846,7 @@ pub mod desktop_harness {
     }
 }
 
-#[derive(Deserialize)]
-pub struct CreateThreadReq {
-    pub provider: Provider, #[serde(default)] pub cwd: Option<String>, #[serde(default)] pub resume_id: Option<String>,
-    #[serde(default)] pub continue_from: Option<ContinueFrom>, #[serde(default)] pub settings: Option<ProviderSettings>,
-    #[serde(default)] pub initial_prompt: Option<String>, #[serde(default)] pub command_id: Option<String>, #[serde(default)] pub create_worktree: bool,
-}
+pub use harness::CreateThreadReq;
 fn cmd_id_or_new(command_id: Option<String>) -> String { command_id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string()) }
 pub async fn post_harness_thread(State(state): App, Json(r): Json<CreateThreadReq>) -> impl IntoResponse {
     let cmd = cmd_id_or_new(r.command_id);
@@ -1111,7 +1159,53 @@ mod tests {
         })).unwrap();
         let snap = PersistedStore { accounts: vec![account], ..Default::default() };
         let dash = advisor::build_dashboard(&snap, NewsSnapshot::default(), "en");
-        assert!(quota_projection::project(&snap, dash, Default::default(), None).accounts[0].startable_window_ids.is_empty());
+        assert!(quota_projection::project(&snap, dash, Default::default(), None, None).accounts[0].startable_window_ids.is_empty());
+    }
+
+    #[test]
+    fn quota_projection_preserves_final_cycle_redeem_status_and_protected_capacity() {
+        use crate::{advisor, models::*};
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let snap = PersistedStore {
+            protected_capacity: vec![ProtectedCapacityPolicy {
+                provider: ProviderKind::Claude, protected_pct: 25.0, protected_until: Some(at),
+                note: Some("Reserve for fixture@example.invalid".into()),
+            }],
+            ..Default::default()
+        };
+        let mut dash = advisor::build_dashboard(&snap, NewsSnapshot::default(), "en");
+        dash.timeline.push(TimelineEvent {
+            id: "fixture-cycle".into(), kind: "final_cycle".into(), at, days_from_now: 2.0,
+            provider: Some(ProviderKind::Claude), account_id: None, account_label: "Fixture".into(),
+            title: "Final cycle".into(), detail: "Last window".into(), urgent: true, nominal_at: None,
+            value_usd: None, tokens: None, remaining_percent: None, policy_tag: None, policy_note: None,
+        });
+        let status = AutoRedeemStatusSummary {
+            armed_count: 2, keep_awake_active: true, next_provider: Some(ProviderKind::Claude),
+            next_account_label: Some("fixture@example.invalid".into()),
+            next_credit_label: Some("Credit fixture@example.invalid".into()),
+            next_expires_at: Some(at), next_trigger_at: Some(at), next_usable_now: false, next_has_usage: true,
+            next_skip_reason: Some("Wait fixture@example.invalid".into()), last_attempt_at: Some(at),
+            last_attempt_outcome: Some("failed".into()), last_attempt_error: Some("Retry fixture@example.invalid".into()),
+        };
+        let q = quota_projection::project(&snap, dash, Default::default(), None, Some(&status));
+        assert!(q.timeline.iter().any(|e| e.kind == "final_cycle" && e.at == at.to_rfc3339()));
+        assert!(!serde_json::to_string(&q).unwrap().contains("fixture@example.invalid"));
+        let s = q.auto_redeem_status.unwrap();
+        assert_eq!((s.armed_count, s.next_provider), (2, Some(Provider::Claude)));
+        assert!(s.keep_awake_active && s.next_has_usage && !s.next_usable_now);
+        assert_eq!(s.next_expires_at, Some(at.to_rfc3339()));
+        assert_eq!(s.next_trigger_at, Some(at.to_rfc3339()));
+        assert_eq!(s.last_attempt_at, Some(at.to_rfc3339()));
+        assert_eq!(s.last_attempt_outcome.as_deref(), Some("failed"));
+        assert_eq!(s.next_account_label.as_deref(), Some("fi•••"));
+        assert_eq!(s.next_credit_label.as_deref(), Some("Credit fi•••"));
+        assert_eq!(s.next_skip_reason.as_deref(), Some("Wait fi•••"));
+        assert_eq!(s.last_attempt_error.as_deref(), Some("Retry fi•••"));
+        let policy = &q.protected_capacity[0];
+        assert_eq!((policy.provider, policy.protected_pct), (Provider::Claude, 25.0));
+        assert_eq!(policy.protected_until, Some(at.to_rfc3339()));
+        assert_eq!(policy.note.as_deref(), Some("Reserve for fi•••"));
     }
 
     #[test]
@@ -1141,7 +1235,7 @@ mod tests {
             daily_14d: vec![analytics::DailySpendBucket { date: "2026-10-19".into(), tokens: 123, api_usd: 2.0 }], ..Default::default()
         };
         let base = analytics::UsageAnalytics { overall_utilization_pct: Some(75.0), total_utilized_usd: 30.0, ..Default::default() };
-        let q = quota_projection::project(&snap, dash, usage, Some(&base));
+        let q = quota_projection::project(&snap, dash, usage, Some(&base), None);
         let json = serde_json::to_string(&q).unwrap();
         for s in ["private-", "fixture@example.invalid", "grant_id", "preferred_browser", "last_error", "access_token", "refresh_token", "feed_items", "\"email\"", "\"credentials\""] {
             assert!(!json.contains(s), "leaked {s}");
