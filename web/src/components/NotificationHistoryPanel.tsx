@@ -33,6 +33,7 @@ interface Props {
   open: boolean;
   lang: Lang;
   privacy: boolean;
+  presentationMode?: boolean;
   accountLabels?: string[];
   notifEnabled: boolean;
   togglingNotif: boolean;
@@ -106,6 +107,7 @@ export default function NotificationHistoryPanel({
   open,
   lang,
   privacy,
+  presentationMode = false,
   accountLabels = EMPTY_LABELS,
   notifEnabled,
   togglingNotif,
@@ -183,7 +185,7 @@ export default function NotificationHistoryPanel({
       return;
     }
     onClose();
-  });
+  }, () => bulkBusy);
 
   const loadHistory = useCallback(async (silent = false) => {
     const seq = ++loadSeqRef.current;
@@ -228,14 +230,17 @@ export default function NotificationHistoryPanel({
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return items.filter((item) => {
+    const visible = presentationMode ? items.map(item => ({
+      ...item, title: item.category.toUpperCase(), body: '',
+    })) : items;
+    return visible.filter((item) => {
       if (category !== 'all' && item.category !== category) return false;
       if (!q) return true;
       const title = maskNotificationText(item.title, privacy, accountLabels).toLowerCase();
       const body = maskNotificationText(item.body, privacy, accountLabels).toLowerCase();
       return title.includes(q) || body.includes(q);
     });
-  }, [items, category, query, privacy, accountLabels]);
+  }, [items, category, query, privacy, presentationMode, accountLabels]);
 
   // Keep selections scoped to currently visible filtered items so hidden alerts are never deleted accidentally.
   useEffect(() => {
@@ -467,7 +472,7 @@ export default function NotificationHistoryPanel({
     <>
       <div
         className="fixed inset-0 z-40 bg-black/20 backdrop-blur-[1px]"
-        onClick={onClose}
+        onClick={() => { if (!bulkBusy) onClose(); }}
         aria-hidden="true"
       />
       <aside
@@ -485,7 +490,7 @@ export default function NotificationHistoryPanel({
       >
         {/* Header */}
         <div
-          className="flex items-center justify-between gap-2 border-b border-dashed px-4 py-3"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-dashed px-4 py-3"
           style={{ borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -582,7 +587,7 @@ export default function NotificationHistoryPanel({
               <Settings className="h-3.5 w-3.5" />
             </button>
 
-            <CloseButton onClick={onClose} label={t('닫기', 'Close')} />
+            <CloseButton disabled={bulkBusy} onClick={onClose} label={t('닫기', 'Close')} />
           </div>
         </div>
 
@@ -720,7 +725,7 @@ export default function NotificationHistoryPanel({
                 disabled={selectedIds.size === 0 || bulkBusy}
                 onClick={handleDeleteSelected}
                 className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold text-white transition hover:opacity-90 cursor-pointer disabled:opacity-40"
-                style={{ backgroundColor: '#dc2626' }}
+                style={{ backgroundColor: 'var(--danger-solid, #b91c1c)' }}
               >
                 {bulkBusy ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -774,7 +779,7 @@ export default function NotificationHistoryPanel({
                   disabled={bulkBusy}
                   onClick={() => void handleConfirmClear(confirmClear)}
                   className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[10.5px] font-semibold text-white cursor-pointer disabled:opacity-50"
-                  style={{ backgroundColor: '#dc2626' }}
+                  style={{ backgroundColor: 'var(--danger-solid, #b91c1c)' }}
                 >
                   {bulkBusy && <Loader2 className="h-3 w-3 animate-spin" />}
                   <span>{t('삭제', 'Delete')}</span>
@@ -892,7 +897,7 @@ export default function NotificationHistoryPanel({
                           : Flame;
                     const catColor =
                       item.category === 'session'
-                        ? '#2362db'
+                        ? 'var(--info-ink, var(--provider-antigravity, #2563eb))'
                         : item.category === 'system'
                           ? 'var(--warn-ink)'
                           : 'var(--ok-ink)';

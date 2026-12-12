@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from '
 import type { CSSProperties, ReactNode } from 'react';
 import {
   ArrowRight, Ban, CalendarClock, Check, ChevronDown, ChevronRight, CircleCheck, Copy, ExternalLink,
-  Eye, EyeOff, Gift, Info, KeyRound, Loader2, Play, Repeat, Save, ShieldCheck, Terminal, Trash2, TriangleAlert, Users, Wallet, X,
+  Eye, EyeOff, Gift, Info, KeyRound, Loader2, Play, Repeat, Save, ShieldCheck, Terminal, Trash2, TriangleAlert, Users, Wallet,
 } from 'lucide-react';
 import type { Lang } from '../i18n';
 import type { AccountPerksSummary, ApiCreditVaultMeta, InstalledBrowser, PublicAccount, SubscriptionPerk } from '../types';
@@ -12,7 +12,7 @@ import {
 } from '../perksMeta';
 import { maskIdentity, providerMeta } from '../utils';
 import { fmtUsd, okPillStyle as okPill, perMonth, perkGroup, type PerkGroup, warnPillStyle as warnPill } from './AccountPerksStrip';
-import { inputStyle, ModalShell, Notice, primaryStyle, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, inputStyle, modalBody, ModalShell, Notice, primaryStyle, tr, useEscape, useLatest } from './modalShared';
 
 const EMPTY_PREVIEW = { country: null as string | null, summary: null as AccountPerksSummary | null, loading: false, error: null as string | null };
 
@@ -251,8 +251,8 @@ function PerksModalInner({
   const spin = <Loader2 className="h-3.5 w-3.5 animate-spin" style={S_MUTED} aria-hidden />;
 
   return (
-    <ModalShell onClose={onClose} canClose={() => !closeLocked} className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-[10px] border shadow-xl text-[var(--ink)]">
-      <div className="flex items-start justify-between gap-3 border-b border-dashed px-5 pb-3.5 pt-4" style={S_BORDER}>
+    <ModalShell onClose={onClose} canClose={() => !closeLocked} framed labelledBy={titleId} className="max-w-2xl">
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-dashed px-5 pb-3.5 pt-4" style={S_BORDER}>
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Gift className="h-4 w-4 shrink-0" style={S_SEC} aria-hidden />
@@ -276,13 +276,11 @@ function PerksModalInner({
             )}
           </div>
         </div>
-        <button type="button" disabled={closeLocked} onClick={() => !closeLocked && onClose()} aria-label={t('닫기', 'Close')} className="cursor-pointer rounded-md p-1 transition hover:opacity-70 disabled:cursor-default disabled:opacity-40" style={S_MUTED}>
-          <X className="h-4 w-4" />
-        </button>
+        <CloseButton disabled={closeLocked} onClick={onClose} label={t('닫기', 'Close')} />
       </div>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-        <div className="space-y-2.5 rounded-xl border p-3" style={S_CARD_SUBTLE}>
+      <div className={modalBody + ' space-y-4'}>
+        <div className="space-y-2.5 rounded-[7px] border p-3" style={S_CARD_SUBTLE}>
           {onFetchPreviewPerks && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="mr-1 inline-flex items-center gap-1 text-[11px] font-semibold" style={S_SEC}>
@@ -344,7 +342,7 @@ function PerksModalInner({
         )}
 
         {tierBanner && (
-          <div className="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-[11.5px] leading-relaxed" style={{ ...S_CARD_SUBTLE, ...S_SEC }}>
+          <div className="flex items-start gap-2 rounded-[7px] border px-3 py-2.5 text-[11.5px] leading-relaxed" style={{ ...S_CARD_SUBTLE, ...S_SEC }}>
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" style={S_MUTED} aria-hidden />
             <div>
               <p>{tierBanner}</p>
@@ -355,10 +353,10 @@ function PerksModalInner({
           </div>
         )}
 
-        {actionError && <Notice tone="danger" className="rounded-xl text-[11.5px]">{actionError}</Notice>}
+        {actionError && <Notice tone="danger" className="rounded-[7px] text-[11.5px]">{actionError}</Notice>}
 
         {!summary ? (
-          <div className="rounded-xl border px-4 py-8 text-center text-xs" style={{ ...S_BORDER, ...S_MUTED }}>
+          <div className="rounded-[7px] border px-4 py-8 text-center text-xs" style={{ ...S_BORDER, ...S_MUTED }}>
             {preview.loading ? t('혜택 정보를 불러오는 중…', 'Loading perks…') : t('이 계정의 플랜에 대한 혜택 정보가 아직 없습니다.', 'No perk information for this plan yet.')}
           </div>
         ) : (
@@ -388,7 +386,7 @@ function PerksModalInner({
             )}
 
             {unlinkedOnly && groups.available.length === 0 && groups.caveat.length === 0 && (
-              <p className="rounded-xl border px-4 py-6 text-center text-xs" style={{ ...S_BORDER, ...S_MUTED }}>
+              <p className="rounded-[7px] border px-4 py-6 text-center text-xs" style={{ ...S_BORDER, ...S_MUTED }}>
                 {t('모든 연동 필요 혜택이 연결되었습니다.', 'All action-required perks are linked.')}
               </p>
             )}
@@ -486,7 +484,7 @@ function PreviewComparison({ diff, ko, fromBadge, toBadge }: { diff: PreviewDiff
     { tone: 'warn' as const, sign: '−', label: t(`이용 불가로 바뀜 ${diff.lost.length}`, `${diff.lost.length} no longer available`), items: diff.lost },
   ].filter((r) => r.items.length > 0);
   return (
-    <div className="rounded-xl border px-3 py-2.5 text-[11.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+    <div className="rounded-[7px] border px-3 py-2.5 text-[11.5px]" style={{ borderColor: 'var(--border-strong)' }}>
       <div className="flex flex-wrap items-center gap-1.5 font-semibold">
         <span className="font-mono-num">{fromBadge}</span>
         <ChevronRight className="h-3 w-3" style={S_MUTED} aria-hidden />
@@ -544,7 +542,7 @@ const PerkRow = memo(function PerkRow({ perk, group, locked, claiming, openingKe
     : [];
 
   return (
-    <li className="rounded-xl border px-3 py-2.5" style={{ backgroundColor: unavailable ? 'transparent' : 'var(--surface)', borderColor: needsAction ? 'var(--warn-border)' : 'var(--border)', borderStyle: unavailable ? 'dashed' : 'solid' }}>
+    <li className="rounded-[7px] border px-3 py-2.5" style={{ backgroundColor: unavailable ? 'transparent' : 'var(--surface)', borderColor: needsAction ? 'var(--warn-border)' : 'var(--border)', borderStyle: unavailable ? 'dashed' : 'solid' }}>
       <div className="flex items-start gap-3">
         <div className={`min-w-0 flex-1 ${unavailable ? 'opacity-70' : ''}`}>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -646,7 +644,7 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
   ];
 
   return (
-    <div className="mt-2.5 space-y-2.5 rounded-xl border p-3" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: perk.claimed ? 'var(--ok-border)' : 'var(--border-strong)' }}>
+    <div className="mt-2.5 space-y-2.5 rounded-[7px] border p-3" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: perk.claimed ? 'var(--ok-border)' : 'var(--border-strong)' }}>
       <div className="space-y-0.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <Terminal className="h-3.5 w-3.5 shrink-0" style={{ color: perk.claimed ? 'var(--ok-ink)' : 'var(--ink-secondary)' }} aria-hidden />

@@ -14,8 +14,8 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
-  X,
 } from 'lucide-react';
+import { CloseButton, ModalShell, modalBody, modalHeader, useEscape } from './modalShared';
 import { api } from '../api';
 import type { Lang } from '../i18n';
 import type {
@@ -83,7 +83,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   const [copiedSession, setCopiedSession] = useState(false);
 
   const autoBootstrappedRef = useRef(false);
-  const bgPressed = useRef(false);
+  const closeLocked = syncing || savingSettings || !!exporting;
 
   const runSync = useCallback(async (force = false, silent = false) => {
     setSyncing(true);
@@ -126,20 +126,10 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
     void loadStatus();
   }, [open, loadStatus]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (selectedSession) {
-          setSelectedSession(null);
-        } else {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose, selectedSession]);
+  useEscape(open, () => {
+    if (selectedSession) setSelectedSession(null);
+    else onClose();
+  }, () => closeLocked);
 
   const handleToggleSetting = async (key: 'auto_sync' | 'redact_secrets', nextVal: boolean) => {
     if (!status) return;
@@ -251,26 +241,8 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-5 backdrop-blur-xs"
-      onMouseDown={(e) => { bgPressed.current = e.target === e.currentTarget; }}
-      onClick={(e) => {
-        if (bgPressed.current && e.target === e.currentTarget) onClose();
-        bgPressed.current = false;
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={ko ? '개인 AI 볼트' : 'Personal AI Vault'}
-        className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[10px] border shadow-2xl"
-        style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }}
-      >
-        {/* Header */}
-        <div
-          className="flex flex-wrap items-center justify-between gap-3 border-b border-dashed px-5 py-3.5"
-          style={{ borderColor: 'var(--border)' }}
-        >
+    <ModalShell framed className="max-w-4xl" onClose={onClose} canClose={() => !closeLocked} label={ko ? '개인 AI 볼트' : 'Personal AI Vault'}>
+        <header className={modalHeader + ' flex-wrap justify-between'}>
           <div className="flex items-center gap-2.5">
             <div
               className="flex h-8 w-8 items-center justify-center rounded-[7px] border"
@@ -328,23 +300,14 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               <FolderOpen className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{ko ? '폴더' : 'Folder'}</span>
             </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close"
-              className="rounded-[6px] p-1.5 transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
-              style={{ color: 'var(--ink-muted)' }}
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <CloseButton onClick={onClose} disabled={closeLocked} label={ko ? '닫기' : 'Close'} />
           </div>
-        </div>
+        </header>
 
-        {/* Body */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+        <div className={modalBody + ' space-y-4'}>
           {error && (
             <div
-              className="rounded-xl border px-3.5 py-2.5 text-xs font-medium"
+              className="rounded-[7px] border px-3.5 py-2.5 text-xs font-medium"
               style={{
                 backgroundColor: 'var(--danger-bg)',
                 borderColor: 'var(--danger-border)',
@@ -419,7 +382,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   return (
                     <div
                       key={`${turn.ts}-${idx}`}
-                      className="rounded-xl border px-3.5 py-3 text-xs leading-relaxed"
+                      className="rounded-[7px] border px-3.5 py-3 text-xs leading-relaxed"
                       style={{
                         backgroundColor: isUser ? 'var(--surface-subtle)' : 'var(--surface)',
                         borderColor: 'var(--border)',
@@ -639,7 +602,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5 text-xs font-bold">
-                      <Database className="h-3.5 w-3.5 shrink-0" style={{ color: '#2362db' }} />
+                      <Database className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--info-ink, var(--provider-antigravity, #2563eb))' }} />
                       <span>
                         {ko ? 'RAG · 개인 메모리 전체 아카이브 내보내기' : 'Export Full RAG / Memory Archive'}
                       </span>
@@ -758,7 +721,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                         </div>
                         {searchRes.hits.length === 0 ? (
                           <div
-                            className="rounded-xl border px-4 py-6 text-center text-xs"
+                            className="rounded-[7px] border px-4 py-6 text-center text-xs"
                             style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
                           >
                             {ko ? '일치하는 보관 대화가 없습니다.' : 'No matching archived conversations found.'}
@@ -815,7 +778,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                         </div>
                         {filteredRecent.length === 0 ? (
                           <div
-                            className="rounded-xl border px-4 py-6 text-center text-xs"
+                            className="rounded-[7px] border px-4 py-6 text-center text-xs"
                             style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
                           >
                             {syncing
@@ -915,7 +878,6 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
             </>
           ) : null}
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
