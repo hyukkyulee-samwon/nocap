@@ -798,7 +798,7 @@ export default function SetupGuideModal({
                   {telegram?.pairing && telegram.deep_link && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--border-strong) bg-(--ok-bg) px-3 py-2.5">
                       <div className="text-[11px] text-(--ok-ink)">
-                        <strong>@{telegram.bot_username}</strong>{' '}
+                        <strong>@{privacy ? '••••••' : telegram.bot_username}</strong>{' '}
                         {t('확인 완료! 아래 버튼을 눌러 텔레그램에서 [Start]만 탭하면 자동 완료됩니다.', 'verified! Tap [Start] in Telegram to finish automatically.')}
                       </div>
                       <ActionBtn href={telegram.deep_link} variant="primary" className="shrink-0 px-2.5 py-1 text-[11px] font-bold">

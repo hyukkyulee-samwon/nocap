@@ -347,7 +347,7 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
               preferred={candidates.find(row => row.account.provider === provider)} next={next?.account.provider === provider}
               expanded={selected} onExpand={() => setExpanded(selected ? null : provider)}
               panelId={panelId} reserved={protection(policies.find(p => p.provider === provider), at)}
-              adjust={value => void adjust(provider, value)} saving={saving} previewing={offset > 0} lang={lang} now={now} at={at} />
+              adjust={value => void adjust(provider, value)} saving={saving} previewing={offset > 0 || !!props.presentationMode} lang={lang} now={now} at={at} />
           );
         })}
       </div>

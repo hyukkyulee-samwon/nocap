@@ -40,7 +40,7 @@ internal fun ThreeChannelMixerCard(
 ) {
     val recommendations = remember(order) { order.associateBy { it.accountId } }
     val tokens = LocalInstrumentTokens.current
-    val next = order.minByOrNull { it.rank }
+    val next = order.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         mixerProviders.forEachIndexed { index, provider ->
             val ids = roster.filter { it.second == provider }.map { it.first }
@@ -205,6 +205,7 @@ internal fun AutoRedeemStatusCard(status: RemoteAutoRedeemStatus, now: Instant, 
         Text(
             listOfNotNull(
                 tr("대기 ×${status.armedCount}", "Armed ×${status.armedCount}"), attempt,
+                status.lastAttemptOutcome?.takeIf { it.isNotBlank() }?.let { if (privacy) null else it.replace('_', ' ') },
                 if (status.keepAwakeActive) tr("Mac 깨어 있음", "Mac awake") else null,
             ).joinToString(" · "),
             style = MaterialTheme.typography.bodyMedium,

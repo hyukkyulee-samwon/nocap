@@ -417,4 +417,7 @@
     <string name="relay_requires_https">Relay requires an HTTPS connection to your Mac.</string>
     <string name="relay_load_failed">Could not load the handoff preview from your Mac.</string>
     <string name="relay_unconfirmed">Handoff unconfirmed. Check your sessions before trying again.</string>
+    <string name="error_relay_preview_expired">Handoff preview expired. Tap Try again to refresh.</string>
+    <string name="error_relay_same_provider">Choose a different target AI provider.</string>
+    <string name="error_relay_dispatch_failed">Could not start the target AI agent. Try again.</string>
 </resources>

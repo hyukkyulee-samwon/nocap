@@ -69,7 +69,18 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
     } catch (e) {
       executing.current = false;
       setBusy(false);
-      setError(e instanceof Error ? e.message : String(e));
+      const raw = e instanceof Error ? e.message : String(e);
+      if (raw.includes('preview_expired')) {
+        setError(t('미리보기가 만료되었습니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Preview expired. Refresh the handoff preview and confirm again.'));
+      } else if (raw.includes('same_provider')) {
+        setError(t('원본과 다른 AI 제공자를 선택해 주세요.', 'Choose a different target provider.'));
+      } else if (raw.includes('not_a_git_repo')) {
+        setError(t('Git 저장소가 아니라 Worktree를 만들 수 없습니다. 옵션을 끄고 다시 시도하세요.', 'Workspace is not a Git repo. Uncheck isolated worktree and retry.'));
+      } else if (raw.includes('relay_dispatch_failed')) {
+        setError(t('대상 에이전트를 시작하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'Could not start the target agent. Try again.'));
+      } else {
+        setError(raw);
+      }
     }
   }
 
@@ -147,7 +158,10 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
         </label>
       </fieldset>
       <footer className="shrink-0 space-y-2 border-t border-dashed border-[var(--border)] px-5 py-3">
-        {error && <Notice tone="danger" className="max-h-20 overflow-auto break-words">{error}</Notice>}
+        {error && <div className="flex items-start gap-2">
+          <Notice tone="danger" className="min-w-0 flex-1 max-h-20 overflow-auto break-words">{error}</Notice>
+          <button type="button" className={keyClass + ' shrink-0'} disabled={busy} onClick={() => setAttempt(n => n + 1)}>{t('다시 불러오기', 'Refresh')}</button>
+        </div>}
         <div className="flex flex-wrap justify-end gap-2">
           <button type="button" className={keyClass} disabled={busy} onClick={onClose}>{t('취소', 'Cancel')}</button>
           <button type="button" className="te-key-signal inline-flex cursor-pointer items-center gap-2 rounded-[6px] px-3 py-2 font-semibold disabled:opacity-45"

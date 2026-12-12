@@ -401,6 +401,12 @@ export default function App() {
     localStorage.setItem('nocap-theme', dark ? 'dark' : 'light');
     return () => cancelAnimationFrame(frame);
   }, [dark]);
+  useEffect(() => {
+    try {
+      (window as { webkit?: { messageHandlers?: { nocapSync?: { postMessage?: (v: unknown) => void } } } })
+        .webkit?.messageHandlers?.nocapSync?.postMessage?.({ action: 'setPrivacy', enabled: privacyMask || presentationMode });
+    } catch { /* ignore outside macOS WebKit */ }
+  }, [privacyMask, presentationMode]);
   useEffect(() => { document.documentElement.lang = lang; localStorage.setItem('nocap-lang', lang); }, [lang]);
 
   // Cleanup timers on unmount
