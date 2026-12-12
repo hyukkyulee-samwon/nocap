@@ -125,6 +125,27 @@ impl MobileAlertBus {
         });
     }
 
+    /// Route the notification back to the blocked thread so visibility and
+    /// epoch checks still apply if the user unshares or replaces it.
+    #[cfg_attr(not(test), allow(dead_code))] // Host opt-in, like the relay routes.
+    pub fn publish_relay_suggested(&self, thread: &HarnessThreadSummary, target: Provider, detail: &str) {
+        if !thread.remote_shared || target == thread.provider { return; }
+        let title = format!("{} 한도 도달 · {}로 이어하기", thread.provider.display_name(), target.display_name());
+        // A lock-screen suggestion needs only a short public reason. Avoid
+        // forwarding provider diagnostics or opaque credentials.
+        let reason = detail.lines().next().unwrap_or_default().trim();
+        let body = if reason.is_empty() || reason.chars().count() > 240
+            || reason.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.')).any(|word| word.len() >= 24)
+        {
+            "이어서 진행할 작업을 확인하세요."
+        } else { reason };
+        self.publish(MobileAlertCategory::QuotaReset, Some(thread.provider), &title, body, MobileAlertTarget::Thread {
+            thread_id: thread.thread_id.clone(),
+            thread_epoch: Some(thread.epoch.clone()),
+            approval_id: None,
+        });
+    }
+
     pub fn head_cursor(&self) -> AlertCursor {
         let h = self.lock_pruned();
         AlertCursor { stream_id: self.stream_id.clone(), seq: h.alerts.back().map_or(0, |(_, a)| a.seq) }
@@ -143,6 +164,32 @@ impl MobileAlertBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_suggestions_are_shared_only_and_target_the_source_epoch() {
+        let bus = MobileAlertBus::default();
+        let mut thread = HarnessThreadSummary {
+            thread_id: "source".into(), epoch: "epoch".into(), provider: Provider::Codex,
+            native_resume_id: None, title: "private title".into(), cwd: None, remote_shared: false,
+            status: chat_protocol::ThreadRunStatus::Idle, active_turn_id: None, pending_approval_count: 0,
+            settings: chat_protocol::ProviderSettings::default_for(Provider::Codex), last_seq: 0,
+            last_completed_seq: None, updated_at: String::new(), model: None, last_error: None,
+            api_credit_route: None, parent_thread_id: None,
+        };
+        bus.publish_relay_suggested(&thread, Provider::Claude, "private");
+        assert!(bus.recent_alerts(1).is_empty());
+        thread.remote_shared = true;
+        bus.publish_relay_suggested(&thread, Provider::Claude, "Limit fixture@example.invalid\nprivate");
+        let alert = bus.recent_alerts(1).pop().unwrap();
+        assert_eq!(alert.category, MobileAlertCategory::QuotaReset);
+        assert!(alert.title.contains(Provider::Claude.display_name()));
+        assert_eq!(alert.body, "Limit fi•••");
+        bus.publish_relay_suggested(&thread, Provider::Claude, "sk-synthetic0123456789abcdefghijklmnop");
+        assert!(!bus.recent_alerts(1)[0].body.contains("sk-synthetic"));
+        assert_eq!(alert.target, MobileAlertTarget::Thread {
+            thread_id: thread.thread_id, thread_epoch: Some(thread.epoch), approval_id: None,
+        });
+    }
 
     #[test]
     fn expired_history_does_not_reuse_sequences_and_masks_emails() {
