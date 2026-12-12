@@ -35,8 +35,8 @@ android {
         applicationId = "com.nocap.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.9.0"
+        versionCode = 3
+        versionName = "1.9.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 
