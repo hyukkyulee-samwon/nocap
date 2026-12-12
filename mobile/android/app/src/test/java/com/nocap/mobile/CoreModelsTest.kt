@@ -903,8 +903,8 @@ class CoreModelsTest {
 
         val codex = providerChatSkin(Provider.Codex, false)
         val codexDark = providerChatSkin(Provider.Codex, true)
-        assertEquals(Color.White, codex.canvas)
-        assertEquals(Color(0xFF0C0D10), codexDark.canvas)
+        assertEquals(Color(0xFFE7E6DF), codex.canvas)
+        assertEquals(Color(0xFF121211), codexDark.canvas)
         assertNull(codex.userBubbleBorder)
         assertTrue(codex.userAlignEnd)
         assertFalse(codex.userPrompt)
@@ -913,24 +913,24 @@ class CoreModelsTest {
         assertEquals(CircleShape, codex.sendShape)
         assertEquals(FontFamily.SansSerif, codex.titleFont)
         assertNull(codex.latinFont)
-        // Codex is monochrome: ink on paper, and the reverse in the dark.
-        assertEquals(Color(0xFF111318) to Color.White, codex.send to codex.onSend)
-        assertEquals(Color(0xFFF4F5F7) to Color(0xFF111318), codexDark.send to codexDark.onSend)
+        // Codex is carbon monochrome: ink on stone, and stone on carbon in dark mode.
+        assertEquals(Color(0xFF181816) to Color.White, codex.send to codex.onSend)
+        assertEquals(Color(0xFFF3F2EC) to Color(0xFF181816), codexDark.send to codexDark.onSend)
         assertEquals(codex.ink, codex.accentInk)
         assertEquals(StepStyle.Inline, codex.stepStyle)
 
-        // Claude is terracotta, deepened where it has to be read as text on white.
+        // Claude is terracotta, deepened where it has to be read as text on warm stone.
         val claude = providerChatSkin(Provider.Claude, false)
-        assertEquals(Color(0xFFD97757), claude.accent)
-        assertEquals(Color(0xFFD97757), claude.send)
-        assertEquals(Color(0xFFA8502F), claude.accentInk)
+        assertEquals(Color(0xFFD96638), claude.accent)
+        assertEquals(Color(0xFFD96638), claude.send)
+        assertEquals(Color(0xFF974024), claude.accentInk)
         assertEquals(StepStyle.Tree, claude.stepStyle)
 
         // Antigravity is Gemini blue.
         val antigravity = providerChatSkin(Provider.Antigravity, false)
         val antigravityDark = providerChatSkin(Provider.Antigravity, true)
-        assertEquals(Color(0xFF2563EB), antigravity.accent)
-        assertEquals(Color(0xFF60A5FA), antigravityDark.accent)
+        assertEquals(Color(0xFF2362DB), antigravity.accent)
+        assertEquals(Color(0xFF5B8FFF), antigravityDark.accent)
         assertEquals(antigravity.accent, antigravity.send)
         assertEquals(StepStyle.Card, antigravity.stepStyle)
     }
