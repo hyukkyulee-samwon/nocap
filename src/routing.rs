@@ -1,1 +1,977 @@
-//! Unified task-aware, model-pool-aware, and protected-capacity routing engine.
+//! Shared quota reconciliation, execution preflight and forward projections.
+use crate::{advisor, models::*};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+const EMPTY_PCT: f64 = 1.0;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingQuery {
+    pub task: Option<String>,
+    pub model: Option<String>,
+    #[serde(alias = "duration")]
+    pub duration_mins: Option<u32>,
+    pub provider: Option<ProviderKind>,
+    #[serde(alias = "fallback")]
+    pub allow_fallback: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct AccountModelQuota {
+    pub remaining_pct: Option<f64>,
+    pub pool_label: Option<String>,
+    pub is_known: bool,
+    pub depleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapacityPrediction {
+    pub duration_mins: u32,
+    pub interruption_risk: String,
+    pub confidence: String,
+    pub estimated_burn_pct: Option<f64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ExecutionPlan {
+    pub selected: Option<BurnRecommendation>,
+    pub matched_task: bool,
+    pub fallback_used: bool,
+    pub ready_to_launch: bool,
+    pub required_action: Option<String>,
+    pub blocking_reason: Option<String>,
+    pub alternative: Option<BurnRecommendation>,
+    pub capacity_prediction: Option<CapacityPrediction>,
+    pub model_pool: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SequencerChannelPreview {
+    pub provider: ProviderKind,
+    pub session_5h_pct: Option<f64>,
+    pub weekly_7d_pct: Option<f64>,
+    pub resets_within_offset: bool,
+    pub next_reset_label: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SequencerSimulation {
+    pub offset_mins: i64,
+    pub simulated_at: DateTime<Utc>,
+    pub top_recommendation: Option<BurnRecommendation>,
+    pub channels: Vec<SequencerChannelPreview>,
+    pub events_crossed: Vec<String>,
+    pub assumption_note: String,
+}
+
+fn percent(w: &QuotaWindow) -> Option<f64> {
+    w.remaining_percent
+        .or_else(|| w.used_percent.map(|p| 100.0 - p))
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+fn word(text: &str, needle: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case(needle))
+}
+
+fn tagged(w: &QuotaWindow, name: &str) -> bool {
+    word(&w.id, name) || word(&w.label, name)
+}
+
+fn scope(text: &str) -> Option<&'static str> {
+    ["opus", "sonnet", "haiku", "fable"]
+        .into_iter()
+        .find(|s| word(text, s))
+}
+
+fn ag_pool(w: &QuotaWindow) -> Option<&'static str> {
+    if tagged(w, "gemini") {
+        Some("Gemini")
+    } else if tagged(w, "claude") || tagged(w, "3p") || scope(&w.label).is_some() {
+        Some("Claude")
+    } else {
+        None
+    }
+}
+
+// A session limit and a weekly limit in the same pool are simultaneous constraints.
+// Across independent Antigravity pools, prefer a usable first-party pool.
+#[derive(Default)]
+struct Pool<'a> {
+    label: Option<&'static str>,
+    windows: Vec<&'a QuotaWindow>,
+}
+
+impl Pool<'_> {
+    fn remaining(&self) -> Option<f64> {
+        self.windows
+            .iter()
+            .filter_map(|w| percent(w))
+            .min_by(f64::total_cmp)
+    }
+
+    fn quota(&self) -> AccountModelQuota {
+        let remaining_pct = self.remaining();
+        AccountModelQuota {
+            remaining_pct,
+            pool_label: self.label.map(str::to_owned),
+            is_known: remaining_pct.is_some(),
+            depleted: remaining_pct.is_some_and(|v| v <= EMPTY_PCT),
+        }
+    }
+
+    fn gauges(&self) -> (Option<f64>, Option<f64>) {
+        let min_for = |session| {
+            self.windows
+                .iter()
+                .filter(|w| is_primary_5h_window(w) == session)
+                .filter_map(|w| percent(w))
+                .min_by(f64::total_cmp)
+        };
+        (min_for(true), min_for(false))
+    }
+}
+
+fn model_pool<'a>(
+    provider: ProviderKind,
+    windows: &'a [QuotaWindow],
+    mode: Option<Session5hMode>,
+    model: Option<&str>,
+) -> Pool<'a> {
+    let model = model.map(str::trim).filter(|s| !s.is_empty());
+    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
+    let usable = windows.iter().filter(|w| {
+        !(mode == Some(Session5hMode::WeeklyOnly) && is_primary_5h_window(w))
+            && !w.label.to_ascii_lowercase().contains("extra usage")
+    });
+    let make = |label, windows: Vec<_>| Pool {
+        label: Some(label),
+        windows,
+    };
+    let claude = |m| word(m, "claude") || scope(m).is_some();
+    match provider {
+        ProviderKind::Antigravity => {
+            let family = |name| {
+                make(
+                    name,
+                    usable
+                        .clone()
+                        .filter(|w| {
+                            ag_pool(w) == Some(name) && (primary(w) || w.window_seconds.is_none())
+                        })
+                        .collect(),
+                )
+            };
+            if let Some(m) = model {
+                if word(m, "gemini") {
+                    return family("Gemini");
+                }
+                if claude(m) {
+                    return family("Claude");
+                }
+                return Pool::default();
+            }
+            let gemini = family("Gemini");
+            let third_party = family("Claude");
+            if gemini.windows.is_empty() && third_party.windows.is_empty() {
+                return make("Antigravity", usable.filter(|w| primary(w)).collect());
+            }
+            [gemini, third_party]
+                .into_iter()
+                .filter(|p| !p.windows.is_empty())
+                .min_by_key(|p| match p.remaining() {
+                    Some(v) if v > EMPTY_PCT => 0,
+                    None => 1,
+                    _ => 2,
+                })
+                .unwrap_or_default()
+        }
+        ProviderKind::Claude => {
+            if model.is_some_and(|m| !claude(m)) {
+                return Pool::default();
+            }
+            let requested_scope = model.and_then(scope);
+            let scoped = |w: &QuotaWindow| {
+                scope(&w.id)
+                    .or_else(|| scope(&w.label))
+                    .or_else(|| (w.id == "seven_day_overage_included").then_some("fable"))
+            };
+            let mut pool = make("Claude", Vec::new());
+            for w in usable {
+                if let Some(tag) = scoped(w) {
+                    if Some(tag) == requested_scope {
+                        pool.label = Some(match tag {
+                            "opus" => "Opus",
+                            "sonnet" => "Sonnet",
+                            "haiku" => "Haiku",
+                            _ => "Fable",
+                        });
+                        pool.windows.push(w);
+                    }
+                } else if primary(w) {
+                    pool.windows.push(w);
+                }
+            }
+            pool
+        }
+        ProviderKind::Codex => {
+            if model.is_some_and(|m| word(m, "spark")) {
+                return make(
+                    "Codex Spark",
+                    usable.filter(|w| tagged(w, "spark")).collect(),
+                );
+            }
+            if model.is_some_and(|m| {
+                !["gpt", "codex", "o1", "o3", "o4"]
+                    .iter()
+                    .any(|tag| word(m, tag))
+            }) {
+                return Pool::default();
+            }
+            make(
+                "Codex",
+                usable
+                    .filter(|w| {
+                        !w.id.starts_with("codex-add-")
+                            && !tagged(w, "spark")
+                            && (primary(w)
+                                || matches!(
+                                    w.id.as_str(),
+                                    "codex-primary"
+                                        | "codex-secondary"
+                                        | "primary_window"
+                                        | "secondary_window"
+                                ))
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+pub fn resolve_model_quota(
+    acc: &PublicAccount,
+    requested_model: Option<&str>,
+) -> AccountModelQuota {
+    model_pool(
+        acc.provider,
+        &acc.windows,
+        acc.session_5h_mode,
+        requested_model,
+    )
+    .quota()
+}
+
+pub fn resolve_record_model_quota(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+) -> AccountModelQuota {
+    model_pool(
+        acc.provider,
+        &acc.windows,
+        Some(acc.session_5h_mode()),
+        requested_model,
+    )
+    .quota()
+}
+
+#[allow(dead_code, reason = "Host failover entry point")]
+pub fn is_account_depleted_for_failover(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+) -> bool {
+    resolve_record_model_quota(acc, requested_model).depleted
+}
+
+// Weekly percentage points, excluding hypothetical Banked Reset redemptions.
+fn burn_pct(est: &TokenEstimate, mins: f64) -> Option<f64> {
+    let daily = est.burn_pace.as_ref()?.avg_daily_tokens;
+    (daily > 0 && est.weekly_capacity_tokens > 0)
+        .then(|| 100.0 * daily as f64 / est.weekly_capacity_tokens as f64 * (mins / 1440.0))
+}
+
+fn predict(
+    acc: &PublicAccount,
+    pool: &Pool<'_>,
+    rec: &BurnRecommendation,
+    now: DateTime<Utc>,
+    mins: u32,
+    blocked: bool,
+) -> CapacityPrediction {
+    let est = &acc.token_estimate;
+    let burn = burn_pct(est, f64::from(mins));
+    let mut prediction = CapacityPrediction {
+        duration_mins: mins,
+        interruption_risk: "unknown".into(),
+        confidence: "low".into(),
+        estimated_burn_pct: burn,
+        detail: "Insufficient usage history or quota data.".into(),
+    };
+    if blocked {
+        prediction.interruption_risk = "high".into();
+        prediction.detail = "Launch is currently blocked.".into();
+        return prediction;
+    }
+    let Some(burn) = burn else { return prediction };
+    let mut pressure = 0.0_f64;
+    let mut crossed = false;
+    let mut known = false;
+    let (session, weekly) = pool.gauges();
+    for w in &pool.windows {
+        let Some(rem) = percent(w) else { continue };
+        known = true;
+        // The provider doesn't publish a token capacity for the shorter window.
+        // Use a day's average consumption per 5h as a conservative proxy.
+        let short = is_primary_5h_window(w);
+        let demand = if short { burn * 24.0 / 5.0 } else { burn };
+        let reserve = if short && weekly.is_some() {
+            0.0
+        } else {
+            rec.protected_pct
+        };
+        let reset_fraction = w.resets_at.filter(|t| *t > now).map_or(1.0, |t| {
+            ((t - now).as_seconds_f64() / (60.0 * f64::from(mins.max(1)))).min(1.0)
+        });
+        crossed |= reset_fraction < 1.0;
+        let floor = reserve.max(EMPTY_PCT);
+        pressure = pressure
+            .max(demand * reset_fraction / (rem - floor).max(0.01))
+            .max(demand * (1.0 - reset_fraction) / (100.0 - floor).max(0.01));
+    }
+    if !known {
+        return prediction;
+    }
+    prediction.interruption_risk = if pressure >= 1.0 {
+        "high"
+    } else if pressure >= 0.5 {
+        "medium"
+    } else {
+        "low"
+    }
+    .into();
+    if session.is_none()
+        && est
+            .burn_pace
+            .as_ref()
+            .is_some_and(|p| p.daily_history.len() >= 3)
+    {
+        prediction.confidence = "medium".into();
+    }
+    prediction.detail = format!(
+        "Estimated weekly burn {burn:.1}% in {mins} min.{}{}",
+        if crossed {
+            " Includes a scheduled refill."
+        } else {
+            ""
+        },
+        if session.is_some() {
+            " 5h capacity is estimated."
+        } else {
+            ""
+        }
+    );
+    prediction
+}
+
+impl RoutingQuery {
+    pub(crate) fn task_filter(&self) -> Option<&str> {
+        self.task
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"))
+    }
+
+    fn matches_task(&self, rec: &BurnRecommendation) -> bool {
+        self.task_filter().is_none_or(|t| {
+            rec.task_tags
+                .iter()
+                .any(|tag| tag.trim().eq_ignore_ascii_case(t))
+        })
+    }
+}
+
+struct Candidate<'a> {
+    account: &'a PublicAccount,
+    rec: BurnRecommendation,
+    pool: Pool<'a>,
+    block: Option<&'static str>,
+    redeem: bool,
+}
+
+fn candidate<'a>(
+    dash: &'a DashboardResponse,
+    rec: &BurnRecommendation,
+    query: &RoutingQuery,
+) -> Option<Candidate<'a>> {
+    if query.provider.is_some_and(|p| p != rec.provider) {
+        return None;
+    }
+    let account = dash
+        .accounts
+        .iter()
+        .find(|a| a.enabled && a.id == rec.account_id && a.provider == rec.provider)?;
+    let model = query
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    let pool = model_pool(
+        account.provider,
+        &account.windows,
+        account.session_5h_mode,
+        model,
+    );
+    if model.is_some() && pool.windows.is_empty() {
+        return None;
+    }
+
+    let mut rec = rec.clone();
+    if !pool.windows.is_empty() {
+        (rec.session_remaining, rec.weekly_remaining) = pool.gauges();
+    }
+    let remaining = rec.weekly_remaining.or(rec.session_remaining);
+    if rec.protected_pct > 0.0 && model.is_some() {
+        rec.eligible_remaining_pct = remaining.map(|p| (p - rec.protected_pct).max(0.0));
+    }
+    let depleted = [rec.session_remaining, rec.weekly_remaining]
+        .into_iter()
+        .flatten()
+        .any(|p| p <= EMPTY_PCT);
+    let protected = rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0);
+    let redeem = depleted
+        && !protected
+        && rec.banked_count > 0
+        && (account.banked_resets.is_empty()
+            || account.banked_resets.iter().any(|b| {
+                b.usable_now != Some(false)
+                    && b.effective_expires_at
+                        .or(b.expires_at)
+                        .is_none_or(|exp| exp > dash.generated_at)
+            }));
+    let block = if protected {
+        Some("Protected capacity")
+    } else if redeem {
+        Some("Quota exhausted. A Banked Reset is required.")
+    } else if depleted {
+        Some("Quota exhausted")
+    } else if remaining.is_none() {
+        Some("Quota unknown")
+    } else {
+        None
+    };
+    Some(Candidate {
+        account,
+        rec,
+        pool,
+        block,
+        redeem,
+    })
+}
+
+// Use the same filtered order for the plan and the other rows printed by Cook Order.
+fn candidates<'a>(
+    dash: &'a DashboardResponse,
+    query: &'a RoutingQuery,
+    fallback: bool,
+) -> impl Iterator<Item = Candidate<'a>> {
+    dash.recommendations
+        .iter()
+        .filter(move |r| fallback || query.matches_task(r))
+        .filter_map(move |r| candidate(dash, r, query))
+}
+
+pub(crate) fn next_recommendations<'a>(
+    dash: &'a DashboardResponse,
+    query: &'a RoutingQuery,
+    plan: &'a ExecutionPlan,
+) -> impl Iterator<Item = BurnRecommendation> + 'a {
+    candidates(dash, query, plan.fallback_used)
+        .filter(move |c| {
+            plan.selected
+                .as_ref()
+                .is_some_and(|s| c.rec.account_id != s.account_id)
+        })
+        .map(|c| c.rec)
+}
+
+pub fn plan_execution(dash: &DashboardResponse, query: &RoutingQuery) -> ExecutionPlan {
+    let mut choices = candidates(dash, query, false).peekable();
+    let matched_task = choices.peek().is_some();
+    let fallback = !matched_task && query.task_filter().is_some() && query.allow_fallback;
+    let mut choices = if fallback {
+        candidates(dash, query, true).peekable()
+    } else {
+        choices
+    };
+    let Some(first) = choices.next() else {
+        return ExecutionPlan {
+            blocking_reason: Some(
+                "No eligible account matches the requested task, provider and model.".into(),
+            ),
+            ..Default::default()
+        };
+    };
+    let alternative = first
+        .block
+        .and_then(|_| choices.find(|c| c.block.is_none()).map(|c| c.rec));
+    let capacity_prediction = query.duration_mins.map(|mins| {
+        predict(
+            first.account,
+            &first.pool,
+            &first.rec,
+            dash.generated_at,
+            mins,
+            first.block.is_some(),
+        )
+    });
+    ExecutionPlan {
+        selected: Some(first.rec),
+        matched_task,
+        fallback_used: fallback,
+        ready_to_launch: first.block.is_none(),
+        required_action: first.redeem.then(|| "Redeem Banked Reset".into()),
+        blocking_reason: first.block.map(str::to_owned),
+        alternative,
+        capacity_prediction,
+        model_pool: first.pool.label.map(str::to_owned),
+    }
+}
+
+#[allow(dead_code, reason = "Host sequencer entry point")]
+pub fn simulate_dashboard_at_offset(
+    store: &PersistedStore,
+    news: &NewsSnapshot,
+    lang: &str,
+    now: DateTime<Utc>,
+    offset_mins: i64,
+) -> SequencerSimulation {
+    let offset_mins = offset_mins.clamp(0, 1440);
+    let simulated_at = now + Duration::minutes(offset_mins);
+    let crossed = |at: DateTime<Utc>| now < at && at <= simulated_at;
+    let ko = lang.eq_ignore_ascii_case("ko");
+    let baseline = advisor::build_dashboard_at(store, news.clone(), lang, now);
+    let mut projected = store.clone();
+    let mut events = Vec::new();
+    let mut resets = std::collections::HashSet::new();
+    for acc in projected.accounts.iter_mut().filter(|a| a.enabled) {
+        let Some(current) = baseline.accounts.iter().find(|a| a.id == acc.id) else {
+            continue;
+        };
+        let burn = burn_pct(&current.token_estimate, offset_mins as f64).unwrap_or(0.0);
+        let policy = advisor::active_policy(&store.protected_capacity, acc.provider, now);
+        let has_weekly = acc.windows.iter().any(is_aggregate_weekly_window);
+        for w in &mut acc.windows {
+            let short = is_primary_5h_window(w);
+            if short && current.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
+                continue;
+            }
+            if !short && !is_aggregate_weekly_window(w) && w.window_seconds != Some(604_800) {
+                continue;
+            }
+            let rem = if let Some(at) = w.resets_at.filter(|at| crossed(*at)) {
+                resets.insert(acc.provider);
+                let label = if ko { "리셋" } else { "reset" };
+                events.push((
+                    at,
+                    format!("{} · {} {label}", acc.provider.display_name(), w.label),
+                ));
+                // A fresh session is idle until its next use. Weekly clocks keep running.
+                w.resets_at = (!short).then(|| at + Duration::days(7));
+                100.0
+            } else if let Some(rem) = percent(w) {
+                let demand = if short { burn * 24.0 / 5.0 } else { burn };
+                let reserve = policy
+                    .filter(|_| !short || !has_weekly)
+                    .map_or(0.0, |p| p.protected_pct);
+                let after_release = policy
+                    .and_then(|p| p.protected_until)
+                    .filter(|t| crossed(*t))
+                    .map_or(0.0, |end| {
+                        (simulated_at - end).as_seconds_f64() / (offset_mins.max(1) as f64 * 60.0)
+                    });
+                (rem - demand)
+                    .max(rem.min(reserve) - demand * after_release)
+                    .max(0.0)
+            } else {
+                continue;
+            };
+            w.remaining_percent = Some(rem);
+            w.used_percent = Some(100.0 - rem);
+        }
+    }
+    for policy in &store.protected_capacity {
+        if policy.protected_pct > 0.0
+            && let Some(end) = policy.protected_until.filter(|t| crossed(*t))
+        {
+            let label = if ko {
+                "보호 종료"
+            } else {
+                "protection ends"
+            };
+            events.push((end, format!("{} · {label}", policy.provider.display_name())));
+        }
+    }
+    events.sort_by_key(|e| e.0);
+    let events_crossed = events
+        .into_iter()
+        .map(|(at, event)| {
+            format!(
+                "{} · {event}",
+                at.with_timezone(&chrono::Local).format("%H:%M")
+            )
+        })
+        .collect();
+
+    let dash = advisor::build_dashboard_at(&projected, news.clone(), lang, simulated_at);
+    let channels = [
+        ProviderKind::Codex,
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+    ]
+    .into_iter()
+    .map(|provider| {
+        let plan = plan_execution(
+            &dash,
+            &RoutingQuery {
+                provider: Some(provider),
+                ..Default::default()
+            },
+        );
+        let acc = dash.accounts.iter().find(|a| {
+            a.enabled
+                && a.provider == provider
+                && plan.selected.as_ref().is_none_or(|r| a.id == r.account_id)
+        });
+        let pool = acc
+            .map(|a| model_pool(provider, &a.windows, a.session_5h_mode, None))
+            .unwrap_or_default();
+        let (session_5h_pct, weekly_7d_pct) = pool.gauges();
+        let next_reset_label = pool
+            .windows
+            .iter()
+            .filter_map(|w| {
+                w.resets_at
+                    .filter(|t| *t > simulated_at)
+                    .map(|t| (t, &w.label))
+            })
+            .min_by_key(|v| v.0)
+            .map(|(t, label)| format!("{label} · {}", advisor::format_local_reset_ko_en(t, ko)));
+        let status = if plan.ready_to_launch {
+            "ready"
+        } else if plan.required_action.is_some() {
+            "banked_reset"
+        } else if plan
+            .selected
+            .is_some_and(|r| r.eligible_remaining_pct == Some(0.0))
+        {
+            "protected"
+        } else if pool.quota().depleted {
+            "depleted"
+        } else if acc.is_none() {
+            "unavailable"
+        } else {
+            "unknown"
+        };
+        SequencerChannelPreview {
+            provider,
+            session_5h_pct,
+            weekly_7d_pct,
+            resets_within_offset: resets.contains(&provider),
+            next_reset_label,
+            status: status.into(),
+        }
+    })
+    .collect();
+    SequencerSimulation {
+        offset_mins, simulated_at, top_recommendation: plan_execution(&dash, &RoutingQuery::default()).selected,
+        channels, events_crossed,
+        assumption_note: if ko { "예상 소진 속도를 적용합니다. 기록이 없으면 소진량은 0이며 예정된 리셋은 100%로 복구됩니다." }
+            else { "Uses recent burn pace, zero burn without history, and 100% after scheduled resets. No Banked Resets redeemed." }.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProviderKind::{Antigravity, Claude, Codex};
+    use serde_json::json;
+
+    fn now() -> DateTime<Utc> {
+        "2030-01-12T11:00:00Z".parse().unwrap()
+    }
+
+    fn window(id: &str, label: &str, remaining: f64, minutes: i64) -> QuotaWindow {
+        QuotaWindow {
+            id: id.into(),
+            label: label.into(),
+            remaining_percent: Some(remaining),
+            used_percent: Some(100.0 - remaining),
+            resets_at: Some(now() + Duration::minutes(minutes)),
+            window_seconds: Some(if label.contains("5h") {
+                18_000
+            } else {
+                604_800
+            }),
+            extra_note: None,
+        }
+    }
+
+    fn account(provider: ProviderKind, rem: f64) -> AccountRecord {
+        serde_json::from_value(json!({
+            "id": provider.as_str(), "provider": provider, "label": "Fixture", "enabled": true,
+            "source": "manual", "task_tags": ["test"], "windows": [window("weekly", "Weekly (7d)", rem, 3600)]
+        })).unwrap()
+    }
+
+    fn dashboard(accounts: Vec<AccountRecord>) -> DashboardResponse {
+        advisor::build_dashboard_at(
+            &PersistedStore {
+                accounts,
+                ..Default::default()
+            },
+            NewsSnapshot::default(),
+            "en",
+            now(),
+        )
+    }
+
+    fn dual() -> AccountRecord {
+        let mut acc = account(Antigravity, 0.0);
+        acc.windows = vec![
+            window("agy-0-gemini-weekly", "Gemini Weekly (7d)", 0.0, 1200),
+            window("agy-0-gemini-session", "Gemini Session (5h)", 0.0, 40),
+            window("agy-1-3p-weekly", "Claude (3P) Weekly (7d)", 75.0, 3000),
+            window("agy-1-3p-session", "Claude (3P) Session (5h)", 90.0, 120),
+        ];
+        acc
+    }
+
+    #[test]
+    fn independent_pools_agree_for_dashboard_plan_and_failover() {
+        let mut acc = dual();
+        let dash = dashboard(vec![acc.clone()]);
+        for model in [
+            None,
+            Some("CLAUDE"),
+            Some("opus"),
+            Some("claude-sonnet-4"),
+            Some("gemini-3-pro"),
+        ] {
+            let gemini = model == Some("gemini-3-pro");
+            let quota = resolve_model_quota(&dash.accounts[0], model);
+            assert_eq!(resolve_record_model_quota(&acc, model), quota);
+            assert_eq!(quota.remaining_pct, Some(if gemini { 0.0 } else { 75.0 }));
+            assert_eq!(quota.depleted, gemini);
+            assert_eq!(is_account_depleted_for_failover(&acc, model), gemini);
+            let plan = plan_execution(
+                &dash,
+                &RoutingQuery {
+                    model: model.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(plan.ready_to_launch, !gemini);
+            assert_eq!(plan.selected.unwrap().weekly_remaining, quota.remaining_pct);
+        }
+        acc.windows[2].remaining_percent = Some(1.0);
+        assert!(is_account_depleted_for_failover(&acc, None));
+        acc.windows[0].remaining_percent = Some(90.0);
+        acc.windows[2].remaining_percent = Some(15.0);
+        assert!(!is_account_depleted_for_failover(&acc, None));
+        assert!(is_account_depleted_for_failover(&acc, Some("gemini")));
+        assert!(!resolve_record_model_quota(&acc, Some("unknown")).is_known);
+        assert!(!is_account_depleted_for_failover(&acc, Some("unknown")));
+    }
+
+    #[test]
+    fn scoped_caps_bind_only_the_requested_model_and_aggregate_still_applies() {
+        let mut acc = account(Claude, 70.0);
+        acc.windows.extend([
+            window("seven_day_opus", "Opus Weekly", 0.0, 700),
+            window("seven_day_sonnet", "Sonnet Weekly", 45.0, 700),
+        ]);
+        let rem = |model| resolve_record_model_quota(&acc, model).remaining_pct;
+        assert_eq!(rem(None), Some(70.0));
+        assert_eq!(rem(Some("opus")), Some(0.0));
+        assert_eq!(rem(Some("sonnet")), Some(45.0));
+        assert_eq!(rem(Some("gemini")), None);
+        acc.windows[0].remaining_percent = Some(20.0);
+        assert_eq!(
+            resolve_record_model_quota(&acc, Some("sonnet")).remaining_pct,
+            Some(20.0)
+        );
+        acc.windows.remove(0);
+        assert!(!resolve_record_model_quota(&acc, None).is_known);
+    }
+
+    #[test]
+    fn codex_checks_both_primary_windows_and_ignores_additional_limits() {
+        let mut acc = account(Codex, 35.0);
+        acc.windows = vec![
+            window("codex-primary", "Session (5h)", 33.0, 80),
+            window("codex-secondary", "Weekly (7d)", 75.0, 600),
+            window("codex-add-0-p", "Codex Spark Session (5h)", 0.0, 100),
+        ];
+        assert_eq!(
+            resolve_record_model_quota(&acc, Some("gpt-5-codex")).remaining_pct,
+            Some(33.0)
+        );
+        assert!(is_account_depleted_for_failover(&acc, Some("spark")));
+        for i in 0..2 {
+            let mut empty = acc.clone();
+            empty.windows[i].remaining_percent = Some(1.0);
+            assert!(is_account_depleted_for_failover(&empty, None));
+        }
+    }
+
+    #[test]
+    fn fallback_relaxes_only_task_when_explicit() {
+        let dash = dashboard(vec![account(Codex, 80.0), account(Claude, 50.0)]);
+        let mut query = RoutingQuery {
+            task: Some("missing".into()),
+            provider: Some(Claude),
+            ..Default::default()
+        };
+        let plan = plan_execution(&dash, &query);
+        assert!(plan.selected.is_none() && !plan.fallback_used && !plan.matched_task);
+        query.allow_fallback = true;
+        let plan = plan_execution(&dash, &query);
+        assert_eq!(plan.selected.unwrap().provider, Claude);
+        assert!(plan.fallback_used && !plan.matched_task);
+        query.model = Some("gemini".into());
+        assert!(plan_execution(&dash, &query).selected.is_none());
+        query.model = None;
+        query.task = Some(" TeSt ".into());
+        assert!(plan_execution(&dash, &query).matched_task);
+    }
+
+    #[test]
+    fn redemption_requires_action_and_offers_only_a_ready_matching_alternative() {
+        let mut acc = account(Codex, 0.0);
+        acc.manual_banked_resets = serde_json::from_value(json!([{
+            "id": "grant", "source": "manual", "label": "Reset", "usable_now": true,
+            "expires_at": now() + Duration::hours(2)
+        }]))
+        .unwrap();
+        let mut dash = dashboard(vec![acc, account(Claude, 30.0)]);
+        let query = RoutingQuery {
+            task: Some("test".into()),
+            ..Default::default()
+        };
+        let plan = plan_execution(&dash, &query);
+        assert_eq!(plan.selected.unwrap().provider, Codex);
+        assert!(!plan.ready_to_launch);
+        assert_eq!(plan.required_action.as_deref(), Some("Redeem Banked Reset"));
+        assert_eq!(plan.alternative.unwrap().provider, Claude);
+        dash.recommendations[1].eligible_remaining_pct = Some(0.0);
+        assert!(plan_execution(&dash, &query).alternative.is_none());
+        dash.recommendations[0].task_tags.clear();
+        let plan = plan_execution(&dash, &query);
+        assert_eq!(plan.blocking_reason.as_deref(), Some("Protected capacity"));
+        assert!(!plan.ready_to_launch);
+    }
+
+    #[test]
+    fn duration_uses_pace_and_time_to_each_reset() {
+        let mut dash = dashboard(vec![account(Codex, 21.0)]);
+        let risk = |dash: &DashboardResponse, duration| {
+            plan_execution(
+                dash,
+                &RoutingQuery {
+                    duration_mins: Some(duration),
+                    ..Default::default()
+                },
+            )
+            .capacity_prediction
+            .unwrap()
+            .interruption_risk
+        };
+        assert_eq!(risk(&dash, 60), "unknown");
+        let est = &mut dash.accounts[0].token_estimate;
+        est.burn_pace = Some(BurnPace {
+            avg_daily_tokens: est.weekly_capacity_tokens,
+            required_daily_tokens: 0,
+            projected_waste_tokens: 0,
+            projected_days_to_empty: None,
+            status: "over_burning".into(),
+            daily_history: vec![],
+        });
+        assert_eq!(risk(&dash, 30), "low");
+        assert_eq!(risk(&dash, 180), "medium");
+        assert_eq!(risk(&dash, 360), "high");
+        dash.accounts[0].windows[0].resets_at = Some(now() + Duration::minutes(30));
+        assert_eq!(risk(&dash, 360), "low");
+    }
+
+    #[test]
+    fn sequencer_is_read_only_and_recovers_at_the_boundary() {
+        let mut acc = account(Codex, 0.0);
+        acc.windows = vec![
+            window("codex-primary", "Session (5h)", 0.0, 60),
+            window("codex-secondary", "Weekly (7d)", 55.0, 600),
+        ];
+        let store = PersistedStore {
+            accounts: vec![acc],
+            ..Default::default()
+        };
+        let sim = |mins| {
+            simulate_dashboard_at_offset(&store, &NewsSnapshot::default(), "en", now(), mins)
+        };
+        assert_eq!(sim(-1).offset_mins, 0);
+        let before = sim(59);
+        assert!(before.top_recommendation.is_none() && before.events_crossed.is_empty());
+        let after = sim(60);
+        let channel = &after.channels[0];
+        assert!(channel.resets_within_offset && channel.next_reset_label.is_some());
+        assert_eq!(
+            (channel.session_5h_pct, channel.weekly_7d_pct),
+            (Some(100.0), Some(55.0))
+        );
+        assert_eq!(after.events_crossed.len(), 1);
+        assert_eq!(after.top_recommendation.unwrap().provider, Codex);
+        let day = sim(9999);
+        assert_eq!(day.offset_mins, 1440);
+        assert_eq!(day.channels[0].weekly_7d_pct, Some(100.0));
+        assert_eq!(store.accounts[0].windows[0].remaining_percent, Some(0.0));
+    }
+
+    #[test]
+    fn sequencer_applies_burn_and_honors_a_reserve_until_expiry() {
+        let mut store = PersistedStore {
+            accounts: vec![account(Codex, 50.0)],
+            ..Default::default()
+        };
+        store.usage_ledger.insert(
+            "codex".into(),
+            AccountUsageLedger {
+                provider: Codex,
+                last_weekly_used_pct: None,
+                last_weekly_resets_at: None,
+                seed_used_pct: 0.0,
+                seed_window_resets_at: None,
+                daily_deltas: vec![DailyQuotaDelta {
+                    date: now().date_naive().to_string(),
+                    used_pct_delta: 48.0,
+                }],
+            },
+        );
+        store.protected_capacity = serde_json::from_value(json!([{
+            "provider":"codex", "protected_pct":45, "protected_until": now() + Duration::hours(6)
+        }]))
+        .unwrap();
+        let sim = |mins| {
+            simulate_dashboard_at_offset(&store, &NewsSnapshot::default(), "en", now(), mins)
+        };
+        let protected = sim(300);
+        assert_eq!(protected.channels[0].weekly_7d_pct, Some(45.0));
+        assert_eq!(protected.channels[0].status, "protected");
+        let released = sim(420);
+        assert_eq!(released.channels[0].weekly_7d_pct, Some(43.0));
+        assert_eq!(released.channels[0].status, "ready");
+    }
+}
