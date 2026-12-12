@@ -19,6 +19,8 @@ import com.nocap.mobile.NocapApplication
 import com.nocap.mobile.NocapConnectionService
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -34,6 +36,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonObject
 
 data class MacSessionWatch(
     val provider: Provider,
@@ -203,6 +209,31 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val nocapApp get() = getApplication<Application>() as NocapApplication
     private val runtime get() = nocapApp.coreRuntime
     private val alertPrefs by lazy { application.getSharedPreferences("nocap_mobile_alerts", Context.MODE_PRIVATE) }
+    private val voicePreferences = application.getSharedPreferences("nocap_voice", Context.MODE_PRIVATE)
+    // The voice controller's existing auto_speak preference is exclusively for playback.
+    internal var voiceAutoSend by mutableStateOf(voicePreferences.getBoolean("auto_send", false))
+        private set
+
+    internal fun changeVoiceAutoSend(enabled: Boolean) {
+        voiceAutoSend = enabled
+        voicePreferences.edit().putBoolean("auto_send", enabled).apply()
+    }
+
+    internal var lastSyncedAt by mutableStateOf<Long?>(null)
+        private set
+
+    // Keep operation labels only. The native state exposes a transcript for the selected thread alone.
+    private val tapes = mutableStateMapOf<String, List<TapeStep>>()
+    private val sessionTapes = mutableStateMapOf<String, List<TapeStep>>()
+    internal fun tapeFor(thread: HarnessThreadSummary) = tapes[thread.threadId].orEmpty()
+    internal fun tapeFor(session: RemoteRecentSession) = sessionTapes[session.rowKey].orEmpty()
+
+    private fun recordSessionTape(transcript: RemoteSessionTranscript) {
+        val key = "${transcript.provider.wireName}:${transcript.id}"
+        sessionTapes[key] = TapeRules.steps(transcript.items)
+        lastSyncedAt = System.currentTimeMillis()
+    }
+
     private val createNavigation = CreateNavigation()
     private var readPositions: SharedPreferences? = null
     private var foreground = false
@@ -248,7 +279,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val commands = mutableStateMapOf<String, TrackedCommand>()
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
-    internal val commandPending get() = activeOwner != null
+    internal var relay by mutableStateOf<RelayHandoffState?>(null)
+        private set
+    private var relayJob: Job? = null
+    internal val commandPending get() = activeOwner != null || relay?.executing == true
     internal var sideChat by mutableStateOf<SideChatSession?>(null)
         private set
     internal var submittedApproval by mutableStateOf<ApprovalRequest?>(null)
@@ -306,7 +340,25 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
                 if (next.lastError != prior.lastError || ack != prior.lastCommandAck) dismissedProblem = null
-                if (connected) trackUnread(prior, next)
+                if (connected) {
+                    if (prior.connection.status != "connected" || prior.epoch != next.epoch ||
+                        prior.threads != next.threads || prior.activeSnapshot != next.activeSnapshot ||
+                        prior.recentSessions != next.recentSessions || prior.watchedSession != next.watchedSession ||
+                        prior.lastCommandAck != next.lastCommandAck) lastSyncedAt = System.currentTimeMillis()
+                    if (prior.epoch != next.epoch) {
+                        tapes.clear()
+                        sessionTapes.clear()
+                    }
+                    if (prior.recentSessions != next.recentSessions) {
+                        sessionTapes.keys.retainAll(next.recentSessions.mapTo(mutableSetOf()) { it.rowKey })
+                    }
+                    next.watchedSession?.takeIf { it != prior.watchedSession }?.let(::recordSessionTape)
+                    if (prior.threads != next.threads) tapes.keys.retainAll(next.threads.mapTo(mutableSetOf()) { it.threadId })
+                    next.activeSnapshot?.takeIf { it != prior.activeSnapshot }?.let {
+                        tapes[it.thread.threadId] = TapeRules.steps(it.items, it.thread.activeTurnId)
+                    }
+                    trackUnread(prior, next)
+                }
                 if (next.connection.status == "auth_revoked") {
                     resetQuotasState()
                     cancelNavigation()
@@ -489,6 +541,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun leaveCreate() { createNavigation.commandId = null }
 
     private fun cancelNavigation() {
+        dismissRelayHandoff()
         sideChat = null
         leaveCreate()
         clearThreadLink()
@@ -552,6 +605,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun retireHandle() {
+        tapes.clear()
+        sessionTapes.clear()
+        lastSyncedAt = null
         resetQuotasState()
         clearSessionWatches()
         runtime.retireHandle()
@@ -903,6 +959,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (!liveWs && paired != null && (firstFetch || (foreground && state.value.connection.status == "connected"))) {
                     val reply = fetchSessionTranscriptOnce(paired, target.provider, target.sessionId)
                     val transcript = reply?.transcript?.takeIf { reply.ok && it.provider == target.provider && it.id == target.sessionId }
+                    if (transcript != null && sessionState.value.desiredWatch == target) recordSessionTape(transcript)
                     sessionState.update { cur ->
                         if (cur.desiredWatch != target) return@update cur
                         val cached = if (preview) cur.previewTranscript else cur.syncedMacTranscript
@@ -1032,6 +1089,94 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (activeOwner == "approval") return
         submittedApproval = null
         commands["approval"]?.takeUnless { it.uncertain }?.let { consumeCommand("approval", it.id) }
+    }
+
+    internal fun dismissRelayHandoff() {
+        relayJob?.cancel()
+        relayJob = null
+        relay = null
+    }
+
+    internal fun previewRelayHandoff(source: RemoteRelayPreviewReq) {
+        if (commandPending) return
+        val loading = RelayHandoffState(source)
+        requestRelay(loading, "/api/remote/relay/preview", WireJson.encodeToString(source)) { json ->
+            val preview = WireJson.decodeFromJsonElement<RemoteRelayPreview>(json["preview"] ?: json)
+            relay = loading.copy(preview = preview)
+        }
+    }
+
+    internal fun executeRelayHandoff(request: RemoteRelayExecuteReq) {
+        val current = relay ?: return
+        val preview = current.preview ?: return
+        if (commandPending || current.completed || request.sourceThreadId != current.source.sourceThreadId ||
+            request.sourceSessionId != current.source.sourceSessionId || request.targetProvider == preview.sourceProvider) return
+        requestRelay(current.copy(executing = true, error = null), "/api/remote/relay/execute", WireJson.encodeToString(request)) { json ->
+            val reply = WireJson.decodeFromJsonElement<RemoteRelayExecuteReply>(json)
+            if (!reply.ok) {
+                relay = current.copy(error = reply.message ?: text(R.string.command_declined))
+            } else if (!reply.threadId.isNullOrBlank()) {
+                // The index may arrive after the POST reply. Use the same deferred selection as a notification.
+                openThreadLink(ThreadLink(reply.threadId))
+            } else {
+                relay = current.copy(completed = true, message = reply.message, error = null)
+            }
+        }
+    }
+
+    // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
+    // same bearer + JSON contract for relay. Never follow a redirect with pairing credentials.
+    private fun requestRelay(loading: RelayHandoffState, path: String, body: String, accept: (JsonObject) -> Unit) {
+        val paired = device ?: return
+        val ui = state.value
+        if (!session.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
+        relayJob?.cancel()
+        relay = loading
+        relayJob = viewModelScope.launch {
+            try {
+                val base = PairingUriParser.validateEndpoint(paired.endpoint)
+                if (!base.startsWith("https://", ignoreCase = true)) {
+                    relay = loading.copy(executing = false, error = text(R.string.relay_requires_https))
+                    return@launch
+                }
+                val (status, json) = withContext(Dispatchers.IO) {
+                    val http = URL(base + path).openConnection() as HttpURLConnection
+                    try {
+                        http.instanceFollowRedirects = false
+                        http.connectTimeout = 20_000
+                        http.readTimeout = 45_000
+                        http.requestMethod = "POST"
+                        http.doOutput = true
+                        http.useCaches = false
+                        http.setRequestProperty("Content-Type", "application/json")
+                        http.setRequestProperty("Authorization", "Bearer ${paired.bearerToken}")
+                        val bytes = body.toByteArray(Charsets.UTF_8)
+                        http.setFixedLengthStreamingMode(bytes.size)
+                        http.outputStream.use { it.write(bytes) }
+                        val code = http.responseCode
+                        val stream = if (code in 200..299) http.inputStream else http.errorStream
+                        val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        code to WireJson.parseToJsonElement(raw).jsonObject
+                    } finally {
+                        http.disconnect()
+                    }
+                }
+                if (!isActive) return@launch
+                if (device != paired) {
+                    relay = null
+                    return@launch
+                }
+                if (status !in 200..299 || json["ok"] == JsonPrimitive(false)) {
+                    val error = (json["error"] as? JsonPrimitive)?.content ?: (json["message"] as? JsonPrimitive)?.content
+                    relay = loading.copy(executing = false, error = error ?: text(R.string.command_declined))
+                } else accept(json)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (isActive) relay = loading.copy(executing = false,
+                    error = text(if (loading.executing) R.string.relay_unconfirmed else R.string.relay_load_failed))
+            }
+        }
     }
 
     private fun currentLang(): String = if (Locale.getDefault().language == "ko") "ko" else "en"

@@ -44,6 +44,11 @@ import com.nocap.mobile.ui.MdInline
 import com.nocap.mobile.ui.ProjectGroupRules
 import com.nocap.mobile.ui.ProseRuns
 import com.nocap.mobile.ui.RateLimitRules
+import com.nocap.mobile.ui.RuntimeRules
+import com.nocap.mobile.ui.RuntimeStatus
+import com.nocap.mobile.ui.TapeRules
+import com.nocap.mobile.ui.TapeStep
+import com.nocap.mobile.ui.outputPreview
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
 import com.nocap.mobile.ui.StepStyle
@@ -63,6 +68,101 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CoreModelsTest {
+    @Test fun relayModelsMatchTheMacWireFormat() {
+        val raw = """{
+            "source_thread_id":"t1","source_provider":"codex","source_label":"Review",
+            "source_session_id":"s1","cwd":"/workspace","git_branch":"review","git_revision":"abc123",
+            "changed_files":["Main.kt"],"recommended_target":"claude","target_candidates":["claude","antigravity"],
+            "reason":"Available","sections":[
+                {"id":"objective","title":"Objective","kind":"text","content":"Check UI","included":true},
+                {"id":"diff","title":"Diff","kind":"diff","content":"+line","included":false,"redacted_count":2}
+            ],"suggested_prompt":"Continue","total_redactions":2,"preserve_remote_shared":true
+        }"""
+        val source = RemoteRelayPreviewReq(sourceThreadId = "t1", sourceProvider = Provider.Codex)
+        assertEquals("""{"source_thread_id":"t1","source_provider":"codex"}""", WireJson.encodeToString(source))
+        val preview = WireJson.decodeFromString<RemoteRelayPreview>(raw)
+        assertEquals(Provider.Claude, preview.recommendedTarget)
+        assertEquals(listOf("Main.kt"), preview.changedFiles)
+        assertEquals(0, preview.sections.first().redactedCount)
+        assertEquals(2, preview.sections.last().redactedCount)
+        assertEquals(2, preview.totalRedactions)
+        assertTrue(preview.preserveRemoteShared)
+        assertEquals(preview, WireJson.decodeFromString<RemoteRelayPreview>(WireJson.encodeToString(preview)))
+
+        val request = WireJson.decodeFromString<RemoteRelayExecuteReq>("""{
+            "source_thread_id":"t1","source_provider":"codex","target_provider":"antigravity",
+            "cwd":"/workspace","included_section_ids":["objective"],"custom_prompt":"Continue",
+            "create_worktree":true,"preserve_remote_shared":false
+        }""")
+        assertEquals(Provider.Antigravity, request.targetProvider)
+        assertTrue(request.createWorktree)
+        assertEquals(false, request.preserveRemoteShared)
+        assertEquals(listOf("objective"), request.includedSectionIds)
+        assertEquals(request, WireJson.decodeFromString<RemoteRelayExecuteReq>(WireJson.encodeToString(request)))
+        val reply = WireJson.decodeFromString<RemoteRelayExecuteReply>(
+            """{"ok":true,"thread_id":"t2","target_provider":"antigravity","message":"Ready"}""")
+        assertEquals(RemoteRelayExecuteReply(true, "t2", Provider.Antigravity, "Ready"), reply)
+        assertEquals(reply, WireJson.decodeFromString<RemoteRelayExecuteReply>(WireJson.encodeToString(reply)))
+    }
+
+    @Test fun relayDefaultsAreCompatibleWithMinimalReplies() {
+        val preview = WireJson.decodeFromString<RemoteRelayPreview>("""{
+            "source_provider":"claude","source_label":"Previous","recommended_target":"codex",
+            "reason":"Available","suggested_prompt":"Resume"
+        }""")
+        assertNull(preview.sourceThreadId)
+        assertTrue(preview.sections.isEmpty())
+        assertTrue(preview.changedFiles.isEmpty())
+        assertFalse(preview.preserveRemoteShared)
+        val request = WireJson.decodeFromString<RemoteRelayExecuteReq>("""{"target_provider":"claude"}""")
+        assertNull(request.preserveRemoteShared)
+        assertFalse(request.createWorktree)
+        assertTrue(request.includedSectionIds.isEmpty())
+        val failure = WireJson.decodeFromString<RemoteRelayExecuteReply>("""{"ok":false,"target_provider":"codex"}""")
+        assertNull(failure.threadId)
+        assertFalse(failure.ok)
+    }
+
+    @Test fun shortAndLongOutputKeepTheLastErrorLine() {
+        val short = (1..12).joinToString("\n")
+        assertEquals(short, outputPreview(short).head)
+        assertEquals(0, outputPreview(short).omitted)
+        val preview = outputPreview((1..18).joinToString("\r\n") + "\r\nERROR: failed\r\n")
+        assertEquals((1..5).joinToString("\n"), preview.head)
+        assertEquals(7, preview.omitted)
+        assertEquals((13..18).joinToString("\n") + "\nERROR: failed", preview.tail)
+    }
+
+    @Test fun disconnectedOrStaleRuntimeNeverClaimsLiveWork() {
+        fun banner(status: String, age: Long) = RuntimeRules.status(
+            ConnectionStatus(status), lastSyncedAt = 100L, now = 100L + age, needsApproval = false, working = true)
+        assertEquals(RuntimeStatus.Working, banner("connected", 0))
+        assertEquals(RuntimeStatus.Offline, banner("disconnected", 0))
+        assertEquals(RuntimeStatus.Offline, banner("error", RuntimeRules.STALE_AFTER_MS))
+        assertEquals(RuntimeStatus.Reconnecting, banner("reconnecting", RuntimeRules.STALE_AFTER_MS))
+        assertEquals(RuntimeStatus.Stale, banner("connected", RuntimeRules.STALE_AFTER_MS))
+    }
+
+    @Test fun threadParentIsOptionalOnOlderMacs() {
+        val raw = thread("child", "codex", """"approval_policy":"on-request"""")
+        assertNull(WireJson.decodeFromString<HarnessThreadSummary>(raw).parentThreadId)
+        val child = WireJson.decodeFromString<HarnessThreadSummary>(raw.dropLast(1) + ""","parent_thread_id":"root"}""")
+        assertEquals("root", child.parentThreadId)
+    }
+
+    @Test fun tapeAndRelayOnlyUseTheCurrentTurn() {
+        val items = listOf(
+            ChatItem("a", "old", "system", "error", "quota exceeded", timestamp = time),
+            ChatItem("b", "new", "assistant", "plan", timestamp = time),
+            ChatItem("c", "new", "assistant", "tool_call", toolName = "Read", timestamp = time),
+            ChatItem("d", "new", "assistant", "file_change", timestamp = time),
+            ChatItem("e", "new", "assistant", "command", command = "cargo test", timestamp = time),
+        )
+        assertEquals(listOf(TapeStep.Plan, TapeStep.Read, TapeStep.Edit, TapeStep.Test), TapeRules.steps(items))
+        assertFalse(RateLimitRules.failedTurn(items, null))
+        assertTrue(RateLimitRules.failedTurn(items, "rate_limit_exceeded"))
+    }
+
     @Test fun networkChangeRestartsStoppedConnectionsAndWakesRunningOnes() {
         for (status in listOf("error", "disconnected", "repair_required")) {
             assertEquals(status, NetworkRecovery.Restart, networkRecovery(status, manualDisconnect = false))
@@ -736,6 +836,9 @@ class CoreModelsTest {
         ).joinToString("\n")
         val summary = DiffRules.summarize(diff)
         assertEquals(listOf("app/Main.kt", "README.md"), summary.files)
+        val files = DiffRules.files(diff)
+        assertEquals(summary.files, files.map { it.first })
+        assertEquals(diff, files.joinToString("\n") { it.second })
         assertEquals(3, summary.added)
         assertEquals(2, summary.removed)
         assertEquals(5, summary.changed)

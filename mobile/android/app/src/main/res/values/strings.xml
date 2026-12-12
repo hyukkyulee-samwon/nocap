@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">nocap</string>
+    <string name="app_name">nocap</string>
     <string name="allow">Allow</string>
     <string name="allow_session">Allow for this session</string>
     <string name="applies_next_turn">Applies next turn</string>
@@ -364,11 +364,57 @@
     <string name="voice_done">Done</string>
     <string name="voice_read_reply">Read reply aloud</string>
     <string name="voice_stop_reading">Stop reading aloud</string>
-    <string name="voice_mode_enable">Turn on Voice Mode to send dictated prompts automatically and read replies aloud</string>
-    <string name="voice_mode_disable">Turn off Voice Mode</string>
+    <string name="voice_mode_enable">Turn on read aloud</string>
+    <string name="voice_mode_disable">Turn off read aloud</string>
     <string name="voice_permission_denied">Allow microphone access in app settings to dictate a prompt.</string>
     <string name="voice_input_unavailable">No speech recognition service is available on this device.</string>
     <string name="voice_input_error">Voice input stopped. Tap the microphone to try again.</string>
     <string name="voice_playback_error">Could not read this reply aloud. Check the speech engine and languages in device settings.</string>
     <string name="voice_code_omitted">Code block omitted.</string>
+    <string name="allow_once">Allow once</string>
+    <string name="approval_position">● APPROVAL · %1$d of %2$d</string>
+    <string name="proposed_command">Proposed command</string>
+    <string name="history_ran">Ran</string>
+    <string name="history_called">Called</string>
+    <string name="history_edited">Edited</string>
+    <string name="wrap">Wrap</string>
+    <string name="no_wrap">No wrap</string>
+    <string name="output_omitted">… %1$d lines omitted …</string>
+    <string name="full_output">View full output</string>
+    <string name="output">Output</string>
+    <string name="diff_file_n">File %1$d</string>
+    <string name="plan_done">%1$d/%2$d done</string>
+    <string name="tape_plan">PLAN</string>
+    <string name="tape_read">READ</string>
+    <string name="tape_edit">EDIT</string>
+    <string name="tape_test">TEST</string>
+    <string name="tape_run">RUN</string>
+    <string name="tape_tool">TOOL</string>
+    <string name="chat_actions">Chat actions</string>
+    <string name="composer_controls">More controls</string>
+    <string name="voice_read_aloud">Read aloud</string>
+    <string name="voice_auto_send">Auto-send dictation</string>
+    <string name="voice_auto_badge">Auto-send</string>
+    <string name="voice_review_badge">Review before sending</string>
+    <string name="banner_offline">Offline · Draft saved</string>
+    <string name="banner_reconnecting">Reconnecting in %1$ds · Attempt %2$d</string>
+    <string name="banner_stale">Last synced %1$dm ago</string>
+    <string name="sessions">Sessions</string>
+    <string name="sessions_recent">Recent</string>
+    <string name="session_no_results">No matching sessions</string>
+    <string name="relay_title">Relay to another AI</string>
+    <string name="relay_redactions">Vault redactions · %1$d</string>
+    <string name="relay_objective">Objective</string>
+    <string name="relay_checks">Checks</string>
+    <string name="relay_excerpts">Excerpts</string>
+    <string name="relay_prompt">Handoff prompt</string>
+    <string name="relay_continue">Continue with %1$s</string>
+    <string name="relay_all_files">Show all files</string>
+    <string name="relay_review">Review</string>
+    <string name="relay_complete">Handoff complete</string>
+    <string name="relay_no_target">No other AI available</string>
+    <string name="relay_retry">Try again</string>
+    <string name="relay_requires_https">Relay requires an HTTPS connection to your Mac.</string>
+    <string name="relay_load_failed">Could not load the handoff preview from your Mac.</string>
+    <string name="relay_unconfirmed">Handoff unconfirmed. Check your sessions before trying again.</string>
 </resources>
