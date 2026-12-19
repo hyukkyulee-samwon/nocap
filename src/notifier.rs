@@ -1231,7 +1231,7 @@ impl Notifier {
                 let secs_left = (exp - now).num_seconds();
                 let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
                 let bucket = (exp.timestamp() + 300) / 600;
-                for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분")] {
+                for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분"), (1, "1분")] {
                     if !in_countdown_window(secs_left, m)
                         || !st.should_fire_bucketed(&format!("banked-exp-pre-{}", acc.id), bucket, &format!("-{m}"), now, 24)
                     {
@@ -1488,10 +1488,48 @@ mod tests {
         let (f_lock, _) = Notifier::new().evaluate_reset_timers_at(&[claude_locked], &[], &ar, &fin, &s, base + Duration::minutes(55));
         assert!(f_lock.len() == 1 && f_lock[0].0.contains("한도 미도달") && f_lock[0].1.contains("0% 한도 도달"));
 
-        // 4) Auto-redeem OFF falls back to manual expiry warnings (60m/15m/5m before expiry)
+        // 4) Auto-redeem OFF (and manual credits) fall back to manual expiry warnings (60m/15m/5m/1m before expiry)
         let ar_off = AutoRedeemBankedSettings { enabled: false, ..ar };
-        let (f_man, _) = Notifier::new().evaluate_reset_timers_at(&[codex.clone()], &[], &ar_off, &fin, &s, exp - Duration::minutes(15));
-        assert!(f_man.len() == 1 && f_man[0].0.contains("15분 뒤 만료") && f_man[0].1.contains("자동 사용이 꺼져"));
+        let n_man = Notifier::new();
+        for (mins_left, expect_icon, expect_tok) in [
+            (60, "⏰", "1시간 뒤 만료"),
+            (15, "🚨", "15분 뒤 만료!"),
+            (5, "🚨", "5분 뒤 만료!"),
+            (1, "🚨", "1분 뒤 만료!"),
+        ] {
+            let tick = exp - Duration::minutes(mins_left);
+            let (f_man, _) = n_man.evaluate_reset_timers_at(&[codex.clone()], &[], &ar_off, &fin, &s, tick);
+            assert_eq!(f_man.len(), 1, "expected 1 manual expiry alert at -{mins_left}m, got {f_man:?}");
+            assert!(
+                f_man[0].0.starts_with(expect_icon)
+                    && f_man[0].0.contains("OpenAI Codex · 리셋권")
+                    && f_man[0].0.contains(expect_tok),
+                "unexpected manual expiry title at -{mins_left}m: {}",
+                f_man[0].0
+            );
+            assert!(
+                f_man[0].1.contains("Codex Banked Reset #1")
+                    && f_man[0].1.contains("자동 사용이 꺼져 있으니 지금 수동으로 발동하세요!"),
+                "unexpected manual expiry body at -{mins_left}m: {}",
+                f_man[0].1
+            );
+            // Exact re-evaluation and +/-4s jittered re-evaluation must deduplicate
+            assert!(n_man.evaluate_reset_timers_at(&[codex.clone()], &[], &ar_off, &fin, &s, tick).0.is_empty());
+            let mut jittered = codex.clone();
+            jittered.api_banked_resets[0].expires_at = Some(exp + Duration::seconds(4));
+            assert!(n_man.evaluate_reset_timers_at(&[jittered], &[], &ar_off, &fin, &s, tick + Duration::seconds(10)).0.is_empty());
+        }
+        // Manual credit (even when auto-redeem is globally ON) also fires 1m manual expiry alert and deduplicates
+        let mut manual_acc = codex.clone();
+        manual_acc.id = "codex-manual-1m".into();
+        manual_acc.api_banked_resets.clear();
+        manual_acc.manual_banked_resets = vec![banked("man-1", Some(exp), None, None)];
+        let n_man_credit = Notifier::new();
+        let (f_man_1m, _) = n_man_credit.evaluate_reset_timers_at(&[manual_acc.clone()], &[], &ar, &fin, &s, exp - Duration::minutes(1));
+        assert_eq!(f_man_1m.len(), 1);
+        assert!(f_man_1m[0].0.contains("🚨 OpenAI Codex · 리셋권 1분 뒤 만료!"));
+        assert!(f_man_1m[0].1.contains("자동 사용이 꺼져 있으니 지금 수동으로 발동하세요!"));
+        assert!(n_man_credit.evaluate_reset_timers_at(&[manual_acc], &[], &ar, &fin, &s, exp - Duration::minutes(1) + Duration::seconds(5)).0.is_empty());
 
         // 5) banked-24h dedup stays stable across HH:30 boundary jitter
         let boundary = (Utc::now() + Duration::days(2)).date_naive().and_hms_opt(6, 29, 58).unwrap().and_utc();
