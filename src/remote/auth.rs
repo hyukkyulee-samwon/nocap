@@ -177,6 +177,10 @@ impl RemoteAuthStore {
 
     /// `keep_existing` pairs several phones at once: earlier unexpired invites stay valid (oldest evicted past [`MAX_INVITES`]).
     pub fn create_invite_with(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool, keep_existing: bool) -> RemotePairingInvite {
+        self.create_invite_with_alternates(endpoint, ttl_secs, allow_write, allow_approvals, keep_existing, &[])
+    }
+
+    pub fn create_invite_with_alternates(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool, keep_existing: bool, alternate_endpoints: &[String]) -> RemotePairingInvite {
         let (code, ttl) = (random_id::<16>(), Duration::from_secs(ttl_secs));
         let expires_at = TimeDelta::from_std(ttl).ok().and_then(|d| Utc::now().checked_add_signed(d)).unwrap_or(DateTime::<Utc>::MAX_UTC);
         {
@@ -188,8 +192,10 @@ impl RemoteAuthStore {
             }
             r.invites.insert(digest(&code), Invite { redeemed_device: None, created: Instant::now(), ttl, allow_write, allow_approvals });
         }
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("v", "1").append_pair("endpoint", endpoint).append_pair("code", &code).finish();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("v", "1").append_pair("endpoint", endpoint).append_pair("code", &code);
+        if !alternate_endpoints.is_empty() { query.append_pair("alt", &alternate_endpoints.join(",")); }
+        let query = query.finish();
         RemotePairingInvite { invite_id: random_id::<16>(), endpoint: endpoint.to_owned(), pair_uri: format!("nocap://pair?{query}"), code, expires_at: expires_at.to_rfc3339() }
     }
 

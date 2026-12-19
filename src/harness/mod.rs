@@ -1049,17 +1049,22 @@ fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
 }
 
 fn write_persisted_threads(path: &Path, file: &PersistedThreadsFile) -> Result<()> {
+    let bytes = serde_json::to_vec(file).map_err(|e| format!("persist_encode: {e}"))?;
+    write_private_file(path, &bytes)
+}
+
+/// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("persist_mkdir: {e}"))?;
     }
-    let bytes = serde_json::to_vec(file).map_err(|e| format!("persist_encode: {e}"))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("harness-threads.json");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", uid()));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
         std::fs::rename(&tmp, path)?;
@@ -1246,6 +1251,8 @@ impl HarnessManager {
             scheduled: AtomicBool::new(false),
             write_lock: Mutex::new(()),
         });
+        self.inner.claude.configure_cache_path(path.with_file_name("claude-models-cache.json"));
+        *lock(&self.inner.capability_cache) = None;
         self.restore_persisted_threads(&path);
     }
 
@@ -1578,19 +1585,22 @@ impl HarnessManager {
         if let Some(caps) = self.cached_capabilities(true) { return caps; }
         let _guard = self.inner.probing.lock().await;
         if let Some(caps) = self.cached_capabilities(true) { return caps; }
-        self.refresh_capabilities().await
+        self.refresh_capabilities(false).await
     }
 
     pub async fn probe_capabilities_fresh(&self) -> Vec<ProviderCapabilities> {
         let _guard = self.inner.probing.lock().await;
-        self.refresh_capabilities().await
+        self.refresh_capabilities(true).await
     }
 
-    async fn refresh_capabilities(&self) -> Vec<ProviderCapabilities> {
+    /// `force` re-runs live model discovery (e.g. Claude's `initialize` probe) even when a recent result is cached.
+    async fn refresh_capabilities(&self, force: bool) -> Vec<ProviderCapabilities> {
+        // Before the read guard: retiring an updated app-server needs `lifecycle` exclusively.
+        self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
         let (cx, cl, agy) = tokio::join!(
             self.inner.codex.probe(self),
-            self.inner.claude.probe(self.inner.workspace_home.clone()),
+            self.inner.claude.probe(self.inner.workspace_home.clone(), force),
             self.inner.antigravity.probe(self.inner.workspace_home.clone()),
         );
         let caps = vec![cx, cl, agy];

@@ -5,19 +5,26 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
@@ -25,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -34,6 +42,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,6 +53,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 
@@ -64,7 +75,8 @@ internal fun ReadOnlyBar(modifier: Modifier = Modifier) {
  * terracotta send button for Claude, a blue-bordered card for Antigravity. It
  * holds the draft, the provider controls and the send/stop button. [settings]
  * is what the chips show; [turnSettings] is sent with the turn when the
- * provider cannot change settings live.
+ * provider cannot change settings live. With [imeVisible] on a phone, the
+ * settings fold into one bar so the draft sits right above the keyboard.
  */
 @Composable
 internal fun Composer(
@@ -72,7 +84,7 @@ internal fun Composer(
     allowApprovals: Boolean, settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
     onSendTurn: (String, ProviderSettings?) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
     draftState: MutableState<TextFieldValue>, voice: VoiceController, voiceInputPaused: Boolean,
-    onSteerQueued: (String) -> Unit, onLocalCommand: (ChatCommand) -> Boolean,
+    onSteerQueued: (String) -> Unit, onLocalCommand: (ChatCommand) -> Boolean, imeVisible: Boolean = false,
 ) {
     if (!allowWrite) {
         ReadOnlyBar()
@@ -162,6 +174,8 @@ internal fun Composer(
     }
     DisposableEffect(voice) { onDispose { voice.cancelListening() } }
     val dictating = voice.inputActive
+    // Dictation is only ever previewed here. The draft itself is written once, when it ends and the field
+    // is read-only, so a Hangul syllable still being composed is never rewritten under the keyboard.
     val fieldValue = if (voice.isListening && voice.partialText.isNotEmpty()) {
         val preview = VoiceText.mergeTranscript(value.text, voice.partialText)
         TextFieldValue(preview, TextRange(preview.length))
@@ -185,9 +199,10 @@ internal fun Composer(
         }
         submit()
     }
+    val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(voice.isListening) {
-        // Keep hardware Enter routed to the read-only field even if dictation started from the mic button.
-        if (voice.isListening) focus.requestFocus()
+        // The field is read-only while dictating, so the keyboard would only cover the transcript.
+        if (voice.isListening) keyboard?.hide()
     }
 
     val interactions = remember { MutableInteractionSource() }
@@ -251,64 +266,112 @@ internal fun Composer(
                 }
             }
         }
-        Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink, shadowElevation = skin.composerElevation,
-            border = BorderStroke(1.dp, if (focused) skin.composerFocusedBorder else skin.composerBorder)) {
+        Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink,
+            shadowElevation = if (focused) 4.dp else skin.composerElevation,
+            border = BorderStroke(if (focused) 1.5.dp else 1.dp, if (focused) skin.accent else skin.composerBorder)) {
             Column {
                 if (dictating) Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
                     Pill(stringResource(if (studio.voiceAutoSend) R.string.voice_auto_badge else R.string.voice_review_badge),
                         if (studio.voiceAutoSend) amber() else skin.accentInk)
                 }
-                if (voice.isListening) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    VoiceWaveform(rmsDb = voice.rmsDb, color = skin.accent)
-                    Text(stringResource(R.string.voice_listening), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextButton(onClick = voice::cancelListening, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.cancel))
+                if (voice.isListening) {
+                    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        VoiceWaveform(rmsDb = voice.rmsDb, color = skin.accent)
+                        val languageLabel = stringResource(R.string.voice_lang_switch)
+                        Surface(onClick = voice::cycleLanguage, modifier = Modifier.semantics { contentDescription = languageLabel },
+                            shape = CircleShape, color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
+                            Text(stringResource(when (voice.language) {
+                                VoiceLanguage.Auto -> R.string.voice_lang_auto
+                                VoiceLanguage.Korean -> R.string.voice_lang_ko
+                                VoiceLanguage.English -> R.string.voice_lang_en
+                            }), Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = voice::cancelListening, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.cancel))
+                        }
+                        TextButton(onClick = {
+                            if (studio.voiceAutoSend) voice.stopListening() else voice.commitNow()
+                        }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.voice_done))
+                        }
                     }
-                    TextButton(onClick = {
-                        if (studio.voiceAutoSend) voice.stopListening() else voice.commitNow()
-                    }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.voice_done))
+                    // Dictation carries on across pauses, so say how it ends until the first words appear.
+                    if (voice.partialText.isEmpty()) Text(stringResource(R.string.voice_tap_done), Modifier.padding(horizontal = 16.dp),
+                        color = skin.inkMuted, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                val textStyle = skin.prose.copy(color = skin.ink, fontSize = 15.5.sp, lineHeight = 23.sp)
+                var expandedInput by rememberSaveable(thread.threadId) { mutableStateOf(false) }
+                var lineCount by remember { mutableIntStateOf(1) }
+                // The toggle only earns its place once the draft outgrows the compact field.
+                val collapsedLines = if (imeVisible) 5 else 6
+                val canExpand = lineCount > collapsedLines || expandedInput
+                // A well of its own, set off from both the composer card and the transcript behind it.
+                val wellShape = RoundedCornerShape(12.dp)
+                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp).clip(wellShape)
+                    .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0))
+                    .border(1.dp, skin.composerBorder.copy(alpha = .55f), wellShape)
+                    // The margin around the text opens the keyboard too.
+                    .pointerInput(dictating) {
+                        if (!dictating) detectTapGestures {
+                            focus.requestFocus()
+                            keyboard?.show()
+                        }
+                    }
+                    .padding(start = 12.dp, end = if (canExpand) 4.dp else 12.dp, top = 10.dp, bottom = 10.dp)) {
+                    BasicTextField(fieldValue, {
+                        // Read-only fields can still emit selection changes; don't save the live preview as the draft.
+                        if (!voice.inputActive) {
+                            value = it
+                            manualPalette = null
+                        }
+                    },
+                        Modifier.weight(1f).heightIn(min = 44.dp).focusRequester(focus).onPreviewKeyEvent { event ->
+                            val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
+                            if (enter && submitEnabled && ComposerRules.submitOnEnter(
+                                    event.type == KeyEventType.KeyDown, event.nativeKeyEvent.repeatCount,
+                                    event.isShiftPressed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed,
+                                    composing = !dictating && fieldValue.composition != null,
+                                    softKeyboard = (event.nativeKeyEvent.flags and android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0,
+                                )) {
+                                submitDisplayedText()
+                                true
+                            } else false
+                        },
+                        readOnly = dictating, textStyle = textStyle,
+                        // Past the limit the field scrolls, with the caret kept in view.
+                        maxLines = if (expandedInput) 12 else collapsedLines,
+                        interactionSource = interactions,
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                        onTextLayout = {
+                            lineCount = it.lineCount
+                            // A draft that got short again, or was sent, goes back to the compact field.
+                            if (it.lineCount <= collapsedLines) expandedInput = false
+                        },
+                        cursorBrush = SolidColor(skin.accent),
+                        decorationBox = { field ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (fieldValue.text.isEmpty()) {
+                                    Text(if (canSteer) stringResource(R.string.composer_steer_hint)
+                                        else stringResource(R.string.composer_hint, provider.label),
+                                        style = textStyle, color = skin.inkMuted, maxLines = 1)
+                                }
+                                field()
+                            }
+                        })
+                    if (canExpand) {
+                        val expandLabel = stringResource(if (expandedInput) R.string.composer_collapse else R.string.composer_expand)
+                        IconButton(onClick = { expandedInput = !expandedInput }, modifier = Modifier.size(32.dp)) {
+                            Icon(if (expandedInput) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull, expandLabel,
+                                Modifier.size(16.dp), tint = skin.inkMuted)
+                        }
                     }
                 }
-                val textStyle = skin.prose.copy(color = skin.ink)
-                BasicTextField(fieldValue, {
-                    // Read-only fields can still emit selection changes; don't save the live preview as the draft.
-                    if (!voice.inputActive) {
-                        value = it
-                        manualPalette = null
-                    }
-                },
-                    Modifier.fillMaxWidth().focusRequester(focus).padding(start = 18.dp, end = 18.dp, top = 14.dp, bottom = 5.dp).onPreviewKeyEvent { event ->
-                        val enter = event.key == Key.Enter || event.key == Key.NumPadEnter
-                        if (enter && submitEnabled && ComposerRules.submitOnEnter(
-                                event.type == KeyEventType.KeyDown, event.nativeKeyEvent.repeatCount,
-                                event.isShiftPressed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed,
-                                composing = !dictating && fieldValue.composition != null,
-                                softKeyboard = (event.nativeKeyEvent.flags and android.view.KeyEvent.FLAG_SOFT_KEYBOARD) != 0,
-                            )) {
-                            submitDisplayedText()
-                            true
-                        } else false
-                    },
-                    readOnly = dictating, textStyle = textStyle, maxLines = 6, interactionSource = interactions,
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    cursorBrush = SolidColor(skin.accent),
-                    decorationBox = { field ->
-                        Box {
-                            if (fieldValue.text.isEmpty()) {
-                                Text(if (canSteer) stringResource(R.string.composer_steer_hint)
-                                    else stringResource(R.string.composer_hint, provider.label),
-                                    style = textStyle, color = skin.inkMuted, maxLines = 1)
-                            }
-                            field()
-                        }
-                    })
                 val actions: @Composable () -> Unit = {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         val micLabel = stringResource(when {
@@ -321,7 +384,13 @@ internal fun Composer(
                             IconButton(
                                 onClick = {
                                     if (voice.isListening) voice.stopListening()
-                                    else voice.startListening { spoken, isFinal -> finishDictation(turn, spoken, isFinal) }
+                                    else voice.startListening(biasHints = buildList {
+                                        add(provider.label)
+                                        capability?.models?.forEach {
+                                            add(it.displayName)
+                                            add(it.id)
+                                        }
+                                    }) { spoken, isFinal -> finishDictation(turn, spoken, isFinal) }
                                 },
                                 enabled = micEnabled,
                             ) {
@@ -350,28 +419,52 @@ internal fun Composer(
                 BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, bottom = 6.dp)) {
                     val narrow = maxWidth < 480.dp
                     var controls by rememberSaveable(thread.threadId) { mutableStateOf(false) }
+                    // With the keyboard up on a phone, the settings fold into this one bar until they are asked for.
+                    val typingBar = narrow && imeVisible && !controls
                     val ribbon: @Composable () -> Unit = {
                         if (!idle && (!narrow || controls)) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
                             style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
                         SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle,
                             skin = skin, runningModel = thread.model, compact = narrow, expanded = controls, onChange = onSettings)
                     }
+                    val controlsLabel = stringResource(R.string.composer_controls)
+                    val controlsPill: @Composable (Boolean) -> Unit = { showLabel ->
+                        Surface(selected = controls, onClick = { controls = !controls },
+                            modifier = if (showLabel) Modifier else Modifier.sizeIn(minWidth = 38.dp, minHeight = 36.dp)
+                                .semantics { contentDescription = controlsLabel },
+                            shape = skin.chipShape,
+                            color = skin.chip, contentColor = if (controls) skin.accentInk else skin.inkMuted,
+                            border = BorderStroke(1.dp, if (controls) skin.accent else skin.chipBorder)) {
+                            Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                                Icon(Icons.Default.Tune, null, Modifier.size(18.dp))
+                                if (showLabel) Text(controlsLabel, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                            }
+                        }
+                    }
                     Column {
-                        if (narrow) ribbon()
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            if (narrow) {
-                                val label = stringResource(R.string.composer_controls)
-                                Surface(selected = controls, onClick = { controls = !controls }, shape = skin.chipShape,
-                                    color = skin.chip, contentColor = if (controls) skin.accentInk else skin.inkMuted,
-                                    border = BorderStroke(1.dp, if (controls) skin.accent else skin.chipBorder)) {
-                                    Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Icon(Icons.Default.Tune, if (controls) label else null, Modifier.size(18.dp))
-                                        if (!controls) Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        if (narrow && !typingBar) ribbon()
+                        Row(if (typingBar) Modifier.fillMaxWidth().height(44.dp) else Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            if (typingBar) {
+                                // The buttons to the right never shrink. Above the keyboard the settings pill is icon-only,
+                                // so the model badge keeps room for its whole name instead of an ellipsis.
+                                BoxWithConstraints(Modifier.weight(1f)) {
+                                    val badgeRoom = maxWidth - 38.dp - 6.dp
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        controlsPill(false)
+                                        if (badgeRoom >= 56.dp) Surface(Modifier.weight(1f, fill = false), shape = CircleShape, color = skin.chip,
+                                            contentColor = skin.inkMuted) {
+                                            Text(settingsBadge(settings, capability, thread.model), Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
                                     }
                                 }
+                            } else if (narrow) {
+                                controlsPill(!controls)
                             }
-                            if (!narrow || controls) {
+                            if (!narrow || controls || typingBar) {
                                 val paletteLabel = stringResource(R.string.slash_palette)
                                 IconButton(onClick = { togglePalette("/") }, enabled = !dictating,
                                     modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
@@ -386,7 +479,7 @@ internal fun Composer(
                                     }
                                 }
                             }
-                            if (narrow) Spacer(Modifier.weight(1f)) else Column(Modifier.weight(1f)) { ribbon() }
+                            if (!narrow) Column(Modifier.weight(1f)) { ribbon() } else if (!typingBar) Spacer(Modifier.weight(1f))
                             actions()
                         }
                     }
@@ -394,6 +487,27 @@ internal fun Composer(
             }
         }
     }
+}
+
+/** The model and effort a turn would run with, as the ribbon's model chip names them. */
+@Composable
+private fun settingsBadge(settings: ProviderSettings, capability: ProviderCapabilities?, runningModel: String?): String {
+    val models = capability?.models.orEmpty()
+    val names = models.associate { it.id to it.displayName }
+    val running = runningModel?.takeIf { it.isNotBlank() }
+    // An inherited thread can be running a different model from the catalog default.
+    val option = when {
+        settings.model != null -> models.find { it.id == settings.model }
+        running != null && settings !is ProviderSettings.Claude -> models.find { it.id == running }
+        else -> null
+    } ?: models.find { it.isDefault }.takeIf { settings.model == null }
+    val chosen = settings.model ?: option?.id.takeIf { settings is ProviderSettings.Antigravity }
+    val model = (chosen ?: running)?.let { SettingsRules.modelName(it, names) } ?: option?.displayName
+        ?: stringResource(R.string.model_default)
+    val hasEfforts = if (settings is ProviderSettings.Claude) option == null || option.supportedEfforts.isNotEmpty()
+        else option?.supportedEfforts.orEmpty().isNotEmpty()
+    val effort = (settings.effort ?: option?.defaultEffort)?.takeIf { hasEfforts }?.let { valueLabel(it) }
+    return listOfNotNull(model, effort).joinToString(" · ")
 }
 
 /** Map the recognizer's useful RMS range to a visible bar height, even in silence. */
@@ -406,7 +520,7 @@ internal fun normalizeRmsDb(rmsDb: Float): Float {
 }
 
 @Composable
-private fun VoiceWaveform(rmsDb: Float, color: Color) {
+internal fun VoiceWaveform(rmsDb: Float, color: Color) {
     val level by animateFloatAsState(
         targetValue = normalizeRmsDb(rmsDb),
         animationSpec = tween(durationMillis = 90, easing = LinearOutSlowInEasing),

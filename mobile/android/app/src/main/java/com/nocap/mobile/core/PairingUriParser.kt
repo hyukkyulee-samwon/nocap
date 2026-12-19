@@ -4,7 +4,11 @@ import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 
-class PairingInvite(val endpoint: String, val code: String)
+class PairingInvite(
+    val endpoint: String,
+    val code: String,
+    val alternateEndpoints: List<String> = emptyList(),
+)
 
 /** Why a link or endpoint was rejected, so the UI can explain it in the user's language. */
 enum class PairingProblem {
@@ -35,7 +39,12 @@ object PairingUriParser {
         val endpoint = validateEndpoint(fields["endpoint"].orEmpty())
         val code = fields["code"].orEmpty()
         demand(code.isNotBlank(), PairingProblem.MissingCode) { "Pairing link is missing its code" }
-        return PairingInvite(endpoint, code)
+        val alternates = fields["alt"].orEmpty().split(',')
+            .filterNot(String::isBlank)
+            .mapNotNull(::validEndpointOrNull)
+            .filterNot { it == endpoint }
+            .distinct()
+        return PairingInvite(endpoint, code, alternates)
     }
 
     fun validateEndpoint(value: String): String {
@@ -55,18 +64,33 @@ object PairingUriParser {
         return clean.trimEnd('/')
     }
 
+    internal fun validEndpointOrNull(value: String?): String? = try {
+        value?.let(::validateEndpoint)
+    } catch (_: PairingFormatException) {
+        null
+    }
+
+    internal fun isTailscaleEndpoint(endpoint: String): Boolean {
+        val host = validEndpointOrNull(endpoint)?.let { URI(it).host.lowercase().trimEnd('.') } ?: return false
+        return host.endsWith(".ts.net") || isPrivateIpv4(host, allowLoopback = false)
+    }
+
     private fun isPrivateTransportHost(host: String): Boolean {
         if (host == "localhost" || host == "10.0.2.2") return true
         if (host.startsWith('[') && '%' !in host) {
             // A bracketed IPv6 literal can be parsed without a DNS lookup.
             return runCatching { InetAddress.getByName(host).isLoopbackAddress }.getOrDefault(false)
         }
+        return isPrivateIpv4(host, allowLoopback = true)
+    }
+
+    private fun isPrivateIpv4(host: String, allowLoopback: Boolean): Boolean {
         val octets = host.split('.').map { part ->
             val n = part.toIntOrNull() ?: return false
             if (n !in 0..255 || part != n.toString()) return false
             n
         }
-        return octets.size == 4 && (octets[0] == 127 || (octets[0] == 100 && octets[1] in 64..127))
+        return octets.size == 4 && ((allowLoopback && octets[0] == 127) || (octets[0] == 100 && octets[1] in 64..127))
     }
 
     private fun decode(value: String) = try {

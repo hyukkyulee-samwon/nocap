@@ -23,6 +23,7 @@ if [[ "${1:-}" == --self-test ]]; then
   swiftc() {
     [[ "$1" == -target && "$2" == "$(uname -m)-apple-macos13.0" ]] || return 1
     [[ " $* " == *" -framework Speech "* && " $* " == *" -framework AVFoundation "* ]] || return 1
+    [[ " $* " == *" -framework Network "* ]] || return 1
     [[ "$fail_step" != compile ]] || return 1
     touch "${!#}"
   }
@@ -81,6 +82,7 @@ swiftc \
   -framework WebKit \
   -framework Speech \
   -framework AVFoundation \
+  -framework Network \
   "$ROOT/macos/NocapApp.swift" \
   -o "$STAGED_APP/Contents/MacOS/nocap"
 

@@ -11,6 +11,8 @@ const BTN = 'te-key inline-flex cursor-pointer items-center justify-center gap-1
 const BTN_PRIMARY = 'te-key-primary inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-3 py-2 text-xs font-semibold disabled:opacity-45';
 const CARD_ROW = 'flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-2';
 const INSTALL = 'brew install cloudflared';
+const TAILSCALE_DNS_CONSOLE = 'https://login.tailscale.com/admin/dns';
+const TS_ERR = /Tailscale HTTPS is off|MagicDNS is off|\(DNS page\)/i;
 const TAG = { base: 'inline-flex items-center rounded-[4px] border px-1.5 py-px font-mono text-[10px] font-medium leading-4', ok: 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok-ink)]', warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]', plain: 'border-[var(--border)] text-[var(--ink-muted)]' };
 const LEVELS = { view: ['보기 전용', 'View only'], chat: ['채팅만', 'Chat only'], approve: ['채팅 + 도구 승인', 'Chat + tool approvals'] } as const;
 const isDeviceOnline = (d: RemoteDeviceInfo, now: number) => (typeof d.connected === 'boolean' ? d.connected : !!d.last_seen_at && now - Date.parse(d.last_seen_at) < 60_000);
@@ -40,7 +42,12 @@ function Problem({ raw, ko, children }: { raw: string; ko: boolean; children?: R
   return (
     <div role="alert" className="flex items-start justify-between gap-2 rounded-[7px] border border-[var(--danger-border,var(--border))] bg-[var(--danger-bg,var(--surface-subtle))] px-3 py-2 text-[var(--danger-ink)]">
       <p className="min-w-0 leading-snug">{hit ? hit[ko ? 1 : 2] : detail}{hit && <small className="block break-words text-[10px] opacity-70">{detail}</small>}</p>
-      {children}
+      {(children || TS_ERR.test(detail)) && (
+        <div className="flex shrink-0 flex-col items-end gap-1.5">
+          {TS_ERR.test(detail) && <a href={TAILSCALE_DNS_CONSOLE} target="_blank" rel="noreferrer" className={`${BTN} shrink-0 no-underline`}>{ko ? 'Tailscale DNS 콘솔 열기 ↗' : 'Open Tailscale DNS console ↗'}</a>}
+          {children}
+        </div>
+      )}
     </div>
   );
 }
@@ -110,8 +117,9 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
     try { await fn(); } catch (e) { setOp(s => ({ ...s, error: String(e) })); }
     finally { locked.current = false; setOp(s => ({ ...s, busy: false, stage: '' })); setNow(Date.now()); }
   }
-  const bindAddr = cfg.bind === '127.0.0.1' ? cfg.bind : status?.tailscale_ip || '127.0.0.1', tsReady = !!status?.tailscale_dns?.trim(), cfReady = !!status?.cloudflared_installed;
-  const mode = status?.enabled ? status.tunnel_mode || 'none' : (cfg.choice === 'tailscale_serve' && !tsReady ? undefined : cfg.choice) ?? (tsReady ? 'tailscale_serve' : 'cloudflare');
+  const bindAddr = cfg.bind === '127.0.0.1' ? cfg.bind : status?.tailscale_ip || '127.0.0.1', cfReady = !!status?.cloudflared_installed;
+  const tsDnsReady = !!status?.tailscale_dns?.trim(), tsReady = tsDnsReady && (status?.tailscale_https_enabled ?? true), tsNeedsHttps = tsDnsReady && status?.tailscale_https_enabled === false;
+  const mode = status?.enabled ? status.tunnel_mode || 'none' : (cfg.choice === 'tailscale_serve' && !tsReady ? undefined : cfg.choice) ?? (tsReady ? 'tailscale_serve' : cfReady ? 'cloudflare' : status?.tailscale_ip ? 'none' : 'cloudflare');
   const direct = mode === 'none', needsInstall = mode === 'cloudflare' && !status?.enabled && !cfReady, port = status?.port || 4748;
   const listenAddr = status?.enabled ? status.bind_address : bindAddr, suggested = listenAddr && listenAddr === status?.tailscale_ip ? `http://${listenAddr}:${port}` : '';
   const phoneEndpoint = cfg.endpoint.trim() || suggested, grant = { allow_write: cfg.write, allow_approvals: cfg.write && cfg.approvals };
@@ -155,7 +163,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
   ];
   const modes = [
     ['tailscale_serve', 'Tailscale HTTPS', t('영구', 'Permanent'), TAG.ok, t('재시작 후 자동 재연결 (폰에 Tailscale 필요)', 'Reconnects after restart (needs Tailscale)')],
-    ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('앱 설치 없이 5G/Wi-Fi 접속 · Mac 재부팅 시 재페어링', '5G/Wi-Fi with no extra app · re-pair after reboot')],
+    ['cloudflare', t('Cloudflare 빠른 터널', 'Cloudflare quick tunnel'), t('임시', 'Temporary'), TAG.warn, t('앱 설치 없이 접속 · Mac 슬립·네트워크 변경·재부팅 시 주소가 바뀔 수 있음', 'No extra app needed. The URL may change after Mac sleep, a network change or a restart.')],
     ['none', t('로컬/직접 지정', 'Local / custom'), '', '', t('HTTPS 주소나 Tailscale IP 직접 입력', 'Enter your own HTTPS URL or Tailscale IP')],
   ] as const;
 
@@ -204,6 +212,55 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                   </Problem>
                 )}
 
+                {status.tunnel_mode === 'cloudflare' && tsNeedsHttps && (
+                  <aside className={`flex flex-col items-start gap-3 rounded-[8px] border p-3 md:flex-row md:items-center ${TAG.warn}`}>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-semibold">{t('Tailscale HTTPS를 켜면 영구 주소를 쓸 수 있어요', 'Turn on Tailscale HTTPS for a permanent address')}</h3>
+                      <p className="mt-1 leading-relaxed">
+                        {t(`Tailscale MagicDNS(${status.tailscale_dns})는 연결되어 있습니다. Tailscale 관리 콘솔에서 HTTPS Certificates를 한 번 켜면 바뀌지 않는 HTTPS 주소를 쓸 수 있습니다.${status.alternate_endpoints?.length ? ' 그동안에는 Cloudflare + Tailscale IP 자동 폴백이 이미 동작 중입니다.' : ''}`,
+                          `Tailscale MagicDNS (${status.tailscale_dns}) is connected. Turn on HTTPS Certificates once in the Tailscale admin console to unlock a permanent HTTPS address.${status.alternate_endpoints?.length ? ' Meanwhile, the Cloudflare + Tailscale IP auto-fallback is already active.' : ''}`)}
+                      </p>
+                    </div>
+                    <div className="flex w-full flex-col gap-1.5 md:w-auto">
+                      <a href={TAILSCALE_DNS_CONSOLE} target="_blank" rel="noreferrer" className={`${BTN_PRIMARY} no-underline`}>{t('Tailscale DNS에서 HTTPS 켜기 ↗', 'Enable HTTPS in Tailscale DNS ↗')}</a>
+                      <button type="button" className={BTN} onClick={() => act(async () => {
+                        const r = await api.getRemoteStatus(true); setStatus(r);
+                        setFeedback(r.tailscale_https_enabled ? t('Tailscale HTTPS가 활성화되었습니다! 이제 영구 주소로 전환할 수 있습니다.', 'Tailscale HTTPS is ready! You can switch now.') : t('아직 HTTPS Certificates가 꺼져 있습니다. 콘솔에서 Enable HTTPS를 켜세요.', 'HTTPS Certificates is still off. Click Enable HTTPS in the console.'));
+                      })}><RefreshCw size={12}/>{t('HTTPS 상태 다시 확인', 'Re-check HTTPS')}</button>
+                    </div>
+                  </aside>
+                )}
+
+                {status.tunnel_mode === 'cloudflare' && tsReady && (
+                  <aside className={`flex flex-col items-start gap-3 rounded-[8px] border p-3 md:flex-row md:items-center ${TAG.warn}`}>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-semibold">{t('Tailscale로 같은 주소를 계속 사용하세요', 'Keep the same address with Tailscale')}</h3>
+                      <p className="mt-1 leading-relaxed">
+                        {t('Mac이 잠들거나 Wi-Fi가 바뀌면 Quick Tunnel이 끊길 수 있습니다. 다시 연결할 때 새 임시 주소가 발급되면 휴대전화에 저장된 주소는 더 이상 작동하지 않습니다. Tailscale Serve를 쓰려면 휴대전화에서도 Tailscale을 켜세요.',
+                          'Mac sleep or a Wi-Fi change can interrupt Quick Tunnel. If Cloudflare assigns a new temporary URL on reconnect, the address saved on your phone stops working. To use Tailscale Serve, turn on Tailscale on your phone too.')}
+                      </p>
+                    </div>
+                    <button type="button" className={`${BTN_PRIMARY} w-full md:w-auto`} onClick={() => act(async () => {
+                      setStage(t('Tailscale HTTPS로 전환 중…', 'Switching to Tailscale HTTPS…'));
+                      const wasEnabled = Boolean(status.enabled || status.desired_enabled);
+                      if (wasEnabled) setStatus(await api.disableRemote());
+                      setPairing(null);
+                      try {
+                        setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' }));
+                        setCfg(c => ({ ...c, endpoint: '', choice: 'tailscale_serve' }));
+                      } catch (err) {
+                        if (wasEnabled) {
+                          setStage(t('기존 Cloudflare 터널 복구 중…', 'Restoring Cloudflare tunnel…'));
+                          try { setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'cloudflare' })); } catch { /* surface primary Tailscale error */ }
+                        }
+                        throw err;
+                      }
+                    })}>
+                      {t('Tailscale 영구 주소로 전환 (권장)', 'Switch to Tailscale (recommended)')}
+                    </button>
+                  </aside>
+                )}
+
                 <div className="grid grid-cols-1 gap-3.5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.14fr)]">
                   {/* Left column: Connection mode, permissions, and QR generation */}
                   <div className="min-w-0 space-y-3">
@@ -216,11 +273,17 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                             : <p className="text-[11px] text-[var(--warn-ink)]">{t('Cloudflare 터널 연결 확인 중…', 'Verifying Cloudflare tunnel…')}</p>}
                         </div>
                         {status.tunnel_url && <button type="button" className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px]" aria-label={t('게이트웨이 주소 복사', 'Copy gateway URL')} onClick={() => copy(status.tunnel_url!)}><Copy size={12}/></button>}
-                        {status.tunnel_mode === 'cloudflare' && tsReady && (
-                          <button type="button" className="te-key shrink-0 cursor-pointer rounded-[5px] px-2 py-1 text-[10.5px] font-medium" onClick={() => act(async () => { setStage(t('Tailscale HTTPS로 전환 중…', 'Switching to Tailscale HTTPS…')); if (status.enabled) setStatus(await api.disableRemote()); setPairing(null); setCfg(c => ({ ...c, endpoint: '', choice: 'tailscale_serve' })); setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' })); })}>
-                            {t('Tailscale로 전환', 'Switch to Tailscale')}
-                          </button>
-                        )}
+                      </div>
+                    )}
+
+                    {!!status.alternate_endpoints?.length && (
+                      <div className={CARD_ROW}>
+                        <Tag tone={TAG.ok} cls="gap-1">
+                          <CircleCheck size={11} aria-hidden="true"/>{t('자동 폴백 주소', 'Auto-fallback')}
+                        </Tag>
+                        {status.alternate_endpoints.map(endpoint => (
+                          <code key={endpoint} className="min-w-0 break-all font-mono text-[11px] text-[var(--ink-secondary)]">{endpoint}</code>
+                        ))}
                       </div>
                     )}
 
@@ -246,9 +309,16 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                                     {activeRunning && <Tag tone={TAG.ok}>{t('사용 중', 'Active')}</Tag>}
                                   </span>
                                   <small className="mt-0.5 block leading-snug text-[var(--ink-muted)]">{desc}</small>
-                                  {missing && <small className="mt-0.5 block leading-snug text-[var(--warn-ink)]">{t('Tailscale MagicDNS 미감지 · 관리 콘솔에서 MagicDNS/HTTPS를 켜세요.', 'No MagicDNS detected · enable MagicDNS & HTTPS in Tailscale admin.')}</small>}
+                                  {missing && !tsDnsReady && <small className="mt-0.5 block leading-snug text-[var(--warn-ink)]">{t('Tailscale MagicDNS 미감지 · 관리 콘솔에서 MagicDNS/HTTPS를 켜세요.', 'No MagicDNS detected · enable MagicDNS & HTTPS in Tailscale admin.')}</small>}
                                 </span>
                               </label>
+                              {missing && tsNeedsHttps && (
+                                <div className="mt-1 ml-5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[var(--warn-ink)]">
+                                  <small className="leading-snug">{t('MagicDNS는 연결되었지만 HTTPS Certificates가 꺼져 있습니다. 콘솔에서 켠 뒤 확인을 눌러 주세요.', 'MagicDNS is connected but HTTPS Certificates is off. Enable it in the console, then press Check.')}</small>
+                                  <a href={TAILSCALE_DNS_CONSOLE} target="_blank" rel="noreferrer" className="text-[11px] font-medium underline">{t('Tailscale DNS에서 HTTPS 켜기 ↗', 'Enable HTTPS in Tailscale DNS ↗')}</a>
+                                  <button type="button" className={BTN} onClick={() => act(async () => { const r = await api.getRemoteStatus(true); setStatus(r); setFeedback(r.tailscale_https_enabled ? t('Tailscale HTTPS가 활성화되었습니다! 이제 영구 주소로 전환할 수 있습니다.', 'Tailscale HTTPS is ready! You can switch now.') : t('아직 HTTPS Certificates가 꺼져 있습니다. 콘솔에서 Enable HTTPS를 켜세요.', 'HTTPS Certificates is still off. Click Enable HTTPS in the console.')); })}><RefreshCw size={12}/>{t('확인', 'Check')}</button>
+                                </div>
+                              )}
                               {val === 'cloudflare' && !cfReady && !status.enabled && (
                                 <div className="mt-1.5 ml-5 space-y-1 rounded-[6px] border border-dashed border-[var(--border-strong)] p-2">
                                   <div className="flex items-center gap-1.5">

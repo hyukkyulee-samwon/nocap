@@ -7,7 +7,6 @@ import com.nocap.mobile.core.KeystoreVault
 import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.NativeCore
 import com.nocap.mobile.core.PairingRecord
-import com.nocap.mobile.core.VaultUnavailableException
 import com.nocap.mobile.core.WireJson
 import com.nocap.mobile.ui.MobileAlertNotifier
 import com.nocap.mobile.ui.NetworkRecovery
@@ -23,7 +22,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -34,25 +32,44 @@ import kotlinx.coroutines.withContext
  */
 internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val vault = KeystoreVault(app)
     private val wakes = Channel<Long>(Channel.CONFLATED)
+    private val endpointUpdates = Channel<PairingRecord>(Channel.CONFLATED)
     private val mutableState = MutableStateFlow(MobileUiState())
     val state = mutableState.asStateFlow()
+    private val mutableDevice = MutableStateFlow<PairingRecord?>(null)
+    val deviceState = mutableDevice.asStateFlow()
 
     private val mutableUnreadable = MutableSharedFlow<Long>(extraBufferCapacity = 1)
     val unreadable = mutableUnreadable.asSharedFlow()
 
     var handle: Long = 0L
         private set
-    var device: PairingRecord? = null
-        private set
+    var device: PairingRecord?
+        get() = mutableDevice.value
+        private set(value) { mutableDevice.value = value }
     var manualDisconnect: Boolean = false
         private set
 
     private var nativeSignals = true
     private var networkSignal: Job? = null
+    private var restoring: Job? = null
+    private var submittedEndpoints = emptySet<String>()
     private var activeForegroundThreadKey: String? = null
 
     init {
+        // Serialize writes without delaying state drains or touching the Keystore on the main thread.
+        scope.launch {
+            for (record in endpointUpdates) {
+                try {
+                    vault.updateEndpoints(record)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // A temporary storage failure must not tear down the live connection.
+                }
+            }
+        }
         scope.launch {
             for (id in wakes) {
                 if (id != handle || id == 0L) continue
@@ -67,13 +84,26 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                     continue
                 }
                 if (id != handle) continue
-                mutableState.value = next
+                val previous = mutableState.value
                 val paired = device
+                val proven = next.connection.status == "connected"
+                val activeEndpoint = if (proven) next.endpoint else null
+                val advertisedChanged = next.advertisedEndpoints != previous.advertisedEndpoints
+                val activePromotable = proven && activeEndpoint != null && activeEndpoint != paired?.endpoint
+                if (paired != null && (advertisedChanged || activePromotable)) {
+                    val updated = paired.withEndpoints(activeEndpoint, next.advertisedEndpoints)
+                    if (updated != paired) {
+                        device = updated
+                        endpointUpdates.trySend(updated)
+                    }
+                    submittedEndpoints = submittedEndpoints + updated.endpoint
+                }
+                publish(next)
                 if (paired != null) {
                     val keyguardLocked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
                     val visibleThread = if (keyguardLocked) null else activeForegroundThreadKey
                     app.alertNotifier.drain(
-                        endpoint = paired.endpoint,
+                        endpoint = paired.pairedEndpoint,
                         deviceId = paired.deviceId,
                         alertHead = next.alertHead,
                         recentAlerts = next.recentAlerts,
@@ -85,6 +115,15 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                 }
             }
         }
+    }
+
+    private fun publish(next: MobileUiState) {
+        val previousStatus = mutableState.value.connection.status
+        mutableState.value = next
+        val status = next.connection.status
+        if (status == previousStatus) return
+        NocapConnectionService.updateOngoingNotification(app, status)
+        app.alertNotifier.connectionChanged(previousStatus, status)
     }
 
     fun ensureHandle(): Long {
@@ -101,14 +140,21 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     fun connect(record: PairingRecord) {
         val target = ensureHandle()
         check(target != 0L)
-        val alreadySameAndLive = device == record &&
-            mutableState.value.endpoint == record.endpoint &&
+        val alreadySameAndLive = !manualDisconnect && device == record &&
             mutableState.value.connection.status in setOf("connected", "connecting", "reconnecting")
         device = record
         manualDisconnect = false
-        if (!alreadySameAndLive) {
-            NativeCore.nativeConnect(target, record.endpoint, record.bearerToken)
-            mutableState.update { it.copy(endpoint = record.endpoint, connection = ConnectionStatus(status = "connecting")) }
+        if (alreadySameAndLive) {
+            notifyNetworkChanged()
+        } else {
+            val candidates = record.allEndpoints()
+            check(candidates.isNotEmpty())
+            submittedEndpoints = candidates.toSet()
+            NativeCore.nativeConnect(target, candidates.joinToString("\n"), record.bearerToken)
+            publish(mutableState.value.copy(
+                endpoint = candidates.first(), advertisedEndpoints = emptyList(),
+                connection = ConnectionStatus(status = "connecting"),
+            ))
         }
         NocapConnectionService.syncServiceState(app, true, app.alertNotifier.settings)
     }
@@ -120,6 +166,9 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     }
 
     fun retireHandle() {
+        restoring?.cancel()
+        restoring = null
+        submittedEndpoints = emptySet()
         networkSignal?.cancel()
         networkSignal = null
         val old = handle
@@ -128,7 +177,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         device = null
         manualDisconnect = false
         activeForegroundThreadKey = null
-        mutableState.value = MobileUiState()
+        publish(MobileUiState())
         NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
     }
 
@@ -142,54 +191,51 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         }
     }
 
+    private fun notifyNetworkChanged() = signal { NativeCore.nativeNetworkChanged(it) }
+
+    private fun recovery(record: PairingRecord): NetworkRecovery {
+        val status = mutableState.value.connection.status
+        // A terminal repair status covers the entire candidate list given to the native loop.
+        val untested = status == "repair_required" && record.allEndpoints().any { it !in submittedEndpoints }
+        return networkRecovery(status, manualDisconnect, untested)
+    }
+
     fun onNetworkChanged() {
         val paired = device ?: return
-        if (networkSignal?.isActive == true ||
-            networkRecovery(mutableState.value.connection.status, manualDisconnect) == NetworkRecovery.Ignore
-        ) return
+        if (networkSignal?.isActive == true || recovery(paired) == NetworkRecovery.Ignore) return
         networkSignal = scope.launch {
             delay(250)
             val current = device ?: return@launch
-            if (current != paired) return@launch
-            when (networkRecovery(mutableState.value.connection.status, manualDisconnect)) {
+            if (!current.samePairing(paired)) return@launch
+            when (recovery(current)) {
                 NetworkRecovery.Ignore -> Unit
-                NetworkRecovery.Restart -> {
-                    val target = ensureHandle()
-                    if (target != 0L) {
-                        NativeCore.nativeConnect(target, current.endpoint, current.bearerToken)
-                        mutableState.update {
-                            it.copy(endpoint = current.endpoint, connection = ConnectionStatus(status = "connecting"))
-                        }
-                    }
-                }
-                NetworkRecovery.Wake -> signal { NativeCore.nativeNetworkChanged(it) }
+                NetworkRecovery.Restart -> connect(current)
+                NetworkRecovery.Wake -> notifyNetworkChanged()
             }
         }
     }
 
     fun ensureConnectedFromVaultIfNeeded() {
-        if (device != null || manualDisconnect) return
-        scope.launch {
-            val loaded = try {
-                val vault = KeystoreVault(app)
-                var record: PairingRecord? = null
-                var fetched = false
-                repeat(2) {
-                    if (!fetched) {
-                        try {
-                            record = withContext(Dispatchers.IO) { vault.load() }
-                            fetched = true
-                        } catch (_: VaultUnavailableException) {
-                            delay(350)
-                        }
-                    }
+        if (device != null || manualDisconnect || restoring?.isActive == true) return
+        restoring = scope.launch {
+            var loaded: PairingRecord? = null
+            var unavailable = false
+            for (attempt in 0 until 3) {
+                try {
+                    loaded = vault.loadWithRetry()
+                    unavailable = false
+                    break
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // Android Keystore can be briefly busy right after boot; retry before giving up.
+                    unavailable = true
+                    if (attempt < 2) delay(1_500L * (attempt + 1))
                 }
-                if (fetched) record else withContext(Dispatchers.IO) { vault.load() }
-            } catch (_: Exception) {
-                null
             }
-            if (loaded != null && device == null && !manualDisconnect) {
-                connect(loaded)
+            if (device == null && !manualDisconnect) {
+                if (loaded != null) connect(loaded)
+                else if (!unavailable) NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
             }
         }
     }

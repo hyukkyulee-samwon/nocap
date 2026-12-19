@@ -264,8 +264,12 @@ wire! {
     }
     pub struct RemoteStatus {
         pub enabled: bool, pub port: u16, pub bind_address: String, pub listening: bool,
-        pub tailscale_ip: Option<String>, pub tailscale_dns: Option<String>, pub suggested_endpoint: Option<String>,
+        pub tailscale_ip: Option<String>, pub tailscale_dns: Option<String>,
+        #[serde(default)] pub tailscale_https_enabled: bool,
+        pub suggested_endpoint: Option<String>,
         pub tunnel_mode: Option<String>, pub tunnel_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub alternate_endpoints: Vec<String>,
+        #[serde(default)] pub desired_enabled: bool,
         #[serde(default)] pub cloudflared_installed: bool, #[serde(default)] pub devices: Vec<RemoteDeviceInfo>,
         pub last_error: Option<String>,
     }
@@ -530,6 +534,10 @@ wire! {
         pub next_expires_at: Option<String>, pub next_trigger_at: Option<String>,
         pub next_usable_now: bool, pub next_has_usage: bool, pub next_skip_reason: Option<String>,
         pub last_attempt_at: Option<String>, pub last_attempt_outcome: Option<String>, pub last_attempt_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_provider: Option<Provider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_account_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_credit_label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_detail: Option<String>,
     }
     pub struct RemoteProtectedCapacity {
         pub provider: Provider, pub protected_pct: f64,

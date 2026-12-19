@@ -21,6 +21,7 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -63,6 +64,11 @@ data class SessionUi(
     /** Its transcript once loaded. Null with no [previewError] means it is still loading. */
     val previewTranscript: RemoteSessionTranscript? = null,
     val previewError: String? = null,
+    /** True when a Codex session is currently open in Codex Desktop/CLI on Mac (writer lock held). */
+    val previewActiveWriter: Boolean = false,
+    val previewQueueing: Boolean = false,
+    val previewQueueNotice: String? = null,
+    val previewQueueError: String? = null,
     /** Synced Mac native transcript when viewing an idle HarnessThread whose Mac session is newer or active. */
     val syncedMacKey: MacSessionWatch? = null,
     val syncedMacTranscript: RemoteSessionTranscript? = null,
@@ -93,13 +99,27 @@ private class PairReply(
     @SerialName("bearer_token") val bearerToken: String? = null,
 )
 
+@Serializable
+private class QueuePromptReq(val prompt: String)
+
+internal fun isCodexActiveWriterError(error: String?): Boolean {
+    val lower = error?.lowercase(Locale.ROOT) ?: return false
+    return "already has an active writer" in lower ||
+        "already has active writer" in lower ||
+        "thread-store conflict" in lower ||
+        "codex_active_writer" in lower
+}
+
 internal enum class NetworkRecovery { Ignore, Restart, Wake }
 
-internal fun networkRecovery(status: String, manualDisconnect: Boolean): NetworkRecovery {
+internal fun networkRecovery(
+    status: String, manualDisconnect: Boolean, hasUntestedAlternates: Boolean = false,
+): NetworkRecovery {
     if (manualDisconnect) return NetworkRecovery.Ignore
     return when (status) {
         "auth_revoked", "update_required" -> NetworkRecovery.Ignore
-        "error", "disconnected", "repair_required" -> NetworkRecovery.Restart
+        "repair_required" -> if (hasUntestedAlternates) NetworkRecovery.Restart else NetworkRecovery.Ignore
+        "error", "disconnected" -> NetworkRecovery.Restart
         else -> NetworkRecovery.Wake
     }
 }
@@ -322,6 +342,25 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // The pairing in use, kept so a reconnect or a transcript fetch does not depend on the Keystore answering again.
     private val device: PairingRecord? get() = runtime.device
     val state = runtime.state
+    internal val deviceState = runtime.deviceState
+    internal val configuredEndpoints: List<String> get() = device?.allEndpoints().orEmpty()
+
+    // Capture the active URL and its matching credentials together before dispatching to IO.
+    private fun restPairing(preferHttps: Boolean = false): PairingRecord? {
+        val paired = device ?: return null
+        val ui = state.value
+        val active = if (ui.connection.status == "connected") PairingUriParser.validEndpointOrNull(ui.endpoint) else null
+        val chosen = if (preferHttps) {
+            active?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: paired.allEndpoints().firstOrNull { it.startsWith("https://", ignoreCase = true) }
+                ?: active
+                ?: paired.endpoint
+        } else {
+            active ?: paired.endpoint
+        }
+        return if (chosen == paired.endpoint) paired else paired.copy(endpoint = chosen)
+    }
+
     // The inbox comes first. Only a chat left open before process death is reopened in its place.
     private val sessionState = MutableStateFlow(SessionUi(homeVisible = saved.get<Boolean>(KEY_HOME) != false))
     val session = sessionState.asStateFlow()
@@ -377,6 +416,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** Row key of the Mac session the last resume was sent for; its row shows the progress or the refusal. */
     internal var resumeTarget by mutableStateOf<String?>(null)
         private set
+    private var pendingResumeSession: RemoteRecentSession? = null
+    private var queuePromptJob: Job? = null
     /** A new, resumed or continued chat is waiting for the Mac to open it. */
     internal val opening get() = activeOwner == CREATE
     internal val createAck get() = commands[CREATE]?.ack
@@ -445,6 +486,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     val message = acknowledge(ack)
                     if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && prior.epoch == next.epoch) {
                         if (ack.ok && ack.threadId != null) {
+                            pendingResumeSession = null
                             selectThread(ack.threadId)
                             return@collect
                         }
@@ -452,11 +494,43 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         val open = message.resumeId?.takeIf { ack.error == "thread_already_open" }
                             ?.let { next.threads.liveThreadFor(message.provider, it) }
                         if (open != null) {
+                            pendingResumeSession = null
                             resumeTarget = null
                             dismissError(ack.error)
                             selectThread(open.threadId)
                             return@collect
                         }
+                        // Codex Desktop or another CLI owns the thread's writer lock: fall back to live transcript + queue mode.
+                        if (message.provider == Provider.Codex && message.resumeId != null && isCodexActiveWriterError(ack.error)) {
+                            val matched = pendingResumeSession?.takeIf {
+                                it.providerKind == Provider.Codex && (it.resumeId == message.resumeId || it.id == message.resumeId)
+                            } ?: next.recentSessions.firstOrNull {
+                                it.providerKind == Provider.Codex && (it.resumeId == message.resumeId || it.id == message.resumeId)
+                            } ?: rememberedSessionById(Provider.Codex, message.resumeId)
+                                ?: sessionState.value.previewSource?.takeIf {
+                                    it.providerKind == Provider.Codex && (it.resumeId == message.resumeId || it.id == message.resumeId)
+                                } ?: RemoteRecentSession(
+                                    id = message.resumeId, provider = Provider.Codex.wireName,
+                                    title = "Codex", cwd = message.cwd, resumeId = message.resumeId, cliResumable = true,
+                                )
+                            val alreadyPreviewing = sessionState.value.previewSource?.rowKey == matched.rowKey
+                            pendingResumeSession = null
+                            resumeTarget = null
+                            dismissError(ack.error)
+                            if (alreadyPreviewing) {
+                                sessionState.update {
+                                    it.copy(
+                                        previewActiveWriter = true,
+                                        previewQueueNotice = text(R.string.codex_active_writer_still_open),
+                                        previewQueueError = null,
+                                    )
+                                }
+                            } else {
+                                openSessionPreview(matched, activeWriterOnMac = true)
+                            }
+                            return@collect
+                        }
+                        pendingResumeSession = null
                     }
                     if (message is WsClientMsg.CreateThread && connected && prior.epoch == next.epoch) {
                         val created = sideChat?.created(ack, next.activeSnapshot)
@@ -505,26 +579,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun restorePairing() {
         val active = runtime.device
         if (active != null && runtime.handle != 0L) {
-            readPositions = getApplication<Application>().getSharedPreferences(
-                UnreadRules.preferencesName(active.endpoint, active.deviceId), Context.MODE_PRIVATE,
-            )
-            sessionState.update {
-                it.copy(
-                    ready = true,
-                    busy = false,
-                    paired = true,
-                    allowWrite = active.allowWrite,
-                    allowApprovals = active.allowApprovals,
-                )
-            }
-            syncBackgroundService()
+            attachPairing(active)
+            sessionState.update { it.copy(ready = true, busy = false) }
             return
         }
         sessionState.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
                 val device = try {
-                    loadPairing()
+                    vault.loadWithRetry()
                 } catch (cancel: CancellationException) {
                     throw cancel
                 } catch (_: Exception) {
@@ -534,8 +597,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 if (vaultLoadFailed && session.value.error == text(R.string.vm_vault_failed)) clearError()
                 vaultLoadFailed = false
-                if (runtime.ensureHandle() == 0L) report(text(R.string.vm_core_failed))
-                else if (device != null) connect(device)
+                // The service may have finished restoring while the UI was waiting for the vault.
+                val restored = runtime.device
+                when {
+                    runtime.ensureHandle() == 0L -> report(text(R.string.vm_core_failed))
+                    restored != null -> attachPairing(restored)
+                    device != null -> connect(device)
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -544,18 +612,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 sessionState.update { it.copy(ready = true, busy = false) }
             }
         }
-    }
-
-    // A Keystore that is busy right after boot or unlock usually answers a moment later.
-    private suspend fun loadPairing(): PairingRecord? {
-        repeat(2) {
-            try {
-                return withContext(Dispatchers.IO) { vault.load() }
-            } catch (_: VaultUnavailableException) {
-                delay(400)
-            }
-        }
-        return withContext(Dispatchers.IO) { vault.load() }
     }
 
     /** Opens the pairing screen over the current pairing, which stays in place until a new QR is accepted. */
@@ -671,11 +727,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun signal(call: (Long) -> Unit) = runtime.signal(call)
 
     private fun connect(device: PairingRecord) {
-        check(runtime.ensureHandle() != 0L)
         runtime.connect(device)
+        attachPairing(device)
+    }
+
+    private fun attachPairing(device: PairingRecord) {
         vaultLoadFailed = false
         readPositions = getApplication<Application>().getSharedPreferences(
-            UnreadRules.preferencesName(device.endpoint, device.deviceId), Context.MODE_PRIVATE,
+            UnreadRules.preferencesName(device.pairedEndpoint, device.deviceId), Context.MODE_PRIVATE,
         )
         sessionState.update { it.copy(paired = true, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals) }
         syncBackgroundService()
@@ -761,8 +820,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
 
         fun update(rawQuery: String, providerFilter: Provider?, immediate: Boolean, epoch: String?) {
-            val paired = device
-            if (!SearchQueryRules.isDeepSearchable(rawQuery) || paired == null) {
+            if (!SearchQueryRules.isDeepSearchable(rawQuery) || device == null) {
                 reset()
                 return
             }
@@ -783,7 +841,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     scopedLoading = providerFilter != null, scopedError = null,
                 )
                 if (providerFilter != null) {
-                    scopedJob = viewModelScope.launch { fetch(paired, query, providerFilter, epoch) }
+                    scopedJob = viewModelScope.launch { fetch(query, providerFilter, epoch) }
                 }
                 return
             }
@@ -800,13 +858,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (!immediate && !stale) delay(220)
                 // A tap during the debounce may already have started a different scoped request.
                 if (providerFilter != null && state.value.scopedProvider == providerFilter && scopedJob == null) {
-                    scopedJob = launch { fetch(paired, query, providerFilter, epoch) }
+                    scopedJob = launch { fetch(query, providerFilter, epoch) }
                 }
-                fetch(paired, query, null, epoch)
+                fetch(query, null, epoch)
             }
         }
 
-        private suspend fun CoroutineScope.fetch(paired: PairingRecord, query: String, provider: Provider?, epoch: String?) {
+        private suspend fun CoroutineScope.fetch(query: String, provider: Provider?, epoch: String?) {
+            val paired = restPairing() ?: return
             val reply = try {
                 withContext(Dispatchers.IO) {
                     WireJson.decodeFromString<SessionSearchEnvelope>(
@@ -839,10 +898,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun pairAndConnect(endpoint: String, inviteCode: String, deviceName: String) {
+    fun pairAndConnect(invite: PairingInvite, deviceName: String) {
         if (!session.value.ready || session.value.busy) return
+        val inviteCode = invite.code
         val address = try {
-            PairingUriParser.validateEndpoint(endpoint)
+            PairingUriParser.validateEndpoint(invite.endpoint)
         } catch (failure: IllegalArgumentException) {
             report(text(pairingProblemRes(failure)))
             return
@@ -855,7 +915,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         viewModelScope.launch {
             try {
                 val existingBearer = this@NocapViewModel.device?.bearerToken
-                    ?: (if (session.value.paired) runCatching { loadPairing()?.bearerToken }.getOrNull() else null)
+                    ?: (if (session.value.paired) runCatching { vault.loadWithRetry()?.bearerToken }.getOrNull() else null)
                 val reply = withContext(Dispatchers.IO) {
                     val result = try {
                         NativeCore.nativePairReplacing(address, inviteCode.trim(), deviceName.trim(), existingBearer.orEmpty())
@@ -869,7 +929,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     return@launch
                 }
                 check(!reply.deviceId.isNullOrBlank() && !reply.bearerToken.isNullOrBlank())
-                val device = PairingRecord(address, reply.bearerToken, reply.deviceId, reply.allowWrite, reply.allowApprovals)
+                val device = PairingRecord(
+                    address, reply.bearerToken, reply.deviceId, reply.allowWrite, reply.allowApprovals,
+                    endpoints = invite.alternateEndpoints,
+                )
                 withContext(Dispatchers.IO) { vault.save(device) }
                 if (session.value.paired) {
                     // A fresh store prevents cached transcripts crossing pairings to the same URL.
@@ -899,7 +962,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
-                val device = this@NocapViewModel.device ?: loadPairing()
+                val device = this@NocapViewModel.device ?: vault.loadWithRetry()
                 if (device == null) {
                     retireHandle()
                     sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
@@ -997,7 +1060,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun syncBackgroundService() {
         val paired = sessionState.value.paired && !manualDisconnect &&
             state.value.connection.status !in setOf("auth_revoked", "update_required")
-        NocapConnectionService.syncServiceState(nocapApp, paired, nocapApp.alertNotifier.settings)
+        NocapConnectionService.syncServiceState(nocapApp, paired, nocapApp.alertNotifier.settings, fromForeground = foreground)
     }
 
     private fun trackUnread(previous: MobileUiState, next: MobileUiState, open: String? =
@@ -1086,11 +1149,21 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /**
      * Opens a Mac session directly in the same conversation (`resumeInCli`) whenever
      * `cliResumable` is true (never splitting into a `continue_from` copy!).
+     * Active Codex sessions running on the Mac hold an exclusive writer lock, so open them
+     * immediately in live-watch + queue mode instead of failing on `thread/resume`.
      */
     fun resumeSession(recent: RemoteRecentSession): Boolean {
         if (recent.providerKind == null) return false
+        state.value.threads.liveThreadFor(recent)?.let {
+            selectThread(it.threadId)
+            return true
+        }
         if (!recent.cliResumable) {
             openSessionPreview(recent)
+            return true
+        }
+        if (recent.providerKind == Provider.Codex && recent.isActive) {
+            openSessionPreview(recent, activeWriterOnMac = true)
             return true
         }
         return resumeInCli(recent)
@@ -1109,7 +1182,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val settings = SettingsRules.forApprovalScope(provider.defaultSettings(), allowApprovals)
         val sent = submit(CREATE) { WsClientMsg.CreateThread(it, provider, recent.cwd, resumeId = recent.resumeId, settings = settings) }
         // The row shows the progress, or the refusal, since the drawer covers the banner.
-        resumeTarget = recent.rowKey
+        if (sent) {
+            resumeTarget = recent.rowKey
+            pendingResumeSession = recent
+        }
         return sent
     }
 
@@ -1152,7 +1228,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         transcriptJob = viewModelScope.launch {
             var firstFetch = true
             while (sessionState.value.desiredWatch == target) {
-                val paired = device
+                val paired = restPairing()
                 val liveWs = hasLiveWatchedSession(target.provider, target.sessionId)
                 if (!liveWs && paired != null && (firstFetch || (foreground && state.value.connection.status == "connected"))) {
                     val reply = fetchSessionTranscriptOnce(paired, target.provider, target.sessionId)
@@ -1185,14 +1261,82 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * Shows a Mac session's transcript and streams live updates over WebSocket (`WatchSession`)
      * with an automatic HTTP fallback when the socket hasn't pushed a snapshot yet.
      */
-    fun openSessionPreview(recent: RemoteRecentSession) {
+    fun openSessionPreview(recent: RemoteRecentSession, activeWriterOnMac: Boolean = false) {
         if (recent.providerKind == null) return
         rememberSearchSession(recent)
         cancelNavigation()
+        queuePromptJob?.cancel()
         sessionState.update {
-            it.copy(previewSource = recent, previewTranscript = null, previewError = null, homeVisible = false)
+            it.copy(
+                previewSource = recent, previewTranscript = null, previewError = null,
+                previewActiveWriter = activeWriterOnMac, previewQueueing = false,
+                previewQueueNotice = null, previewQueueError = null, homeVisible = false,
+            )
         }
         applyDesiredWatch(retry = true)
+    }
+
+    /** Queues a follow-up prompt into an active Codex Desktop/CLI thread without taking its writer lock. */
+    fun queueSessionPrompt(rawPrompt: String, onAccepted: () -> Unit = {}) {
+        val source = sessionState.value.previewSource ?: return
+        val provider = source.providerKind ?: return
+        val prompt = rawPrompt.trim()
+        if (prompt.isEmpty() || sessionState.value.previewQueueing) return
+        val ui = state.value
+        if (!sessionState.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
+        val paired = restPairing() ?: return
+        queuePromptJob?.cancel()
+        sessionState.update { it.copy(previewQueueing = true, previewQueueNotice = null, previewQueueError = null) }
+        queuePromptJob = viewModelScope.launch {
+            try {
+                val base = PairingUriParser.validateEndpoint(paired.endpoint)
+                val encodedId = URLEncoder.encode(source.id, Charsets.UTF_8.name()).replace("+", "%20")
+                val payload = WireJson.encodeToString(QueuePromptReq.serializer(), QueuePromptReq(prompt))
+                val (status, json) = withContext(Dispatchers.IO) {
+                    val http = URL("$base/api/remote/sessions/${provider.wireName}/$encodedId/queue").openConnection() as HttpURLConnection
+                    try {
+                        http.instanceFollowRedirects = false
+                        http.connectTimeout = 15_000
+                        http.readTimeout = 25_000
+                        http.requestMethod = "POST"
+                        http.doOutput = true
+                        http.useCaches = false
+                        http.setRequestProperty("Content-Type", "application/json")
+                        http.setRequestProperty("Authorization", "Bearer ${paired.bearerToken}")
+                        val bytes = payload.toByteArray(Charsets.UTF_8)
+                        http.setFixedLengthStreamingMode(bytes.size)
+                        http.outputStream.use { it.write(bytes) }
+                        val code = http.responseCode
+                        val stream = if (code in 200..299) http.inputStream else http.errorStream
+                        val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        val parsed = runCatching { WireJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+                        code to parsed
+                    } finally {
+                        http.disconnect()
+                    }
+                }
+                if (!isActive || sessionState.value.previewSource?.rowKey != source.rowKey) return@launch
+                if (status in 200..299 && json?.get("ok") != JsonPrimitive(false)) {
+                    sessionState.update {
+                        it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent), previewQueueError = null)
+                    }
+                    onAccepted()
+                    applyDesiredWatch(retry = true)
+                } else {
+                    val err = (json?.get("error") as? JsonPrimitive)?.content?.takeIf(String::isNotBlank)
+                        ?: text(R.string.codex_queue_failed)
+                    sessionState.update { it.copy(previewQueueing = false, previewQueueNotice = null, previewQueueError = err) }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (sessionState.value.previewSource?.rowKey == source.rowKey) {
+                    sessionState.update {
+                        it.copy(previewQueueing = false, previewQueueNotice = null, previewQueueError = text(R.string.codex_queue_failed))
+                    }
+                }
+            }
+        }
     }
 
     internal fun watchExternalMacSession(key: MacSessionWatch?) {
@@ -1204,14 +1348,26 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun closeSessionPreview() {
-        sessionState.update { it.copy(previewSource = null, previewTranscript = null, previewError = null) }
+        queuePromptJob?.cancel()
+        sessionState.update {
+            it.copy(
+                previewSource = null, previewTranscript = null, previewError = null,
+                previewActiveWriter = false, previewQueueing = false,
+                previewQueueNotice = null, previewQueueError = null,
+            )
+        }
         applyDesiredWatch()
     }
 
     private fun clearSessionWatches() {
+        queuePromptJob?.cancel()
         sessionState.update {
-            it.copy(previewSource = null, previewTranscript = null, previewError = null,
-                syncedMacKey = null, syncedMacTranscript = null)
+            it.copy(
+                previewSource = null, previewTranscript = null, previewError = null,
+                previewActiveWriter = false, previewQueueing = false,
+                previewQueueNotice = null, previewQueueError = null,
+                syncedMacKey = null, syncedMacTranscript = null,
+            )
         }
         applyDesiredWatch()
     }
@@ -1327,7 +1483,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
     // same bearer + JSON contract for relay. Never follow a redirect with pairing credentials.
     private fun requestRelay(loading: RelayHandoffState, path: String, body: String, accept: (JsonObject) -> Unit) {
-        val paired = device ?: return
+        val paired = restPairing(preferHttps = true) ?: return
         val ui = state.value
         if (!session.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
         relayJob?.cancel()
@@ -1362,7 +1518,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     }
                 }
                 if (!isActive) return@launch
-                if (device != paired) {
+                if (!paired.samePairing(device)) {
                     relay = null
                     return@launch
                 }
@@ -1405,7 +1561,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun loadQuotas(force: Boolean = false, rangeOverride: String? = null) {
-        val paired = device ?: return
+        val paired = restPairing() ?: return
         val gen = quotaGeneration
         val revision = notificationsRevision
         val targetRange = rangeOverride ?: quotasState.value.range
@@ -1453,7 +1609,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         setBusy: QuotasUiState.(Boolean) -> QuotasUiState,
         action: (PairingRecord, String, String) -> String,
     ) {
-        val paired = device ?: return
+        val paired = restPairing() ?: return
         val generation = quotaGeneration
         val revision = notificationsRevision
         val range = quotasState.value.range
@@ -1541,7 +1697,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun toggleMacNotifications(enabled: Boolean) {
         val ui = quotasState.value
         if (ui.togglingNotifications) return
-        val paired = device ?: return
+        val paired = restPairing() ?: return
         val generation = quotaGeneration
         val previous = ui.quotas?.notificationsEnabled ?: return
         fun rollback(error: String?) {
@@ -1609,6 +1765,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun onNotificationPermissionChanged(granted: Boolean) {
         quotasState.update { it.copy(notificationPermissionGranted = granted) }
         syncBackgroundService()
+        if (granted) NocapConnectionService.updateOngoingNotification(nocapApp, state.value.connection.status)
     }
 
     fun requestNotificationPermission() {
@@ -1621,9 +1778,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
             nocapApp.onStopBackgroundRequested = null
         }
-        val keepAliveActive = sessionState.value.paired &&
-            nocapApp.alertNotifier.settings.backgroundKeepAlive &&
-            (nocapApp.alertNotifier.settings.notifySessionDone || nocapApp.alertNotifier.settings.notifyQuotaReset)
+        val keepAliveActive = sessionState.value.paired && nocapApp.alertNotifier.settings.backgroundKeepAlive
         if (!keepAliveActive) {
             runtime.retireHandle()
         }

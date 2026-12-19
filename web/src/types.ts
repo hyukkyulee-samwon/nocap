@@ -66,6 +66,8 @@ export interface AutoRedeemStatusSummary {
   next_provider?: ProviderKind | null; next_expires_at?: string | null; next_trigger_at?: string | null; next_usable_now?: boolean | null;
   next_has_usage?: boolean | null; next_skip_reason?: string | null; last_attempt_at?: string | null;
   last_attempt_outcome?: string | null; last_attempt_error?: string | null;
+  last_attempt_provider?: ProviderKind | null; last_attempt_account_label?: string | null;
+  last_attempt_credit_label?: string | null; last_attempt_detail?: string | null;
 }
 export interface TelegramStatus {
   enabled: boolean; connected: boolean; pairing: boolean; bot_username: string | null; deep_link: string | null;
@@ -404,8 +406,9 @@ export interface RemoteDeviceInfo {
 }
 export interface RemoteStatus {
   enabled: boolean; port: number; bind_address: string; listening: boolean; tailscale_ip?: string; tailscale_dns?: string;
+  alternate_endpoints?: string[]; desired_enabled?: boolean;
   suggested_endpoint?: string; tunnel_mode?: 'none' | 'cloudflare' | 'tailscale_serve'; tunnel_url?: string;
-  cloudflared_installed?: boolean; devices: RemoteDeviceInfo[]; last_error?: string;
+  cloudflared_installed?: boolean; tailscale_https_enabled?: boolean; devices: RemoteDeviceInfo[]; last_error?: string;
 }
 export interface LocalIsolationReport {
   claude: { cli_locked: boolean; desktop_configs_locked: boolean; unlocked_config_count: number; bridged_session_count: number; active_remote_pids: number[]; desktop_app_running: boolean; needs_desktop_restart: boolean };

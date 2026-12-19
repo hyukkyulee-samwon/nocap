@@ -210,6 +210,13 @@
     <string name="close_chat">대화 닫기</string>
     <string name="desktop_only_badge">Mac 앱</string>
     <string name="desktop_only_banner">휴대폰에서는 이 Antigravity 데스크톱 대화의 기록만 볼 수 있습니다.</string>
+    <string name="codex_active_writer_banner">Mac Codex에서 열려 있는 대화입니다 · 실시간 보기 중</string>
+    <string name="codex_active_writer_still_open">아직 Mac Codex에서 열려 있습니다. 아래 입력창으로 메시지를 대기열에 보낼 수 있습니다.</string>
+    <string name="codex_take_over">이어받기</string>
+    <string name="codex_queue_placeholder">Mac Codex 대화에 메시지 보내기…</string>
+    <string name="codex_queue_send">메시지 보내기</string>
+    <string name="codex_queue_sent">Mac Codex 라이브 대화 대기열에 메시지를 보냈습니다.</string>
+    <string name="codex_queue_failed">Codex 대화에 메시지를 보내지 못했습니다.</string>
     <string name="opening_chat">여는 중…</string>
     <string name="read_only_hint">읽기 전용 — Mac에서 채팅 권한을 켜세요</string>
     <string name="plan_feedback_hint">Claude가 계획에서 어떤 부분을 수정하면 좋을까요? (선택 사항)</string>
@@ -424,4 +431,17 @@
     <string name="error_relay_preview_expired">인계 미리보기가 만료되었습니다. 다시 시도를 눌러 새로 불러오세요.</string>
     <string name="error_relay_same_provider">원본과 다른 대상 AI를 선택하세요.</string>
     <string name="error_relay_dispatch_failed">대상 AI 에이전트를 시작하지 못했습니다. 잠시 후 다시 시도하세요.</string>
+    <string name="value_persistent">지속</string>
+    <string name="value_manual">수동</string>
+    <string name="banner_details_show">세부 정보 펼치기</string>
+    <string name="banner_details_hide">세부 정보 접기</string>
+    <string name="voice_mode_continuous">연속 듣기</string>
+    <string name="voice_lang_auto">자동</string>
+    <string name="voice_lang_ko">한국어</string>
+    <string name="voice_lang_en">영어</string>
+    <string name="voice_lang_switch">음성 언어</string>
+    <string name="voice_tap_done">듣고 있어요 · 끝나면 완료를 눌러 주세요</string>
+    <string name="just_now">방금</string>
+    <string name="composer_expand">입력창 크게 보기</string>
+    <string name="composer_collapse">입력창 축소</string>
 </resources>

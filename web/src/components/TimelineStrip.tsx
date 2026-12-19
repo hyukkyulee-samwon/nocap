@@ -96,10 +96,7 @@ function colorFor(item: Item) {
 
 function textMasker(events: TimelineEvent[], accounts: PublicAccount[], privacy: boolean, aliases?: Map<string, string>) {
   if (!privacy && !aliases) return (s: string) => s;
-  const labels = new Set([...accounts.flatMap(a => [a.label, a.email]), ...events.map(e => e.account_label)]);
-  const names = [...labels].filter((s): s is string => !!s?.trim()).sort((a, b) => b.length - a.length)
-    .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const pattern = new RegExp([String.raw`[\w.+%-]+@[\w.-]+\.[\w-]+`, ...names].join('|'), 'gi');
+  const labels = [...accounts.flatMap(a => [a.label, a.email]), ...events.map(e => e.account_label)];
   const replacements = new Map<string, string>();
   if (aliases) {
     for (const account of accounts) {
@@ -111,7 +108,14 @@ function textMasker(events: TimelineEvent[], accounts: PublicAccount[], privacy:
       if (event.account_id && event.account_label) replacements.set(event.account_label.toLowerCase(), aliases.get(event.account_id) ?? 'CH');
     }
   }
-  return (s: string) => s.replace(pattern, m => aliases ? replacements.get(m.toLowerCase()) ?? 'CH' : maskIdentity(m, true));
+  return notificationMasker(labels, aliases ? replacements : undefined);
+}
+
+export function notificationMasker(labels: (string | null | undefined)[], aliases?: Map<string, string>) {
+  const names = [...new Set(labels)].filter((s): s is string => !!s?.trim()).sort((a, b) => b.length - a.length)
+    .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp([String.raw`[^\s@<>()\[\],;:"·—]+@[^\s@<>()\[\],;:"·—]+`, ...names].join('|'), 'gi');
+  return (s: string) => s.replace(pattern, m => aliases ? aliases.get(m.toLowerCase()) ?? 'CH' : maskIdentity(m, true));
 }
 
 function formatBurnBreakdown(burn: BurnSummary, lang: Lang, includeScore = false): string {
@@ -709,23 +713,75 @@ const Agenda = memo(function Agenda({ items, lang, onSelectAccount }: { items: I
   );
 });
 
-/** Armed auto-redeem status: next trigger, target, Mac sleep caveat, and last attempt / skip reason. */
+export function demoAutoRedeem(s: AutoRedeemStatusSummary, lang: Lang): AutoRedeemStatusSummary {
+  return {
+    ...s, next_account_label: '', next_credit_label: '', last_attempt_account_label: '',
+    last_attempt_credit_label: '', last_attempt_detail: '', last_attempt_error: '',
+    next_skip_reason: s.next_skip_reason ? tr(lang)('사용 조건 미충족', 'Requirements not met') : '',
+  };
+}
+
+function attemptResult(outcome: string | null | undefined, lang: Lang) {
+  const t = tr(lang);
+  switch (outcome) {
+    case 'redeemed': return { tone: 'ok', icon: '✅', label: t('자동 사용 완료', 'Auto-redeemed') } as const;
+    case 'failed': return { tone: 'danger', icon: '⚠️', label: t('자동 사용 실패', 'Auto-redeem failed') } as const;
+    case 'missed': return { tone: 'danger', icon: '❌', label: t('자동 사용 놓침', 'Auto-redeem missed') } as const;
+    case 'skipped': return { tone: 'warn', icon: '⏭️', label: t('자동 사용 건너뜀', 'Auto-redeem skipped') } as const;
+    case 'deferred': return { tone: 'warn', icon: '⏳', label: t('재확인 대기', 'Recheck pending') } as const;
+    case 'retrying': return { tone: 'warn', icon: '⏳', label: t('재시도 중', 'Retrying') } as const;
+    default: return { tone: 'info', icon: '🎟️', label: t('최근 시도', 'Last attempt') } as const;
+  }
+}
+
+export function autoRedeemAttempt(s: AutoRedeemStatusSummary, lang: Lang, privacy: boolean) {
+  const result = attemptResult(s.last_attempt_outcome, lang);
+  const safe = privacy ? notificationMasker([s.last_attempt_account_label, s.next_account_label]) : (v: string) => v;
+  const body = [
+    s.last_attempt_provider && providerMeta(s.last_attempt_provider).name,
+    maskIdentity(s.last_attempt_account_label, privacy),
+    safe(s.last_attempt_credit_label || ''), safe(s.last_attempt_detail || s.last_attempt_error || ''),
+  ].filter(Boolean).join(' · ');
+  return { ...result, title: result.icon + tr(lang)(' 리셋권 ', ' Banked reset · ') + result.label, body };
+}
+
 export const AutoRedeemStatusPill = memo(function AutoRedeemStatusPill({ status: s, lang, privacy }: { status?: AutoRedeemStatusSummary | null; lang: Lang; privacy: boolean }) {
-  if (!s || s.armed_count <= 0) return null;
+  const now = useNow();
+  if (!s) return null;
+  const armed = s.armed_count > 0;
+  const recent = Boolean(s.last_attempt_at && now - Date.parse(s.last_attempt_at) <= DAY_MS);
+  if (!armed && !recent) return null;
   const t = tr(lang);
   const who = [s.next_provider && providerMeta(s.next_provider).name, maskIdentity(s.next_account_label, privacy)].filter(Boolean).join(' · ');
-  const last = [s.last_attempt_outcome, s.last_attempt_error].filter(Boolean).join(': ');
+  const ready = !s.next_skip_reason && s.next_usable_now && s.next_has_usage;
+  const last = recent && s.last_attempt_at ? autoRedeemAttempt(s, lang, privacy) : null;
   return (
-    <div role="status" className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-lg border border-(--border) bg-(--surface-subtle) px-2.5 py-1.5 text-[11px] text-(--ink-secondary)">
-      <Zap aria-hidden="true" className="size-3.5" style={{ color: WARN }} />
-      <span className="font-semibold text-(--ink)">{t(`리셋권 자동 사용 대기 ${s.armed_count}건`, `Auto-redeem armed ×${s.armed_count}`)}</span>
-      {s.next_trigger_at && <span className="tabular-nums">· <Countdown iso={s.next_trigger_at} lang={lang} /> ({formatShortDate(s.next_trigger_at, lang, true)})</span>}
-      {who && <span className="wrap-anywhere">· {who}</span>}
-      <span className="font-medium" style={{ color: s.keep_awake_active ? WARN : DANGER }}>
-        · {s.keep_awake_active ? t('Mac 깨우기 유지 중 (뚜껑 닫기/전원 종료 주의)', 'Keeping Mac awake (lid close / shutdown cancels)') : t('만료 전 Mac 켜짐·잠자기 해제 필요', 'Keep Mac on & awake until expiry')}
-      </span>
-      {s.next_skip_reason && <span className="wrap-anywhere" style={{ color: WARN }}>· {t('건너뜀', 'Skipped')}: {s.next_skip_reason}</span>}
-      {last && <span className="wrap-anywhere text-(--ink-muted)">· {t('최근 시도', 'Last attempt')} {s.last_attempt_at && <RelativeTime iso={s.last_attempt_at} lang={lang} />}: {last}</span>}
+    <div role="status" className="space-y-1.5 rounded-lg border border-(--border) bg-(--surface-subtle) px-2.5 py-2 text-[11px] text-(--ink-secondary)">
+      {armed && <>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <Zap aria-hidden="true" className="size-3.5" style={{ color: WARN }} />
+          <span className="font-semibold text-(--ink)">{t(`리셋권 자동 사용 대기 ${s.armed_count}건`, `Auto-redeem armed ×${s.armed_count}`)}</span>
+          {s.next_trigger_at && <time dateTime={s.next_trigger_at} className="font-mono-num tabular-nums">
+            <Countdown iso={s.next_trigger_at} lang={lang} tickMs={5_000} /> ({formatShortDate(s.next_trigger_at, lang, true)})
+          </time>}
+          {who && <span className="wrap-anywhere">{who}</span>}
+          {ready && <ToneChip tone="ok">{t('준비 완료', 'Ready')}</ToneChip>}
+          {s.next_skip_reason && <>
+            <ToneChip tone="warn">{t('건너뜀 예정', 'Will skip')}</ToneChip>
+            <span className="wrap-anywhere" style={{ color: WARN }}>
+              {privacy ? notificationMasker([s.next_account_label])(s.next_skip_reason) : s.next_skip_reason}
+            </span>
+          </>}
+        </div>
+        <div className="font-semibold" style={{ color: s.keep_awake_active ? WARN : DANGER }}>
+          {s.keep_awake_active ? t('Mac 유휴 절전 방지 중 · 덮개를 닫거나 전원을 끄지 마세요', 'Keeping Mac awake · Leave the lid open and power on') : t('만료 전 Mac 켜짐·잠자기 해제 필요', 'Keep Mac on & awake until expiry')}
+        </div>
+      </>}
+      {last && <div className={'flex flex-wrap items-center gap-x-2 gap-y-1' + (armed ? ' border-t border-dashed border-(--border) pt-1.5' : '')}>
+        <ToneChip tone={last.tone} style={last.tone === 'ok' ? { color: 'var(--ok-ink, #15803d)' } : undefined}>{last.label}</ToneChip>
+        {last.body && <span className="wrap-anywhere">{last.body}</span>}
+        <span className="text-(--ink-muted)"><RelativeTime iso={s.last_attempt_at} lang={lang} /></span>
+      </div>}
     </div>
   );
 });
@@ -782,9 +838,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
           </div>
         </div>
         {!short && <Legend lang={lang} hasFinalCycle={hasFinalCycle} />}
-        <AutoRedeemStatusPill status={presentationMode && autoRedeem ? {
-          ...autoRedeem, next_account_label: '', last_attempt_error: '', next_skip_reason: '',
-        } : autoRedeem} lang={lang} privacy={privacy} />
+        <AutoRedeemStatusPill status={presentationMode && autoRedeem ? demoAutoRedeem(autoRedeem, lang) : autoRedeem} lang={lang} privacy={privacy} />
       </header>
 
       {short ? (

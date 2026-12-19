@@ -19,6 +19,7 @@ macro_rules! ready { ($v:expr) => { Box::pin(async move { $v }) }; }
 /// Adapter supplying public projections, opaque handles, remote-sharing/workspace policy,
 /// and per-device scope checks for mutations and inbound WebSocket commands.
 pub trait RemoteBridge: Send + Sync + 'static {
+    fn advertised_endpoints(&self) -> BridgeFuture<'_, Vec<String>> { ready!(Vec::new()) }
     fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>>;
     fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>>;
     fn alert_head(&self) -> BridgeFuture<'_, AlertCursor> { ready!(AlertCursor { stream_id: String::new(), seq: 0 }) }
@@ -31,11 +32,13 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
     fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> { ready!(Vec::new()) }
+    fn normalize_search_query(&self, q: &str) -> String { q.to_owned() }
     fn search_sessions(&self, q: RemoteSessionSearchQuery) -> BridgeFuture<'_, RemoteSessionSearchReply> {
         ready!(RemoteSessionSearchReply { query: q.q, hits: Vec::new(), truncated: false })
     }
     fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> { ready!(Vec::new()) }
     fn session_transcript<'a>(&'a self, _provider: Provider, _id: &'a str) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> { ready!(Err("not_found".into())) }
+    fn queue_session_prompt(&self, _device: AuthenticatedDevice, _provider: Provider, _id: String, _prompt: String) -> BridgeFuture<'_, Result<String, String>> { ready!(Err("unsupported".into())) }
     fn close_thread<'a>(&'a self, _device: AuthenticatedDevice, _thread_id: &'a str) -> BridgeFuture<'a, Result<(), String>> { ready!(Err("thread_not_found".into())) }
     #[allow(clippy::too_many_arguments)]
     fn create_thread(&self, device: AuthenticatedDevice, provider: Provider, cwd: Option<String>, resume_id: Option<String>, settings: Option<ProviderSettings>, initial_prompt: Option<String>, command_id: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>>;
@@ -57,9 +60,12 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn relay_execute(&self, _device: AuthenticatedDevice, _req: RemoteRelayExecuteReq) -> BridgeFuture<'_, Result<RemoteRelayExecuteReply, String>> { ready!(Err("unavailable".into())) }
     fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>>;
     fn handle_ws(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> BridgeFuture<'_, ()>;
+    fn handle_ws_with_shutdown(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, _shutdown: Option<watch::Receiver<bool>>) -> BridgeFuture<'_, ()> {
+        self.handle_ws(socket, device, revoke_rx)
+    }
 }
 
-const REVOCATION_GRACE: Duration = Duration::from_millis(250);
+const WS_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const BODY_LIMIT: usize = 512 * 1024;
 /// Base64 of a 10 MiB attachment plus JSON framing; only the upload route accepts it.
 const ATTACHMENT_BODY_LIMIT: usize = (10usize << 20).div_ceil(3) * 4 + 8192;
@@ -89,6 +95,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/notifications", post(toggle_notifications))
         .route("/api/remote/relay/preview", post(relay_preview))
         .route("/api/remote/relay/execute", post(relay_execute))
+        .route("/api/remote/sessions/{provider}/{id}/queue", post(queue_session_prompt))
         .route_layer(middleware::from_fn(require_write));
     let approvals = Router::new()
         .route("/api/remote/approvals/{id}", post(resolve_approval))
@@ -243,9 +250,9 @@ async fn shared_threads(s: &GatewayState) -> Vec<HarnessThreadSummary> {
 
 async fn bootstrap(State(s): S, Extension(device): Device) -> Json<Value> {
     let alerts = async { (s.bridge.alert_head().await, s.bridge.recent_alerts().await) };
-    let (capabilities, cook_order, threads, recent_sessions, recent_cwds, (mut alert_head, mut recent_alerts)) = tokio::join!(
+    let (capabilities, cook_order, threads, recent_sessions, recent_cwds, (mut alert_head, mut recent_alerts), endpoints) = tokio::join!(
         s.bridge.capabilities(), s.bridge.cook_order(), shared_threads(&s),
-        s.bridge.recent_sessions(), s.bridge.recent_cwds(), alerts,
+        s.bridge.recent_sessions(), s.bridge.recent_cwds(), alerts, s.bridge.advertised_endpoints(),
     );
     recent_alerts.retain(|alert| match &alert.target {
         MobileAlertTarget::Thread { thread_id, thread_epoch, .. } => threads.iter().any(|t| {
@@ -257,7 +264,7 @@ async fn bootstrap(State(s): S, Extension(device): Device) -> Json<Value> {
     Json(json!({
         "capabilities": capabilities, "cook_order": cook_order, "threads": threads,
         "recent_sessions": recent_sessions, "recent_cwds": recent_cwds,
-        "alert_head": alert_head, "recent_alerts": recent_alerts,
+        "alert_head": alert_head, "recent_alerts": recent_alerts, "endpoints": endpoints,
         "device": { "device_id": device.device_id, "allow_write": device.allow_write, "allow_approvals": device.allow_approvals },
     }))
 }
@@ -293,7 +300,7 @@ struct SearchSessionsParams {
 }
 
 async fn search_sessions(State(s): S, Query(p): Query<SearchSessionsParams>) -> Response {
-    let q: String = crate::sessions::compose_hangul(p.q.trim()).chars().take(200).collect();
+    let q: String = s.bridge.normalize_search_query(p.q.trim()).chars().take(200).collect();
     if q.is_empty() {
         return json(RemoteSessionSearchReply { query: String::new(), hits: Vec::new(), truncated: false });
     }
@@ -313,6 +320,29 @@ async fn session_transcript(State(s): S, Path((provider, id)): Path<(String, Str
         && t.provider == p
     { return json(t); }
     error(StatusCode::NOT_FOUND, "session not found")
+}
+
+#[derive(Deserialize)]
+struct QueueSessionPromptReq { prompt: String }
+
+async fn queue_session_prompt(
+    State(s): S,
+    Extension(dev): Device,
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<QueueSessionPromptReq>,
+) -> Response {
+    let Ok(p) = serde_json::from_value::<Provider>(Value::String(provider)) else {
+        return error(StatusCode::BAD_REQUEST, "invalid provider");
+    };
+    let prompt = req.prompt.trim().to_owned();
+    if prompt.is_empty() { return error(StatusCode::BAD_REQUEST, "empty_prompt"); }
+    if prompt.chars().count() > 16_384 { return error(StatusCode::BAD_REQUEST, "prompt_too_long"); }
+    match s.bridge.queue_session_prompt(dev, p, id, prompt).await {
+        Ok(message) => json(json!({ "ok": true, "message": message })),
+        Err(e) if e == "not_found" => error(StatusCode::NOT_FOUND, "session not found"),
+        Err(e) if e == "unsupported" => error(StatusCode::BAD_REQUEST, "unsupported"),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
 }
 
 async fn list_threads(State(s): S) -> Json<Vec<HarnessThreadSummary>> { Json(shared_threads(&s).await) }
@@ -438,13 +468,18 @@ async fn chat(State(s): S, Extension(device): Device, shutdown: Option<Extension
     let device_id = device.device_id.clone();
     ws.max_message_size(BODY_LIMIT).max_frame_size(BODY_LIMIT).on_upgrade(move |socket| async move {
         let _ws_guard = s.auth.track_ws_connection(&device_id);
-        let bridge = s.bridge.handle_ws(socket, device, bridge_rx);
+        let shutdown = shutdown.map(|s| s.0);
+        let bridge = s.bridge.handle_ws_with_shutdown(socket, device, bridge_rx, shutdown.clone());
         tokio::pin!(bridge);
         tokio::select! {
             biased;
-            () = stopped(shutdown.map(|s| s.0)) => {},
-            () = revoked(&s.auth, &device_id, guard) => { let _ = tokio::time::timeout(REVOCATION_GRACE, &mut bridge).await; },
-            () = &mut bridge => {},
+            () = stopped(shutdown.clone()) => {},
+            () = revoked(&s.auth, &device_id, guard) => {},
+            () = &mut bridge => return,
         }
+        // Keep the gateway's receiver alive until the bridge flushes its close
+        // frame, so the sidecar isn't torn down under the upgraded connection.
+        let _ = tokio::time::timeout(WS_CLOSE_GRACE, &mut bridge).await;
+        drop(shutdown);
     })
 }

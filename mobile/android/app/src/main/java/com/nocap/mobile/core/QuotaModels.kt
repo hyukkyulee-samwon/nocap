@@ -380,6 +380,10 @@ data class RemoteAutoRedeemStatus(
     @SerialName("last_attempt_at") val lastAttemptAt: String? = null,
     @SerialName("last_attempt_outcome") val lastAttemptOutcome: String? = null,
     @SerialName("last_attempt_error") val lastAttemptError: String? = null,
+    @SerialName("last_attempt_provider") val lastAttemptProvider: Provider? = null,
+    @SerialName("last_attempt_account_label") val lastAttemptAccountLabel: String? = null,
+    @SerialName("last_attempt_credit_label") val lastAttemptCreditLabel: String? = null,
+    @SerialName("last_attempt_detail") val lastAttemptDetail: String? = null,
 )
 
 @Serializable

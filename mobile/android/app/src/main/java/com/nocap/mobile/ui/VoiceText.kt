@@ -54,6 +54,32 @@ internal object VoiceText {
         }
     }
 
+    /** Names a general recognizer tends to mishear in a coding chat, most useful first. */
+    private val defaultBiasTerms = listOf(
+        "Codex", "Claude", "Opus", "Fable", "Sonnet", "Haiku", "Antigravity", "Gemini", "Neon", "Carbon", "Hydrogen",
+        "Tailscale", "Git", "Worktree", "Rust", "Kotlin", "Compose", "TypeScript", "Python", "Swift", "Android", "Docker",
+        "API", "CLI", "PR", "commit", "branch", "build", "test", "debug", "deploy", "refactor", "prompt", "token",
+        "JSON", "HTTPS", "ADB", "UI", "UX", "nocap",
+    )
+
+    /**
+     * Phrases handed to the recognizer as biasing hints. The caller's [extra] hints (the open
+     * provider and its models) come first so they survive the [maxCount] cap; a term that
+     * differs only in case is kept once, in the spelling seen first.
+     */
+    fun buildBiasingStrings(extra: List<String> = emptyList(), maxCount: Int = 50): List<String> {
+        if (maxCount <= 0) return emptyList()
+        val seen = HashSet<String>()
+        val terms = ArrayList<String>()
+        for (candidate in extra.asSequence() + defaultBiasTerms) {
+            val term = candidate.trim()
+            if (term.isEmpty() || !seen.add(term.lowercase())) continue
+            terms += term
+            if (terms.size == maxCount) break
+        }
+        return terms
+    }
+
     fun isAssistantMessage(item: ChatItem): Boolean = item.kind == "message" && item.role == "assistant"
 
     fun isCompletedReply(item: ChatItem): Boolean =

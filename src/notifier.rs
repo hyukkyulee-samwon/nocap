@@ -1,8 +1,9 @@
 use crate::advisor::format_local_reset_ko_en;
 use crate::harness::mobile_alerts::MobileAlertBus;
 use crate::models::{
-    AccountRecord, DashboardResponse, NotificationSettings, ProviderKind, PublicAccount,
-    Session5hMode, UpcomingGlobalReset, is_aggregate_weekly_window, is_primary_5h_window,
+    AccountRecord, AccountSource, AutoRedeemBankedSettings, DashboardResponse,
+    NotificationSettings, ProviderKind, PublicAccount, Session5hMode, UpcomingGlobalReset,
+    is_aggregate_weekly_window, is_primary_5h_window,
 };
 use chat_protocol::{MobileAlertCategory, MobileAlertTarget};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -585,6 +586,24 @@ pub fn enqueue_session_notification(title: &str, body: &str, target: Notificatio
     enqueue_notification_with_target(title, body, "open_session_chat", Some(target), true);
 }
 
+fn is_auto_redeem_outcome_title(title: &str) -> bool {
+    title.contains("리셋권")
+        && (title.contains("자동 사용 완료")
+            || title.contains("자동 사용 실패")
+            || title.contains("자동 사용 건너뜀")
+            || title.contains("자동 사용 놓침"))
+}
+
+fn is_auto_redeem_pre_alert_title(title: &str) -> bool {
+    title.contains("리셋권")
+        && (title.contains("뒤 자동 사용")
+            || title.contains("자동 사용 1시간 전")
+            || title.contains("자동 사용 15분 전")
+            || title.contains("자동 사용 5분 전")
+            || title.contains("자동 사용 1분 전")
+            || title.contains("뒤 만료"))
+}
+
 fn enqueue_notification_with_target(
     title: &str,
     body: &str,
@@ -606,7 +625,17 @@ fn enqueue_notification_with_target(
             if dedup {
                 q.recent.insert(key, now);
             }
-            if q.items.len() >= QUEUE_LIMIT { q.items.pop_front(); }
+            if is_auto_redeem_outcome_title(title) {
+                let provider_tag = title.rsplit(" · ").next().unwrap_or("").trim();
+                q.items.retain(|item| {
+                    !(is_auto_redeem_pre_alert_title(&item.title)
+                        && (provider_tag.is_empty() || item.title.contains(provider_tag)))
+                });
+            }
+            if q.items.len() >= QUEUE_LIMIT {
+                let evict_idx = q.items.iter().position(|n| !is_auto_redeem_outcome_title(&n.title)).unwrap_or(0);
+                q.items.remove(evict_idx);
+            }
             q.items.push_back(PendingNotification {
                 id: id.clone(),
                 title: title.to_owned(),
@@ -636,12 +665,15 @@ fn enqueue_notification_with_target(
     }
 }
 
-/// Coalesces large same-tick bursts (e.g. wake-from-sleep) into 2 individual alerts + 1 summary.
+/// Coalesces large same-tick bursts (e.g. wake-from-sleep) into 2 individual alerts + 1 summary,
+/// keeping banked-reset / auto-redeem alerts prioritized so they are never collapsed.
 fn coalesce_alerts(alerts: Vec<(String, String)>) -> Vec<(String, String)> {
     if alerts.len() <= BATCH_COALESCE_LIMIT {
         return alerts;
     }
-    let mut iter = alerts.into_iter();
+    let (mut priority, normal): (Vec<_>, Vec<_>) = alerts.into_iter().partition(|(t, _)| t.contains("리셋권"));
+    priority.extend(normal);
+    let mut iter = priority.into_iter();
     let mut out: Vec<(String, String)> = iter.by_ref().take(2).collect();
     let rest: Vec<(String, String)> = iter.collect();
     let summary = rest.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" · ");
@@ -675,6 +707,9 @@ fn sent_key_belongs_to_account(key: &str, id: &str) -> bool {
         || matches_sep("recovery-", "::")
         || matches_sep("banked-grant-", "-")
         || matches_sep("banked-24h-", "-")
+        || matches_sep("banked-auto-pre-", "-")
+        || matches_sep("banked-auto-missed-", "-")
+        || matches_sep("banked-exp-pre-", "-")
         || matches_sep("sub-end-", "-")
         || matches_sep("renewal-", "-")
         || matches_sep("perk-credit-", "-")
@@ -714,6 +749,23 @@ impl NotifierState {
         self.sent.insert(key.to_owned(), now);
         true
     }
+
+    fn should_fire_bucketed(&mut self, prefix: &str, bucket: i64, suffix: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
+        if self.sent.len() > 256 {
+            self.sent.retain(|_, ts| (now - *ts).num_hours() < 72);
+        }
+        for b in [bucket - 1, bucket, bucket + 1] {
+            let key = format!("{prefix}-{b}{suffix}");
+            if let Some(&last) = self.sent.get(&key) {
+                let elapsed = now - last;
+                if elapsed >= Duration::zero() && elapsed < Duration::hours(cooldown_hours) {
+                    return false;
+                }
+            }
+        }
+        self.sent.insert(format!("{prefix}-{bucket}{suffix}"), now);
+        true
+    }
 }
 
 pub struct Notifier {
@@ -735,6 +787,13 @@ impl Notifier {
 
     pub fn timer_started(&self, account: &AccountRecord, window: &str) {
         self.publish_quota(Some(account.provider), "⏱️ 5h 타이머 시동", &format!("{} · {}", account.label, window));
+    }
+
+    /// Emit an auto-redeem lifecycle alert to ALL delivery channels:
+    /// MobileAlertBus (Android push), macOS notification queue, Notification History, and Telegram.
+    pub fn auto_redeem_event(&self, provider: ProviderKind, title: &str, body: &str) {
+        self.publish_quota(Some(provider), title, body);
+        enqueue_notification(title, body, "open_dashboard");
     }
 
     fn quota_alert(&self, provider: ProviderKind, title: String, body: String) -> (String, String) {
@@ -769,7 +828,7 @@ impl Notifier {
         st.prune_deleted_accounts(&live);
         let mut fired = Vec::new();
         for acc in &dashboard.accounts {
-            self.eval_account(&mut st, acc, settings, now, &mut fired);
+            self.eval_account(&mut st, acc, &dashboard.auto_redeem_banked, settings, now, &mut fired);
         }
         if settings.codex_reset_signal { self.eval_global_resets(&mut st, dashboard, now, &mut fired); }
         if settings.priority_change { self.eval_priority_shift(&mut st, dashboard, now, &mut fired); }
@@ -777,7 +836,7 @@ impl Notifier {
         fired
     }
 
-    fn eval_account(&self, st: &mut NotifierState, acc: &PublicAccount, settings: &NotificationSettings, now: DateTime<Utc>, fired: &mut Vec<(String, String)>) {
+    fn eval_account(&self, st: &mut NotifierState, acc: &PublicAccount, auto_redeem: &AutoRedeemBankedSettings, settings: &NotificationSettings, now: DateTime<Utc>, fired: &mut Vec<(String, String)>) {
         let weekly_only = acc.session_5h_mode == Some(Session5hMode::WeeklyOnly);
         let session_ids: Vec<&str> = acc.windows.iter().filter(|w| !weekly_only && is_primary_5h_window(w)).map(|w| w.id.as_str()).collect();
         if acc.last_error.is_none() {
@@ -801,11 +860,29 @@ impl Notifier {
                     .filter_map(|b| b.effective_expires_at.or(b.expires_at))
                     .filter(|&at| at > now).min() else { continue };
                 let rem = at - now;
-                if rem > Duration::hours(24) || !st.should_fire(&format!("banked-24h-{}-{cutoff}-{at}", acc.id), now, 12) { continue; }
+                let bucket = (at.timestamp() + 1800) / 3600;
+                if rem > Duration::hours(24) || !st.should_fire_bucketed(&format!("banked-24h-{}-{cutoff}", acc.id), bucket, "", now, 12) { continue; }
                 let hrs = (rem.num_seconds() as f64 / 3600.0).max(1.0);
+                let armed_auto = !cutoff
+                    && auto_redeem.provider_enabled(acc.provider)
+                    && acc.source != AccountSource::Manual
+                    && acc.banked_resets.iter().any(|b| {
+                        !b.cutoff_by_subscription.unwrap_or(false)
+                            && b.effective_expires_at.or(b.expires_at) == Some(at)
+                            && match acc.provider {
+                                ProviderKind::Codex => b.source == "codex_api" && !b.id.trim().is_empty(),
+                                ProviderKind::Claude => b.source == "claude_api" && b.grant_id.as_deref().is_some_and(|g| !g.trim().is_empty()),
+                                ProviderKind::Antigravity => false,
+                            }
+                    });
                 let (title, body) = if cutoff {
                     (format!("🚨 구독 종료로 리셋권 24시간 내 소멸 · {}", acc.label),
                      format!("{} 구독이 약 {hrs:.0}시간 뒤 종료되며 미사용 Claude 리셋권이 강제 소멸됩니다. 현재 한도를 소진하고 바로 발동하세요!", acc.token_estimate.tier_label))
+                } else if armed_auto {
+                    let lead = auto_redeem.normalized_lead_minutes();
+                    let trigger_clock = (at - Duration::minutes(i64::from(lead))).with_timezone(&Local).format("%H:%M").to_string();
+                    (format!("⏰ 리셋권 24시간 내 만료 · {}", acc.label),
+                     format!("{} Banked Reset이 약 {hrs:.0}시간 뒤 소멸됩니다. 만료 {lead}분 전({trigger_clock}) 자동 사용이 예약되어 있으며, 1시간·15분·5분·1분 전에 미리 알려드립니다.", acc.token_estimate.tier_label))
                 } else {
                     (format!("⏰ 리셋권 24시간 내 만료 · {}", acc.label),
                      format!("{} Banked Reset이 약 {hrs:.0}시간 뒤 소멸됩니다. 현재 한도를 소진하고 발동하세요!", acc.token_estimate.tier_label))
@@ -979,15 +1056,37 @@ impl Notifier {
         }
     }
 
-    pub async fn evaluate_reset_timers(&self, accounts: &[AccountRecord], upcoming_resets: &[UpcomingGlobalReset], settings: &NotificationSettings) -> Vec<String> {
-        let (notifications, refresh_ids) = self.evaluate_reset_timers_at(accounts, upcoming_resets, settings, Utc::now());
+    pub async fn evaluate_reset_timers(
+        &self,
+        accounts: &[AccountRecord],
+        upcoming_resets: &[UpcomingGlobalReset],
+        auto_redeem: &AutoRedeemBankedSettings,
+        finalized_redeem_keys: &HashSet<String>,
+        settings: &NotificationSettings,
+    ) -> Vec<String> {
+        let (notifications, refresh_ids) = self.evaluate_reset_timers_at(
+            accounts,
+            upcoming_resets,
+            auto_redeem,
+            finalized_redeem_keys,
+            settings,
+            Utc::now(),
+        );
         for (title, body) in coalesce_alerts(notifications) {
             enqueue_notification(&title, &body, "open_dashboard");
         }
         refresh_ids
     }
 
-    fn evaluate_reset_timers_at(&self, accounts: &[AccountRecord], upcoming_resets: &[UpcomingGlobalReset], settings: &NotificationSettings, now: DateTime<Utc>) -> (Vec<(String, String)>, Vec<String>) {
+    fn evaluate_reset_timers_at(
+        &self,
+        accounts: &[AccountRecord],
+        upcoming_resets: &[UpcomingGlobalReset],
+        auto_redeem: &AutoRedeemBankedSettings,
+        finalized_redeem_keys: &HashSet<String>,
+        settings: &NotificationSettings,
+        now: DateTime<Utc>,
+    ) -> (Vec<(String, String)>, Vec<String>) {
         if !settings.enabled {
             return (Vec::new(), Vec::new());
         }
@@ -1034,6 +1133,8 @@ impl Notifier {
                     }
                 }
             }
+
+            self.eval_banked_reset_countdown(&mut st, acc, auto_redeem, finalized_redeem_keys, settings.banked_expiry_24h, now, &mut fired);
         }
         if settings.codex_reset_signal {
             for ur in upcoming_resets.iter().filter(|u| u.confidence >= 70) {
@@ -1046,6 +1147,103 @@ impl Notifier {
             }
         }
         (fired, refresh_ids)
+    }
+
+    fn eval_banked_reset_countdown(
+        &self,
+        st: &mut NotifierState,
+        acc: &AccountRecord,
+        auto_redeem: &AutoRedeemBankedSettings,
+        finalized_redeem_keys: &HashSet<String>,
+        manual_expiry_enabled: bool,
+        now: DateTime<Utc>,
+        fired: &mut Vec<(String, String)>,
+    ) {
+        let provider = acc.provider.display_name();
+        let lead = auto_redeem.normalized_lead_minutes();
+        let auto_enabled_for_acc = acc.source != AccountSource::Manual && auto_redeem.provider_enabled(acc.provider);
+
+        let mut credits: Vec<(&crate::models::BankedResetCredit, bool)> = acc.api_banked_resets.iter().map(|c| (c, true))
+            .chain(acc.manual_banked_resets.iter().map(|c| (c, false)))
+            .collect();
+        credits.sort_by_key(|(c, _)| c.effective_expires_at.or(c.expires_at));
+
+        for (credit, is_api) in credits {
+            let Some(exp) = credit.effective_expires_at.or(credit.expires_at) else { continue };
+            let auto_key = (is_api && auto_enabled_for_acc)
+                .then(|| crate::auto_redeem_credit_key(acc, credit))
+                .flatten();
+            if let Some(ref key) = auto_key && finalized_redeem_keys.contains(key) {
+                continue;
+            }
+
+            if exp <= now {
+                if auto_key.is_some() && (now - exp) <= Duration::hours(6) {
+                    let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
+                    let bucket = (exp.timestamp() + 300) / 600;
+                    if st.should_fire_bucketed(&format!("banked-auto-missed-{}", acc.id), bucket, "", now, 24) {
+                        fired.push(self.quota_alert(
+                            acc.provider,
+                            format!("❌ 리셋권 자동 사용 놓침 · {provider}"),
+                            format!("{} — {} 만료 시각({exp_clock})을 지나 자동 사용을 실행하지 못했습니다. (잠자기·종료·오프라인 상태)", acc.label, credit.label),
+                        ));
+                    }
+                }
+                continue;
+            }
+
+            if auto_key.is_some() {
+                let trigger_at = exp - Duration::minutes(i64::from(lead));
+                let secs_to_trigger = (trigger_at - now).num_seconds();
+                let trigger_clock = trigger_at.with_timezone(&Local).format("%H:%M").to_string();
+                let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
+                let bucket = (trigger_at.timestamp() + 300) / 600;
+                for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분"), (1, "1분")] {
+                    if !in_countdown_window(secs_to_trigger, m)
+                        || !st.should_fire_bucketed(&format!("banked-auto-pre-{}", acc.id), bucket, &format!("-{m}"), now, 24)
+                    {
+                        continue;
+                    }
+                    let (title, body) = if crate::credit_requires_limit_unmet(acc.provider, credit) {
+                        (
+                            format!("⚠️ {provider} · 리셋권 자동 사용 {label} 전 (한도 미도달)"),
+                            format!("{} — {} · {trigger_clock} 자동 사용 예정(만료 {lead}분 전)이나 0% 한도 도달이 필요합니다. 소진하지 않으면 건너뜁니다.", acc.label, credit.label),
+                        )
+                    } else {
+                        let used = crate::credit_redeemable_usage_windows(acc, credit);
+                        if used.is_empty() {
+                            (
+                                format!("ℹ️ {provider} · 리셋권 자동 사용 {label} 전 (사용량 0%)"),
+                                format!("{} — {} · {trigger_clock} 자동 사용 예정(만료 {lead}분 전)이나 현재 초기화할 사용량이 0%입니다. 사용량이 없으면 건너뜁니다.", acc.label, credit.label),
+                            )
+                        } else {
+                            let usage = crate::format_usage_summary(&used);
+                            let bang = if m <= 5 { "!" } else { "" };
+                            (
+                                format!("⏳ {provider} · 리셋권 {label} 뒤 자동 사용{bang}"),
+                                format!("{} — {} · {trigger_clock}(만료 {exp_clock}의 {lead}분 전) 자동 적용 준비 완료 ({usage} · Mac 켜짐·잠자기 해제 유지 필요)", acc.label, credit.label),
+                            )
+                        }
+                    };
+                    fired.push(self.quota_alert(acc.provider, title, body));
+                }
+            } else if manual_expiry_enabled {
+                let secs_left = (exp - now).num_seconds();
+                let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
+                let bucket = (exp.timestamp() + 300) / 600;
+                for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분")] {
+                    if !in_countdown_window(secs_left, m)
+                        || !st.should_fire_bucketed(&format!("banked-exp-pre-{}", acc.id), bucket, &format!("-{m}"), now, 24)
+                    {
+                        continue;
+                    }
+                    let (icon, bang) = if m <= 15 { ("🚨", "!") } else { ("⏰", "") };
+                    let title = format!("{icon} {provider} · 리셋권 {label} 뒤 만료{bang}");
+                    let body = format!("{} — {} · {exp_clock}에 소멸됩니다. 자동 사용이 꺼져 있으니 지금 수동으로 발동하세요!", acc.label, credit.label);
+                    fired.push(self.quota_alert(acc.provider, title, body));
+                }
+            }
+        }
     }
 }
 
@@ -1190,12 +1388,12 @@ mod tests {
 
     #[test]
     fn reset_timers_countdown_evaporation_and_0m_guard() {
-        let (s, base) = (NotificationSettings::default(), Utc::now());
+        let (s, base, ar, fin) = (NotificationSettings::default(), Utc::now(), AutoRedeemBankedSettings::default(), HashSet::new());
         let n = Notifier::new();
         let mut acc = make_acc(0.0, 18_000, "Session (5h)", 3600);
         acc.windows[0].resets_at = Some(base + Duration::seconds(3600));
         for (off, exp, ref_id) in [(2700, Some("15분"), false), (2715, None, false), (3300, Some("5분"), false), (3540, Some("1분"), false), (3602, Some("리셋 완료"), true)] {
-            let (f, r) = n.evaluate_reset_timers_at(&[acc.clone()], &[], &s, base + Duration::seconds(off));
+            let (f, r) = n.evaluate_reset_timers_at(&[acc.clone()], &[], &ar, &fin, &s, base + Duration::seconds(off));
             assert_eq!(exp.is_some(), f.len() == 1);
             if let Some(tok) = exp { assert!(f[0].0.contains(tok)); }
             assert_eq!(!r.is_empty(), ref_id);
@@ -1205,22 +1403,133 @@ mod tests {
 
         let mut wait = make_acc(0.0, 18_000, "Session (5h)", 10);
         wait.windows[0].resets_at = Some(base + Duration::seconds(10));
-        assert!(Notifier::new().evaluate_reset_timers_at(&[wait], &[], &s, base).0.is_empty());
+        assert!(Notifier::new().evaluate_reset_timers_at(&[wait], &[], &ar, &fin, &s, base).0.is_empty());
 
         let n = Notifier::new();
         let mut avail = make_acc(55.0, 18_000, "Session (5h)", 3600);
         avail.windows[0].resets_at = Some(base + Duration::seconds(3600));
-        assert!(n.evaluate_reset_timers_at(&[avail.clone()], &[], &s, base).0[0].0.contains("55%"));
-        for off in [2700, 3300, 3540] { assert!(n.evaluate_reset_timers_at(&[avail.clone()], &[], &s, base + Duration::seconds(off)).0.is_empty()); }
+        assert!(n.evaluate_reset_timers_at(&[avail.clone()], &[], &ar, &fin, &s, base).0[0].0.contains("55%"));
+        for off in [2700, 3300, 3540] { assert!(n.evaluate_reset_timers_at(&[avail.clone()], &[], &ar, &fin, &s, base + Duration::seconds(off)).0.is_empty()); }
         let mut idle = make_acc(100.0, 18_000, "Session (5h)", 3600);
         (idle.id, idle.windows[0].resets_at) = ("acc-idle".into(), Some(base + Duration::seconds(3600)));
-        assert!(n.evaluate_reset_timers_at(&[idle], &[], &s, base).0.is_empty());
+        assert!(n.evaluate_reset_timers_at(&[idle], &[], &ar, &fin, &s, base).0.is_empty());
 
         let n = Notifier::new();
         let mut wk = make_acc(68.0, 604_800, "Weekly (7d)", 86_400);
         wk.windows[0].resets_at = Some(base + Duration::seconds(86_400));
-        assert!(n.evaluate_reset_timers_at(&[wk.clone()], &[], &s, base).0[0].0.contains("24시간"));
-        assert!(n.evaluate_reset_timers_at(&[wk], &[], &s, base + Duration::seconds(64_800)).0[0].0.contains("6시간"));
+        assert!(n.evaluate_reset_timers_at(&[wk.clone()], &[], &ar, &fin, &s, base).0[0].0.contains("24시간"));
+        assert!(n.evaluate_reset_timers_at(&[wk], &[], &ar, &fin, &s, base + Duration::seconds(64_800)).0[0].0.contains("6시간"));
+    }
+
+    #[test]
+    fn banked_reset_pre_redeem_countdown_jitter_guard_and_mobile_delivery() {
+        let s = NotificationSettings::default();
+        let ar = AutoRedeemBankedSettings { enabled: true, lead_minutes: 3, claude: true, codex: true };
+        let base = DateTime::parse_from_rfc3339("2026-12-13T06:00:00Z").unwrap().with_timezone(&Utc);
+        let exp = base + Duration::minutes(63); // trigger at base + 60m
+        let fin = HashSet::new();
+
+        // 1) Armed Codex credit with 71% weekly usage fires 60m, 15m, 5m, 1m pre-trigger notices to both desktop & mobile
+        let mut codex = make_acc(29.0, 604_800, "Weekly (7d)", 5 * 86_400);
+        codex.id = "codex-pre".into();
+        codex.provider = ProviderKind::Codex;
+        codex.label = "owner@example.com".into();
+        codex.api_banked_resets = vec![BankedResetCredit {
+            id: "br-codex-1".into(), label: "Codex Banked Reset #1".into(), source: "codex_api".into(),
+            expires_at: Some(exp), effective_expires_at: None, cutoff_by_subscription: None,
+            grant_id: None, survival_policy: None, usable_now: Some(true), use_requires_limit: Some(false), clears: vec![],
+        }];
+        let n = Notifier::new();
+        for (mins_into, expect_tok) in [(0, "1시간"), (45, "15분"), (55, "5분"), (59, "1분")] {
+            let (f, _) = n.evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &fin, &s, base + Duration::minutes(mins_into));
+            assert_eq!(f.len(), 1, "expected 1 pre-redeem alert at +{mins_into}m, got {f:?}");
+            assert!(f[0].0.contains(expect_tok) && f[0].0.contains("자동 사용"));
+            assert!(f[0].1.contains("자동 적용 준비 완료") && f[0].1.contains("71% 사용"));
+            // Second tick with +/- 4s timestamp jitter (even across a bucket boundary) must NOT duplicate
+            let mut jittered = codex.clone();
+            jittered.api_banked_resets[0].expires_at = Some(exp + Duration::seconds(4));
+            assert!(n.evaluate_reset_timers_at(&[jittered], &[], &ar, &fin, &s, base + Duration::minutes(mins_into) + Duration::seconds(15)).0.is_empty());
+        }
+        let mob = n.mobile.recent_alerts(16);
+        assert_eq!(mob.len(), 4);
+        assert!(mob.iter().all(|a| a.category == MobileAlertCategory::QuotaReset && !a.body.contains("owner@example.com")));
+
+        // 1b) Armed pre-alerts fire even if banked_expiry_24h is turned off (as long as master notifications + auto_redeem are ON)
+        let s_no_24h = NotificationSettings { banked_expiry_24h: false, ..s.clone() };
+        let (f_auto_only, _) = Notifier::new().evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &fin, &s_no_24h, base + Duration::minutes(55));
+        assert!(f_auto_only.len() == 1 && f_auto_only[0].0.contains("5분 뒤 자동 사용"));
+
+        // 1c) Missed trigger window (expired within 6h while unfinalized) emits terminal missed alert once
+        let n_miss = Notifier::new();
+        let (f_miss, _) = n_miss.evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &fin, &s, exp + Duration::minutes(20));
+        assert!(f_miss.len() == 1 && f_miss[0].0.contains("자동 사용 놓침"));
+        assert!(n_miss.evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &fin, &s, exp + Duration::minutes(25)).0.is_empty());
+
+        // 2) Finalized credit suppresses all pre-redeem and missed notifications
+        let mut finalized = HashSet::new();
+        finalized.insert(crate::auto_redeem_credit_key(&codex, &codex.api_banked_resets[0]).unwrap());
+        assert!(Notifier::new().evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &finalized, &s, base + Duration::minutes(55)).0.is_empty());
+        assert!(Notifier::new().evaluate_reset_timers_at(&[codex.clone()], &[], &ar, &finalized, &s, exp + Duration::minutes(20)).0.is_empty());
+
+        // 3) 0% usage warns early that auto-redeem will skip; Claude limit-unmet warns early too
+        let mut unused = codex.clone();
+        unused.windows[0].remaining_percent = Some(100.0);
+        unused.windows[0].used_percent = Some(0.0);
+        let (f_zero, _) = Notifier::new().evaluate_reset_timers_at(&[unused], &[], &ar, &fin, &s, base + Duration::minutes(55));
+        assert!(f_zero.len() == 1 && f_zero[0].0.contains("사용량 0%") && f_zero[0].1.contains("건너뜁니다"));
+
+        let mut claude_locked = make_acc(30.0, 604_800, "Weekly (7d)", 5 * 86_400);
+        claude_locked.id = "claude-locked".into();
+        claude_locked.api_banked_resets = vec![BankedResetCredit {
+            id: "br-c".into(), label: "Claude Reset".into(), source: "claude_api".into(),
+            expires_at: Some(exp), effective_expires_at: None, cutoff_by_subscription: None,
+            grant_id: Some("grant-1".into()), survival_policy: None, usable_now: Some(false), use_requires_limit: Some(true), clears: vec!["seven_day".into()],
+        }];
+        let (f_lock, _) = Notifier::new().evaluate_reset_timers_at(&[claude_locked], &[], &ar, &fin, &s, base + Duration::minutes(55));
+        assert!(f_lock.len() == 1 && f_lock[0].0.contains("한도 미도달") && f_lock[0].1.contains("0% 한도 도달"));
+
+        // 4) Auto-redeem OFF falls back to manual expiry warnings (60m/15m/5m before expiry)
+        let ar_off = AutoRedeemBankedSettings { enabled: false, ..ar };
+        let (f_man, _) = Notifier::new().evaluate_reset_timers_at(&[codex.clone()], &[], &ar_off, &fin, &s, exp - Duration::minutes(15));
+        assert!(f_man.len() == 1 && f_man[0].0.contains("15분 뒤 만료") && f_man[0].1.contains("자동 사용이 꺼져"));
+
+        // 5) banked-24h dedup stays stable across HH:30 boundary jitter
+        let boundary = (Utc::now() + Duration::days(2)).date_naive().and_hms_opt(6, 29, 58).unwrap().and_utc();
+        let mut codex_b = codex.clone();
+        codex_b.api_banked_resets[0].expires_at = Some(boundary);
+        let n24 = Notifier::new();
+        let mut st = PersistedStore { accounts: vec![codex_b], auto_redeem_banked: ar.clone(), ..Default::default() };
+        let d1 = build_dashboard(&st, NewsSnapshot::default(), "ko");
+        let a1 = n24.evaluate_at(&d1, &s, boundary - Duration::hours(10));
+        assert_eq!(a1.len(), 1);
+        assert!(a1[0].1.contains("자동 사용이 예약되어 있으며"));
+        st.accounts[0].api_banked_resets[0].expires_at = Some(boundary + Duration::seconds(5));
+        let d2 = build_dashboard(&st, NewsSnapshot::default(), "ko");
+        assert!(n24.evaluate_at(&d2, &s, boundary - Duration::hours(9)).is_empty());
+
+        // 6) auto_redeem_event delivers to MobileAlertBus AND purges superseded pre-alerts + survives 20-item queue eviction
+        let n_ev = Notifier::new();
+        let _ = drain_pending_notifications();
+        enqueue_notification("⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!", "pre-alert", "open_dashboard");
+        n_ev.auto_redeem_event(ProviderKind::Codex, "✅ 리셋권 자동 사용 완료 · OpenAI Codex", "owner@example.com — 적용 완료");
+        for i in 0..25 {
+            enqueue_notification(&format!("세션 완료 {i}"), &format!("body {i}"), "open_sessions");
+        }
+        let mob_ev = n_ev.mobile.recent_alerts(4);
+        assert_eq!(mob_ev.len(), 1);
+        assert!(mob_ev[0].title.contains("자동 사용 완료") && !mob_ev[0].body.contains("owner@example.com"));
+        let queued = drain_pending_notifications();
+        assert!(queued.iter().any(|p| p.title.contains("자동 사용 완료")), "outcome must survive queue eviction");
+        assert!(!queued.iter().any(|p| p.title.contains("5분 뒤 자동 사용")), "superseded pre-alert must be purged");
+
+        // 7) coalesce_alerts prioritizes banked-reset alerts over general alerts
+        let coalesced = coalesce_alerts(vec![
+            ("일반 알림 1".into(), "b1".into()),
+            ("일반 알림 2".into(), "b2".into()),
+            ("일반 알림 3".into(), "b3".into()),
+            ("⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!".into(), "important".into()),
+        ]);
+        assert!(coalesced[0].0.contains("리셋권 5분 뒤 자동 사용"));
     }
 
     #[test]
@@ -1254,7 +1563,7 @@ mod tests {
         d3.service_status = vec![svc("none", "OK", base + Duration::minutes(25))];
         assert!(n.evaluate_at(&d3, &s, base + Duration::minutes(25)).iter().any(|(t, _)| t.contains("서비스 정상 복구")));
         assert_eq!(n.mobile.recent_alerts(32), mob);
-        assert!(n.evaluate_reset_timers_at(&store.accounts, &news.upcoming_resets, &s, base + Duration::hours(8)).0.iter().any(|(t, _)| t.contains("2시간 뒤") && t.contains("공식 글로벌 리셋")));
+        assert!(n.evaluate_reset_timers_at(&store.accounts, &news.upcoming_resets, &AutoRedeemBankedSettings::default(), &HashSet::new(), &s, base + Duration::hours(8)).0.iter().any(|(t, _)| t.contains("2시간 뒤") && t.contains("공식 글로벌 리셋")));
 
         for (plan, ws, wid, rem, expect) in [("Max 5x", 18_000, "w1", 0.0, true), ("Ultra", 604_800, "seven_day", 0.0, true), ("Ultra", 604_800, "seven_day", 96.0, false)] {
             let n = Notifier::new();
@@ -1326,16 +1635,17 @@ mod tests {
         assert_eq!(n.mobile.recent_alerts(32).len(), 1);
 
         let n = Notifier::new();
+        let t0 = Utc::now();
         let mut agy = make_acc(42.0, 604_800, "Gemini Weekly (7d)", 72 * 3600);
-        (agy.id, agy.provider, agy.windows[0].resets_at) = ("agy-1".into(), ProviderKind::Antigravity, Some(base + Duration::hours(72)));
+        (agy.id, agy.provider, agy.windows[0].resets_at) = ("agy-1".into(), ProviderKind::Antigravity, Some(t0 + Duration::hours(72)));
         let mut cb = make_acc(30.0, 604_800, "Weekly (7d)", 48 * 3600);
-        (cb.id, cb.provider, cb.windows[0].resets_at) = ("cb".into(), ProviderKind::Codex, Some(base + Duration::hours(48)));
-        cb.api_banked_resets.push(banked("b1", Some(base + Duration::days(7)), None, None));
+        (cb.id, cb.provider, cb.windows[0].resets_at) = ("cb".into(), ProviderKind::Codex, Some(t0 + Duration::hours(48)));
+        cb.api_banked_resets.push(banked("b1", Some(t0 + Duration::days(7)), None, None));
         let mut cs = make_acc(20.0, 604_800, "Weekly (7d)", 600);
-        (cs.id, cs.windows[0].resets_at) = ("cs".into(), Some(base + Duration::minutes(10)));
+        (cs.id, cs.windows[0].resets_at) = ("cs".into(), Some(t0 + Duration::minutes(10)));
         let mut st = PersistedStore { accounts: vec![agy, cb, cs], ..Default::default() };
-        assert!(n.evaluate_at(&build_dashboard(&st, NewsSnapshot::default(), "ko"), &s, base).is_empty());
-        let t2 = base + Duration::minutes(15);
+        assert!(n.evaluate_at(&build_dashboard(&st, NewsSnapshot::default(), "ko"), &s, t0).is_empty());
+        let t2 = t0 + Duration::minutes(15);
         for i in 0..3 { st.accounts[i].windows[0].remaining_percent = Some(100.0); }
         st.accounts[0].windows[0].resets_at = Some(t2 + Duration::days(7));
         st.accounts[1].api_banked_resets.clear();

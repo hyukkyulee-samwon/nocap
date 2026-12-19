@@ -16,14 +16,48 @@ impl Drop for Handshake<'_> {
 }
 
 type Connection = Arc<OnceCell<Result<Arc<Pipe>>>>;
+
+/// Identifies the on-disk `codex` executable an `app-server` was launched from, so an update can be noticed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryFingerprint {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+fn binary_fingerprint(bin: &Path) -> Option<BinaryFingerprint> {
+    let resolved = cli_binary(bin)?;
+    let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let meta = std::fs::metadata(&path).ok()?;
+    Some(BinaryFingerprint { modified: meta.modified().ok(), len: meta.len(), path })
+}
+
 pub(super) struct CodexSupervisor {
     bin: PathBuf,
     current: Mutex<Connection>,
+    spawned_bin: Mutex<Option<BinaryFingerprint>>,
     pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
     pub(super) fn new(bin: PathBuf) -> Self {
-        Self { bin, current: Mutex::default(), lifecycle: Default::default() }
+        Self { bin, current: Mutex::default(), spawned_bin: Mutex::default(), lifecycle: Default::default() }
+    }
+    /// Whether the on-disk `codex` differs from the one the live `app-server` was spawned from.
+    fn binary_updated(&self) -> bool {
+        let Some(now) = binary_fingerprint(&self.bin) else { return false };
+        lock(&self.spawned_bin).as_ref().is_some_and(|spawned| *spawned != now)
+    }
+    /// Retires an idle `app-server` whose `codex` binary has since been replaced (e.g. by an upgrade), so the
+    /// next request spawns the new binary and its model list without restarting nocap.
+    ///
+    /// Takes `lifecycle` exclusively: a request that already holds the pipe (under a read guard) but has not yet
+    /// marked its turn active would otherwise look idle and be closed mid-flight. Callers must not hold a
+    /// `lifecycle` guard themselves.
+    pub(super) async fn retire_if_updated(&self, m: &HarnessManager) {
+        if !self.binary_updated() { return; }
+        let _exclusive = self.lifecycle.write().await;
+        if !self.binary_updated() { return; }
+        let live = lock(&self.current).get().and_then(|r| r.as_ref().ok().cloned());
+        if live.is_some_and(|p| p.alive() && idle(m, &p)) { self.retire(m).await; }
     }
     pub(super) async fn retire(&self, m: &HarnessManager) {
         let old = std::mem::take(&mut *lock(&self.current));
@@ -41,6 +75,7 @@ impl CodexSupervisor {
             slot.clone()
         };
         cell.get_or_init(|| async {
+            let fingerprint = binary_fingerprint(&self.bin);
             let mut cmd = cli_command(&self.bin);
             cmd.args(["app-server", "--listen", "stdio://"])
                 .env_remove("OPENAI_BASE_URL").env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
@@ -53,6 +88,7 @@ impl CodexSupervisor {
             if let Err(e) = init { p.close().await; return Err(e); }
             hs.complete = true;
             drop(hs);
+            *lock(&self.spawned_bin) = fingerprint;
             Ok(p)
         }).await.clone()
     }
@@ -77,6 +113,7 @@ impl CodexSupervisor {
         }
         Ok(models)
     }
+    /// Callers hold a `lifecycle` read guard and run [`Self::retire_if_updated`] beforehand (without a guard).
     pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities {
         let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
         (cap.slash_commands, cap.slash_command_entries) =
@@ -690,6 +727,52 @@ mod tests {
         id
     }
     fn manager() -> HarnessManager { HarnessManager::with_binaries("no-codex", "no-claude", "no-agy") }
+    /// Mirrors `refresh_capabilities`: retire a stale app-server exclusively, then probe under a read guard.
+    async fn probe(m: &HarnessManager) -> ProviderCapabilities {
+        m.inner.codex.retire_if_updated(m).await;
+        let _guard = m.inner.codex.lifecycle.read().await;
+        m.inner.codex.probe(m).await
+    }
+
+    #[tokio::test]
+    async fn an_updated_codex_binary_retires_the_idle_app_server_on_probe() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("nocap-codex-{}", uid()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let install = |model: &str| {
+            let script = format!(r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"model/list"'*) printf '{{"id":%s,"result":{{"data":[{{"id":"{model}","model":"{model}","displayName":"{model}","isDefault":true}}]}}}}\n' "$id" ;;
+    *) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#);
+            let staged = dir.join(".codex.staged");
+            std::fs::write(&staged, script).unwrap();
+            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::rename(&staged, dir.join("codex")).unwrap();
+        };
+        let ids = |cap: ProviderCapabilities| cap.models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+        install("gpt-fixture-old");
+        let m = HarnessManager::with_binaries(dir.join("codex"), dir.join("no-claude"), dir.join("no-agy"));
+        let codex = &m.inner.codex;
+        assert_eq!(ids(probe(&m).await), ["gpt-fixture-old"]);
+        let first = codex.connection(&m).await.unwrap();
+        assert_eq!(ids(probe(&m).await), ["gpt-fixture-old"]);
+        assert!(Arc::ptr_eq(&first, &codex.connection(&m).await.unwrap()), "an unchanged binary keeps its app-server");
+        install("gpt-fixture-new-build");
+        assert_eq!(ids(probe(&m).await), ["gpt-fixture-new-build"]);
+        assert!(!first.alive(), "the stale app-server was retired");
+        let second = codex.connection(&m).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(ids(probe(&m).await), ["gpt-fixture-new-build"]);
+        assert!(Arc::ptr_eq(&second, &codex.connection(&m).await.unwrap()));
+        m.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn switching_a_home_thread_to_native_api_preserves_subscription_settings() {

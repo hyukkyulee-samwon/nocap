@@ -437,6 +437,7 @@ data class MobileUiState(
     val version: ULong = 0uL,
     val connection: ConnectionStatus = ConnectionStatus(),
     val endpoint: String? = null,
+    @SerialName("advertised_endpoints") val advertisedEndpoints: List<String> = emptyList(),
     val epoch: String? = null,
     val capabilities: List<ProviderCapabilities> = emptyList(),
     @SerialName("cook_order") val cookOrder: List<CookOrderProjection> = emptyList(),

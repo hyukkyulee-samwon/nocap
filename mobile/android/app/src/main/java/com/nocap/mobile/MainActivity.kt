@@ -3,12 +3,8 @@ package com.nocap.mobile
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.Network
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -29,6 +25,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocap.mobile.ui.*
+import java.security.MessageDigest
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -53,21 +50,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // A Wi-Fi/cellular switch leaves the old socket dead until a ping times out.
-    // Telling the core right away lets it reconnect on the new network.
-    private var lastNetwork: Network? = null
-    private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (lastNetwork == network) return
-            lastNetwork = network
-            studio.onNetworkChanged()
-        }
-        override fun onLost(network: Network) {
-            if (lastNetwork == network) lastNetwork = null
-            studio.onNetworkChanged()
-        }
-    }
-    private var watchingNetwork = false
+    private val networkWatcher = DefaultNetworkWatcher { studio.onNetworkChanged() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,30 +91,12 @@ class MainActivity : ComponentActivity() {
         studio.refreshNotificationPermission()
         studio.setForeground(true)
         studio.onNetworkChanged()
-        val connectivity = getSystemService(ConnectivityManager::class.java) ?: return
-        try {
-            // Seed with the current active network so an immediate callback for the already-active
-            // network is skipped, while an offline-to-online transition (null -> network) still wakes.
-            lastNetwork = connectivity.activeNetwork
-            // Callbacks arrive on the main thread, where the view model keeps its state.
-            connectivity.registerDefaultNetworkCallback(networkWatcher, Handler(Looper.getMainLooper()))
-            watchingNetwork = true
-        } catch (_: RuntimeException) {
-            // The system caps callbacks per app; the core's own timers still recover the connection.
-        }
+        networkWatcher.start(this)
     }
 
     override fun onStop() {
         studio.setForeground(false)
-        if (watchingNetwork) {
-            watchingNetwork = false
-            lastNetwork = null
-            try {
-                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkWatcher)
-            } catch (_: IllegalArgumentException) {
-                // Already unregistered.
-            }
-        }
+        networkWatcher.stop()
         super.onStop()
     }
 
@@ -183,7 +148,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun consumeLink(intent: Intent) {
-        // Reopening the app from Recents redelivers the original intent. A one-time invite must not be replayed.
+        // Reopening the app from Recents, process death, or an app update can redeliver the
+        // task's root ACTION_VIEW intent without FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY.
         val replayed = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (!replayed) {
             val targetTab = intent.getStringExtra(MobileAlertNotifier.EXTRA_TARGET_TAB)
@@ -193,7 +159,15 @@ class MainActivity : ComponentActivity() {
                 thread != null -> studio.openThreadLink(thread)
                 targetTab == "quotas" -> studio.openHomeTab(2)
                 targetTab == "inbox" -> studio.openHomeTab(0)
-                viewUri != null && intent.data?.host == "pair" -> studio.openInvite(viewUri)
+                viewUri != null && intent.data?.host == "pair" -> {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                        .digest(viewUri.toByteArray(Charsets.UTF_8))
+                        .joinToString("") { "%02x".format(it) }
+                    if (alertPrefs.getString("lastConsumedPairUriHash", null) != digest) {
+                        alertPrefs.edit().putString("lastConsumedPairUriHash", digest).apply()
+                        studio.openInvite(viewUri)
+                    }
+                }
             }
         }
         setIntent(Intent(this, MainActivity::class.java))

@@ -59,6 +59,19 @@ pub fn validate_endpoint_url(endpoint: &str) -> Result<NormalizedEndpoints, Stri
     Ok(NormalizedEndpoints { ws_url: format!("{}/ws/chat", url.as_str().trim_end_matches('/')), http_base })
 }
 
+pub(crate) fn normalize_endpoints<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<Vec<NormalizedEndpoints>, String> {
+    let mut candidates = Vec::new();
+    let mut first_error = None;
+    for line in lines.into_iter().map(str::trim).filter(|s| !s.is_empty()) {
+        match validate_endpoint_url(line) {
+            Ok(urls) => if !candidates.contains(&urls) { candidates.push(urls); },
+            Err(error) => { first_error.get_or_insert(error); }
+        }
+    }
+    if candidates.is_empty() { return Err(first_error.unwrap_or_else(|| "Invalid endpoint URL".into())); }
+    Ok(candidates)
+}
+
 type OnChange = Arc<dyn Fn(u64) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollError { Unauthorized, Unavailable }
@@ -93,7 +106,7 @@ const DEVICE_OFFLINE: (&str, &str) = ("device_offline", "Device is offline");
 const QUEUE_FULL: (&str, &str) = ("command_queue_full", "Command queue is full");
 
 static SHARED_RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
-static SHARED_HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static SHARED_HTTP: Mutex<Option<Arc<reqwest::Client>>> = Mutex::new(None);
 static PINNED_HTTP: LazyLock<Mutex<HashMap<(String, SocketAddr), reqwest::Client>>> = LazyLock::new(Mutex::default);
 static TUNNEL_PINS: LazyLock<Mutex<HashMap<String, (Ipv4Addr, Instant)>>> = LazyLock::new(Mutex::default);
 
@@ -105,13 +118,27 @@ fn shared_runtime() -> Result<&'static Runtime, String> {
 }
 
 fn build_http_client(pin: Option<(&str, SocketAddr)>) -> reqwest::Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().use_rustls_tls().no_proxy().redirect(reqwest::redirect::Policy::none()).pool_max_idle_per_host(8);
+    let mut b = reqwest::Client::builder().use_rustls_tls().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5)).pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(15)).pool_max_idle_per_host(8);
     if let Some((host, addr)) = pin { b = b.resolve(host, addr); }
     b.build()
 }
 
-fn shared_http_client() -> Result<&'static reqwest::Client, String> {
-    SHARED_HTTP.get_or_init(|| build_http_client(None).map_err(|_| "Could not initialize secure HTTP".into())).as_ref().map_err(Clone::clone)
+fn shared_http_client() -> Result<Arc<reqwest::Client>, String> {
+    let mut pool = SHARED_HTTP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(client) = &*pool { return Ok(client.clone()); }
+    let client = Arc::new(build_http_client(None).map_err(|_| "Could not initialize secure HTTP")?);
+    *pool = Some(client.clone());
+    Ok(client)
+}
+
+fn reset_http_clients() {
+    let fresh = build_http_client(None).ok().map(Arc::new);
+    let mut pool = SHARED_HTTP.lock().unwrap_or_else(|e| e.into_inner());
+    TUNNEL_PINS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PINNED_HTTP.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *pool = fresh;
 }
 
 fn pinned_http_client(host: &str, addr: SocketAddr) -> reqwest::Result<reqwest::Client> {
@@ -162,7 +189,6 @@ async fn forbidden_revoked(mut resp: reqwest::Response) -> bool {
 
 fn classify_error(error: WsError) -> DisconnectReason {
     match error {
-        WsError::Http(r) if r.status().as_u16() == 401 || (r.status().as_u16() == 403 && r.body().as_deref().is_some_and(revocation_body)) => DisconnectReason::AuthRevoked,
         WsError::Io(ref e) if certificate_rejected(e) => DisconnectReason::TlsError,
         WsError::Tls(_) => DisconnectReason::TlsError,
         WsError::AlreadyClosed | WsError::ConnectionClosed => DisconnectReason::ServerClose,
@@ -174,16 +200,23 @@ fn classify_error(error: WsError) -> DisconnectReason {
 #[derive(Debug, PartialEq)]
 enum Frame { Msg(WsServerMsg), UnreadableEvent(String), UnreadableSessionSnapshot, Skip }
 
-#[derive(Deserialize)]
-struct RawFrame<'a> { op: Option<&'a str>, event: Option<RawEvent<'a>> }
-#[derive(Deserialize)]
-struct RawEvent<'a> { thread_id: Option<&'a str> }
-
 fn unreadable(data: &[u8]) -> Result<Frame, DisconnectReason> {
-    let Ok(raw) = serde_json::from_slice::<RawFrame<'_>>(data) else { return Ok(Frame::Skip) };
-    match raw.op {
-        Some("hello") => Err(DisconnectReason::UpdateRequired),
-        Some("event") => Ok(raw.event.and_then(|e| e.thread_id).map_or(Frame::Skip, |id| Frame::UnreadableEvent(id.into()))),
+    let Ok(value) = serde_json::from_slice::<Value>(data) else { return Ok(Frame::Skip) };
+    match value["op"].as_str() {
+        Some("hello") => {
+            // Keep compatible rows when newer enum variants prevent strict decoding.
+            let Some(v) = value["v"].as_u64() else { return Ok(Frame::Skip) };
+            if v != u64::from(PROTOCOL_VERSION) { return Err(DisconnectReason::UpdateRequired); }
+            let Some(epoch) = value["epoch"].as_str() else { return Ok(Frame::Skip) };
+            fn rows<T: serde::de::DeserializeOwned>(list: &Value) -> Vec<T> {
+                list.as_array().into_iter().flatten().filter_map(|row| T::deserialize(row).ok()).collect()
+            }
+            Ok(Frame::Msg(WsServerMsg::Hello {
+                v: PROTOCOL_VERSION, epoch: epoch.into(), capabilities: rows(&value["capabilities"]),
+                cook_order: rows(&value["cook_order"]), threads: rows(&value["threads"]),
+            }))
+        }
+        Some("event") => Ok(value["event"]["thread_id"].as_str().map_or(Frame::Skip, |id| Frame::UnreadableEvent(id.into()))),
         Some("session_snapshot") => Ok(Frame::UnreadableSessionSnapshot),
         _ => Ok(Frame::Skip),
     }
@@ -199,10 +232,8 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
         _ => return Ok(Frame::Skip),
     };
     let Ok(msg) = serde_json::from_slice::<WsServerMsg>(data) else { return unreadable(data); };
-    match &msg {
-        WsServerMsg::Hello { v, .. } if *v != PROTOCOL_VERSION => return Err(DisconnectReason::UpdateRequired),
-        WsServerMsg::Error { code, .. } if matches!(code.as_str(), "auth_revoked" | "unauthorized") => return Err(DisconnectReason::AuthRevoked),
-        _ => {}
+    if let WsServerMsg::Hello { v, .. } = &msg && *v != PROTOCOL_VERSION {
+        return Err(DisconnectReason::UpdateRequired);
     }
     Ok(Frame::Msg(msg))
 }
@@ -265,26 +296,41 @@ fn read_doh(body: &Value) -> DohOutcome {
     }
 }
 
-async fn resolve_trycloudflare_doh(client: &reqwest::Client, tunnel: &Tunnel) -> DohOutcome {
+async fn send_http(request: reqwest::RequestBuilder, _pin: Option<Ipv4Addr>) -> reqwest::Result<reqwest::Response> {
+    #[cfg(test)]
+    if let Some(req) = request.try_clone() && let Some(response) = fixtures::send(req.build()?, _pin).await {
+        return response;
+    }
+    request.send().await
+}
+
+async fn refresh_tunnel_pin(tunnel: &Tunnel, tried: Option<Ipv4Addr>) -> DohOutcome {
+    let Ok(client) = shared_http_client() else { return DohOutcome::Error };
     let ans = async {
         let mut url = Url::parse(&tunnel.doh_url).ok()?;
         url.query_pairs_mut().append_pair("name", &tunnel.host).append_pair("type", "A");
-        let resp = timeout(DOH_TIMEOUT, client.get(url).header("accept", "application/dns-json").timeout(DOH_TIMEOUT).send()).await.ok()?.ok()?;
+        let req = client.get(url).header("accept", "application/dns-json").timeout(DOH_TIMEOUT);
+        let resp = timeout(DOH_TIMEOUT, send_http(req, None)).await.ok()?.ok()?;
         resp.status().is_success().then_some(resp)?.json::<Value>().await.ok()
     };
-    ans.await.as_ref().map_or(DohOutcome::Error, read_doh)
+    let outcome = ans.await.as_ref().map_or(DohOutcome::Error, read_doh);
+    // A lookup started on the previous network must not repopulate its cleared pins.
+    let pool = SHARED_HTTP.lock().unwrap_or_else(|e| e.into_inner());
+    if !pool.as_ref().is_some_and(|current| Arc::ptr_eq(current, &client)) { return DohOutcome::Error; }
+    if let DohOutcome::Resolved(ip) = outcome && Some(ip) != tried { tunnel.remember(ip); }
+    outcome
 }
 
-struct Http { plain: reqwest::Client, tunnel: Option<Tunnel>, limit: Duration }
+struct Http { plain: Arc<reqwest::Client>, tunnel: Option<Tunnel>, limit: Duration }
 
 impl Http {
     fn new(tunnel: Option<Tunnel>, limit: Duration) -> Result<Self, String> {
-        Ok(Self { plain: shared_http_client()?.clone(), tunnel, limit })
+        Ok(Self { plain: shared_http_client()?, tunnel, limit })
     }
     async fn send_once(&self, ip: Option<Ipv4Addr>, req: &impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
-        let Some((tunnel, ip)) = self.tunnel.as_ref().zip(ip) else { return req(&self.plain).timeout(self.limit).send().await; };
+        let Some((tunnel, ip)) = self.tunnel.as_ref().zip(ip) else { return send_http(req(&self.plain).timeout(self.limit), None).await; };
         let client = pinned_http_client(&tunnel.host, tunnel.pinned(ip))?;
-        let resp = req(&client).timeout(self.limit).send().await;
+        let resp = send_http(req(&client).timeout(self.limit), Some(ip)).await;
         tunnel.observe_response(ip, resp.as_ref().ok().map(reqwest::Response::status));
         resp
     }
@@ -293,9 +339,8 @@ impl Http {
         let err = match self.send_once(ip, &req).await { Ok(r) => return Ok(r), Err(e) => e };
         if ip.is_none() && !http_certificate_rejected(&err)
             && let Some(t) = &self.tunnel
-            && let DohOutcome::Resolved(ip) = resolve_trycloudflare_doh(&self.plain, t).await
+            && let DohOutcome::Resolved(ip) = refresh_tunnel_pin(t, None).await
         {
-            t.remember(ip);
             return self.send_once(Some(ip), &req).await;
         }
         Err(err)
@@ -305,42 +350,119 @@ impl Http {
     }
     async fn post_json(&self, url: &str, auth: &HeaderValue, body: &Value) -> reqwest::Result<reqwest::Response> {
         let mut ip = self.tunnel.as_ref().and_then(Tunnel::cached_ip);
-        if ip.is_none() && let Some(t) = &self.tunnel && let DohOutcome::Resolved(r) = resolve_trycloudflare_doh(&self.plain, t).await {
-            t.remember(r);
+        if ip.is_none() && let Some(t) = &self.tunnel && let DohOutcome::Resolved(r) = refresh_tunnel_pin(t, None).await {
             ip = Some(r);
         }
         self.send_once(ip, &|c| c.post(url).header(AUTHORIZATION, auth).json(body)).await
     }
 }
 
-fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) -> Result<Box<BootstrapSource>, String> {
-    let (http, url) = (Arc::new(Http::new(tunnel, HANDSHAKE_TIMEOUT)?), format!("{http_base}/api/remote/bootstrap"));
-    Ok(Box::new(move || {
-        let (http, url, auth) = (http.clone(), url.clone(), auth.clone());
+fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) -> Box<BootstrapSource> {
+    let url = format!("{http_base}/api/remote/bootstrap");
+    Box::new(move || {
+        let (tunnel, url, auth) = (tunnel.clone(), url.clone(), auth.clone());
         Box::pin(async move {
+            // A WebSocket may survive a network change. Pick up the current pool on every poll.
+            let http = Http::new(tunnel, HANDSHAKE_TIMEOUT).map_err(|_| PollError::Unavailable)?;
             let resp = http.get(&url, &auth).await.map_err(|_| PollError::Unavailable)?;
             match resp.status().as_u16() {
                 401 => Err(PollError::Unauthorized),
-                403 => if forbidden_revoked(resp).await { Err(PollError::Unauthorized) } else { Err(PollError::Unavailable) },
                 200..300 => resp.json().await.map_err(|_| PollError::Unavailable),
                 _ => Err(PollError::Unavailable),
             }
         })
-    }))
+    })
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+enum Socket {
+    Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
+    #[cfg(test)]
+    Memory(WebSocketStream<MaybeTlsStream<tokio::io::DuplexStream>>),
+}
 
 async fn dial(req: tokio_tungstenite::tungstenite::handshake::client::Request, pinned: Option<SocketAddr>) -> Result<Socket, Box<WsError>> {
+    #[cfg(test)]
+    if let Some(stream) = fixtures::connect(pinned.map(|a| a.port()).or_else(|| req.uri().port_u16())) {
+        let stream = stream.map_err(|e| Box::new(WsError::Io(e)))?;
+        return client_async_tls(req, stream).await.map(|(s, _)| Socket::Memory(s)).map_err(Box::new);
+    }
     let res = match pinned {
         Some(addr) => match TcpStream::connect(addr).await { Ok(s) => client_async_tls(req, s).await, Err(e) => Err(WsError::Io(e)) },
         None => connect_async(req).await,
     };
-    res.map(|(s, _)| s).map_err(Box::new)
+    res.map(|(s, _)| Socket::Tcp(s)).map_err(Box::new)
 }
 
-#[derive(Clone)]
-struct Route { urls: NormalizedEndpoints, auth: HeaderValue, tunnel: Option<Tunnel> }
+struct Route {
+    candidates: Vec<NormalizedEndpoints>,
+    active_idx: usize,
+    auth: HeaderValue,
+    tunnels: HashMap<usize, Tunnel>,
+}
+
+struct DialTarget { urls: NormalizedEndpoints, auth: HeaderValue, tunnel: Option<Tunnel> }
+
+impl Route {
+    fn new(endpoint: &str, bearer: &str) -> Result<Self, String> {
+        let candidates = normalize_endpoints(endpoint.split('\n'))?;
+        let mut route = Self { candidates: Vec::new(), active_idx: 0, auth: bearer_header(bearer)?, tunnels: HashMap::new() };
+        route.merge(candidates);
+        Ok(route)
+    }
+
+    // Append only, keeping the active index and per-candidate outage history stable.
+    fn merge(&mut self, candidates: Vec<NormalizedEndpoints>) {
+        for urls in candidates {
+            if self.candidates.contains(&urls) { continue; }
+            if let Some(tunnel) = Tunnel::of(&urls.http_base) {
+                self.tunnels.insert(self.candidates.len(), tunnel);
+            }
+            self.candidates.push(urls);
+        }
+    }
+
+    fn same_or_superset(&self, incoming: &[NormalizedEndpoints]) -> bool {
+        !incoming.is_empty() && incoming.iter().all(|c| self.candidates.contains(c))
+    }
+
+    fn active(&self) -> &NormalizedEndpoints { &self.candidates[self.active_idx] }
+
+    fn target(&self) -> DialTarget {
+        DialTarget { urls: self.active().clone(), auth: self.auth.clone(), tunnel: self.tunnels.get(&self.active_idx).cloned() }
+    }
+}
+
+#[derive(Default)]
+struct Sweep { failed: usize, gone: usize, tls_failed: bool }
+
+impl Sweep {
+    fn retry(&mut self, route: &mut Route, reason: DisconnectReason, policy: &mut BackoffPolicy) -> Option<u64> {
+        if reason == DisconnectReason::ServerClose {
+            *self = Self::default();
+            return Some(policy.next_delay_ms());
+        }
+        if !should_retry(reason) && reason != DisconnectReason::EndpointGone { return None; }
+        let count = route.candidates.len();
+        self.failed += 1;
+        self.gone += usize::from(reason == DisconnectReason::EndpointGone);
+        self.tls_failed |= reason == DisconnectReason::TlsError;
+        if self.gone == count { return None; }
+        route.active_idx = (route.active_idx + 1) % count;
+        if self.failed < count { return Some(0); }
+
+        // Back off once per failed sweep. An individual dead tunnel cannot end a pairing.
+        let delay = policy.next_delay_for(if self.tls_failed { DisconnectReason::TlsError } else { DisconnectReason::TransientNetwork });
+        *self = Self::default();
+        Some(delay)
+    }
+}
+
+fn gone_status(status: reqwest::StatusCode) -> bool {
+    // Only HTTP 404 confirms an endpoint is gone. Cloudflare returns HTTP 530
+    // (Error 1033) whenever the Mac sleeps or cloudflared is reconnecting, even
+    // though the exact same Quick Tunnel URL recovers once the Mac wakes.
+    status == reqwest::StatusCode::NOT_FOUND
+}
 
 #[derive(Debug, Default)]
 struct Outage { consecutive_nxdomain: u32, gone: u32, answered: bool, tried_ip: Option<Ipv4Addr> }
@@ -354,7 +476,9 @@ impl Outage {
         let status = match error { WsError::Http(r) => Some(r.status()), _ => None };
         if let Some((ip, t)) = self.tried_ip.zip(tunnel) { t.observe_response(ip, status); }
         self.answered = status.is_some();
-        self.gone = if status == Some(reqwest::StatusCode::NOT_FOUND) { self.gone.saturating_add(1) } else { 0 };
+        self.gone = if status.is_some_and(gone_status) {
+            self.gone.saturating_add(1)
+        } else { 0 };
     }
 }
 
@@ -379,6 +503,10 @@ struct Control {
     shut_down: bool, manually_disconnected: bool, route: Option<Route>,
     task: Option<JoinHandle<()>>, cancel: Option<oneshot::Sender<()>>,
     outbound: Option<mpsc::Sender<String>>, selection: Option<watch::Sender<()>>,
+}
+
+impl Control {
+    fn running(&self) -> bool { self.cancel.is_some() && self.task.as_ref().is_some_and(|t| !t.is_finished()) }
 }
 
 struct Shared {
@@ -443,28 +571,42 @@ impl Shared {
         Ok(())
     }
 
-    async fn session(&self, generation: u64, route: &Route, policy: &mut BackoffPolicy, outage: &mut Outage, bootstrap: &BootstrapSource) -> Result<(), DisconnectReason> {
-        let mut req = route.urls.ws_url.as_str().into_client_request().map_err(classify_error)?;
-        req.headers_mut().insert(AUTHORIZATION, route.auth.clone());
+    async fn session(&self, generation: u64, route: &DialTarget, policy: &mut BackoffPolicy, outage: &mut Outage, bootstrap: &BootstrapSource) -> Result<(), DisconnectReason> {
         outage.answered = false;
+        let mut unauthorized = false;
         let socket = loop {
+            let mut req = route.urls.ws_url.as_str().into_client_request().map_err(classify_error)?;
+            req.headers_mut().insert(AUTHORIZATION, route.auth.clone());
             outage.tried_ip = route.tunnel.as_ref().and_then(Tunnel::cached_ip);
             let pinned = outage.tried_ip.zip(route.tunnel.as_ref()).map(|(ip, t)| t.pinned(ip));
             tokio::select! {
-                dialed = timeout(HANDSHAKE_TIMEOUT, dial(req.clone(), pinned)) => match dialed {
+                dialed = timeout(HANDSHAKE_TIMEOUT, dial(req, pinned)) => match dialed {
                     Ok(Ok(s)) => break s,
-                    Ok(Err(e)) => { outage.dial_failed(&e, route.tunnel.as_ref()); return Err(classify_error(*e)); }
+                    Ok(Err(e)) => {
+                        outage.dial_failed(&e, route.tunnel.as_ref());
+                        if matches!(&*e, WsError::Http(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED) {
+                            if unauthorized { return Err(DisconnectReason::AuthRevoked); }
+                            // Confirm on this same endpoint before discarding a valid pairing.
+                            unauthorized = true;
+                            continue;
+                        }
+                        return Err(classify_error(*e));
+                    }
                     Err(_) => {
                         if let Some((ip, t)) = outage.tried_ip.zip(route.tunnel.as_ref()) { t.forget(ip); }
                         outage.gone = 0;
                         return Err(DisconnectReason::TransientNetwork);
                     }
                 },
-                _ = self.wake_reconnect.notified() => { self.take_wake(policy); *outage = Outage::default(); }
+                _ = self.wake_reconnect.notified() => return Err(DisconnectReason::TransientNetwork),
             }
         };
         *outage = Outage { answered: true, ..Default::default() };
-        self.exchange(generation, socket, policy, bootstrap).await
+        match socket {
+            Socket::Tcp(s) => self.exchange(generation, s, policy, bootstrap).await,
+            #[cfg(test)]
+            Socket::Memory(s) => self.exchange(generation, s, policy, bootstrap).await,
+        }
     }
 
     async fn diagnose(&self, tunnel: &Tunnel, http: &Http, http_base: &str, outage: &mut Outage, reason: &mut DisconnectReason) -> bool {
@@ -478,16 +620,16 @@ impl Shared {
             };
             if let Ok(resp) = health {
                 outage.consecutive_nxdomain = 0;
-                if resp.status() == reqwest::StatusCode::NOT_FOUND { *reason = DisconnectReason::EndpointGone; } else { outage.gone = 0; }
+                if gone_status(resp.status()) { *reason = DisconnectReason::EndpointGone; } else { outage.gone = 0; }
                 return false;
             }
         }
         let outcome = tokio::select! {
-            o = resolve_trycloudflare_doh(&http.plain, tunnel) => o,
+            o = refresh_tunnel_pin(tunnel, outage.tried_ip) => o,
             _ = self.wake_reconnect.notified() => DohOutcome::Error,
         };
         if outage.confirmed_nxdomain(outcome) { *reason = DisconnectReason::EndpointGone; }
-        else if let DohOutcome::Resolved(ip) = outcome && Some(ip) != outage.tried_ip { tunnel.remember(ip); return true; }
+        else if let DohOutcome::Resolved(ip) = outcome && Some(ip) != outage.tried_ip { return true; }
         false
     }
 
@@ -549,6 +691,7 @@ impl Shared {
         let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut next_poll, mut repoll, mut fetch) = (Instant::now(), false, None::<BootstrapFetch>);
+        let mut unauthorized = false;
         let mut gap_repair_deadline: Option<Instant> = None;
         let mut liveness = SessionLiveness { idle_deadline: Instant::now() + IDLE_TIMEOUT, wake_probe: None };
         let (mut probe_id, mut last_seen) = (0u64, SystemTime::now());
@@ -604,6 +747,7 @@ impl Shared {
                     self.subscribe(&mut sock, targets).await?;
                     if epoch_changed {
                         fetch = None;
+                        unauthorized = false;
                         next_poll = Instant::now();
                         subscribed = None;
                         watched = None;
@@ -625,10 +769,18 @@ impl Shared {
                 _ = ping.tick() => self.send(&mut sock, WsClientMsg::Ping { ts: unix_millis() }).await?,
                 _ = sleep_until(next_poll), if fetch.is_none() => { fetch = Some(bootstrap()); repoll = false; }
                 polled = in_flight(&mut fetch) => {
+                    if matches!(polled, Err(PollError::Unauthorized)) {
+                        if unauthorized { return Err(DisconnectReason::AuthRevoked); }
+                        unauthorized = true;
+                        next_poll = Instant::now();
+                        continue;
+                    }
+                    unauthorized = false;
                     let changed = match polled {
                         Ok(b) => {
-                            let (c, stale_targets) = self.current(generation, |_| {
-                                let c = self.state.apply_bootstrap(b);
+                            let (c, stale_targets) = self.current(generation, |control| {
+                                let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(b);
+                                if let Some(route) = &mut control.route { route.merge(endpoints); }
                                 let stale = self.state.stale_selected_resync();
                                 (c, stale)
                             })?;
@@ -637,12 +789,14 @@ impl Shared {
                             self.follow_watch(generation, &mut sock, &mut watched).await?;
                             c
                         }
-                        Err(PollError::Unauthorized) => return Err(DisconnectReason::AuthRevoked),
-                        Err(PollError::Unavailable) => false,
+                        Err(_) => false,
                     };
                     next_poll = Instant::now() + if repoll { Duration::ZERO } else { poll_rest(changed, self.state.busy()) };
                 }
                 _ = self.wake_reconnect.notified() => {
+                    fetch = None;
+                    unauthorized = false;
+                    next_poll = Instant::now();
                     if liveness.wake_probe.is_some() { continue; }
                     probe_id += 1;
                     self.send_within(&mut sock, WsClientMsg::Ping { ts: probe_id }, WAKE_PROBE_TIMEOUT).await?;
@@ -654,47 +808,73 @@ impl Shared {
         }
     }
 
-    async fn reconnect(&self, generation: u64, route: Route) {
+    async fn reconnect(&self, generation: u64) {
         self.reset_backoff.store(false, Ordering::Release);
         let _ = self.wake_reconnect.notified().now_or_never();
-        let (Ok(bootstrap), Ok(doh)) = (
-            remote_bootstrap(&route.urls.http_base, route.auth.clone(), route.tunnel.clone()),
-            Http::new(route.tunnel.clone(), DOH_TIMEOUT),
-        ) else {
-            let _ = self.current(generation, |c| { c.cancel.take(); self.state.set_connection(ConnectionStatus::Error { message: "Could not initialize secure HTTP".into() }); });
-            return;
-        };
-        let (mut policy, mut outage) = (BackoffPolicy::default(), Outage::default());
+        let (mut policy, mut sweep) = (BackoffPolicy::default(), Sweep::default());
+        let mut outages = Vec::new();
         loop {
-            if self.current(generation, |_| self.state.set_connection(ConnectionStatus::Connecting)).is_err() { return; }
-            let Err(mut reason) = self.session(generation, &route, &mut policy, &mut outage, &*bootstrap).await else { return };
-            let repinned = match &route.tunnel {
-                Some(t) if should_retry(reason) && !self.reset_backoff.load(Ordering::Acquire) => {
-                    self.diagnose(t, &doh, &route.urls.http_base, &mut outage, &mut reason).await
-                }
-                _ => false,
+            // Bootstrap may have appended candidates during the previous exchange.
+            let Ok(Some((target, idx, count))) = self.current(generation, |c| {
+                c.route.as_ref().map(|r| (r.target(), r.active_idx, r.candidates.len()))
+            }) else { return };
+            outages.resize_with(count, Outage::default);
+            let outage = &mut outages[idx];
+            let bootstrap = remote_bootstrap(&target.urls.http_base, target.auth.clone(), target.tunnel.clone());
+            let Err(mut reason) = self.session(generation, &target, &mut policy, outage, &*bootstrap).await else { return };
+            // Don't wait for a DNS probe before trying an untested fallback.
+            let repinned = if reason == DisconnectReason::TransientNetwork
+                && (count == 1 || policy.attempt() > 0 || outage.answered)
+                && !self.reset_backoff.load(Ordering::Acquire)
+                && let Some(t) = &target.tunnel
+                && let Ok(doh) = Http::new(Some(t.clone()), DOH_TIMEOUT)
+            {
+                self.diagnose(t, &doh, &target.urls.http_base, outage, &mut reason).await
+            } else {
+                false
             };
             let delay = self.current(generation, |c| {
+                let route = c.route.as_mut()?;
+                let had_live_session = c.outbound.is_some();
                 let woken = self.take_wake(&mut policy);
-                if woken {
-                    outage = Outage::default();
-                    if matches!(reason, DisconnectReason::EndpointGone | DisconnectReason::TlsError) { reason = DisconnectReason::TransientNetwork; }
+                if woken || had_live_session {
+                    // A successful Hello or a new network starts a fresh sweep.
+                    outages.clear();
+                    sweep = Sweep::default();
                 }
-                let delay = should_retry(reason).then(|| { let b = policy.next_delay_ms(); if woken || repinned { 0 } else { b } });
-                let status = match delay {
-                    Some(retry_in_ms) => ConnectionStatus::Reconnecting { attempt: policy.attempt(), retry_in_ms },
-                    None => {
-                        c.cancel.take();
-                        if matches!(reason, DisconnectReason::AuthRevoked | DisconnectReason::UpdateRequired) { c.route = None; }
-                        reason.terminal_status()
-                    }
-                };
                 (c.outbound, c.selection) = (None, None);
-                self.state.set_connection(status);
+                let tls_failed = sweep.tls_failed || reason == DisconnectReason::TlsError;
+                let delay = if (woken && (should_retry(reason) || reason == DisconnectReason::EndpointGone))
+                    || (repinned && route.candidates.len() == 1)
+                {
+                    if woken && !had_live_session && route.candidates.len() > 1 {
+                        // Advance past a failing candidate so rapid network callbacks cannot pin the loop to a dead tunnel.
+                        route.active_idx = (route.active_idx + 1) % route.candidates.len();
+                    }
+                    Some(0)
+                } else {
+                    sweep.retry(route, reason, &mut policy)
+                };
+                if let Some(retry_in_ms) = delay {
+                    let status = ConnectionStatus::Reconnecting { attempt: policy.attempt(), retry_in_ms };
+                    let error = match reason {
+                        _ if tls_failed => Some("tls_verification_failed"),
+                        DisconnectReason::TransientNetwork | DisconnectReason::EndpointGone => Some("mac_unreachable"),
+                        _ => None,
+                    };
+                    self.state.set_connection_details(status, Some(&route.active().http_base), error);
+                } else {
+                    c.cancel.take();
+                    if matches!(reason, DisconnectReason::AuthRevoked | DisconnectReason::UpdateRequired) { c.route = None; }
+                    self.state.set_connection(reason.terminal_status());
+                }
                 delay
             });
             let Ok(Some(ms)) = delay else { return };
-            if self.backoff(ms, &mut policy).await { outage = Outage::default(); }
+            if ms > 0 && self.backoff(ms, &mut policy).await {
+                outages.clear();
+                sweep = Sweep::default();
+            }
         }
     }
 }
@@ -715,8 +895,17 @@ impl MobileCoreEngine {
         let mut control = self.shared.control();
         if control.shut_down { return Err("Mobile core has shut down".into()); }
         control.manually_disconnected = false;
-        let conn = validate_endpoint_url(endpoint).and_then(|urls| Ok(Route { auth: bearer_header(bearer_token)?, tunnel: Tunnel::of(&urls.http_base), urls }));
-        let result = match conn {
+        let result = match Route::new(endpoint, bearer_token) {
+            Ok(route) if control.running() && control.route.as_ref().is_some_and(|r| {
+                r.auth == route.auth && (r.same_or_superset(&route.candidates) || route.candidates.contains(r.active()))
+            }) => {
+                if let Some(current) = control.route.as_mut() {
+                    current.merge(route.candidates);
+                }
+                drop(control);
+                self.network_changed();
+                return Ok(());
+            }
             Ok(route) => { self.start(rt, &mut control, route); Ok(()) }
             Err(message) => {
                 self.shared.cancel(&mut control);
@@ -733,13 +922,13 @@ impl MobileCoreEngine {
 
     fn start(&self, rt: &Runtime, control: &mut Control, route: Route) {
         let generation = self.shared.cancel(control);
-        control.route = Some(route.clone());
-        self.shared.state.begin_connection(route.urls.http_base.clone());
+        self.shared.state.begin_connection(route.active().http_base.clone());
+        control.route = Some(route);
         let (shared, previous, (cancel, cancelled)) = (self.shared.clone(), control.task.take(), oneshot::channel());
         control.cancel = Some(cancel);
         control.task = Some(rt.spawn(async move {
             if let Some(prev) = previous { let _ = prev.await; }
-            tokio::select! { biased; _ = cancelled => {}, _ = shared.reconnect(generation, route) => {} }
+            tokio::select! { biased; _ = cancelled => {}, _ = shared.reconnect(generation) => {} }
         }));
     }
 
@@ -768,12 +957,13 @@ impl MobileCoreEngine {
     }
 
     pub fn network_changed(&self) {
+        reset_http_clients();
         let Ok(rt) = shared_runtime() else { return };
         let mut control = self.shared.control();
         if control.shut_down || control.manually_disconnected { return; }
-        if control.cancel.is_some() && control.task.as_ref().is_some_and(|t| !t.is_finished()) {
+        if control.running() {
             self.shared.wake();
-        } else if let Some(route) = control.route.clone() {
+        } else if let Some(route) = control.route.take() {
             self.start(rt, &mut control, route);
             let v = self.shared.state.version();
             drop(control);
@@ -1008,14 +1198,92 @@ pub fn toggle_remote_notifications(ep: &str, b: &str, enabled: bool) -> String {
     RemoteRequest::Action { route: "notifications", body: json!(RemoteToggleNotificationsReq { enabled }) }.execute(ep, b, 15)
 }
 
+// Keep the loopback integration tests runnable in sandboxes that deny bind(2).
+// Only PermissionDenied selects duplex streams. On normal hosts use real TCP and reqwest.
+#[cfg(test)]
+mod fixtures {
+    use super::*;
+    use std::{io, sync::atomic::AtomicU16};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    static PORTS: LazyLock<Mutex<HashMap<u16, mpsc::UnboundedSender<DuplexStream>>>> = LazyLock::new(Mutex::default);
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(30_000);
+
+    pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
+    impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
+    pub enum Listener {
+        Tcp(tokio::net::TcpListener),
+        Memory(SocketAddr, mpsc::UnboundedReceiver<DuplexStream>),
+    }
+    impl Listener {
+        pub async fn bind() -> Self {
+            match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                Ok(l) => Self::Tcp(l),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    PORTS.lock().unwrap().insert(port, tx);
+                    Self::Memory((Ipv4Addr::LOCALHOST, port).into(), rx)
+                }
+                Err(e) => panic!("loopback fixture: {e}"),
+            }
+        }
+        pub fn addr(&self) -> SocketAddr {
+            match self { Self::Tcp(l) => l.local_addr().unwrap(), Self::Memory(addr, _) => *addr }
+        }
+        pub async fn accept(&mut self) -> io::Result<BufReader<Box<dyn Stream>>> {
+            let stream: Box<dyn Stream> = match self {
+                Self::Tcp(l) => Box::new(l.accept().await?.0),
+                Self::Memory(_, rx) => Box::new(rx.recv().await.ok_or(io::ErrorKind::BrokenPipe)?),
+            };
+            Ok(BufReader::new(stream))
+        }
+    }
+
+    pub fn connect(port: Option<u16>) -> Option<io::Result<DuplexStream>> {
+        let tx = PORTS.lock().unwrap().get(&port?)?.clone();
+        let (client, server) = duplex(65_536);
+        Some(tx.send(server).map(|_| client).map_err(|_| io::ErrorKind::ConnectionRefused.into()))
+    }
+
+    // Our synthetic HTTP servers only use fixed-length, connection-close responses.
+    pub async fn send(req: reqwest::Request, pin: Option<Ipv4Addr>) -> Option<reqwest::Result<reqwest::Response>> {
+        let url = req.url();
+        let stream = connect(url.port())?;
+        let exchange = async {
+            if pin != Some(Ipv4Addr::LOCALHOST) && url.host_str() != Some("127.0.0.1") { return None; }
+            let mut stream = stream.ok()?;
+            let body = req.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
+            let mut head = format!("{} {} HTTP/1.1\r\n", req.method(), &url[url::Position::BeforePath..]);
+            for (name, value) in req.headers() { head.push_str(&format!("{name}: {}\r\n", value.to_str().ok()?)); }
+            head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+            stream.write_all(head.as_bytes()).await.ok()?;
+            stream.write_all(body).await.ok()?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.ok()?;
+            let (head, body) = reply.split_once("\r\n\r\n")?;
+            let status = head.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
+            Some(reqwest::Response::from(Response::builder().status(status).body(body.to_owned()).ok()?))
+        };
+        Some(match exchange.await {
+            Some(response) => Ok(response),
+            None => reqwest::Response::from(Response::builder().status(502).body("").unwrap()).error_for_status(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::{hello, snapshot};
-    use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex}, net::TcpListener};
+    use fixtures::Listener;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
     use tokio_tungstenite::{accept_async, tungstenite::{http::Response, protocol::{CloseFrame, Role}}};
 
     type Session = JoinHandle<Result<(), DisconnectReason>>;
+    // Network-change tests invalidate process-wide caches used by the tunnel fixtures.
+    static CACHE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     fn no_bootstrap() -> Box<BootstrapSource> { Box::new(|| Box::pin(pending())) }
     fn ui(e: &MobileCoreEngine) -> Value { serde_json::from_str(&e.drain_snapshot_json()).unwrap() }
     fn port_of(base: &str) -> u16 { Url::parse(base).unwrap().port().unwrap() }
@@ -1047,10 +1315,10 @@ mod tests {
         format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{b}", b.len())
     }
     async fn canned(reply: String) -> (String, mpsc::UnboundedReceiver<String>) {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (base, (seen, reqs)) = (format!("http://{}", l.local_addr().unwrap()), mpsc::unbounded_channel());
+        let mut l = Listener::bind().await;
+        let (base, (seen, reqs)) = (format!("http://{}", l.addr()), mpsc::unbounded_channel());
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
+            while let Ok(mut s) = l.accept().await {
                 let (reply, seen) = (reply.clone(), seen.clone());
                 tokio::spawn(async move {
                     let (mut head, mut chunk) = (Vec::new(), [0; 1024]);
@@ -1066,17 +1334,25 @@ mod tests {
         (base, reqs)
     }
     async fn gateway(greeting: Value, index: Value) -> (String, mpsc::UnboundedReceiver<String>) {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (ep, (seen, reqs)) = (format!("http://{}", l.local_addr().unwrap()), mpsc::unbounded_channel());
+        gateway_after(vec![], greeting, index).await
+    }
+    async fn gateway_after(initial: Vec<String>, greeting: Value, index: Value) -> (String, mpsc::UnboundedReceiver<String>) {
+        let mut l = Listener::bind().await;
+        let (ep, (seen, reqs)) = (format!("http://{}", l.addr()), mpsc::unbounded_channel());
         tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await {
+            let mut replies = initial.into_iter();
+            while let Ok(mut s) = l.accept().await {
+                let reply = replies.next();
                 let (greeting, index, seen) = (greeting.to_string(), index.to_string(), seen.clone());
                 tokio::spawn(async move {
-                    let (mut head, mut len) = ([0; 2048], 0);
-                    while !head[..len].windows(4).any(|w| w == b"\r\n\r\n") { len = s.peek(&mut head).await.unwrap(); sleep(Duration::from_millis(1)).await; }
-                    let hs = String::from_utf8_lossy(&head[..len]).to_lowercase();
+                    let head = s.fill_buf().await.unwrap();
+                    let len = head.len();
+                    let hs = String::from_utf8_lossy(head).to_lowercase();
                     let _ = seen.send(hs.clone());
-                    if hs.starts_with("get /api/remote/bootstrap ") {
+                    if let Some(reply) = reply {
+                        s.read_exact(&mut vec![0; len]).await.unwrap();
+                        s.write_all(reply.as_bytes()).await.unwrap();
+                    } else if hs.starts_with("get /api/remote/bootstrap ") {
                         let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{index}", index.len());
                         s.read_exact(&mut vec![0; len]).await.unwrap(); s.write_all(r.as_bytes()).await.unwrap(); let _ = s.shutdown().await;
                     } else {
@@ -1089,10 +1365,223 @@ mod tests {
         });
         (ep, reqs)
     }
-    async fn refused() -> String { format!("http://{}", TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()) }
+    async fn refused() -> String { format!("http://{}", Listener::bind().await.addr()) }
     fn tunnel_route(base: &str, doh: &str, pinned_port: u16) -> Route {
-        Route { urls: validate_endpoint_url(base).unwrap(), auth: bearer_header("device-token").unwrap(),
-            tunnel: Some(Tunnel { host: format!("fixture-{}.trycloudflare.com", port_of(doh)), port: pinned_port, doh_url: format!("{doh}/dns-query") }) }
+        let mut route = Route::new(base, "device-token").unwrap();
+        route.tunnels.insert(0, Tunnel { host: format!("fixture-{}.trycloudflare.com", port_of(doh)), port: pinned_port, doh_url: format!("{doh}/dns-query") });
+        route
+    }
+    fn start_route(engine: &MobileCoreEngine, route: Route) {
+        engine.start(shared_runtime().unwrap(), &mut engine.shared.control(), route);
+    }
+
+    #[test]
+    fn route_normalizes_deduplicates_and_backs_off_once_per_sweep() {
+        let input = "\n https://One.trycloudflare.com:443/ \r\nnot a url\nhttp://outside.example\n\
+                     http://100.64.0.2:4748/\nhttps://one.trycloudflare.com\n  \n";
+        let mut route = Route::new(input, "fixture").unwrap();
+        assert_eq!(route.active_idx, 0);
+        assert_eq!(route.active().http_base, "https://one.trycloudflare.com");
+        assert_eq!(route.candidates.len(), 2);
+        assert_eq!(route.candidates[1].ws_url, "ws://100.64.0.2:4748/ws/chat");
+        for invalid in ["", "   \n\r", "http://example.net\nhttps://example.org/?private"] {
+            assert!(Route::new(invalid, "fixture").is_err());
+        }
+        let mut sweep = Sweep::default();
+        let mut policy = BackoffPolicy::seeded(4);
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy), Some(0));
+        assert_eq!((route.active_idx, policy.attempt()), (1, 0));
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy), Some(30_000));
+        assert_eq!((route.active_idx, policy.attempt()), (0, 1));
+        for attempt in 2..=4 {
+            assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), Some(0));
+            assert!(sweep.retry(&mut route, DisconnectReason::TransientNetwork, &mut policy).is_some());
+            assert_eq!((route.active_idx, policy.attempt()), (0, attempt));
+        }
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), Some(0));
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), None);
+    }
+
+    #[tokio::test]
+    async fn quick_tunnel_530_fails_over_and_learns_a_replacement_from_bootstrap() {
+        let (edge, mut attempts) = canned(http_reply("530 Origin DNS Error", &json!({"code":1033}))).await;
+        let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status":3}))).await;
+        let mut fallback = Listener::bind().await;
+        let second = format!("http://{}", fallback.addr());
+        let greeting = serde_json::to_value(hello(vec![snapshot("t").thread])).unwrap();
+        let (third, mut requests) = gateway(greeting.clone(), json!({"threads":[snapshot("t").thread]})).await;
+        let engine = engine_viewing("t");
+        let route = tunnel_route(&format!("{edge}/\ninvalid\n{second}\n{edge}"), &doh, port_of(&edge));
+        start_route(&engine, route);
+        let stream = timeout(Duration::from_secs(2), fallback.accept()).await.unwrap().unwrap();
+        let mut peer = accept_async(stream).await.unwrap();
+        peer.send(Message::text(greeting.to_string())).await.unwrap();
+        let mut http = timeout(Duration::from_secs(2), fallback.accept()).await.unwrap().unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") { assert_ne!(http.read_line(&mut head).await.unwrap(), 0); }
+        assert!(head.starts_with("GET /api/remote/bootstrap "));
+        let bootstrap = json!({"threads": [snapshot("t").thread], "endpoints": [
+            format!("{third}/"), "http://outside.invalid", second, third
+        ]});
+        http.write_all(http_reply("200 OK", &bootstrap).as_bytes()).await.unwrap();
+        drop(http);
+        let state = eventually(&engine, |u| u["advertised_endpoints"].is_array()).await;
+        assert_eq!(state["connection"]["status"], "connected");
+        assert_eq!(state["endpoint"], second);
+        assert_eq!(state["advertised_endpoints"], json!([third, second]));
+        assert_eq!(state["selected_thread_id"], "t");
+        assert_eq!(drain(&mut attempts).len(), 1);
+        assert!(drain(&mut lookups).is_empty());
+        assert_eq!(engine.shared.control().route.as_ref().unwrap().candidates.len(), 3);
+
+        // Drop the fallback without a close frame. The learned address is next in order.
+        drop(peer);
+        let state = eventually(&engine, |u| u["endpoint"] == third && u["connection"]["status"] == "connected").await;
+        assert_eq!(state["selected_thread_id"], "t");
+        assert!(state["last_error"].is_null() && attempts.try_recv().is_err());
+        assert!(requests.try_recv().unwrap().starts_with("get /ws/chat "));
+        assert_eq!(engine.shared.generation.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn confirmed_gone_plus_unreachable_is_retryable_but_two_dead_tunnels_need_repair() {
+        let (doh, _) = canned(http_reply("200 OK", &json!({"Status":3}))).await;
+        let (edge, mut requests) = canned(http_reply("404 Not Found", &json!({}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        start_route(&engine, tunnel_route(&format!("{edge}\n{}", refused().await), &doh, port_of(&edge)));
+        let state = eventually(&engine, |u| u["connection"]["attempt"].as_u64().unwrap_or(0) >= 2).await;
+        assert!(drain(&mut requests).iter().any(|h| h.starts_with("GET /api/remote/health ")));
+        assert_eq!(state["connection"]["status"], "reconnecting");
+        assert_eq!(state["last_error"], "mac_unreachable");
+        assert!(engine.shared.control().running());
+        engine.shutdown();
+
+        let (other, mut checks) = canned(http_reply("404 Not Found", &json!({}))).await;
+        let mut route = tunnel_route(&format!("{edge}\n{other}"), &doh, port_of(&edge));
+        route.tunnels.insert(1, tunnel_route(&other, &doh, port_of(&other)).target().tunnel.unwrap());
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        start_route(&engine, route);
+        let state = eventually(&engine, |u| u["connection"]["status"] == "repair_required").await;
+        assert_eq!(state["connection"]["message"], "endpoint_gone");
+        for reqs in [&mut requests, &mut checks] {
+            assert!(drain(reqs).iter().any(|h| h.starts_with("GET /api/remote/health ")));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_connect_preserves_the_socket_and_sticky_fallback() {
+        let (first, mut failed) = canned(http_reply("503 Unavailable", &json!({}))).await;
+        let (second, mut requests) = gateway(serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let input = format!("{first}\n{second}");
+        engine.connect(&input, "fixture").unwrap();
+        eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        let generation = || engine.shared.generation.load(Ordering::Relaxed);
+        let original = engine.shared.control().outbound.clone().unwrap();
+        let _cache = CACHE_TEST.lock().await;
+        engine.connect(&format!(" {first}/\n{second}\n{first}"), "fixture").unwrap();
+        assert_eq!(generation(), 1);
+        assert_eq!(ui(&engine)["endpoint"], second);
+        assert!(original.same_channel(engine.shared.control().outbound.as_ref().unwrap()));
+        // Reordered or pruned subset with the same bearer must also preserve the live socket.
+        engine.connect(&format!("{second}\n{first}"), "fixture").unwrap();
+        engine.connect(&second, "fixture").unwrap();
+        assert_eq!(generation(), 1);
+        assert!(original.same_channel(engine.shared.control().outbound.as_ref().unwrap()));
+        let task = engine.shared.control().task.take().unwrap();
+        task.abort();
+        let _ = task.await;
+        engine.network_changed();
+        eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(generation(), 2);
+        assert_eq!(drain(&mut failed).len(), 1);
+        assert_eq!(drain(&mut requests).iter().filter(|r| r.starts_with("get /ws/chat ")).count(), 2);
+        engine.connect(&input, "changed-fixture").unwrap();
+        assert_eq!(generation(), 3);
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn network_change_replaces_the_http_pool_and_discards_both_pin_caches() {
+        let _cache = CACHE_TEST.lock().await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let mut tunnel = Tunnel::of("https://network-change.trycloudflare.com").unwrap();
+        let mut doh = Listener::bind().await;
+        tunnel.doh_url = format!("http://{}/dns-query", doh.addr());
+        let ip = Ipv4Addr::LOCALHOST;
+        tunnel.remember(ip);
+        pinned_http_client(&tunnel.host, tunnel.pinned(ip)).unwrap();
+        let before = shared_http_client().unwrap();
+        assert!(Arc::ptr_eq(&before, &shared_http_client().unwrap()));
+        assert!(tunnel.cached_ip().is_some() && !PINNED_HTTP.lock().unwrap().is_empty());
+        let old_tunnel = tunnel.clone();
+        let lookup = tokio::spawn(async move { refresh_tunnel_pin(&old_tunnel, None).await });
+        let mut request = timeout(Duration::from_secs(2), doh.accept()).await.unwrap().unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") { assert_ne!(request.read_line(&mut head).await.unwrap(), 0); }
+        engine.network_changed();
+        assert!(TUNNEL_PINS.lock().unwrap().is_empty() && PINNED_HTTP.lock().unwrap().is_empty());
+        assert!(!Arc::ptr_eq(&before, &shared_http_client().unwrap()));
+        let late = http_reply("200 OK", &json!({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]}));
+        request.write_all(late.as_bytes()).await.unwrap();
+        drop(request);
+        assert_eq!(lookup.await.unwrap(), DohOutcome::Error);
+        assert!(tunnel.cached_ip().is_none());
+    }
+
+    #[tokio::test]
+    async fn tls_failure_reports_the_slow_retry_and_can_use_an_immediate_fallback() {
+        let _cache = CACHE_TEST.lock().await;
+        let listener = Listener::bind().await;
+        // Rustls rejects a DNS label beginning with a hyphen, before sending a handshake.
+        let invalid_name = format!("https://-invalid.trycloudflare.com:{}", listener.addr().port());
+        let tunnel = Tunnel::of(&invalid_name).unwrap();
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        tunnel.remember(Ipv4Addr::LOCALHOST);
+        engine.connect(&invalid_name, "fixture").unwrap();
+        let state = eventually(&engine, |u| u["connection"]["status"] == "reconnecting").await;
+        assert_eq!(state["last_error"], "tls_verification_failed");
+        assert_eq!(state["connection"]["retry_in_ms"], 30_000);
+        assert!(engine.shared.control().running());
+
+        let (fallback, _) = gateway(serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
+        tunnel.remember(Ipv4Addr::LOCALHOST);
+        engine.connect(&format!("{invalid_name}\n{fallback}"), "fixture").unwrap();
+        let state = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(state["endpoint"], fallback);
+        assert!(state["last_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn only_consecutive_401s_revoke_a_pairing() {
+        let unauthorized = http_reply("401 Unauthorized", &json!({}));
+        let (mac, mut reqs) = gateway_after(vec![unauthorized.clone(), http_reply("503 Unavailable", &json!({})), unauthorized.clone()],
+            serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.connect(&mac, "fixture").unwrap();
+        eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(drain(&mut reqs).iter().filter(|r| r.starts_with("get /ws/chat ")).count(), 4);
+        let (revoked, mut hits) = canned(unauthorized).await;
+        engine.connect(&revoked, "fixture").unwrap();
+        eventually(&engine, |u| u["connection"]["status"] == "auth_revoked").await;
+        assert_eq!(drain(&mut hits).len(), 2);
+        assert!(engine.shared.control().route.is_none());
+
+        let engine = engine_viewing("t");
+        let polls = AtomicU64::new(0);
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let n = polls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                if n.is_multiple_of(2) { return Err(PollError::Unauthorized); }
+                Ok(serde_json::from_value(json!({"device":{"allow_write": n == 1}, "threads":[snapshot("t").thread]})).unwrap())
+            })
+        });
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        eventually(&engine, |u| u["allow_write"] == true).await;
+        push(&mut peer, WsServerMsg::CommandAck { command_id: "ack".into(), ok: true, error: None, thread_id: None, turn_id: None }).await;
+        eventually(&engine, |u| u["allow_write"] == false).await;
+        assert!(!task.is_finished() && ui(&engine)["connection"]["status"] == "connected");
     }
 
     #[test]
@@ -1114,18 +1603,19 @@ mod tests {
             (StatusCode::FORBIDDEN, json!({"error": "write access required"}), "write access required"), (StatusCode::FORBIDDEN, json!({"error": "auth_revoked"}), "auth_revoked"),
             (StatusCode::BAD_GATEWAY, Value::Null, "http_502"), (StatusCode::OK, json!({"ok": false, "message": "window unavailable"}), "window unavailable"),
         ] { assert_eq!(action.parse_reply(st, body), Err(err.into())); }
-        for (st, exp) in [(401, DisconnectReason::AuthRevoked), (403, DisconnectReason::TransientNetwork), (503, DisconnectReason::TransientNetwork)] {
-            assert_eq!(classify_error(WsError::Http(Response::builder().status(st).body(None).unwrap())), exp);
+        for st in [401, 403, 503] {
+            assert_eq!(classify_error(WsError::Http(Response::builder().status(st).body(None).unwrap())), DisconnectReason::TransientNetwork);
         }
         assert_eq!(classify_error(WsError::Tls(WsTlsError::InvalidDnsName)), DisconnectReason::TlsError);
         assert_eq!(classify_error(WsError::Io(std::io::Error::from(std::io::ErrorKind::InvalidData))), DisconnectReason::TransientNetwork);
         for (body, rev) in [("<html>Unauth</html>", false), (r#"{"error":"origin forbidden"}"#, false), (r#"{"error":"unauthorized"}"#, true), (r#"{"op":"error","code":"auth_revoked"}"#, true)] {
-            assert_eq!(classify_error(WsError::Http(Response::builder().status(403).body(Some(body.as_bytes().to_vec())).unwrap())) == DisconnectReason::AuthRevoked, rev);
+            assert_eq!(revocation_body(body.as_bytes()), rev);
+            assert_eq!(classify_error(WsError::Http(Response::builder().status(403).body(Some(body.as_bytes().to_vec())).unwrap())), DisconnectReason::TransientNetwork);
         }
         for (c, r) in [(4401, DisconnectReason::AuthRevoked), (4403, DisconnectReason::ServerClose)] {
             assert_eq!(decode(Some(Ok(Message::Close(Some(CloseFrame { code: c.into(), reason: "".into() }))))), Err(r));
         }
-        assert_eq!(decode(Some(Ok(Message::text(r#"{"op":"error","code":"auth_revoked","message":"revoked"}"#)))), Err(DisconnectReason::AuthRevoked));
+        assert!(matches!(decode(Some(Ok(Message::text(r#"{"op":"error","code":"auth_revoked","message":"revoked"}"#)))), Ok(Frame::Msg(WsServerMsg::Error { .. }))));
 
         let tunnel = Tunnel::of("https://calm-river.trycloudflare.com").unwrap();
         assert_eq!((tunnel.host.as_str(), tunnel.pinned(Ipv4Addr::new(104, 16, 0, 1)).to_string(), tunnel.doh_url.as_str()),
@@ -1141,7 +1631,16 @@ mod tests {
         assert!(outage.confirmed_nxdomain(NxDomain));
         let mut outage = Outage::default();
         for code in [404, 530, 530, 530] { outage.dial_failed(&WsError::Http(Response::builder().status(code).body(None).unwrap()), None); assert!(outage.answered && outage.gone == u32::from(code == 404)); }
+        for _ in 1..=GONE_ANSWERS {
+            outage.dial_failed(&WsError::Http(Response::builder().status(530).body(None).unwrap()), Some(&tunnel));
+            assert_eq!(outage.gone, 0);
+        }
+        for count in 1..=GONE_ANSWERS {
+            outage.dial_failed(&WsError::Http(Response::builder().status(404).body(None).unwrap()), Some(&tunnel));
+            assert_eq!(outage.gone, count);
+        }
 
+        let cache = CACHE_TEST.blocking_lock();
         let (paired, dialing) = (Tunnel::of("https://cache-expiry.trycloudflare.com").unwrap(), Tunnel::of("https://cache-expiry.trycloudflare.com").unwrap());
         let (ip, new_ip) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2));
         for st in [500, 502, 503, 504, 530] {
@@ -1153,6 +1652,7 @@ mod tests {
         paired.remember(new_ip); dialing.observe_response(ip, Some(StatusCode::BAD_GATEWAY)); assert_eq!(dialing.cached_ip(), Some(new_ip));
         TUNNEL_PINS.lock().unwrap().get_mut(&paired.host).unwrap().1 = Instant::now() - PIN_TTL;
         assert!(dialing.cached_ip().is_none());
+        drop(cache);
 
         let now = Instant::now();
         let mut live = SessionLiveness { idle_deadline: now + Duration::from_millis(100), wake_probe: Some((2, now + WAKE_PROBE_TIMEOUT)) };
@@ -1169,7 +1669,12 @@ mod tests {
         let frame = |v: Value| Some(Ok(Message::text(v.to_string())));
         let mut newer = serde_json::to_value(hello(vec![])).unwrap(); newer["v"] = json!(PROTOCOL_VERSION + 1);
         assert_eq!(decode(frame(newer)), Err(DisconnectReason::UpdateRequired));
-        assert_eq!(decode(frame(json!({"op": "hello", "v": PROTOCOL_VERSION, "epoch": 7}))), Err(DisconnectReason::UpdateRequired));
+        assert_eq!(decode(frame(json!({"op": "hello", "v": PROTOCOL_VERSION, "epoch": 7}))), Ok(Frame::Skip));
+        let mut future = json!({"op": "hello", "v": PROTOCOL_VERSION, "epoch": "a",
+            "capabilities": [{"provider": "future"}], "threads": [snapshot("ok").thread, {"status": "future"}]});
+        assert_eq!(decode(frame(future.clone())), Ok(Frame::Msg(hello(vec![snapshot("ok").thread]))));
+        future["v"] = json!(PROTOCOL_VERSION + 1);
+        assert_eq!(decode(frame(future)), Err(DisconnectReason::UpdateRequired));
         assert_eq!(decode(frame(json!({"op": "later"}))), Ok(Frame::Skip));
         assert!(matches!(decode(frame(serde_json::to_value(hello(vec![])).unwrap())), Ok(Frame::Msg(WsServerMsg::Hello { .. }))));
     }
@@ -1222,18 +1727,22 @@ mod tests {
         timeout(Duration::from_secs(2), async { while !engine.shared.control().task.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; } }).await.unwrap();
         let cur_gen = || engine.shared.generation.load(Ordering::Relaxed);
         let prev = cur_gen();
+        let cache = CACHE_TEST.lock().await;
         engine.network_changed(); assert_eq!(cur_gen(), prev + 1);
         engine.network_changed(); assert_eq!(cur_gen(), prev + 1);
         engine.disconnect(); let stopped = cur_gen(); engine.network_changed();
+        drop(cache);
         assert!(cur_gen() == stopped && ui(&engine)["connection"]["status"] == "disconnected");
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let mut listener = Listener::bind().await;
+        let port = listener.addr().port();
         tokio::spawn(async move {
-            let (mut p, _) = listener.accept().await.unwrap();
+            let mut p = listener.accept().await.unwrap();
             let _ = p.read(&mut [0; 4096]).await; let _ = p.write_all(b"HTTP/1.1 302 Found\r\n\r\n").await; let _ = p.shutdown().await;
         });
-        let Err(WsError::Io(e)) = timeout(Duration::from_secs(5), connect_async(format!("wss://127.0.0.1:{port}/ws/chat"))).await.unwrap() else { panic!("expected rustls io error") };
+        let req = format!("wss://127.0.0.1:{port}/ws/chat").into_client_request().unwrap();
+        let Err(err) = timeout(Duration::from_secs(5), dial(req, None)).await.unwrap() else { panic!("expected rustls error") };
+        let WsError::Io(e) = *err else { panic!("expected rustls io error") };
         assert!(e.kind() == std::io::ErrorKind::InvalidData && rustls_error(WsTlsError::Rustls, &e).is_some() && !certificate_rejected(&e) && classify_error(WsError::Io(e)) == DisconnectReason::TransientNetwork);
 
         // Newer Mac frames skipped, unreadable event resyncs, mid-session epoch Hello re-subscribes.
@@ -1367,12 +1876,18 @@ mod tests {
         for (status, exp) in [("401 Unauthorized", Some(DisconnectReason::AuthRevoked)), ("403 Forbidden", None), ("503 Service Unavailable", None)] {
             let (mac, mut reqs) = canned(http_reply(status, &json!({}))).await;
             let engine = engine_viewing("t");
-            let (mut peer, task) = link(&engine, remote_bootstrap(&mac, bearer_header("device-token").unwrap(), None).unwrap()).await;
+            let (mut peer, task) = link(&engine, remote_bootstrap(&mac, bearer_header("device-token").unwrap(), None)).await;
             push(&mut peer, hello(vec![snapshot("t").thread])).await;
             let head = timeout(Duration::from_secs(2), reqs.recv()).await.unwrap().unwrap();
             assert!(head.starts_with("GET /api/remote/bootstrap ") && head.contains("authorization: Bearer device-token\r\n"));
             let ended = timeout(Duration::from_millis(500), task).await;
-            match exp { Some(r) => assert_eq!(ended.unwrap().unwrap(), Err(r)), None => assert!(ended.is_err()) }
+            match exp {
+                Some(r) => {
+                    assert_eq!(ended.unwrap().unwrap(), Err(r));
+                    assert_eq!(drain(&mut reqs).len(), 1, "requires a second 401");
+                }
+                None => assert!(ended.is_err()),
+            }
         }
     }
 
@@ -1420,20 +1935,21 @@ mod tests {
     #[tokio::test]
     async fn doh_lookups_tunnel_repair_and_pairing_handoff() {
         let (doh, mut asked) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
-        let client = shared_http_client().unwrap();
-        let tunnel = tunnel_route("http://127.0.0.1:9", &doh, 443).tunnel.unwrap();
-        assert_eq!(resolve_trycloudflare_doh(client, &tunnel).await, DohOutcome::NxDomain);
+        let cache = CACHE_TEST.lock().await;
+        let tunnel = tunnel_route("http://127.0.0.1:9", &doh, 443).target().tunnel.unwrap();
+        assert_eq!(refresh_tunnel_pin(&tunnel, None).await, DohOutcome::NxDomain);
         let head = asked.recv().await.unwrap();
         assert!(head.starts_with(&format!("GET /dns-query?name={}&type=A ", tunnel.host)) && head.contains("accept: application/dns-json\r\n"));
         for d in [canned(http_reply("502 Bad Gateway", &json!({"Status": 3}))).await.0, refused().await] {
-            assert_eq!(resolve_trycloudflare_doh(client, &tunnel_route("http://127.0.0.1:9", &d, 443).tunnel.unwrap()).await, DohOutcome::Error);
+            assert_eq!(refresh_tunnel_pin(&tunnel_route("http://127.0.0.1:9", &d, 443).target().tunnel.unwrap(), None).await, DohOutcome::Error);
         }
+        drop(cache);
 
         let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         for status in ["200 OK", "401 Unauthorized", "403 Forbidden", "502 Bad Gateway"] {
             let (edge, mut reqs) = canned(http_reply(status, &json!({}))).await;
-            let t = tunnel_route(&edge, &doh, port_of(&edge)).tunnel.unwrap();
+            let t = tunnel_route(&edge, &doh, port_of(&edge)).target().tunnel.unwrap();
             let http = Http::new(Some(t.clone()), DOH_TIMEOUT).unwrap();
             let mut outage = Outage::default();
             for _ in 0..2 { outage.dial_failed(&WsError::Http(Response::builder().status(404).body(None).unwrap()), Some(&t)); }
@@ -1443,21 +1959,21 @@ mod tests {
         }
         assert!(lookups.try_recv().is_err());
 
-        let (edge, mut upgrades) = canned(http_reply("404 Not Found", &json!({}))).await;
+        let (edge, mut upgrades) = gateway_after(vec![http_reply("404 Not Found", &json!({})); 3], serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
         let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 0}))).await;
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         engine.shared.state.report_error("device_offline");
-        let (recovered, mut reqs) = gateway(serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
-        let route = tunnel_route(&edge, &doh, port_of(&recovered));
-        let tunnel = route.tunnel.clone().unwrap();
-        engine.start(shared_runtime().unwrap(), &mut engine.shared.control(), route);
+        let route = tunnel_route(&edge, &doh, 9);
+        let tunnel = route.target().tunnel.unwrap();
+        start_route(&engine, route);
         let s = eventually(&engine, |u| u["connection"]["status"] == "repair_required").await;
         let ups = drain(&mut upgrades);
-        assert!(s["connection"]["message"] == "endpoint_gone" && s["last_error"].is_null() && ups.len() == 3 && ups[0].starts_with("GET /ws/chat ") && ups[2].starts_with("GET /api/remote/health ") && drain(&mut lookups).is_empty());
+        assert!(s["connection"]["message"] == "endpoint_gone" && s["last_error"].is_null() && ups.len() == 3 && ups[0].starts_with("get /ws/chat ") && ups[2].starts_with("get /api/remote/health ") && drain(&mut lookups).is_empty());
         assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
+        let cache = CACHE_TEST.lock().await;
         tunnel.remember(Ipv4Addr::LOCALHOST); engine.network_changed();
         eventually(&engine, |u| u["connection"]["status"] == "connected").await;
-        assert!(engine.shared.generation.load(Ordering::Relaxed) == 2 && reqs.try_recv().unwrap().starts_with("get /ws/chat "));
+        assert!(engine.shared.generation.load(Ordering::Relaxed) == 2 && upgrades.try_recv().unwrap().starts_with("get /ws/chat "));
 
         // Pairing DoH handoff -> WS + bootstrap.
         let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status":0, "Answer":[{"type":1,"data":"127.0.0.1"}]}))).await;
@@ -1465,53 +1981,72 @@ mod tests {
         let (mac, mut reqs) = gateway(serde_json::to_value(hello(vec![])).unwrap(), json!({})).await;
         let (plain_ws, mut missed) = canned(http_reply("503 Unavailable", &json!({}))).await;
         let mut route = tunnel_route(&plain_ws, &doh, port_of(&mac));
-        route.tunnel.as_mut().unwrap().host = "pairing-handoff.invalid".into();
-        let tunnel = route.tunnel.as_ref().unwrap();
+        route.tunnels.get_mut(&0).unwrap().host = "pairing-handoff.invalid".into();
+        let tunnel = &route.tunnels[&0];
         let mut pairing = Http::new(Some(tunnel.clone()), PAIR_ATTEMPT_TIMEOUT).unwrap();
-        pairing.plain = build_http_client(Some((&tunnel.host, "[::1]:0".parse().unwrap()))).unwrap();
+        pairing.plain = build_http_client(Some((&tunnel.host, "[::1]:0".parse().unwrap()))).unwrap().into();
         pair_with_retries(&pairing, &format!("http://{}:{}", tunnel.host, port_of(&pair_srv)), "invite", "Phone", None, &[]).await.unwrap();
         assert!(pairs.try_recv().unwrap().starts_with("POST /api/remote/pair ") && tunnel.cached_ip() == Some(Ipv4Addr::LOCALHOST));
-        route.urls.http_base = format!("http://{}:{}", tunnel.host, port_of(&mac));
+        route.candidates[0].http_base = format!("http://{}:{}", tunnel.host, port_of(&mac));
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
-        let shared = engine.shared.clone();
-        let task = tokio::spawn(async move { shared.reconnect(0, route).await });
+        start_route(&engine, route);
         timeout(Duration::from_secs(3), async {
             assert!(reqs.recv().await.unwrap().starts_with("get /ws/chat "));
             assert!(reqs.recv().await.unwrap().starts_with("get /api/remote/bootstrap "));
         }).await.unwrap();
         assert!(missed.try_recv().is_err() && drain(&mut lookups).len() == 1);
-        task.abort();
+        engine.shutdown();
+        drop(cache);
 
-        // 530s and plain hosts keep retrying; 3 NXDOMAINs end in repair_required.
+        // 530 happens while a Mac sleeps or cloudflared reconnects, so single-endpoint Quick Tunnels keep retrying;
+        // 404 confirms a dead Quick Tunnel and triggers repair_required.
         let (doh3, _) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
-        for is_tunnel in [true, false] {
-            let (edge, mut ups) = canned(http_reply("530 Origin DNS Error", &json!({}))).await;
+        for (reply_status, is_tunnel, expect_repair) in [
+            ("530 Origin DNS Error", true, false),
+            ("530 Origin DNS Error", false, false),
+            ("404 Not Found", true, true),
+        ] {
+            let (edge, mut ups) = canned(http_reply(reply_status, &json!({}))).await;
             let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
             let mut route = tunnel_route(&edge, &doh3, 443);
-            if !is_tunnel { route.tunnel = None; }
-            assert!(timeout(Duration::from_secs(4), engine.shared.reconnect(0, route)).await.is_err());
-            assert!(drain(&mut ups).len() >= 3 && matches!(ui(&engine)["connection"]["status"].as_str(), Some("connecting" | "reconnecting")));
+            if !is_tunnel { route.tunnels.clear(); }
+            start_route(&engine, route);
+            if expect_repair {
+                eventually(&engine, |s| s["connection"]["status"] == "repair_required").await;
+                let requests = drain(&mut ups);
+                assert_eq!(requests.len(), 3);
+                assert!(requests[2].starts_with("GET /api/remote/health "));
+            } else {
+                eventually(&engine, |s| s["connection"]["attempt"].as_u64().unwrap_or(0) >= 3).await;
+                assert!(drain(&mut ups).iter().all(|h| h.starts_with("GET /ws/chat ")));
+                assert_eq!(ui(&engine)["connection"]["status"], "reconnecting");
+            }
+            engine.shutdown();
         }
+        let _cache = CACHE_TEST.lock().await;
         let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 3}))).await;
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         let route = tunnel_route(&refused().await, &doh, 443);
-        timeout(Duration::from_secs(15), engine.shared.reconnect(0, route)).await.expect("dead tunnel dialed forever");
+        start_route(&engine, route);
+        eventually(&engine, |s| s["connection"]["status"] == "repair_required").await;
         assert!(ui(&engine)["connection"]["status"] == "repair_required" && drain(&mut lookups).len() == GONE_NXDOMAINS as usize);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn resolver_bypass_connect_sync_stalled_dial_update_and_transcript() {
+        let cache = CACHE_TEST.lock().await;
         let (doh, mut lookups) = canned(http_reply("200 OK", &json!({"Status": 0, "Answer": [{"type": 1, "data": "127.0.0.1"}]}))).await;
         let (mac, mut reqs) = gateway(serde_json::to_value(hello(vec![snapshot("t").thread])).unwrap(), json!({})).await;
         let engine = Arc::new(MobileCoreEngine::new(Arc::new(|_| {})).unwrap());
         let route = tunnel_route(&refused().await, &doh, port_of(&mac));
-        let (shared, started) = (engine.shared.clone(), Instant::now());
-        let task = tokio::spawn(async move { shared.reconnect(0, route).await });
+        let started = Instant::now();
+        start_route(&engine, route);
         let s = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
         assert!(s["threads"][0]["thread_id"] == "t" && started.elapsed() < Duration::from_millis(900));
         let head = reqs.recv().await.unwrap();
         assert!(head.starts_with("get /ws/chat ") && head.contains("authorization: bearer device-token\r\n") && !drain(&mut lookups).is_empty());
-        task.abort();
+        engine.shutdown();
+        drop(cache);
 
         let index = json!({"threads": [snapshot("t").thread], "cook_order": [{"rank": 1, "account_id": "acct", "provider": "codex", "label": "Codex", "tier_label": "Pro", "urgency": "high", "headline": "Cook"}],
             "recent_sessions": [{"id": "r1", "provider": "codex", "title": "Earlier", "cwd": "/work", "updated_at": "2026-12-05T00:00:00Z", "resume_id": "resume-1"}]});
@@ -1520,18 +2055,18 @@ mod tests {
         engine.connect(&ep, "device-token").unwrap();
         let s = eventually(&engine, |u| u["recent_sessions"][0].is_object()).await;
         assert!(s["connection"]["status"] == "connected" && s["recent_sessions"][0]["resume_id"] == "resume-1" && s["cook_order"][0]["account_id"] == "acct");
-        let mut heads = vec![reqs.recv().await.unwrap(), reqs.recv().await.unwrap()]; heads.sort();
+        let mut heads = [reqs.recv().await.unwrap(), reqs.recv().await.unwrap()]; heads.sort();
         assert!(heads[0].starts_with("get /api/remote/bootstrap ") && heads[1].starts_with("get /ws/chat ") && heads.iter().all(|h| h.contains("authorization: bearer device-token\r\n")));
         engine.shutdown();
 
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut l = Listener::bind().await;
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
-        engine.connect(&format!("http://{}", l.local_addr().unwrap()), "device-token").unwrap();
-        let (mut init, _) = l.accept().await.unwrap();
+        engine.connect(&format!("http://{}", l.addr()), "device-token").unwrap();
+        let mut init = l.accept().await.unwrap();
         assert!(init.read(&mut [0; 2048]).await.unwrap() > 0);
         init.write_all(http_reply("503 Unavailable", &json!({})).as_bytes()).await.unwrap(); init.shutdown().await.unwrap();
-        let (_stalled, _) = timeout(Duration::from_secs(3), l.accept()).await.unwrap().unwrap();
-        engine.network_changed();
+        let _stalled = timeout(Duration::from_secs(3), l.accept()).await.unwrap().unwrap();
+        { let _cache = CACHE_TEST.lock().await; engine.network_changed(); }
         assert!(timeout(Duration::from_secs(2), l.accept()).await.is_ok());
         engine.shutdown();
 
@@ -1542,7 +2077,8 @@ mod tests {
         assert!(eventually(&engine, |u| u["connection"]["status"] == "update_required").await["last_error"].as_str().unwrap().contains("Update"));
         let task = engine.shared.control().task.take().unwrap();
         timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-        engine.network_changed(); sleep(Duration::from_millis(200)).await;
+        { let _cache = CACHE_TEST.lock().await; engine.network_changed(); }
+        sleep(Duration::from_millis(200)).await;
         assert!(reqs.recv().await.unwrap().starts_with("get /ws/chat ") && reqs.try_recv().is_err());
         engine.shutdown();
 
@@ -1608,7 +2144,7 @@ mod tests {
         }
         for (st, b) in [(530, ""), (200, r#"{"device_id":"truncated"#)] { assert!(read_pair_response(reply(st, b)).await.unwrap().is_none()); }
 
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = l.local_addr().unwrap();
+        let mut l = Listener::bind().await; let addr = l.addr();
         let srv = tokio::spawn(async move {
             let ok = r#"{"device_id":"dev-1","bearer_token":"tok-1","allow_write":true,"allow_approvals":false}"#;
             let resps = [
@@ -1619,7 +2155,7 @@ mod tests {
             ];
             let mut first_nonce = None;
             for resp in resps {
-                let (mut s, _) = l.accept().await.unwrap();
+                let mut s = l.accept().await.unwrap();
                 let (mut r, mut h) = (BufReader::new(&mut s), String::new());
                 while !h.ends_with("\r\n\r\n") { assert_ne!(r.read_line(&mut h).await.unwrap(), 0); }
                 let len: usize = h.lines().find_map(|l| { let (n, v) = l.split_once(':')?; n.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().unwrap()) }).unwrap();
@@ -1635,17 +2171,17 @@ mod tests {
         assert!(p.device_id == "dev-1" && p.bearer_token == "tok-1" && p.allow_write && !p.allow_approvals);
         srv.await.unwrap();
 
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = l.local_addr().unwrap();
+        let mut l = Listener::bind().await; let addr = l.addr();
         let hits = Arc::new(AtomicU64::new(0)); let h = hits.clone();
         let srv = tokio::spawn(async move {
-            while let Ok((mut s, _)) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); let _ = s.read(&mut [0u8; 1024]).await; let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; }
+            while let Ok(mut s) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); let _ = s.read(&mut [0u8; 1024]).await; let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; }
         });
         assert!(pair_with_retries(&Http::new(None, PAIR_ATTEMPT_TIMEOUT).unwrap(), &format!("http://{addr}"), "bad", "Phone", None, &[Duration::from_millis(10); 2]).await.err().as_deref() == Some("pairing_rejected") && hits.load(Ordering::SeqCst) == 1);
         srv.abort();
 
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = l.local_addr().unwrap();
+        let mut l = Listener::bind().await; let addr = l.addr();
         let hits = Arc::new(AtomicU64::new(0)); let h = hits.clone();
-        let srv = tokio::spawn(async move { while let Ok((s, _)) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); drop(s); } });
+        let srv = tokio::spawn(async move { while let Ok(s) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); drop(s); } });
         assert!(pair_with_retries(&Http::new(None, PAIR_ATTEMPT_TIMEOUT).unwrap(), &format!("http://{addr}"), "abc123", "Phone", None, &[Duration::from_millis(10); 2]).await.err().as_deref() == Some("Could not reach pairing endpoint") && hits.load(Ordering::SeqCst) == 3);
         srv.abort();
     }

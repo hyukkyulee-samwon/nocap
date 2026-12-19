@@ -210,6 +210,13 @@
     <string name="close_chat">Close chat</string>
     <string name="desktop_only_badge">Desktop app</string>
     <string name="desktop_only_banner">This Antigravity desktop chat is read-only on your phone.</string>
+    <string name="codex_active_writer_banner">Open in Codex on your Mac · watching live</string>
+    <string name="codex_active_writer_still_open">Still open in Codex on your Mac. You can send follow-up messages to its queue below.</string>
+    <string name="codex_take_over">Take over</string>
+    <string name="codex_queue_placeholder">Queue a message to Codex on Mac…</string>
+    <string name="codex_queue_send">Queue message</string>
+    <string name="codex_queue_sent">Queued message to the live Codex thread on your Mac.</string>
+    <string name="codex_queue_failed">Could not queue message to Codex.</string>
     <string name="opening_chat">Opening…</string>
     <string name="read_only_hint">Read-only — turn on chat permission on your Mac</string>
     <string name="plan_feedback_hint">What should Claude change in the plan? (optional)</string>
@@ -429,4 +436,17 @@
     <string name="error_relay_preview_expired">Handoff preview expired. Tap Try again to refresh.</string>
     <string name="error_relay_same_provider">Choose a different target AI provider.</string>
     <string name="error_relay_dispatch_failed">Could not start the target AI agent. Try again.</string>
+    <string name="value_persistent">Persistent</string>
+    <string name="value_manual">Manual</string>
+    <string name="banner_details_show">Show details</string>
+    <string name="banner_details_hide">Hide details</string>
+    <string name="voice_mode_continuous">Continuous</string>
+    <string name="voice_lang_auto">Auto</string>
+    <string name="voice_lang_ko">한국어</string>
+    <string name="voice_lang_en">EN</string>
+    <string name="voice_lang_switch">Voice language</string>
+    <string name="voice_tap_done">Listening · tap Done when finished</string>
+    <string name="just_now">Just now</string>
+    <string name="composer_expand">Expand input</string>
+    <string name="composer_collapse">Collapse input</string>
 </resources>

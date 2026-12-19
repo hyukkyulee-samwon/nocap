@@ -1,7 +1,7 @@
 use super::*;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use std::task::Poll;
+use std::{task::Poll, time::SystemTime};
 use tokio::{
     sync::Semaphore,
     task::{AbortHandle, JoinSet},
@@ -10,6 +10,7 @@ use tokio::{
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const SLEEP_WALL_MIN_MONO: Duration = Duration::from_secs(10);
 const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
@@ -18,6 +19,23 @@ const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
 const MAX_COMMANDS: usize = 32;
 const CLOSE_AUTH_REVOKED: u16 = 4401;
+
+struct LastHeard {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl LastHeard {
+    fn now() -> Self { Self { monotonic: Instant::now(), wall: SystemTime::now() } }
+
+    fn expired(&self) -> bool {
+        // On macOS the monotonic clock can pause while the machine sleeps.
+        // Require a minimal monotonic window so a sudden forward NTP step while
+        // awake lets the next ping/pong succeed instead of dropping every socket.
+        let mono = self.monotonic.elapsed();
+        mono >= PONG_TIMEOUT || (mono >= SLEEP_WALL_MIN_MONO && self.wall.elapsed().is_ok_and(|age| age >= PONG_TIMEOUT))
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionStamp {
@@ -94,6 +112,17 @@ pub async fn serve_ws_with_watcher(
     device: Option<WsDevice>,
     watcher: Option<SessionWatcher>,
 ) {
+    serve_ws_with_shutdown(socket, manager, cook_order, device, watcher, None).await;
+}
+
+pub async fn serve_ws_with_shutdown(
+    socket: WebSocket,
+    manager: HarnessManager,
+    cook_order: impl Future<Output = Vec<CookOrderProjection>> + Send,
+    device: Option<WsDevice>,
+    watcher: Option<SessionWatcher>,
+    shutdown: Option<watch::Receiver<bool>>,
+) {
     let (device_id, mut revocations, scope) = match device {
         Some(d) => (Some(d.id), Some(d.revocations), Some(d.scope)),
         None => (None, None, None),
@@ -110,7 +139,7 @@ pub async fn serve_ws_with_watcher(
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<WsServerMsg>(8);
-    let heard = Mutex::new(Instant::now());
+    let heard = Mutex::new(LastHeard::now());
     let watch_generation = AtomicU64::new(0);
 
     let revoked = async {
@@ -177,7 +206,7 @@ pub async fn serve_ws_with_watcher(
                 frame = source.next() => match frame { Some(Ok(f)) => f, _ => break },
             };
             while tasks.try_join_next().is_some() {}
-            *lock(&heard) = Instant::now();
+            *lock(&heard) = LastHeard::now();
             let data = match frame {
                 Message::Text(d) => d,
                 Message::Close(_) => break,
@@ -271,7 +300,7 @@ pub async fn serve_ws_with_watcher(
             };
             let frame = match outgoing {
                 None => {
-                    if lock(&heard).elapsed() >= PONG_TIMEOUT { break; }
+                    if lock(&heard).expired() { break; }
                     Message::Ping(Default::default())
                 }
                 Some(Outgoing::Wire { thread_id, frame }) => {
@@ -310,16 +339,21 @@ pub async fn serve_ws_with_watcher(
         }
     };
 
-    let revoked = tokio::select! {
+    let stopped = async {
+        match shutdown {
+            Some(mut rx) => drop(rx.wait_for(|v| *v).await),
+            None => std::future::pending().await,
+        }
+    };
+    let close = tokio::select! {
         biased;
-        r = revoked => r,
-        _ = read => false,
-        _ = write => false,
+        r = revoked => r.then_some(CloseFrame { code: CLOSE_AUTH_REVOKED, reason: "auth_revoked".into() }),
+        () = stopped => Some(CloseFrame { code: axum::extract::ws::close_code::AWAY, reason: "gateway_shutdown".into() }),
+        _ = read => None,
+        _ = write => None,
     };
     let _ = timeout(Duration::from_millis(200), async {
-        if revoked {
-            let _ = sink.send(Message::Close(Some(CloseFrame { code: CLOSE_AUTH_REVOKED, reason: "auth_revoked".into() }))).await;
-        }
+        if let Some(frame) = close { let _ = sink.send(Message::Close(Some(frame))).await; }
         let _ = sink.close().await;
     })
     .await;
@@ -489,6 +523,44 @@ mod mobile_alert_tests {
             }
         }
         fn local_addr(&self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn heartbeat_counts_mac_sleep_and_handles_backward_clock_changes() {
+        let mut heard = LastHeard::now();
+        assert!(!heard.expired());
+        // Sudden forward NTP clock jump while awake (mono < 10s) must not drop healthy sockets.
+        heard.wall -= PONG_TIMEOUT;
+        assert!(!heard.expired());
+        // Once monotonic age crosses SLEEP_WALL_MIN_MONO, wall-clock sleep timeout expires promptly.
+        heard.monotonic -= SLEEP_WALL_MIN_MONO;
+        assert!(heard.expired());
+        heard.wall = SystemTime::now() + PONG_TIMEOUT;
+        assert!(!heard.expired());
+        heard.monotonic -= PONG_TIMEOUT;
+        assert!(heard.expired());
+    }
+
+    #[tokio::test]
+    async fn gateway_shutdown_sends_going_away_before_eof() {
+        use tokio_tungstenite::tungstenite::{Message as Frame, protocol::frame::coding::CloseCode};
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
+        let (shutdown, rx) = watch::channel(false);
+        let app = Router::new().route("/ws/chat", get(move |upgrade: WebSocketUpgrade| {
+            let (manager, rx) = (manager.clone(), rx.clone());
+            async move {
+                upgrade.on_upgrade(move |ws| serve_ws_with_shutdown(ws, manager, std::future::ready(vec![]), None, None, Some(rx)))
+            }
+        }));
+        let (client, server) = tokio::io::duplex(8192);
+        let serving = tokio::spawn(async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() });
+        let (mut socket, _) = tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client).await.unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(Frame::Text(_)))));
+        shutdown.send_replace(true);
+        let frame = timeout(Duration::from_secs(1), socket.next()).await.unwrap().unwrap().unwrap();
+        assert!(matches!(frame, Frame::Close(Some(f)) if f.code == CloseCode::Away));
+        serving.abort();
     }
 
     #[tokio::test]

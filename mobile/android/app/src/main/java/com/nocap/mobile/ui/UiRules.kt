@@ -72,17 +72,38 @@ internal object SettingsRules {
     private fun claudeFamily(id: String) = claudeAliases.find { id == it || id.startsWith("claude-$it-") }
 
     /**
+     * True when the Mac gives [alias] no versioned name of its own ("sonnet",
+     * "Sonnet"), so it can only be matched to a full id by family.
+     */
+    private fun isBareAlias(alias: String, advertised: Map<String, String>): Boolean =
+        advertised[alias]?.none { it.isDigit() } ?: true
+
+    /**
      * Collapses a Claude alias and the one full id it stands for into a single
      * entry. The alias stays, as in Claude Code's own picker, unless [selected]
-     * is the full id. A family with several full ids is left alone, since the
-     * alias cannot be matched to one of them.
+     * is the full id.
+     *
+     * When the Mac names the alias with a version ("Sonnet 5.5"), only a full id
+     * with that same name is its twin, so an older version in the same family
+     * ("claude-sonnet-5", "Sonnet 5") keeps its own row. A bare alias is matched
+     * by family, and a family with several full ids is then left alone, since
+     * the alias cannot be matched to one of them.
      */
-    fun dedupeModels(ids: List<String>, selected: String? = null): List<String> {
+    fun dedupeModels(
+        ids: List<String>, selected: String? = null, advertised: Map<String, String> = emptyMap(),
+    ): List<String> {
         val unique = ids.distinct()
         val dropped = HashSet<String>()
         for (alias in claudeAliases) {
+            if (alias !in unique) continue
             val full = unique.filter { it != alias && claudeFamily(it) == alias }
-            if (alias in unique && full.size == 1) dropped += if (selected == full[0]) alias else full[0]
+            val twin = if (advertised.isEmpty() || isBareAlias(alias, advertised)) {
+                full.singleOrNull()
+            } else {
+                val name = modelName(alias, advertised)
+                full.filter { modelName(it, advertised).equals(name, ignoreCase = true) }.singleOrNull()
+            } ?: continue
+            dropped += if (selected == twin) alias else twin
         }
         return unique.filterNot { it in dropped }
     }

@@ -17,6 +17,7 @@ import com.nocap.mobile.ui.resolveMacActivity
 import com.nocap.mobile.ui.resolveMacLiveness
 import com.nocap.mobile.ui.withMacHistory
 import com.nocap.mobile.ui.NetworkRecovery
+import com.nocap.mobile.ui.isCodexActiveWriterError
 import com.nocap.mobile.ui.networkRecovery
 import com.nocap.mobile.ui.ThreadLink
 import com.nocap.mobile.ui.WorkspaceRules
@@ -164,12 +165,22 @@ class CoreModelsTest {
     }
 
     @Test fun networkChangeRestartsStoppedConnectionsAndWakesRunningOnes() {
-        for (status in listOf("error", "disconnected", "repair_required")) {
+        for (status in listOf("error", "disconnected")) {
             assertEquals(status, NetworkRecovery.Restart, networkRecovery(status, manualDisconnect = false))
         }
         for (status in listOf("connecting", "reconnecting", "connected")) {
             assertEquals(status, NetworkRecovery.Wake, networkRecovery(status, manualDisconnect = false))
         }
+    }
+
+    @Test fun automaticRecoveryKeepsRepairVisibleUntilThereIsANewRoute() {
+        repeat(3) {
+            assertEquals(NetworkRecovery.Ignore, networkRecovery("repair_required", manualDisconnect = false))
+        }
+        assertEquals(NetworkRecovery.Restart,
+            networkRecovery("repair_required", manualDisconnect = false, hasUntestedAlternates = true))
+        assertEquals(NetworkRecovery.Ignore,
+            networkRecovery("repair_required", manualDisconnect = true, hasUntestedAlternates = true))
     }
 
     @Test fun networkChangeRespectsManualDisconnectAndTerminalStates() {
@@ -188,6 +199,40 @@ class CoreModelsTest {
         assertEquals("a+b", invite.code)
         val ip = PairingUriParser.parse("nocap://pair?code=test&v=1&endpoint=http://100.127.255.255:4748")
         assertEquals("http://100.127.255.255:4748", ip.endpoint)
+        assertTrue(ip.alternateEndpoints.isEmpty())
+    }
+
+    @Test fun parsesAlternateUrlsOnceInPriorityOrder() {
+        val prefix = "nocap://pair?v=1&endpoint=https://mac.example/&code=fixture&alt="
+        val invite = PairingUriParser.parse(prefix +
+            "%20,http%3A%2F%2F100.64.0.1%3A4748%2F%2Chttps://mac.example,,https://backup.example/a%2520b/,http://100.64.0.1:4748")
+        assertEquals(listOf("http://100.64.0.1:4748", "https://backup.example/a%20b"), invite.alternateEndpoints)
+        assertTrue(PairingUriParser.parse(prefix + ",%20,").alternateEndpoints.isEmpty())
+    }
+
+    @Test fun rejectsInvalidAlternatesAndDuplicateParametersEvenIfEncoded() {
+        val prefix = "nocap://pair?v=1&endpoint=https://mac.example&code=fixture&alt="
+        for (bad in listOf("http://public.example", "ftp://mac.example", "https://user@host", "https://host%3Fx=1",
+                "https://host%0Ahttps://other.example", "malformed")) {
+            val invite = PairingUriParser.parse(prefix + "https://valid.example,$bad")
+            assertEquals(listOf("https://valid.example"), invite.alternateEndpoints)
+        }
+        for (key in listOf("alt", "%61lt")) {
+            val failure = assertThrows(PairingFormatException::class.java) {
+                PairingUriParser.parse(prefix + "&$key=https://other.example")
+            }
+            assertEquals(PairingProblem.DuplicateParameter, failure.problem)
+        }
+    }
+
+    @Test fun tailscaleHintUsesOnlyTailnetHostsAndSharedAddressSpace() {
+        for (endpoint in listOf("https://Mac.TS.NET:4748/path", "http://100.64.0.1", "https://100.127.255.255")) {
+            assertTrue(endpoint, PairingUriParser.isTailscaleEndpoint(endpoint))
+        }
+        for (endpoint in listOf("https://mac.ts.net.example", "https://example/mac.ts.net", "https://100.63.255.255",
+                "https://100.128.0.0", "http://127.0.0.1", "http://10.0.2.2", "not a URL")) {
+            assertFalse(endpoint, PairingUriParser.isTailscaleEndpoint(endpoint))
+        }
     }
 
     @Test fun rejectsAmbiguousIncompleteAndMalformedInvites() {
@@ -512,9 +557,57 @@ class CoreModelsTest {
         assertNull(TokenRules.contextPercent(15_400uL, 0uL))
     }
 
+    @Test fun pairingCandidatesAreValidUniqueAndPrimaryFirst() {
+        val record = PairingRecord(" https://mac.example/ ", "fixture", "synthetic", endpoints = listOf(
+            "http://100.64.0.2:4748/", "https://mac.example", "  ", "http://public.example", "bad",
+            "https://host\nhttps://other.example", "http://100.64.0.2:4748", " https://backup.example/ ",
+        ))
+        assertEquals(listOf("https://mac.example", "http://100.64.0.2:4748", "https://backup.example"), record.allEndpoints())
+        assertFalse(record.toString().contains("fixture"))
+    }
+
+    @Test fun tailnetBootstrapPromotesLiveEndpointAndPersistsNewRoutesWithoutChangingPairing() {
+        val tailnet = "http://100.64.0.2:4748"
+        val tunnel = "https://new.trycloudflare.com"
+        val original = PairingRecord("https://mac.example", "fixture", "synthetic", allowWrite = true,
+            endpoints = listOf(tailnet, "https://backup.example"))
+        val state = WireJson.decodeFromString<MobileUiState>(
+            """{"endpoint":"$tailnet","advertised_endpoints":["$tunnel/","http://public.example","$tailnet","$tunnel"]}""")
+        val merged = original.withEndpoints(state.endpoint, state.advertisedEndpoints)
+        assertEquals(tailnet, merged.endpoint)
+        assertEquals(listOf(tunnel, original.endpoint, "https://backup.example"), merged.endpoints)
+        assertEquals(merged, merged.withEndpoints(state.endpoint, state.advertisedEndpoints))
+        assertEquals(merged, merged.withEndpoints(null, emptyList()))
+        assertEquals(merged, merged.withEndpoints("invalid", listOf("http://public.example")))
+        assertEquals(original.endpoint, merged.pairedEndpoint)
+        assertTrue(merged.allowWrite)
+        assertTrue(original.samePairing(merged))
+        assertFalse(original.samePairing(merged.copy(bearerToken = "replacement")))
+        assertEquals(merged, WireJson.decodeFromString<PairingRecord>(WireJson.encodeToString(merged)))
+        assertEquals(tunnel, merged.withEndpoints(tunnel, emptyList()).endpoint)
+        assertTrue(WireJson.decodeFromString<MobileUiState>("{}").advertisedEndpoints.isEmpty())
+    }
+
+    @Test fun rotatedQuickTunnelsDoNotAccumulateOrRemoveStableFallbacks() {
+        val old = "https://old.trycloudflare.com"
+        val current = "https://current.trycloudflare.com"
+        val tailnet = "http://100.100.1.2:4748"
+        val stable = "https://mac.example"
+        val initial = PairingRecord(old, "fixture", "synthetic", endpoints = listOf(tailnet, stable))
+        val active = initial.withEndpoints(tailnet, emptyList())
+        assertEquals(listOf(tailnet, old, stable), active.allEndpoints())
+        val rotated = active.withEndpoints(null, listOf(current, tailnet))
+        assertEquals(listOf(tailnet, current, stable), rotated.allEndpoints())
+        assertEquals(old, rotated.pairedEndpoint)
+        assertEquals(rotated, rotated.withEndpoints(tailnet, listOf(current)))
+    }
+
     @Test fun pairingRecordPreservesIndependentGrantsAndReadsLegacyRecordsAsReadOnly() {
         val legacy = WireJson.decodeFromString<PairingRecord>(
             """{"endpoint":"https://mac.example","deviceId":"test","bearerToken":"fixture"}""")
+        assertTrue(legacy.endpoints.isEmpty())
+        assertEquals(listOf(legacy.endpoint), legacy.allEndpoints())
+        assertEquals(legacy.endpoint, legacy.pairedEndpoint)
         assertFalse(legacy.allowWrite)
         assertFalse(legacy.allowApprovals)
         for (write in listOf(false, true)) for (approvals in listOf(false, true)) {
@@ -873,12 +966,15 @@ class CoreModelsTest {
         for (dark in listOf(false, true)) {
             val themed = skins.filter { it.dark == dark }
             assertEquals(3, themed.size)
-            for (shared in listOf<(com.nocap.mobile.ui.ProviderChatSkin) -> Any?>({ it.canvas }, { it.topBar }, { it.card }, { it.userBubble },
+            for (shared in listOf<(com.nocap.mobile.ui.ProviderChatSkin) -> Any?>({ it.canvas }, { it.card },
                 { it.composer }, { it.composerBorder }, { it.divider }, { it.ink }, { it.userShape }, { it.composerShape }, { it.sendShape },
                 { it.titleFont }, { it.latinFont }, { it.userAlignEnd }, { it.userPrompt })) {
                 assertEquals(1, themed.map(shared).distinct().size)
             }
-            // The provider shows only in its micro-accent and its step rows.
+            // Each provider wears its own subtle top bar, user bubble and micro-accent on the shared canvas.
+            assertEquals(3, themed.map { it.topBar }.distinct().size)
+            assertEquals(3, themed.map { it.userBubble }.distinct().size)
+            assertTrue(themed.all { it.userBubbleBorder != null })
             assertEquals(3, themed.map { it.accent }.distinct().size)
             assertEquals(3, themed.map { it.stepStyle }.distinct().size)
         }
@@ -905,11 +1001,12 @@ class CoreModelsTest {
         val codexDark = providerChatSkin(Provider.Codex, true)
         assertEquals(Color(0xFFE7E6DF), codex.canvas)
         assertEquals(Color(0xFF121211), codexDark.canvas)
-        assertNull(codex.userBubbleBorder)
+        assertNotNull(codex.userBubbleBorder)
+        assertNotNull(codexDark.userBubbleBorder)
         assertTrue(codex.userAlignEnd)
         assertFalse(codex.userPrompt)
         assertEquals(RoundedCornerShape(18.dp), codex.userShape)
-        assertEquals(RoundedCornerShape(20.dp), codex.composerShape)
+        assertEquals(RoundedCornerShape(18.dp), codex.composerShape)
         assertEquals(CircleShape, codex.sendShape)
         assertEquals(FontFamily.SansSerif, codex.titleFont)
         assertNull(codex.latinFont)
@@ -1284,6 +1381,30 @@ class CoreModelsTest {
         assertEquals(listOf("claude-opus-5-5", "sonnet"), SettingsRules.dedupeModels(listOf("claude-opus-5-5", "sonnet")))
         assertEquals(listOf("opus", "claude-opus-5-5", "claude-opus-4-8"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5", "claude-opus-4-8")))
         assertEquals(listOf("gpt-5", "gpt-5-codex"), SettingsRules.dedupeModels(listOf("gpt-5", "gpt-5-codex", "gpt-5")))
+
+        // A live catalog names each alias with its version: only a full id with the same name is its twin.
+        val live = linkedMapOf(
+            "fable" to "Fable 5.2", "claude-fable-5-2" to "Fable 5.2", "claude-fable-5-1" to "Fable 5.1",
+            "opus" to "Opus 5.5", "claude-opus-5-5" to "Opus 5.5",
+            "sonnet" to "Sonnet 5.5", "claude-sonnet-5" to "Sonnet 5",
+            "haiku" to "Haiku 5.5", "claude-haiku-4-5-20251001" to "Haiku 4.5",
+        )
+        assertEquals(
+            listOf("fable", "claude-fable-5-1", "opus", "sonnet", "claude-sonnet-5", "haiku", "claude-haiku-4-5-20251001"),
+            SettingsRules.dedupeModels(live.keys.toList(), advertised = live),
+        )
+        // Older versions are kept even when the alias is the only other row in its family.
+        assertEquals(
+            listOf("sonnet", "claude-sonnet-5", "haiku", "claude-haiku-4-5-20251001"),
+            SettingsRules.dedupeModels(listOf("sonnet", "claude-sonnet-5", "haiku", "claude-haiku-4-5-20251001"), null, live),
+        )
+        // Matching names still fold, case-insensitively, and the selected full id keeps its row.
+        assertEquals(listOf("opus"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5"), null, live))
+        assertEquals(listOf("claude-opus-5-5"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5"), "claude-opus-5-5", live))
+        assertEquals(listOf("opus"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5"), null, mapOf("opus" to "OPUS 5.5", "claude-opus-5-5" to "Opus 5.5")))
+        // A bare alias name falls back to matching by family.
+        assertEquals(listOf("sonnet"), SettingsRules.dedupeModels(listOf("sonnet", "claude-sonnet-5"), null, mapOf("sonnet" to "Sonnet", "claude-sonnet-5" to "Sonnet 5")))
+        assertEquals(listOf("opus"), SettingsRules.dedupeModels(listOf("opus", "claude-opus-5-5"), null, mapOf("opus" to "opus", "claude-opus-5-5" to "claude-opus-5-5")))
     }
 
     @Test fun rateLimitAndUnavailableReasonsResolveToStrings() {
@@ -1848,5 +1969,15 @@ class CoreModelsTest {
         assertEquals("git status", TranscriptRules.liveWorkSummary(history + command, null, external))
         assertEquals("Checking on the Mac", TranscriptRules.liveWorkSummary(history, "current", external))
         assertNull(TranscriptRules.liveWorkSummary(history, "current"))
+    }
+
+    @Test fun recognizesCodexActiveWriterConflicts() {
+        assertTrue(isCodexActiveWriterError("thread 01a274e4-ae0d-7a52-b895-e44970980f9f already has an active writer"))
+        assertTrue(isCodexActiveWriterError("thread 01a27 already has active writer"))
+        assertTrue(isCodexActiveWriterError("thread-store conflict: busy"))
+        assertTrue(isCodexActiveWriterError("CODEX_ACTIVE_WRITER: open in Desktop"))
+        assertFalse(isCodexActiveWriterError("thread_already_open"))
+        assertFalse(isCodexActiveWriterError("network timeout"))
+        assertFalse(isCodexActiveWriterError(null))
     }
 }

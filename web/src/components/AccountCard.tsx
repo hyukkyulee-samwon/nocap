@@ -595,8 +595,8 @@ export const AccountCard = memo(function AccountCard({
                         </span>
                         {br.canAutoRedeem && autoRedeemLeadMins != null && (
                           <ToneChip tone="ok" title={t(
-                              `만료 ${autoRedeemLeadMins}분 전(${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''})에도 미사용이고 해당 창 사용량이 1% 이상이면 자동 발동됩니다 (30분 전부터 Mac 유휴 절전 방지)`,
-                              `Auto-redeems ${autoRedeemLeadMins}m before expiry (${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''}) if covered usage ≥ 1% (Mac idle sleep prevented 30m prior)`,
+                              `만료 ${autoRedeemLeadMins}분 전(${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''})에도 미사용이고 해당 창 사용량이 1% 이상이면 자동 발동됩니다 (60분 전부터 Mac 유휴 절전 방지)`,
+                              `Auto-redeems ${autoRedeemLeadMins}m before expiry (${br.triggerIso ? formatShortDate(br.triggerIso, lang, true) : ''}) if covered usage ≥ 1% (Mac idle sleep prevented 60m prior)`,
                             )}
                           >
                             {t(`자동 -${autoRedeemLeadMins}분`, `Auto -${autoRedeemLeadMins}m`)}

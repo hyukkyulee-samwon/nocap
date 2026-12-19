@@ -37,6 +37,8 @@ internal fun valueLabel(value: String): String {
         "auto" -> R.string.value_auto
         "dontAsk" -> R.string.value_dont_ask
         "bypassPermissions" -> R.string.value_bypass
+        "persistent" -> R.string.value_persistent
+        "manual" -> R.string.value_manual
         else -> null
     }
     return if (id != null) stringResource(id) else SettingsRules.prettify(value)

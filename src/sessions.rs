@@ -2930,24 +2930,36 @@ struct CliRunCtx {
 }
 
 async fn queue_codex_prompt(ctx: &CliRunCtx, ok_hint: &str, err_prefix: &str) -> Result<SendSessionPromptResp, String> {
-    let qres = if !is_valid_session_id(&ctx.resume_id) {
-        Err("Invalid session ID".into())
-    } else {
-        match cli_command(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .args(["queue", &format!("--thread={}", ctx.resume_id), &format!("--message={}", ctx.prompt)]).output().await
-        {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                Err(if err.is_empty() { format!("codex queue exited with status {}", out.status) } else { err.lines().take(2).collect::<Vec<_>>().join(" ") })
-            }
-            Err(e) => Err(format!("codex queue spawn failed: {e}")),
-        }
-    };
+    let qres = run_codex_queue(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref(), &ctx.resume_id, &ctx.prompt).await;
     match qres {
         Ok(()) => { with_tracker(|g| g.last_error.remove(&ctx.key)); Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli_queued", Some(ok_hint.into()))) }
         Err(qe) => { let msg = format!("{err_prefix} ({qe})."); with_tracker(|g| g.last_error.insert(ctx.key.clone(), msg.clone())); Err(msg) }
     }
+}
+
+async fn run_codex_queue(bin: &Path, path_env: &str, cwd: Option<&str>, resume_id: &str, prompt: &str) -> Result<(), String> {
+    if !is_valid_session_id(resume_id) { return Err("Invalid session ID".into()); }
+    let mut cmd = cli_command(bin, path_env, cwd);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+        .args(["queue", &format!("--thread={resume_id}"), &format!("--message={prompt}")]);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if err.is_empty() { format!("codex queue exited with status {}", out.status) } else { err.lines().take(2).collect::<Vec<_>>().join(" ") })
+        }
+        Ok(Err(e)) => Err(format!("codex queue spawn failed: {e}")),
+        Err(_) => Err("codex queue timed out".into()),
+    }
+}
+
+/// Queues a follow-up prompt directly into an active Codex Desktop/CLI thread without taking its writer lock.
+pub async fn queue_codex_prompt_for_session(resume_id: &str, cwd: Option<&str>, prompt: &str) -> Result<String, String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() { return Err("empty_prompt".into()); }
+    let bin = find_cli_binary("codex").ok_or_else(|| "codex CLI is not installed on this Mac".to_owned())?;
+    run_codex_queue(&bin, &enriched_path(), cwd.filter(|c| Path::new(c).is_dir()), resume_id.trim(), trimmed).await?;
+    Ok("queued".into())
 }
 
 async fn finish_cli_run(ctx: &CliRunCtx, wait_res: io::Result<std::process::ExitStatus>, stderr_handle: Option<tokio::task::JoinHandle<String>>) -> Result<SendSessionPromptResp, String> {

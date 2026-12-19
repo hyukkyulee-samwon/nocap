@@ -181,8 +181,18 @@ async fn send_responses_ping(client: &Client, token: &str, aid: &str, timeout_se
 }
 
 pub async fn consume_reset_credit(client: &Client, account: &mut AccountRecord, credit_id: &str) -> Result<String, String> {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    consume_reset_credit_with_request_id(client, account, credit_id, &request_id).await
+}
+
+pub async fn consume_reset_credit_with_request_id(
+    client: &Client,
+    account: &mut AccountRecord,
+    credit_id: &str,
+    redeem_request_id: &str,
+) -> Result<String, String> {
     let (token, aid, self_refresh) = prepare_creds(client, account, true).await?;
-    let body = json!({ "redeem_request_id": uuid::Uuid::new_v4().to_string(), "credit_id": credit_id });
+    let body = json!({ "redeem_request_id": redeem_request_id, "credit_id": credit_id });
     let send = async |t: &str, a: &str| {
         codex_req(client, reqwest::Method::POST, RESET_CREDITS_CONSUME_URL, t, a)
             .header("OpenAI-Beta", "codex-1").json(&body).timeout(Duration::from_secs(15))

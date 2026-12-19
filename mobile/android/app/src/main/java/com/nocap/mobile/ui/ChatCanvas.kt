@@ -168,7 +168,7 @@ internal fun ChatCanvas(
             if (lastSent != null) following = true
         }
     }
-    // A key of the follow below, so a viewport shrunk by the keyboard scrolls back to the newest lines.
+    // A key of the follow below, so a viewport shrunk by the keyboard (or a collapsing banner) scrolls back to the newest lines.
     val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
     LaunchedEffect(rows.size, rows.lastOrNull(), liveSummary, isWorking, following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
@@ -427,10 +427,11 @@ private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Bool
 @Composable
 private fun UserMessage(text: String, skin: ProviderChatSkin) {
     Box(Modifier.fillMaxWidth(), contentAlignment = if (skin.userAlignEnd) Alignment.CenterEnd else Alignment.CenterStart) {
-        Surface(Modifier.padding(start = if (skin.userAlignEnd) 40.dp else 0.dp, end = if (skin.userAlignEnd) 0.dp else 20.dp)
+        // A fixed inset on the far side keeps the reader's turns visibly their own on a narrow phone.
+        Surface(Modifier.padding(start = if (skin.userAlignEnd) 48.dp else 0.dp, end = if (skin.userAlignEnd) 0.dp else 48.dp)
             .widthIn(max = skin.userMaxWidth), shape = skin.userShape, color = skin.userBubble, contentColor = skin.userInk,
             border = skin.userBubbleBorder?.let { BorderStroke(1.dp, it) }) {
-            Row(Modifier.padding(horizontal = if (skin.userPrompt) 13.dp else 16.dp, vertical = 10.dp),
+            Row(Modifier.padding(start = if (skin.userPrompt) 13.dp else 15.dp, end = 15.dp, top = 10.dp, bottom = 11.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 // Sits on the first line of text, however many lines follow.
                 if (skin.userPrompt) PromptChevron(skin.accent, Modifier.padding(top = 5.dp))

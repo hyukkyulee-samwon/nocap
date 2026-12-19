@@ -509,6 +509,10 @@ pub struct AutoRedeemStatusSummary {
     pub next_expires_at: Option<DateTime<Utc>>, pub next_trigger_at: Option<DateTime<Utc>>,
     pub next_usable_now: bool, pub next_has_usage: bool, pub next_skip_reason: Option<String>,
     pub last_attempt_at: Option<DateTime<Utc>>, pub last_attempt_outcome: Option<String>, pub last_attempt_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_credit_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_attempt_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

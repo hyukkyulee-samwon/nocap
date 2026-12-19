@@ -49,6 +49,7 @@ const LABELS: Record<string, [string, string]> = {
   'on-request': ['On request', '요청 시'], untrusted: ['Untrusted', '신뢰하지 않음'], never: ['Never', '승인 요청 안 함'],
   default: ['Ask', '확인 후 실행'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동 실행'],
   dontAsk: ["Don't Ask", '묻지 않기'], bypassPermissions: ['Bypass', '권한 검사 생략'],
+  persistent: ['Persistent', '지속'], manual: ['Manual', '수동'],
 };
 const AGY_LABELS: Record<string, [string, string]> = { default: ['Ask', '확인 후 실행'], plan: ['Plan', '계획 모드'], 'accept-edits': ['Accept Edits', '자동 편집'], auto: ['Auto', '자동 실행'] };
 const LISTS = {
@@ -60,7 +61,10 @@ const LISTS = {
 const EFFORT_IN_ID = /-(?:low|medium|high|xhigh)$/;
 const CLAUDE_MODELS = new Map([['claude-fable-5-2', 'Fable 5.2'], ['claude-opus-5-5', 'Opus 5.5'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']]);
 const CLAUDE_ALIASES = new Map([['fable', 'claude-fable-5-2'], ['opus', 'claude-opus-5-5']]);
-const canonicalModel = (provider: ProviderKind, id: string) => (provider === 'claude' && CLAUDE_ALIASES.get(id)) || id;
+// Frozen alias → versioned-ID rewrites only apply when the Mac has not advertised a live catalog that
+// already lists the alias itself (so `opus` stays `opus` and tracks whatever Opus the CLI now resolves).
+const canonicalModel = (provider: ProviderKind, id: string, live?: readonly ModelOption[]) =>
+  (provider === 'claude' && !live?.some(m => m.id === id) && CLAUDE_ALIASES.get(id)) || id;
 function claudeModelName(id: string, advertised: string) {
   if (advertised && advertised !== id) return advertised;
   const known = CLAUDE_MODELS.get(id); if (known) return known;
@@ -94,9 +98,9 @@ export function defaultSettingsFor(provider: ProviderKind, raw?: string | null, 
   const base: ProviderSettings = { ...BASE_AUTO[provider] }, name = raw?.trim().toLowerCase();
   if (!name) return base;
   const adv = cap?.models.find(m => m.id.toLowerCase() === name || m.display_name.toLowerCase() === name);
-  if (adv) return { ...base, model: canonicalModel(provider, adv.id) };
-  if (provider === 'claude') for (const [id, lbl] of CLAUDE_MODELS) if (lbl.toLowerCase() === name) return { ...base, model: id };
-  return MODEL_PATTERNS[provider].test(name) ? { ...base, model: canonicalModel(provider, name) } : base;
+  if (adv) return { ...base, model: canonicalModel(provider, adv.id, cap?.models) };
+  if (provider === 'claude' && !cap?.models.length) for (const [id, lbl] of CLAUDE_MODELS) if (lbl.toLowerCase() === name) return { ...base, model: id };
+  return MODEL_PATTERNS[provider].test(name) ? { ...base, model: canonicalModel(provider, name, cap?.models) } : base;
 }
 
 type Choice = { id: string; label: string };
@@ -154,20 +158,26 @@ export default memo(function ProviderControlsBar({
   const t = (k: string, e: string) => (ko ? k : e), suggestionsId = useId(), provider = settings.provider, agy = provider === 'antigravity';
   const apiMode = Boolean(settings.api_credit_account_id), nativeApi = apiMode && provider !== 'claude';
   const cliModels = cap?.models ?? EMPTY_MODELS, models = nativeApi ? EMPTY_MODELS : cliModels;
-  const canonical = (id: string) => canonicalModel(provider, id);
+  const canonical = (id: string) => canonicalModel(provider, id, cliModels);
   const label = (id: string, fb = id) => ((agy && AGY_LABELS[id]) || LABELS[id])?.[ko ? 1 : 0] ?? fb;
   const model = settings.model ? canonical(settings.model) : undefined, reportedModel = runningModel?.trim() || undefined;
   const runningId = defaultSettingsFor(provider, reportedModel, cap).model ?? reportedModel;
-  const advertised = (id?: string, cat = models) => (id ? cat.find(m => m.id === id) ?? cat.find(m => canonical(m.id) === id) : undefined);
+  const advertised = (id?: string, cat = models) => {
+    if (!id) return undefined;
+    const hit = cat.find(m => m.id === id) ?? cat.find(m => canonical(m.id) === id);
+    if (hit || provider !== 'claude') return hit;
+    // A running thread reports the resolved ID (claude-opus-5-5) while the live catalog lists the alias (opus).
+    const name = claudeModelName(id, '');
+    return name === id ? undefined : cat.find(m => claudeModelName(m.id, m.display_name) === name);
+  };
   const defaultModel = models.find(m => m.is_default), effectiveModel = model ?? runningId, selected = effectiveModel ? advertised(effectiveModel) : defaultModel;
   const { modelsById, modelChoices } = useMemo(() => {
-    const map = new Map<string, string>(provider === 'claude' ? CLAUDE_MODELS : undefined);
-    for (const m of models) {
-      if (provider !== 'claude') map.set(m.id, m.display_name);
-      else if (canonicalModel(provider, m.id) === m.id) map.set(m.id, claudeModelName(m.id, m.display_name));
-    }
+    // Claude: a live catalog from the Mac is authoritative (new models show their advertised names);
+    // the frozen CLAUDE_MODELS list is only an offline fallback.
+    const map = new Map<string, string>(provider === 'claude' && !models.length ? CLAUDE_MODELS : undefined);
+    for (const m of models) map.set(m.id, provider === 'claude' ? claudeModelName(m.id, m.display_name) : m.display_name);
     if (agy && !nativeApi && !privacy && !models.length) for (const id of observedModels) map.set(id, id);
-    if (apiMode) for (const id of [...CREDIT_MODELS[provider], ...apiModelChoices].map(x => canonicalModel(provider, x))) if (!map.has(id)) map.set(id, id);
+    if (apiMode) for (const id of [...CREDIT_MODELS[provider], ...apiModelChoices].map(x => canonicalModel(provider, x, models))) if (!map.has(id)) map.set(id, id);
     return { modelsById: map, modelChoices: Array.from(map, ([id, lbl]) => ({ id, label: lbl })) };
   }, [provider, models, agy, nativeApi, privacy, observedModels, apiMode, apiModelChoices]);
   const effortsFor = (opt?: ModelOption, id = opt?.id, useNative = nativeApi) => {
@@ -209,7 +219,10 @@ export default memo(function ProviderControlsBar({
     onChange(next);
   }
   const unavailable = t('사용 불가', 'Unavailable'), hiddenModel = t('모델 숨김', 'Model hidden'), resolved = (s: string) => s + t(' (기본)', ' (default)');
-  const runningLabel = runningId && (!nativeApi || modelsById.has(runningId)) ? modelsById.get(runningId) ?? (privacy ? hiddenModel : reportedModel) : undefined;
+  const runningOpt = runningId ? advertised(runningId) : undefined;
+  const runningLabel = runningId && (!nativeApi || modelsById.has(runningId))
+    ? modelsById.get(runningId) ?? (runningOpt && modelsById.get(runningOpt.id)) ?? (privacy ? hiddenModel : provider === 'claude' ? claudeModelName(runningId, '') : reportedModel)
+    : undefined;
   const modelFallback = runningLabel ?? (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model');
   const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : 'auto';
   const glyph = (icon: LucideIcon) => (agy ? icon : undefined);
@@ -241,7 +254,7 @@ export default memo(function ProviderControlsBar({
             onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
           {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
         </label>
-      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} choices={modelChoices} onChange={changeModel}/>}
+      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model ? (advertised(model)?.id ?? model) : undefined} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} choices={modelChoices} onChange={changeModel}/>}
     </fieldset>
     {renderSecondary ? renderSecondary(secondary) : secondary}
   </div>;

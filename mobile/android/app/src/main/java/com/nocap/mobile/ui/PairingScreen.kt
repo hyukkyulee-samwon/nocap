@@ -62,7 +62,7 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
 
     fun pair(invite: PairingInvite) {
         error = null
-        if (session.paired) replacing = invite else studio.pairAndConnect(invite.endpoint, invite.code, device)
+        if (session.paired) replacing = invite else studio.pairAndConnect(invite, device)
     }
 
     fun applyPairingLink(value: String) {
@@ -210,7 +210,7 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
             confirmButton = {
                 InstrumentKey(primary = true, onClick = {
                     replacing = null
-                    studio.pairAndConnect(invite.endpoint, invite.code, device)
+                    studio.pairAndConnect(invite, device)
                 }) { Text(stringResource(R.string.replace_pairing_action)) }
             },
             dismissButton = { TextButton(onClick = { replacing = null }) { Text(stringResource(R.string.cancel)) } })
