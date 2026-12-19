@@ -604,6 +604,12 @@ fn is_auto_redeem_pre_alert_title(title: &str) -> bool {
             || title.contains("뒤 만료"))
 }
 
+fn auto_redeem_account_label(body: &str) -> Option<&str> {
+    body.split_once(" — ")
+        .map(|(label, _)| label.trim())
+        .filter(|label| !label.is_empty())
+}
+
 fn enqueue_notification_with_target(
     title: &str,
     body: &str,
@@ -627,9 +633,15 @@ fn enqueue_notification_with_target(
             }
             if is_auto_redeem_outcome_title(title) {
                 let provider_tag = title.rsplit(" · ").next().unwrap_or("").trim();
+                let account_label = auto_redeem_account_label(body);
                 q.items.retain(|item| {
-                    !(is_auto_redeem_pre_alert_title(&item.title)
-                        && (provider_tag.is_empty() || item.title.contains(provider_tag)))
+                    let same_provider = provider_tag.is_empty() || item.title.contains(provider_tag);
+                    let same_account = match (account_label, auto_redeem_account_label(&item.body)) {
+                        (Some(out_acc), Some(item_acc)) => out_acc == item_acc,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    !(is_auto_redeem_pre_alert_title(&item.title) && same_provider && same_account)
                 });
             }
             if q.items.len() >= QUEUE_LIMIT {
@@ -1545,20 +1557,70 @@ mod tests {
         let d2 = build_dashboard(&st, NewsSnapshot::default(), "ko");
         assert!(n24.evaluate_at(&d2, &s, boundary - Duration::hours(9)).is_empty());
 
-        // 6) auto_redeem_event delivers to MobileAlertBus AND purges superseded pre-alerts + survives 20-item queue eviction
+        // 6) auto_redeem_event delivers to MobileAlertBus, purges ONLY matching-account/provider pre-alerts, and survives 20-item queue eviction
         let n_ev = Notifier::new();
         let _ = drain_pending_notifications();
-        enqueue_notification("⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!", "pre-alert", "open_dashboard");
-        n_ev.auto_redeem_event(ProviderKind::Codex, "✅ 리셋권 자동 사용 완료 · OpenAI Codex", "owner@example.com — 적용 완료");
+        enqueue_notification(
+            "⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!",
+            "owner@example.com — Codex Banked Reset #1 · 자동 적용 준비 완료",
+            "open_dashboard",
+        );
+        enqueue_notification(
+            "⏳ OpenAI Codex · 리셋권 15분 뒤 자동 사용",
+            "second@example.com — Codex Banked Reset #2 · 자동 적용 준비 완료",
+            "open_dashboard",
+        );
+        enqueue_notification(
+            "🚨 OpenAI Codex · 리셋권 1분 뒤 만료!",
+            "second@example.com — Manual Reset · 15:00에 소멸됩니다.",
+            "open_dashboard",
+        );
+        enqueue_notification(
+            "⏳ Claude · 리셋권 5분 뒤 자동 사용!",
+            "owner@example.com — Claude Reset #1 · 자동 적용 준비 완료",
+            "open_dashboard",
+        );
+        n_ev.auto_redeem_event(
+            ProviderKind::Codex,
+            "✅ 리셋권 자동 사용 완료 · OpenAI Codex",
+            "owner@example.com — Codex Banked Reset #1 만료 약 3분 전 자동 적용 완료!",
+        );
+        let after_outcome = drain_pending_notifications();
+        assert!(
+            !after_outcome.iter().any(|p| p.title.contains("OpenAI Codex") && p.title.contains("5분 뒤 자동 사용") && p.body.starts_with("owner@example.com — ")),
+            "matching account+provider pre-alert must be purged"
+        );
+        assert!(
+            after_outcome.iter().any(|p| p.title.contains("15분 뒤 자동 사용") && p.body.starts_with("second@example.com — ")),
+            "sibling same-provider account pre-alert must NOT be purged"
+        );
+        assert!(
+            after_outcome.iter().any(|p| p.title.contains("1분 뒤 만료!") && p.body.starts_with("second@example.com — ")),
+            "sibling same-provider account manual expiry pre-alert must NOT be purged"
+        );
+        assert!(
+            after_outcome.iter().any(|p| p.title.contains("Claude · 리셋권 5분 뒤 자동 사용!") && p.body.starts_with("owner@example.com — ")),
+            "different-provider pre-alert with same account label must NOT be purged"
+        );
+        assert!(
+            after_outcome.iter().any(|p| p.title.contains("자동 사용 완료 · OpenAI Codex")),
+            "outcome alert must be enqueued"
+        );
+
+        n_ev.auto_redeem_event(
+            ProviderKind::Codex,
+            "⏭️ 리셋권 자동 사용 건너뜀 · OpenAI Codex",
+            "second@example.com — Codex Banked Reset #2 만료 직전 확인 결과 사용량 0%",
+        );
         for i in 0..25 {
             enqueue_notification(&format!("세션 완료 {i}"), &format!("body {i}"), "open_sessions");
         }
         let mob_ev = n_ev.mobile.recent_alerts(4);
-        assert_eq!(mob_ev.len(), 1);
-        assert!(mob_ev[0].title.contains("자동 사용 완료") && !mob_ev[0].body.contains("owner@example.com"));
+        assert_eq!(mob_ev.len(), 2);
+        assert!(mob_ev.iter().any(|a| a.title.contains("자동 사용 완료") && !a.body.contains("owner@example.com")));
+        assert!(mob_ev.iter().any(|a| a.title.contains("자동 사용 건너뜀") && !a.body.contains("second@example.com")));
         let queued = drain_pending_notifications();
-        assert!(queued.iter().any(|p| p.title.contains("자동 사용 완료")), "outcome must survive queue eviction");
-        assert!(!queued.iter().any(|p| p.title.contains("5분 뒤 자동 사용")), "superseded pre-alert must be purged");
+        assert!(queued.iter().any(|p| p.title.contains("자동 사용 건너뜀")), "outcome must survive queue eviction");
 
         // 7) coalesce_alerts prioritizes banked-reset alerts over general alerts
         let coalesced = coalesce_alerts(vec![
