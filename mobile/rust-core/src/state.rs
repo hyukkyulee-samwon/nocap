@@ -6,6 +6,7 @@ use chat_protocol::{
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use crate::client::{NormalizedEndpoints, normalize_endpoints};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -64,6 +65,7 @@ pub struct RemoteBootstrapDevice {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteBootstrap {
+    #[serde(default)] pub endpoints: Vec<String>,
     #[serde(default)] pub device: Option<RemoteBootstrapDevice>,
     #[serde(default, deserialize_with = "readable")] pub capabilities: Vec<ProviderCapabilities>,
     #[serde(default, deserialize_with = "readable")] pub cook_order: Vec<CookOrderProjection>,
@@ -79,6 +81,7 @@ pub struct MobileUiState {
     pub version: u64,
     pub connection: ConnectionStatus,
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub advertised_endpoints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub allow_write: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub allow_approvals: Option<bool>,
     pub epoch: Option<String>,
@@ -104,6 +107,7 @@ struct UiSnapshotView<'a> {
     version: u64,
     connection: &'a ConnectionStatus,
     endpoint: &'a Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub advertised_endpoints: &'a Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")] allow_write: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")] allow_approvals: Option<bool>,
     epoch: &'a Option<String>,
@@ -398,6 +402,11 @@ impl MobileStateStore {
     }
 
     pub fn set_connection(&self, status: ConnectionStatus) {
+        self.set_connection_details(status, None, None);
+    }
+
+    // Switching paths to the same Mac must preserve the selected thread and replay cursors.
+    pub(crate) fn set_connection_details(&self, status: ConnectionStatus, active: Option<&str>, error: Option<&str>) {
         let mut inner = self.lock();
         if status == ConnectionStatus::AuthRevoked && inner.ui.connection != status {
             let (endpoint, version) = (inner.ui.endpoint.take(), inner.ui.version + 1);
@@ -406,7 +415,15 @@ impl MobileStateStore {
             return;
         }
         let clear_perms = status != ConnectionStatus::Connected && (inner.ui.allow_write.is_some() || inner.ui.allow_approvals.is_some());
-        let changed = inner.ui.connection != status;
+        let mut changed = inner.ui.connection != status;
+        if let Some(endpoint) = active && inner.ui.endpoint.as_deref() != Some(endpoint) {
+            inner.ui.endpoint = Some(endpoint.into());
+            changed = true;
+        }
+        if let Some(error) = error && inner.ui.last_error.as_deref() != Some(error) {
+            inner.ui.last_error = Some(error.into());
+            changed = true;
+        }
         if clear_perms { (inner.ui.allow_write, inner.ui.allow_approvals) = (None, None); }
         if changed {
             match &status {
@@ -520,7 +537,17 @@ impl MobileStateStore {
     }
 
     pub fn apply_bootstrap(&self, bootstrap: RemoteBootstrap) -> bool {
+        self.apply_bootstrap_with_endpoints(bootstrap).0
+    }
+
+    pub(crate) fn apply_bootstrap_with_endpoints(&self, bootstrap: RemoteBootstrap) -> (bool, Vec<NormalizedEndpoints>) {
+        let endpoints = normalize_endpoints(bootstrap.endpoints.iter().map(String::as_str)).unwrap_or_default();
         let mut inner = self.lock();
+        let endpoints_changed = !bootstrap.endpoints.is_empty()
+            && !inner.ui.advertised_endpoints.iter().eq(endpoints.iter().map(|e| &e.http_base));
+        if endpoints_changed {
+            inner.ui.advertised_endpoints = endpoints.iter().map(|e| e.http_base.clone()).collect();
+        }
         let discovered = std::mem::take(&mut inner.discovered);
         inner.ensure_threads_sorted();
         let existing: HashMap<&str, usize> = inner.ui.threads.iter().enumerate().map(|(i, t)| (t.thread_id.as_str(), i)).collect();
@@ -548,7 +575,7 @@ impl MobileStateStore {
         let mut recent_sessions = bootstrap.recent_sessions;
         for row in &mut recent_sessions { inner.reconcile_recent(row); }
         let (tc, sc, cc) = (inner.ui.threads != threads, inner.ui.recent_sessions != recent_sessions, inner.ui.recent_cwds != bootstrap.recent_cwds);
-        if alerts_changed || !gone.is_empty() || tc || sc || cc || inner.ui.capabilities != bootstrap.capabilities
+        if endpoints_changed || alerts_changed || !gone.is_empty() || tc || sc || cc || inner.ui.capabilities != bootstrap.capabilities
             || inner.ui.cook_order != bootstrap.cook_order || inner.ui.allow_write != allow_write || inner.ui.allow_approvals != allow_approvals
         {
             (inner.ui.threads, inner.ui.pending_approvals_total, inner.threads_dirty) = (threads, pending_total, false);
@@ -557,9 +584,9 @@ impl MobileStateStore {
             (inner.ui.allow_write, inner.ui.allow_approvals) = (allow_write, allow_approvals);
             if tc || sc || cc || !gone.is_empty() { inner.cwds_dirty = true; }
             inner.bump();
-            return true;
+            return (true, endpoints);
         }
-        false
+        (false, endpoints)
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -667,7 +694,7 @@ impl MobileStateStore {
         }
         let ui = &inner.ui;
         let view = UiSnapshotView {
-            version: ui.version, connection: &ui.connection, endpoint: &ui.endpoint,
+            version: ui.version, connection: &ui.connection, endpoint: &ui.endpoint, advertised_endpoints: &ui.advertised_endpoints,
             allow_write: ui.allow_write, allow_approvals: ui.allow_approvals, epoch: &ui.epoch,
             capabilities: &ui.capabilities, cook_order: &ui.cook_order, threads: &ui.threads,
             recent_sessions: &ui.recent_sessions,
@@ -702,6 +729,33 @@ mod tests {
         let t: Vec<_> = threads.iter().map(|id| snapshot(id).thread).collect();
         serde_json::from_value(json!({"capabilities": [], "cook_order": [], "threads": t})).unwrap()
     }
+
+    #[test]
+    fn bootstrap_advertises_normalized_paths_without_switching_the_active_endpoint() {
+        let store = MobileStateStore::default();
+        store.begin_connection("http://100.65.1.2:4748".into());
+        assert!(bootstrap(&[]).endpoints.is_empty());
+        assert!(view(&store).get("advertised_endpoints").is_none());
+        let poll: RemoteBootstrap = serde_json::from_value(json!({"endpoints": [
+            " https://New.trycloudflare.com:443/ ", "http://outside.example", "",
+            "http://100.65.1.2:4748/", "https://new.trycloudflare.com", "https://host.invalid/?secret"
+        ]})).unwrap();
+        let expected = json!(["https://new.trycloudflare.com", "http://100.65.1.2:4748"]);
+        assert!(store.apply_bootstrap(poll.clone()));
+        assert_eq!(view(&store)["advertised_endpoints"], expected);
+        assert_eq!(serde_json::to_value(&store.lock().ui).unwrap()["advertised_endpoints"], expected);
+        assert_eq!(view(&store)["endpoint"], "http://100.65.1.2:4748");
+        let v = store.version();
+        assert!(!store.apply_bootstrap(poll) && !store.apply_bootstrap(bootstrap(&[])));
+        assert_eq!(store.version(), v);
+        let mut rotated = bootstrap(&[]);
+        rotated.endpoints = vec!["https://next.trycloudflare.com/".into()];
+        assert!(store.apply_bootstrap(rotated));
+        assert_eq!(view(&store)["advertised_endpoints"], json!(["https://next.trycloudflare.com"]));
+        store.begin_connection("https://different.example".into());
+        assert!(view(&store).get("advertised_endpoints").is_none());
+    }
+
     fn ack(ok: bool) -> WsServerMsg {
         WsServerMsg::CommandAck { command_id: "cmd".into(), ok, error: (!ok).then(|| "Denied".into()), thread_id: None, turn_id: None }
     }

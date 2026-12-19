@@ -147,8 +147,8 @@ mod tests {
         }
         one.reset();
         assert!(capped.len() > 1 && one.attempt() == 0 && one.next_delay_ms() <= 1000 && one.attempt() == 1);
-        assert!(should_retry(ServerClose) && should_retry(TransientNetwork));
-        for r in [AuthRevoked, ManualDisconnect, TlsError, UpdateRequired, EndpointGone] { assert!(!should_retry(r)); }
+        assert!(should_retry(ServerClose) && should_retry(TransientNetwork) && should_retry(TlsError));
+        for r in [AuthRevoked, ManualDisconnect, UpdateRequired, EndpointGone] { assert!(!should_retry(r)); }
 
         for host in ["127.0.0.1", "localhost", "[::1]", "10.0.2.2", "100.64.0.0", "100.127.255.255"] {
             let url = format!("http://{host}:7474");

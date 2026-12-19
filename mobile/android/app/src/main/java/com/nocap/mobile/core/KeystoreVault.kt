@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.net.URI
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
@@ -11,14 +12,40 @@ import java.util.Base64
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 
 @Serializable
-internal class PairingRecord(
+internal data class PairingRecord(
     val endpoint: String, val bearerToken: String, val deviceId: String,
     val allowWrite: Boolean = false, val allowApprovals: Boolean = false,
-)
+    @SerialName("endpoints") val endpoints: List<String> = emptyList(),
+    // Keep notification cursors and unread positions scoped to the original pairing across failover.
+    val pairedEndpoint: String = endpoint,
+) {
+    fun allEndpoints(): List<String> = (listOf(endpoint) + endpoints)
+        .mapNotNull(PairingUriParser::validEndpointOrNull).distinct()
+
+    fun withEndpoints(active: String?, advertised: List<String>): PairingRecord {
+        val primary = PairingUriParser.validEndpointOrNull(active) ?: PairingUriParser.validEndpointOrNull(endpoint)
+        val fresh = advertised.mapNotNull(PairingUriParser::validEndpointOrNull)
+        // A newly advertised Quick Tunnel supersedes previous temporary hosts. Keep stable fallbacks.
+        fun quickTunnel(url: String) = URI(url).host.endsWith(".trycloudflare.com", ignoreCase = true)
+        val saved = allEndpoints()
+        val remaining = if (fresh.any(::quickTunnel)) saved.filterNot(::quickTunnel) else saved
+        val candidates = (listOfNotNull(primary) + fresh + remaining).distinct()
+        if (candidates.isEmpty()) return this
+        return copy(endpoint = candidates.first(), endpoints = candidates.drop(1))
+    }
+
+    fun samePairing(other: PairingRecord?) = deviceId == other?.deviceId && bearerToken == other.bearerToken
+
+    override fun toString() = "PairingRecord(redacted)"
+}
 
 /**
  * The stored pairing exists but the Keystore could not open it right now (a busy
@@ -98,6 +125,32 @@ internal class KeystoreVault(context: Context) {
     // "pair again" into an error on every launch.
     private fun discard() {
         try { clear() } catch (_: Exception) {}
+    }
+
+    fun hasPairing(): Boolean = preferences.contains("frame")
+
+    // Keystore can be briefly unavailable immediately after boot or unlock.
+    private suspend fun <T> withRetry(action: () -> T): T = withContext(Dispatchers.IO) {
+        repeat(2) {
+            try {
+                return@withContext action()
+            } catch (_: VaultUnavailableException) {
+                delay(400)
+            }
+        }
+        action()
+    }
+
+    suspend fun loadWithRetry(): PairingRecord? = withRetry(::load)
+
+    // Re-pairing and logout can finish while a background snapshot is waiting for the vault.
+    suspend fun updateEndpoints(updated: PairingRecord) = withRetry {
+        synchronized(lock) {
+            val stored = load() ?: return@synchronized
+            if (!stored.samePairing(updated)) return@synchronized
+            val merged = stored.copy(endpoint = updated.endpoint, endpoints = updated.endpoints)
+            if (stored != merged) save(merged)
+        }
     }
 
     fun save(device: PairingRecord) = synchronized(lock) {

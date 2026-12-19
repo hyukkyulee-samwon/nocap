@@ -875,7 +875,9 @@ private fun OverviewPage(
     }
     val activeSelectedId = selectedChannelId?.takeIf { id -> channels.any { it.id == id } } ?: defaultChannelId
     val selectedIndex = channels.indexOfFirst { it.id == activeSelectedId }.coerceAtLeast(0)
-    val autoRedeem = quotas?.autoRedeemStatus?.takeIf { it.armedCount > 0 || it.keepAwakeActive }
+    val autoRedeem = quotas?.autoRedeemStatus?.takeIf {
+        it.armedCount > 0 || it.keepAwakeActive || hasRecentAutoRedeemAttempt(it, now)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),

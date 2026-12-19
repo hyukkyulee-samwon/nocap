@@ -50,9 +50,10 @@ internal enum class StepStyle {
 }
 
 /**
- * The look of an open chat. Every provider shares one calm workspace palette,
- * matching the Mac; a provider shows only in its micro-accents ([accent],
- * [accentInk], [send], [action], [pulse]), its emblem and its step rows.
+ * The look of an open chat. Every provider shares one calm workspace canvas,
+ * matching the Mac; a provider shows in its micro-accents ([accent],
+ * [accentInk], [send], [action], [pulse]), its tinted bubble and top bar,
+ * its emblem and its step rows.
  */
 @Immutable
 internal data class ProviderChatSkin(
@@ -187,24 +188,47 @@ internal fun providerAccent(provider: Provider, dark: Boolean): ProviderAccent =
     }
 }
 
-/** Shared stone and gunmetal surfaces with provider-specific controls. */
+/** The provider-tinted surfaces of a chat: the user's bubble and border, and the top bar. */
+private class ProviderSurfaces(val userBubble: Color, val userBubbleBorder: Color, val topBar: Color)
+
+/**
+ * Each provider keeps a calm, readable surface of its own so three chats open side by side
+ * read apart at a glance. Bubbles always sit above the canvas, never sunk below it.
+ */
+private fun providerSurfaces(provider: Provider, dark: Boolean): ProviderSurfaces = when (provider) {
+    // Codex: crisp monochrome.
+    Provider.Codex -> if (dark) ProviderSurfaces(Color(0xFF262624), Color(0xFF3F3F3B), Color(0xFF161615))
+        else ProviderSurfaces(Color(0xFFFFFFFF), Color(0xFFCFCFC6), Color(0xFFF7F6F1))
+    // Claude: warm, terracotta-tinted slate.
+    Provider.Claude -> if (dark) ProviderSurfaces(Color(0xFF29211D), TerracottaDark.copy(alpha = .38f), Color(0xFF1D1917))
+        else ProviderSurfaces(Color(0xFFFAF1EC), Terracotta.copy(alpha = .30f), Color(0xFFF7F2EE))
+    // Antigravity: cool, Gemini-blue slate.
+    Provider.Antigravity -> if (dark) ProviderSurfaces(Color(0xFF1B2331), GeminiBlueDark.copy(alpha = .38f), Color(0xFF151922))
+        else ProviderSurfaces(Color(0xFFEDF3FD), GeminiBlue.copy(alpha = .28f), Color(0xFFEFF3FA))
+}
+
+/** Shared stone and gunmetal workspace, with provider-tinted bubbles, top bar and controls. */
 internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSkin {
     val tint = providerAccent(provider, dark)
+    val surfaces = providerSurfaces(provider, dark)
     val tokens = instrumentTokens(dark)
     val canvas = tokens.background
     val card = tokens.surface
-    val bubble = tokens.well
+    val well = tokens.well
     val border = tokens.border
     val ink = tokens.ink
     val inkMuted = tokens.mutedInk
+    // The composer is lifted clearly above the canvas so it never blends into the transcript.
+    val composer = if (dark) Color(0xFF222220) else Color(0xFFFFFFFF)
+    val composerBorder = if (dark) Color(0xFF3D3D37) else Color(0xFFC2C1B8)
     return ProviderChatSkin(
         provider = provider, dark = dark,
         canvas = canvas,
-        topBar = card,
+        topBar = surfaces.topBar,
         divider = border,
         ink = ink, inkMuted = inkMuted,
         accent = tint.accent, accentInk = tint.accentInk, link = tint.link,
-        userBubble = bubble, userBubbleBorder = null, userInk = ink,
+        userBubble = surfaces.userBubble, userBubbleBorder = surfaces.userBubbleBorder, userInk = ink,
         userShape = RoundedCornerShape(18.dp),
         userAlignEnd = true, userMaxWidth = 320.dp, userPrompt = false,
         stepStyle = tint.stepStyle,
@@ -212,20 +236,20 @@ internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSk
         cardShape = RoundedCornerShape(12.dp),
         pulse = tint.accent,
         success = StatusColors.ink(AgentInboxStatus.DoneUnread, dark),
-        code = bubble,
+        code = well,
         codeHeader = card,
         codeInk = ink, codeMuted = inkMuted, codeBorder = border,
-        inlineCode = bubble, inlineCodeInk = ink,
+        inlineCode = well, inlineCodeInk = ink,
         quoteBar = border,
-        composer = card,
-        composerBorder = border,
-        composerFocusedBorder = inkMuted,
-        composerShape = RoundedCornerShape(20.dp),
-        composerElevation = 0.dp,
+        composer = composer,
+        composerBorder = composerBorder,
+        composerFocusedBorder = tint.accent,
+        composerShape = RoundedCornerShape(18.dp),
+        composerElevation = 2.dp,
         send = tint.send, onSend = tint.onSend,
         sendShape = CircleShape,
         action = tint.action, onAction = tint.onAction,
-        chip = bubble, chipBorder = border,
+        chip = well, chipBorder = border,
         chipShape = RoundedCornerShape(8.dp), buttonShape = RoundedCornerShape(10.dp),
         sheet = card,
         titleFont = FontFamily.SansSerif, latinFont = null,

@@ -209,8 +209,8 @@ impl AppState {
         self.status_gen.fetch_add(1, Ordering::Release);
     }
     fn bump_auto_redeem_gen(&self) { self.auto_redeem_gen.fetch_add(1, Ordering::Release); }
-    fn record_redeem_attempt(&self, outcome: &'static str, error: Option<String>) {
-        *self.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()) = Some((Utc::now(), outcome, error));
+    fn record_redeem_attempt(&self, record: RedeemAttemptRecord) {
+        *self.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
         self.bump_auto_redeem_gen();
     }
     fn dashboard_gen(&self) -> u64 {
@@ -491,6 +491,21 @@ async fn run_server() {
     let api_credits = Arc::new(api_credits::ApiCreditsManager::new());
     wire_harness_api_hooks(&harness_mgr, &api_credits, &store);
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
+    remote_gw.set_on_tunnel_rotated(Arc::new(|_url, n, has_tailscale| {
+        if has_tailscale {
+            notifier::enqueue_notification(
+                "🔄 모바일 원격 주소(Quick Tunnel) 갱신됨",
+                "Mac 슬립·네트워크 변경으로 임시 주소가 갱신되었습니다. Tailscale이 켜진 휴대폰은 자동 복구되며, 아니면 QR 재스캔이 필요합니다.",
+                "open_dashboard",
+            );
+        } else {
+            notifier::enqueue_notification(
+                "⚠️ 모바일 원격 주소(Quick Tunnel) 변경됨",
+                &format!("임시 터널 주소가 바뀌어 기존 페어링 기기 {n}대의 연결이 끊겼습니다. 모바일 페어링에서 QR을 다시 스캔하거나 Tailscale로 전환하세요."),
+                "open_dashboard",
+            );
+        }
+    }));
     if let Some(msg) = grants_error { remote_gw.set_storage_error(msg); }
 
     let notification_history_path = store
@@ -673,7 +688,16 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
             }
             let persisted = st.store.snapshot_arc().await;
             let upcoming = st.news.read().await.upcoming_resets.clone();
-            let mut to_refresh = st.notifier.evaluate_reset_timers(&persisted.accounts, &upcoming, &persisted.notifications).await;
+            let finalized_redeem_keys: HashSet<String> = st.auto_redeem_state.lock().await.iter()
+                .filter_map(|(k, v)| v.is_finalized().then(|| k.clone()))
+                .collect();
+            let mut to_refresh = st.notifier.evaluate_reset_timers(
+                &persisted.accounts,
+                &upcoming,
+                &persisted.auto_redeem_banked,
+                &finalized_redeem_keys,
+                &persisted.notifications,
+            ).await;
 
             for acc in persisted.accounts.iter().filter(|a| a.enabled && !(a.source == AccountSource::Manual && a.credentials.is_none())) {
                 let claude_backoff = (acc.provider == ProviderKind::Claude).then(|| providers::claude::auto_backoff_deadline(&acc.id, now)).flatten();
@@ -2775,7 +2799,7 @@ impl AutoRedeemAttempt {
     fn attempts(&self) -> u32 { match *self { Self::RetryAfter { attempts, .. } => attempts, Self::Finalized { .. } => 0 } }
 }
 
-fn auto_redeem_credit_key(account: &AccountRecord, credit: &BankedResetCredit) -> Option<String> {
+pub(crate) fn auto_redeem_credit_key(account: &AccountRecord, credit: &BankedResetCredit) -> Option<String> {
     let exp_ts = credit.expires_at?.timestamp();
     match account.provider {
         ProviderKind::Claude if credit.source == "claude_api" => Some(format!("claude:{}:{}:{exp_ts}", account.id, credit.grant_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?)),
@@ -2783,7 +2807,7 @@ fn auto_redeem_credit_key(account: &AccountRecord, credit: &BankedResetCredit) -
         _ => None,
     }
 }
-fn credit_requires_limit_unmet(p: ProviderKind, c: &BankedResetCredit) -> bool { p == ProviderKind::Claude && c.usable_now == Some(false) && c.use_requires_limit != Some(false) }
+pub(crate) fn credit_requires_limit_unmet(p: ProviderKind, c: &BankedResetCredit) -> bool { p == ProviderKind::Claude && c.usable_now == Some(false) && c.use_requires_limit != Some(false) }
 fn window_used_percent(w: &QuotaWindow) -> Option<f64> { w.used_percent.or_else(|| w.remaining_percent.map(|r| (100.0 - r).clamp(0.0, 100.0))).map(|u| u.clamp(0.0, 100.0)) }
 fn is_non_resettable_overage_window(w: &QuotaWindow) -> bool { w.id.eq_ignore_ascii_case("claude-extra-usage") || w.label.to_ascii_lowercase().contains("extra usage") }
 
@@ -2802,7 +2826,7 @@ fn window_matches_claude_clear_key(w: &QuotaWindow, clear_key: &str) -> bool {
     }
 }
 
-fn credit_redeemable_usage_windows(account: &AccountRecord, credit: &BankedResetCredit) -> Vec<(String, f64)> {
+pub(crate) fn credit_redeemable_usage_windows(account: &AccountRecord, credit: &BankedResetCredit) -> Vec<(String, f64)> {
     const KNOWN: &[&str] = &["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included", "seven_day_cowork", "seven_day_oauth_apps"];
     let candidates: Vec<&QuotaWindow> = match account.provider {
         ProviderKind::Claude if !credit.clears.is_empty() => {
@@ -2815,8 +2839,12 @@ fn credit_redeemable_usage_windows(account: &AccountRecord, credit: &BankedReset
     candidates.into_iter().filter_map(|w| window_used_percent(w).filter(|&u| u >= AUTO_REDEEM_MIN_USED_PERCENT).map(|u| (w.label.clone(), u))).collect()
 }
 
-fn format_usage_summary(used_windows: &[(String, f64)]) -> String {
+pub(crate) fn format_usage_summary(used_windows: &[(String, f64)]) -> String {
     used_windows.iter().map(|(l, u)| format!("{l} {:.0}% 사용", u.round())).collect::<Vec<_>>().join(" · ")
+}
+
+fn format_usage_summary_en(used_windows: &[(String, f64)]) -> String {
+    used_windows.iter().map(|(l, u)| format!("{l} {:.0}% used", u.round())).collect::<Vec<_>>().join(" · ")
 }
 
 fn is_permanent_auto_redeem_error(err: &str) -> bool {
@@ -2858,7 +2886,17 @@ fn should_keep_awake_for_banked_redeem(store: &PersistedStore, states: &HashMap<
     })
 }
 
-type RedeemAttemptRecord = (DateTime<Utc>, &'static str, Option<String>);
+#[derive(Debug, Clone)]
+struct RedeemAttemptRecord {
+    at: DateTime<Utc>,
+    outcome: &'static str,
+    provider: ProviderKind,
+    account_label: String,
+    credit_label: Option<String>,
+    detail_ko: Option<String>,
+    detail_en: Option<String>,
+    error: Option<String>,
+}
 
 fn auto_redeem_status_summary(store: &PersistedStore, states: &HashMap<String, AutoRedeemAttempt>, last: Option<RedeemAttemptRecord>, keep_awake_active: bool, lang: &str, now: DateTime<Utc>) -> Option<AutoRedeemStatusSummary> {
     let cfg = &store.auto_redeem_banked;
@@ -2870,8 +2908,16 @@ fn auto_redeem_status_summary(store: &PersistedStore, states: &HashMap<String, A
             ((exp - now).num_seconds() > AUTO_REDEEM_MIN_REMAINING_SECS && !states.get(&key).is_some_and(AutoRedeemAttempt::is_finalized)).then_some((a, c, key, exp))
         }))
         .collect();
-    let (last_attempt_at, last_attempt_outcome, last_attempt_error) = last.map_or((None, None, None), |(at, o, e)| (Some(at), Some(o.to_owned()), e));
-    let mut s = AutoRedeemStatusSummary { armed_count: armed.len(), keep_awake_active, last_attempt_at, last_attempt_outcome, last_attempt_error, ..Default::default() };
+    let mut s = AutoRedeemStatusSummary { armed_count: armed.len(), keep_awake_active, ..Default::default() };
+    if let Some(r) = last {
+        s.last_attempt_at = Some(r.at);
+        s.last_attempt_outcome = Some(r.outcome.to_owned());
+        s.last_attempt_error = r.error;
+        s.last_attempt_provider = Some(r.provider);
+        s.last_attempt_account_label = Some(r.account_label);
+        s.last_attempt_credit_label = r.credit_label;
+        s.last_attempt_detail = if lang == "ko" { r.detail_ko.or(r.detail_en) } else { r.detail_en.or(r.detail_ko) };
+    }
     if let Some((acc, c, key, exp)) = armed.into_iter().min_by_key(|(.., exp)| *exp) {
         let trigger = exp - chrono::Duration::minutes(i64::from(cfg.normalized_lead_minutes()));
         let retry = match states.get(&key) { Some(AutoRedeemAttempt::RetryAfter { retry_after, .. }) => *retry_after, _ => trigger };
@@ -2884,12 +2930,34 @@ fn auto_redeem_status_summary(store: &PersistedStore, states: &HashMap<String, A
     Some(s)
 }
 
+/// Deterministic RFC 4122 UUID derived from `credit_key` so Codex auto-redeem retries reuse the
+/// exact same `redeem_request_id` and receive `already_redeemed` instead of `no_credit` after a timeout.
+fn auto_redeem_request_id(credit_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(format!("nocap-auto-redeem:{credit_key}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(b).to_string()
+}
+
 /// On a failed pre-redeem sync, redeem from cached state instead of re-deferring when time is short or the API is rate-limiting us.
 fn presync_should_fallback(soonest_secs: i64, sync_error: Option<&str>) -> bool {
     soonest_secs <= AUTO_REDEEM_PRESYNC_FALLBACK_SECS || sync_error.is_some_and(is_rate_limit_error)
 }
 
-async fn defer_or_finalize_skip(state: &AppState, key: String, now_step: DateTime<Utc>, exp: DateTime<Utc>, notify_on: bool, pname: &str, body: String) {
+async fn defer_or_finalize_skip(
+    state: &AppState,
+    key: String,
+    now_step: DateTime<Utc>,
+    exp: DateTime<Utc>,
+    provider: ProviderKind,
+    account_label: &str,
+    credit_label: &str,
+    body_ko: String,
+    detail_en: String,
+) -> Option<(ProviderKind, String, String)> {
     let finalized = {
         let mut states = state.auto_redeem_state.lock().await;
         if let Some(retry_after) = next_recheck_before_expiry(now_step, exp) {
@@ -2897,8 +2965,17 @@ async fn defer_or_finalize_skip(state: &AppState, key: String, now_step: DateTim
             false
         } else { states.insert(key, AutoRedeemAttempt::Finalized { expires_at: exp }); true }
     };
-    state.record_redeem_attempt("skipped", Some(body.clone()));
-    if finalized && notify_on { notifier::enqueue_notification(&format!("⏭️ 리셋권 자동 사용 건너뜀 · {pname}"), &body, "open_dashboard"); }
+    state.record_redeem_attempt(RedeemAttemptRecord {
+        at: Utc::now(),
+        outcome: if finalized { "skipped" } else { "deferred" },
+        provider,
+        account_label: account_label.to_owned(),
+        credit_label: Some(credit_label.to_owned()),
+        detail_ko: Some(body_ko.clone()),
+        detail_en: Some(detail_en),
+        error: Some(body_ko.clone()),
+    });
+    finalized.then(|| (provider, format!("⏭️ 리셋권 자동 사용 건너뜀 · {}", provider.display_name()), body_ko))
 }
 
 async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
@@ -2909,12 +2986,12 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
     let now = Utc::now();
     let due_ids: Vec<String> = {
         let mut states = state.auto_redeem_state.lock().await;
-        let cutoff = now - chrono::Duration::hours(1);
+        let cutoff = now - chrono::Duration::hours(6);
         states.retain(|_, st| st.expires_at() > cutoff);
         persisted.accounts.iter().filter(|a| a.api_banked_resets.iter().any(|c| is_credit_due_for_auto_redeem(a, c, &cfg, &states, now))).map(|a| a.id.clone()).collect()
     };
     if due_ids.is_empty() { return; }
-    let (mut redeemed_any, mut synced_any, notify_on) = (false, false, persisted.notifications.enabled);
+    let (mut redeemed_any, notify_on) = (false, persisted.notifications.enabled);
 
     for acc_id in due_ids {
         let lock = state.account_locks.lock_for_account(&acc_id).await;
@@ -2927,10 +3004,12 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
         };
         if initial_due.is_empty() { continue; }
 
+        let mut acc_synced = false;
+        let mut acc_alerts: Vec<(ProviderKind, String, String)> = Vec::new();
         let pre_creds = target.credentials.clone();
         let synced = providers::sync_account_with_mode(&state.http, &mut target, providers::SyncMode::Manual).await;
         let sync_ok = synced && target.last_error.is_none();
-        if synced { let _ = state.store.merge_sync_result_guarded(&target, pre_creds.as_ref(), true).await; synced_any = true; }
+        if synced { let _ = state.store.merge_sync_result_guarded(&target, pre_creds.as_ref(), true).await; acc_synced = true; }
         let after_now = Utc::now();
         if !sync_ok {
             let soonest = initial_due.iter().map(|(_, e)| (*e - after_now).num_seconds()).min().unwrap_or(0);
@@ -2943,8 +3022,18 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                     states.insert(k, AutoRedeemAttempt::RetryAfter { retry_after: after_now + chrono::Duration::seconds(30), attempts, expires_at: exp });
                 }
                 drop(states);
-                state.record_redeem_attempt("retrying", Some(sync_err));
+                state.record_redeem_attempt(RedeemAttemptRecord {
+                    at: Utc::now(),
+                    outcome: "retrying",
+                    provider: target.provider,
+                    account_label: target.label.clone(),
+                    credit_label: target.api_banked_resets.iter().min_by_key(|c| c.expires_at).map(|c| c.label.clone()),
+                    detail_ko: None,
+                    detail_en: None,
+                    error: Some(sync_err),
+                });
                 tracing::warn!("Auto-redeem pre-sync failed for {} ({soonest}s left); will retry in 30s", target.label);
+                if acc_synced { evaluate_notifications_now(state).await; }
                 continue;
             }
             tracing::warn!("Auto-redeem pre-sync failed for {} with {soonest}s left ({sync_err}); falling back to cached state", target.label);
@@ -2970,19 +3059,56 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
             let Some(exp) = credit.expires_at else { continue };
             let now_step = Utc::now();
             let secs_left = (exp - now_step).num_seconds();
-            if secs_left <= AUTO_REDEEM_MIN_REMAINING_SECS { continue; }
+            if secs_left <= AUTO_REDEEM_MIN_REMAINING_SECS {
+                if (now_step - exp).num_seconds() <= 6 * 3600 {
+                    state.auto_redeem_state.lock().await.insert(credit_key, AutoRedeemAttempt::Finalized { expires_at: exp });
+                    let exp_clock = exp.with_timezone(&chrono::Local).format("%H:%M").to_string();
+                    let body_ko = format!("{} — {} 만료 시각({exp_clock})을 지나 자동 사용을 실행하지 못했습니다.", target.label, credit.label);
+                    state.record_redeem_attempt(RedeemAttemptRecord {
+                        at: now_step,
+                        outcome: "missed",
+                        provider: target.provider,
+                        account_label: target.label.clone(),
+                        credit_label: Some(credit.label.clone()),
+                        detail_ko: Some(format!("만료 시각({exp_clock}) 경과로 미실행")),
+                        detail_en: Some(format!("Expired at {exp_clock} before auto-redeem could run")),
+                        error: Some(body_ko.clone()),
+                    });
+                    acc_alerts.push((target.provider, format!("❌ 리셋권 자동 사용 놓침 · {}", target.provider.display_name()), body_ko));
+                }
+                continue;
+            }
             if credit_requires_limit_unmet(target.provider, &credit) {
-                defer_or_finalize_skip(state, credit_key, now_step, exp, notify_on, target.provider.display_name(), format!("{} — {} 만료 직전이나 한도 도달 필수 조건(0% 미도달)으로 자동 발동할 수 없습니다.", target.label, credit.label)).await;
+                if let Some(alert) = defer_or_finalize_skip(
+                    state, credit_key, now_step, exp, target.provider, &target.label, &credit.label,
+                    format!("{} — {} 만료 직전이나 한도 도달 필수 조건(0% 미도달)으로 자동 발동할 수 없습니다.", target.label, credit.label),
+                    "Limit not reached (requires 0% remaining)".into(),
+                ).await {
+                    acc_alerts.push(alert);
+                }
                 continue;
             }
             let used_windows = credit_redeemable_usage_windows(&target, &credit);
             if used_windows.is_empty() {
-                defer_or_finalize_skip(state, credit_key, now_step, exp, notify_on, target.provider.display_name(), format!("{} — {} 만료 직전 확인 결과 초기화할 사용량이 0%여서 건너뛰었습니다.", target.label, credit.label)).await;
+                if let Some(alert) = defer_or_finalize_skip(
+                    state, credit_key, now_step, exp, target.provider, &target.label, &credit.label,
+                    format!("{} — {} 만료 직전 확인 결과 초기화할 사용량이 0%여서 건너뛰었습니다.", target.label, credit.label),
+                    "Nothing to reset (0% used)".into(),
+                ).await {
+                    acc_alerts.push(alert);
+                }
                 continue;
             }
-            let (usage_before, mins_left, pre_creds) = (format_usage_summary(&used_windows), ((secs_left + 59) / 60).max(1), target.credentials.clone());
+            let (usage_before, usage_before_en, mins_left, pre_creds) = (
+                format_usage_summary(&used_windows),
+                format_usage_summary_en(&used_windows),
+                ((secs_left + 59) / 60).max(1),
+                target.credentials.clone(),
+            );
+            let max_used_before = used_windows.iter().map(|(_, u)| *u).fold(0.0_f64, f64::max);
+            let req_id = auto_redeem_request_id(&credit_key);
             let redeem_res = match target.provider {
-                ProviderKind::Codex => providers::codex::consume_reset_credit(&state.http, &mut target, &credit.id).await,
+                ProviderKind::Codex => providers::codex::consume_reset_credit_with_request_id(&state.http, &mut target, &credit.id, &req_id).await,
                 ProviderKind::Claude => providers::claude::consume_reset_credit(&state.http, &mut target, &credit.id).await,
                 ProviderKind::Antigravity => continue,
             };
@@ -2990,17 +3116,24 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                 Ok(outcome) => {
                     tracing::info!("Auto-redeemed expiring banked reset for {} ({}, outcome={outcome}, usage_before={usage_before})", target.label, credit.label);
                     state.auto_redeem_state.lock().await.insert(credit_key, AutoRedeemAttempt::Finalized { expires_at: exp });
-                    state.record_redeem_attempt("redeemed", None);
+                    state.record_redeem_attempt(RedeemAttemptRecord {
+                        at: Utc::now(),
+                        outcome: "redeemed",
+                        provider: target.provider,
+                        account_label: target.label.clone(),
+                        credit_label: Some(credit.label.clone()),
+                        detail_ko: Some(format!("{usage_before} → 초기화됨")),
+                        detail_en: Some(format!("{usage_before_en} → reset")),
+                        error: None,
+                    });
                     providers::sync_account(&state.http, &mut target).await;
                     let _ = state.store.merge_sync_result_guarded(&target, pre_creds.as_ref(), true).await;
-                    redeemed_any = true; synced_any = true;
-                    if notify_on {
-                        notifier::enqueue_notification(
-                            &format!("🎟️ 리셋권 만료 직전 자동 사용 · {}", target.provider.display_name()),
-                            &format!("{} — {} 만료 약 {mins_left}분 전 자동 적용 완료! ({usage_before} → 초기화됨)", target.label, credit.label),
-                            "open_dashboard",
-                        );
-                    }
+                    redeemed_any = true; acc_synced = true;
+                    acc_alerts.push((
+                        target.provider,
+                        format!("✅ 리셋권 자동 사용 완료 · {}", target.provider.display_name()),
+                        format!("{} — {} 만료 약 {mins_left}분 전 자동 적용 완료! ({usage_before} → 초기화됨)", target.label, credit.label),
+                    ));
                     break;
                 }
                 Err(err) => {
@@ -3010,22 +3143,69 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                         let att = states.get(&credit_key).map_or(0, AutoRedeemAttempt::attempts).saturating_add(1);
                         let retry_at = Utc::now() + chrono::Duration::seconds(30);
                         if !is_permanent_auto_redeem_error(&err) && att < 3 && (exp - retry_at).num_seconds() > AUTO_REDEEM_MIN_REMAINING_SECS {
-                            states.insert(credit_key, AutoRedeemAttempt::RetryAfter { retry_after: retry_at, attempts: att, expires_at: exp });
+                            states.insert(credit_key.clone(), AutoRedeemAttempt::RetryAfter { retry_after: retry_at, attempts: att, expires_at: exp });
                             (false, att)
-                        } else { states.insert(credit_key, AutoRedeemAttempt::Finalized { expires_at: exp }); (true, att) }
+                        } else { states.insert(credit_key.clone(), AutoRedeemAttempt::Finalized { expires_at: exp }); (true, att) }
                     };
-                    state.record_redeem_attempt(if finalized_now { "failed" } else { "retrying" }, Some(err.clone()));
-                    tracing::warn!("Auto-redeem failed for {} ({}, attempt={attempts}, finalized={finalized_now}): {err}", target.label, credit.label);
                     let low = err.to_ascii_lowercase();
                     let already_spent = low.contains("already_used") || low.contains("no_credit") || err.contains("이미 사용된") || err.contains("이미 만료되었거나 소진");
-                    if finalized_now && !already_spent && notify_on {
-                        notifier::enqueue_notification(&format!("⚠️ 리셋권 자동 사용 실패 · {}", target.provider.display_name()), &format!("{} — {}: {err}", target.label, credit.label), "open_dashboard");
+                    // If a retry hits `already_spent`, attempt 1 may have succeeded before timing out.
+                    if finalized_now && already_spent && attempts >= 2 {
+                        providers::sync_account(&state.http, &mut target).await;
+                        let _ = state.store.merge_sync_result_guarded(&target, pre_creds.as_ref(), true).await;
+                        acc_synced = true;
+                        let credit_gone = !target.api_banked_resets.iter().any(|c| auto_redeem_credit_key(&target, c).as_deref() == Some(credit_key.as_str()));
+                        let max_used_after = credit_redeemable_usage_windows(&target, &credit).iter().map(|(_, u)| *u).fold(0.0_f64, f64::max);
+                        if credit_gone && (max_used_after < AUTO_REDEEM_MIN_USED_PERCENT || max_used_before - max_used_after >= 10.0) {
+                            tracing::info!("Auto-redeem confirmed after retry already_spent for {} ({}, usage_before={usage_before})", target.label, credit.label);
+                            state.record_redeem_attempt(RedeemAttemptRecord {
+                                at: Utc::now(),
+                                outcome: "redeemed",
+                                provider: target.provider,
+                                account_label: target.label.clone(),
+                                credit_label: Some(credit.label.clone()),
+                                detail_ko: Some(format!("{usage_before} → 초기화됨")),
+                                detail_en: Some(format!("{usage_before_en} → reset")),
+                                error: None,
+                            });
+                            redeemed_any = true;
+                            acc_alerts.push((
+                                target.provider,
+                                format!("✅ 리셋권 자동 사용 완료 · {}", target.provider.display_name()),
+                                format!("{} — {} 만료 약 {mins_left}분 전 자동 적용 완료! ({usage_before} → 초기화됨)", target.label, credit.label),
+                            ));
+                            break;
+                        }
+                    }
+                    state.record_redeem_attempt(RedeemAttemptRecord {
+                        at: Utc::now(),
+                        outcome: if finalized_now { "failed" } else { "retrying" },
+                        provider: target.provider,
+                        account_label: target.label.clone(),
+                        credit_label: Some(credit.label.clone()),
+                        detail_ko: Some(err.clone()),
+                        detail_en: Some(err.clone()),
+                        error: Some(err.clone()),
+                    });
+                    tracing::warn!("Auto-redeem failed for {} ({}, attempt={attempts}, finalized={finalized_now}): {err}", target.label, credit.label);
+                    if finalized_now && !already_spent {
+                        acc_alerts.push((
+                            target.provider,
+                            format!("⚠️ 리셋권 자동 사용 실패 · {}", target.provider.display_name()),
+                            format!("{} — {}: {err}", target.label, credit.label),
+                        ));
                     }
                 }
             }
         }
+        // Flush per-account so completion alerts fire immediately without waiting for later accounts.
+        if acc_synced { evaluate_notifications_now(state).await; }
+        if notify_on {
+            for (provider, title, body) in acc_alerts {
+                state.notifier.auto_redeem_event(provider, &title, &body);
+            }
+        }
     }
-    if synced_any { evaluate_notifications_now(state).await; }
     if redeemed_any { run_auto_start_5h_pass(state).await; }
 }
 
@@ -4455,8 +4635,17 @@ mod account_switch_tests {
         store.accounts = vec![claude];
 
         let states = HashMap::new();
-        let last = Some((now - chrono::Duration::seconds(10), "retrying", Some("HTTP 401".into())));
-        let summary = auto_redeem_status_summary(&store, &states, last, true, "en", now).unwrap();
+        let last = Some(RedeemAttemptRecord {
+            at: now - chrono::Duration::seconds(10),
+            outcome: "retrying",
+            provider: ProviderKind::Claude,
+            account_label: "Claude Pro".into(),
+            credit_label: Some("Full Reset".into()),
+            detail_ko: Some("Weekly (7d) 40% 사용 → 초기화됨".into()),
+            detail_en: Some("Weekly (7d) 40% used → reset".into()),
+            error: Some("HTTP 401".into()),
+        });
+        let summary = auto_redeem_status_summary(&store, &states, last.clone(), true, "en", now).unwrap();
         assert_eq!(summary.armed_count, 1);
         assert!(summary.keep_awake_active && summary.next_usable_now && summary.next_has_usage);
         assert_eq!(summary.next_credit_label.as_deref(), Some("Full Reset"));
@@ -4467,6 +4656,12 @@ mod account_switch_tests {
         assert_eq!(summary.next_skip_reason, None);
         assert_eq!(summary.last_attempt_outcome.as_deref(), Some("retrying"));
         assert_eq!(summary.last_attempt_error.as_deref(), Some("HTTP 401"));
+        assert_eq!(summary.last_attempt_provider, Some(ProviderKind::Claude));
+        assert_eq!(summary.last_attempt_account_label.as_deref(), Some("Claude Pro"));
+        assert_eq!(summary.last_attempt_credit_label.as_deref(), Some("Full Reset"));
+        assert_eq!(summary.last_attempt_detail.as_deref(), Some("Weekly (7d) 40% used → reset"));
+        let summary_ko = auto_redeem_status_summary(&store, &states, last, true, "ko", now).unwrap();
+        assert_eq!(summary_ko.last_attempt_detail.as_deref(), Some("Weekly (7d) 40% 사용 → 초기화됨"));
 
         // Verify DashboardOut flattens auto_redeem_status onto the top-level JSON object
         let dash = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
@@ -4479,6 +4674,14 @@ mod account_switch_tests {
         store.accounts[0].windows[0].used_percent = Some(0.0);
         let skip = auto_redeem_status_summary(&store, &states, None, false, "en", now).unwrap();
         assert!(!skip.next_has_usage && skip.next_skip_reason.is_some());
+
+        // Deterministic idempotency UUID per credit_key
+        let rid1 = auto_redeem_request_id("codex:acc-1:cr-1:1797114000");
+        let rid2 = auto_redeem_request_id("codex:acc-1:cr-1:1797114000");
+        let rid_other = auto_redeem_request_id("codex:acc-1:cr-2:1797114000");
+        assert_eq!(rid1, rid2);
+        assert_ne!(rid1, rid_other);
+        assert_eq!(uuid::Uuid::parse_str(&rid1).unwrap().get_version_num(), 4);
     }
 
     #[test]

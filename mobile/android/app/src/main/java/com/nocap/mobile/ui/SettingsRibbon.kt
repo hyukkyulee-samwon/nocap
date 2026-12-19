@@ -1,5 +1,9 @@
 package com.nocap.mobile.ui
 
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -21,14 +25,44 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import kotlin.math.roundToInt
+
+@Composable
+internal fun BatteryOptimizationButton() {
+    val context = LocalContext.current
+    var restricted by remember(context) { mutableStateOf(false) }
+    LifecycleResumeEffect(context) {
+        restricted = runCatching {
+            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == false
+        }.getOrDefault(false)
+        onPauseOrDispose {}
+    }
+    if (!restricted) return
+    val korean = LocalConfiguration.current.locales[0].language == "ko"
+    AssistChip(
+        onClick = {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }.recoverCatching {
+                // Some OEMs only expose battery controls in the per-app settings.
+                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)))
+            }
+        },
+        leadingIcon = { Icon(Icons.Outlined.Bolt, null, Modifier.size(16.dp)) },
+        label = { Text(if (korean) "백그라운드 절전 해제" else "Unrestricted battery") },
+    )
+}
 
 /** One selectable value. A null [id] is the "use the default" row. */
 private class Choice(
@@ -143,7 +177,11 @@ internal fun SettingsRibbon(
     val defaultModel = Choice(null, defaultLabel, modelFor(null)?.displayName)
     // The Mac lists a Claude alias and its full id side by side; one row stands for both.
     val modelChoices = when (settings) {
-        is ProviderSettings.Claude -> SettingsRules.dedupeModels(models.map { it.id } + listOf("fable", "opus", "sonnet"), settings.model)
+        // Hardcoded aliases only stand in until the Mac advertises its live catalog.
+        is ProviderSettings.Claude -> {
+            val fallback = if (models.isEmpty()) listOf("fable", "opus", "sonnet") else emptyList<String>()
+            SettingsRules.dedupeModels(models.map { it.id } + fallback, settings.model, names)
+        }
         else -> models.map { it.id }.distinct()
     }.map { id -> Choice(id, SettingsRules.modelName(id, names), models.find { it.id == id }?.description) }
     val efforts = when (settings) {
@@ -268,6 +306,7 @@ internal fun SettingsRibbon(
                     else -> skin?.accentInk ?: Provider.Claude.accent()
                 })
         }
+        BatteryOptimizationButton()
     }
 
     if (compact) {

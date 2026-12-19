@@ -16,28 +16,109 @@ const INTERNAL_OR_TUI: &[&str] = &[
 ];
 pub(super) const SIDE_QUESTION_UNSUPPORTED: &str = "side_question_unsupported";
 const SIDE_QUESTION_TIMEOUT: Duration = Duration::from_secs(120);
+const MODELS_CACHE_VERSION: u32 = 1;
+/// A successful `initialize` probe is trusted this long before it is refreshed in the background.
+const MODELS_REPROBE_AFTER_SECS: u64 = 6 * 3600;
+/// After an attempt (successful or not) against the same CLI version, unforced probes wait this long.
+const PROBE_RETRY_BACKOFF: Duration = Duration::from_secs(300);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const PROBE_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n";
+
+/// On-disk snapshot of the last model/command catalog the Claude CLI advertised, so the picker is right at startup.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct ClaudeModelsCache {
+    version: u32,
+    cli_version: String,
+    probed_at_unix: u64,
+    models: Vec<ModelOption>,
+    #[serde(default)]
+    commands: Vec<String>,
+}
+
+#[derive(Default)]
+struct ClaudeProbeState {
+    last_attempt: Option<Instant>,
+    probed_at_unix: Option<u64>,
+    probed_version: Option<String>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn command_names(commands: &Value) -> Vec<String> {
+    array(commands)
+        .filter_map(|c| c.as_str().map(str::to_owned).or_else(|| string(c, "name")))
+        .filter(|name| !commands::is_blocked_cloud_slash(Provider::Claude, name))
+        .collect()
+}
 
 pub(super) struct ClaudeManager {
     bin: PathBuf,
     commands: Mutex<Vec<String>>,
     models: Mutex<Vec<ModelOption>>,
+    cache_path: OnceLock<PathBuf>,
+    probe_state: Mutex<ClaudeProbeState>,
+    probe_lock: tokio::sync::Mutex<()>,
+    /// Serialises snapshot + write in [`Self::save_cache`] so a stale snapshot never overwrites a newer one.
+    /// Lock order: `cache_lock` first, then `models` / `commands` / `probe_state` one at a time (never nested).
+    cache_lock: Mutex<()>,
 }
 impl ClaudeManager {
     pub(super) fn new(bin: PathBuf) -> Self {
-        Self { bin, commands: Mutex::default(), models: Mutex::default() }
+        Self {
+            bin, commands: Mutex::default(), models: Mutex::default(),
+            cache_path: OnceLock::new(), probe_state: Mutex::default(), probe_lock: tokio::sync::Mutex::default(),
+            cache_lock: Mutex::default(),
+        }
     }
-    pub(super) async fn probe(&self, home: Option<PathBuf>) -> ProviderCapabilities {
+    /// Points the model cache at `path` and loads whatever valid catalog it already holds.
+    pub(super) fn configure_cache_path(&self, path: PathBuf) {
+        let cached = std::fs::read(&path).ok()
+            .and_then(|bytes| serde_json::from_slice::<ClaudeModelsCache>(&bytes).ok())
+            .filter(|c| c.version == MODELS_CACHE_VERSION);
+        if self.cache_path.set(path).is_err() { return; }
+        let Some(cache) = cached else { return };
+        let models: Vec<ModelOption> = cache.models.into_iter()
+            .filter(|m| valid_cli_value(&m.id) && !m.display_name.trim().is_empty())
+            .collect();
+        if models.is_empty() { return; }
+        let commands: Vec<String> = cache.commands.into_iter()
+            .filter(|n| !n.trim().is_empty() && !commands::is_blocked_cloud_slash(Provider::Claude, n))
+            .collect();
+        {
+            let mut known = lock(&self.models);
+            if known.is_empty() { *known = models; }
+        }
+        if !commands.is_empty() {
+            let mut known = lock(&self.commands);
+            if known.is_empty() { *known = commands; }
+        }
+        let mut st = lock(&self.probe_state);
+        if st.probed_version.is_none() {
+            st.probed_version = Some(cache.cli_version);
+            st.probed_at_unix = (cache.probed_at_unix > 0).then_some(cache.probed_at_unix);
+        }
+    }
+    pub(super) async fn probe(&self, home: Option<PathBuf>, force: bool) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
-        (cap.slash_commands, cap.slash_command_entries) =
-            command_catalog(Provider::Claude, home, self.live_commands()).await;
         let out = timeout(
             Duration::from_secs(5),
             cli_command(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output(),
         ).await;
-        match out {
-            Ok(Ok(v)) if v.status.success() => cap.cli_version = Some(String::from_utf8_lossy(&v.stdout).trim().into()),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return unavailable(cap, "cli_missing".into()),
-            _ => return unavailable(cap, "version_probe_failed".into()),
+        let version = match out {
+            Ok(Ok(v)) if v.status.success() => Ok(String::from_utf8_lossy(&v.stdout).trim().to_owned()),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("cli_missing"),
+            _ => Err("version_probe_failed"),
+        };
+        if let Ok(v) = &version && self.wants_probe(Some(v), force) {
+            self.probe_initialize(Some(v), force).await;
+        }
+        (cap.slash_commands, cap.slash_command_entries) =
+            command_catalog(Provider::Claude, home, self.live_commands()).await;
+        match version {
+            Ok(v) => cap.cli_version = Some(v),
+            Err(reason) => return unavailable(cap, reason.into()),
         }
         let learned = lock(&self.models).clone();
         cap.models = if learned.is_empty() { fallback_models() } else { learned };
@@ -45,15 +126,100 @@ impl ClaudeManager {
         if manual_supported(cap.cli_version.as_deref()) { cap.permission_modes.insert(1, "manual".into()); }
         cap
     }
+    /// Whether the advertised catalog is missing, stale, or from another CLI version — without
+    /// re-spawning more than once per [`PROBE_RETRY_BACKOFF`] for the same version.
+    fn wants_probe(&self, cli_version: Option<&str>, force: bool) -> bool {
+        if force { return true; }
+        let no_models = lock(&self.models).is_empty();
+        let st = lock(&self.probe_state);
+        let same_version = st.probed_version.as_deref() == cli_version;
+        // `probed_version` is only unknown here when a live thread's `initialize` (whose CLI version was never
+        // read) set `last_attempt`: that reply already reflects the installed binary, so don't spawn a duplicate.
+        let comparable = same_version || st.probed_version.is_none();
+        if comparable && st.last_attempt.is_some_and(|at| at.elapsed() < PROBE_RETRY_BACKOFF) { return false; }
+        no_models || !same_version
+            || st.probed_at_unix.is_none_or(|at| unix_now().saturating_sub(at) >= MODELS_REPROBE_AFTER_SECS)
+    }
+    /// Runs a throwaway `claude -p` just long enough to read its `initialize` reply (models + commands).
+    async fn probe_initialize(&self, cli_version: Option<&str>, force: bool) {
+        let _serial = self.probe_lock.lock().await;
+        if !force && !self.wants_probe(cli_version, false) { return; }
+        lock(&self.probe_state).last_attempt = Some(Instant::now());
+        let reply = self.initialize_reply().await;
+        let parsed = reply.map(|r| (parse_models(&r["models"]), command_names(&r["commands"])));
+        let mut st = lock(&self.probe_state);
+        st.probed_version = cli_version.map(str::to_owned);
+        match parsed {
+            Some((models, commands)) if !models.is_empty() => {
+                st.probed_at_unix = Some(unix_now());
+                drop(st);
+                *lock(&self.models) = models;
+                if !commands.is_empty() { *lock(&self.commands) = commands; }
+                self.save_cache();
+            }
+            _ => st.probed_at_unix = None,
+        }
+    }
+    async fn initialize_reply(&self) -> Option<Value> {
+        let mut cmd = cli_command(&self.bin);
+        cmd.args([
+            "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--permission-prompt-tool", "stdio", "--no-session-persistence",
+            r#"--settings={"disableRemoteControl":true,"remoteControlAtStartup":false}"#,
+        ]);
+        for var in SCRUB_ENV { cmd.env_remove(var); }
+        // Own process group, so MCP stdio servers and hooks the CLI spawns die with it on every exit path.
+        cmd.process_group(0);
+        cmd.current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let mut child = cmd.spawn().ok()?;
+        // Declared after `child` so that, if this future is dropped mid-probe, the group is killed first
+        // (while the unreaped leader still pins the pgid) and `kill_on_drop` then reaps the leader.
+        let Some(group) = child.id().map(|pid| ClaudeProcessGroup(pid as i32)) else {
+            let _ = child.kill().await;
+            return None;
+        };
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        let reply = timeout(PROBE_TIMEOUT, async move {
+            let (mut stdin, stdout) = (stdin?, stdout?);
+            stdin.write_all(PROBE_REQUEST.as_bytes()).await.ok()?;
+            stdin.flush().await.ok()?;
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                let r = &v["response"];
+                if v["type"] != "control_response" || r["request_id"].as_str().is_some_and(|id| id != "c1") { continue; }
+                return (r["subtype"] == "success").then(|| r["response"].clone());
+            }
+            drop(stdin);
+            None
+        }).await.ok().flatten();
+        drop(group);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        reply
+    }
+    fn save_cache(&self) {
+        let Some(path) = self.cache_path.get() else { return };
+        let _guard = lock(&self.cache_lock);
+        let models = lock(&self.models).clone();
+        if models.is_empty() { return; }
+        let commands = lock(&self.commands).clone();
+        let (cli_version, probed_at_unix) = {
+            let st = lock(&self.probe_state);
+            (st.probed_version.clone().unwrap_or_default(), st.probed_at_unix.unwrap_or(0))
+        };
+        let cache = ClaudeModelsCache { version: MODELS_CACHE_VERSION, cli_version, probed_at_unix, models, commands };
+        if let Ok(bytes) = serde_json::to_vec(&cache) { let _ = write_private_file(path, &bytes); }
+    }
     pub(super) fn live_commands(&self) -> Vec<String> { lock(&self.commands).clone() }
     fn learn(&self, m: &HarnessManager, response: &Value) {
+        lock(&self.probe_state).last_attempt = Some(Instant::now());
         let models = parse_models(&response["models"]);
-        let commands: Vec<String> = array(&response["commands"])
-            .filter_map(|c| c.as_str().map(str::to_owned).or_else(|| string(c, "name")))
-            .filter(|name| !commands::is_blocked_cloud_slash(Provider::Claude, name))
-            .collect();
+        let commands = command_names(&response["commands"]);
         let mut changed = false;
-        if !models.is_empty() {
+        let fresh_models = !models.is_empty();
+        if fresh_models {
             let mut known = lock(&self.models);
             changed = *known != models;
             *known = models;
@@ -62,7 +228,10 @@ impl ClaudeManager {
             let mut known = lock(&self.commands);
             if known.is_empty() { *known = commands; changed = true; }
         }
+        // A live `initialize` reply is as fresh as a probe: stamp it so the cache isn't re-probed as stale.
+        if fresh_models { lock(&self.probe_state).probed_at_unix = Some(unix_now()); }
         if changed { *lock(&m.inner.capability_cache) = None; }
+        if changed || fresh_models { self.save_cache(); }
     }
     pub(super) async fn launch(
         &self, m: &HarnessManager, id: &str, cwd: Option<&str>, resume: Option<&str>, s: &ClaudeSettings,
@@ -339,8 +508,16 @@ impl Stream {
                         let k = bare(name);
                         !k.starts_with("__") && !terminal.contains(&k) && !INTERNAL_OR_TUI.contains(&k.as_str())
                     });
-                    let mut known = lock(&m.inner.claude.commands);
-                    if *known != cmds { *known = cmds; *lock(&m.inner.capability_cache) = None; }
+                    let changed = {
+                        let mut known = lock(&m.inner.claude.commands);
+                        let changed = *known != cmds;
+                        if changed { *known = cmds; }
+                        changed
+                    };
+                    if changed {
+                        *lock(&m.inner.capability_cache) = None;
+                        m.inner.claude.save_cache();
+                    }
                 }
             }
             "system" if v["subtype"] == "local_command_output" => {
@@ -604,14 +781,16 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn script(version: &str, body: &str) -> String {
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\n{body}")
+    }
     struct Cli(PathBuf);
     impl Cli {
         fn new(version: &str, body: &str) -> Self {
             use std::os::unix::fs::DirBuilderExt;
             let dir = std::env::temp_dir().join(format!("nocap-claude-{}", uid()));
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            let script = format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\n{body}");
-            fs::write(dir.join("claude"), script).unwrap();
+            fs::write(dir.join("claude"), script(version, body)).unwrap();
             fs::set_permissions(dir.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
             Self(dir)
         }
@@ -912,7 +1091,7 @@ mod tests {
         ].concat();
         let cli = Cli::new("2.1.336 (Claude Code)", &body);
         let m = cli.manager();
-        assert_eq!(m.probe_capabilities().await[1].models, fallback_models());
+        assert_eq!(model_rows(&m.probe_capabilities().await[1].models), [("opus", "Opus 5.5", true), ("haiku", "Haiku 5.5", false)]);
         let id = cli.create(&m, Some("hi")).await.unwrap();
         let waiting = until(&m, &id, |s| !s.pending_approvals.is_empty()).await;
         let a = &waiting.pending_approvals[0];
@@ -981,6 +1160,101 @@ mod tests {
             let reply: Value = serde_json::from_str(&fs::read_to_string(cli.0.join("claude.reply")).unwrap()).unwrap();
             assert_eq!(reply, json!({"type":"control_response","response":{"subtype":"success","request_id":"mcp","response":{"behavior":"allow","updatedInput":input}}}));
             m.shutdown().await;
+        }
+    }
+
+    const FAILING_INIT: &str = "echo spawned >> \"$0.count\"\nexit 1\n";
+    fn spawn_count(cli: &Cli) -> usize { fs::read_to_string(cli.0.join("claude.count")).map_or(0, |s| s.lines().count()) }
+
+    #[tokio::test]
+    async fn probe_proactively_discovers_models_without_launching_thread() {
+        let body = format!("printf '%s\\n' \"$@\" > \"$0.args\"\n{}cat > /dev/null\n", initialized(json!({
+            "commands":[{"name":"help"},"fixture-command"],
+            "models":[
+                {"value":"opus","resolvedModel":"claude-opus-6","displayName":"Opus 6","isDefault":true},
+                {"value":"fable","resolvedModel":"claude-fable-6","displayName":"Fable 6"},
+            ],
+        })));
+        let cli = Cli::new("2.1.400 (Claude Code)", &body);
+        let m = cli.manager();
+        let cap = &m.probe_capabilities().await[1];
+        assert!(cap.available);
+        assert_eq!(model_rows(&cap.models), [("opus", "Opus 6", true), ("fable", "Fable 6", false)]);
+        assert!(["help", "fixture-command"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
+        assert!(m.list_threads().is_empty());
+        let args = fs::read_to_string(cli.0.join("claude.args")).unwrap();
+        for flag in ["-p", "--no-session-persistence", "--permission-prompt-tool", "stream-json"] {
+            assert!(args.lines().any(|a| a == flag), "{flag} missing from {args}");
+        }
+        assert!(!args.contains("--resume") && !args.contains("--model"));
+        fs::remove_file(cli.0.join("claude.args")).unwrap();
+        *lock(&m.inner.capability_cache) = None;
+        assert_eq!(m.probe_capabilities().await[1].models, cap.models);
+        assert!(!cli.0.join("claude.args").exists(), "a fresh catalog for the same CLI is reused without spawning");
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn probe_falls_back_on_initialize_failure_with_backoff() {
+        let cli = Cli::new("2.1.400 (Claude Code)", FAILING_INIT);
+        let m = cli.manager();
+        let claude = &m.inner.claude;
+        let cap = claude.probe(None, false).await;
+        assert!(cap.available);
+        assert_eq!((cap.models, spawn_count(&cli)), (fallback_models(), 1));
+        assert_eq!((claude.probe(None, false).await.models, spawn_count(&cli)), (fallback_models(), 1), "a failed probe is not retried at once");
+        lock(&claude.probe_state).last_attempt = Instant::now().checked_sub(PROBE_RETRY_BACKOFF + Duration::from_secs(1));
+        claude.probe(None, false).await;
+        assert_eq!(spawn_count(&cli), 2, "the backoff expires");
+        claude.probe(None, true).await;
+        assert_eq!(spawn_count(&cli), 3, "a forced probe ignores the backoff");
+        fs::write(cli.0.join("claude"), script("2.1.401 (Claude Code)", FAILING_INIT)).unwrap();
+        claude.probe(None, false).await;
+        assert_eq!(spawn_count(&cli), 4, "a new CLI version is probed immediately");
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn models_cache_roundtrips_and_reprobes_on_version_change() {
+        let v1 = json!([{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","isDefault":true}]);
+        let cli = Cli::new("2.1.336 (Claude Code)", &(initialized(json!({"models":v1,"commands":["help"]})) + "cat > /dev/null\n"));
+        let store = cli.0.join("state").join("harness-threads.json");
+        let cache_file = cli.0.join("state").join("claude-models-cache.json");
+        let read_cache = || serde_json::from_slice::<ClaudeModelsCache>(&fs::read(&cache_file).unwrap()).unwrap();
+
+        let m = cli.manager().with_persistence(store.clone());
+        let models = m.probe_capabilities().await[1].models.clone();
+        assert_eq!(model_rows(&models), [("opus", "Opus 5.5", true)]);
+        let saved = read_cache();
+        assert_eq!((saved.version, saved.cli_version.as_str(), saved.commands.as_slice(), &saved.models),
+            (MODELS_CACHE_VERSION, "2.1.336 (Claude Code)", ["help".to_string()].as_slice(), &models));
+        assert!(saved.probed_at_unix > 0);
+        assert_eq!(fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777, 0o600);
+        m.shutdown().await;
+
+        fs::write(cli.0.join("claude"), script("2.1.336 (Claude Code)", FAILING_INIT)).unwrap();
+        let m = cli.manager().with_persistence(store.clone());
+        let cap = &m.probe_capabilities().await[1];
+        assert_eq!((model_rows(&cap.models), spawn_count(&cli)), (vec![("opus", "Opus 5.5", true)], 0), "the cache answers at startup");
+        assert!(cap.slash_commands.iter().any(|c| c == "help"));
+        m.shutdown().await;
+
+        let v2 = json!([
+            {"value":"opus","resolvedModel":"claude-opus-6","displayName":"Opus 6","isDefault":true},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"},
+        ]);
+        fs::write(cli.0.join("claude"), script("2.2.0 (Claude Code)", &(initialized(json!({"models":v2})) + "cat > /dev/null\n"))).unwrap();
+        let m = cli.manager().with_persistence(store.clone());
+        assert_eq!(model_rows(&m.probe_capabilities().await[1].models), [("opus", "Opus 6", true), ("haiku", "Haiku 5.5", false)]);
+        let saved = read_cache();
+        assert_eq!((saved.cli_version.as_str(), saved.models.len(), saved.commands.as_slice()), ("2.2.0 (Claude Code)", 2, ["help".to_string()].as_slice()));
+        m.shutdown().await;
+
+        for junk in ["{not json".to_string(), json!({"version":99,"cli_version":"x","probed_at_unix":1,"models":v1}).to_string()] {
+            fs::write(&cache_file, junk).unwrap();
+            let fresh = ClaudeManager::new(cli.0.join("claude"));
+            fresh.configure_cache_path(cache_file.clone());
+            assert!(lock(&fresh.models).is_empty() && lock(&fresh.probe_state).probed_version.is_none());
         }
     }
 

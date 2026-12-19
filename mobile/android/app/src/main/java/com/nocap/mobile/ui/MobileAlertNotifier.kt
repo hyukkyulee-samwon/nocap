@@ -40,6 +40,16 @@ object MobileAlertRules {
     private const val DEFAULT_FRESHNESS_MS = 30 * 60 * 1000L
     private const val APPROVAL_FRESHNESS_MS = 24 * 60 * 60 * 1000L
 
+    internal fun ongoingText(status: String, korean: Boolean): String = when (status) {
+        "connected" -> if (korean) "Mac 연결됨 · 알림 수신 중" else "Connected to Mac · Listening for alerts"
+        "connecting", "reconnecting" -> if (korean) "Mac 재연결 중..." else "Reconnecting to Mac..."
+        "repair_required" -> if (korean) "Mac 주소 변경됨 · 탭하여 재연결" else "Mac address changed · Tap to re-pair"
+        else -> if (korean) "Mac 연결 끊김 · 탭하여 확인" else "Disconnected from Mac · Tap to check"
+    }
+
+    internal fun enteredRepair(previous: String, current: String) =
+        previous != "repair_required" && current == "repair_required"
+
     fun evaluate(
         prev: AlertPrefsState,
         alertHead: AlertCursor?,
@@ -95,12 +105,15 @@ class MobileAlertNotifier(context: Context) {
         private const val SESSION_DONE = "nocap_session_done"
         private const val APPROVALS = "nocap_approvals"
         private const val QUOTA_RESETS = "nocap_quota_resets"
+        private const val CONNECTION_ALERTS = "nocap_connection_alerts"
+        private const val REPAIR_ID = 2
         private const val KEEP_ALIVE = "backgroundKeepAlive"
         private const val PENDING_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     }
 
     private val context = context.applicationContext
     private val prefs = this.context.getSharedPreferences("nocap_mobile_alerts", Context.MODE_PRIVATE)
+    private var repairAlertLatched = false
 
     var settings: MobileAlertSettings
         get() = MobileAlertSettings(
@@ -132,6 +145,7 @@ class MobileAlertNotifier(context: Context) {
                 NotificationChannel(SESSION_DONE, "작업 완료 알림 / Task Completion", high),
                 NotificationChannel(APPROVALS, "도구 승인 요청 / Tool Approvals", high),
                 NotificationChannel(QUOTA_RESETS, "쿼터 리셋 알림 / Quota Resets", high),
+                NotificationChannel(CONNECTION_ALERTS, "Mac 연결 알림 / Mac connection alerts", high),
             )
         )
     }
@@ -200,13 +214,52 @@ class MobileAlertNotifier(context: Context) {
         NotificationManagerCompat.from(context).notify("alert/${alert.streamId}/${alert.seq}", 1000, notification)
     }
 
-    internal fun ongoingNotification(): Notification {
+    private fun openAppIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        return PendingIntent.getActivity(context, 0, intent, PENDING_FLAGS)
+    }
+
+    internal fun connectionChanged(previous: String, current: String) {
+        val manager = NotificationManagerCompat.from(context)
+        if (current == "connected" || current == "disconnected") {
+            repairAlertLatched = false
+            manager.cancel(REPAIR_ID)
+        }
+        if (previous == "repair_required" && current != previous) manager.cancel(REPAIR_ID)
+        if (!MobileAlertRules.enteredRepair(previous, current) || repairAlertLatched) return
+        repairAlertLatched = true
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                context, Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val korean = context.resources.configuration.locales[0].language == "ko"
+        val body = if (korean) {
+            "임시 터널 주소가 바뀌어 연결이 끊겼습니다. 앱을 열어 QR 재스캔 또는 Tailscale 연결을 확인하세요."
+        } else {
+            "The temporary tunnel address changed. Open the app to rescan the QR code or check your Tailscale connection."
+        }
+        val notification = NotificationCompat.Builder(context, CONNECTION_ALERTS)
+            .setSmallIcon(R.drawable.ic_nocap)
+            .setContentTitle(if (korean) "⚠️ Mac 원격 주소 변경됨" else "⚠️ Mac remote address changed")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
+            .build()
+        manager.notify(REPAIR_ID, notification)
+    }
+
+    internal fun ongoingNotification(status: String = "connected"): Notification {
         val stop = Intent(context, NocapConnectionService::class.java).setAction(ACTION_STOP_SERVICE)
         val korean = context.resources.configuration.locales[0].language == "ko"
         return NotificationCompat.Builder(context, BACKGROUND)
             .setSmallIcon(R.drawable.ic_nocap)
             .setContentTitle(context.getString(R.string.app_name))
-            .setContentText(if (korean) "페어링된 Mac의 알림을 수신 중입니다" else "Listening for alerts from your paired Mac")
+            .setContentText(MobileAlertRules.ongoingText(status, korean))
+            .setContentIntent(openAppIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(0, if (korean) "백그라운드 알림 끄기" else "Stop", PendingIntent.getService(context, 0, stop, PENDING_FLAGS))

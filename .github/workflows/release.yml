@@ -7,19 +7,116 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (e.g. v1.1.0)'
+        description: 'Existing release tag (e.g. v1.9.3)'
         required: true
 
-permissions:
-  contents: write
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  validate:
+    name: Validate release tag & commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      is_prerelease: ${{ steps.check.outputs.is_prerelease }}
+      checkout_ref: ${{ steps.check.outputs.checkout_ref }}
+    steps:
+      - name: Validate strict SemVer tag and resolve immutable commit SHA
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "$INPUT_TAG" ]; then
+              echo "::error::workflow_dispatch tag input must not be empty."
+              exit 1
+            fi
+            TAG="$INPUT_TAG"
+          else
+            if [ "$REF_TYPE" != "tag" ]; then
+              echo "::error::Push trigger must be a Git tag ref."
+              exit 1
+            fi
+            TAG="$REF_NAME"
+          fi
+
+          # Strict SemVer 2.0.0 with leading 'v' (no leading zeros, no empty prerelease identifiers)
+          SEMVER_RE='^v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+            echo "::error::Invalid SemVer release tag format. Expected vX.Y.Z or vX.Y.Z-prerelease."
+            exit 1
+          fi
+
+          VERSION="${BASH_REMATCH[1]}"
+          PRERELEASE_PART="${BASH_REMATCH[5]:-}"
+          IS_PRERELEASE="false"
+          if [ -n "$PRERELEASE_PART" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            REF_JSON="$(gh api "repos/${REPO}/git/ref/tags/${TAG}")"
+            OBJ_TYPE="$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            OBJ_SHA="$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            HOPS=0
+            while [ "$OBJ_TYPE" = "tag" ]; do
+              HOPS=$((HOPS + 1))
+              if [ "$HOPS" -gt 5 ]; then
+                echo "::error::Tag object indirection exceeded 5 hops."
+                exit 1
+              fi
+              TAG_JSON="$(gh api "repos/${REPO}/git/tags/${OBJ_SHA}")"
+              OBJ_TYPE="$(printf '%s' "$TAG_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+              OBJ_SHA="$(printf '%s' "$TAG_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+            done
+            if [ "$OBJ_TYPE" != "commit" ]; then
+              echo "::error::Resolved tag target is not a commit."
+              exit 1
+            fi
+            CHECKOUT_REF="$OBJ_SHA"
+          else
+            CHECKOUT_REF="$EVENT_SHA"
+          fi
+
+          if [[ ! "$CHECKOUT_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved commit SHA is invalid."
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "checkout_ref=${CHECKOUT_REF}"
+          } >> "$GITHUB_OUTPUT"
+
   build-macos:
     name: Build nocap.app (macOS arm64)
-    runs-on: macos-14
+    needs: validate
+    runs-on: macos-15
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
+      - name: Checkout immutable commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -28,25 +125,367 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Install web dependencies
-        run: cd web && bun install --frozen-lockfile || bun install
+        working-directory: web
+        run: bun install --frozen-lockfile
 
       - name: Build nocap.app
-        run: ./macos/build-app.sh
+        run: |
+          set -euo pipefail
+          ./macos/build-app.sh
+
+      - name: Verify bundle identity, version, and arm64 architecture
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          PLIST="nocap.app/Contents/Info.plist"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          if [ "$BUNDLE_ID" != "local.nocap.app" ]; then
+            echo "::error::Unexpected CFBundleIdentifier: $BUNDLE_ID"
+            exit 1
+          fi
+          if [ "$BUNDLE_VER" != "$EXPECTED_VERSION" ]; then
+            echo "::error::CFBundleShortVersionString ($BUNDLE_VER) does not match tag version ($EXPECTED_VERSION)"
+            exit 1
+          fi
+          for BIN in "nocap.app/Contents/MacOS/nocap" "nocap.app/Contents/Resources/nocap-server"; do
+            ARCHS="$(lipo -archs "$BIN")"
+            if [[ " $ARCHS " != *" arm64 "* ]]; then
+              echo "::error::Binary $BIN missing arm64 slice (got: $ARCHS)"
+              exit 1
+            fi
+          done
 
       - name: Package nocap-macos-arm64.zip
         run: |
+          set -euo pipefail
           ditto -c -k --sequesterRsrc --keepParent nocap.app nocap-macos-arm64.zip
           shasum -a 256 nocap-macos-arm64.zip > nocap-macos-arm64.zip.sha256
 
-      - name: Upload asset to GitHub Release
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nocap-macos-arm64
+          path: |
+            nocap-macos-arm64.zip
+            nocap-macos-arm64.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release asset
+    needs: [validate, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-publish
+      queue: max
+      cancel-in-progress: false
+    outputs:
+      sha256: ${{ steps.publish.outputs.sha256 }}
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nocap-macos-arm64
+
+      - name: Verify artifact digest
+        run: |
+          set -euo pipefail
+          sha256sum -c nocap-macos-arm64.zip.sha256
+
+      - name: Publish immutable release asset
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          EXPECTED_SHA: ${{ needs.validate.outputs.checkout_ref }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" nocap-macos-arm64.zip nocap-macos-arm64.zip.sha256 --clobber
-          else
-            gh release create "$TAG" nocap-macos-arm64.zip nocap-macos-arm64.zip.sha256 \
-              --title "nocap $TAG" \
-              --generate-notes
+          set -euo pipefail
+          LOCAL_SHA="$(awk '{print $1}' nocap-macos-arm64.zip.sha256)"
+          if [[ ! "$LOCAL_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid SHA256 digest."
+            exit 1
           fi
+
+          # Re-resolve and peel the tag immediately before publication to guard against moved tags
+          REF_JSON="$(gh api "repos/${REPO}/git/ref/tags/${TAG}")"
+          OBJ_TYPE="$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+          OBJ_SHA="$(printf '%s' "$REF_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+          HOPS=0
+          while [ "$OBJ_TYPE" = "tag" ]; do
+            HOPS=$((HOPS + 1))
+            if [ "$HOPS" -gt 5 ]; then
+              echo "::error::Tag object indirection exceeded 5 hops."
+              exit 1
+            fi
+            TAG_JSON="$(gh api "repos/${REPO}/git/tags/${OBJ_SHA}")"
+            OBJ_TYPE="$(printf '%s' "$TAG_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["type"])')"
+            OBJ_SHA="$(printf '%s' "$TAG_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"]["sha"])')"
+          done
+          if [ "$OBJ_TYPE" != "commit" ] || [ "$OBJ_SHA" != "$EXPECTED_SHA" ]; then
+            echo "::error::Tag $TAG moved since validation (expected $EXPECTED_SHA, got $OBJ_TYPE $OBJ_SHA). Refusing to publish."
+            exit 1
+          fi
+
+          TMP_REL="$(mktemp)"
+          TMP_ERR="$(mktemp)"
+          TMP_EXISTING_ZIP="$(mktemp)"
+          TMP_EXISTING_SUM="$(mktemp)"
+          trap 'rm -f "$TMP_REL" "$TMP_ERR" "$TMP_EXISTING_ZIP" "$TMP_EXISTING_SUM"' EXIT
+
+          # Distinguish HTTP 404 (missing release) from auth/transient errors
+          if gh api "repos/${REPO}/releases/tags/${TAG}" > "$TMP_REL" 2> "$TMP_ERR"; then
+            REL_EXISTS="true"
+          elif grep -q "HTTP 404" "$TMP_ERR"; then
+            REL_EXISTS="false"
+          else
+            cat "$TMP_ERR" >&2
+            exit 1
+          fi
+
+          if [ "$REL_EXISTS" = "true" ]; then
+            MISSING_ASSETS=()
+
+            ZIP_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"]=="nocap-macos-arm64.zip"), ""))' "$TMP_REL")"
+            if [ -n "$ZIP_URL" ]; then
+              curl -fsSL "$ZIP_URL" -o "$TMP_EXISTING_ZIP"
+              REMOTE_SHA="$(sha256sum "$TMP_EXISTING_ZIP" | awk '{print $1}')"
+              if [ "$REMOTE_SHA" != "$LOCAL_SHA" ]; then
+                echo "::error::Published asset nocap-macos-arm64.zip for $TAG already exists with a different SHA256 ($REMOTE_SHA != $LOCAL_SHA). Refusing to overwrite immutable release."
+                exit 1
+              fi
+              echo "::notice::Published asset nocap-macos-arm64.zip for $TAG already matches SHA256; reusing."
+            else
+              MISSING_ASSETS+=("nocap-macos-arm64.zip")
+            fi
+
+            SUM_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"]=="nocap-macos-arm64.zip.sha256"), ""))' "$TMP_REL")"
+            if [ -n "$SUM_URL" ]; then
+              curl -fsSL "$SUM_URL" -o "$TMP_EXISTING_SUM"
+              REMOTE_SUM="$(awk '{print $1}' "$TMP_EXISTING_SUM")"
+              if [ "$REMOTE_SUM" != "$LOCAL_SHA" ]; then
+                echo "::error::Published checksum asset nocap-macos-arm64.zip.sha256 for $TAG conflicts with artifact SHA256 ($REMOTE_SUM != $LOCAL_SHA). Refusing to overwrite immutable release."
+                exit 1
+              fi
+              echo "::notice::Published asset nocap-macos-arm64.zip.sha256 for $TAG already matches SHA256; reusing."
+            else
+              MISSING_ASSETS+=("nocap-macos-arm64.zip.sha256")
+            fi
+
+            if [ "${#MISSING_ASSETS[@]}" -gt 0 ]; then
+              gh release upload "$TAG" "${MISSING_ASSETS[@]}"
+            fi
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "nocap-macos-arm64.zip"
+              "nocap-macos-arm64.zip.sha256"
+              "--title" "nocap $TAG"
+              "--generate-notes"
+              "--verify-tag"
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=("--prerelease" "--latest=false")
+            else
+              # Avoid demoting a newer existing Latest release when backfilling an older tag
+              LATEST_ERR="$(mktemp)"
+              if LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2> "$LATEST_ERR")"; then
+                IS_OLDER="$(VERSION="$VERSION" LATEST_TAG="$LATEST_TAG" python3 - <<'PY'
+          import os, re
+          def parse(v):
+              m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', v)
+              return tuple(map(int, m.groups())) if m else None
+          cur = parse(os.environ["VERSION"])
+          lat = parse(os.environ["LATEST_TAG"])
+          print("true" if (cur and lat and cur < lat) else "false")
+          PY
+                )"
+                if [ "$IS_OLDER" = "true" ]; then
+                  CREATE_ARGS+=("--latest=false")
+                fi
+              elif ! grep -q "HTTP 404" "$LATEST_ERR"; then
+                cat "$LATEST_ERR" >&2
+                rm -f "$LATEST_ERR"
+                exit 1
+              fi
+              rm -f "$LATEST_ERR"
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+
+          echo "sha256=${LOCAL_SHA}" >> "$GITHUB_OUTPUT"
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap cask
+    needs: [validate, publish-release]
+    if: needs.validate.outputs.is_prerelease == 'false'
+    runs-on: ubuntu-latest
+    permissions: {}
+    concurrency:
+      group: homebrew-tap-update
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - name: Sync Casks/nocap.rb from published release digest
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_SHA256: ${{ needs.publish-release.outputs.sha256 }}
+          TAP_REPO: hyukkyulee-samwon/homebrew-tap
+          CASK_PATH: Casks/nocap.rb
+          TAP_BRANCH: main
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap cask update."
+            exit 0
+          fi
+
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or invalid verified build SHA256 digest."
+            exit 1
+          fi
+
+          TMP_ZIP="$(mktemp)"
+          TMP_CURRENT="$(mktemp)"
+          TMP_UPDATE="$(mktemp)"
+          TMP_ERR="$(mktemp)"
+          trap 'rm -f "$TMP_ZIP" "$TMP_CURRENT" "$TMP_UPDATE" "$TMP_ERR"' EXIT
+
+          # Hash the exact published release asset bytes and confirm equality with verified build digest
+          ASSET_URL="https://github.com/${REPO}/releases/download/${TAG}/nocap-macos-arm64.zip"
+          curl -fsSL "$ASSET_URL" -o "$TMP_ZIP"
+          SHA256="$(sha256sum "$TMP_ZIP" | awk '{print $1}')"
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid published asset SHA256 digest."
+            exit 1
+          fi
+          if [ "$SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Published release SHA256 ($SHA256) does not match verified build SHA256 ($EXPECTED_SHA256). Refusing to update Homebrew Tap."
+            exit 1
+          fi
+
+          for ATTEMPT in 1 2 3; do
+            rm -f "$TMP_UPDATE" "$TMP_ERR"
+            GH_TOKEN="$HOMEBREW_TAP_TOKEN" gh api \
+              "repos/${TAP_REPO}/contents/${CASK_PATH}?ref=${TAP_BRANCH}" \
+              > "$TMP_CURRENT"
+
+            VERSION="$VERSION" SHA256="$SHA256" TAP_BRANCH="$TAP_BRANCH" \
+              TMP_CURRENT="$TMP_CURRENT" TMP_UPDATE="$TMP_UPDATE" \
+              python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          version = os.environ["VERSION"]
+          new_sha = os.environ["SHA256"]
+          branch = os.environ["TAP_BRANCH"]
+          tmp_current = os.environ["TMP_CURRENT"]
+          tmp_update = os.environ["TMP_UPDATE"]
+
+          with open(tmp_current, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          blob_sha = data["sha"]
+          content = base64.b64decode(data["content"]).decode("utf-8")
+
+          ver_matches = re.findall(r'^(\s*version\s+")(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)("\s*)$', content, flags=re.M)
+          if len(ver_matches) != 1:
+              print(f"::error::Expected exactly 1 SemVer version line in cask, found {len(ver_matches)}", file=sys.stderr)
+              sys.exit(1)
+          cur_version = f"{ver_matches[0][1]}.{ver_matches[0][2]}.{ver_matches[0][3]}"
+
+          sha_matches = re.findall(r'^(\s*sha256\s+")([0-9a-f]{64})("\s*)$', content, flags=re.M)
+          if len(sha_matches) != 1:
+              print(f"::error::Expected exactly 1 sha256 line in cask, found {len(sha_matches)}", file=sys.stderr)
+              sys.exit(1)
+          cur_sha = sha_matches[0][1]
+
+          def parse_ver(v: str) -> tuple[int, int, int]:
+              parts = v.split(".")
+              return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+          new_tuple = parse_ver(version)
+          cur_tuple = parse_ver(cur_version)
+
+          if new_tuple < cur_tuple:
+              print(f"::notice::Current Homebrew Tap cask v{cur_version} is newer than v{version}; skipping downgrade.")
+              sys.exit(0)
+
+          if new_tuple == cur_tuple and new_sha == cur_sha:
+              print(f"::notice::Homebrew Tap cask is already at v{version} with matching sha256; skipping.")
+              sys.exit(0)
+
+          if new_tuple == cur_tuple and new_sha != cur_sha:
+              print(f"::error::Homebrew Tap cask is already at v{version} with a different sha256 ({cur_sha} != {new_sha}). Refusing to mutate published version.", file=sys.stderr)
+              sys.exit(1)
+
+          message = f"chore(cask): bump nocap to v{version}"
+
+          updated, n_ver = re.subn(
+              r'^(\s*version\s+")(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)("\s*)$',
+              rf'\g<1>{version}\g<2>',
+              content,
+              count=1,
+              flags=re.M,
+          )
+          if n_ver != 1:
+              print(f"::error::Failed to update version line (count={n_ver})", file=sys.stderr)
+              sys.exit(1)
+
+          updated, n_sha = re.subn(
+              r'^(\s*sha256\s+")[0-9a-f]{64}("\s*)$',
+              rf'\g<1>{new_sha}\g<2>',
+              updated,
+              count=1,
+              flags=re.M,
+          )
+          if n_sha != 1:
+              print(f"::error::Failed to update sha256 line (count={n_sha})", file=sys.stderr)
+              sys.exit(1)
+
+          subprocess.run(["ruby", "-c"], input=updated, text=True, check=True)
+
+          payload = {
+              "message": message,
+              "content": base64.b64encode(updated.encode("utf-8")).decode("ascii"),
+              "sha": blob_sha,
+              "branch": branch,
+          }
+          with open(tmp_update, "w", encoding="utf-8") as f:
+              json.dump(payload, f)
+          PY
+
+            if [ ! -s "$TMP_UPDATE" ]; then
+              exit 0
+            fi
+
+            if GH_TOKEN="$HOMEBREW_TAP_TOKEN" gh api -X PUT \
+              "repos/${TAP_REPO}/contents/${CASK_PATH}" \
+              --input "$TMP_UPDATE" \
+              --jq '{commit: .commit.sha, url: .commit.html_url}' 2> "$TMP_ERR"; then
+              exit 0
+            fi
+
+            if grep -q "HTTP 409" "$TMP_ERR" && [ "$ATTEMPT" -lt 3 ]; then
+              echo "::notice::Conflict (HTTP 409) updating Homebrew Tap cask; retrying (${ATTEMPT}/3)..."
+              sleep 2
+              continue
+            fi
+
+            cat "$TMP_ERR" >&2
+            exit 1
+          done

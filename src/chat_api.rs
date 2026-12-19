@@ -436,6 +436,10 @@ mod quota_projection {
             last_attempt_at: iso(s.last_attempt_at),
             last_attempt_outcome: s.last_attempt_outcome.as_deref().map(public_text),
             last_attempt_error: s.last_attempt_error.as_deref().map(public_text),
+            last_attempt_provider: s.last_attempt_provider.map(map_provider),
+            last_attempt_account_label: s.last_attempt_account_label.as_deref().map(public_text),
+            last_attempt_credit_label: s.last_attempt_credit_label.as_deref().map(public_text),
+            last_attempt_detail: s.last_attempt_detail.as_deref().map(public_text),
         }
     }
 
@@ -588,6 +592,9 @@ fn native_session_watcher() -> harness::ws::SessionWatcher {
 }
 
 impl RemoteBridge for AppRemoteBridge {
+    fn advertised_endpoints(&self) -> Bf<'_, Vec<String>> {
+        Box::pin(async move { self.state.upgrade().map(|s| s.remote.advertised_endpoints()).unwrap_or_default() })
+    }
     fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async move { self.harness.probe_capabilities().await }) }
     fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> {
         Box::pin(async move { match self.state.upgrade() { Some(s) => project_cook_order(&s).await, None => Vec::new() } })
@@ -671,6 +678,7 @@ impl RemoteBridge for AppRemoteBridge {
     fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async move { self.harness.list_threads() }) }
     fn get_snapshot(&self, id: String) -> Bf<'_, Option<ThreadSnapshot>> { Box::pin(async move { self.harness.get_snapshot(&id) }) }
     fn recent_sessions(&self) -> Bf<'_, Vec<RemoteRecentSession>> { Box::pin(self.visible_recent_sessions()) }
+    fn normalize_search_query(&self, q: &str) -> String { crate::sessions::compose_hangul(q) }
     fn search_sessions(&self, q: RemoteSessionSearchQuery) -> Bf<'_, RemoteSessionSearchReply> {
         Box::pin(async move { search_unified_live_and_recent(&self.harness, q, true, false).await })
     }
@@ -686,6 +694,18 @@ impl RemoteBridge for AppRemoteBridge {
             let detail = tokio::task::spawn_blocking(move || crate::sessions::get_session_detail(kind, &id))
                 .await.ok().flatten().ok_or("not_found")?;
             project_transcript(detail, |p, id| self.harness.may_resume(p, id))
+        })
+    }
+    fn queue_session_prompt(&self, dev: AuthenticatedDevice, p: Provider, id: String, prompt: String) -> Bf<'_, Result<String, String>> {
+        Box::pin(async move {
+            if p != Provider::Codex { return Err("unsupported".into()); }
+            let detail = tokio::task::spawn_blocking(move || crate::sessions::get_session_detail(provider_kind(p), &id))
+                .await.ok().flatten().ok_or("not_found")?;
+            let resume_id = detail.summary.resume_id.as_deref()
+                .filter(|rid| !detail.summary.is_background_worker && self.acting_for(&dev).may_resume(Provider::Codex, rid))
+                .ok_or("not_found")?
+                .to_owned();
+            crate::sessions::queue_codex_prompt_for_session(&resume_id, detail.summary.cwd.as_deref(), &prompt).await
         })
     }
     fn close_thread<'a>(&'a self, dev: AuthenticatedDevice, tid: &'a str) -> Bf<'a, Result<(), String>> {
@@ -756,12 +776,15 @@ impl RemoteBridge for AppRemoteBridge {
         })
     }
     fn handle_ws(&self, socket: WebSocket, dev: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> Bf<'_, ()> {
+        self.handle_ws_with_shutdown(socket, dev, revoke_rx, None)
+    }
+    fn handle_ws_with_shutdown(&self, socket: WebSocket, dev: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> Bf<'_, ()> {
         Box::pin(async move {
             let (auth, id) = (self.auth.clone(), dev.device_id.clone());
             let scope = move || auth.device(&id).map(|d| harness::RemoteScope { write: d.allow_write, approvals: d.allow_approvals });
-            harness::ws::serve_ws_with_watcher(socket, self.harness.clone(), self.cook_order(),
+            harness::ws::serve_ws_with_shutdown(socket, self.harness.clone(), self.cook_order(),
                 Some(harness::ws::WsDevice { id: dev.device_id, revocations: revoke_rx, scope: Box::new(scope) }),
-                Some(native_session_watcher())).await;
+                Some(native_session_watcher()), shutdown).await;
         })
     }
 }
@@ -1177,6 +1200,7 @@ fn save_remote_disabled(path: &FsPath) {
 pub fn spawn_remote_supervisor(state: &Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
     let path = remote_config_path(state)?;
     let (gateway, weak) = (state.remote.clone(), Arc::downgrade(state));
+    gateway.set_desired_enabled(RemoteConfig::load(&path).is_some_and(|cfg| cfg.enabled));
     Some(tokio::spawn(remote::supervise(gateway, path, move || weak.upgrade().map(|s| remote_bridge(&s)))))
 }
 
@@ -1188,7 +1212,7 @@ async fn ensure_remote(
         None => None,
     };
     match loaded {
-        Some(cfg) if cfg.enabled => gateway.ensure(&cfg, bridge()).await,
+        Some(cfg) if cfg.enabled || !gateway.is_enabled() => gateway.ensure(&cfg, bridge()).await,
         _ if gateway.is_enabled() => gateway.ensure(&RemoteConfig { enabled: true, ..Default::default() }, bridge()).await,
         _ => Ok(gateway.status()),
     }
@@ -1198,7 +1222,27 @@ pub async fn post_remote_ensure(State(state): App) -> impl IntoResponse {
     let path = remote_config_path(&state);
     harness_json(ensure_remote(&state.remote, path.as_deref(), || remote_bridge(&state)).await, StatusCode::SERVICE_UNAVAILABLE)
 }
-pub async fn get_remote_status(State(state): App) -> impl IntoResponse { Json(state.remote.status()) }
+fn desktop_remote_status(gateway: &remote::RemoteGateway) -> RemoteStatus { with_desktop_enabled(gateway.status()) }
+
+fn with_desktop_enabled(mut status: RemoteStatus) -> RemoteStatus {
+    // Older menu bars use enabled for keep-awake and listening for readiness.
+    status.enabled |= status.desired_enabled;
+    status
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RemoteStatusQuery { refresh: Option<String> }
+
+impl RemoteStatusQuery {
+    fn wants_refresh(&self) -> bool {
+        self.refresh.as_deref().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+    }
+}
+
+pub async fn get_remote_status(State(state): App, Query(q): Query<RemoteStatusQuery>) -> impl IntoResponse {
+    Json(if q.wants_refresh() { with_desktop_enabled(state.remote.refresh_tailscale_now().await) } else { desktop_remote_status(&state.remote) })
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -1483,6 +1527,10 @@ mod tests {
             next_expires_at: Some(at), next_trigger_at: Some(at), next_usable_now: false, next_has_usage: true,
             next_skip_reason: Some("Wait fixture@example.invalid".into()), last_attempt_at: Some(at),
             last_attempt_outcome: Some("failed".into()), last_attempt_error: Some("Retry fixture@example.invalid".into()),
+            last_attempt_provider: Some(ProviderKind::Codex),
+            last_attempt_account_label: Some("fixture@example.invalid".into()),
+            last_attempt_credit_label: Some("Codex Reset #1".into()),
+            last_attempt_detail: Some("Weekly 71% used → reset (fixture@example.invalid)".into()),
         };
         let q = quota_projection::project(&snap, dash, Default::default(), None, Some(&status));
         assert!(q.timeline.iter().any(|e| e.kind == "final_cycle" && e.at == at.to_rfc3339()));
@@ -1498,6 +1546,10 @@ mod tests {
         assert_eq!(s.next_credit_label.as_deref(), Some("Credit fi•••"));
         assert_eq!(s.next_skip_reason.as_deref(), Some("Wait fi•••"));
         assert_eq!(s.last_attempt_error.as_deref(), Some("Retry fi•••"));
+        assert_eq!(s.last_attempt_provider, Some(Provider::Codex));
+        assert_eq!(s.last_attempt_account_label.as_deref(), Some("fi•••"));
+        assert_eq!(s.last_attempt_credit_label.as_deref(), Some("Codex Reset #1"));
+        assert_eq!(s.last_attempt_detail.as_deref(), Some("Weekly 71% used → reset (fi•••)"));
         let policy = &q.protected_capacity[0];
         assert_eq!((policy.provider, policy.protected_pct), (Provider::Claude, 25.0));
         assert_eq!(policy.protected_until, Some(at.to_rfc3339()));
@@ -1717,6 +1769,9 @@ mod tests {
 
     struct NoBridge;
     impl RemoteBridge for NoBridge {
+        fn advertised_endpoints(&self) -> Bf<'_, Vec<String>> {
+            Box::pin(async { vec!["https://fixture.trycloudflare.com".into(), "http://100.64.1.2:4748".into()] })
+        }
         fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async { Vec::new() }) }
         fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> { Box::pin(async { Vec::new() }) }
         fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async { Vec::new() }) }
@@ -1728,6 +1783,41 @@ mod tests {
         fn resolve_approval(&self, _: AuthenticatedDevice, _: String, _: ApprovalResolution) -> Bf<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
         fn activate_codex_account(&self, _: String) -> Bf<'_, Result<String, String>> { Box::pin(async { Err("unsupported".into()) }) }
         fn handle_ws(&self, _: WebSocket, _: AuthenticatedDevice, _: broadcast::Receiver<String>) -> Bf<'_, ()> { Box::pin(async {}) }
+    }
+
+    #[test]
+    fn desktop_keeps_awake_while_a_desired_listener_is_restarting() {
+        let gw = remote::RemoteGateway::default();
+        gw.set_desired_enabled(true);
+        let status = desktop_remote_status(&gw);
+        assert!(status.enabled && status.desired_enabled && !status.listening);
+        assert!(gw.needs_attention() && !gw.is_enabled());
+        gw.set_desired_enabled(false);
+        assert!(!desktop_remote_status(&gw).enabled);
+    }
+
+    #[test]
+    fn remote_status_refresh_query_accepts_one_and_true() {
+        let wants = |v: Option<&str>| RemoteStatusQuery { refresh: v.map(str::to_owned) }.wants_refresh();
+        assert!(wants(Some("1")) && wants(Some("true")) && wants(Some("TRUE")));
+        assert!(!wants(None) && !wants(Some("0")) && !wants(Some("false")) && !wants(Some("")));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_returns_bridge_endpoints_in_order() {
+        use axum::{body::{Body, to_bytes}, extract::Request};
+        let auth = remote::RemoteAuthStore::new();
+        let phone = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, false, false).code, "Phone").unwrap();
+        let mut service = remote::build_remote_router(auth, Arc::new(NoBridge)).into_service::<Body>();
+        let req = Request::get("/api/remote/bootstrap")
+            .header("authorization", format!("Bearer {}", phone.bearer_token)).body(Body::empty()).unwrap();
+        async fn dispatch<S: axum::ServiceExt<Request>>(r: &mut S, req: Request) -> S::Response
+        where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
+        let reply = dispatch(&mut service, req).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let data = to_bytes(reply.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(body["endpoints"], serde_json::json!(["https://fixture.trycloudflare.com", "http://100.64.1.2:4748"]));
     }
 
     #[tokio::test]

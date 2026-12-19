@@ -109,6 +109,8 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
         let methods = [
             m!("nativeConnect", "(JLjava/lang/String;Ljava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeConnect),
             m!("nativeDisconnect", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDisconnect),
+            m!("nativeNetworkChanged", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged),
+            m!("nativeDismissError", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDismissError),
             m!("nativePair", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativePair),
             m!("nativeSendCommand", "(JLjava/lang/String;)Z", Java_com_nocap_mobile_core_NativeCore_nativeSendCommand),
             m!("nativeSelectThread", "(JLjava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeSelectThread),

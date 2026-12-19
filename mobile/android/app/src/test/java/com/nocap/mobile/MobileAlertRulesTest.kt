@@ -16,6 +16,28 @@ class MobileAlertRulesTest {
     private val settings = MobileAlertSettings()
     private val paired = AlertPrefsState("mac", 10uL, emptyList())
 
+    @Test fun ongoingNotificationReflectsConnectionStatusInBothLanguages() {
+        fun check(status: String, ko: String, en: String) {
+            assertEquals(ko, MobileAlertRules.ongoingText(status, korean = true))
+            assertEquals(en, MobileAlertRules.ongoingText(status, korean = false))
+        }
+        check("connected", "Mac 연결됨 · 알림 수신 중", "Connected to Mac · Listening for alerts")
+        for (status in listOf("connecting", "reconnecting")) {
+            check(status, "Mac 재연결 중...", "Reconnecting to Mac...")
+        }
+        check("repair_required", "Mac 주소 변경됨 · 탭하여 재연결", "Mac address changed · Tap to re-pair")
+        for (status in listOf("error", "disconnected", "unknown")) {
+            check(status, "Mac 연결 끊김 · 탭하여 확인", "Disconnected from Mac · Tap to check")
+        }
+    }
+
+    @Test fun repairAlertPostsOnlyOnEntryAndRearmsWhenTheStatusChanges() {
+        val statuses = listOf("connecting", "repair_required", "repair_required", "repair_required",
+            "connecting", "connected", "reconnecting", "repair_required", "repair_required")
+        assertEquals(listOf(true, false, false, false, false, false, true, false),
+            statuses.zipWithNext(MobileAlertRules::enteredRepair))
+    }
+
     private fun alert(
         seq: Int,
         category: MobileAlertCategory = MobileAlertCategory.SessionDone,

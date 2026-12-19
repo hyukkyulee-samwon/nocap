@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
 import { api, type RelayPreviewRequest } from './api';
 import { CloseButton, isModalOpen, modalBody, modalHeader, ModalShell, useEscape } from './components/modalShared';
 import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
@@ -13,7 +13,7 @@ import type {
 } from './types';
 import { AlertsStrip } from './components/AlertsStrip';
 import { AdvisorHero } from './components/AdvisorHero';
-import { TimelineStrip } from './components/TimelineStrip';
+import { autoRedeemAttempt, demoAutoRedeem, notificationMasker, TimelineStrip } from './components/TimelineStrip';
 import { AccountCard, type AccountCardActions } from './components/AccountCard';
 import { LogoMark } from './components/Logo';
 import { CommandPalette, HardwareLed, type CommandItem } from './components/InstrumentPrimitives';
@@ -61,11 +61,15 @@ function LazySlot({ lang, fallback = null, children }: { lang: Lang; fallback?: 
   return <LazyChunkBoundary lang={lang}><Suspense fallback={fallback}>{children}</Suspense></LazyChunkBoundary>;
 }
 
+type LiveNotification = Pick<NotificationHistoryItem, 'id' | 'title' | 'body' | 'action'>;
+type LiveAlert = Omit<LiveNotification, 'action'> & { tone: 'ok' | 'warn' | 'danger' | 'info' };
+
 declare global {
   interface Window {
     __nocapNativeGoogleBilling?: boolean; __nocapNativeClaudeBilling?: boolean; __nocapNativeApiCreditBalance?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenNotifications?: () => void;
+    __nocapOnLiveNotifications?: (items: LiveNotification[]) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
     __nocapOpenThread?: (threadId: string) => void; __nocapSwitchAccount?: (accountId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
@@ -160,7 +164,7 @@ function PaceMarkerPopover({ lang }: { lang: Lang }) {
 const alias = (index: number) => 'AGENT ' + String(index + 1).padStart(2, '0');
 
 // Project display-only data before passing it to dashboard panels, including tooltips.
-function demoDashboard(data: DashboardResponse): DashboardResponse {
+function demoDashboard(data: DashboardResponse, lang: Lang): DashboardResponse {
   const labels = new Map(data.accounts.map((a, i) => [a.id, alias(i)]));
   return {
     ...data,
@@ -179,9 +183,7 @@ function demoDashboard(data: DashboardResponse): DashboardResponse {
     timeline: data.timeline.map(e => ({
       ...e, account_label: labels.get(e.account_id ?? '') ?? '', title: e.kind.replaceAll('_', ' '), detail: '', policy_note: null,
     })),
-    auto_redeem_status: data.auto_redeem_status && {
-      ...data.auto_redeem_status, next_account_label: null, next_credit_label: null, last_attempt_error: null, next_skip_reason: null,
-    },
+    auto_redeem_status: data.auto_redeem_status && demoAutoRedeem(data.auto_redeem_status, lang),
     protected_capacity: data.protected_capacity?.map(p => ({ ...p, note: null })),
   };
 }
@@ -196,6 +198,165 @@ function DemoNotice({ lang, onClose }: { lang: Lang; onClose: () => void }) {
     </header>
     <p className={modalBody + ' text-xs'}>{t('개인 정보가 포함된 화면입니다. 데모 모드를 끈 후 열어 주세요.', 'Turn off Demo mode to open this view. It contains private information.')}</p>
   </ModalShell>;
+}
+
+const DISMISSED_ATTEMPT = 'nocap-dismissed-auto-redeem';
+const resetAlert = /리셋권|자동 사용|auto[-_ ]?redeem|banked[-_ ]?reset/i;
+const TERMINAL_REDEEM_OUTCOMES = new Set(['redeemed', 'failed', 'skipped', 'missed']);
+
+function rememberDismissedAttempt(id: string) {
+  try { sessionStorage.setItem(DISMISSED_ATTEMPT, id); } catch { /* storage disabled */ }
+}
+
+function notificationTone(title: string): LiveAlert['tone'] {
+  if (/실패|오류|놓침|failed|failure|missed|error|❌/i.test(title)) return 'danger';
+  if (/건너뜀|재시도|경고|만료 임박|skip|retry|warning|⚠|⏭/i.test(title)) return 'warn';
+  if (/완료|성공|redeemed|success|✅/i.test(title)) return 'ok';
+  return 'info';
+}
+
+function bodyMentionsAccount(body: string, account?: string | null): boolean {
+  if (!account) return true;
+  if (body.includes(account)) return true;
+  const masked = maskIdentity(account, true);
+  return masked.length > 0 && body.includes(masked);
+}
+
+function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
+  data: DashboardResponse | null; lang: Lang; privacy: boolean; presentationMode: boolean; onOpenHistory: () => void;
+}) {
+  const t = tr(lang);
+  const [liveAlert, setLiveAlert] = useState<(LiveAlert & { stickyOutcome?: boolean }) | null>(null);
+  const seen = useRef(new Set<string>());
+  const previousCount = useRef<number | undefined>(undefined);
+  const previousAttempt = useRef<number | null>(null);
+  const status = data?.auto_redeem_status;
+  const unread = data?.unread_notifications_count;
+
+  // History and the native queue share a UUID. The dashboard only supplies a timestamp.
+  const lastResult = useRef<{
+    id: string; at: number; outcome: string; body: string; account?: string | null; dismissed?: boolean;
+  } | null>(null);
+  const show = useCallback((alert: LiveAlert, at: number, outcome?: string, account?: string | null) => {
+    if (seen.current.has(alert.id)) return;
+    seen.current.add(alert.id);
+    const isOutcome = Boolean(outcome && TERMINAL_REDEEM_OUTCOMES.has(outcome));
+    if (outcome) {
+      const previous = lastResult.current;
+      const dashboard = alert.id.startsWith('attempt:');
+      if (previous && dashboard !== previous.id.startsWith('attempt:') && previous.outcome === outcome
+        && Math.abs(previous.at - at) <= 120_000
+        && bodyMentionsAccount(previous.body, account) && bodyMentionsAccount(alert.body, previous.account)) {
+        // Pair only one notification with one attempt. A subsequent attempt may have the same outcome.
+        lastResult.current = null;
+        if (dashboard && previous.dismissed) rememberDismissedAttempt(alert.id);
+        else if (dashboard) setLiveAlert(current => current?.id === previous.id ? { ...alert, stickyOutcome: isOutcome } : current);
+        return;
+      }
+      lastResult.current = { id: alert.id, at, outcome, body: alert.body, account };
+    }
+    setLiveAlert(current => {
+      // Do not let secondary info/ok alerts (e.g. 5h auto-start) displace an unexpired auto-redeem outcome banner.
+      if (current?.stickyOutcome && !isOutcome && alert.tone !== 'danger') return current;
+      return { ...alert, stickyOutcome: isOutcome };
+    });
+  }, []);
+
+  const showNotification = useCallback(({ id, title, body }: LiveNotification, at: number) => {
+    const tone = notificationTone(title);
+    const outcome = /자동 사용|auto[- ]?redeem/i.test(title)
+      ? tone === 'ok' ? 'redeemed'
+        : /놓침|missed/i.test(title) ? 'missed'
+          : tone === 'danger' ? 'failed'
+            : /건너뜀|skip/i.test(title) ? 'skipped' : undefined
+      : undefined;
+    show({ id, title, body, tone }, at, outcome);
+  }, [show]);
+
+  useEffect(() => {
+    window.__nocapOnLiveNotifications = items => {
+      // Native drains oldest first. Prefer the newest reset in a mixed batch.
+      const fresh = items.filter(item => !seen.current.has(item.id)).reverse();
+      const item = fresh.find(n => resetAlert.test(n.title + ' ' + n.action)) ?? fresh[0];
+      if (item) showNotification(item, Date.now());
+      for (const n of fresh) seen.current.add(n.id);
+    };
+    return () => { delete window.__nocapOnLiveNotifications; };
+  }, [showNotification]);
+
+  useEffect(() => {
+    if (!data) return;
+    const initial = previousAttempt.current === null;
+    previousAttempt.current ??= 0;
+    if (!status?.last_attempt_at || !status.last_attempt_outcome) return;
+    const at = Date.parse(status.last_attempt_at);
+    if (!Number.isFinite(at) || at <= previousAttempt.current) return;
+    previousAttempt.current = at;
+    if (!TERMINAL_REDEEM_OUTCOMES.has(status.last_attempt_outcome)) return;
+    const id = 'attempt:' + status.last_attempt_at;
+    if (initial) {
+      if (Date.now() - at > 180_000) return;
+      try { if (sessionStorage.getItem(DISMISSED_ATTEMPT) === id) return; } catch { /* storage disabled */ }
+    }
+    const { title, body, tone } = autoRedeemAttempt(status, lang, false);
+    show({ id, title, body, tone }, at, status.last_attempt_outcome, status.last_attempt_account_label);
+  }, [data, status, lang, show]);
+
+  useEffect(() => {
+    if (unread == null) return;
+    const previous = previousCount.current;
+    previousCount.current = unread;
+    if (previous == null || unread <= previous) return;
+    let cancelled = false;
+    void api.getNotificationHistory('quota', 3).then(({ items }) => {
+      if (cancelled) return;
+      const latest = items.find(item => !item.read);
+      if (!latest) return;
+      const at = Date.parse(latest.created_at);
+      if (Date.now() - at <= 120_000) showNotification(latest, at);
+    }).catch(() => { /* Best effort when history is unavailable. */ });
+    return () => { cancelled = true; };
+  }, [unread, showNotification]);
+
+  const dismiss = useCallback(() => {
+    if (!liveAlert) return;
+    if (liveAlert.id.startsWith('attempt:')) rememberDismissedAttempt(liveAlert.id);
+    if (lastResult.current?.id === liveAlert.id) lastResult.current.dismissed = true;
+    setLiveAlert(null);
+  }, [liveAlert]);
+
+  useEffect(() => {
+    if (!liveAlert) return;
+    const urgent = liveAlert.tone === 'warn' || liveAlert.tone === 'danger' || liveAlert.stickyOutcome;
+    const timer = window.setTimeout(dismiss, urgent ? 25_000 : 15_000);
+    return () => window.clearTimeout(timer);
+  }, [liveAlert, dismiss]);
+
+  if (presentationMode || !liveAlert) return null;
+  // Mask at render time so either privacy switch also protects a banner already on screen.
+  const safe = privacy ? notificationMasker([
+    ...(data?.accounts.map(a => a.label) ?? []), status?.last_attempt_account_label, status?.next_account_label,
+  ]) : (text: string) => text;
+  return (
+    <div role="status" aria-atomic="true" data-tone={liveAlert.tone}
+      className="absolute top-full right-3 mt-2 w-[min(25rem,calc(100vw-1.5rem))] rounded-[9px] border border-(--border-strong) border-l-4 border-l-(--t-ink) bg-(--surface) px-3.5 py-3 text-(--ink) shadow-xl sm:right-5">
+      <div className="flex items-center gap-2">
+        <HardwareLed tone={liveAlert.tone === 'info' ? 'signal' : liveAlert.tone} />
+        <strong className="min-w-0 flex-1 text-[13px] wrap-anywhere">{safe(liveAlert.title)}</strong>
+        <button type="button" onClick={dismiss} aria-label={t('알림 닫기', 'Dismiss alert')}
+          className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px]">
+          <X size={15} aria-hidden />
+        </button>
+      </div>
+      {liveAlert.body && <p className="mt-1 max-h-[30vh] overflow-y-auto text-xs leading-relaxed wrap-anywhere whitespace-pre-line">{safe(liveAlert.body)}</p>}
+      <div className="mt-2 flex justify-end border-t border-dashed border-(--border) pt-2">
+        <button type="button" className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold"
+          onClick={() => { dismiss(); onOpenHistory(); }}>
+          <Bell size={13} aria-hidden />{t('알림 기록', 'Alerts')}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 interface ConfirmState { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
@@ -225,7 +386,7 @@ export default function App() {
 
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
-  const displayData = useMemo(() => presentationMode && data ? demoDashboard(data) : data, [data, presentationMode]);
+  const displayData = useMemo(() => presentationMode && data ? demoDashboard(data, lang) : data, [data, presentationMode, lang]);
   const displayAnalytics = useMemo(() => presentationMode && analytics ? {
     ...analytics,
     by_account: analytics.by_account?.map((a, i) => ({ ...a, label: alias(i), email: null })),
@@ -415,19 +576,9 @@ export default function App() {
     if (refs.current.autoStartTimer !== null) window.clearTimeout(refs.current.autoStartTimer);
   }, []);
 
-  // Visibility-aware 30s dashboard poll + instant catch-up on tab focus
-  useEffect(() => {
-    void loadDashboard();
-    const tick = () => { if (document.visibilityState !== 'hidden') void loadDashboard(); };
-    const onVis = () => { if (document.visibilityState === 'visible' && Date.now() - refs.current.lastFetch > 8_000) void loadDashboard(); };
-    const id = window.setInterval(tick, 30_000);
-    document.addEventListener('visibilitychange', onVis);
-    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
-  }, [loadDashboard]);
-
+  useEffect(() => { void loadDashboard(); }, [loadDashboard]);
   useEffect(() => { refreshAnalytics(); }, [refreshAnalytics]);
 
-  // Fast 6s poll ONLY when an enabled account has an idle 5h window awaiting auto-start (and tab is visible)
   const hasPendingIdle5h = useMemo(() => {
     const auto5h = data?.auto_start_5h;
     if (!data || !auto5h?.enabled) return false;
@@ -441,11 +592,31 @@ export default function App() {
     );
   }, [data]);
 
+  const redeem = data?.auto_redeem_status;
+  const trigger = redeem && redeem.armed_count > 0 && !redeem.next_skip_reason && redeem.next_trigger_at
+    ? Date.parse(redeem.next_trigger_at) : NaN;
+  // Identical dashboard responses retain their reference. Wake at each window boundary even then.
+  const [redeemClock, setRedeemClock] = useState(Date.now);
+  const hasImminentAutoRedeem = useMemo(() => {
+    const remaining = trigger - Date.now();
+    return remaining >= -120_000 && remaining <= 300_000;
+  }, [trigger, redeemClock]);
   useEffect(() => {
-    if (!hasPendingIdle5h) return;
-    const id = window.setInterval(() => { if (document.visibilityState !== 'hidden') void loadDashboard(); }, 6_000);
-    return () => window.clearInterval(id);
-  }, [hasPendingIdle5h, loadDashboard]);
+    const remaining = trigger - Date.now();
+    if (!Number.isFinite(remaining) || (!hasImminentAutoRedeem && remaining < -120_000)) return;
+    const delay = hasImminentAutoRedeem ? remaining + 120_001 : remaining - 300_000;
+    const id = window.setTimeout(() => setRedeemClock(Date.now()), Math.min(Math.max(0, delay), 2_147_483_647));
+    return () => window.clearTimeout(id);
+  }, [trigger, hasImminentAutoRedeem, redeemClock]);
+
+  const pollMs = hasImminentAutoRedeem ? 5_000 : hasPendingIdle5h ? 6_000 : 30_000;
+  useEffect(() => {
+    const tick = () => { if (document.visibilityState !== 'hidden') void loadDashboard(); };
+    const onVis = () => { if (Date.now() - refs.current.lastFetch >= Math.min(8_000, pollMs)) tick(); };
+    const id = window.setInterval(tick, pollMs);
+    document.addEventListener('visibilitychange', onVis);
+    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
+  }, [loadDashboard, pollMs]);
 
   // Remote badge poll (visibility-aware)
   useEffect(() => {
@@ -1351,12 +1522,13 @@ export default function App() {
             </button>
           </div>
         </div>
+        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={() => setNotifHistoryOpen(true)} />
       </header>
 
       {toast && !presentationMode && (
-        <div className="fixed top-15 right-5 z-50 flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
           <HardwareLed tone="signal" size="xs" />
-          <span>{toast}</span>
+          <span>{privacy ? notificationMasker(accountLabels)(toast) : toast}</span>
         </div>
       )}
 

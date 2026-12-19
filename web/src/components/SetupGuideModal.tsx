@@ -124,7 +124,7 @@ const NOTIF_RULES: readonly [BoolNotifKey, string, string, string, string, boole
   ['priority_change', '소진 우선순위 1순위 변경 알림', '#1 Burn Priority shift alert', '글로벌 리셋 예고·임박한 만료·5h 병목 등으로 지금 최우선으로 소진할 #1 계정이 바뀌면 바로 알려드립니다.', 'Notifies you when the #1 account to burn first switches due to a reset announcement, expiry cliff, or bottleneck.'],
   ['session_done', '에이전트 작업 완료 알림 (Claude · Codex · Antigravity)', 'Agent session finished alert (Claude · Codex · Antigravity)', '실행 중이던 코딩 에이전트 세션이 응답을 마치면 배너(및 텔레그램)로 바로 알려주고 클릭 시 세션 탭으로 이동합니다.', 'Alerts you when an active coding agent session finishes working; click to jump straight to the Sessions tab.'],
   ['service_outage', 'AI 서비스 장애 · 복구 알림', 'AI service outage & recovery alerts', 'OpenAI · Claude · Google Gemini 서버에 장애가 발생하거나 정상 복구되면 즉시 알려드립니다.', 'Notifies you immediately when OpenAI, Claude, or Google Gemini degrades or recovers.'],
-  ['banked_expiry_24h', '리셋권(Banked Reset) 만료 임박 · 신규 지급', 'Banked Reset expiring (<24h) & new grants', '새 리셋권이 지급되거나 보유한 리셋권이 24시간 안에 소멸되기 전에 알림을 보냅니다.', 'Alerts when a new Banked Reset credit is granted or before one expires within 24 hours.'],
+  ['banked_expiry_24h', '리셋권(Banked Reset) 만료 임박 · 신규 지급', 'Banked Reset expiry & new grants', '리셋권 신규 지급 시와 만료 24시간 전에 알립니다. 자동 사용 또는 만료 1시간·15분·5분·1분 전에도 알림을 보냅니다.', 'Get alerts for new grants, 24 hours before expiry, and 1 hour, 15 minutes, 5 minutes and 1 minute before auto-redeem or expiry.'],
   ['perk_credit_expiry', '월간 API 크레딧 소멸 D-3', 'Monthly API credit expiry (D-3)', 'OpenAI Pro와 Claude Max/Ultra의 월간 API 크레딧은 이월되지 않습니다. 소멸 3일 전에 알려드립니다.', 'Get a reminder 3 days before unused monthly API credits expire on OpenAI Pro and Claude Max/Ultra. Credits do not roll over.'],
   ['renewal_d3', '구독 재결제 D-3 리마인더', 'Subscription renewal D-3 reminder', '월간 구독 갱신일 3일 전에 남은 쿼터를 미리 소진하도록 알려줍니다.', 'Reminds you 3 days before billing renewal so unused capacity is not wasted.'],
   ['reset_countdown_enabled', '한도 소진(≤5%) 리셋 카운트다운', 'Depleted (≤5%) reset countdown', '세션·주간 한도가 바닥나서 기다릴 때만 선택한 간격으로 예고 및 복구 완료 알림을 보냅니다.', 'When a window hits ≤5% and you are waiting, sends countdown alerts at your chosen intervals plus completion.', true],
@@ -581,7 +581,10 @@ export default function SetupGuideModal({
               icon={Ticket} iconClassName="h-3.5 w-3.5"
               title={t('만료 직전 리셋권 자동 사용', 'Auto-Redeem Expiring Banked Resets')}
               pill={[autoRedeemState.enabled, t(`${autoRedeemState.lead_minutes}분 전 자동`, `Auto -${autoRedeemState.lead_minutes}m`), t('수동만', 'Manual only')]}
-              description={t(`미사용 API 리셋권이 만료 ${autoRedeemState.lead_minutes}분 전에도 남아 있으면 최신 상태를 다시 조회해, 해당 리셋권이 초기화하는 창에 사용량이 1% 이상 있을 때만 자동으로 발동합니다(0%면 스킵 · 결과는 macOS/텔레그램 알림).`, `When an unused Claude/Codex API banked reset is within ${autoRedeemState.lead_minutes}m of expiry, performs a fresh sync and redeems it automatically if any covered window has ≥1% usage (skips at 0%).`)}
+              description={t(
+                `미사용 API 리셋권 만료 ${autoRedeemState.lead_minutes}분 전에 사용량을 다시 확인합니다. 대상 창 중 하나라도 1% 이상 사용했으면 자동으로 사용하고, 모두 0%면 건너뜁니다. 자동 사용 1시간·15분·5분·1분 전과 완료·건너뜀·실패 시 macOS, 모바일, 앱 내 배너, 텔레그램으로 알립니다.`,
+                `We refresh usage ${autoRedeemState.lead_minutes}m before an unused Claude/Codex API banked reset expires. It redeems automatically if any covered window has ≥1% usage and skips if all are at 0%. Get alerts on macOS, mobile, in-app banners and Telegram 1 hour, 15 minutes, 5 minutes and 1 minute before auto-redeem, and when it succeeds, skips or fails.`,
+              )}
               subtext={t('발동 60분 전부터 Mac 유휴 절전을 자동 방지합니다 (단, 노트북 덮개 닫힘·전원 종료 등 완전 잠자기 상태에서는 실행 불가)', 'Automatically prevents Mac idle sleep 60m before scheduled auto-redeem (cannot run on a closed-lid sleeping or powered-off Mac)')}
               toggle={{ checked: autoRedeemState.enabled, disabled: busy.redeem, onChange: () => saveAutoRedeem({ enabled: !autoRedeemState.enabled }) }}
             >

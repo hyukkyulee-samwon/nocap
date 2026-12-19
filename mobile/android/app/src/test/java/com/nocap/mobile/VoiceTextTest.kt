@@ -49,6 +49,62 @@ class VoiceTextTest {
         assertEquals("draft ", VoiceText.mergeTranscript("draft ", "   "))
     }
 
+    @Test fun segmentsOfOneDictationJoinInOrderAcrossPauses() {
+        val segments = listOf("refactor the composer", " then run the tests ", "", "그리고 커밋해 줘")
+        val transcript = segments.fold("") { heard, segment -> VoiceText.mergeTranscript(heard, segment) }
+        assertEquals("refactor the composer then run the tests 그리고 커밋해 줘", transcript)
+        // The live preview is the finished segments plus the one still being spoken.
+        assertEquals("$transcript and push", VoiceText.mergeTranscript(transcript, "and push"))
+        // A silent session in between changes nothing.
+        assertEquals(transcript, VoiceText.mergeTranscript(transcript, "  "))
+        // The whole transcript then lands after the typed draft, once.
+        assertEquals("Please $transcript", VoiceText.mergeTranscript("Please", transcript))
+        assertEquals("Line one\n$transcript", VoiceText.mergeTranscript("Line one\n", transcript))
+    }
+
+    @Test fun biasingListsCallerHintsBeforeTheDefaults() {
+        val hints = VoiceText.buildBiasingStrings(listOf("Claude Code", "Fable 5.2", "claude-fable-5-2"))
+        assertEquals(listOf("Claude Code", "Fable 5.2", "claude-fable-5-2", "Codex", "Claude", "Opus"), hints.take(6))
+        assertEquals(43, hints.size)
+        assertEquals("nocap", hints.last())
+    }
+
+    @Test fun biasingDefaultsAreTheCuratedTermsInOrder() {
+        val defaults = VoiceText.buildBiasingStrings()
+        assertEquals(40, defaults.size)
+        assertEquals(listOf("Codex", "Claude", "Opus", "Fable", "Sonnet", "Haiku", "Antigravity", "Gemini"), defaults.take(8))
+        assertTrue(defaults.containsAll(listOf("Tailscale", "Worktree", "Kotlin", "TypeScript", "JSON", "HTTPS", "ADB", "nocap")))
+        assertEquals(defaults.size, defaults.map { it.lowercase() }.toSet().size)
+    }
+
+    @Test fun biasingKeepsOneSpellingOfATermWhateverItsCase() {
+        val hints = VoiceText.buildBiasingStrings(listOf("codex", "CODEX", "GPT-5", "gpt-5", "KOTLIN"))
+        // The caller's spelling wins over the default's, and over its own later repeats.
+        assertEquals(listOf("codex", "GPT-5", "KOTLIN", "Claude"), hints.take(4))
+        assertEquals(1, hints.count { it.equals("codex", ignoreCase = true) })
+        assertEquals(1, hints.count { it.equals("kotlin", ignoreCase = true) })
+        assertEquals(41, hints.size)
+    }
+
+    @Test fun biasingTrimsHintsAndSkipsBlankOnes() {
+        val hints = VoiceText.buildBiasingStrings(listOf("", "   ", "\t\n", "  Opus 5.5  ", " opus 5.5"))
+        assertEquals("Opus 5.5", hints.first())
+        assertEquals("Codex", hints[1])
+        assertEquals(41, hints.size)
+        assertTrue(hints.none { it.isBlank() || it != it.trim() })
+    }
+
+    @Test fun biasingStopsAtTheCapAndCallerHintsSurviveIt() {
+        val models = (1..60).map { "model-$it" }
+        assertEquals(models.take(50), VoiceText.buildBiasingStrings(models))
+        assertEquals(listOf("model-1", "model-2", "model-3"), VoiceText.buildBiasingStrings(models, maxCount = 3))
+        assertEquals(listOf("Neon", "Codex", "Claude"), VoiceText.buildBiasingStrings(listOf("Neon"), maxCount = 3))
+        // Skipped duplicates and blanks do not use up the cap.
+        assertEquals(listOf("a", "b"), VoiceText.buildBiasingStrings(listOf("a", " ", "A", "b", "c"), maxCount = 2))
+        assertEquals(emptyList<String>(), VoiceText.buildBiasingStrings(models, maxCount = 0))
+        assertEquals(emptyList<String>(), VoiceText.buildBiasingStrings(models, maxCount = -1))
+    }
+
     @Test fun waveformRmsClampsAndScalesAcrossTheUsefulRange() {
         assertEquals(0.15f, normalizeRmsDb(-30f), 0.0001f)
         assertEquals(0.15f, normalizeRmsDb(-2f), 0.0001f)

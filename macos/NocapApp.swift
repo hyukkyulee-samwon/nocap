@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 @preconcurrency import AVFoundation
 import CryptoKit
+import Network
 @preconcurrency import Speech
 import SwiftUI
 import UserNotifications
@@ -10,13 +11,24 @@ import WebKit
 // MARK: - API Models & Helpers
 
 struct TRNotificationSessionTarget: Decodable { let provider, session_id: String; let resume_id, cwd, bundle_id, deep_link_url, claude_profile_dir: String? }
-struct TRPendingNotification: Decodable { let id, title, body, action: String; let session_target: TRNotificationSessionTarget? }
+struct TRPendingNotification: Decodable {
+    let id, title, body, action: String
+    let session_target: TRNotificationSessionTarget?
+
+    var threadIdentifier: String {
+        if title.contains("리셋권") { return "nocap.auto_redeem" }
+        if action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") { return "nocap.session" }
+        if action == "open_update" || action.hasPrefix("switch_account:") || title.contains("자동 페일오버") { return "nocap.system" }
+        return "nocap.quota"
+    }
+}
 struct TRServiceStatus: Decodable, Identifiable { var id: String { name }; let provider, name, indicator, description, url: String }
 struct TRAutoRedeemStatus: Decodable {
     let armed_count: Int; let keep_awake_active: Bool
     let next_credit_label, next_account_label, next_provider, next_expires_at, next_trigger_at, next_skip_reason: String?
     let next_usable_now, next_has_usage: Bool?
     let last_attempt_at, last_attempt_outcome, last_attempt_error: String?
+    let last_attempt_provider, last_attempt_account_label, last_attempt_credit_label, last_attempt_detail: String?
 }
 struct TRDashboard: Decodable {
     let recommendations: [TRRec]; let accounts: [TRAccount]
@@ -38,8 +50,21 @@ struct TRUpdateStatus: Decodable { let latest_version: String?; let update_avail
 struct TRRemoteDevice: Decodable { let device_id: String; let last_seen_at: String?; let connected: Bool? }
 struct TRRemoteStatus: Decodable {
     let enabled, listening: Bool; let port: Int?
+    let alternate_endpoints: [String]?; let desired_enabled: Bool?
     let bind_address, tailscale_ip, tailscale_dns, tunnel_mode, last_error: String?
-    let cloudflared_installed: Bool?; let devices: [TRRemoteDevice]?
+    let cloudflared_installed: Bool?; let tailscale_https_enabled: Bool?; let devices: [TRRemoteDevice]?
+
+    var preferredRoute: (bindAddress: String, tunnel: String)? {
+        if let dns = tailscale_dns?.trimmingCharacters(in: .whitespacesAndNewlines), !dns.isEmpty,
+           tailscale_https_enabled ?? true {
+            return ("127.0.0.1", "tailscale_serve")
+        }
+        if cloudflared_installed == true { return ("127.0.0.1", "cloudflare") }
+        if let ip = tailscale_ip?.trimmingCharacters(in: .whitespacesAndNewlines), !ip.isEmpty {
+            return (ip, "none")
+        }
+        return nil
+    }
 }
 struct TRThreadActivity: Decodable {
     let thread_id: String; let provider, title, status, active_turn_id: String?; let pending_approval_count: Int?
@@ -301,6 +326,7 @@ func providerColor(_ p: String) -> Color {
 
 func remoteStatusSummary(_ status: TRRemoteStatus?, now: Date = Date()) -> String {
     guard let s = status else { return "Checking…" }
+    if s.desired_enabled == true && !s.listening { return "Reconnecting…" }
     guard s.enabled else { return "Off" }
     let mode: String = switch s.tunnel_mode ?? "none" {
     case "cloudflare": "Cloudflare"
@@ -357,24 +383,73 @@ private final class ConditionalFetchCache {
     func invalidate(_ key: String) { lock.lock(); etags.removeValue(forKey: key); hashes.removeValue(forKey: key); lock.unlock() }
 }
 
+private func providerDisplayName(_ raw: String?) -> String? {
+    guard let raw, !raw.isEmpty else { return nil }
+    switch raw.lowercased() {
+    case "codex": return "OpenAI Codex"
+    case "claude": return "Claude"
+    case "antigravity": return "Antigravity"
+    default: return raw
+    }
+}
+
 func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
-                           maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> (title: String, detail: String, keepAwake: Bool)? {
+                           maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true)
+    -> (title: String, detail: String, keepAwake: Bool, recentOutcome: String?)? {
     let ar = dash.auto_redeem_status
     let armed = ar?.armed_count ?? 0, keepAwake = (ar?.keep_awake_active ?? false) || (dash.keep_awake_for_banked_redeem ?? false)
-    guard armed > 0 || keepAwake else { return nil }
+    func display(_ parts: [String?]) -> String {
+        let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return nativeDisplayText(text, maskEmails: maskEmails)
+    }
+    let age = parseISO8601Date(ar?.last_attempt_at).map { now.timeIntervalSince($0) }
+    let recentOutcome: String? = if let age, (0...21600).contains(age) { ar?.last_attempt_outcome } else { nil }
+    guard armed > 0 || keepAwake else {
+        guard let ar, let age, let recentOutcome else { return nil }
+        let result: String
+        switch recentOutcome {
+        case "redeemed": result = "completed"
+        case "failed": result = "failed"
+        case "missed": result = "missed"
+        case "skipped": result = "skipped"
+        default: return nil
+        }
+        let title = display(["Auto-redeem \(result)", providerDisplayName(ar.last_attempt_provider), ar.last_attempt_account_label])
+        let elapsed = age < 60 ? "just now" : "\(formatShortDurationHours(age / 3600)) ago"
+        let note = ar.last_attempt_detail ?? (recentOutcome == "redeemed" ? nil : ar.last_attempt_error)
+        return (title, display([ar.last_attempt_credit_label, note, elapsed]), false, recentOutcome)
+    }
     var parts = [armed > 0 ? "Auto-redeem armed ×\(armed)" : "Auto-redeem active"]
     if let dt = parseISO8601Date(ar?.next_trigger_at) {
         let hrs = dt.timeIntervalSince(now) / 3600.0
         parts.append(hrs > 0 ? "in \(formatShortDurationHours(hrs))" : "due now")
     }
-    if let acct = ar?.next_account_label, !acct.isEmpty { parts.append(nativeDisplayText(acct, maskEmails: maskEmails)) }
+    if let acct = ar?.next_account_label, !acct.isEmpty { parts.append(acct) }
     var detail = keepAwake
         ? "Keeping Mac awake — lid-close or sleep cancels auto-redeem."
         : "Keep Mac awake before expiry — lid-close or sleep cancels auto-redeem."
-    if let note = [ar?.next_skip_reason, ar?.last_attempt_error].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+    let error = (recentOutcome == "redeemed" || recentOutcome == "deferred") ? nil : ar?.last_attempt_error
+    if let note = [ar?.next_skip_reason, error].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
         detail += " (\(note))"
     }
-    return (parts.joined(separator: " · "), detail, keepAwake)
+    if recentOutcome == "redeemed" {
+        detail += "\nLast auto-redeem succeeded"
+        if let note = ar?.last_attempt_detail ?? ar?.last_attempt_credit_label, !note.isEmpty { detail += " · \(note)" }
+    }
+    return (display(parts), nativeDisplayText(detail, maskEmails: maskEmails), keepAwake, recentOutcome)
+}
+
+private func autoRedeemBannerStyle(armed: Int, keepAwake: Bool, recentOutcome: String?) -> (color: Color, icon: String) {
+    if armed == 0 && recentOutcome == "redeemed" { return (NocapPalette.green, "checkmark.circle.fill") }
+    if armed == 0 && (recentOutcome == "failed" || recentOutcome == "missed") { return (NocapPalette.red, "exclamationmark.triangle.fill") }
+    return (NocapPalette.amber, keepAwake ? "bolt.circle.fill" : "bolt.circle")
+}
+
+func resolvedNotificationDrainInterval(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
+                                       isUIVisible: Bool) -> TimeInterval {
+    if isSystemAsleep || isSessionLocked { return 0 }
+    if isScreenAsleep { return 15.0 }
+    return isUIVisible ? 3.0 : 5.0
 }
 
 func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
@@ -396,6 +471,7 @@ final class RadarStore: ObservableObject {
     }
 
     @Published var dashboard: TRDashboard?
+    @Published var notificationAuthDenied = false
     // The native gauge can stand alone even on servers that only accept text modes.
     private static let iconOnlyKey = "nocap.menuBarIconOnly"
     @Published private var iconOnly = UserDefaults.standard.bool(forKey: RadarStore.iconOnlyKey)
@@ -406,7 +482,7 @@ final class RadarStore: ObservableObject {
     @Published var updateAvailable = false
     @Published var latestVersion: String?
     @Published var isUpdating = false
-    @Published var remote: TRRemoteStatus?
+    @Published private(set) var remote: TRRemoteStatus?
     @Published var remoteBusy = false
     @Published var remoteError: String?
     @Published private(set) var pendingApprovalThreads: [PendingApprovalThread] = []
@@ -423,15 +499,21 @@ final class RadarStore: ObservableObject {
     private let cache = ConditionalFetchCache(), failureLimit = 4
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
     private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence()
-    private var fetchingActivity = false
+    private var fetchingActivity = false, fetchingRemote = false, pendingRemote = false
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
     private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
+    private var lastKnownDesiredRemote = false, lastKnownDesiredRemoteAt: Date?
+    private let desiredRemoteFailureTTL: TimeInterval = 600
     private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?
     private var remoteFailures = 0, activityFailures = 0, dashboardFailures = 0
 
     var isKeepAwakeForBankedRedeem: Bool { keepAwakeForBankedRedeem }
     var isArmedBankedRedeem: Bool { hasArmedBankedRedeem }
-    var isKeepAwakeNeeded: Bool { (remote?.enabled ?? false) || hasActiveTurn || keepAwakeForBankedRedeem }
+    var isKeepAwakeNeeded: Bool {
+        let rememberedRemote = lastKnownDesiredRemote &&
+            (lastKnownDesiredRemoteAt.map { Date().timeIntervalSince($0) < desiredRemoteFailureTTL } ?? false)
+        return (remote?.desired_enabled ?? remote?.enabled ?? rememberedRemote) || hasActiveTurn || keepAwakeForBankedRedeem
+    }
     func startPolling(cadence: PollCadence = .active) { setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
     private func pollTick() { lastPollDate = Date(); refresh(forceBackend: false); refreshKeepAwakeSignals() }
@@ -476,20 +558,45 @@ final class RadarStore: ObservableObject {
     }
 
     func fetchRemoteStatus() {
+        guard !remoteBusy else { return } // The toggle always refreshes on completion.
+        // Serialize the immediate and post-probe reads so they share a consistent cache.
+        guard !fetchingRemote else { pendingRemote = true; return }
         let reqID = remoteSeq.next()
+        fetchingRemote = true
         cachedGet("remote/status", key: "remote") { [weak self] (out: ConditionalFetchCache.Outcome<TRRemoteStatus>) in
-            guard let self, reqID == self.remoteSeq.current else { return }
-            switch out {
-            case .unchanged: self.remoteFailures = 0
-            case .updated(let d):
-                self.remoteFailures = 0; self.remote = d
-                if d.enabled && d.listening && self.remoteError != nil { self.remoteError = nil }
-                self.publishKeepAwake()
-            case .failed:
-                self.remoteFailures += 1
-                if self.remoteFailures >= self.failureLimit {
-                    self.cache.invalidate("remote"); if self.remote != nil { self.remote = nil }; self.publishKeepAwake()
-                }
+            guard let self else { return }
+            self.fetchingRemote = false
+            if reqID == self.remoteSeq.current {
+                self.applyRemoteStatus(out)
+            } else {
+                self.cache.invalidate("remote") // The toggle superseded this GET.
+            }
+            if self.pendingRemote {
+                self.pendingRemote = false
+                self.fetchRemoteStatus()
+            }
+        }
+    }
+
+    fileprivate func applyRemoteStatus(_ outcome: ConditionalFetchCache.Outcome<TRRemoteStatus>) {
+        switch outcome {
+        case .unchanged:
+            remoteFailures = 0
+            if lastKnownDesiredRemote { lastKnownDesiredRemoteAt = Date() }
+        case .updated(let status):
+            remoteFailures = 0
+            lastKnownDesiredRemote = status.desired_enabled ?? status.enabled
+            lastKnownDesiredRemoteAt = lastKnownDesiredRemote ? Date() : nil
+            remote = status
+            if status.enabled && status.listening && remoteError != nil { remoteError = nil }
+            publishKeepAwake()
+        case .failed:
+            remoteFailures += 1
+            if remoteFailures >= failureLimit {
+                // Discard stale listener details, but retain the user's keep-awake intent.
+                cache.invalidate("remote")
+                if remote != nil { remote = nil }
+                publishKeepAwake()
             }
         }
     }
@@ -532,18 +639,9 @@ final class RadarStore: ObservableObject {
 
     func setRemoteEnabled(_ enabled: Bool) {
         guard !remoteBusy else { return }
-        var body: [String: Any]?
-        if enabled {
-            let tunnel: String
-            if let dns = remote?.tailscale_dns, !dns.isEmpty { tunnel = "tailscale_serve" }
-            else if remote?.cloudflared_installed == true { tunnel = "cloudflare" }
-            else { onRemoteNeedsPairing?(); return }
-            var b: [String: Any] = ["bind_addr": "127.0.0.1", "tunnel": tunnel]
-            if let port = remote?.port, port > 0 { b["port"] = port }
-            body = b
-        }
+        _ = remoteSeq.next()
         remoteBusy = true; remoteError = nil
-        sendJSON(enabled ? "remote/enable" : "remote/disable", body: body, timeout: 60) { [weak self] data, http, err in
+        let finish: (Data?, HTTPURLResponse?, Error?) -> Void = { [weak self] data, http, err in
             guard let self else { return }
             let ok = http.map { (200...299).contains($0.statusCode) } ?? false
             self.remoteBusy = false
@@ -551,11 +649,37 @@ final class RadarStore: ObservableObject {
                 data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["error"] as? String }.flatMap { $0.isEmpty ? nil : $0 }
                 ?? err?.localizedDescription ?? "Remote access could not be changed"
             )
+            self.cache.invalidate("remote")
             if ok, let decoded = data.flatMap({ try? JSONDecoder().decode(TRRemoteStatus.self, from: $0) }) {
-                self.remoteFailures = 0; self.cache.invalidate("remote"); self.remote = decoded; self.publishKeepAwake()
+                self.applyRemoteStatus(.updated(decoded))
             }
             self.fetchRemoteStatus()
         }
+        guard enabled else {
+            lastKnownDesiredRemote = false
+            lastKnownDesiredRemoteAt = nil
+            sendJSON("remote/disable", body: nil, timeout: 60, done: finish)
+            return
+        }
+        // Refresh Tailscale CertDomains before picking the route so turning on HTTPS takes effect immediately.
+        let req = URLRequest(url: NocapEndpoint.api("remote/status?refresh=1"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            let fresh = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } == true
+                ? data.flatMap { try? JSONDecoder().decode(TRRemoteStatus.self, from: $0) }
+                : nil
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let source = fresh ?? self.remote
+                guard let route = source?.preferredRoute else {
+                    self.remoteBusy = false
+                    self.onRemoteNeedsPairing?()
+                    return
+                }
+                var body: [String: Any] = ["bind_addr": route.bindAddress, "tunnel": route.tunnel]
+                if let port = source?.port, port > 0 { body["port"] = port }
+                self.sendJSON("remote/enable", body: body, timeout: 60, done: finish)
+            }
+        }.resume()
     }
 
     func fetchUpdateStatus() {
@@ -1007,7 +1131,7 @@ private struct ApprovalQueue: View {
 private struct MixerSettings: View {
     @ObservedObject var store: RadarStore
     let onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates: () -> Void
-    private var remoteIsOn: Bool { store.remote?.enabled == true }
+    private var remoteIsOn: Bool { store.remote?.enabled == true || store.remote?.desired_enabled == true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -1119,6 +1243,15 @@ struct MenuBarPopoverView: View {
     }
 
     @ViewBuilder private var warnings: some View {
+        if store.notificationAuthDenied {
+            Button {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                warning("macOS notifications off — Open System Settings", color: NocapPalette.amber)
+            }.buttonStyle(.plain)
+        }
         if let message = store.errorText { warning(message) }
         if store.activityUnavailable { warning("Agent activity unavailable. Refresh to check approvals.") }
         if case .failed(let id, let message) = store.accountSwitch,
@@ -1138,16 +1271,18 @@ struct MenuBarPopoverView: View {
                 }.buttonStyle(.plain)
             }
             if let redeem = autoRedeemPopoverCopy(dash) {
+                let style = autoRedeemBannerStyle(armed: dash.auto_redeem_status?.armed_count ?? 0,
+                                                  keepAwake: redeem.keepAwake, recentOutcome: redeem.recentOutcome)
                 Button(action: onOpenWindow) {
                     HStack(spacing: 8) {
-                        Image(systemName: redeem.keepAwake ? "bolt.circle.fill" : "bolt.circle").foregroundStyle(NocapPalette.amber)
+                        Image(systemName: style.icon).foregroundStyle(style.color)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(redeem.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                            Text(nativeDisplayText(redeem.detail)).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+                            Text(redeem.detail).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(3)
                         }
                         Spacer(minLength: 0)
-                    }.padding(.horizontal, 14).padding(.vertical, 7).background(NocapPalette.amber.opacity(0.10))
-                }.buttonStyle(.plain)
+                    }.padding(.horizontal, 14).padding(.vertical, 7).background(style.color.opacity(0.10))
+                }.buttonStyle(.plain).help("\(redeem.title)\n\(redeem.detail)")
             }
         }
     }
@@ -1212,12 +1347,14 @@ struct MenuBarPopoverView: View {
                 Divider()
             }
             ScrollView {
-                VStack(spacing: 0) {
-                    warnings
-                    if let dash = store.dashboard {
-                        TimelineView(.everyMinute) { context in mixer(dash, now: context.date) }
-                    } else if store.errorText == nil {
-                        Text("Connecting…").foregroundStyle(.secondary).padding(24)
+                TimelineView(.everyMinute) { context in
+                    VStack(spacing: 0) {
+                        warnings
+                        if let dash = store.dashboard {
+                            mixer(dash, now: context.date)
+                        } else if store.errorText == nil {
+                            Text("Connecting…").foregroundStyle(.secondary).padding(24)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -2061,14 +2198,24 @@ private struct WebActionQueue {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private struct SilentSyncJob { let kind: BillingSyncController.Kind; let accountId: String; let email: String? }
 
+    private struct NetworkPathSignature: Equatable {
+        let status: NWPath.Status
+        let interfaces: [String]
+        // Switching Wi-Fi networks can change the gateway while keeping the same interface.
+        let gateways: Set<NWEndpoint>
+    }
+
     private var statusItem: NSStatusItem!, popover: NSPopover!, lastGauge: MenuBarGauge?
     private var mainWindow: NSWindow?, webView: WKWebView?
     private let webDelegate = WebNavigationDelegate(), store = RadarStore()
     private let backendQueue = DispatchQueue(label: "local.nocap.backend"), backendStateLock = NSLock()
+    private let pathMonitor = NWPathMonitor(), pathQueue = DispatchQueue(label: "local.nocap.network-path")
+    private var previousPath: NetworkPathSignature?, pendingPathRecovery: DispatchWorkItem?
     private var backendProcess: Process?, isTerminating = false, isUpdateInProgress = false, lastBackendRestart = Date.distantPast, lastUnreachableRecovery = Date.distantPast
     private var notificationTimer, billingSyncTimer, apiCreditSyncTimer: Timer?, notificationInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isDrainingNotifications = false, isSystemAsleep = false, isScreenAsleep = false, isSessionLocked = false
+    private var deferredNotifications: [TRPendingNotification] = []
     private var activeSyncs: [String: BillingSyncController] = [:], lastSilentSync: [String: Date] = [:]
     private var silentSyncQueue: [SilentSyncJob] = [], activeSilentSyncKey: String?
     private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue(), webHookRetries = 0
@@ -2091,6 +2238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         store.onKeepAwakeChange = { [weak self] keep in self?.updateSleepAssertion(keepAwake: keep); self?.refreshAdaptivePolling() }
         store.onUpdatingChange = { [weak self] upd in guard let self else { return }; self.backendStateLock.lock(); self.isUpdateInProgress = upd; self.backendStateLock.unlock() }
         store.onRemoteNeedsPairing = { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) }
+        observeNetworkPath()
 
         backendQueue.asyncAfter(deadline: .now() + (hadDuplicates ? 0.25 : 0.0)) { [weak self] in
             guard let self else { return }
@@ -2134,6 +2282,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
+    private func observeNetworkPath() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let signature = NetworkPathSignature(
+                status: path.status,
+                interfaces: path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted(),
+                gateways: Set(path.gateways)
+            )
+            DispatchQueue.main.async { [weak self] in self?.handleNetworkPath(signature) }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    private func handleNetworkPath(_ signature: NetworkPathSignature) {
+        guard !shouldAbortBackendWork(), signature != previousPath else { return }
+        previousPath = signature
+        pendingPathRecovery?.cancel()
+        pendingPathRecovery = nil
+        guard signature.status == .satisfied else { return }
+
+        let recovery = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPathRecovery = nil
+            self.postRemoteEnsure()
+            // Refresh immediately and again when the tunnel probe completes.
+            self.store.fetchRemoteStatus()
+        }
+        pendingPathRecovery = recovery
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: recovery)
+    }
+
     private func desiredPollCadence() -> RadarStore.PollCadence {
         resolvedPollCadence(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep, isSessionLocked: isSessionLocked,
                             isUIVisible: isUIVisible, isKeepAwakeNeeded: store.isKeepAwakeNeeded,
@@ -2143,7 +2321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
         store.setPollingCadence(desiredPollCadence(), immediateIfStale: immediateIfStale)
-        let target: TimeInterval = (isSystemAsleep || isSessionLocked) ? 0 : isScreenAsleep ? 15.0 : isUIVisible ? 3.0 : 5.0
+        let target = resolvedNotificationDrainInterval(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep,
+                                                       isSessionLocked: isSessionLocked, isUIVisible: isUIVisible)
         if target != notificationInterval {
             notificationInterval = target; notificationTimer?.invalidate(); notificationTimer = nil
             if target > 0 { notificationTimer = makeRecurringTimer(target, tol: target * 0.2) { [weak self] in self?.drainPendingNotifications() } }
@@ -2160,7 +2339,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func postRemoteEnsure() {
         guard let req = NocapEndpoint.jsonRequest("remote/ensure", body: [:], timeout: 30) else { return }
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in DispatchQueue.main.async { self?.store.fetchRemoteStatus() } }.resume()
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.shouldAbortBackendWork() else { return }
+                self.store.fetchRemoteStatus()
+            }
+        }.resume()
     }
 
     private func reconnectWebView() {
@@ -2267,38 +2451,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: "nocap에서 보기", options: [.foreground])], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: "전환 확인", options: [.foreground])], intentIdentifiers: [], options: [])
         ])
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshNotificationAuthStatus() }
+        }
+    }
+
+    private func refreshNotificationAuthStatus() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let denied = settings.authorizationStatus == .denied
+                || (settings.authorizationStatus == .authorized && settings.alertStyle == .none)
+            DispatchQueue.main.async { self?.store.notificationAuthDenied = denied }
+        }
     }
 
     private func drainPendingNotifications() {
-        guard canUseUserNotifications, !isDrainingNotifications else { return }
+        guard canUseUserNotifications, !isSystemAsleep, !isSessionLocked, !isDrainingNotifications else { return }
+        if !isSuspended && !deferredNotifications.isEmpty {
+            let pendingLive = deferredNotifications
+            deferredNotifications.removeAll()
+            forwardLiveNotificationsToWebView(pendingLive)
+        }
         isDrainingNotifications = true
         let req = URLRequest(url: NocapEndpoint.api("notifications/drain"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
-            defer { DispatchQueue.main.async { self?.isDrainingNotifications = false } }
-            guard let self, self.canUseUserNotifications, let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let data, data.count > 2, data != Self.emptyJSONArray,
-                  let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data), !items.isEmpty else { return }
-
-            let center = UNUserNotificationCenter.current()
-            let latestOpenSessions = items.last(where: { $0.action == "open_sessions" })?.id
-            for item in items where item.action != "open_sessions" || item.id == latestOpenSessions {
-                let c = UNMutableNotificationContent()
-                c.title = nativeDisplayText(item.title); c.body = nativeDisplayText(item.body); c.sound = .default
-                var info: [AnyHashable: Any] = ["action": item.action]
-                if item.action == "open_session_chat", let t = item.session_target {
-                    info["provider"] = t.provider; info["session_id"] = t.session_id
-                    for (k, v) in [("resume_id", t.resume_id), ("cwd", t.cwd), ("bundle_id", t.bundle_id), ("deep_link_url", t.deep_link_url), ("claude_profile_dir", t.claude_profile_dir)] {
-                        if let v, !v.isEmpty { info[k] = v }
-                    }
-                    c.categoryIdentifier = "NOCAP_SESSION"
-                } else if item.action == "open_update" { c.categoryIdentifier = "NOCAP_UPDATE" }
-                else if Self.switchAccountID(fromAction: item.action) != nil { c.categoryIdentifier = "NOCAP_FAILOVER" }
-                c.userInfo = info
-                center.add(UNNotificationRequest(identifier: item.id, content: c, trigger: nil), withCompletionHandler: nil)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200, let data, data.count > 2, data != Self.emptyJSONArray,
+                  let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data), !items.isEmpty else {
+                DispatchQueue.main.async { self?.isDrainingNotifications = false }
+                return
             }
-            DispatchQueue.main.async { self.store.refresh(forceBackend: false) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isDrainingNotifications = false
+                self.deliverNotifications(items)
+            }
         }.resume()
+    }
+
+    static func notificationBatch(_ items: [TRPendingNotification], maskEmails: Bool)
+        -> (requests: [UNNotificationRequest], live: [[String: String]]) {
+        var requests: [UNNotificationRequest] = [], live: [[String: String]] = []
+        let latestOpenSessions = items.last(where: { $0.action == "open_sessions" })?.id
+        for item in items {
+            let title = nativeDisplayText(item.title, maskEmails: maskEmails)
+            let body = nativeDisplayText(item.body, maskEmails: maskEmails)
+            live.append(["id": item.id, "title": title, "body": body, "action": item.action])
+            guard item.action != "open_sessions" || item.id == latestOpenSessions else { continue }
+
+            let c = UNMutableNotificationContent()
+            c.title = title; c.body = body; c.sound = .default
+            c.threadIdentifier = item.threadIdentifier
+            var info: [AnyHashable: Any] = ["action": item.action]
+            if item.action == "open_session_chat", let t = item.session_target {
+                info["provider"] = t.provider; info["session_id"] = t.session_id
+                for (k, v) in [("resume_id", t.resume_id), ("cwd", t.cwd), ("bundle_id", t.bundle_id), ("deep_link_url", t.deep_link_url), ("claude_profile_dir", t.claude_profile_dir)] {
+                    if let v, !v.isEmpty { info[k] = v }
+                }
+                c.categoryIdentifier = "NOCAP_SESSION"
+            } else if item.action == "open_update" { c.categoryIdentifier = "NOCAP_UPDATE" }
+            else if Self.switchAccountID(fromAction: item.action) != nil { c.categoryIdentifier = "NOCAP_FAILOVER" }
+            c.userInfo = info
+            let idx = requests.count
+            let trigger = idx == 0 ? nil : UNTimeIntervalNotificationTrigger(timeInterval: Double(idx) * 0.8, repeats: false)
+            requests.append(UNNotificationRequest(identifier: item.id, content: c, trigger: trigger))
+        }
+        return (requests, live)
+    }
+
+    private func deliverNotifications(_ items: [TRPendingNotification]) {
+        let batch = Self.notificationBatch(items, maskEmails: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true)
+        let center = UNUserNotificationCenter.current()
+        for request in batch.requests { center.add(request, withCompletionHandler: nil) }
+        if isSuspended {
+            // Persist OS Notification Center delivery immediately while asleep, but hold the
+            // WebView live banner until screen wake so its auto-dismiss timer never ticks in the dark.
+            let hasOutcome = items.contains { $0.title.contains("리셋권") && ($0.title.contains("완료") || $0.title.contains("실패") || $0.title.contains("건너뜀") || $0.title.contains("놓침")) }
+            if hasOutcome {
+                deferredNotifications.removeAll { $0.title.contains("리셋권") && ($0.title.contains("뒤 자동 사용") || $0.title.contains("전 (")) }
+            }
+            deferredNotifications.append(contentsOf: items)
+            if deferredNotifications.count > 12 { deferredNotifications.removeFirst(deferredNotifications.count - 12) }
+        } else {
+            forwardLiveNotificationsToWebView(items)
+        }
+        store.refresh(forceBackend: false)
+    }
+
+    private func forwardLiveNotificationsToWebView(_ items: [TRPendingNotification]) {
+        let batch = Self.notificationBatch(items, maskEmails: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true)
+        if let webView, let url = webView.url, NocapEndpoint.isLocalURL(url),
+           let data = try? JSONEncoder().encode(batch.live), let json = String(data: data, encoding: .utf8) {
+            webView.evaluateJavaScript("window.__nocapOnLiveNotifications && window.__nocapOnLiveNotifications(\(json))", completionHandler: nil)
+        }
     }
 
     private func markNotificationHistoryRead(_ id: String) {
@@ -2312,7 +2556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }.resume()
     }
 
-    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner, .sound]) }
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner, .list, .sound]) }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
@@ -2443,6 +2687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     // MARK: App Lifecycle, Menus & Windows
 
     func applicationDidBecomeActive(_ n: Notification) {
+        refreshNotificationAuthStatus()
         syncAccessibilityStatus()
         if Date() < suppressReopenUntil {
             pendingReopenWorkItem?.cancel(); pendingReopenWorkItem = nil
@@ -2464,6 +2709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     func applicationWillTerminate(_ n: Notification) {
         backendStateLock.lock(); isTerminating = true; let proc = backendProcess; backendProcess = nil; backendStateLock.unlock()
+        pathMonitor.cancel()
+        pendingPathRecovery?.cancel(); pendingPathRecovery = nil
         [notificationTimer, billingSyncTimer, apiCreditSyncTimer].forEach { $0?.invalidate() }
         notificationTimer = nil; billingSyncTimer = nil; apiCreditSyncTimer = nil
         store.stopPolling()
@@ -2566,7 +2813,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         NSApp.activate(ignoringOtherApps: true); refreshAdaptivePolling()
     }
 
-    func popoverDidShow(_ n: Notification) { refreshAdaptivePolling() }
+    func popoverDidShow(_ n: Notification) { refreshNotificationAuthStatus(); refreshAdaptivePolling() }
     func popoverDidClose(_ n: Notification) {
         popover.contentViewController = nil
         refreshAdaptivePolling()
@@ -2611,6 +2858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.makeKeyAndOrderFront(nil); mainWindow = win; NSApp.activate(ignoringOtherApps: true); refreshAdaptivePolling()
     }
 
+    func windowDidBecomeKey(_ n: Notification) { refreshNotificationAuthStatus() }
     func windowDidMiniaturize(_ n: Notification) { refreshAdaptivePolling() }
     func windowDidDeminiaturize(_ n: Notification) { refreshAdaptivePolling(immediateIfStale: true) }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -2724,7 +2972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 }
 
-#if NOCAP_SHELL_TESTS
+#if NOCAP_SHELL_TESTS || NOCAP_TEST
 private func testMixer() throws {
     let decoder = JSONDecoder()
     let store = RadarStore()
@@ -2818,6 +3066,42 @@ private func testNativeShell() throws {
     let idle = activity.next(), remoteID = remote.next(), active = activity.next()
     precondition(idle != activity.current && active == activity.current && remoteID == remote.current)
 
+    func remoteFixture(_ json: String) throws -> TRRemoteStatus {
+        try JSONDecoder().decode(TRRemoteStatus.self, from: Data(json.utf8))
+    }
+    let recycling = try remoteFixture(#"""
+    {"enabled":false,"listening":false,"desired_enabled":true,"tunnel_mode":"cloudflare",
+     "alternate_endpoints":["http://100.64.0.7:4748"],"tailscale_ip":"100.64.0.7","cloudflared_installed":true}
+    """#)
+    precondition(recycling.alternate_endpoints == ["http://100.64.0.7:4748"])
+    precondition(recycling.desired_enabled == true && !recycling.enabled)
+    precondition(recycling.preferredRoute?.tunnel == "cloudflare" && recycling.preferredRoute?.bindAddress == "127.0.0.1")
+    let legacy = try remoteFixture(#"{"enabled":true,"listening":true,"tailscale_dns":"mac.example.test","cloudflared_installed":true}"#)
+    precondition(legacy.desired_enabled == nil && legacy.alternate_endpoints == nil)
+    precondition(legacy.preferredRoute?.tunnel == "tailscale_serve" && legacy.preferredRoute?.bindAddress == "127.0.0.1")
+    let direct = try remoteFixture(#"{"enabled":false,"listening":false,"desired_enabled":false,"tailscale_ip":"100.64.0.7","cloudflared_installed":false}"#)
+    precondition(direct.preferredRoute?.tunnel == "none" && direct.preferredRoute?.bindAddress == "100.64.0.7")
+    let tsHttpsOn = try remoteFixture(#"{"enabled":false,"listening":false,"tailscale_dns":"mac.example.test","tailscale_https_enabled":true,"cloudflared_installed":true}"#)
+    precondition(tsHttpsOn.preferredRoute?.tunnel == "tailscale_serve" && tsHttpsOn.preferredRoute?.bindAddress == "127.0.0.1")
+    let tsHttpsOffCF = try remoteFixture(#"{"enabled":false,"listening":false,"tailscale_dns":"mac.example.test","tailscale_https_enabled":false,"cloudflared_installed":true}"#)
+    precondition(tsHttpsOffCF.preferredRoute?.tunnel == "cloudflare" && tsHttpsOffCF.preferredRoute?.bindAddress == "127.0.0.1")
+    let tsHttpsOffIP = try remoteFixture(#"{"enabled":false,"listening":false,"tailscale_dns":"mac.example.test","tailscale_https_enabled":false,"cloudflared_installed":false,"tailscale_ip":"100.64.0.7"}"#)
+    precondition(tsHttpsOffIP.preferredRoute?.tunnel == "none" && tsHttpsOffIP.preferredRoute?.bindAddress == "100.64.0.7")
+
+    let remoteStore = RadarStore()
+    var keepAwakeChanges: [Bool] = []
+    remoteStore.onKeepAwakeChange = { keepAwakeChanges.append($0) }
+    remoteStore.applyRemoteStatus(.updated(legacy))
+    precondition(remoteStore.isKeepAwakeNeeded)
+    remoteStore.applyRemoteStatus(.updated(recycling))
+    precondition(remoteStore.isKeepAwakeNeeded && remoteStatusSummary(remoteStore.remote) == "Reconnecting…")
+    for _ in 0..<4 { remoteStore.applyRemoteStatus(.failed(nil)) }
+    precondition(remoteStore.remote == nil && remoteStore.isKeepAwakeNeeded && keepAwakeChanges == [true])
+    remoteStore.applyRemoteStatus(.updated(direct))
+    precondition(!remoteStore.isKeepAwakeNeeded && keepAwakeChanges == [true, false])
+    for _ in 0..<4 { remoteStore.applyRemoteStatus(.failed(nil)) }
+    precondition(remoteStore.remote == nil && !remoteStore.isKeepAwakeNeeded)
+
     let cache = ConditionalFetchCache(), url = NocapEndpoint.api("setup/status"), body = Data(#"{"launch_at_login":true}"#.utf8)
     let r200 = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"v1\""])!
     let r304 = HTTPURLResponse(url: url, statusCode: 304, httpVersion: nil, headerFields: nil)!
@@ -2847,6 +3131,28 @@ private func testNativeShell() throws {
     precondition(AppDelegate.switchAccountID(fromAction: "open_dashboard") == nil)
     precondition(PendingWebAction.switchAccount("claude-bak").script.contains("__nocapSwitchAccount"))
 
+    let notices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"1","title":"리셋권 · alice@example.org","body":"Reset bob@example.org","action":"open_dashboard"},
+        {"id":"2","title":"Priority","body":"","action":"open_dashboard"},
+        {"id":"3","title":"Update","body":"","action":"open_update"},
+        {"id":"4","title":"Failover","body":"","action":"switch_account:codex:backup"},
+        {"id":"5","title":"Sessions","body":"","action":"open_sessions"},
+        {"id":"6","title":"Sessions","body":"","action":"open_sessions"},
+        {"id":"7","title":"Thread","body":"","action":"open_thread:abc"},
+        {"id":"8","title":"Chat","body":"","action":"open_session_chat","session_target":{"provider":"codex","session_id":"fixture"}}
+    ]
+    """#.utf8))
+    let batch = AppDelegate.notificationBatch(notices, maskEmails: true)
+    precondition(batch.requests.map(\.content.threadIdentifier) == ["nocap.auto_redeem", "nocap.quota", "nocap.system",
+                                                                   "nocap.system", "nocap.session", "nocap.session", "nocap.session"])
+    precondition(batch.requests[0].trigger == nil && batch.requests[4].identifier == "6")
+    precondition((batch.requests[1].trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval == 0.8)
+    precondition((batch.requests[2].trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval == 1.6)
+    precondition(batch.live.count == notices.count && batch.live.last?.count == 4)
+    precondition(batch.live[0] == ["id": "1", "title": "리셋권 · a***@example.org", "body": "Reset b***@example.org", "action": "open_dashboard"])
+    precondition(batch.requests[0].content.title == batch.live[0]["title"] && batch.requests[0].content.body == batch.live[0]["body"])
+
     let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: dir, withIntermediateDirectories: false); defer { try? fm.removeItem(at: dir) }
     let fileURL = dir.appendingPathComponent("export.md"), orig = Data("original".utf8), upd = Data("updated".utf8)
@@ -2865,6 +3171,49 @@ private func testNativeShell() throws {
     precondition(copy.keepAwake && copy.title.contains("×2") && copy.title.contains("30m") && copy.title.contains("a***@example.com") && copy.detail.contains("lid-close"))
     let emptyDash = try JSONDecoder().decode(TRDashboard.self, from: Data(#"{"recommendations":[],"accounts":[]}"#.utf8))
     precondition(autoRedeemPopoverCopy(emptyDash, now: nowRef) == nil)
+
+    func attemptDashboard(armed: Int, outcome: String = "redeemed", provider: String = "codex") throws -> TRDashboard {
+        let json = #"""
+        {"recommendations":[],"accounts":[],"auto_redeem_status":{
+            "armed_count":\#(armed),"keep_awake_active":false,"last_attempt_at":"2026-12-10T09:55:00Z",
+            "last_attempt_outcome":"\#(outcome)","last_attempt_provider":"\#(provider)","last_attempt_account_label":"alice@example.org",
+            "last_attempt_credit_label":"5h credit","last_attempt_detail":"Reset for bob@example.org"
+        }}
+        """#
+        return try JSONDecoder().decode(TRDashboard.self, from: Data(json.utf8))
+    }
+    let completed = try attemptDashboard(armed: 0)
+    let summary = autoRedeemPopoverCopy(completed, now: nowRef, maskEmails: true)!
+    precondition(!summary.keepAwake && summary.recentOutcome == "redeemed")
+    precondition(summary.title == "Auto-redeem completed · OpenAI Codex · a***@example.org")
+    precondition(summary.detail == "5h credit · Reset for b***@example.org · 5m ago")
+    let style = autoRedeemBannerStyle(armed: 0, keepAwake: summary.keepAwake, recentOutcome: summary.recentOutcome)
+    precondition(style.color == NocapPalette.green && style.icon == "checkmark.circle.fill")
+    let attemptTime = nowRef.addingTimeInterval(-300)
+    precondition(autoRedeemPopoverCopy(completed, now: attemptTime.addingTimeInterval(-1)) == nil)
+    precondition(autoRedeemPopoverCopy(completed, now: attemptTime, maskEmails: false)?.title.contains("alice@example.org") == true)
+    precondition(autoRedeemPopoverCopy(completed, now: attemptTime.addingTimeInterval(21600)) != nil)
+    precondition(autoRedeemPopoverCopy(completed, now: attemptTime.addingTimeInterval(21601)) == nil)
+    precondition(autoRedeemPopoverCopy(completed, now: attemptTime.addingTimeInterval(8 * 3600)) == nil)
+    let armed = try attemptDashboard(armed: 1, provider: "claude")
+    let armedCopy = autoRedeemPopoverCopy(armed, now: nowRef, maskEmails: true)!
+    precondition(armedCopy.title.contains("armed ×1") && armedCopy.detail.contains("lid-close"))
+    precondition(armedCopy.detail.contains("Last auto-redeem succeeded · Reset for b***@example.org"))
+    precondition(autoRedeemBannerStyle(armed: 1, keepAwake: false, recentOutcome: armedCopy.recentOutcome).color == NocapPalette.amber)
+    for (outcome, color) in [("failed", NocapPalette.red), ("missed", NocapPalette.red), ("skipped", NocapPalette.amber)] {
+        let dash = try attemptDashboard(armed: 0, outcome: outcome, provider: "claude")
+        let result = autoRedeemPopoverCopy(dash, now: nowRef, maskEmails: true)!
+        precondition(result.recentOutcome == outcome && result.title.contains(outcome) && result.title.contains("Claude"))
+        precondition(autoRedeemBannerStyle(armed: 0, keepAwake: false, recentOutcome: result.recentOutcome).color == color)
+    }
+    let deferredDash = try attemptDashboard(armed: 0, outcome: "deferred")
+    precondition(autoRedeemPopoverCopy(deferredDash, now: nowRef) == nil)
+
+    precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: true) == 15)
+    precondition(resolvedNotificationDrainInterval(isSystemAsleep: true, isScreenAsleep: false, isSessionLocked: false, isUIVisible: true) == 0)
+    precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false) == 0)
+    precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: false, isUIVisible: true) == 3)
+    precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: false, isUIVisible: false) == 5)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: false).interval == 120)

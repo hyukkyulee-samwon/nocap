@@ -33,7 +33,9 @@ import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
 import java.text.NumberFormat
+import java.time.Duration
 import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -699,6 +701,26 @@ internal fun ProtectedBadge(protected: Double, eligible: Double?) {
     }
 }
 
+internal fun hasRecentAutoRedeemAttempt(status: RemoteAutoRedeemStatus, now: Instant): Boolean {
+    if (status.lastAttemptOutcome.isNullOrBlank()) return false
+    val at = try {
+        Instant.parse(status.lastAttemptAt ?: return false)
+    } catch (_: DateTimeParseException) {
+        return false
+    }
+    return Duration.between(at, now) in Duration.ofMinutes(-5)..Duration.ofHours(6)
+}
+
+private fun autoRedeemOutcomeLabel(outcome: String): String = when (outcome) {
+    "redeemed" -> tr("자동 사용 완료", "Redeemed")
+    "failed" -> tr("자동 사용 실패", "Failed")
+    "missed" -> tr("자동 사용 놓침", "Missed")
+    "skipped" -> tr("자동 사용 건너뜀", "Skipped")
+    "deferred" -> tr("재확인 대기", "Recheck")
+    "retrying" -> tr("재시도 중", "Retrying")
+    else -> tr("자동 사용 시도", "Auto-redeem attempt")
+}
+
 @Composable
 internal fun AutoRedeemStatusCard(
     status: RemoteAutoRedeemStatus,
@@ -707,34 +729,63 @@ internal fun AutoRedeemStatusCard(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {
+    val armed = status.armedCount > 0
+    val outcome = status.lastAttemptOutcome?.takeIf { hasRecentAutoRedeemAttempt(status, now) }
+    val outcomeLabel = outcome?.let(::autoRedeemOutcomeLabel)
     val skip = status.nextSkipReason?.takeIf { it.isNotBlank() }
+    val ledColor = when {
+        outcome == "failed" || outcome == "missed" -> MaterialTheme.colorScheme.error
+        skip != null || outcome == "skipped" || outcome == "retrying" || outcome == "deferred" -> StatusColors.NeedsYou
+        outcome == "redeemed" || armed -> StatusColors.Done
+        else -> StatusColors.Idle
+    }
     val trigger = QuotasFormatting.instant(status.nextTriggerAt)
     val shortWait = status.nextTriggerAt?.let { VerticalQuotaFormatting.compactCountdown(it, now) }?.takeIf { it.isNotBlank() }
-    val attempt = when {
+    val nextAttempt = when {
         skip != null -> if (privacy) tr("건너뜀", "Skipped") else skip.replace('_', ' ')
         trigger == null || shortWait == null -> null
         !trigger.isAfter(now) -> tr("곧 시도", "Due")
         else -> tr("${shortWait} 후", "in $shortWait")
     }
+    val schedule = listOfNotNull(
+        if (armed) tr("대기 ×${status.armedCount}", "Armed ×${status.armedCount}") else null,
+        if (armed) nextAttempt else null,
+        if (status.keepAwakeActive) tr("Mac 깨어있음", "Awake") else null,
+    ).joinToString(" · ")
+    val summary = if (outcomeLabel != null && (!compact || !armed)) {
+        listOfNotNull(
+            if (compact) null else outcomeLabel,
+            status.lastAttemptProvider?.label,
+            status.lastAttemptDetail?.takeIf { it.isNotBlank() } ?: status.lastAttemptCreditLabel,
+            if (privacy) null else status.lastAttemptAccountLabel,
+        ).map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" · ")
+    } else ""
+
     InstrumentModule(
         modifier = modifier,
         padding = PaddingValues(if (compact) 10.dp else 12.dp),
         spacing = if (compact) 3.dp else 5.dp,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            HardwareLed(if (skip != null) StatusColors.NeedsYou else StatusColors.Done, lit = status.armedCount > 0, size = 7.dp)
-            InstrumentLabel("AutoRedeem")
+            HardwareLed(ledColor, lit = armed || skip != null || outcome != null, size = 7.dp)
+            InstrumentLabel(if (compact && !armed && outcomeLabel != null) outcomeLabel else "AutoRedeem", Modifier.weight(1f))
             if (!compact) status.nextProvider?.let { InstrumentLabel(it.name, color = LocalInstrumentTokens.current.mutedInk) }
         }
-        Text(
-            listOfNotNull(
-                tr("대기 ×${status.armedCount}", "Armed ×${status.armedCount}"), attempt,
-                if (!compact) status.lastAttemptOutcome?.takeIf { it.isNotBlank() }?.let { if (privacy) null else it.replace('_', ' ') } else null,
-                if (status.keepAwakeActive) tr("Mac 깨어있음", "Awake") else null,
-            ).joinToString(" · "),
-            style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-            maxLines = if (compact) 1 else 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (schedule.isNotEmpty() && (!compact || summary.isEmpty())) {
+            Text(
+                schedule,
+                style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                maxLines = if (compact) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (summary.isNotEmpty()) {
+            Text(
+                summary,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = if (compact) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

@@ -110,7 +110,7 @@ export const api = {
   mergeWorktree: (path: string, base_branch?: string) => request<WorktreeMergeOutcome>('/api/harness/worktrees/merge', post({ path, base_branch }), SLOW),
   pruneOrphanWorktrees: (cwd: string) => request<{ removed: string[] }>('/api/harness/worktrees/prune', post({ cwd }), SLOW),
 
-  getRemoteStatus: () => request<RemoteStatus>('/api/remote/status'),
+  getRemoteStatus: (refresh?: boolean) => request<RemoteStatus>(refresh ? '/api/remote/status?refresh=1' : '/api/remote/status'),
   getLocalIsolation: () => request<LocalIsolationReport>('/api/remote/isolation'),
   runLocalIsolationAction: (provider: ProviderKind) => request<LocalIsolationReport>('/api/remote/isolation/action', post({ provider }), SLOW),
   ensureRemote: () => request<RemoteStatus>('/api/remote/ensure', post(), SLOW),
