@@ -67,9 +67,23 @@ struct TRRemoteStatus: Decodable {
     }
 }
 struct TRThreadActivity: Decodable {
-    let thread_id: String; let provider, title, status, active_turn_id: String?; let pending_approval_count: Int?
+    let thread_id: String
+    let provider, title, status, active_turn_id, interrupted_reason, last_error: String?
+    let pending_approval_count: Int?
     var isActive: Bool { !(active_turn_id ?? "").isEmpty || status == "running" || status == "stopping" || status == "needs_approval" }
     var approvalCount: Int { pending_approval_count ?? (status == "needs_approval" ? 1 : 0) }
+    fileprivate var resolvedInterruptedReason: String? {
+        guard !isActive, approvalCount == 0 else { return nil }
+        if let reason = interrupted_reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+            return reason
+        }
+        if let err = last_error?.trimmingCharacters(in: .whitespacesAndNewlines),
+           err == "interrupted_by_restart" || err == "transport_closed" {
+            return err
+        }
+        return nil
+    }
+    var isInterrupted: Bool { resolvedInterruptedReason != nil }
 }
 
 struct PendingApprovalThread: Identifiable, Equatable {
@@ -83,6 +97,27 @@ struct PendingApprovalThread: Identifiable, Equatable {
         let name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         title = name.isEmpty ? "Untitled thread" : name
         count = thread.approvalCount
+    }
+}
+
+struct InterruptedThread: Identifiable, Equatable {
+    let id, provider, title, reason: String
+
+    var reasonLabel: String {
+        switch reason {
+        case "interrupted_by_restart": "Restart"
+        case "transport_closed": "Disconnected"
+        default: "Interrupted"
+        }
+    }
+
+    init?(_ thread: TRThreadActivity) {
+        guard let reason = thread.resolvedInterruptedReason, !thread.thread_id.isEmpty else { return nil }
+        id = thread.thread_id
+        provider = thread.provider?.lowercased() ?? ""
+        let name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        title = name.isEmpty ? "Untitled thread" : name
+        self.reason = reason
     }
 }
 
@@ -486,10 +521,12 @@ final class RadarStore: ObservableObject {
     @Published var remoteBusy = false
     @Published var remoteError: String?
     @Published private(set) var pendingApprovalThreads: [PendingApprovalThread] = []
+    @Published private(set) var interruptedThreads: [InterruptedThread] = []
     @Published private(set) var runningAgentCount = 0
     @Published private(set) var activityUnavailable = false
     @Published private(set) var accountSwitch: AccountSwitch?
     var pendingApprovalCount: Int { pendingApprovalThreads.reduce(0) { $0 + $1.count } }
+    var interruptedCount: Int { interruptedThreads.count }
 
     var onStatusChange: (() -> Void)?
     var onConnectionLost, onRemoteNeedsPairing: (() -> Void)?
@@ -627,13 +664,21 @@ final class RadarStore: ObservableObject {
 
     fileprivate func applyThreadActivity(_ threads: [TRThreadActivity]) {
         let waiting = threads.compactMap(PendingApprovalThread.init)
-        let running = threads.lazy.filter { $0.isActive && $0.approvalCount == 0 }.count
-        hasActiveTurn = threads.contains(where: \.isActive) || !waiting.isEmpty
+        let interrupted = threads.compactMap(InterruptedThread.init)
+        let running = threads.lazy.filter { $0.isActive && !$0.isInterrupted && $0.approvalCount == 0 }.count
+        // Interrupted sessions are stopped and must never hold keep-awake / idleSystemSleepDisabled.
+        hasActiveTurn = threads.contains { $0.isActive && !$0.isInterrupted } || !waiting.isEmpty
         if runningAgentCount != running { runningAgentCount = running }
+        var statusChanged = false
         if pendingApprovalThreads != waiting {
             pendingApprovalThreads = waiting
-            onStatusChange?()
+            statusChanged = true
         }
+        if interruptedThreads != interrupted {
+            interruptedThreads = interrupted
+            statusChanged = true
+        }
+        if statusChanged { onStatusChange?() }
         publishKeepAwake()
     }
 
@@ -833,13 +878,21 @@ final class RadarStore: ObservableObject {
 
 // MARK: - Menu bar template image
 
+func statusBarSummary(channels: String, approvals: Int, interrupted: Int = 0) -> String {
+    "nocap · \(channels)"
+        + (approvals > 0 ? " · \(approvals) awaiting approval" : "")
+        + (interrupted > 0 ? " · \(interrupted) interrupted" : "")
+}
+
 private struct MenuBarGauge: Equatable {
     let percentages: [Double?]
     let hasApprovals: Bool
+    let hasInterrupted: Bool
     var levels: [Int] { percentages.map { litSegments($0, count: 5) } }
 
-    init(dashboard: TRDashboard?, hasApprovals: Bool) {
+    init(dashboard: TRDashboard?, hasApprovals: Bool, hasInterrupted: Bool = false) {
         self.hasApprovals = hasApprovals
+        self.hasInterrupted = hasInterrupted
         percentages = MixerChannel.allCases.map { channel in dashboard.flatMap(channel.remaining) }
     }
 
@@ -850,10 +903,11 @@ private struct MenuBarGauge: Equatable {
     }
 
     func image() -> NSImage {
-        // Whole-point rectangles stay aligned at both 1× and 2×. Leave a separate gutter for the dot.
+        // Whole-point rectangles stay aligned at both 1× and 2×. Leave a separate gutter for status marks.
+        let hasIndicator = hasApprovals || hasInterrupted
         let image = NSImage(size: NSSize(width: 18, height: 16), flipped: false) { _ in
             for (index, level) in levels.enumerated() {
-                let x = hasApprovals ? index * 5 : 1 + index * 6
+                let x = hasIndicator ? index * 5 : 1 + index * 6
                 for step in 0..<5 {
                     NSColor.black.withAlphaComponent(step < level ? 1 : 0.28).setFill()
                     NSRect(x: x, y: 1 + step * 3, width: 4, height: 2).fill()
@@ -862,6 +916,12 @@ private struct MenuBarGauge: Equatable {
             if hasApprovals {
                 NSColor.black.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 15, y: 12, width: 3, height: 3)).fill()
+            }
+            if hasInterrupted {
+                let y = hasApprovals ? 6 : 11
+                NSColor.black.withAlphaComponent(0.72).setFill()
+                NSRect(x: 15, y: y, width: 1, height: 4).fill()
+                NSRect(x: 17, y: y, width: 1, height: 4).fill()
             }
             return true
         }
@@ -1128,6 +1188,51 @@ private struct ApprovalQueue: View {
     }
 }
 
+private struct InterruptedQueue: View {
+    let threads: [InterruptedThread]
+    let count: Int
+    let onOpenThread: (String) -> Void
+    @AppStorage("nocap-privacy") private var privacyMode = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Image(systemName: "pause.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(NocapPalette.amber)
+                Text(count == 1 ? "1 interrupted session" : "\(count) interrupted sessions")
+                Spacer(minLength: 0)
+                Text("REVIEW")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(threads) { thread in
+                        let code = MixerChannel(rawValue: thread.provider)?.code ?? "AI"
+                        Button { onOpenThread(thread.id) } label: {
+                            HStack(spacing: 8) {
+                                Text(code)
+                                    .padding(.vertical, 2).frame(width: 32)
+                                    .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
+                                Text(privacyMode ? "\(code) Session" : nativeDisplayText(thread.title, maskEmails: true))
+                                    .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 0)
+                                Text(thread.reasonLabel).foregroundStyle(.secondary).fixedSize()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .frame(height: 26).padding(.horizontal, 14).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open recovery card in Studio")
+                    }
+                }
+            }.frame(height: CGFloat(min(threads.count, 3)) * 26)
+        }.padding(.vertical, 7).background(NocapPalette.amber.opacity(0.10))
+    }
+}
+
 private struct MixerSettings: View {
     @ObservedObject var store: RadarStore
     let onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates: () -> Void
@@ -1344,6 +1449,10 @@ struct MenuBarPopoverView: View {
             Divider()
             if !store.pendingApprovalThreads.isEmpty {
                 ApprovalQueue(threads: store.pendingApprovalThreads, count: store.pendingApprovalCount, onOpenThread: onOpenThread)
+                Divider()
+            }
+            if !store.interruptedThreads.isEmpty {
+                InterruptedQueue(threads: store.interruptedThreads, count: store.interruptedCount, onOpenThread: onOpenThread)
                 Divider()
             }
             ScrollView {
@@ -2776,7 +2885,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let dashboard = store.errorText == nil ? store.dashboard : nil
         let title = store.menuBarMode == "icon" ? "" : dashboard.map(formatMenuBarTitle) ?? "--%"
         let approvals = store.pendingApprovalCount
-        let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0)
+        let interrupted = store.interruptedCount
+        let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0, hasInterrupted: interrupted > 0)
         if gauge != lastGauge {
             button.image = gauge.image()
             lastGauge = gauge
@@ -2784,7 +2894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if button.title != title { button.title = title }
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         let channels = dashboard == nil ? "Waiting for dashboard" : gauge.summary
-        let summary = "nocap · \(channels)" + (approvals > 0 ? " · \(approvals) awaiting approval" : "")
+        let summary = statusBarSummary(channels: channels, approvals: approvals, interrupted: interrupted)
         button.toolTip = summary
         button.setAccessibilityLabel(summary)
     }
@@ -2995,6 +3105,29 @@ private func testMixer() throws {
     store.applyThreadActivity([])
     precondition(store.pendingApprovalCount == 0 && !store.isKeepAwakeNeeded && updates == 2)
 
+    let interruptedBatch = try decoder.decode([TRThreadActivity].self, from: Data(#"""
+    [
+        {"thread_id":"int-restart","provider":"codex","title":"Deploy dev@example.org","status":"idle","interrupted_reason":"interrupted_by_restart"},
+        {"thread_id":"int-closed","provider":"claude","title":"","status":"error","interrupted_reason":"transport_closed"},
+        {"thread_id":"int-legacy","provider":"antigravity","title":"Legacy","status":"idle","last_error":"interrupted_by_restart"},
+        {"thread_id":"err-normal","provider":"codex","title":"Rate limit","status":"error","last_error":"rate_limit_exceeded"},
+        {"thread_id":"resumed","provider":"codex","title":"Running now","status":"running","active_turn_id":"turn-2","interrupted_reason":"interrupted_by_restart"}
+    ]
+    """#.utf8))
+    let interruptedOnly = Array(interruptedBatch.prefix(4))
+    store.applyThreadActivity(interruptedOnly)
+    precondition(store.interruptedCount == 3 && store.runningAgentCount == 0 && store.pendingApprovalCount == 0)
+    precondition(!store.isKeepAwakeNeeded && updates == 3)
+    precondition(store.interruptedThreads.map(\.id) == ["int-restart", "int-closed", "int-legacy"])
+    precondition(store.interruptedThreads.map(\.reasonLabel) == ["Restart", "Disconnected", "Restart"])
+    precondition(store.interruptedThreads[1].title == "Untitled thread")
+    precondition(nativeDisplayText(store.interruptedThreads[0].title, maskEmails: true) == "Deploy d***@example.org")
+    precondition(PendingWebAction.openThread(store.interruptedThreads[0].id).script.contains(#"__nocapOpenThread("int-restart")"#))
+    store.applyThreadActivity(interruptedBatch)
+    precondition(store.interruptedCount == 3 && store.runningAgentCount == 1 && store.isKeepAwakeNeeded && updates == 3)
+    store.applyThreadActivity([])
+    precondition(store.interruptedCount == 0 && !store.isKeepAwakeNeeded && updates == 4)
+
     let fixture = #"""
     {"recommendations":[],"accounts":[
         {"id":"g","provider":"antigravity","label":"G","enabled":true,"has_credentials":true,
@@ -3024,6 +3157,12 @@ private func testMixer() throws {
     }
     let gauge = MenuBarGauge(dashboard: dash, hasApprovals: true)
     precondition(gauge.levels == [5, 3, 1] && gauge.image().isTemplate && gauge.image().size == NSSize(width: 18, height: 16))
+    let interruptedGauge = MenuBarGauge(dashboard: dash, hasApprovals: false, hasInterrupted: true)
+    let bothGauge = MenuBarGauge(dashboard: dash, hasApprovals: true, hasInterrupted: true)
+    precondition(interruptedGauge != gauge && bothGauge != gauge && bothGauge != interruptedGauge)
+    precondition(interruptedGauge.image().isTemplate && bothGauge.image().size == NSSize(width: 18, height: 16))
+    precondition(statusBarSummary(channels: gauge.summary, approvals: 0, interrupted: 2) == "nocap · \(gauge.summary) · 2 interrupted")
+    precondition(statusBarSummary(channels: gauge.summary, approvals: 1, interrupted: 1) == "nocap · \(gauge.summary) · 1 awaiting approval · 1 interrupted")
     let now = parseISO8601Date("2026-01-01T00:00:00Z")!
     precondition(Recovery.upcoming(disabledDash.accounts, now: now).isEmpty)
     precondition(Recovery.upcoming(dash.accounts, now: now).map(\.label) == ["7D 30m", "5H 6h0m"])
