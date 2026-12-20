@@ -231,6 +231,52 @@ fn invalidate_cache(common_dir: &Path) {
     cache.retain(|_, (_, r)| r.common_dir != common_dir);
 }
 
+pub(crate) fn invalidate_repo_cache_for_root(base_repo: &Path) {
+    let canon = canonical(base_repo);
+    let mut cache = repo_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|k, (_, r)| r.root != canon && !k.starts_with(&canon));
+}
+
+/// Before running host `git` inside any path under `.nocap-worktrees/<slug>`, verify `<wt>/.git`
+/// is a regular file (never a symlink or directory) whose `gitdir:` target resolves outside `<wt>`.
+fn ensure_unforged_worktree_entry(canon_path: &Path) -> Result<()> {
+    let Some(wt_entry) = canon_path
+        .ancestors()
+        .find(|anc| anc.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some(WORKTREES_DIR))
+    else {
+        return Ok(());
+    };
+    let dot_git = wt_entry.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).map_err(|_| "not_a_nocap_worktree")?;
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        return Err("not_a_nocap_worktree".into());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::bots::runner::unix_open_nofollow_nonblock_flags());
+    let file = opts.open(&dot_git).map_err(|_| "not_a_nocap_worktree")?;
+    let fmeta = file.metadata().map_err(|_| "not_a_nocap_worktree")?;
+    if !fmeta.file_type().is_file() || (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) {
+        return Err("not_a_nocap_worktree".into());
+    }
+    let mut raw = String::new();
+    file.take(4097).read_to_string(&mut raw).map_err(|_| "not_a_nocap_worktree")?;
+    if raw.len() > 4096 {
+        return Err("not_a_nocap_worktree".into());
+    }
+    let target_raw = raw
+        .strip_prefix("gitdir: ")
+        .map(|s| s.trim_end_matches(['\n', '\r']))
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+        .ok_or("not_a_nocap_worktree")?;
+    let resolved = wt_entry.join(target_raw).canonicalize().map_err(|_| "not_a_nocap_worktree")?;
+    if resolved.starts_with(wt_entry) {
+        return Err("not_a_nocap_worktree".into());
+    }
+    Ok(())
+}
+
 fn compute_repo_sig(dot_git: PathBuf, common_dir: &Path, root: &Path) -> RepoSig {
     let wt_dir = common_dir.join("worktrees");
     let mut wt_entries = Vec::new();
@@ -592,7 +638,18 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
 }
 
 pub fn remove_worktree(path: &str) -> Result<()> {
+    remove_worktree_with_branch_flag(path, "-d")
+}
+
+/// Force-removes a nocap-managed worktree AND force-deletes its `nocap/<slug>` branch (`git branch -D`),
+/// used when explicitly discarding, dismissing, expiring, or deleting unmerged bot worktrees.
+pub fn remove_worktree_force(path: &str) -> Result<()> {
+    remove_worktree_with_branch_flag(path, "-D")
+}
+
+fn remove_worktree_with_branch_flag(path: &str, branch_delete_flag: &str) -> Result<()> {
     let path = expand(path).canonicalize().map_err(|_| "worktree_not_found")?;
+    ensure_unforged_worktree_entry(&path)?;
     let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
     let wanted = text(&repo.toplevel);
     let entry = repo
@@ -603,7 +660,7 @@ pub fn remove_worktree(path: &str) -> Result<()> {
     git(&repo.root, &["worktree", "remove", "--force", &wanted], CHECKOUT_TIMEOUT)
         .ok_or("worktree_remove_failed")?;
     if let Some(branch) = &entry.branch {
-        let _ = git(&repo.root, &["branch", "--quiet", "-d", branch], QUERY_TIMEOUT);
+        let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, branch], QUERY_TIMEOUT);
     }
     invalidate_cache(&repo.common_dir);
     Ok(())
@@ -650,6 +707,7 @@ pub fn list_managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
 /// Merges a clean nocap worktree's branch into `base` (default: the primary checkout's branch) where `base` is checked out.
 pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
     let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
+    ensure_unforged_worktree_entry(&path)?;
     let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
     let wanted = text(&repo.toplevel);
     let branch = repo.worktrees.iter().find(|w| w.is_nocap_managed && w.path == wanted)

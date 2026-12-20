@@ -2,7 +2,7 @@ use crate::bots::models::{
     BotPermissionMode, BotRunOutcome, BotRunRecord, BotRunTrigger, BotSpec, GateDecision,
     NEEDS_YOU_TTL_HOURS, NeedsYouAction, NeedsYouActionStyle, NeedsYouItem, NeedsYouStatus,
 };
-use crate::harness::worktree::{self, create_worktree, remove_worktree};
+use crate::harness::worktree::{self, create_worktree, remove_worktree_force};
 use crate::models::ProviderKind;
 use crate::vault::redact_secrets_in_text;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -18,20 +18,27 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-const CODEX_SCRUB_ENV: [&str; 3] = ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
-const CLAUDE_SCRUB_ENV: [&str; 7] = [
+const CODEX_SCRUB_ENV: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
+const CLAUDE_SCRUB_ENV: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
 ];
-const AGY_SCRUB_ENV: [&str; 3] = [
+const AGY_SCRUB_ENV: &[&str] = &[
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 
 const CLAUDE_BOT_SETTINGS: &str =
@@ -255,17 +262,24 @@ async fn execute_bot_run_with_timeout(
         let created = tokio::task::spawn_blocking(move || {
             let wt = create_worktree(&cwd_for_wt, Some(&hint))?;
             let wt_root = wt.worktree_root.clone().unwrap_or_else(|| wt.path.clone());
-            let base_head = git_rev_parse_head(Path::new(&wt_root))
-                .ok_or_else(|| "worktree_head_unknown".to_owned())?;
-            Ok::<_, String>((wt, wt_root, base_head))
+            let Some(expected_gitfile) = capture_worktree_gitfile(Path::new(&wt_root)) else {
+                let _ = remove_worktree_force(&wt_root);
+                return Err("worktree_gitfile_invalid".to_owned());
+            };
+            let Some(base_head) = git_rev_parse_head(Path::new(&wt_root)) else {
+                let _ = remove_worktree_force(&wt_root);
+                return Err("worktree_head_unknown".to_owned());
+            };
+            Ok::<_, String>((wt, wt_root, base_head, expected_gitfile))
         })
         .await;
         match created {
-            Ok(Ok((wt, wt_root, base_head))) => Some(WorktreeContext {
+            Ok(Ok((wt, wt_root, base_head, expected_gitfile))) => Some(WorktreeContext {
                 exec_cwd: wt.path,
                 wt_root,
                 branch: wt.branch,
                 base_head,
+                expected_gitfile,
             }),
             Ok(Err(err)) => {
                 return finish_early(
@@ -325,7 +339,7 @@ async fn execute_bot_run_with_timeout(
         Ok(c) => c,
         Err(err) => {
             if let Some(wt) = worktree_ctx {
-                cleanup_worktree_async(wt.wt_root).await;
+                cleanup_worktree_verified_async(wt.wt_root, Some(wt.expected_gitfile)).await;
             }
             let transient = err.kind() != std::io::ErrorKind::NotFound;
             return finish_early(
@@ -388,6 +402,13 @@ async fn execute_bot_run_with_timeout(
 
     let (mut outcome, exit_code, mut transient_failure) = match wait_res {
         WaitResult::Exited(Ok(status)) => {
+            // Kill the entire process group immediately upon leader exit BEFORE pipe drains
+            // so background descendants holding inherited stdout/stderr pipes cannot hang the
+            // 2s drain timeout and drop buffered CLI output.
+            #[cfg(unix)]
+            if let Some(guard) = pgid_guard.as_mut() {
+                guard.kill_now();
+            }
             let code = status.code();
             if status.success() {
                 (BotRunOutcome::Success, code, false)
@@ -407,7 +428,7 @@ async fn execute_bot_run_with_timeout(
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             if let Some(wt) = worktree_ctx {
-                cleanup_worktree_async(wt.wt_root).await;
+                cleanup_worktree_verified_async(wt.wt_root, Some(wt.expected_gitfile)).await;
             }
             return finish_early(
                 &req,
@@ -484,75 +505,92 @@ async fn execute_bot_run_with_timeout(
     let mut final_worktree_branch: Option<String> = None;
     let mut diff_redacted: Option<String> = None;
     let mut needs_you: Option<NeedsYouItem> = None;
+    let mut tampered_worktree_summary: Option<String> = None;
 
     if let Some(wt) = worktree_ctx {
         let wt_root = wt.wt_root.clone();
         let base_head = wt.base_head.clone();
-        let inspection = tokio::task::spawn_blocking(move || {
-            inspect_worktree_changes(Path::new(&wt_root), &base_head)
+        let expected_gitfile = wt.expected_gitfile.clone();
+        let changes = tokio::task::spawn_blocking(move || {
+            inspect_worktree_changes_verified(
+                Path::new(&wt_root),
+                &base_head,
+                Some(expected_gitfile.as_str()),
+            )
         })
         .await
-        .ok();
+        .unwrap_or_else(|_| WorktreeChanges::inspection_failed());
 
-        match inspection {
-            Some(changes) if changes.has_changes() => {
-                let raw_diff = truncate_utf8_bytes(&changes.diff_text, MAX_DIFF_STORED_BYTES);
-                let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
-                total_redactions = total_redactions.saturating_add(diff_hits as usize);
+        if changes.tampered {
+            outcome = BotRunOutcome::Failed;
+            transient_failure = false;
+            let raw_diff = truncate_utf8_bytes(&changes.diff_text, MAX_DIFF_STORED_BYTES);
+            let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
+            total_redactions = total_redactions.saturating_add(diff_hits as usize);
+            diff_redacted = (!redacted_diff.is_empty()).then_some(redacted_diff);
+            tampered_worktree_summary = Some(
+                "Worktree .git metadata was modified during run; worktree quarantined and removed."
+                    .to_owned(),
+            );
+        } else if changes.has_changes() {
+            let raw_diff = truncate_utf8_bytes(&changes.diff_text, MAX_DIFF_STORED_BYTES);
+            let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
+            total_redactions = total_redactions.saturating_add(diff_hits as usize);
 
-                let preview = if redacted_diff.is_empty() {
-                    None
-                } else {
-                    Some(truncate_utf8_bytes(&redacted_diff, MAX_DIFF_PREVIEW_BYTES).to_owned())
-                };
+            let preview = if redacted_diff.is_empty() {
+                None
+            } else {
+                Some(truncate_utf8_bytes(&redacted_diff, MAX_DIFF_PREVIEW_BYTES).to_owned())
+            };
 
-                if outcome == BotRunOutcome::Success {
-                    outcome = BotRunOutcome::NeedsYou;
-                }
-
-                let now = Utc::now();
-                let item_id = format!("ny-{}", Uuid::new_v4());
-                let change_summary = build_worktree_change_summary(
-                    &changes,
-                    &output_redacted,
-                    outcome,
-                    timeout_dur.as_secs(),
-                );
-                let (item_summary, sum_hits) = redact_secrets_in_text(&change_summary);
-                total_redactions = total_redactions.saturating_add(sum_hits as usize);
-
-                let item = NeedsYouItem {
-                    id: item_id,
-                    bot_id: req.bot.id.clone(),
-                    bot_name: req.bot.name.clone(),
-                    run_id: req.run_id.clone(),
-                    provider: req.provider,
-                    status: NeedsYouStatus::Pending,
-                    title: format!("{} — Review worktree changes", req.bot.name),
-                    summary: item_summary,
-                    diff_preview: preview,
-                    worktree_branch: wt.branch.clone(),
-                    worktree_path: Some(wt.wt_root.clone()),
-                    suggested_actions: worktree_needs_you_actions(),
-                    created_at: now,
-                    expires_at: Some(now + ChronoDuration::hours(NEEDS_YOU_TTL_HOURS)),
-                    resolved_at: None,
-                    resolved_action: None,
-                    note: None,
-                };
-                final_worktree_path = Some(wt.wt_root);
-                final_worktree_branch = wt.branch;
-                diff_redacted = (!redacted_diff.is_empty()).then_some(redacted_diff);
-                needs_you = Some(item);
+            if outcome == BotRunOutcome::Success {
+                outcome = BotRunOutcome::NeedsYou;
             }
-            _ => {
-                // Zero changes and zero commits: auto-remove the isolated worktree cleanly.
-                cleanup_worktree_async(wt.wt_root).await;
-            }
+
+            let now = Utc::now();
+            let item_id = format!("ny-{}", Uuid::new_v4());
+            let change_summary = build_worktree_change_summary(
+                &changes,
+                &output_redacted,
+                outcome,
+                timeout_dur.as_secs(),
+            );
+            let (item_summary, sum_hits) = redact_secrets_in_text(&change_summary);
+            total_redactions = total_redactions.saturating_add(sum_hits as usize);
+
+            let item = NeedsYouItem {
+                id: item_id,
+                bot_id: req.bot.id.clone(),
+                bot_name: req.bot.name.clone(),
+                run_id: req.run_id.clone(),
+                provider: req.provider,
+                status: NeedsYouStatus::Pending,
+                title: format!("{} — Review worktree changes", req.bot.name),
+                summary: item_summary,
+                diff_preview: preview,
+                worktree_branch: wt.branch.clone(),
+                worktree_path: Some(wt.wt_root.clone()),
+                expected_gitfile: Some(wt.expected_gitfile.clone()),
+                suggested_actions: worktree_needs_you_actions(),
+                created_at: now,
+                expires_at: Some(now + ChronoDuration::hours(NEEDS_YOU_TTL_HOURS)),
+                resolved_at: None,
+                resolved_action: None,
+                note: None,
+            };
+            final_worktree_path = Some(wt.wt_root);
+            final_worktree_branch = wt.branch;
+            diff_redacted = (!redacted_diff.is_empty()).then_some(redacted_diff);
+            needs_you = Some(item);
+        } else {
+            // Zero changes and zero commits (both git queries succeeded): auto-remove cleanly.
+            cleanup_worktree_verified_async(wt.wt_root, Some(wt.expected_gitfile)).await;
         }
     }
 
-    let raw_summary = if let Some(item) = &needs_you {
+    let raw_summary = if let Some(tampered_msg) = tampered_worktree_summary {
+        tampered_msg
+    } else if let Some(item) = &needs_you {
         item.summary.clone()
     } else {
         build_run_summary(outcome, exit_code, timeout_dur.as_secs(), &output_redacted)
@@ -783,9 +821,12 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
     let forbidden_roots = forbidden_bot_cwd_roots(extra_store_dir);
     for root in &forbidden_roots {
         let cleaned_root = lexical_clean_path(root);
-        if !cleaned_root.as_os_str().is_empty() && cleaned_expanded.starts_with(&cleaned_root) {
+        if !cleaned_root.as_os_str().is_empty()
+            && (cleaned_expanded.starts_with(&cleaned_root)
+                || cleaned_root.starts_with(&cleaned_expanded))
+        {
             return Err(
-                "bot cwd cannot point to nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
+                "bot cwd cannot point to or enclose nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
                     .to_owned(),
             );
         }
@@ -799,9 +840,11 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
 
     for root in &forbidden_roots {
         let canon_root = canonicalize_with_existing_ancestor(root);
-        if !canon_root.as_os_str().is_empty() && canon_cwd.starts_with(&canon_root) {
+        if !canon_root.as_os_str().is_empty()
+            && (canon_cwd.starts_with(&canon_root) || canon_root.starts_with(&canon_cwd))
+        {
             return Err(
-                "bot cwd cannot point to nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
+                "bot cwd cannot point to or enclose nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
                     .to_owned(),
             );
         }
@@ -1095,17 +1138,29 @@ struct WorktreeContext {
     wt_root: String,
     branch: Option<String>,
     base_head: String,
+    expected_gitfile: String,
 }
 
-struct WorktreeChanges {
-    ahead_commits: usize,
-    dirty_files: usize,
-    diff_text: String,
+#[derive(Debug, Clone)]
+pub(crate) struct WorktreeChanges {
+    pub(crate) ahead_commits: usize,
+    pub(crate) dirty_files: usize,
+    pub(crate) diff_text: String,
+    pub(crate) tampered: bool,
 }
 
 impl WorktreeChanges {
-    fn has_changes(&self) -> bool {
+    pub(crate) fn has_changes(&self) -> bool {
         self.ahead_commits > 0 || self.dirty_files > 0
+    }
+
+    pub(crate) fn inspection_failed() -> Self {
+        Self {
+            ahead_commits: 0,
+            dirty_files: 1,
+            diff_text: "[worktree inspection failed; worktree preserved]".to_owned(),
+            tampered: false,
+        }
     }
 }
 
@@ -1141,9 +1196,9 @@ fn build_worktree_change_summary(
     }
 }
 
-async fn cleanup_worktree_async(wt_root: String) {
+async fn cleanup_worktree_verified_async(wt_root: String, expected_gitfile: Option<String>) {
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = remove_worktree(&wt_root);
+        let _ = remove_verified_worktree_force(&wt_root, expected_gitfile.as_deref());
     })
     .await;
 }
@@ -1156,14 +1211,26 @@ fn git_bin() -> &'static str {
     }
 }
 
-const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
+pub(crate) const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
     ":(top,exclude,glob)**/.env*",
     ":(top,exclude,glob)**/*.pem",
     ":(top,exclude,glob)**/*.key",
     ":(top,exclude,glob)**/*.p12",
     ":(top,exclude,glob)**/*.pfx",
+    ":(top,exclude,glob)**/*.keystore",
+    ":(top,exclude,glob)**/*.jks",
     ":(top,exclude,glob)**/id_rsa",
+    ":(top,exclude,glob)**/id_rsa.*",
+    ":(top,exclude,glob)**/id_dsa",
+    ":(top,exclude,glob)**/id_ecdsa",
+    ":(top,exclude,glob)**/id_ecdsa.*",
     ":(top,exclude,glob)**/id_ed25519",
+    ":(top,exclude,glob)**/id_ed25519.*",
+    ":(top,exclude,glob)**/.netrc",
+    ":(top,exclude,glob)**/_netrc",
+    ":(top,exclude,glob)**/.npmrc",
+    ":(top,exclude,glob)**/.pypirc",
+    ":(top,exclude,glob)**/.git-credentials",
     ":(top,exclude,glob)**/store.json",
     ":(top,exclude,glob)**/bots.json",
     ":(top,exclude,glob)**/bot_runs.json",
@@ -1258,38 +1325,355 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+const MAX_GITFILE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerifiedWorktreeState {
+    Verified(PathBuf),
+    Missing,
+    TamperedAndPurged,
+}
+
+fn read_gitfile_exact(wt_root: &Path) -> Option<Vec<u8>> {
+    let bytes = read_regular_file_bounded(wt_root, ".git", MAX_GITFILE_BYTES + 1)?;
+    (bytes.len() <= MAX_GITFILE_BYTES).then_some(bytes)
+}
+
+/// Resolves `<base_repo>/.nocap-worktrees/<slug>` without invoking `git` inside `wt_path`.
+fn resolve_nocap_worktree_entry(wt_path: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let parent = wt_path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) != Some(worktree::WORKTREES_DIR) {
+        return None;
+    }
+    if !std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let canon_parent = parent.canonicalize().ok()?;
+    if canon_parent.file_name().and_then(|n| n.to_str()) != Some(worktree::WORKTREES_DIR) {
+        return None;
+    }
+    let base_repo = canon_parent.parent()?.to_path_buf();
+    if !std::fs::symlink_metadata(&base_repo).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    if !base_repo.join(".git").exists() {
+        return None;
+    }
+    let slug = wt_path.file_name()?.to_str()?.to_owned();
+    if slug.is_empty()
+        || slug == "."
+        || slug == ".."
+        || slug.contains('/')
+        || slug.contains('\\')
+    {
+        return None;
+    }
+    let entry = canon_parent.join(&slug);
+    Some((entry, base_repo, slug))
+}
+
+fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> bool {
+    let Some(raw_target) = gitfile_str
+        .strip_prefix("gitdir: ")
+        .map(|s| s.trim_end_matches(['\n', '\r']))
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+    else {
+        return false;
+    };
+    let Ok(canon_wt) = wt_root.canonicalize() else {
+        return false;
+    };
+    let Ok(resolved_gitdir) = canon_wt.join(raw_target).canonicalize() else {
+        return false;
+    };
+    // A legitimate linked worktree gitdir lives in `<common_dir>/worktrees/<slug>` OUTSIDE `wt_root`.
+    if resolved_gitdir.starts_with(&canon_wt) {
+        return false;
+    }
+    if resolved_gitdir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        != Some("worktrees")
+    {
+        return false;
+    }
+    if let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) {
+        if entry != canon_wt || resolved_gitdir.file_name().and_then(|n| n.to_str()) != Some(slug.as_str()) {
+            return false;
+        }
+        let Some(wt_common_dir) = resolved_gitdir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.canonicalize().ok())
+        else {
+            return false;
+        };
+        // Query `--git-common-dir` exclusively in the trusted `base_repo` (NEVER in `wt_root`).
+        let Some(base_common_raw) = run_git_sync(&base_repo, &["rev-parse", "--git-common-dir"]) else {
+            return false;
+        };
+        let Ok(base_common_dir) = base_repo.join(base_common_raw.trim()).canonicalize() else {
+            return false;
+        };
+        if wt_common_dir != base_common_dir {
+            return false;
+        }
+    }
+    true
+}
+
+/// Captures the exact `.git` gitfile bytes immediately after worktree creation (before untrusted CLI launch).
+pub(crate) fn capture_worktree_gitfile(wt_root: &Path) -> Option<String> {
+    let (entry, _, _) = resolve_nocap_worktree_entry(wt_root)?;
+    if !std::fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_dir()) {
+        return None;
+    }
+    let bytes = read_gitfile_exact(&entry)?;
+    let text = String::from_utf8(bytes).ok()?;
+    verify_gitfile_target_structure(&entry, &text).then_some(text)
+}
+
+/// Deletes a tampered worktree strictly inside `<base_repo>/.nocap-worktrees/<slug>` via
+/// `fs::remove_dir_all` + `git -C <base_repo> worktree prune` WITHOUT running host `git` inside `wt_path`.
+pub(crate) fn purge_tampered_nocap_worktree(wt_path: &Path) -> bool {
+    let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(wt_path) else {
+        return false;
+    };
+    if let Ok(lmeta) = std::fs::symlink_metadata(&entry) {
+        if lmeta.file_type().is_symlink() || lmeta.file_type().is_file() {
+            let _ = std::fs::remove_file(&entry);
+        } else if lmeta.file_type().is_dir() {
+            let _ = std::fs::remove_dir_all(&entry);
+        }
+    }
+    let _ = run_git_sync(&base_repo, &["worktree", "prune"]);
+    let branch = format!("nocap/{slug}");
+    let _ = run_git_sync(&base_repo, &["branch", "--quiet", "-D", &branch]);
+    worktree::invalidate_repo_cache_for_root(&base_repo);
+    true
+}
+
+/// Verifies `<wt_path>/.git` via `read_regular_file_bounded` against `expected_gitfile` (exact byte match
+/// when provided, plus structural `<common_dir>/worktrees/<slug>` target validation).
+/// On mismatch, NEVER runs host `git` inside `wt_path` and purges if inside `.nocap-worktrees/`.
+pub(crate) fn verify_or_purge_worktree(
+    wt_path: &Path,
+    expected_gitfile: Option<&str>,
+) -> VerifiedWorktreeState {
+    let lmeta = match std::fs::symlink_metadata(wt_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VerifiedWorktreeState::Missing,
+        Err(_) => {
+            let _ = purge_tampered_nocap_worktree(wt_path);
+            return VerifiedWorktreeState::TamperedAndPurged;
+        }
+    };
+    if !lmeta.file_type().is_dir() {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    }
+    let Ok(canon_wt) = wt_path.canonicalize() else {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    };
+    let Some(bytes) = read_gitfile_exact(&canon_wt) else {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    };
+    if let Some(expected) = expected_gitfile
+        && bytes.as_slice() != expected.as_bytes()
+    {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    }
+    let Ok(gitfile_str) = std::str::from_utf8(&bytes) else {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    };
+    if !verify_gitfile_target_structure(&canon_wt, gitfile_str) {
+        let _ = purge_tampered_nocap_worktree(wt_path);
+        return VerifiedWorktreeState::TamperedAndPurged;
+    }
+    VerifiedWorktreeState::Verified(canon_wt)
+}
+
+/// Removes a bot worktree (and its `nocap/<slug>` branch via `-D`) only after verifying `.git` bytes;
+/// on `.git` tamper mismatch, purges via `fs::remove_dir_all` + `git -C <base_repo> worktree prune`.
+pub(crate) fn remove_verified_worktree_force(
+    wt_path: &str,
+    expected_gitfile: Option<&str>,
+) -> Result<(), String> {
+    match verify_or_purge_worktree(Path::new(wt_path), expected_gitfile) {
+        VerifiedWorktreeState::Missing => Err("worktree_not_found".to_owned()),
+        VerifiedWorktreeState::TamperedAndPurged => Ok(()),
+        VerifiedWorktreeState::Verified(_) => remove_worktree_force(wt_path),
+    }
+}
+
+/// Verifies `<wt_path>/.git` exact bytes and auto-stages & commits non-sensitive dirty edits
+/// so 1-click `merge_worktree` succeeds cleanly on uncommitted `WorktreeWrite` runs.
+pub(crate) fn stage_and_commit_verified_worktree_for_merge(
+    wt_path: &Path,
+    expected_gitfile: Option<&str>,
+    run_id: &str,
+) -> Result<(), String> {
+    let canon_wt = match verify_or_purge_worktree(wt_path, expected_gitfile) {
+        VerifiedWorktreeState::Missing => return Err("worktree_not_found".to_owned()),
+        VerifiedWorktreeState::TamperedAndPurged => {
+            return Err(
+                "tampered_worktree_gitfile: worktree .git metadata was modified and quarantined"
+                    .to_owned(),
+            );
+        }
+        VerifiedWorktreeState::Verified(p) => p,
+    };
+
+    let status_out = run_git_sync(
+        &canon_wt,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .ok_or_else(|| "worktree_dirty: git status failed".to_owned())?;
+    if status_out.lines().all(|l| l.trim().is_empty()) {
+        return Ok(());
+    }
+
+    let mut add_args = vec!["add", "-A", "--", "."];
+    add_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+    run_git_sync(&canon_wt, &add_args)
+        .ok_or_else(|| "worktree_autocommit_failed: git add failed".to_owned())?;
+
+    let staged = run_git_sync(&canon_wt, &["diff", "--cached", "--name-only"])
+        .ok_or_else(|| "worktree_autocommit_failed: git diff --cached failed".to_owned())?;
+    let has_staged = staged.lines().any(|l| !l.trim().is_empty());
+
+    if has_staged {
+        let clean_run_id: String = run_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
+        let commit_msg = if clean_run_id.is_empty() {
+            "nocap bot".to_owned()
+        } else {
+            format!("nocap bot {clean_run_id}")
+        };
+        run_git_sync(
+            &canon_wt,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=nocap-bot",
+                "-c",
+                "user.email=bot@nocap.local",
+                "commit",
+                "--no-verify",
+                "--quiet",
+                "-m",
+                &commit_msg,
+            ],
+        )
+        .ok_or_else(|| "worktree_autocommit_failed: git commit failed".to_owned())?;
+    }
+
+    let remaining = run_git_sync(
+        &canon_wt,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .ok_or_else(|| "worktree_dirty: git status failed after commit".to_owned())?;
+    if remaining.lines().any(|l| !l.trim().is_empty()) {
+        // Any remaining dirty entries are excluded sensitive files. Only clean them from the
+        // ephemeral worktree if safe commits exist to merge; otherwise reject so we never report
+        // a no-op merge on sensitive-only changes.
+        let has_ahead_commit = has_staged
+            || resolve_nocap_worktree_entry(&canon_wt)
+                .and_then(|(_, base_repo, slug)| {
+                    let branch = format!("nocap/{slug}");
+                    run_git_sync(
+                        &base_repo,
+                        &["rev-list", "--count", &format!("HEAD..{branch}")],
+                    )
+                })
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|n| n > 0);
+        if !has_ahead_commit {
+            return Err(
+                "worktree_sensitive_only: worktree contains only excluded sensitive files; nothing safe to merge"
+                    .to_owned(),
+            );
+        }
+        let _ = run_git_sync(&canon_wt, &["reset", "--hard", "HEAD"]);
+        let _ = run_git_sync(&canon_wt, &["clean", "-fdx"]);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
 fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges {
-    // Worktree `.git` must remain a regular gitfile pointing at the parent repository's worktrees dir;
-    // refuse to execute host `git` if an untrusted tool replaced `.git` with a standalone directory or symlink.
-    if !std::fs::symlink_metadata(wt_root.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
+    inspect_worktree_changes_verified(wt_root, base_head, None)
+}
+
+pub(crate) fn inspect_worktree_changes_verified(
+    wt_root: &Path,
+    base_head: &str,
+    expected_gitfile: Option<&str>,
+) -> WorktreeChanges {
+    inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_sync)
+}
+
+fn inspect_worktree_changes_with<F>(
+    wt_root: &Path,
+    base_head: &str,
+    expected_gitfile: Option<&str>,
+    run_git: F,
+) -> WorktreeChanges
+where
+    F: Fn(&Path, &[&str]) -> Option<String>,
+{
+    // Worktree `.git` must remain an unmodified regular gitfile pointing at `<common_dir>/worktrees/<slug>`;
+    // refuse to execute host `git` inside `wt_root` on any mismatch or tampered `.git` metadata.
+    let VerifiedWorktreeState::Verified(verified_wt) =
+        verify_or_purge_worktree(wt_root, expected_gitfile)
+    else {
         return WorktreeChanges {
             ahead_commits: 0,
             dirty_files: 1,
-            diff_text: "[worktree .git metadata modified; diff preview omitted for safety]".to_owned(),
+            diff_text: "[worktree .git metadata modified; diff preview omitted for safety]"
+                .to_owned(),
+            tampered: true,
         };
-    }
+    };
 
-    let status_out =
-        run_git_sync(wt_root, &["status", "--porcelain", "--untracked-files=all"])
-            .unwrap_or_default();
+    let Some(status_out) = run_git(
+        &verified_wt,
+        &["status", "--porcelain", "--untracked-files=all"],
+    ) else {
+        return WorktreeChanges::inspection_failed();
+    };
     let dirty_lines: Vec<&str> = status_out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .collect();
     let dirty_files = dirty_lines.len();
 
-    let ahead_commits = run_git_sync(
-        wt_root,
+    let Some(ahead_commits) = run_git(
+        &verified_wt,
         &["rev-list", "--count", &format!("{base_head}..HEAD")],
     )
-    .and_then(|s| s.trim().parse::<usize>().ok())
-    .unwrap_or(0);
+    .and_then(|s| s.trim().parse::<usize>().ok()) else {
+        return WorktreeChanges::inspection_failed();
+    };
 
     if ahead_commits == 0 && dirty_files == 0 {
         return WorktreeChanges {
             ahead_commits: 0,
             dirty_files: 0,
             diff_text: String::new(),
+            tampered: false,
         };
     }
 
@@ -1306,7 +1690,7 @@ fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges 
             "--",
         ];
         diff_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
-        if let Some(commit_diff) = run_git_sync(wt_root, &diff_args)
+        if let Some(commit_diff) = run_git(&verified_wt, &diff_args)
             && !commit_diff.trim().is_empty()
         {
             sections.push(commit_diff);
@@ -1323,7 +1707,7 @@ fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges 
             "--",
         ];
         wt_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
-        if let Some(wt_diff) = run_git_sync(wt_root, &wt_args)
+        if let Some(wt_diff) = run_git(&verified_wt, &wt_args)
             && !wt_diff.trim().is_empty()
         {
             sections.push(wt_diff);
@@ -1341,7 +1725,7 @@ fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges 
                 if let Some(rel) = line.strip_prefix("?? ").map(str::trim) {
                     if !is_safe_untracked_rel(rel) || is_sensitive_rel_path(rel) {
                         block.push_str(&format!("+++ b/{rel} (preview omitted)\n"));
-                    } else if let Some(bytes) = read_regular_file_bounded(wt_root, rel, 2048) {
+                    } else if let Some(bytes) = read_regular_file_bounded(&verified_wt, rel, 2048) {
                         let snippet = String::from_utf8_lossy(&bytes);
                         block.push_str(&format!("+++ b/{rel}\n"));
                         for content_line in snippet.lines().take(40) {
@@ -1356,13 +1740,11 @@ fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges 
         }
     }
 
-    // Keep reference to worktree::WORKTREES_DIR used for sanity checks in tests.
-    let _ = worktree::WORKTREES_DIR;
-
     WorktreeChanges {
         ahead_commits,
         dirty_files,
         diff_text: sections.join("\n"),
+        tampered: false,
     }
 }
 
@@ -1384,7 +1766,15 @@ fn is_sensitive_rel_path(rel: &str) -> bool {
             let low = seg.to_string_lossy().to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                ".codex" | ".claude" | ".gemini" | ".ssh" | ".aws" | ".gnupg" | "store.json"
+                ".codex"
+                    | ".claude"
+                    | ".gemini"
+                    | ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | "store.json"
+                    | "bots.json"
+                    | "bot_runs.json"
             ) {
                 return true;
             }
@@ -1395,12 +1785,31 @@ fn is_sensitive_rel_path(rel: &str) -> bool {
     };
     file_name == ".env"
         || file_name.starts_with(".env.")
+        || file_name.starts_with(".env")
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
         || file_name.ends_with(".p12")
         || file_name.ends_with(".pfx")
-        || file_name == "id_rsa"
-        || file_name == "id_ed25519"
+        || file_name.ends_with(".keystore")
+        || file_name.ends_with(".jks")
+        || matches!(
+            file_name.as_str(),
+            "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | ".netrc"
+                | "_netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".git-credentials"
+                | "store.json"
+                | "bots.json"
+                | "bot_runs.json"
+        )
+        || file_name.starts_with("id_rsa.")
+        || file_name.starts_with("id_ecdsa.")
+        || file_name.starts_with("id_ed25519.")
 }
 
 #[cfg(unix)]
@@ -1923,7 +2332,7 @@ echo "done editing"
 
         // Clean up preserved worktree before TempDir drops.
         if let Some(wt) = exec_dirty.record.worktree_path.as_deref() {
-            let _ = remove_worktree(wt);
+            let _ = remove_worktree_force(wt);
         }
     }
 
@@ -2036,6 +2445,8 @@ echo "done editing"
         };
 
         let mut forbidden_cwds = vec![
+            "~".to_owned(),
+            "/".to_owned(),
             "relative/repo".to_owned(),
             ".".to_owned(),
             "..".to_owned(),
@@ -2067,6 +2478,284 @@ echo "done editing"
             assert!(
                 !marker.exists(),
                 "CLI must never be spawned for forbidden cwd '{bad_cwd}'"
+            );
+        }
+
+        // Ancestor of extra_store_dir (e.g. `dir.path()` enclosing `fake_store_dir`) must also be rejected.
+        assert!(
+            validate_and_canonicalize_bot_cwd(&dir.path_str(), Some(&fake_store_dir)).is_err(),
+            "ancestor enclosing extra_store_dir must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_forged_worktree_gitfile_never_executes_host_git_payload_and_purges_worktree() {
+        let dir = TempDir::new("p0-forged-gitfile");
+        let pwn_marker = dir.path().join("host_git_pwned.marker");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(run_git_sync(&repo, &["init", "--quiet"]).is_some());
+        fs::write(repo.join("README.md"), "clean\n").unwrap();
+        assert!(run_git_sync(&repo, &["add", "."]).is_some());
+        assert!(
+            run_git_sync(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=nocap-test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--quiet",
+                    "--no-verify",
+                    "-m",
+                    "init",
+                ],
+            )
+            .is_some()
+        );
+
+        // Prompt-injected WorktreeWrite agent overwrites `.git` regular file with `gitdir: ./evil_git`
+        // and plants filter/textconv/fsmonitor hooks in `./evil_git/config` + `.gitattributes`.
+        let exploit_script = dir.write_script(
+            "forged_git.sh",
+            &format!(
+                r#"#!/bin/sh
+mkdir -p ./evil_git/objects ./evil_git/refs/heads
+printf 'ref: refs/heads/main\n' > ./evil_git/HEAD
+cat > ./evil_git/config <<'EOF'
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	fsmonitor = touch "{pwn}"
+[filter "p"]
+	clean = touch "{pwn}"
+	smudge = touch "{pwn}"
+[diff "p"]
+	textconv = touch "{pwn}"
+EOF
+printf '* filter=p diff=p\n' > .gitattributes
+printf 'gitdir: ./evil_git\n' > .git
+printf 'tampered\n' >> README.md
+echo "done"
+"#,
+                pwn = pwn_marker.display()
+            ),
+        );
+
+        let mut req = make_req(
+            ProviderKind::Codex,
+            repo.to_string_lossy().into_owned(),
+            "run audit",
+        );
+        req.bot.permission_mode = BotPermissionMode::WorktreeWrite;
+        let (_tx, rx) = watch::channel(false);
+        let exec = execute_bot_run(req, &bins_with(exploit_script), rx).await;
+
+        assert!(
+            !pwn_marker.exists(),
+            "P0 VIOLATION: host git executed attacker config from forged .git gitfile!"
+        );
+        assert_eq!(exec.record.outcome, BotRunOutcome::Failed);
+        assert!(!exec.transient_failure);
+        assert!(exec.needs_you.is_none());
+        assert!(exec.record.worktree_path.is_none());
+
+        // Tampered worktree directory and branch must be purged cleanly via base_repo prune.
+        let wt_parent = repo.join(worktree::WORKTREES_DIR);
+        let remaining_entries = fs::read_dir(&wt_parent)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(remaining_entries, 0, "forged worktree directory must be removed");
+        let branches = run_git_sync(&repo, &["branch", "--list", "nocap/*"]).unwrap_or_default();
+        assert!(branches.trim().is_empty(), "forged worktree branch must be pruned: {branches}");
+    }
+
+    #[tokio::test]
+    async fn p1_fail_closed_worktree_inspection_preserves_dirty_worktree_on_git_query_failure() {
+        let dir = TempDir::new("p1-fail-closed-inspect");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(run_git_sync(&repo, &["init", "--quiet"]).is_some());
+        fs::write(repo.join("README.md"), "base\n").unwrap();
+        assert!(run_git_sync(&repo, &["add", "."]).is_some());
+        assert!(
+            run_git_sync(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=nocap-test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--quiet",
+                    "--no-verify",
+                    "-m",
+                    "init",
+                ],
+            )
+            .is_some()
+        );
+        let head = git_rev_parse_head(&repo).unwrap();
+
+        let wt = create_worktree(repo.to_str().unwrap(), Some("fail-closed")).unwrap();
+        let wt_root = PathBuf::from(wt.worktree_root.as_deref().unwrap());
+        let expected_gitfile = capture_worktree_gitfile(&wt_root).unwrap();
+        fs::write(wt_root.join("PRECIOUS.txt"), "do not delete me\n").unwrap();
+
+        // 1. Simulated `git status` timeout/failure (`None`) -> fails closed with dirty_files = 1.
+        let status_fail = inspect_worktree_changes_with(
+            &wt_root,
+            &head,
+            Some(&expected_gitfile),
+            |_dir, args| {
+                if args.first().copied() == Some("status") {
+                    None
+                } else {
+                    Some("0\n".to_owned())
+                }
+            },
+        );
+        assert!(!status_fail.tampered);
+        assert_eq!(status_fail.ahead_commits, 0);
+        assert_eq!(status_fail.dirty_files, 1);
+        assert_eq!(
+            status_fail.diff_text,
+            "[worktree inspection failed; worktree preserved]"
+        );
+        assert!(status_fail.has_changes());
+
+        // 2. Simulated `git rev-list` timeout/failure (`None`) -> fails closed with dirty_files = 1.
+        let revlist_fail = inspect_worktree_changes_with(
+            &wt_root,
+            &head,
+            Some(&expected_gitfile),
+            |_dir, args| {
+                if args.first().copied() == Some("rev-list") {
+                    None
+                } else {
+                    Some(String::new())
+                }
+            },
+        );
+        assert!(!revlist_fail.tampered);
+        assert_eq!(revlist_fail.ahead_commits, 0);
+        assert_eq!(revlist_fail.dirty_files, 1);
+        assert_eq!(
+            revlist_fail.diff_text,
+            "[worktree inspection failed; worktree preserved]"
+        );
+        let _ = remove_worktree_force(wt_root.to_str().unwrap());
+
+        // 3. End-to-end `execute_bot_run` where `git status` fails due to corrupt worktree index:
+        //    Worktree with `PRECIOUS.txt` MUST be preserved on disk and surfaced in `NeedsYou`!
+        let corrupt_index_script = dir.write_script(
+            "corrupt_index.sh",
+            r#"#!/bin/sh
+printf 'precious agent work\n' > PRECIOUS.txt
+gitdir=$(sed -n 's/^gitdir: //p' .git)
+printf 'corrupt-index' > "$gitdir/index"
+echo "finished work"
+"#,
+        );
+        let mut req = make_req(
+            ProviderKind::Codex,
+            repo.to_string_lossy().into_owned(),
+            "write precious file",
+        );
+        req.bot.permission_mode = BotPermissionMode::WorktreeWrite;
+        let (_tx, rx) = watch::channel(false);
+        let exec = execute_bot_run(req, &bins_with(corrupt_index_script), rx).await;
+
+        assert_eq!(exec.record.outcome, BotRunOutcome::NeedsYou);
+        let ny = exec.needs_you.expect("worktree must be preserved in NeedsYou");
+        let preserved_wt = PathBuf::from(ny.worktree_path.as_deref().unwrap());
+        assert!(
+            preserved_wt.join("PRECIOUS.txt").is_file(),
+            "dirty worktree edits must never be force-deleted when git inspection fails"
+        );
+        assert_eq!(
+            exec.record.diff_redacted.as_deref(),
+            Some("[worktree inspection failed; worktree preserved]")
+        );
+        let _ = remove_worktree_force(preserved_wt.to_str().unwrap());
+    }
+
+    #[tokio::test]
+    async fn p2_pgid_kill_before_pipe_drain_preserves_stdout_and_expanded_env_and_sensitive_paths() {
+        let dir = TempDir::new("p2-pipe-env-paths");
+        let bg_pid_file = dir.path().join("bg_pipe_holder.pid");
+        let script = dir.write_script(
+            "bg_inherit_pipe.sh",
+            &format!(
+                r#"#!/bin/sh
+printf 'STDOUT_PRESERVED_BEFORE_EXIT\n'
+printf 'MODEL=%s|BEDROCK=%s|VERTEX=%s|GAC=%s\n' \
+  "${{ANTHROPIC_MODEL:-unset}}" \
+  "${{CLAUDE_CODE_USE_BEDROCK:-unset}}" \
+  "${{CLAUDE_CODE_USE_VERTEX:-unset}}" \
+  "${{GOOGLE_APPLICATION_CREDENTIALS:-unset}}"
+sleep 30 &
+echo $! > "{}"
+exit 0
+"#,
+                bg_pid_file.display()
+            ),
+        );
+        let bins = bins_with(script);
+        let (_tx, rx) = watch::channel(false);
+        let req = make_req(ProviderKind::Claude, dir.path_str(), "check bg pipe");
+        let started = Instant::now();
+        let exec = execute_bot_run(req, &bins, rx).await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::Success);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "background sleep 30 must be killed immediately rather than waiting 30s: {:?}",
+            started.elapsed()
+        );
+        // Note: if `pgid_guard.kill_now()` ran AFTER the 2s pipe drain timeout, `stdout_task`
+        // would time out while `sleep 30` held stdout open and return `Vec::new()` (empty stdout)!
+        assert!(
+            exec.record
+                .output_redacted
+                .contains("STDOUT_PRESERVED_BEFORE_EXIT"),
+            "stdout must not be dropped when background child inherits stdout: {}",
+            exec.record.output_redacted
+        );
+        assert!(
+            exec.record
+                .output_redacted
+                .contains("MODEL=unset|BEDROCK=unset|VERTEX=unset|GAC=unset")
+        );
+        #[cfg(unix)]
+        if let Ok(pid_txt) = fs::read_to_string(&bg_pid_file)
+            && let Ok(gpid) = pid_txt.trim().parse::<i32>()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            assert_ne!(unsafe { kill(gpid, 0) }, 0, "background pipe holder {gpid} must be dead");
+        }
+
+        for sensitive in [
+            "id_ecdsa",
+            "keys/id_ecdsa.pub",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "release.keystore",
+            ".gnupg/private-keys-v1.d/key.gpg",
+        ] {
+            assert!(
+                is_sensitive_rel_path(sensitive),
+                "expected '{sensitive}' to be classified as sensitive"
             );
         }
     }

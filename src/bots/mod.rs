@@ -140,6 +140,13 @@ impl BotManagerInner {
         let parent = self.bots_path.parent()?;
         parent.join("store.json").is_file().then_some(parent)
     }
+
+    fn resolving_item_ids(&self) -> HashSet<String> {
+        self.resolving_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl BotManager {
@@ -420,7 +427,12 @@ impl BotManager {
             }
 
             let now = Utc::now();
-            updated.updated_at = now;
+            let min_updated = prev.updated_at + chrono::Duration::microseconds(1);
+            updated.updated_at = if now > prev.updated_at {
+                now
+            } else {
+                min_updated
+            };
             let spec =
                 validate_and_normalize_spec_with_dir(updated, self.inner.extra_store_dir())?;
             let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
@@ -504,19 +516,69 @@ impl BotManager {
                 ));
             }
 
+            let resolving_ids = self.inner.resolving_item_ids();
+            let mut resolving_worktrees = HashSet::new();
+            let mut expected_by_path: HashMap<String, Option<String>> = HashMap::new();
+            for item in &guard.bots_file.needs_you {
+                if let Some(wt) = item
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if item.expected_gitfile.is_some() || !expected_by_path.contains_key(wt) {
+                        expected_by_path.insert(wt.to_owned(), item.expected_gitfile.clone());
+                    }
+                    if resolving_ids.contains(&item.id) {
+                        resolving_worktrees.insert(wt.to_owned());
+                    }
+                }
+            }
+
             let mut worktrees = Vec::new();
             for item in guard.bots_file.needs_you.iter().filter(|i| i.bot_id == id) {
-                push_unique_worktree(&mut worktrees, item.worktree_path.as_deref());
+                if resolving_ids.contains(&item.id) {
+                    continue;
+                }
+                if let Some(wt) = item
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !resolving_worktrees.contains(*s))
+                {
+                    push_unique_worktree(
+                        &mut worktrees,
+                        Some(wt),
+                        item.expected_gitfile.as_deref(),
+                    );
+                }
             }
             for run in guard.runs_file.runs.iter().filter(|r| r.bot_id == id) {
-                push_unique_worktree(&mut worktrees, run.worktree_path.as_deref());
+                if run
+                    .needs_you_id
+                    .as_deref()
+                    .is_some_and(|ny_id| resolving_ids.contains(ny_id))
+                {
+                    continue;
+                }
+                if let Some(wt) = run
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !resolving_worktrees.contains(*s))
+                {
+                    let exp = expected_by_path.get(wt).and_then(|v| v.as_deref());
+                    push_unique_worktree(&mut worktrees, Some(wt), exp);
+                }
             }
 
             let mut staged_bots = guard.bots_file.clone();
             staged_bots.schema_version = BOTS_SCHEMA_VERSION;
             staged_bots.bots.remove(idx);
             staged_bots.runtime.remove(id);
-            staged_bots.needs_you.retain(|item| item.bot_id != id);
+            staged_bots
+                .needs_you
+                .retain(|item| item.bot_id != id || resolving_ids.contains(&item.id));
 
             let had_runs = guard.runs_file.runs.iter().any(|r| r.bot_id == id);
             let staged_runs = if had_runs {
@@ -583,7 +645,13 @@ impl BotManager {
         let guard = self.inner.state.lock().await;
         let pending_count = count_pending_needs_you(&guard.bots_file.needs_you);
         let items = if include_resolved {
-            guard.bots_file.needs_you.clone()
+            guard
+                .bots_file
+                .needs_you
+                .iter()
+                .cloned()
+                .map(sanitize_needs_you_for_wire)
+                .collect()
         } else {
             guard
                 .bots_file
@@ -591,6 +659,7 @@ impl BotManager {
                 .iter()
                 .filter(|item| item.status == NeedsYouStatus::Pending)
                 .cloned()
+                .map(sanitize_needs_you_for_wire)
                 .collect()
         };
         NeedsYouListResponse {
@@ -660,10 +729,20 @@ impl BotManager {
                             "needs_you item has no worktree_path to merge".to_owned(),
                         )
                     })?;
+                let expected_gitfile = snapshot_item.expected_gitfile.clone();
+                let run_id = snapshot_item.run_id.clone();
                 let merge_res = tokio::task::spawn_blocking(move || {
+                    runner::stage_and_commit_verified_worktree_for_merge(
+                        Path::new(&wt_path),
+                        expected_gitfile.as_deref(),
+                        &run_id,
+                    )?;
                     let outcome =
                         crate::harness::worktree::merge_worktree_into_base(Path::new(&wt_path), None)?;
-                    let _ = crate::harness::worktree::remove_worktree(&wt_path);
+                    let _ = runner::remove_verified_worktree_force(
+                        &wt_path,
+                        expected_gitfile.as_deref(),
+                    );
                     Ok::<String, String>(outcome.message)
                 })
                 .await
@@ -688,8 +767,12 @@ impl BotManager {
                     .map(|p| p.trim().to_owned())
                     .filter(|p| !p.is_empty())
                 {
+                    let expected_gitfile = snapshot_item.expected_gitfile.clone();
                     let remove_res = tokio::task::spawn_blocking(move || {
-                        crate::harness::worktree::remove_worktree(&wt_path)
+                        runner::remove_verified_worktree_force(
+                            &wt_path,
+                            expected_gitfile.as_deref(),
+                        )
                     })
                     .await
                     .map_err(|e| BotError::Internal(format!("worktree remove task failed: {e}")))?;
@@ -718,7 +801,11 @@ impl BotManager {
                     .map(|p| p.trim().to_owned())
                     .filter(|p| !p.is_empty())
                 {
-                    remove_worktrees_best_effort(vec![wt_path]).await;
+                    remove_worktrees_best_effort(vec![(
+                        wt_path,
+                        snapshot_item.expected_gitfile.clone(),
+                    )])
+                    .await;
                 }
                 (
                     NeedsYouStatus::Dismissed,
@@ -731,11 +818,19 @@ impl BotManager {
                 Some("Snoozed by 4 hours.".to_owned()),
                 Some(chrono::Duration::hours(4)),
             ),
-            _ => (
-                NeedsYouStatus::Resolved,
-                Some("Acknowledged.".to_owned()),
-                None,
-            ),
+            _ => {
+                if snapshot_item.worktree_path.is_some() {
+                    return Err(BotError::Conflict(
+                        "worktree decision requires merge_worktree, discard_worktree, or dismiss"
+                            .to_owned(),
+                    ));
+                }
+                (
+                    NeedsYouStatus::Resolved,
+                    Some("Acknowledged.".to_owned()),
+                    None,
+                )
+            }
         };
 
         let now = Utc::now();
@@ -786,7 +881,7 @@ impl BotManager {
 
         Ok(RespondNeedsYouResponse {
             ok: true,
-            item: updated_item,
+            item: sanitize_needs_you_for_wire(updated_item),
             message,
         })
     }
@@ -794,8 +889,10 @@ impl BotManager {
     pub async fn expire_needs_you(&self, now: DateTime<Utc>) -> usize {
         {
             let guard = self.inner.state.lock().await;
+            let resolving_ids = self.inner.resolving_item_ids();
             let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
                 item.status == NeedsYouStatus::Pending
+                    && !resolving_ids.contains(&item.id)
                     && item.expires_at.is_some_and(|exp| exp <= now)
             });
             let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
@@ -807,8 +904,10 @@ impl BotManager {
         let _persist_guard = self.inner.persist_lock.lock().await;
         let (staged, expired_count, worktrees_to_remove) = {
             let guard = self.inner.state.lock().await;
+            let resolving_ids = self.inner.resolving_item_ids();
             let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
                 item.status == NeedsYouStatus::Pending
+                    && !resolving_ids.contains(&item.id)
                     && item.expires_at.is_some_and(|exp| exp <= now)
             });
             let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
@@ -824,12 +923,17 @@ impl BotManager {
 
             for item in &mut staged.needs_you {
                 if item.status == NeedsYouStatus::Pending
+                    && !resolving_ids.contains(&item.id)
                     && item.expires_at.is_some_and(|exp| exp <= now)
                 {
                     item.status = NeedsYouStatus::Expired;
                     item.resolved_at = Some(now);
                     item.resolved_action = Some("expired".to_owned());
-                    push_unique_worktree(&mut worktrees, item.worktree_path.as_deref());
+                    push_unique_worktree(
+                        &mut worktrees,
+                        item.worktree_path.as_deref(),
+                        item.expected_gitfile.as_deref(),
+                    );
                     affected_bots.insert(item.bot_id.clone());
                     expired_count += 1;
                 }
@@ -838,8 +942,8 @@ impl BotManager {
             for bot_id in affected_bots {
                 sync_bot_needs_you_status(&mut staged, &bot_id);
             }
-            for wt in prune_needs_you_history(&mut staged.needs_you) {
-                push_unique_worktree(&mut worktrees, Some(wt.as_str()));
+            for (wt, exp) in prune_needs_you_history(&mut staged.needs_you, &resolving_ids) {
+                push_unique_worktree(&mut worktrees, Some(wt.as_str()), exp.as_deref());
             }
             (staged, expired_count, worktrees)
         };
@@ -1047,11 +1151,11 @@ impl BotManager {
             );
 
         if non_bypassable_denial || (!bypass_gate && !gate_decision.admitted) {
-            let defer_stale_catch_up = !bypass_gate
-                && trigger == BotRunTrigger::CatchUp
+            let defer_stale_wake = !bypass_gate
+                && matches!(trigger, BotRunTrigger::CatchUp | BotRunTrigger::Scheduled)
                 && in_wake_grace
                 && gate_decision.deny_reason == Some(GateDenyReason::StaleQuota);
-            if defer_stale_catch_up {
+            if defer_stale_wake {
                 self.record_deferred_wake_denial(id, &gate_decision, now).await;
             } else {
                 self.record_gate_denial(id, trigger, &gate_decision, planned_next_run_at, now)
@@ -1101,6 +1205,21 @@ impl BotManager {
                 let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == id).cloned() else {
                     return Err(BotError::NotFound);
                 };
+                if !spec.enabled {
+                    let disabled_gate = GateDecision::deny(
+                        GateDenyReason::BotDisabled,
+                        gate_decision.candidates.clone(),
+                        now,
+                    );
+                    return Ok(DispatchRunOutcome::Denied {
+                        gate: disabled_gate,
+                    });
+                }
+                if spec.updated_at != spec_snapshot.updated_at {
+                    return Err(BotError::Conflict(
+                        "bot spec was modified during gate evaluation; retry run".to_owned(),
+                    ));
+                }
                 if let Some(existing_active) = guard
                     .bots_file
                     .runtime
@@ -1286,36 +1405,74 @@ impl BotManager {
                 let reason_label = gate_decision
                     .deny_reason
                     .map_or("gate_denied", GateDenyReason::as_str);
-                let skipped_record = BotRunRecord {
-                    id: Uuid::new_v4().to_string(),
-                    bot_id: spec.id.clone(),
-                    bot_name: spec.name.clone(),
-                    trigger,
-                    outcome: BotRunOutcome::SkippedByGate,
-                    provider: spec.provider,
-                    account_id: spec.account_id.clone(),
-                    account_label: None,
-                    model: spec.model.clone(),
-                    started_at: now,
-                    finished_at: Some(now),
-                    duration_ms: Some(0),
-                    exit_code: None,
-                    summary: format!("Skipped by quota gate ({reason_label})"),
-                    output_redacted: String::new(),
-                    diff_redacted: None,
-                    worktree_path: None,
-                    worktree_branch: None,
-                    redactions_applied: 0,
-                    est_cost_usd: None,
-                    needs_you_id: None,
-                    gate_decision: Some(gate_decision.clone()),
-                };
-                rt.last_run_at = Some(now);
-                rt.last_run_id = Some(skipped_record.id.clone());
-
                 let mut sr = guard.runs_file.clone();
                 sr.schema_version = BOTS_SCHEMA_VERSION;
-                sr.runs.insert(0, skipped_record);
+
+                // Coalesce consecutive identical `SkippedByGate` records for this bot so periodic
+                // gate holds never evict real execution history (`MAX_RUN_HISTORY_PER_BOT = 50`).
+                let coalesced_id = sr
+                    .runs
+                    .iter_mut()
+                    .find(|r| r.bot_id == spec.id)
+                    .and_then(|latest| {
+                        let same_denial = latest.outcome == BotRunOutcome::SkippedByGate
+                            && latest.trigger == trigger
+                            && latest
+                                .gate_decision
+                                .as_ref()
+                                .and_then(|g| g.deny_reason)
+                                == gate_decision.deny_reason;
+                        if !same_denial {
+                            return None;
+                        }
+                        let prev_count = parse_coalesced_skip_count(&latest.summary).unwrap_or(1);
+                        let next_count = prev_count.saturating_add(1);
+                        latest.bot_name = spec.name.clone();
+                        latest.provider = spec.provider;
+                        latest.account_id = spec.account_id.clone();
+                        latest.model = spec.model.clone();
+                        latest.started_at = now;
+                        latest.finished_at = Some(now);
+                        latest.summary =
+                            format!("Skipped by quota gate ({reason_label}) [x{next_count}]");
+                        latest.gate_decision = Some(gate_decision.clone());
+                        Some(latest.id.clone())
+                    });
+
+                let run_id = if let Some(existing_id) = coalesced_id {
+                    existing_id
+                } else {
+                    let skipped_record = BotRunRecord {
+                        id: Uuid::new_v4().to_string(),
+                        bot_id: spec.id.clone(),
+                        bot_name: spec.name.clone(),
+                        trigger,
+                        outcome: BotRunOutcome::SkippedByGate,
+                        provider: spec.provider,
+                        account_id: spec.account_id.clone(),
+                        account_label: None,
+                        model: spec.model.clone(),
+                        started_at: now,
+                        finished_at: Some(now),
+                        duration_ms: Some(0),
+                        exit_code: None,
+                        summary: format!("Skipped by quota gate ({reason_label})"),
+                        output_redacted: String::new(),
+                        diff_redacted: None,
+                        worktree_path: None,
+                        worktree_branch: None,
+                        redactions_applied: 0,
+                        est_cost_usd: None,
+                        needs_you_id: None,
+                        gate_decision: Some(gate_decision.clone()),
+                    };
+                    let id = skipped_record.id.clone();
+                    sr.runs.insert(0, skipped_record);
+                    id
+                };
+                rt.last_run_at = Some(now);
+                rt.last_run_id = Some(run_id);
+
                 enforce_run_retention(&mut sr.runs);
                 Some(sr)
             } else {
@@ -1519,12 +1676,13 @@ async fn finalize_bot_run(
 
     let mut notify_ny: Option<NeedsYouItem> = None;
     let mut notify_success = false;
-    let mut evicted_worktrees: Vec<String> = Vec::new();
+    let mut evicted_worktrees: Vec<(String, Option<String>)> = Vec::new();
 
     {
         let _persist_guard = inner.persist_lock.lock().await;
         let (runs_to_persist, bots_to_persist) = {
             let mut guard = inner.state.lock().await;
+            let resolving_ids = inner.resolving_item_ids();
             let current_spec = guard
                 .bots_file
                 .bots
@@ -1549,11 +1707,11 @@ async fn finalize_bot_run(
 
                 if let Some(ref ny_item) = prepared_needs_you {
                     staged_bots.needs_you.insert(0, ny_item.clone());
-                    for wt in prune_needs_you_history(&mut staged_bots.needs_you) {
-                        push_unique_worktree(&mut evicted_worktrees, Some(wt.as_str()));
+                    for (wt, exp) in prune_needs_you_history(&mut staged_bots.needs_you, &resolving_ids) {
+                        push_unique_worktree(&mut evicted_worktrees, Some(wt.as_str()), exp.as_deref());
                     }
                     if spec.notify_on_needs_you {
-                        notify_ny = Some(ny_item.clone());
+                        notify_ny = Some(sanitize_needs_you_for_wire(ny_item.clone()));
                     }
                 } else if record.outcome == BotRunOutcome::Success && spec.notify_on_success {
                     notify_success = true;
@@ -1880,21 +2038,40 @@ fn recompute_daily_usage_for_timezone(
     rt.spend_today_usd = spend;
 }
 
-fn push_unique_worktree(out: &mut Vec<String>, maybe_path: Option<&str>) {
-    if let Some(clean) = maybe_path.map(str::trim).filter(|s| !s.is_empty())
-        && !out.iter().any(|existing| existing == clean)
-    {
-        out.push(clean.to_owned());
+fn sanitize_needs_you_for_wire(mut item: NeedsYouItem) -> NeedsYouItem {
+    item.expected_gitfile = None;
+    item
+}
+
+fn parse_coalesced_skip_count(summary: &str) -> Option<usize> {
+    let (_, tail) = summary.rsplit_once(" [x")?;
+    let digits = tail.strip_suffix(']')?;
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn push_unique_worktree(
+    out: &mut Vec<(String, Option<String>)>,
+    maybe_path: Option<&str>,
+    expected_gitfile: Option<&str>,
+) {
+    if let Some(clean) = maybe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing) = out.iter_mut().find(|(p, _)| p == clean) {
+            if existing.1.is_none() && expected_gitfile.is_some() {
+                existing.1 = expected_gitfile.map(str::to_owned);
+            }
+        } else {
+            out.push((clean.to_owned(), expected_gitfile.map(str::to_owned)));
+        }
     }
 }
 
-async fn remove_worktrees_best_effort(paths: Vec<String>) {
-    if paths.is_empty() {
+async fn remove_worktrees_best_effort(worktrees: Vec<(String, Option<String>)>) {
+    if worktrees.is_empty() {
         return;
     }
     let _ = tokio::task::spawn_blocking(move || {
-        for wt_path in paths {
-            let _ = crate::harness::worktree::remove_worktree(&wt_path);
+        for (wt_path, expected_gitfile) in worktrees {
+            let _ = runner::remove_verified_worktree_force(&wt_path, expected_gitfile.as_deref());
         }
     })
     .await;
@@ -1932,21 +2109,31 @@ fn enforce_run_retention(runs: &mut Vec<BotRunRecord>) {
     }
 }
 
-fn prune_needs_you_history(items: &mut Vec<NeedsYouItem>) -> Vec<String> {
+fn prune_needs_you_history(
+    items: &mut Vec<NeedsYouItem>,
+    resolving_ids: &HashSet<String>,
+) -> Vec<(String, Option<String>)> {
     let mut evicted_worktrees = Vec::new();
     if items.len() <= MAX_NEEDS_YOU_HISTORY {
         return evicted_worktrees;
     }
-    let pending_count = count_pending_needs_you(items);
-    let mut non_pending_budget = MAX_NEEDS_YOU_HISTORY.saturating_sub(pending_count);
+    let pinned_count = items
+        .iter()
+        .filter(|i| i.status == NeedsYouStatus::Pending || resolving_ids.contains(&i.id))
+        .count();
+    let mut non_pending_budget = MAX_NEEDS_YOU_HISTORY.saturating_sub(pinned_count);
     items.retain(|item| {
-        if item.status == NeedsYouStatus::Pending {
+        if item.status == NeedsYouStatus::Pending || resolving_ids.contains(&item.id) {
             true
         } else if non_pending_budget > 0 {
             non_pending_budget -= 1;
             true
         } else {
-            push_unique_worktree(&mut evicted_worktrees, item.worktree_path.as_deref());
+            push_unique_worktree(
+                &mut evicted_worktrees,
+                item.worktree_path.as_deref(),
+                item.expected_gitfile.as_deref(),
+            );
             false
         }
     });
@@ -2462,7 +2649,7 @@ mod tests {
         assert!(matches!(third, DispatchRunOutcome::ConcurrencyLimited));
 
         // Wait for both active runs to finish and persist 0600 bot_runs.json
-        for _ in 0..40 {
+        for _ in 0..400 {
             if mgr.active_run_count() == 0 {
                 break;
             }
@@ -3168,5 +3355,467 @@ mod tests {
                 "Day 1 run finishing after midnight must not charge Day 2 spend_today_usd"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p0_p1_uncommitted_one_click_merge_acknowledge_rejection_and_forged_gitfile_defense() {
+        let tmp = TempDirGuard::new("p0-p1-merge-ack-forged");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=nocap",
+                    "-c",
+                    "user.email=nocap@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run_git(&repo_dir, &["init", "--quiet"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "--quiet", "-m", "init"]);
+
+        // Mock WorktreeWrite CLI leaves UNCOMMITTED edits + an untracked sensitive `.env` file.
+        let bins = write_mock_cli(
+            tmp.path(),
+            "mock-uncommitted-edit.sh",
+            "printf 'base\\nbot line\\n' > README.md\nprintf 'shipped\\n' > NEW_FEATURE.txt\nprintf 'SECRET=123\\n' > .env\necho edited",
+        );
+        let host: Arc<dyn BotHost> = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(tmp.path().join("data"), host).with_bins(bins);
+
+        let mut create_req = sample_create_req(repo_dir.to_str().unwrap());
+        create_req.permission_mode = BotPermissionMode::WorktreeWrite;
+        let bot = mgr.create_bot(create_req).await.unwrap();
+
+        // Also reject `~` and `/` in `create_bot` validation
+        for bad_ancestor_cwd in ["~", "/"] {
+            assert!(
+                matches!(
+                    mgr.create_bot(sample_create_req(bad_ancestor_cwd)).await,
+                    Err(BotError::Validation(_))
+                ),
+                "create_bot must reject ancestor cwd '{bad_ancestor_cwd}'"
+            );
+        }
+
+        let started = mgr
+            .dispatch_run(&bot.spec.id, BotRunTrigger::Manual, true, false)
+            .await
+            .unwrap();
+        assert!(matches!(started, DispatchRunOutcome::Started { .. }));
+        for _ in 0..600 {
+            if mgr.active_run_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.active_run_count(), 0);
+
+        let inbox = mgr.list_needs_you(false).await;
+        assert_eq!(inbox.items.len(), 1);
+        assert!(
+            inbox.items[0].expected_gitfile.is_none(),
+            "wire NeedsYouItem DTO must strip internal expected_gitfile path bytes"
+        );
+        let ny_id = inbox.items[0].id.clone();
+        let wt_path = inbox.items[0].worktree_path.clone().unwrap();
+        assert!(Path::new(&wt_path).exists());
+
+        // [P1 #5] `acknowledge` on a worktree-bearing NeedsYouItem MUST be rejected with Conflict!
+        let ack_err = mgr
+            .respond_needs_you(
+                &ny_id,
+                RespondNeedsYouRequest {
+                    action_id: "acknowledge".to_owned(),
+                    note: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(ack_err, Err(BotError::Conflict(_))),
+            "acknowledge on worktree item must fail with Conflict: {ack_err:?}"
+        );
+        assert!(
+            Path::new(&wt_path).exists(),
+            "worktree must remain intact after rejected acknowledge"
+        );
+        assert_eq!(mgr.pending_needs_you_count_sync(), 1);
+
+        // [P1 #1] 1-click `merge_worktree` on uncommitted WorktreeWrite edits auto-stages non-sensitive
+        // files, commits them, merges into base, excludes `.env`, and removes worktree + `nocap/*` branch!
+        let merged = mgr
+            .respond_needs_you(
+                &ny_id,
+                RespondNeedsYouRequest {
+                    action_id: "merge_worktree".to_owned(),
+                    note: Some("1-click merge".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(merged.ok);
+        assert_eq!(merged.item.status, NeedsYouStatus::Resolved);
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("README.md")).unwrap(),
+            "base\nbot line\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("NEW_FEATURE.txt")).unwrap(),
+            "shipped\n"
+        );
+        assert!(
+            !repo_dir.join(".env").exists(),
+            "excluded sensitive .env must never be auto-committed or merged into base"
+        );
+        assert!(!Path::new(&wt_path).exists());
+        assert!(
+            run_git(&repo_dir, &["branch", "--list", "nocap/*"])
+                .trim()
+                .is_empty()
+        );
+
+        // Non-worktree NeedsYouItem CAN still be resolved with `acknowledge`.
+        {
+            let mut guard = mgr.inner.state.lock().await;
+            guard.bots_file.needs_you.push(NeedsYouItem {
+                id: "ny-no-wt".to_owned(),
+                bot_id: bot.spec.id.clone(),
+                bot_name: bot.spec.name.clone(),
+                run_id: "run-no-wt".to_owned(),
+                provider: ProviderKind::Codex,
+                status: NeedsYouStatus::Pending,
+                title: "Info alert".to_owned(),
+                summary: "No worktree".to_owned(),
+                worktree_path: None,
+                created_at: Utc::now(),
+                ..Default::default()
+            });
+            mgr.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+        }
+        let ack_ok = mgr
+            .respond_needs_you(
+                "ny-no-wt",
+                RespondNeedsYouRequest {
+                    action_id: "acknowledge".to_owned(),
+                    note: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack_ok.item.status, NeedsYouStatus::Resolved);
+
+        // [P0 #1] Post-creation forged `.git` gitfile before `merge_worktree`, `discard_worktree`,
+        // `expire_needs_you`, and `delete_bot` NEVER runs host `git` inside `wt_root` and purges cleanly!
+        let pwn_marker = tmp.path().join("manager_pwned.marker");
+        let plant_forged_wt = |hint: &str| -> (String, String, String) {
+            let wt = crate::harness::worktree::create_worktree(
+                repo_dir.to_str().unwrap(),
+                Some(hint),
+            )
+            .unwrap();
+            let root = wt.worktree_root.clone().unwrap_or_else(|| wt.path.clone());
+            let expected = runner::capture_worktree_gitfile(Path::new(&root)).unwrap();
+            let evil_dir = Path::new(&root).join("evil_git");
+            std::fs::create_dir_all(evil_dir.join("objects")).unwrap();
+            std::fs::create_dir_all(evil_dir.join("refs/heads")).unwrap();
+            std::fs::write(evil_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                evil_dir.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch \"{}\"\n[filter \"p\"]\n\tclean = touch \"{}\"\n[diff \"p\"]\n\ttextconv = touch \"{}\"\n",
+                    pwn_marker.display(),
+                    pwn_marker.display(),
+                    pwn_marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(Path::new(&root).join(".gitattributes"), "* filter=p diff=p\n").unwrap();
+            std::fs::write(Path::new(&root).join(".git"), "gitdir: ./evil_git\n").unwrap();
+            std::fs::write(Path::new(&root).join("README.md"), "forged\n").unwrap();
+            (root, wt.branch.unwrap(), expected)
+        };
+
+        let (wt_m, br_m, exp_m) = plant_forged_wt("forged-merge");
+        let (wt_d, br_d, exp_d) = plant_forged_wt("forged-discard");
+        let (wt_e, br_e, exp_e) = plant_forged_wt("forged-expire");
+        let (wt_x, br_x, exp_x) = plant_forged_wt("forged-delete");
+        let now = Utc::now();
+        {
+            let mut guard = mgr.inner.state.lock().await;
+            for (id, path, branch, exp, expired) in [
+                ("ny-fm", &wt_m, &br_m, exp_m, false),
+                ("ny-fd", &wt_d, &br_d, exp_d, false),
+                ("ny-fe", &wt_e, &br_e, exp_e, true),
+                ("ny-fx", &wt_x, &br_x, exp_x, false),
+            ] {
+                guard.bots_file.needs_you.push(NeedsYouItem {
+                    id: id.to_owned(),
+                    bot_id: bot.spec.id.clone(),
+                    bot_name: bot.spec.name.clone(),
+                    run_id: format!("run-{id}"),
+                    provider: ProviderKind::Codex,
+                    status: NeedsYouStatus::Pending,
+                    title: "Forged".to_owned(),
+                    worktree_path: Some(path.clone()),
+                    worktree_branch: Some(branch.clone()),
+                    expected_gitfile: Some(exp),
+                    created_at: now - chrono::Duration::hours(25),
+                    expires_at: Some(if expired {
+                        now - chrono::Duration::minutes(1)
+                    } else {
+                        now + chrono::Duration::hours(24)
+                    }),
+                    ..Default::default()
+                });
+            }
+            mgr.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+        }
+
+        // 1) merge_worktree rejects forged .git with Conflict and purges wt_m without executing payload
+        let forged_merge = mgr
+            .respond_needs_you(
+                "ny-fm",
+                RespondNeedsYouRequest {
+                    action_id: "merge_worktree".to_owned(),
+                    note: None,
+                },
+            )
+            .await;
+        assert!(matches!(forged_merge, Err(BotError::Conflict(_))));
+        assert!(!pwn_marker.exists());
+        assert!(!Path::new(&wt_m).exists());
+
+        // 2) discard_worktree purges wt_d without executing payload
+        mgr.respond_needs_you(
+            "ny-fd",
+            RespondNeedsYouRequest {
+                action_id: "discard_worktree".to_owned(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!pwn_marker.exists());
+        assert!(!Path::new(&wt_d).exists());
+
+        // 3) expire_needs_you purges wt_e without executing payload
+        assert_eq!(mgr.expire_needs_you(now).await, 1);
+        assert!(!pwn_marker.exists());
+        assert!(!Path::new(&wt_e).exists());
+
+        // 4) delete_bot purges wt_x without executing payload
+        mgr.delete_bot(&bot.spec.id).await.unwrap();
+        assert!(!pwn_marker.exists());
+        assert!(!Path::new(&wt_x).exists());
+        assert!(
+            run_git(&repo_dir, &["branch", "--list", "nocap/*"])
+                .trim()
+                .is_empty(),
+            "all forged nocap/* branches must be force-deleted via base_repo"
+        );
+    }
+
+    #[tokio::test]
+    async fn p2_coalesces_skipped_by_gate_records_force_deletes_unmerged_branches_skips_resolving_and_defers_scheduled_wake_grace() {
+        let tmp = TempDirGuard::new("p2-lifecycle");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=nocap",
+                    "-c",
+                    "user.email=nocap@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        run_git(&repo_dir, &["init", "--quiet"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "--quiet", "-m", "init"]);
+
+        let bins = write_mock_cli(tmp.path(), "mock-ok.sh", "echo ok");
+        let host = TestHost::with_healthy_codex();
+        let mgr = Arc::new(
+            BotManager::load(tmp.path().join("data"), host.clone()).with_bins(bins),
+        );
+        let mut req = sample_create_req(repo_dir.to_str().unwrap());
+        req.schedule.active_hours = None;
+        let bot = mgr.create_bot(req).await.unwrap();
+
+        // 1. Run 1 real Success run, then trigger 60 consecutive identical SkippedByGate denials:
+        //    The real Success run MUST NOT be evicted from the 50-run history!
+        let started = mgr
+            .dispatch_run(&bot.spec.id, BotRunTrigger::Manual, true, false)
+            .await
+            .unwrap();
+        assert!(matches!(started, DispatchRunOutcome::Started { .. }));
+        for _ in 0..600 {
+            if mgr.active_run_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.active_run_count(), 0);
+        // Drop quota below min_surplus so subsequent runs are SkippedByGate
+        {
+            let mut sg = host.store.write().unwrap();
+            let mut cloned = (**sg).clone();
+            cloned.accounts[0].windows[0].remaining_percent = Some(10.0);
+            cloned.accounts[0].windows[0].used_percent = Some(90.0);
+            *sg = Arc::new(cloned);
+        }
+        let base_t = Utc::now();
+        for i in 0..60 {
+            let out = mgr
+                .dispatch_run_at(
+                    &bot.spec.id,
+                    BotRunTrigger::Scheduled,
+                    true,
+                    false,
+                    base_t + chrono::Duration::seconds(i + 1),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out, DispatchRunOutcome::Denied { .. }));
+        }
+        let runs = mgr.list_runs(&bot.spec.id, 50).await.unwrap();
+        assert_eq!(
+            runs.total, 2,
+            "60 identical SkippedByGate runs must coalesce into 1 record alongside the 1 Success run"
+        );
+        assert_eq!(runs.runs[0].outcome, BotRunOutcome::SkippedByGate);
+        assert!(runs.runs[0].summary.contains("[x60]"), "summary={}", runs.runs[0].summary);
+        assert_eq!(runs.runs[1].outcome, BotRunOutcome::Success);
+
+        // 2. Post-wake `<120s` `Scheduled` slot denied by `StaleQuota` within 2m grace preserves due `next_run_at`!
+        let wake_t = base_t + chrono::Duration::hours(5);
+        let scheduled_due = wake_t - chrono::Duration::seconds(30); // 30s <= 120s -> BotRunTrigger::Scheduled!
+        {
+            let mut sg = host.store.write().unwrap();
+            let mut cloned = (**sg).clone();
+            cloned.accounts[0].windows[0].remaining_percent = Some(85.0);
+            cloned.accounts[0].last_synced_at = Some(base_t); // 5h old -> StaleQuota
+            *sg = Arc::new(cloned);
+
+            let mut guard = mgr.inner.state.lock().await;
+            if let Some(rt) = guard.bots_file.runtime.get_mut(&bot.spec.id) {
+                rt.next_run_at = Some(scheduled_due);
+            }
+        }
+        scheduler::run_tick(&mgr, wake_t).await;
+        let preserved = {
+            let guard = mgr.inner.state.lock().await;
+            guard.bots_file.runtime[&bot.spec.id].next_run_at
+        };
+        assert_eq!(
+            preserved,
+            Some(scheduled_due),
+            "<120s Scheduled slot hitting StaleQuota during wake grace must preserve due next_run_at"
+        );
+
+        // 3. `discard_worktree` force-deletes unmerged `nocap/*` branch (`git branch -D`), and
+        //    `expire_needs_you` skips items currently locked in `resolving_items`!
+        let wt_unmerged = crate::harness::worktree::create_worktree(
+            repo_dir.to_str().unwrap(),
+            Some("unmerged-commit"),
+        )
+        .unwrap();
+        std::fs::write(Path::new(&wt_unmerged.path).join("UNMERGED.txt"), "x\n").unwrap();
+        run_git(Path::new(&wt_unmerged.path), &["add", "."]);
+        run_git(Path::new(&wt_unmerged.path), &["commit", "--quiet", "-m", "unmerged"]);
+
+        let wt_in_flight = crate::harness::worktree::create_worktree(
+            repo_dir.to_str().unwrap(),
+            Some("in-flight"),
+        )
+        .unwrap();
+        let now2 = Utc::now();
+        {
+            let mut guard = mgr.inner.state.lock().await;
+            guard.bots_file.needs_you.push(NeedsYouItem {
+                id: "ny-unmerged".to_owned(),
+                bot_id: bot.spec.id.clone(),
+                bot_name: bot.spec.name.clone(),
+                run_id: "r-unm".to_owned(),
+                provider: ProviderKind::Codex,
+                status: NeedsYouStatus::Pending,
+                title: "Unmerged".to_owned(),
+                worktree_path: Some(wt_unmerged.path.clone()),
+                worktree_branch: wt_unmerged.branch.clone(),
+                created_at: now2,
+                expires_at: Some(now2 + chrono::Duration::hours(24)),
+                ..Default::default()
+            });
+            guard.bots_file.needs_you.push(NeedsYouItem {
+                id: "ny-inflight".to_owned(),
+                bot_id: bot.spec.id.clone(),
+                bot_name: bot.spec.name.clone(),
+                run_id: "r-inf".to_owned(),
+                provider: ProviderKind::Codex,
+                status: NeedsYouStatus::Pending,
+                title: "In flight".to_owned(),
+                worktree_path: Some(wt_in_flight.path.clone()),
+                worktree_branch: wt_in_flight.branch.clone(),
+                created_at: now2 - chrono::Duration::hours(26),
+                expires_at: Some(now2 - chrono::Duration::minutes(5)),
+                ..Default::default()
+            });
+            mgr.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+        }
+
+        mgr.respond_needs_you(
+            "ny-unmerged",
+            RespondNeedsYouRequest {
+                action_id: "discard_worktree".to_owned(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!Path::new(&wt_unmerged.path).exists());
+        let unmerged_branch = wt_unmerged.branch.unwrap();
+        assert!(
+            run_git(&repo_dir, &["branch", "--list", &unmerged_branch])
+                .trim()
+                .is_empty(),
+            "remove_worktree_force must delete unmerged branch {unmerged_branch}"
+        );
+
+        // Hold ResolvingItemGuard on `ny-inflight`: `expire_needs_you` MUST skip it!
+        {
+            let _guard = ResolvingItemGuard::try_acquire(&mgr.inner, "ny-inflight").unwrap();
+            assert_eq!(mgr.expire_needs_you(now2).await, 0);
+            assert!(
+                Path::new(&wt_in_flight.path).exists(),
+                "expire_needs_you must not delete worktree of an in-flight resolving item"
+            );
+        }
+        // Once ResolvingItemGuard drops, `expire_needs_you` expires and cleans it up cleanly.
+        assert_eq!(mgr.expire_needs_you(now2).await, 1);
+        assert!(!Path::new(&wt_in_flight.path).exists());
     }
 }

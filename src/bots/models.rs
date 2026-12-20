@@ -619,6 +619,8 @@ pub struct NeedsYouItem {
     pub worktree_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_gitfile: Option<String>,
     pub suggested_actions: Vec<NeedsYouAction>,
     pub created_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -645,6 +647,7 @@ impl Default for NeedsYouItem {
             diff_preview: None,
             worktree_branch: None,
             worktree_path: None,
+            expected_gitfile: None,
             suggested_actions: Vec::new(),
             created_at: Utc::now(),
             expires_at: None,
@@ -1535,6 +1538,7 @@ mod tests {
             diff_preview: Some("+1 -1 README.md".into()),
             worktree_branch: Some("nocap/bot-1".into()),
             worktree_path: Some("/tmp/wt".into()),
+            expected_gitfile: None,
             suggested_actions: vec![
                 NeedsYouAction {
                     id: "merge_worktree".into(),

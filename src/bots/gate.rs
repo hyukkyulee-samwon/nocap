@@ -27,6 +27,10 @@ const DEPLETED_PCT: f64 = 1.0;
 /// Small floating-point tolerance for exact percentage and USD boundary comparisons.
 const EPSILON: f64 = 1e-9;
 
+/// Maximum tolerated forward timestamp jitter (`last_synced_at > now`) before treating quota sync
+/// metadata as clock-skewed/stale and requiring a fresh sync.
+const MAX_FUTURE_SYNC_SKEW_SECS: i64 = 60;
+
 #[derive(Debug, Clone)]
 pub struct GateContext<'a> {
     pub store: &'a PersistedStore,
@@ -218,7 +222,7 @@ fn extract_pool_gauges(
     }
     if weekly_only {
         return PoolGauges {
-            remaining_pct: mq.remaining_pct,
+            remaining_pct: mq.remaining_pct.filter(|p| p.is_finite()),
             session_5h_remaining_pct: None,
             has_session_5h_window: false,
         };
@@ -303,7 +307,7 @@ fn extract_pool_gauges(
             None
         };
         return PoolGauges {
-            remaining_pct: mq.remaining_pct,
+            remaining_pct: mq.remaining_pct.filter(|p| p.is_finite()),
             session_5h_remaining_pct,
             has_session_5h_window,
         };
@@ -331,7 +335,7 @@ fn extract_pool_gauges(
 
     let remaining_pct = non_session_remaining_pct
         .or(session_5h_remaining_pct)
-        .or(mq.remaining_pct);
+        .or_else(|| mq.remaining_pct.filter(|p| p.is_finite()));
 
     PoolGauges {
         remaining_pct,
@@ -423,18 +427,39 @@ fn evaluate_candidate(
     min_surplus_pct: f64,
     require_5h_headroom_pct: f64,
 ) -> (GateCandidateEval, Option<DateTime<Utc>>) {
-    let protected_pct = advisor::active_policy(&ctx.store.protected_capacity, acc.provider, ctx.now)
-        .map_or(0.0, |p| p.protected_pct)
-        .clamp(0.0, 100.0);
-    let quota_age_secs = acc
+    let has_invalid_policy = ctx.store.protected_capacity.iter().any(|p| {
+        p.provider == acc.provider
+            && p.protected_until.is_none_or(|end| end > ctx.now)
+            && (!p.protected_pct.is_finite() || p.protected_pct < 0.0)
+    });
+    let raw_protected_pct =
+        advisor::active_policy(&ctx.store.protected_capacity, acc.provider, ctx.now)
+            .map_or(0.0, |p| p.protected_pct);
+    let protected_pct_finite = !has_invalid_policy && raw_protected_pct.is_finite();
+    let protected_pct = if protected_pct_finite {
+        raw_protected_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let raw_age_secs = acc
         .last_synced_at
-        .map(|synced| (ctx.now - synced).num_seconds().max(0));
+        .map(|synced| (ctx.now - synced).num_seconds());
+    let future_skewed = raw_age_secs.is_some_and(|age| age < -MAX_FUTURE_SYNC_SKEW_SECS);
+    let quota_age_secs = raw_age_secs.map(|age| {
+        if age < 0 && age >= -MAX_FUTURE_SYNC_SKEW_SECS {
+            0
+        } else {
+            age
+        }
+    });
     let requested_model = bot.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mq = resolve_record_model_quota(acc, requested_model);
     let gauges = extract_pool_gauges(acc, requested_model, &mq);
     let surplus_pct = gauges
         .remaining_pct
-        .map(|rem| rem - protected_pct - safety_margin_pct);
+        .filter(|rem| rem.is_finite() && protected_pct_finite)
+        .map(|rem| rem - protected_pct - safety_margin_pct)
+        .filter(|s| s.is_finite());
     let tie_reset = earliest_banked_or_weekly_reset(acc, ctx.now);
 
     let deny = |reason: GateDenyReason, detail: String| {
@@ -443,11 +468,11 @@ fn evaluate_candidate(
                 account_id: acc.id.clone(),
                 label: acc.label.clone(),
                 provider: acc.provider,
-                remaining_pct: gauges.remaining_pct,
+                remaining_pct: gauges.remaining_pct.filter(|v| v.is_finite()),
                 protected_pct,
                 safety_margin_pct,
                 surplus_pct,
-                session_5h_remaining_pct: gauges.session_5h_remaining_pct,
+                session_5h_remaining_pct: gauges.session_5h_remaining_pct.filter(|v| v.is_finite()),
                 quota_age_secs,
                 admitted: false,
                 deny_reason: Some(reason),
@@ -457,7 +482,7 @@ fn evaluate_candidate(
         )
     };
 
-    // 1. Freshness & sync error check
+    // 1. Freshness & sync error check (including future `last_synced_at` clock-skew guard)
     if acc.last_error.is_some() {
         let reason = if acc.last_synced_at.is_none() || !mq.is_known {
             GateDenyReason::UnknownQuota
@@ -475,6 +500,15 @@ fn evaluate_candidate(
             "Denied: account quota has never been synced".to_owned(),
         );
     };
+    if future_skewed || age_secs < 0 {
+        return deny(
+            GateDenyReason::StaleQuota,
+            format!(
+                "Denied: quota sync timestamp is {}s in the future (clock skew); refresh required",
+                age_secs.saturating_neg()
+            ),
+        );
+    }
     if age_secs as u64 > bot.gate.max_quota_age_secs {
         return deny(
             GateDenyReason::StaleQuota,
@@ -482,6 +516,12 @@ fn evaluate_candidate(
                 "Denied: quota age {}s exceeds max {}s",
                 age_secs, bot.gate.max_quota_age_secs
             ),
+        );
+    }
+    if !protected_pct_finite {
+        return deny(
+            GateDenyReason::UnknownQuota,
+            "Denied: protected capacity policy percentage is non-finite".to_owned(),
         );
     }
 
@@ -492,7 +532,7 @@ fn evaluate_candidate(
             "Denied: requested model quota pool is unknown".to_owned(),
         );
     }
-    let Some(rem) = gauges.remaining_pct else {
+    let Some(rem) = gauges.remaining_pct.filter(|v| v.is_finite()) else {
         return deny(
             GateDenyReason::UnknownQuota,
             "Denied: remaining quota percentage is unavailable".to_owned(),
@@ -500,25 +540,32 @@ fn evaluate_candidate(
     };
     if mq.depleted || rem <= DEPLETED_PCT {
         let banked_cnt = active_banked_resets(acc, ctx.now).count();
+        let shown_rem = mq.remaining_pct.filter(|v| v.is_finite()).unwrap_or(rem);
         let detail = if banked_cnt > 0 {
             format!(
                 "Denied: quota depleted ({:.1}% <= {:.1}%); {} active banked reset(s) ignored to prevent Cook-Order trap",
-                mq.remaining_pct.unwrap_or(rem),
+                shown_rem,
                 DEPLETED_PCT,
                 banked_cnt
             )
         } else {
             format!(
                 "Denied: quota depleted ({:.1}% <= {:.1}%)",
-                mq.remaining_pct.unwrap_or(rem),
+                shown_rem,
                 DEPLETED_PCT
             )
         };
         return deny(GateDenyReason::QuotaDepletedOrBankedTrap, detail);
     }
 
-    // 3. Protected capacity + safety margin + minimum surplus check
+    // 3. Protected capacity + safety margin + minimum surplus check (with explicit finite guards)
     let surplus = rem - protected_pct - safety_margin_pct;
+    if !rem.is_finite() || !surplus.is_finite() || !protected_pct.is_finite() {
+        return deny(
+            GateDenyReason::UnknownQuota,
+            "Denied: quota or surplus percentage is non-finite".to_owned(),
+        );
+    }
     if surplus <= EPSILON || surplus + EPSILON < min_surplus_pct {
         return deny(
             GateDenyReason::BelowProtectedCapacity,
@@ -531,13 +578,19 @@ fn evaluate_candidate(
 
     // 4. 5h session headroom check (skipped on WeeklyOnly accounts)
     if acc.session_5h_mode() != Session5hMode::WeeklyOnly && gauges.has_session_5h_window {
-        let Some(rem_5h) = gauges.session_5h_remaining_pct else {
+        let Some(rem_5h) = gauges.session_5h_remaining_pct.filter(|v| v.is_finite()) else {
             return deny(
                 GateDenyReason::UnknownQuota,
                 "Denied: 5h session remaining percentage is unknown".to_owned(),
             );
         };
         let required_5h = require_5h_headroom_pct + safety_margin_pct;
+        if !rem_5h.is_finite() || !required_5h.is_finite() {
+            return deny(
+                GateDenyReason::UnknownQuota,
+                "Denied: 5h session headroom percentage is non-finite".to_owned(),
+            );
+        }
         if rem_5h + EPSILON < required_5h {
             return deny(
                 GateDenyReason::Session5hHeadroomLow,
@@ -634,8 +687,8 @@ fn compare_admitted_candidates(
     (a, a_tie): &(GateCandidateEval, Option<DateTime<Utc>>),
     (b, b_tie): &(GateCandidateEval, Option<DateTime<Utc>>),
 ) -> Ordering {
-    let sa = a.surplus_pct.unwrap_or(0.0);
-    let sb = b.surplus_pct.unwrap_or(0.0);
+    let sa = a.surplus_pct.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let sb = b.surplus_pct.filter(|v| v.is_finite()).unwrap_or(0.0);
     if (sa - sb).abs() > EPSILON {
         return sa.total_cmp(&sb);
     }
@@ -1563,5 +1616,57 @@ mod tests {
             evaluate_gate(&bot, &ctx).deny_reason,
             Some(GateDenyReason::DailySpendCapReached)
         );
+    }
+
+    #[test]
+    fn p2_nan_protected_capacity_and_future_last_synced_at_clock_skew_fail_closed() {
+        let bot = default_bot();
+
+        // 1. NaN protected_pct in ProtectedCapacityPolicy must fail closed with UnknownQuota (never admit!)
+        let healthy = make_account(
+            "acc-nan-prot",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Ultra"),
+            vec![weekly_window(90.0, 96)],
+        );
+        let store_nan_prot = PersistedStore {
+            accounts: vec![healthy.clone()],
+            protected_capacity: vec![ProtectedCapacityPolicy {
+                provider: ProviderKind::Claude,
+                protected_pct: f64::NAN,
+                protected_until: None,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        let dec_nan_prot = evaluate_gate(&bot, &default_ctx(&store_nan_prot, &[]));
+        assert!(
+            !dec_nan_prot.admitted,
+            "NaN protected_pct must never bypass positive deny checks"
+        );
+        assert_eq!(dec_nan_prot.deny_reason, Some(GateDenyReason::UnknownQuota));
+
+        // 2. Future-skewed `last_synced_at` (> 60s ahead of `now`) must fail closed with StaleQuota
+        let mut skewed = healthy.clone();
+        skewed.last_synced_at = Some(now() + Duration::minutes(10));
+        let store_skewed = PersistedStore {
+            accounts: vec![skewed],
+            ..Default::default()
+        };
+        let dec_skewed = evaluate_gate(&bot, &default_ctx(&store_skewed, &[]));
+        assert!(!dec_skewed.admitted);
+        assert_eq!(dec_skewed.deny_reason, Some(GateDenyReason::StaleQuota));
+
+        // Sub-minute jitter (+15s) is clamped to 0s and still admitted cleanly
+        let mut jitter = healthy;
+        jitter.last_synced_at = Some(now() + Duration::seconds(15));
+        let store_jitter = PersistedStore {
+            accounts: vec![jitter],
+            ..Default::default()
+        };
+        let dec_jitter = evaluate_gate(&bot, &default_ctx(&store_jitter, &[]));
+        assert!(dec_jitter.admitted);
+        assert_eq!(dec_jitter.candidates[0].quota_age_secs, Some(0));
     }
 }
