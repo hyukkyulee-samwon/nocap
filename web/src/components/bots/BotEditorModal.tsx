@@ -1,0 +1,1049 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Clock,
+  Gauge,
+  Loader2,
+  RefreshCw,
+  Shield,
+  ShieldAlert,
+} from 'lucide-react';
+import type { Lang } from '../../i18n';
+import type { ProviderKind, PublicAccount } from '../../types';
+import { Countdown, formatShortDate, maskIdentity, providerMeta } from '../../utils';
+import {
+  BOTS_TEXT,
+  botsTr,
+  gateDenyDetail,
+  gateDenyLabel,
+} from '../../botsI18n';
+import { HardwareLed, LedMeter, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
+import {
+  CloseButton,
+  Field,
+  Input,
+  INPUT_CLS,
+  inputStyle,
+  modalBody,
+  modalHeader,
+  ModalShell,
+  Notice,
+  safeNum,
+  useEscape,
+} from '../modalShared';
+import { botsApi } from './botsApi';
+import {
+  defaultBotSchedule,
+  defaultQuotaGatePolicy,
+  formatAgeSecs,
+  type BotPermissionMode,
+  type BotScheduleKind,
+  type BotTemplate,
+  type BotView,
+  type CreateBotRequest,
+  type DryRunResponse,
+  type QuotaGatePolicy,
+  type QuotaTriggerMode,
+  type UpdateBotRequest,
+} from './botsTypes';
+
+export interface BotEditorSeed {
+  mode: 'create' | 'edit';
+  bot?: BotView;
+  template?: BotTemplate;
+  defaultCwd?: string;
+}
+
+export interface BotEditorModalProps {
+  open: boolean;
+  seed: BotEditorSeed | null;
+  lang: Lang;
+  privacy: boolean;
+  presentationMode: boolean;
+  accounts: PublicAccount[];
+  onClose: () => void;
+  onSaveCreate: (req: CreateBotRequest) => Promise<void>;
+  onSaveUpdate: (id: string, req: UpdateBotRequest) => Promise<void>;
+}
+
+type ProviderRoute = 'auto' | ProviderKind;
+type SchedTab = 'cron' | 'interval' | 'manual_only';
+type TriggerTab = 'schedule_only' | 'idle_5h' | 'expiring_banked_reset' | 'expiring_api_credit';
+
+const CRON_PRESETS: readonly { labelKo: string; labelEn: string; expr: string }[] = [
+  { labelKo: '매시간 정각', labelEn: 'Hourly', expr: '0 * * * *' },
+  { labelKo: '3시간마다', labelEn: 'Every 3h', expr: '0 */3 * * *' },
+  { labelKo: '평일 09:00', labelEn: 'Weekdays 09:00', expr: '0 9 * * 1-5' },
+  { labelKo: '매일 21:00', labelEn: 'Daily 21:00', expr: '0 21 * * *' },
+];
+
+const INTERVAL_PRESETS = [30, 60, 180, 360] as const;
+const TZ_PRESETS = ['local', 'utc', 'Asia/Seoul', 'America/Los_Angeles', 'America/New_York', 'Europe/London'] as const;
+const HOURS = Array.from({ length: 24 }, (_, h) => h);
+
+function normalizeTriggerTab(trigger: QuotaTriggerMode | { kind: string }): TriggerTab {
+  if (trigger.kind === 'idle5h' || trigger.kind === 'idle_5h') return 'idle_5h';
+  if (trigger.kind === 'expiring_banked_reset' || trigger.kind === 'expiring_api_credit') return trigger.kind;
+  return 'schedule_only';
+}
+
+export function BotEditorModal({
+  open,
+  seed,
+  lang,
+  privacy,
+  presentationMode,
+  accounts,
+  onClose,
+  onSaveCreate,
+  onSaveUpdate,
+}: BotEditorModalProps) {
+  const txt = BOTS_TEXT[lang];
+  const t = botsTr(lang);
+  const ko = lang === 'ko';
+
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Core fields
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  const [enabled, setEnabled] = useState(true);
+  const [providerRoute, setProviderRoute] = useState<ProviderRoute>('auto');
+  const [accountId, setAccountId] = useState('');
+  const [model, setModel] = useState('');
+  const [cwd, setCwd] = useState('');
+  const [prompt, setPrompt] = useState('');
+  const [permissionMode, setPermissionMode] = useState<BotPermissionMode>('read_only');
+
+  // Schedule fields
+  const [schedTab, setSchedTab] = useState<SchedTab>('interval');
+  const [cronExpr, setCronExpr] = useState('0 9 * * 1-5');
+  const [everyMins, setEveryMins] = useState('180');
+  const [useActiveHours, setUseActiveHours] = useState(true);
+  const [startHour, setStartHour] = useState(9);
+  const [endHour, setEndHour] = useState(22);
+  const [timezone, setTimezone] = useState('local');
+  const [catchUpMissed, setCatchUpMissed] = useState(true);
+
+  // Quota Gate fields
+  const [minSurplus, setMinSurplus] = useState('15');
+  const [safetyMargin, setSafetyMargin] = useState('10');
+  const [headroom5h, setHeadroom5h] = useState('10');
+  const [maxAgeMins, setMaxAgeMins] = useState('15');
+  const [maxRunsPerDay, setMaxRunsPerDay] = useState('6');
+  const [maxDailySpend, setMaxDailySpend] = useState('');
+  const [triggerTab, setTriggerTab] = useState<TriggerTab>('schedule_only');
+  const [withinHours, setWithinHours] = useState('24');
+  const [withinDays, setWithinDays] = useState('7');
+  const [minRemUsd, setMinRemUsd] = useState('5');
+  const [allowManual, setAllowManual] = useState(false);
+
+  // Execution & notifications
+  const [timeoutSecs, setTimeoutSecs] = useState('300');
+  const [notifySuccess, setNotifySuccess] = useState(false);
+  const [notifyNeedsYou, setNotifyNeedsYou] = useState(true);
+
+  // Live Quota Gate Simulator state
+  const [simLoading, setSimLoading] = useState(false);
+  const [simResult, setSimResult] = useState<DryRunResponse | null>(null);
+  const [simError, setSimError] = useState<string | null>(null);
+  const simAbortRef = useRef<AbortController | null>(null);
+
+  // Hydrate form whenever `open` + `seed` changes
+  useEffect(() => {
+    if (!open || !seed) return;
+    setFormError(null);
+    setSimError(null);
+
+    if (seed.mode === 'edit' && seed.bot) {
+      const s = seed.bot.spec;
+      setName(s.name);
+      setDescription(s.description ?? '');
+      setTemplateId(s.template_id ?? null);
+      setEnabled(s.enabled);
+      setProviderRoute(s.provider ?? 'auto');
+      setAccountId(s.account_id ?? '');
+      setModel(s.model ?? '');
+      setCwd(s.cwd);
+      setPrompt(s.prompt);
+      setPermissionMode(s.permission_mode);
+
+      const sk = s.schedule.schedule;
+      setSchedTab(sk.kind);
+      if (sk.kind === 'cron') setCronExpr(sk.expr);
+      if (sk.kind === 'interval') setEveryMins(String(sk.every_mins));
+      setUseActiveHours(Boolean(s.schedule.active_hours));
+      setStartHour(s.schedule.active_hours?.start_hour ?? 9);
+      setEndHour(s.schedule.active_hours?.end_hour ?? 22);
+      setTimezone(s.schedule.timezone || 'local');
+      setCatchUpMissed(s.schedule.catch_up_missed);
+
+      const g = s.gate;
+      setMinSurplus(String(g.min_surplus_pct));
+      setSafetyMargin(String(g.safety_margin_pct));
+      setHeadroom5h(String(g.require_5h_headroom_pct));
+      setMaxAgeMins(String(Math.max(1, Math.round(g.max_quota_age_secs / 60))));
+      setMaxRunsPerDay(String(g.max_runs_per_day));
+      setMaxDailySpend(g.max_daily_spend_usd != null ? String(g.max_daily_spend_usd) : '');
+      setTriggerTab(normalizeTriggerTab(g.trigger));
+      if (g.trigger.kind === 'expiring_banked_reset') setWithinHours(String(g.trigger.within_hours));
+      if (g.trigger.kind === 'expiring_api_credit') {
+        setWithinDays(String(g.trigger.within_days));
+        setMinRemUsd(String(g.trigger.min_remaining_usd));
+      }
+      setAllowManual(g.allow_manual_accounts);
+
+      setTimeoutSecs(String(s.timeout_secs));
+      setNotifySuccess(s.notify_on_success);
+      setNotifyNeedsYou(s.notify_on_needs_you);
+      return;
+    }
+
+    const tpl = seed.template;
+    const sched = tpl?.default_schedule ?? defaultBotSchedule();
+    const gate = tpl?.default_gate ?? defaultQuotaGatePolicy();
+
+    setName(tpl ? (ko ? tpl.name_ko : tpl.name_en) : '');
+    setDescription(tpl ? (ko ? tpl.summary_ko : tpl.summary_en) : '');
+    setTemplateId(tpl?.id ?? null);
+    setEnabled(true);
+    setProviderRoute('auto');
+    setAccountId('');
+    setModel('');
+    setCwd(seed.defaultCwd ?? '');
+    setPrompt(tpl ? (ko ? tpl.prompt_ko : tpl.prompt_en) : '');
+    setPermissionMode(tpl?.default_permission ?? 'read_only');
+
+    const sk = sched.schedule;
+    setSchedTab(sk.kind);
+    setCronExpr(sk.kind === 'cron' ? sk.expr : '0 9 * * 1-5');
+    setEveryMins(sk.kind === 'interval' ? String(sk.every_mins) : '180');
+    setUseActiveHours(Boolean(sched.active_hours));
+    setStartHour(sched.active_hours?.start_hour ?? 9);
+    setEndHour(sched.active_hours?.end_hour ?? 22);
+    setTimezone(sched.timezone || 'local');
+    setCatchUpMissed(sched.catch_up_missed);
+
+    setMinSurplus(String(gate.min_surplus_pct));
+    setSafetyMargin(String(gate.safety_margin_pct));
+    setHeadroom5h(String(gate.require_5h_headroom_pct));
+    setMaxAgeMins(String(Math.max(1, Math.round(gate.max_quota_age_secs / 60))));
+    setMaxRunsPerDay(String(gate.max_runs_per_day));
+    setMaxDailySpend(gate.max_daily_spend_usd != null ? String(gate.max_daily_spend_usd) : '');
+    setTriggerTab(normalizeTriggerTab(gate.trigger));
+    setWithinHours('24');
+    setWithinDays('7');
+    setMinRemUsd('5');
+    setAllowManual(gate.allow_manual_accounts);
+
+    setTimeoutSecs('300');
+    setNotifySuccess(false);
+    setNotifyNeedsYou(true);
+  }, [open, seed, ko]);
+
+  useEscape(open, onClose, () => saving);
+
+  const matchingAccounts = useMemo(
+    () => accounts.filter(a => providerRoute === 'auto' || a.provider === providerRoute),
+    [accounts, providerRoute],
+  );
+
+  // Clear pinned account if provider filter no longer matches it
+  useEffect(() => {
+    if (!accountId) return;
+    if (providerRoute !== 'auto' && !accounts.some(a => a.id === accountId && a.provider === providerRoute)) {
+      setAccountId('');
+    }
+  }, [accountId, accounts, providerRoute]);
+
+  const draftRequest = useMemo<CreateBotRequest>(() => {
+    let scheduleKind: BotScheduleKind;
+    if (schedTab === 'cron') {
+      scheduleKind = { kind: 'cron', expr: cronExpr.trim() || '0 * * * *' };
+    } else if (schedTab === 'interval') {
+      const mins = Math.max(5, Math.round(safeNum(everyMins, 5) ?? 180));
+      scheduleKind = { kind: 'interval', every_mins: mins };
+    } else {
+      scheduleKind = { kind: 'manual_only' };
+    }
+
+    let trigger: QuotaTriggerMode;
+    if (triggerTab === 'idle_5h') {
+      trigger = { kind: 'idle_5h' };
+    } else if (triggerTab === 'expiring_banked_reset') {
+      trigger = {
+        kind: 'expiring_banked_reset',
+        within_hours: Math.max(1, Math.round(safeNum(withinHours, 1) ?? 24)),
+      };
+    } else if (triggerTab === 'expiring_api_credit') {
+      trigger = {
+        kind: 'expiring_api_credit',
+        within_days: Math.max(1, Math.round(safeNum(withinDays, 1) ?? 7)),
+        min_remaining_usd: Math.max(0, safeNum(minRemUsd, 0) ?? 5),
+      };
+    } else {
+      trigger = { kind: 'schedule_only' };
+    }
+
+    const gate: QuotaGatePolicy = {
+      max_quota_age_secs: Math.max(60, Math.round((safeNum(maxAgeMins, 1) ?? 15) * 60)),
+      min_surplus_pct: Math.min(100, safeNum(minSurplus, 0) ?? 15),
+      safety_margin_pct: Math.min(100, safeNum(safetyMargin, 0) ?? 10),
+      require_5h_headroom_pct: Math.min(100, safeNum(headroom5h, 0) ?? 10),
+      trigger,
+      max_runs_per_day: Math.min(48, Math.max(1, Math.round(safeNum(maxRunsPerDay, 1) ?? 6))),
+      max_daily_spend_usd: safeNum(maxDailySpend, 0),
+      allow_manual_accounts: allowManual,
+    };
+
+    const resolvedProvider = providerRoute === 'auto' ? null : providerRoute;
+    const clampedTimeout = Math.min(1800, Math.max(15, Math.round(safeNum(timeoutSecs, 15) ?? 300)));
+
+    return {
+      name: name.trim() || 'Draft Bot',
+      description: description.trim() || null,
+      template_id: templateId,
+      enabled,
+      provider: resolvedProvider,
+      account_id: accountId || null,
+      model: model.trim() || null,
+      cwd: cwd.trim() || '.',
+      prompt: prompt.trim() || 'Inspect repository health.',
+      permission_mode: permissionMode,
+      schedule: {
+        schedule: scheduleKind,
+        active_hours: useActiveHours ? { start_hour: startHour, end_hour: endHour } : null,
+        timezone: timezone.trim() || 'local',
+        catch_up_missed: catchUpMissed,
+      },
+      gate,
+      timeout_secs: clampedTimeout,
+      notify_on_success: notifySuccess,
+      notify_on_needs_you: notifyNeedsYou,
+    };
+  }, [
+    accountId,
+    allowManual,
+    catchUpMissed,
+    cronExpr,
+    cwd,
+    description,
+    enabled,
+    endHour,
+    everyMins,
+    headroom5h,
+    maxAgeMins,
+    maxDailySpend,
+    maxRunsPerDay,
+    minRemUsd,
+    minSurplus,
+    model,
+    name,
+    notifyNeedsYou,
+    notifySuccess,
+    permissionMode,
+    prompt,
+    providerRoute,
+    safetyMargin,
+    schedTab,
+    startHour,
+    templateId,
+    timeoutSecs,
+    timezone,
+    triggerTab,
+    useActiveHours,
+    withinDays,
+    withinHours,
+  ]);
+
+  const runSimulation = useCallback(
+    async (req: CreateBotRequest) => {
+      simAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      simAbortRef.current = ctrl;
+      setSimLoading(true);
+      setSimError(null);
+      try {
+        const res = await botsApi.dryRunDraft(req, ctrl.signal);
+        if (!ctrl.signal.aborted) setSimResult(res);
+      } catch (e) {
+        if (ctrl.signal.aborted) return;
+        const fallback = t('드라이런 시뮬레이터에 연결하지 못했습니다.', 'Could not reach dry-run simulator.');
+        setSimError(!privacy && e instanceof Error && e.message ? e.message : fallback);
+      } finally {
+        if (simAbortRef.current === ctrl) setSimLoading(false);
+      }
+    },
+    [privacy, t],
+  );
+
+  // Debounced 250ms live Quota Gate simulation
+  useEffect(() => {
+    if (!open) return;
+    const timer = window.setTimeout(() => {
+      void runSimulation(draftRequest);
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [open, draftRequest, runSimulation]);
+
+  useEffect(() => () => simAbortRef.current?.abort(), []);
+
+  if (!open || !seed) return null;
+
+  const isEdit = seed.mode === 'edit' && Boolean(seed.bot);
+  const minSurplusNum = draftRequest.gate?.min_surplus_pct ?? 15;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (presentationMode || saving) return;
+
+    if (!name.trim()) {
+      setFormError(t('봇 이름을 입력해 주세요.', 'Please enter a bot name.'));
+      return;
+    }
+    if (!cwd.trim()) {
+      setFormError(t('작업 디렉터리(cwd) 경로를 입력해 주세요.', 'Please enter a working directory (cwd).'));
+      return;
+    }
+    if (!prompt.trim()) {
+      setFormError(t('실행 프롬프트를 입력해 주세요.', 'Please enter an execution prompt.'));
+      return;
+    }
+    if (schedTab === 'cron' && cronExpr.trim().split(/\s+/).length !== 5) {
+      setFormError(t('5필드 크론 표현식을 입력해 주세요 (예: 0 9 * * 1-5).', 'Enter a valid 5-field cron expression (e.g. 0 9 * * 1-5).'));
+      return;
+    }
+
+    setFormError(null);
+    setSaving(true);
+    try {
+      const payload: CreateBotRequest = {
+        ...draftRequest,
+        name: name.trim(),
+        cwd: cwd.trim(),
+        prompt: prompt.trim(),
+      };
+      if (isEdit && seed.bot) {
+        const updatePayload: UpdateBotRequest = {
+          name: payload.name,
+          description: payload.description ?? null,
+          enabled: payload.enabled,
+          provider: payload.provider ?? null,
+          account_id: payload.account_id ?? null,
+          model: payload.model ?? null,
+          cwd: payload.cwd,
+          prompt: payload.prompt,
+          permission_mode: payload.permission_mode,
+          schedule: payload.schedule,
+          gate: payload.gate,
+          timeout_secs: payload.timeout_secs,
+          notify_on_success: payload.notify_on_success,
+          notify_on_needs_you: payload.notify_on_needs_you,
+        };
+        await onSaveUpdate(seed.bot.spec.id, updatePayload);
+      } else {
+        await onSaveCreate(payload);
+      }
+      onClose();
+    } catch (err) {
+      const fallback = t('봇 설정을 저장하지 못했습니다.', 'Could not save bot configuration.');
+      setFormError(!privacy && err instanceof Error && err.message ? err.message : fallback);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      framed
+      labelledBy="bot-editor-title"
+      onClose={onClose}
+      canClose={() => !saving}
+      className="max-w-5xl"
+    >
+      <header className={modalHeader}>
+        <HardwareLed tone="signal" size="sm" />
+        <Bot className="h-4 w-4 text-[var(--ink-secondary)]" aria-hidden />
+        <h2 id="bot-editor-title" className="min-w-0 flex-1 truncate text-sm font-bold tracking-tight">
+          {isEdit ? txt.editorEditTitle : txt.editorNewTitle}
+        </h2>
+        <ToneChip tone="muted">{txt.zeroInjectionBadge}</ToneChip>
+        <CloseButton onClick={onClose} label={txt.btnClose} disabled={saving} />
+      </header>
+
+      <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className={`${modalBody} grid grid-cols-1 gap-5 lg:grid-cols-12`}>
+          {/* Left Column: Bot Configuration Form */}
+          <div className="space-y-4 lg:col-span-7">
+            {formError && <Notice tone="danger" className="mt-0">{formError}</Notice>}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field label={txt.fieldName}>
+                <Input
+                  data-autofocus=""
+                  value={name}
+                  onChange={setName}
+                  placeholder={t('예: 테스트 상태 점검', 'e.g. Build Health Watch')}
+                  required
+                />
+              </Field>
+              <Field label={txt.fieldDescription}>
+                <Input
+                  value={description}
+                  onChange={setDescription}
+                  placeholder={t('간단한 목적 메모', 'Short purpose note')}
+                />
+              </Field>
+            </div>
+
+            <Field label={txt.fieldCwd}>
+              <Input
+                value={cwd}
+                onChange={setCwd}
+                placeholder="/path/to/repository"
+                className={`${INPUT_CLS} font-mono-num`}
+                required
+              />
+            </Field>
+
+            {/* Provider Routing & Account Pin */}
+            <div className="space-y-2.5">
+              <span className="block text-[11px] text-[var(--ink-muted)]">{txt.fieldProvider}</span>
+              <SegmentedControl
+                ariaLabel={txt.fieldProvider}
+                value={providerRoute}
+                onChange={setProviderRoute}
+                options={[
+                  { id: 'auto', label: txt.filterAuto },
+                  { id: 'codex', label: 'Codex' },
+                  { id: 'claude', label: 'Claude' },
+                  { id: 'antigravity', label: 'Antigravity' },
+                ]}
+              />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={txt.fieldAccount}>
+                  <select
+                    value={accountId}
+                    onChange={e => setAccountId(e.target.value)}
+                    className={INPUT_CLS}
+                    style={inputStyle}
+                  >
+                    <option value="">{txt.fieldAccountAny}</option>
+                    {matchingAccounts.map(acc => (
+                      <option key={acc.id} value={acc.id}>
+                        {providerMeta(acc.provider).short} · {maskIdentity(acc.label, privacy)}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={txt.fieldModel}>
+                  <Input
+                    value={model}
+                    onChange={setModel}
+                    placeholder={t('비워두면 CLI 기본 모델', 'Default CLI model if blank')}
+                    className={`${INPUT_CLS} font-mono-num`}
+                  />
+                </Field>
+              </div>
+            </div>
+
+            {/* Permission Mode */}
+            <div className="space-y-2">
+              <span className="block text-[11px] text-[var(--ink-muted)]">{txt.fieldPermission}</span>
+              <SegmentedControl
+                ariaLabel={txt.fieldPermission}
+                value={permissionMode}
+                onChange={setPermissionMode}
+                options={[
+                  { id: 'read_only', label: txt.permReadOnly },
+                  { id: 'worktree_write', label: txt.permWorktree },
+                ]}
+              />
+              {permissionMode === 'worktree_write' ? (
+                <Notice tone="warn" className="mt-1">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+                    <div>
+                      <div className="font-bold">{txt.permWorktreeWarnTitle}</div>
+                      <p className="mt-0.5 leading-relaxed">{txt.permWorktreeWarnBody}</p>
+                    </div>
+                  </div>
+                </Notice>
+              ) : (
+                <p className="text-[11px] text-[var(--ink-muted)]">{txt.permReadOnlyDesc}</p>
+              )}
+            </div>
+
+            {/* Zero-Injection Prompt */}
+            <Field label={txt.fieldPrompt}>
+              <textarea
+                rows={4}
+                value={prompt}
+                onChange={e => setPrompt(e.target.value)}
+                placeholder={t('격리 CLI에 전달할 프롬프트...', 'Prompt passed directly to isolated CLI...')}
+                className={`${INPUT_CLS} font-mono-num leading-relaxed`}
+                style={inputStyle}
+                required
+              />
+              <span className="mt-1 flex items-center gap-1.5 text-[10.5px] text-[var(--ink-muted)]">
+                <Shield className="h-3 w-3 shrink-0" aria-hidden />
+                <span>{txt.zeroInjectionHint}</span>
+              </span>
+            </Field>
+
+            {/* Schedule & Active Hours */}
+            <div className="te-well space-y-3 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="te-label flex items-center gap-1.5">
+                  <Clock className="h-3 w-3" aria-hidden />
+                  <span>{txt.schedSection}</span>
+                </span>
+                <SegmentedControl
+                  ariaLabel={txt.schedSection}
+                  value={schedTab}
+                  onChange={setSchedTab}
+                  options={[
+                    { id: 'cron', label: txt.schedCron },
+                    { id: 'interval', label: txt.schedInterval },
+                    { id: 'manual_only', label: txt.schedManual },
+                  ]}
+                />
+              </div>
+
+              {schedTab === 'cron' && (
+                <div className="space-y-2">
+                  <Field label={txt.fieldCronExpr}>
+                    <Input
+                      value={cronExpr}
+                      onChange={setCronExpr}
+                      placeholder="0 9 * * 1-5"
+                      className={`${INPUT_CLS} font-mono-num`}
+                    />
+                  </Field>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {CRON_PRESETS.map(p => (
+                      <button
+                        key={p.expr}
+                        type="button"
+                        onClick={() => setCronExpr(p.expr)}
+                        className="te-key cursor-pointer rounded-[4px] px-2 py-0.5 font-mono-num text-[10.5px] font-semibold"
+                      >
+                        {ko ? p.labelKo : p.labelEn} ({p.expr})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {schedTab === 'interval' && (
+                <div className="space-y-2">
+                  <Field label={txt.fieldIntervalMins}>
+                    <Input
+                      type="number"
+                      min={5}
+                      max={10080}
+                      value={everyMins}
+                      onChange={setEveryMins}
+                      className={`${INPUT_CLS} font-mono-num`}
+                    />
+                  </Field>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {INTERVAL_PRESETS.map(m => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setEveryMins(String(m))}
+                        className="te-key cursor-pointer rounded-[4px] px-2 py-0.5 font-mono-num text-[10.5px] font-semibold"
+                      >
+                        {m >= 60 ? `${m / 60}h` : `${m}m`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={txt.fieldTimezone}>
+                  <input
+                    list="nocap-bot-tz-list"
+                    value={timezone}
+                    onChange={e => setTimezone(e.target.value)}
+                    className={`${INPUT_CLS} font-mono-num`}
+                    style={inputStyle}
+                  />
+                  <datalist id="nocap-bot-tz-list">
+                    {TZ_PRESETS.map(tz => (
+                      <option key={tz} value={tz} />
+                    ))}
+                  </datalist>
+                </Field>
+
+                <div className="space-y-1.5 pt-1">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                    <input
+                      type="checkbox"
+                      checked={useActiveHours}
+                      onChange={e => setUseActiveHours(e.target.checked)}
+                    />
+                    <span>{txt.fieldActiveHours}</span>
+                  </label>
+                  {useActiveHours && (
+                    <div className="flex items-center gap-1.5 font-mono-num text-xs">
+                      <select
+                        aria-label={txt.fieldStartHour}
+                        value={startHour}
+                        onChange={e => setStartHour(Number(e.target.value))}
+                        className="rounded-[5px] border px-2 py-1 text-xs"
+                        style={inputStyle}
+                      >
+                        {HOURS.map(h => (
+                          <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>
+                        ))}
+                      </select>
+                      <span className="text-[var(--ink-muted)]">→</span>
+                      <select
+                        aria-label={txt.fieldEndHour}
+                        value={endHour}
+                        onChange={e => setEndHour(Number(e.target.value))}
+                        className="rounded-[5px] border px-2 py-1 text-xs"
+                        style={inputStyle}
+                      >
+                        {HOURS.map(h => (
+                          <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {schedTab !== 'manual_only' && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={catchUpMissed}
+                    onChange={e => setCatchUpMissed(e.target.checked)}
+                  />
+                  <span>{txt.fieldCatchUp}</span>
+                </label>
+              )}
+            </div>
+
+            {/* Quota Gate Policy */}
+            <div className="te-well space-y-3 p-3">
+              <span className="te-label flex items-center gap-1.5">
+                <Gauge className="h-3 w-3" aria-hidden />
+                <span>{txt.gateSection}</span>
+              </span>
+
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                <Field label={txt.fieldMinSurplus}>
+                  <Input type="number" min={1} max={95} value={minSurplus} onChange={setMinSurplus} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <Field label={txt.fieldSafetyMargin}>
+                  <Input type="number" min={0} max={90} value={safetyMargin} onChange={setSafetyMargin} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <Field label={txt.field5hHeadroom}>
+                  <Input type="number" min={0} max={95} value={headroom5h} onChange={setHeadroom5h} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <Field label={txt.fieldMaxQuotaAge}>
+                  <Input type="number" min={1} max={1440} value={maxAgeMins} onChange={setMaxAgeMins} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <Field label={txt.fieldMaxRunsDay}>
+                  <Input type="number" min={1} max={48} value={maxRunsPerDay} onChange={setMaxRunsPerDay} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <Field label={txt.fieldMaxSpendDay}>
+                  <Input
+                    type="number"
+                    min={0}
+                    step="0.5"
+                    value={maxDailySpend}
+                    onChange={setMaxDailySpend}
+                    placeholder="—"
+                    className={`${INPUT_CLS} font-mono-num`}
+                  />
+                </Field>
+              </div>
+
+              <Field label={txt.fieldTriggerMode}>
+                <select
+                  value={triggerTab}
+                  onChange={e => setTriggerTab(e.target.value as TriggerTab)}
+                  className={INPUT_CLS}
+                  style={inputStyle}
+                >
+                  <option value="schedule_only">{txt.triggerScheduleOnly}</option>
+                  <option value="idle_5h">{txt.triggerIdle5h}</option>
+                  <option value="expiring_banked_reset">{txt.triggerBankedReset}</option>
+                  <option value="expiring_api_credit">{txt.triggerApiCredit}</option>
+                </select>
+              </Field>
+
+              {triggerTab === 'expiring_banked_reset' && (
+                <Field label={txt.fieldWithinHours}>
+                  <Input type="number" min={1} max={168} value={withinHours} onChange={setWithinHours} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+              )}
+
+              {triggerTab === 'expiring_api_credit' && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label={txt.fieldWithinDays}>
+                    <Input type="number" min={1} max={31} value={withinDays} onChange={setWithinDays} className={`${INPUT_CLS} font-mono-num`} />
+                  </Field>
+                  <Field label={txt.fieldMinRemainingUsd}>
+                    <Input type="number" min={0} step="1" value={minRemUsd} onChange={setMinRemUsd} className={`${INPUT_CLS} font-mono-num`} />
+                  </Field>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2 border-t border-dashed border-[var(--border)] pt-2.5 sm:grid-cols-2">
+                <Field label={txt.fieldTimeoutSecs}>
+                  <Input type="number" min={15} max={1800} value={timeoutSecs} onChange={setTimeoutSecs} className={`${INPUT_CLS} font-mono-num`} />
+                </Field>
+                <div className="space-y-1.5 pt-1 text-xs text-[var(--ink-secondary)]">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={notifyNeedsYou} onChange={e => setNotifyNeedsYou(e.target.checked)} />
+                    <span>{txt.fieldNotifyNeedsYou}</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={notifySuccess} onChange={e => setNotifySuccess(e.target.checked)} />
+                    <span>{txt.fieldNotifySuccess}</span>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" checked={allowManual} onChange={e => setAllowManual(e.target.checked)} />
+                    <span>{txt.fieldAllowManual}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Right Column: Live Quota Gate Simulator */}
+          <aside className="space-y-3 lg:col-span-5">
+            <div className="bento-card space-y-3 p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <HardwareLed
+                      tone={simLoading ? 'signal' : simResult?.admitted ? 'ok' : 'warn'}
+                      size="xs"
+                    />
+                    <span className="te-label">{txt.simTitle}</span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+                    {txt.simSubtitle}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void runSimulation(draftRequest)}
+                  disabled={simLoading}
+                  className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2 py-1 text-[11px] font-semibold disabled:opacity-45"
+                >
+                  <RefreshCw className={`h-3 w-3 ${simLoading ? 'animate-spin' : ''}`} aria-hidden />
+                  <span>{txt.btnSimulate}</span>
+                </button>
+              </div>
+
+              {simError && (
+                <Notice tone="warn" className="mt-0">
+                  {simError}
+                </Notice>
+              )}
+
+              {simResult && (
+                <>
+                  {/* Overall Verdict Banner */}
+                  <div
+                    data-tone={simResult.admitted ? 'ok' : 'warn'}
+                    className="te-chip space-y-1 rounded-[6px] border p-2.5 text-xs"
+                  >
+                    <div className="flex items-center gap-1.5 font-mono-num font-bold">
+                      {simResult.admitted ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                      ) : (
+                        <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                      )}
+                      <span>{simResult.admitted ? txt.simAdmitted : txt.simDenied}</span>
+                    </div>
+
+                    {simResult.admitted && simResult.selected_provider && (
+                      <div className="font-mono-num text-[11px]">
+                        {txt.simSelectedAccount}:{' '}
+                        <strong>
+                          {providerMeta(simResult.selected_provider).name}
+                          {simResult.selected_account_label
+                            ? ` · ${maskIdentity(simResult.selected_account_label, privacy)}`
+                            : ''}
+                        </strong>
+                      </div>
+                    )}
+
+                    {!simResult.admitted && simResult.deny_reason && (
+                      <div className="space-y-0.5 text-[11px]">
+                        <div className="font-semibold">{gateDenyLabel(simResult.deny_reason, lang)}</div>
+                        <div className="opacity-90">{gateDenyDetail(simResult.deny_reason, lang)}</div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Next Scheduled Runs */}
+                  {simResult.next_scheduled_runs && simResult.next_scheduled_runs.length > 0 && (
+                    <div className="te-well space-y-1.5 p-2.5">
+                      <div className="te-label">{txt.simNextSchedules}</div>
+                      <ul className="space-y-1 font-mono-num text-[11px] text-[var(--ink-secondary)]">
+                        {simResult.next_scheduled_runs.slice(0, 3).map(iso => (
+                          <li key={iso} className="flex items-center justify-between gap-2">
+                            <span>{formatShortDate(iso, lang, true)}</span>
+                            <span className="text-[var(--ink-muted)]">
+                              <Countdown iso={iso} lang={lang} />
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Candidate Account Breakdown */}
+                  <div className="space-y-2">
+                    <div className="te-label">{txt.simCandidates}</div>
+                    {simResult.candidates.length === 0 ? (
+                      <div className="te-well px-3 py-4 text-center font-mono-num text-[11px] text-[var(--ink-muted)]">
+                        {txt.simNoCandidates}
+                      </div>
+                    ) : (
+                      <div className="max-h-[340px] space-y-2 overflow-y-auto pr-0.5">
+                        {simResult.candidates.map(cand => {
+                          const floor = cand.protected_pct + cand.safety_margin_pct;
+                          const pin = Math.min(100, floor + minSurplusNum);
+                          const isSelected = simResult.selected_account_id === cand.account_id && cand.admitted;
+                          const pMeta = providerMeta(cand.provider);
+
+                          return (
+                            <div
+                              key={cand.account_id}
+                              data-active={isSelected ? 'true' : undefined}
+                              className="bento-card space-y-1.5 p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <HardwareLed tone={cand.admitted ? 'ok' : 'warn'} size="xs" />
+                                  <span
+                                    data-provider={cand.provider}
+                                    className="te-provider-chip inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-0.2 font-mono-num text-[10px] font-semibold"
+                                  >
+                                    <span className="te-provider-mark" aria-hidden="true" />
+                                    <span>{pMeta.short}</span>
+                                  </span>
+                                  <span className="truncate text-xs font-semibold text-[var(--ink)]">
+                                    {maskIdentity(cand.label, privacy)}
+                                  </span>
+                                </div>
+                                <ToneChip tone={cand.admitted ? 'ok' : 'warn'}>
+                                  {cand.admitted
+                                    ? 'PASS'
+                                    : cand.deny_reason
+                                      ? gateDenyLabel(cand.deny_reason, lang)
+                                      : 'DENY'}
+                                </ToneChip>
+                              </div>
+
+                              <LedMeter
+                                pct={cand.remaining_pct}
+                                provider={cand.provider}
+                                protectedPct={floor}
+                                pacePin={pin}
+                                height="sm"
+                              />
+
+                              <div className="grid grid-cols-5 gap-1 pt-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)]">
+                                <div>
+                                  <span className="text-[var(--ink-muted)]">{txt.simColRem} </span>
+                                  <strong className="text-[var(--ink)]">
+                                    {cand.remaining_pct != null ? `${Math.round(cand.remaining_pct)}%` : '—'}
+                                  </strong>
+                                </div>
+                                <div>
+                                  <span className="text-[var(--ink-muted)]">{txt.simColFloor} </span>
+                                  <span>{Math.round(floor)}%</span>
+                                </div>
+                                <div>
+                                  <span className="text-[var(--ink-muted)]">{txt.simColSurplus} </span>
+                                  <strong className={cand.admitted ? 'text-[var(--ok-ink)]' : 'text-[var(--warn-ink)]'}>
+                                    {cand.surplus_pct != null
+                                      ? `${cand.surplus_pct >= 0 ? '+' : ''}${Math.round(cand.surplus_pct)}%`
+                                      : '—'}
+                                  </strong>
+                                </div>
+                                <div>
+                                  <span className="text-[var(--ink-muted)]">{txt.simCol5h} </span>
+                                  <span>
+                                    {cand.session_5h_remaining_pct != null
+                                      ? `${Math.round(cand.session_5h_remaining_pct)}%`
+                                      : '—'}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="text-[var(--ink-muted)]">{txt.simColAge} </span>
+                                  <span>{formatAgeSecs(cand.quota_age_secs, lang)}</span>
+                                </div>
+                              </div>
+
+                              {cand.detail && !privacy && (
+                                <div className="truncate font-mono-num text-[10px] text-[var(--ink-muted)]" title={cand.detail}>
+                                  {cand.detail}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </aside>
+        </div>
+
+        <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-5 py-3">
+          <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onChange={e => setEnabled(e.target.checked)}
+              disabled={presentationMode || saving}
+            />
+            <span>{enabled ? txt.metricArmed : txt.btnPause}</span>
+          </label>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold text-[var(--ink-secondary)] disabled:opacity-45"
+            >
+              {txt.btnCancel}
+            </button>
+            <button
+              type="submit"
+              disabled={presentationMode || saving}
+              title={presentationMode ? txt.demoReadOnlyBanner : undefined}
+              className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-4 py-1.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+              <span>{isEdit ? txt.btnSaveUpdate : txt.btnSaveCreate}</span>
+            </button>
+          </div>
+        </footer>
+      </form>
+    </ModalShell>
+  );
+}
