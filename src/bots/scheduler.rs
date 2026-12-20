@@ -15,6 +15,16 @@ pub const SCHEDULER_TICK_SECS: u64 = 15;
 /// (e.g., after Mac sleep or app restart) rather than normal 15s tick jitter.
 pub const CATCH_UP_THRESHOLD_SECS: i64 = 120;
 
+/// Maximum retry backoff window in minutes (caps both exponential ladder and backward clock skew).
+pub const MAX_BACKOFF_MINS: i64 = 60;
+
+/// Post-wake / startup grace window (2 minutes) during which a `CatchUp` run denied solely by
+/// `StaleQuota` preserves its due `next_run_at` while background quota sync refreshes.
+pub const WAKE_STALE_QUOTA_GRACE_SECS: i64 = 120;
+
+/// Inter-tick wall-clock jump (3 minutes, >> 15s cadence) indicating system sleep/wake.
+pub const WAKE_GAP_DETECT_SECS: i64 = 180;
+
 /// Maximum calendar lookahead (~8 years + margin) so leap-day schedules (`0 0 29 2 *`)
 /// succeed even across non-leap century boundaries (e.g., 2097 -> 2104) while remaining bounded.
 const CRON_MAX_SEARCH_DAYS: i64 = 366 * 8 + 2;
@@ -123,8 +133,8 @@ pub fn parse_cron(expr: &str) -> Result<CronSchedule, String> {
     let month = parse_field_u64(fields[3], FieldKind::Month)? as u16;
     let dow = parse_field_u64(fields[4], FieldKind::Dow)? as u8;
 
-    let dom_wildcard = fields[2].starts_with('*');
-    let dow_wildcard = fields[4].starts_with('*');
+    let dom_wildcard = fields[2] == "*";
+    let dow_wildcard = fields[4] == "*";
 
     // Reject impossible static month/day combinations (e.g. Feb 30, Feb 31, Apr 31)
     // whenever DOM must match (i.e. DOW is wildcard so POSIX DOM|DOW union cannot rescue it).
@@ -163,6 +173,7 @@ fn parse_field_u64(raw: &str, kind: FieldKind) -> Result<u64, String> {
         return Err(format!("empty {} field in cron expression", kind.label()));
     }
     let (min_val, wildcard_max, explicit_max) = kind.bounds();
+    let is_list = raw.contains(',');
     let mut mask = 0u64;
 
     for part in raw.split(',') {
@@ -196,6 +207,12 @@ fn parse_field_u64(raw: &str, kind: FieldKind) -> Result<u64, String> {
         };
 
         let (start, end) = if range_part == "*" {
+            if is_list {
+                return Err(format!(
+                    "wildcard '*' cannot be combined with a comma list in {} field '{raw}'",
+                    kind.label()
+                ));
+            }
             (min_val, wildcard_max)
         } else if let Some((a_str, b_str)) = range_part.split_once('-') {
             if a_str.is_empty() || b_str.is_empty() || b_str.contains('-') {
@@ -569,6 +586,21 @@ fn is_bot_currently_running(rt: &BotRuntimeState) -> bool {
     rt.active_run_id.is_some() || rt.status == BotStatus::Running
 }
 
+/// Clamps `backoff_until` to `<= now + 60m` so backward clock jumps / NTP steps cannot freeze
+/// retry dispatch beyond the maximum backoff ladder window.
+pub fn clamp_backoff_until(
+    backoff_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let max_until = now + chrono::Duration::minutes(MAX_BACKOFF_MINS);
+    backoff_until.map(|until| until.min(max_until))
+}
+
+fn is_active_unskewed_backoff(backoff_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let max_until = now + chrono::Duration::minutes(MAX_BACKOFF_MINS);
+    backoff_until.is_some_and(|until| now < until && until <= max_until)
+}
+
 /// Evaluates whether a due bot should fire as `Scheduled` (`delay <= 120s`), collapse a sleep/restart
 /// backlog into **at most 1** `CatchUp` run (`delay > 120s && catch_up_missed`), or skip (`None`).
 pub fn plan_catch_up(
@@ -582,7 +614,7 @@ pub fn plan_catch_up(
     if is_bot_currently_running(rt) {
         return None;
     }
-    if rt.backoff_until.is_some_and(|until| now < until) {
+    if is_active_unskewed_backoff(rt.backoff_until, now) {
         return None;
     }
 
@@ -639,6 +671,13 @@ pub fn plan_due_action(bot: &BotSpec, rt: &BotRuntimeState, now: DateTime<Utc>) 
     };
 
     if due_at > now {
+        if let Ok(Some(expected)) = compute_next_run(&bot.schedule, now)
+            && due_at > expected
+        {
+            return DueAction::AdvanceOnly {
+                next_run_at: Some(expected),
+            };
+        }
         return DueAction::NotDue;
     }
 
@@ -649,8 +688,8 @@ pub fn plan_due_action(bot: &BotSpec, rt: &BotRuntimeState, now: DateTime<Utc>) 
         return DueAction::AdvanceOnly { next_run_at };
     }
 
-    // Backoff guard: hold dispatch while transient failure backoff is active.
-    if rt.backoff_until.is_some_and(|until| now < until) {
+    // Backoff guard: hold dispatch while a valid (unskewed `<= now + 60m`) transient failure backoff is active.
+    if is_active_unskewed_backoff(rt.backoff_until, now) {
         return DueAction::NotDue;
     }
 
@@ -679,19 +718,34 @@ pub fn backoff_duration(consecutive_failures: u32) -> chrono::Duration {
 
 /// Executes a single scheduler pass at `now`:
 /// 1. Expires stale `Needs You` inbox items (`mgr.expire_needs_you(now)`).
-/// 2. Evaluates all bots via [`plan_due_action`], durably advancing `next_run_at` before dispatching
-///    at most one `Scheduled` or `CatchUp` run per due bot.
+/// 2. Evaluates all bots via [`plan_due_action`], dispatching at most one `Scheduled` or `CatchUp`
+///    run per due bot and preserving `next_run_at` on `ConcurrencyLimited` or post-wake `StaleQuota`.
 pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
+    let in_wake_grace = mgr.note_scheduler_tick(now);
     let _ = mgr.expire_needs_you(now).await;
 
-    let snapshot = mgr.snapshot_for_scheduler().await;
+    let snapshot = mgr.snapshot_for_scheduler_at(now).await;
     for (bot, mut rt) in snapshot {
+        let clamped_backoff = clamp_backoff_until(rt.backoff_until, now);
+        let backoff_clamped = clamped_backoff != rt.backoff_until;
+        rt.backoff_until = clamped_backoff;
+
         match plan_due_action(&bot, &rt, now) {
-            DueAction::NotDue => {}
+            DueAction::NotDue => {
+                if backoff_clamped
+                    && let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await
+                {
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        error = %err,
+                        "failed to persist clamped backoff_until in scheduler tick"
+                    );
+                }
+            }
             DueAction::AdvanceOnly { next_run_at } => {
-                if rt.next_run_at != next_run_at {
+                if rt.next_run_at != next_run_at || backoff_clamped {
                     rt.next_run_at = next_run_at;
-                    if let Err(err) = mgr.apply_scheduler_runtime(&bot.id, rt).await {
+                    if let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await {
                         tracing::warn!(
                             bot_id = %bot.id,
                             error = %err,
@@ -704,22 +758,29 @@ pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
                 trigger,
                 next_run_at,
             } => {
-                rt.next_run_at = next_run_at;
-                if let Err(err) = mgr.apply_scheduler_runtime(&bot.id, rt).await {
-                    tracing::warn!(
-                        bot_id = %bot.id,
-                        error = %err,
-                        "failed to advance next_run_at before scheduled bot dispatch"
-                    );
-                    continue;
+                if backoff_clamped {
+                    let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt.clone(), now).await;
                 }
-                if let Err(err) = mgr.dispatch_run(&bot.id, trigger, false, false).await {
-                    tracing::warn!(
-                        bot_id = %bot.id,
-                        ?trigger,
-                        error = %err,
-                        "scheduled bot dispatch returned error"
-                    );
+                match mgr
+                    .dispatch_scheduled_run_at(&bot.id, trigger, next_run_at, in_wake_grace, now)
+                    .await
+                {
+                    Ok(crate::bots::DispatchRunOutcome::ConcurrencyLimited) => {
+                        // Preserve `rt.next_run_at <= now` so the next tick retries once a slot frees.
+                    }
+                    Ok(crate::bots::DispatchRunOutcome::AlreadyRunning { .. }) => {
+                        rt.next_run_at = next_run_at;
+                        let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            ?trigger,
+                            error = %err,
+                            "scheduled bot dispatch returned error"
+                        );
+                    }
                 }
             }
         }
@@ -1218,6 +1279,79 @@ mod tests {
             DueAction::Dispatch {
                 trigger: BotRunTrigger::CatchUp,
                 next_run_at: Some(utc(2026, 12, 20, 12, 20, 0)),
+            }
+        );
+    }
+
+    #[test]
+    fn cron_rejects_wildcards_inside_comma_lists_and_sets_exact_dom_dow_wildcard_flags() {
+        for bad in [
+            "0 9 30 2 *,1",
+            "0 9 30 2 1,*",
+            "0 9 1,* * *",
+            "0 9 *,1 * *",
+            "*/5,10 * * * *",
+            "10,*/5 * * * *",
+        ] {
+            assert!(
+                parse_cron(bad).is_err(),
+                "expected list-wildcard cron '{bad}' to be rejected"
+            );
+        }
+
+        // `*/2` is a step restriction, not bare `*` wildcard
+        let stepped_dom = parse_cron("0 9 */2 * 1").expect("valid stepped dom + dow");
+        assert!(!stepped_dom.dom_wildcard);
+        assert!(!stepped_dom.dow_wildcard);
+
+        let bare_wild = parse_cron("0 9 * * *").expect("valid bare wildcard");
+        assert!(bare_wild.dom_wildcard);
+        assert!(bare_wild.dow_wildcard);
+    }
+
+    #[test]
+    fn heals_backward_clock_skew_on_next_run_at_and_clamps_backoff_until_to_60m() {
+        let bot = make_bot(BotSchedule {
+            schedule: BotScheduleKind::Cron {
+                expr: "0 * * * *".to_owned(),
+            },
+            active_hours: None,
+            timezone: "utc".to_owned(),
+            catch_up_missed: true,
+        });
+
+        let real_now = utc(2026, 12, 20, 10, 15, 0);
+        // Simulate persisted runtime written when clock was +5 days ahead
+        let skewed_rt = BotRuntimeState {
+            next_run_at: Some(utc(2026, 12, 25, 11, 0, 0)),
+            backoff_until: Some(utc(2026, 12, 25, 10, 30, 0)),
+            ..BotRuntimeState::default()
+        };
+
+        // `due_at > expected` heals immediately via AdvanceOnly to `2026-12-20T11:00:00Z`
+        assert_eq!(
+            plan_due_action(&bot, &skewed_rt, real_now),
+            DueAction::AdvanceOnly {
+                next_run_at: Some(utc(2026, 12, 20, 11, 0, 0)),
+            }
+        );
+
+        // Clamped backoff never exceeds `real_now + 60m`
+        let clamped = clamp_backoff_until(skewed_rt.backoff_until, real_now);
+        assert_eq!(clamped, Some(utc(2026, 12, 20, 11, 15, 0)));
+
+        // Once 60m elapses (at 11:15:00Z, NOT 5 days later!), the bot is no longer held by skewed backoff
+        let due_rt = BotRuntimeState {
+            next_run_at: Some(utc(2026, 12, 20, 11, 0, 0)),
+            backoff_until: skewed_rt.backoff_until,
+            ..BotRuntimeState::default()
+        };
+        let after_60m = utc(2026, 12, 20, 11, 15, 0);
+        assert_eq!(
+            plan_due_action(&bot, &due_rt, after_60m),
+            DueAction::Dispatch {
+                trigger: BotRunTrigger::CatchUp,
+                next_run_at: Some(utc(2026, 12, 20, 12, 0, 0)),
             }
         );
     }
