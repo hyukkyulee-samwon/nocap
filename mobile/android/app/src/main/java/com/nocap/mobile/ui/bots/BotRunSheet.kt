@@ -211,13 +211,15 @@ private fun GateSimulatorContent(
                     Text(if (loadingDryRun) strings.actionSimulating else strings.simulateGateNow, maxLines = 1)
                 }
 
+                val canTriggerBot = permissions.canTriggerRun(bot)
+                val scopeLocked = !permissions.allowWrite || (bot.isWorktreeWrite && !permissions.allowApprovals)
                 InstrumentKey(
                     onClick = onTriggerRun,
-                    enabled = permissions.canTriggerRun && !triggeringRun && bot.statusKind != BotStatusKind.Running,
-                    primary = permissions.canTriggerRun,
+                    enabled = canTriggerBot && !triggeringRun && bot.statusKind != BotStatusKind.Running,
+                    primary = canTriggerBot,
                     modifier = Modifier.weight(1f),
                 ) {
-                    if (!permissions.allowWrite) {
+                    if (scopeLocked) {
                         Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(13.dp))
                         Spacer(Modifier.width(5.dp))
                     }

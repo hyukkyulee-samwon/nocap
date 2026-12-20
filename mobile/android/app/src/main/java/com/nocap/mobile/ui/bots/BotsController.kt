@@ -10,10 +10,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -96,6 +98,7 @@ data class BotsUiState(
 }
 
 internal const val MAX_CACHED_RUN_BOTS = 8
+internal const val ACTIVE_RUN_POLL_INTERVAL_MS = 5_000L
 
 internal fun putBoundedRunsCache(
     current: Map<String, List<RemoteBotRunSummary>>,
@@ -128,6 +131,7 @@ class BotsController(
     private val scope: CoroutineScope,
     private val transport: BotsTransport = NativeBotsTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val activePollIntervalMs: Long = ACTIVE_RUN_POLL_INTERVAL_MS,
 ) {
     private val mutableUi = MutableStateFlow(BotsUiState())
     val ui: StateFlow<BotsUiState> = mutableUi.asStateFlow()
@@ -139,6 +143,46 @@ class BotsController(
     private var generation: Long = 0L
     private var lastFetchedAtMs: Long = 0L
     private var fetchJob: Job? = null
+    private var tabActive: Boolean = false
+    private var activePollJob: Job? = null
+
+    fun setTabActive(active: Boolean) {
+        if (tabActive == active) return
+        tabActive = active
+        syncActiveRunPolling()
+    }
+
+    private fun syncActiveRunPolling() {
+        val shouldPoll = tabActive &&
+            permissions.canFetchBots &&
+            credentials != null &&
+            mutableUi.value.activeRunCount > 0 &&
+            activePollIntervalMs > 0L
+        if (!shouldPoll) {
+            activePollJob?.cancel()
+            activePollJob = null
+            return
+        }
+        if (activePollJob?.isActive == true) return
+        val gen = generation
+        activePollJob = scope.launch {
+            while (isActive && gen == generation && tabActive && permissions.canFetchBots &&
+                credentials != null && mutableUi.value.activeRunCount > 0
+            ) {
+                delay(activePollIntervalMs)
+                if (!isActive || gen != generation || !tabActive || !permissions.canFetchBots ||
+                    credentials == null || mutableUi.value.activeRunCount <= 0
+                ) {
+                    break
+                }
+                refresh(force = false)
+                val openSheetBotId = mutableUi.value.selectedSheetBotId
+                if (openSheetBotId != null && mutableUi.value.selectedSheetTab == BotSheetTab.Runs) {
+                    loadBotRuns(openSheetBotId)
+                }
+            }
+        }
+    }
 
     fun syncEnvironment(newPermissions: BotPermissions, newCredentials: BotsCredentials?) {
         val prevCreds = credentials
@@ -149,9 +193,12 @@ class BotsController(
         if (pairingChanged) {
             generation++
             fetchJob?.cancel()
+            activePollJob?.cancel()
+            activePollJob = null
             lastFetchedAtMs = 0L
             mutableUi.value = BotsUiState()
         }
+        syncActiveRunPolling()
     }
 
     fun selectSubTab(tab: BotsSubTab) {
@@ -260,6 +307,7 @@ class BotsController(
                     )
                 }
             }
+            syncActiveRunPolling()
         }
         return true
     }
@@ -339,12 +387,15 @@ class BotsController(
 
     /**
      * Triggers an immediate bot run (`POST /api/remote/bots/{id}/run`).
-     * Strictly gated by `permissions.canTriggerRun` (`online && allowWrite`).
+     * Strictly gated by `permissions.canTriggerRun(bot)` (`online && allowWrite && (!bot.isWorktreeWrite || allowApprovals)`).
      */
     fun triggerRun(botId: String, startedNotice: String? = null): Boolean {
-        if (!permissions.canTriggerRun) {
-            if (permissions.online && !permissions.allowWrite) {
-                mutableUi.update { it.copy(error = "write access required") }
+        val knownBot = mutableUi.value.bots.firstOrNull { it.id == botId }
+        val allowed = if (knownBot != null) permissions.canTriggerRun(knownBot) else permissions.canTriggerRun
+        if (!allowed) {
+            if (permissions.online) {
+                val err = if (!permissions.allowWrite) "write access required" else "approval access required"
+                mutableUi.update { it.copy(error = err) }
             }
             return false
         }
@@ -381,6 +432,7 @@ class BotsController(
                         error = null,
                     )
                 }
+                syncActiveRunPolling()
                 refresh(force = true)
             } else {
                 val reason = reply.denyReason ?: reply.error ?: "blocked_by_gate"
@@ -398,12 +450,15 @@ class BotsController(
 
     /**
      * Enables or pauses a bot (`POST /api/remote/bots/{id}/toggle`).
-     * Strictly gated by `permissions.canToggleBot` (`online && allowWrite`).
+     * Strictly gated by `permissions.canToggleBot(bot)` (`online && allowWrite && (!bot.isWorktreeWrite || allowApprovals)`).
      */
     fun toggleBot(botId: String, enabled: Boolean, toggledNotice: String? = null): Boolean {
-        if (!permissions.canToggleBot) {
-            if (permissions.online && !permissions.allowWrite) {
-                mutableUi.update { it.copy(error = "write access required") }
+        val knownBot = mutableUi.value.bots.firstOrNull { it.id == botId }
+        val allowed = if (knownBot != null) permissions.canToggleBot(knownBot) else permissions.canToggleBot
+        if (!allowed) {
+            if (permissions.online) {
+                val err = if (!permissions.allowWrite) "write access required" else "approval access required"
+                mutableUi.update { it.copy(error = err) }
             }
             return false
         }

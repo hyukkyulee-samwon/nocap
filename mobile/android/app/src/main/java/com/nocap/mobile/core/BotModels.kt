@@ -24,7 +24,7 @@ object BotPathRules {
 enum class BotScopeMode {
     /** `!allowWrite && !allowApprovals` — read-only inspection & dry-run simulation only. */
     ViewOnly,
-    /** `allowWrite && !allowApprovals` — can trigger/toggle bots; cannot resolve Needs You items. */
+    /** `allowWrite && !allowApprovals` — can trigger/toggle ReadOnly bots; cannot run/enable WorktreeWrite bots or resolve Needs You items. */
     WriteOnly,
     /** `!allowWrite && allowApprovals` — can resolve Needs You items; cannot trigger/toggle bots. */
     ApprovalsOnly,
@@ -37,8 +37,9 @@ enum class BotScopeMode {
  *
  * - `View only` (`!allowWrite && !allowApprovals`): `canTriggerRun == false`, `canToggleBot == false`,
  *   `canRespondNeedsYou == false`; read-only list, run logs, and dry-run simulation remain available when `online`.
- * - `Write` (`allowWrite`): enables `canTriggerRun` and `canToggleBot` when `online`.
- * - `Approvals` (`allowApprovals`): enables `canRespondNeedsYou` when `online`.
+ * - `Write` (`allowWrite`): enables `canTriggerRun(bot)` and `canToggleBot(bot)` on `ReadOnly` bots when `online`;
+ *   `WorktreeWrite` bots additionally require `allowApprovals`.
+ * - `Approvals` (`allowApprovals`): enables `canRespondNeedsYou` (and unlocks `WorktreeWrite` bots when paired with `allowWrite`) when `online`.
  */
 data class BotPermissions(
     val online: Boolean,
@@ -60,6 +61,12 @@ data class BotPermissions(
     val canTriggerRun: Boolean get() = online && allowWrite
     val canToggleBot: Boolean get() = online && allowWrite
     val canRespondNeedsYou: Boolean get() = online && allowApprovals
+
+    fun canTriggerRun(bot: RemoteBotSummary): Boolean =
+        canTriggerRun && (!bot.isWorktreeWrite || allowApprovals)
+
+    fun canToggleBot(bot: RemoteBotSummary): Boolean =
+        canToggleBot && (!bot.isWorktreeWrite || allowApprovals)
 }
 
 enum class BotStatusKind {

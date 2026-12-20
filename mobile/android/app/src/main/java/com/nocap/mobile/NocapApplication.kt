@@ -25,6 +25,30 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal val VAULT_DELAYED_RETRY_BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
+
+internal enum class VaultRestoreDisposition {
+    Connect,
+    StopNoPairing,
+    StopUnavailableAfterRetries,
+    Ignored,
+}
+
+internal fun resolveVaultRestoreDisposition(
+    hasActiveDevice: Boolean,
+    manualDisconnect: Boolean,
+    loaded: PairingRecord?,
+    unavailable: Boolean,
+): VaultRestoreDisposition {
+    if (hasActiveDevice || manualDisconnect) return VaultRestoreDisposition.Ignored
+    if (loaded != null) return VaultRestoreDisposition.Connect
+    return if (unavailable) {
+        VaultRestoreDisposition.StopUnavailableAfterRetries
+    } else {
+        VaultRestoreDisposition.StopNoPairing
+    }
+}
+
 /**
  * Process-scoped native connection owner so an active foreground notification service
  * continues receiving real-time completion, approval, and quota-reset events even if
@@ -54,6 +78,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private var nativeSignals = true
     private var networkSignal: Job? = null
     private var restoring: Job? = null
+    private var vaultUnavailable: Boolean = false
     private var submittedEndpoints = emptySet<String>()
     private var activeForegroundThreadKey: String? = null
 
@@ -138,6 +163,9 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     }
 
     fun connect(record: PairingRecord) {
+        restoring?.cancel()
+        restoring = null
+        vaultUnavailable = false
         val target = ensureHandle()
         check(target != 0L)
         val alreadySameAndLive = !manualDisconnect && device == record &&
@@ -161,6 +189,9 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
 
     fun disconnect() {
         manualDisconnect = true
+        restoring?.cancel()
+        restoring = null
+        vaultUnavailable = false
         if (handle != 0L) NativeCore.nativeDisconnect(handle)
         NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
     }
@@ -168,6 +199,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     fun retireHandle() {
         restoring?.cancel()
         restoring = null
+        vaultUnavailable = false
         submittedEndpoints = emptySet()
         networkSignal?.cancel()
         networkSignal = null
@@ -201,7 +233,13 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     }
 
     fun onNetworkChanged() {
-        val paired = device ?: return
+        val paired = device
+        if (paired == null) {
+            if (!manualDisconnect && vaultUnavailable) {
+                ensureConnectedFromVaultIfNeeded()
+            }
+            return
+        }
         if (networkSignal?.isActive == true || recovery(paired) == NetworkRecovery.Ignore) return
         networkSignal = scope.launch {
             delay(250)
@@ -233,9 +271,45 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                     if (attempt < 2) delay(1_500L * (attempt + 1))
                 }
             }
-            if (device == null && !manualDisconnect) {
-                if (loaded != null) connect(loaded)
-                else if (!unavailable) NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+            if (unavailable && device == null && !manualDisconnect) {
+                vaultUnavailable = true
+                // Transition ongoing notification out of "connecting" while running bounded delayed retries.
+                NocapConnectionService.updateOngoingNotification(app, "disconnected")
+                for (backoffMs in VAULT_DELAYED_RETRY_BACKOFF_MS) {
+                    delay(backoffMs)
+                    if (device != null || manualDisconnect) break
+                    try {
+                        loaded = vault.loadWithRetry()
+                        unavailable = false
+                        break
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        unavailable = true
+                    }
+                }
+            }
+            when (resolveVaultRestoreDisposition(
+                hasActiveDevice = device != null,
+                manualDisconnect = manualDisconnect,
+                loaded = loaded,
+                unavailable = unavailable,
+            )) {
+                VaultRestoreDisposition.Connect -> {
+                    vaultUnavailable = false
+                    connect(loaded!!)
+                }
+                VaultRestoreDisposition.StopNoPairing -> {
+                    vaultUnavailable = false
+                    NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+                }
+                VaultRestoreDisposition.StopUnavailableAfterRetries -> {
+                    vaultUnavailable = true
+                    publish(mutableState.value.copy(connection = ConnectionStatus(status = "disconnected")))
+                    NocapConnectionService.updateOngoingNotification(app, "disconnected")
+                    NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+                }
+                VaultRestoreDisposition.Ignored -> Unit
             }
         }
     }
