@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package com.nocap.mobile.ui
 
 import androidx.annotation.StringRes
@@ -196,25 +198,37 @@ internal fun InterruptedRecoveryCard(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    HardwareLed(color = tokens.signalOrange, lit = true, size = 8.dp)
-                    InstrumentLabel(
-                        text = stringResource(R.string.recovery_card_label),
-                        color = tokens.ink,
-                    )
-                    Pill(
-                        text = stringResource(RecoveryRules.reasonLabelRes(state.effectiveReason)),
-                        color = amber(),
-                    )
-                    if (context?.canResumeNative == true) {
+                    FlowRow(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            HardwareLed(color = tokens.signalOrange, lit = true, size = 8.dp)
+                            InstrumentLabel(
+                                text = stringResource(R.string.recovery_card_label),
+                                color = tokens.ink,
+                            )
+                        }
                         Pill(
-                            text = stringResource(R.string.recovery_same_session_badge),
-                            color = skin.accentInk,
+                            text = stringResource(RecoveryRules.reasonLabelRes(state.effectiveReason)),
+                            color = amber(),
                         )
+                        if (context?.canResumeNative == true) {
+                            Pill(
+                                text = stringResource(R.string.recovery_same_session_badge),
+                                color = skin.accentInk,
+                            )
+                        }
                     }
-                    Spacer(Modifier.weight(1f))
                     IconButton(
                         onClick = onRefresh,
                         enabled = canRefresh,

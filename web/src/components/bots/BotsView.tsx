@@ -179,17 +179,26 @@ export function BotsView({
     [],
   );
 
+  const botDisplayLabel = useCallback(
+    (bot: BotView, fallbackIdx = 0) => {
+      const found = bots.findIndex(b => b.spec.id === bot.spec.id);
+      return maskBotName(bot.spec.name, found >= 0 ? found : fallbackIdx, privacy);
+    },
+    [bots, privacy],
+  );
+
   const handleDryRun = useCallback(
     async (bot: BotView) => {
       const id = bot.spec.id;
+      const label = botDisplayLabel(bot);
       setBotBusy(id, 'dry_run');
       try {
         const res = await botsApi.dryRunBot(id);
         setDryRunMap(prev => ({ ...prev, [id]: res }));
         onToast(
           res.admitted
-            ? `${bot.spec.name}: ${txt.simAdmitted}`
-            : `${bot.spec.name}: ${gateDenyLabel(res.deny_reason, lang) || txt.simDenied}`,
+            ? `${label}: ${txt.simAdmitted}`
+            : `${label}: ${gateDenyLabel(res.deny_reason, lang) || txt.simDenied}`,
         );
       } catch (e) {
         onToast(safeErr(e, t('드라이런 평가에 실패했습니다.', 'Dry-run evaluation failed.')));
@@ -197,13 +206,14 @@ export function BotsView({
         setBotBusy(id, null);
       }
     },
-    [lang, onToast, safeErr, setBotBusy, t, txt.simAdmitted, txt.simDenied],
+    [botDisplayLabel, lang, onToast, safeErr, setBotBusy, t, txt.simAdmitted, txt.simDenied],
   );
 
   const handleRunNow = useCallback(
     async (bot: BotView) => {
       if (presentationMode) return;
       const id = bot.spec.id;
+      const label = botDisplayLabel(bot);
       setBotBusy(id, 'run');
       try {
         const res = await botsApi.runBot(id, { bypass_schedule: true, bypass_gate: false });
@@ -215,12 +225,12 @@ export function BotsView({
           }));
         }
         if (res.ok) {
-          onToast(t(`"${bot.spec.name}" 실행을 시작했습니다.`, `Started "${bot.spec.name}".`));
+          onToast(t(`"${label}" 실행을 시작했습니다.`, `Started "${label}".`));
         } else {
           const reason = res.gate?.deny_reason
             ? gateDenyLabel(res.gate.deny_reason, lang)
             : res.message ?? txt.simDenied;
-          onToast(`${bot.spec.name}: ${reason}`);
+          onToast(`${label}: ${reason}`);
         }
         await loadFleet(true);
       } catch (e) {
@@ -229,13 +239,14 @@ export function BotsView({
         setBotBusy(id, null);
       }
     },
-    [lang, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t, txt.simDenied],
+    [botDisplayLabel, lang, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t, txt.simDenied],
   );
 
   const handleToggleEnabled = useCallback(
     async (bot: BotView) => {
       if (presentationMode) return;
       const id = bot.spec.id;
+      const label = botDisplayLabel(bot);
       const nextEnabled = !bot.spec.enabled;
       setBotBusy(id, 'toggle');
       try {
@@ -243,8 +254,8 @@ export function BotsView({
         setBots(prev => prev.map(b => (b.spec.id === id ? updated : b)));
         onToast(
           nextEnabled
-            ? t(`"${bot.spec.name}" 스케줄을 활성화했습니다.`, `Enabled "${bot.spec.name}".`)
-            : t(`"${bot.spec.name}" 스케줄을 일시정지했습니다.`, `Paused "${bot.spec.name}".`),
+            ? t(`"${label}" 스케줄을 활성화했습니다.`, `Enabled "${label}".`)
+            : t(`"${label}" 스케줄을 일시정지했습니다.`, `Paused "${label}".`),
         );
         void loadFleet(true);
       } catch (e) {
@@ -253,33 +264,35 @@ export function BotsView({
         setBotBusy(id, null);
       }
     },
-    [loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
+    [botDisplayLabel, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
   );
 
   const handleSaveCreate = useCallback(
     async (req: CreateBotRequest) => {
       const created = await botsApi.createBot(req);
       setBots(prev => [created, ...prev]);
-      onToast(t(`"${created.spec.name}" 봇을 생성했습니다.`, `Created bot "${created.spec.name}".`));
+      const label = maskBotName(created.spec.name, 0, privacy);
+      onToast(t(`"${label}" 봇을 생성했습니다.`, `Created bot "${label}".`));
       void loadFleet(true);
     },
-    [loadFleet, onToast, t],
+    [loadFleet, onToast, privacy, t],
   );
 
   const handleSaveUpdate = useCallback(
     async (id: string, req: UpdateBotRequest) => {
       const updated = await botsApi.updateBot(id, req);
       setBots(prev => prev.map(b => (b.spec.id === id ? updated : b)));
-      onToast(t(`"${updated.spec.name}" 설정을 저장했습니다.`, `Saved "${updated.spec.name}".`));
+      const label = botDisplayLabel(updated);
+      onToast(t(`"${label}" 설정을 저장했습니다.`, `Saved "${label}".`));
       void loadFleet(true);
     },
-    [loadFleet, onToast, t],
+    [botDisplayLabel, loadFleet, onToast, t],
   );
 
   const handleConfirmDelete = useCallback(async () => {
     if (!deleteTarget || presentationMode) return;
     const id = deleteTarget.bot.spec.id;
-    const name = deleteTarget.bot.spec.name;
+    const name = maskBotName(deleteTarget.bot.spec.name, deleteTarget.index, privacy);
     setDeleteBusy(true);
     setBotBusy(id, 'delete');
     try {
@@ -294,7 +307,7 @@ export function BotsView({
       setDeleteBusy(false);
       setBotBusy(id, null);
     }
-  }, [deleteTarget, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t]);
+  }, [deleteTarget, loadFleet, onToast, presentationMode, privacy, safeErr, setBotBusy, t]);
 
   useEscape(Boolean(deleteTarget), () => setDeleteTarget(null), () => deleteBusy);
 
@@ -676,7 +689,7 @@ export function BotsView({
           </h3>
           <p className="mt-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
             <strong className="text-[var(--ink)]">
-              {maskBotName(deleteTarget.bot.spec.name, deleteTarget.index, presentationMode)}
+              {maskBotName(deleteTarget.bot.spec.name, deleteTarget.index, privacy)}
             </strong>{' '}
             — {txt.confirmDeleteBody}
           </p>

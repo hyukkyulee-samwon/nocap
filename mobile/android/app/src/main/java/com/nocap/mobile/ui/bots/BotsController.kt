@@ -95,6 +95,35 @@ data class BotsUiState(
         get() = selectedSheetBotId?.let { id -> bots.firstOrNull { it.id == id } }
 }
 
+internal const val MAX_CACHED_RUN_BOTS = 8
+
+internal fun putBoundedRunsCache(
+    current: Map<String, List<RemoteBotRunSummary>>,
+    botId: String,
+    runs: List<RemoteBotRunSummary>,
+    maxBots: Int = MAX_CACHED_RUN_BOTS,
+): Map<String, List<RemoteBotRunSummary>> {
+    val limit = maxBots.coerceAtLeast(1)
+    val next = LinkedHashMap<String, List<RemoteBotRunSummary>>(minOf(current.size + 1, limit + 1))
+    for ((k, v) in current) {
+        if (k != botId) next[k] = v
+    }
+    next[botId] = runs
+    while (next.size > limit) {
+        val eldest = next.keys.firstOrNull() ?: break
+        next.remove(eldest)
+    }
+    return next
+}
+
+internal fun touchBoundedRunsCache(
+    current: Map<String, List<RemoteBotRunSummary>>,
+    botId: String,
+): Map<String, List<RemoteBotRunSummary>> {
+    val existing = current[botId] ?: return current
+    return putBoundedRunsCache(current, botId, existing)
+}
+
 class BotsController(
     private val scope: CoroutineScope,
     private val transport: BotsTransport = NativeBotsTransport,
@@ -151,7 +180,14 @@ class BotsController(
     }
 
     fun openBotSheet(botId: String, tab: BotSheetTab = BotSheetTab.Gate) {
-        mutableUi.update { it.copy(selectedSheetBotId = botId, selectedSheetTab = tab, error = null) }
+        mutableUi.update {
+            it.copy(
+                selectedSheetBotId = botId,
+                selectedSheetTab = tab,
+                runsByBotId = if (tab == BotSheetTab.Runs) touchBoundedRunsCache(it.runsByBotId, botId) else it.runsByBotId,
+                error = null,
+            )
+        }
         if (permissions.online) {
             when (tab) {
                 BotSheetTab.Gate -> if (botId !in mutableUi.value.dryRunsByBotId) dryRunBot(botId, openSheet = false)
@@ -162,7 +198,12 @@ class BotsController(
 
     fun switchSheetTab(tab: BotSheetTab) {
         val botId = mutableUi.value.selectedSheetBotId ?: return
-        mutableUi.update { it.copy(selectedSheetTab = tab) }
+        mutableUi.update {
+            it.copy(
+                selectedSheetTab = tab,
+                runsByBotId = if (tab == BotSheetTab.Runs) touchBoundedRunsCache(it.runsByBotId, botId) else it.runsByBotId,
+            )
+        }
         if (permissions.online) {
             when (tab) {
                 BotSheetTab.Gate -> if (botId !in mutableUi.value.dryRunsByBotId) dryRunBot(botId, openSheet = false)
@@ -242,7 +283,7 @@ class BotsController(
                 mutableUi.update {
                     it.copy(
                         loadingRunsBotIds = it.loadingRunsBotIds - botId,
-                        runsByBotId = it.runsByBotId + (botId to cleanRuns),
+                        runsByBotId = putBoundedRunsCache(it.runsByBotId, botId, cleanRuns),
                     )
                 }
             } else {

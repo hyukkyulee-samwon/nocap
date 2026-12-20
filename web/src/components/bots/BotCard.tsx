@@ -203,15 +203,15 @@ export const BotCard = memo(function BotCard({
   return (
     <article
       data-active={bot.status === 'running' ? 'true' : undefined}
-      className="bento-card flex flex-col justify-between gap-3 p-4"
+      className="bento-card flex min-w-0 flex-col justify-between gap-3 p-4"
     >
-      <div className="space-y-3">
+      <div className="min-w-0 space-y-3">
         {/* Top Hardware Header */}
         <div className="flex items-start justify-between gap-2.5">
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <HardwareLed tone={statusLedTone(bot.status)} size="sm" />
-              <h3 className="truncate text-[13.5px] font-bold tracking-tight text-[var(--ink)]">
+              <h3 className="min-w-0 max-w-full truncate text-[13.5px] font-bold tracking-tight text-[var(--ink)]">
                 {displayName}
               </h3>
               <ToneChip tone={statusChipTone(bot.status)}>
@@ -228,8 +228,8 @@ export const BotCard = memo(function BotCard({
                 </button>
               )}
             </div>
-            {spec.description && !presentationMode && (
-              <p className="line-clamp-2 text-xs text-[var(--ink-secondary)]">{spec.description}</p>
+            {spec.description && !privacy && (
+              <p className="line-clamp-2 break-words wrap-anywhere text-xs text-[var(--ink-secondary)]">{spec.description}</p>
             )}
           </div>
 
@@ -247,36 +247,36 @@ export const BotCard = memo(function BotCard({
               <ToneChip tone="info">{txt.labelAutoProvider}</ToneChip>
             )}
             <ToneChip tone={spec.permission_mode === 'worktree_write' ? 'warn' : 'ok'}>
-              {botPermissionLabel(spec.permission_mode)}
+              {botPermissionLabel(spec.permission_mode, lang)}
             </ToneChip>
           </div>
         </div>
 
         {/* Schedule & Workspace Metadata */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--ink-secondary)]">
-          <span className="inline-flex items-center gap-1 font-mono-num">
-            <Clock className="h-3 w-3 text-[var(--ink-muted)]" aria-hidden />
-            <span>{scheduleSummary}</span>
+          <span className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono-num">
+            <Clock className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" aria-hidden />
+            <span className="break-all">{scheduleSummary}</span>
           </span>
-          <span className="inline-flex min-w-0 items-center gap-1 font-mono-num text-[var(--ink-muted)]">
+          <span className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono-num text-[var(--ink-muted)]">
             <FolderGit2 className="h-3 w-3 shrink-0" aria-hidden />
-            <span className="truncate">{displayCwd}</span>
+            <span className="min-w-0 truncate">{displayCwd}</span>
           </span>
         </div>
 
         {/* Quota Gate Fuel Reserve Meter Well */}
         <div className="te-well space-y-2 p-2.5">
           <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-num text-[11px]">
-            <div className="flex items-center gap-1.5">
-              <Gauge className="h-3 w-3 text-[var(--ink-muted)]" aria-hidden />
-              <span className="te-label">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <Gauge className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" aria-hidden />
+              <span className="te-label shrink-0">
                 {t('쿼터 게이트 여유', 'QUOTA GATE RESERVE')}
               </span>
               {meterState.accountLabel && (
-                <span className="truncate text-[var(--ink-secondary)]">· {meterState.accountLabel}</span>
+                <span className="min-w-0 truncate text-[var(--ink-secondary)]">· {meterState.accountLabel}</span>
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               <span className="text-[var(--ink-muted)]">
                 {txt.simColFloor} {Math.round(meterState.floorPct)}% · +{Math.round(spec.gate.min_surplus_pct)}%
               </span>
@@ -369,7 +369,7 @@ export const BotCard = memo(function BotCard({
                   {dryRunResult.admitted ? txt.simAdmitted : txt.simDenied}
                 </span>
                 {dryRunResult.admitted && dryRunResult.selected_provider && (
-                  <span>
+                  <span className="min-w-0 max-w-full truncate">
                     {providerMeta(dryRunResult.selected_provider).name}
                     {meterState.accountLabel ? ` · ${meterState.accountLabel}` : ''}
                     {meterState.surplusPct != null ? ` (+${Math.round(meterState.surplusPct)}%)` : ''}

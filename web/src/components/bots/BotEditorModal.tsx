@@ -38,6 +38,7 @@ import {
   defaultBotSchedule,
   defaultQuotaGatePolicy,
   formatAgeSecs,
+  maskBotPath,
   type BotPermissionMode,
   type BotScheduleKind,
   type BotTemplate,
@@ -116,6 +117,7 @@ export function BotEditorModal({
   const [accountId, setAccountId] = useState('');
   const [model, setModel] = useState('');
   const [cwd, setCwd] = useState('');
+  const [cwdFocused, setCwdFocused] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [permissionMode, setPermissionMode] = useState<BotPermissionMode>('read_only');
 
@@ -158,6 +160,7 @@ export function BotEditorModal({
     if (!open || !seed) return;
     setFormError(null);
     setSimError(null);
+    setCwdFocused(false);
 
     if (seed.mode === 'edit' && seed.bot) {
       const s = seed.bot.spec;
@@ -504,8 +507,12 @@ export function BotEditorModal({
 
             <Field label={txt.fieldCwd}>
               <Input
-                value={cwd}
-                onChange={setCwd}
+                value={privacy && !cwdFocused && cwd.trim().length > 0 ? maskBotPath(cwd, true, presentationMode) : cwd}
+                onChange={v => {
+                  if (!privacy || cwdFocused) setCwd(v);
+                }}
+                onFocus={() => setCwdFocused(true)}
+                onBlur={() => setCwdFocused(false)}
                 placeholder="/path/to/repository"
                 className={`${INPUT_CLS} font-mono-num`}
                 required
@@ -947,10 +954,10 @@ export function BotEditorModal({
                                 </div>
                                 <ToneChip tone={cand.admitted ? 'ok' : 'warn'}>
                                   {cand.admitted
-                                    ? 'PASS'
+                                    ? txt.simCandidatePass
                                     : cand.deny_reason
                                       ? gateDenyLabel(cand.deny_reason, lang)
-                                      : 'DENY'}
+                                      : txt.simCandidateDeny}
                                 </ToneChip>
                               </div>
 
@@ -962,7 +969,7 @@ export function BotEditorModal({
                                 height="sm"
                               />
 
-                              <div className="grid grid-cols-5 gap-1 pt-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)]">
+                              <div className="grid grid-cols-3 gap-1 pt-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)] sm:grid-cols-5">
                                 <div>
                                   <span className="text-[var(--ink-muted)]">{txt.simColRem} </span>
                                   <strong className="text-[var(--ink)]">
@@ -995,11 +1002,22 @@ export function BotEditorModal({
                                 </div>
                               </div>
 
-                              {cand.detail && !privacy && (
-                                <div className="truncate font-mono-num text-[10px] text-[var(--ink-muted)]" title={cand.detail}>
-                                  {cand.detail}
-                                </div>
-                              )}
+                              {!privacy && (() => {
+                                const detailText = ko
+                                  ? cand.admitted
+                                    ? cand.surplus_pct != null
+                                      ? `통과: 보호+마진 대비 잉여 +${Math.round(cand.surplus_pct)}%`
+                                      : null
+                                    : cand.deny_reason
+                                      ? gateDenyDetail(cand.deny_reason, lang)
+                                      : null
+                                  : cand.detail || null;
+                                return detailText ? (
+                                  <div className="truncate font-mono-num text-[10px] text-[var(--ink-muted)]" title={detailText}>
+                                    {detailText}
+                                  </div>
+                                ) : null;
+                              })()}
                             </div>
                           );
                         })}

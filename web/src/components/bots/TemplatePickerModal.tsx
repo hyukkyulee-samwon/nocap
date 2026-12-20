@@ -88,7 +88,7 @@ export function TemplatePickerModal({
                   </span>
                   <h3 className="text-[13px] font-bold text-[var(--ink)]">{name}</h3>
                   <ToneChip tone={tpl.default_permission === 'worktree_write' ? 'warn' : 'ok'}>
-                    {botPermissionLabel(tpl.default_permission)}
+                    {botPermissionLabel(tpl.default_permission, lang)}
                   </ToneChip>
                 </div>
 

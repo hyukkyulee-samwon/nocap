@@ -14,6 +14,8 @@ const BOTS_GET_TIMEOUT: Duration = Duration::from_secs(20);
 const BOTS_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_RUNS_LIMIT: i32 = 1;
 const MAX_RUNS_LIMIT: i32 = 50;
+const MAX_MOBILE_RUN_TEXT_BYTES: usize = 32 * 1024;
+const MAX_REMOTE_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 static BOTS_RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static BOTS_HTTP: Mutex<Option<Arc<reqwest::Client>>> = Mutex::new(None);
@@ -437,6 +439,35 @@ fn normalize_bot_summary(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+fn cap_mobile_text_field(map: &mut Map<String, Value>, key: &str, max_bytes: usize) {
+    let Some(raw) = map.get(key).and_then(Value::as_str) else {
+        return;
+    };
+    if raw.len() <= max_bytes {
+        return;
+    }
+    const SUFFIX: &str = "\n… [truncated]";
+    let capped = if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes.min(raw.len());
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw[..end].to_owned()
+    } else {
+        let budget = max_bytes - SUFFIX.len();
+        let mut end = budget.min(raw.len());
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut s = String::with_capacity(end + SUFFIX.len());
+        s.push_str(&raw[..end]);
+        s.push_str(SUFFIX);
+        s
+    };
+    debug_assert!(capped.len() <= max_bytes);
+    map.insert(key.to_owned(), Value::String(capped));
+}
+
 fn normalize_run_summary(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj.get("id").and_then(Value::as_str)?.trim();
@@ -457,6 +488,8 @@ fn normalize_run_summary(raw: &Value) -> Option<Value> {
     {
         out.entry("project".to_owned()).or_insert_with(|| json!(folder));
     }
+    cap_mobile_text_field(&mut out, "output_redacted", MAX_MOBILE_RUN_TEXT_BYTES);
+    cap_mobile_text_field(&mut out, "diff_redacted", MAX_MOBILE_RUN_TEXT_BYTES);
     Some(Value::Object(out))
 }
 
@@ -512,7 +545,31 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     if let Some(p) = project {
         out.insert("project".into(), json!(p));
     }
+    cap_mobile_text_field(&mut out, "diff_preview", MAX_MOBILE_RUN_TEXT_BYTES);
     Some(Value::Object(out))
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err("response_too_large".into());
+    }
+    let cap = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| classify_transport_err(&e))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("response_too_large".into());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn send_request_once(
@@ -565,7 +622,7 @@ async fn request_across_candidates(
         match resp_res {
             Ok(resp) => {
                 let status = resp.status();
-                let bytes = resp.bytes().await.map_err(|e| classify_transport_err(&e))?.to_vec();
+                let bytes = read_bounded_response_bytes(resp, MAX_REMOTE_HTTP_BODY_BYTES).await?;
                 return Ok((base.clone(), status, bytes));
             }
             Err(err) => {
@@ -1348,5 +1405,28 @@ mod tests {
         let bad_ep: Value =
             serde_json::from_str(&fetch_remote_bots("http://192.168.1.50:4747", "ncp_a.b")).unwrap();
         assert_eq!(bad_ep["ok"], false);
+    }
+
+    #[test]
+    fn normalize_run_summary_caps_output_and_diff_at_32_kib_utf8_safely() {
+        let huge_output = "한글출력🚀".repeat(10_000); // > 130 KiB multi-byte UTF-8
+        let huge_diff = "+added line with 한글\n".repeat(4_000); // > 80 KiB
+        assert!(huge_output.len() > MAX_MOBILE_RUN_TEXT_BYTES * 2);
+        assert!(huge_diff.len() > MAX_MOBILE_RUN_TEXT_BYTES * 2);
+
+        let raw = json!({
+            "id": "run-big",
+            "bot_id": "bot-1",
+            "started_at": "2026-12-20T00:00:00Z",
+            "output_redacted": huge_output,
+            "diff_redacted": huge_diff,
+        });
+        let normalized = normalize_run_summary(&raw).expect("valid run");
+        let out_str = normalized["output_redacted"].as_str().unwrap();
+        let diff_str = normalized["diff_redacted"].as_str().unwrap();
+        assert!(out_str.len() <= MAX_MOBILE_RUN_TEXT_BYTES, "output_redacted len {}", out_str.len());
+        assert!(diff_str.len() <= MAX_MOBILE_RUN_TEXT_BYTES, "diff_redacted len {}", diff_str.len());
+        assert!(out_str.ends_with("\n… [truncated]"));
+        assert!(diff_str.ends_with("\n… [truncated]"));
     }
 }

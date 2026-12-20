@@ -25,6 +25,7 @@ data class BotsStrings(
     val scopeWriteOnlyHint: String,
     val scopeApprovalsOnlyBadge: String,
     val scopeApprovalsOnlyHint: String,
+    val offlineBadge: String,
     val offlineBanner: String,
     val permReadOnly: String,
     val permWorktree: String,
@@ -54,6 +55,8 @@ data class BotsStrings(
     val simulateGateNow: String,
     val gateAdmittedBadge: String,
     val gateDeniedBadge: String,
+    val candidateDeniedBadge: String,
+    val privacyMaskedNotice: String,
     val selectedAccountLabel: String,
     val candidatePoolLabel: String,
     val surplusLabel: String,
@@ -102,6 +105,44 @@ data class BotsStrings(
     fun permissionLabel(permission: BotPermissionKind): String = when (permission) {
         BotPermissionKind.ReadOnly -> permReadOnly
         BotPermissionKind.WorktreeWrite -> permWorktree
+    }
+
+    fun truncatedLinesFooter(omittedLines: Int): String =
+        if (korean) "… (+${omittedLines}줄)" else "… (+$omittedLines lines)"
+
+    fun admittedCandidateDetail(surplusPct: Double?): String? {
+        if (!korean) return null
+        val s = surplusPct?.takeIf { it.isFinite() } ?: return null
+        val rounded = kotlin.math.round(s).toInt()
+        val prefix = if (rounded >= 0) "+" else ""
+        return "통과: 보호 하한 대비 잉여 $prefix$rounded%"
+    }
+
+    fun resolvedNeedsYouLabel(item: RemoteNeedsYouItem): String {
+        val raw = item.resolvedAction?.trim()?.takeIf { it.isNotEmpty() }
+        if (raw != null) {
+            val matched = item.suggestedActions.firstOrNull { it.id.equals(raw, ignoreCase = true) }
+            if (matched != null) {
+                val localized = matched.localizedLabel(korean).trim()
+                if (localized.isNotEmpty()) return localized
+            }
+            return when (raw.lowercase(Locale.ROOT)) {
+                "merge_worktree" -> if (korean) "워크트리 병합됨" else "MERGED"
+                "discard_worktree" -> if (korean) "워크트리 폐기됨" else "DISCARDED"
+                "acknowledge" -> if (korean) "확인 완료" else "ACKNOWLEDGED"
+                "dismiss", "dismissed" -> if (korean) "닫힘" else "DISMISSED"
+                "snooze_4h" -> if (korean) "4시간 보류" else "SNOOZED 4H"
+                "expired" -> if (korean) "만료됨" else "EXPIRED"
+                "resolved" -> if (korean) "처리됨" else "RESOLVED"
+                else -> raw.replace('_', ' ')
+            }
+        }
+        return when (item.statusKind) {
+            NeedsYouStatusKind.Resolved -> if (korean) "처리됨" else "RESOLVED"
+            NeedsYouStatusKind.Dismissed -> if (korean) "닫힘" else "DISMISSED"
+            NeedsYouStatusKind.Expired -> if (korean) "만료됨" else "EXPIRED"
+            NeedsYouStatusKind.Pending -> if (korean) "결정 대기" else "PENDING"
+        }
     }
 
     fun gateDenyExplanation(rawCode: String?): String {
@@ -199,6 +240,7 @@ object BotsI18n {
         scopeWriteOnlyHint = "Bot run & pause controls are active; Needs You approvals require Approvals scope on Mac.",
         scopeApprovalsOnlyBadge = "APPROVALS ONLY",
         scopeApprovalsOnlyHint = "Needs You responses are active; triggering or pausing bots requires Write scope on Mac.",
+        offlineBadge = "OFFLINE",
         offlineBanner = "Offline — waiting for Mac link before mutating bots.",
         permReadOnly = "READ-ONLY",
         permWorktree = "WORKTREE",
@@ -228,6 +270,8 @@ object BotsI18n {
         simulateGateNow = "SIMULATE GATE",
         gateAdmittedBadge = "ADMITTED",
         gateDeniedBadge = "BLOCKED BY GATE",
+        candidateDeniedBadge = "DENIED",
+        privacyMaskedNotice = "Hidden while privacy mode is on",
         selectedAccountLabel = "SELECTED ROUTE",
         candidatePoolLabel = "CANDIDATE ACCOUNTS",
         surplusLabel = "SURPLUS",
@@ -265,6 +309,7 @@ object BotsI18n {
         scopeWriteOnlyHint = "봇 즉시 실행 및 일시정지가 가능하며, 결정 대기(Needs You) 응답은 Mac에서 승인 권한 허용이 필요합니다.",
         scopeApprovalsOnlyBadge = "승인 전용",
         scopeApprovalsOnlyHint = "결정 대기(Needs You) 응답이 가능하며, 봇 실행 및 일시정지는 Mac에서 쓰기 권한 허용이 필요합니다.",
+        offlineBadge = "오프라인",
         offlineBanner = "오프라인 — Mac 연결이 복구되면 최신 상태와 제어가 활성화됩니다.",
         permReadOnly = "읽기 전용",
         permWorktree = "격리 워크트리",
@@ -294,6 +339,8 @@ object BotsI18n {
         simulateGateNow = "게이트 시뮬레이션",
         gateAdmittedBadge = "실행 허용",
         gateDeniedBadge = "게이트 차단",
+        candidateDeniedBadge = "차단",
+        privacyMaskedNotice = "프라이버시 모드가 켜져 있어 숨김 처리됨",
         selectedAccountLabel = "선택된 실행 계정",
         candidatePoolLabel = "후보 계정 평가",
         surplusLabel = "잉여분",
