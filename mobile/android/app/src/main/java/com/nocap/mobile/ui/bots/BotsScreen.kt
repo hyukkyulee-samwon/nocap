@@ -1,0 +1,943 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
+package com.nocap.mobile.ui.bots
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.*
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * Convenience entry point for `MainStudioScreen` (`home.tab == 3`).
+ */
+@Composable
+fun BotsScreen(
+    studio: NocapViewModel,
+    state: MobileUiState,
+    session: SessionUi,
+    privacy: Boolean = false,
+    controller: BotsController = rememberBotsController(studio, state, session),
+    listState: LazyListState = rememberLazyListState(),
+    modifier: Modifier = Modifier,
+) {
+    val online = state.connection.status == "connected"
+    val permissions = remember(online, session.effectiveAllowWrite(state), session.effectiveAllowApprovals(state)) {
+        BotPermissions(
+            online = online,
+            allowWrite = session.effectiveAllowWrite(state),
+            allowApprovals = session.effectiveAllowApprovals(state),
+        )
+    }
+    LaunchedEffect(controller, online) {
+        if (online) controller.onTabVisible()
+    }
+    BotsScreen(
+        controller = controller,
+        permissions = permissions,
+        privacy = privacy,
+        listState = listState,
+        modifier = modifier,
+    )
+}
+
+@Composable
+fun BotsScreen(
+    controller: BotsController,
+    permissions: BotPermissions,
+    privacy: Boolean = false,
+    listState: LazyListState = rememberLazyListState(),
+    modifier: Modifier = Modifier,
+) {
+    val ui by controller.ui.collectAsStateWithLifecycle()
+    val strings = rememberBotsStrings()
+    val tokens = LocalInstrumentTokens.current
+    val now = remember(ui.snapshot?.generatedAt, ui.refreshing, ui.loading) { Instant.now() }
+
+    Box(modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "bots_header") {
+                BotsTelemetryHeader(
+                    ui = ui,
+                    permissions = permissions,
+                    strings = strings,
+                    onRefresh = { controller.refresh(force = true) },
+                    onSelectSubTab = controller::selectSubTab,
+                )
+            }
+
+            if (!permissions.online || permissions.scopeMode != BotScopeMode.FullAccess) {
+                item(key = "bots_scope_strip") {
+                    BotsScopeLockBanner(permissions = permissions, strings = strings)
+                }
+            }
+
+            if (ui.error != null || ui.notice != null) {
+                item(key = "bots_feedback") {
+                    BotsFeedbackStrip(
+                        error = ui.error?.let(strings::errorMessage),
+                        notice = ui.notice,
+                        onDismiss = controller::dismissBanner,
+                    )
+                }
+            }
+
+            if (ui.loading && ui.snapshot == null) {
+                item(key = "bots_loading") {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                            color = tokens.signalOrange,
+                        )
+                    }
+                }
+            } else when (ui.subTab) {
+                BotsSubTab.Bots -> {
+                    if (ui.bots.isEmpty()) {
+                        item(key = "bots_empty") {
+                            BotsEmptyModule(
+                                title = strings.emptyBotsTitle,
+                                body = strings.emptyBotsBody,
+                            )
+                        }
+                    } else {
+                        items(ui.bots, key = { "bot:${it.id}" }) { bot ->
+                            BotInstrumentCard(
+                                bot = bot,
+                                dryRun = ui.dryRunsByBotId[bot.id],
+                                permissions = permissions,
+                                strings = strings,
+                                privacy = privacy,
+                                now = now,
+                                isTriggering = bot.id in ui.triggeringBotIds,
+                                isToggling = bot.id in ui.togglingBotIds,
+                                isDryRunning = bot.id in ui.dryRunningBotIds,
+                                onDryRun = { controller.dryRunBot(bot.id, openSheet = true) },
+                                onOpenRuns = { controller.openBotSheet(bot.id, BotSheetTab.Runs) },
+                                onTriggerRun = { controller.triggerRun(bot.id, strings.runTriggeredNotice) },
+                                onToggleEnabled = { nextEnabled ->
+                                    val msg = if (nextEnabled) strings.botEnabledNotice else strings.botPausedNotice
+                                    controller.toggleBot(bot.id, nextEnabled, msg)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                BotsSubTab.NeedsYou -> {
+                    val pending = ui.pendingNeedsYou
+                    val resolved = ui.resolvedNeedsYou
+                    if (pending.isEmpty() && resolved.isEmpty()) {
+                        item(key = "needs_you_empty") {
+                            BotsEmptyModule(
+                                title = strings.emptyNeedsYouTitle,
+                                body = strings.emptyNeedsYouBody,
+                            )
+                        }
+                    } else {
+                        items(pending, key = { "ny:${it.id}" }) { item ->
+                            NeedsYouDecisionCard(
+                                item = item,
+                                permissions = permissions,
+                                strings = strings,
+                                now = now,
+                                isResponding = item.id in ui.respondingItemIds,
+                                highlighted = item.id == ui.focusedNeedsYouId,
+                                onRespond = { actionId, note ->
+                                    controller.respondNeedsYou(item.id, actionId, note, strings.decisionRecordedNotice)
+                                },
+                            )
+                        }
+                        if (resolved.isNotEmpty()) {
+                            items(resolved, key = { "ny_done:${it.id}" }) { item ->
+                                NeedsYouDecisionCard(
+                                    item = item,
+                                    permissions = permissions,
+                                    strings = strings,
+                                    now = now,
+                                    isResponding = false,
+                                    highlighted = false,
+                                    onRespond = { _, _ -> },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val sheetBot = ui.selectedSheetBot
+    if (sheetBot != null) {
+        BotRunSheet(
+            bot = sheetBot,
+            selectedTab = ui.selectedSheetTab,
+            dryRun = ui.dryRunsByBotId[sheetBot.id],
+            runs = ui.runsByBotId[sheetBot.id],
+            loadingDryRun = sheetBot.id in ui.dryRunningBotIds,
+            loadingRuns = sheetBot.id in ui.loadingRunsBotIds,
+            triggeringRun = sheetBot.id in ui.triggeringBotIds,
+            permissions = permissions,
+            strings = strings,
+            privacy = privacy,
+            now = now,
+            onSelectTab = controller::switchSheetTab,
+            onSimulateGate = { controller.dryRunBot(sheetBot.id, openSheet = false) },
+            onRefreshRuns = { controller.loadBotRuns(sheetBot.id) },
+            onTriggerRun = { controller.triggerRun(sheetBot.id, strings.runTriggeredNotice) },
+            onDismiss = controller::closeBotSheet,
+        )
+    }
+}
+
+@Composable
+private fun BotsTelemetryHeader(
+    ui: BotsUiState,
+    permissions: BotPermissions,
+    strings: BotsStrings,
+    onRefresh: () -> Unit,
+    onSelectSubTab: (BotsSubTab) -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val pendingCount = ui.pendingNeedsYouCount
+    val runningCount = ui.activeRunCount
+    val ledColor = when {
+        pendingCount > 0 || runningCount > 0 -> tokens.signalOrange
+        ui.armedBotCount > 0 -> StatusColors.Done
+        else -> tokens.mutedInk
+    }
+
+    InstrumentModule(
+        active = pendingCount > 0,
+        accent = if (pendingCount > 0 || runningCount > 0) tokens.signalOrange else null,
+        spacing = 10.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HardwareLed(
+                color = ledColor,
+                lit = permissions.online && (pendingCount > 0 || runningCount > 0 || ui.armedBotCount > 0),
+                size = 9.dp,
+            )
+            InstrumentLabel(strings.deckTitle, modifier = Modifier.weight(1f), color = tokens.ink)
+            InstrumentKey(
+                onClick = onRefresh,
+                enabled = permissions.canFetchBots && !ui.refreshing && !ui.loading,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                if (ui.refreshing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(13.dp),
+                        strokeWidth = 1.8.dp,
+                        color = tokens.signalOrange,
+                    )
+                } else {
+                    Icon(Icons.Default.Refresh, contentDescription = strings.refresh, modifier = Modifier.size(14.dp))
+                }
+                Spacer(Modifier.width(5.dp))
+                Text(if (ui.refreshing) strings.refreshing else strings.refresh, maxLines = 1)
+            }
+        }
+
+        InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 4.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TelemetryCell(strings.statArmed, ui.armedBotCount.toString(), tokens.ink, Modifier.weight(1f))
+                TelemetryCell(
+                    strings.statRunning,
+                    runningCount.toString(),
+                    if (runningCount > 0) tokens.signalOrange else tokens.ink,
+                    Modifier.weight(1f),
+                )
+                TelemetryCell(
+                    strings.statGated,
+                    ui.gatedBotCount.toString(),
+                    if (ui.gatedBotCount > 0) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.ink,
+                    Modifier.weight(1f),
+                )
+                TelemetryCell(
+                    strings.statNeedsYou,
+                    pendingCount.toString(),
+                    if (pendingCount > 0) tokens.signalOrange else tokens.ink,
+                    Modifier.weight(1f),
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            InstrumentKey(
+                onClick = { onSelectSubTab(BotsSubTab.Bots) },
+                selected = ui.subTab == BotsSubTab.Bots,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("${strings.tabBots} · ${ui.bots.size}", maxLines = 1)
+            }
+            InstrumentKey(
+                onClick = { onSelectSubTab(BotsSubTab.NeedsYou) },
+                selected = ui.subTab == BotsSubTab.NeedsYou,
+                primary = pendingCount > 0 && ui.subTab != BotsSubTab.NeedsYou,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    if (pendingCount > 0) "${strings.tabNeedsYou} · $pendingCount" else strings.tabNeedsYou,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryCell(label: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+    val tokens = LocalInstrumentTokens.current
+    Column(modifier, horizontalAlignment = Alignment.Start) {
+        InstrumentLabel(label, color = tokens.mutedInk)
+        Text(
+            value,
+            style = MaterialTheme.typography.titleMedium.telemetry(),
+            fontWeight = FontWeight.Bold,
+            color = valueColor,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun BotsScopeLockBanner(permissions: BotPermissions, strings: BotsStrings) {
+    val tokens = LocalInstrumentTokens.current
+    val warnInk = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
+    val (badge, detail) = when {
+        !permissions.online -> "OFFLINE" to strings.offlineBanner
+        permissions.scopeMode == BotScopeMode.ViewOnly -> strings.scopeViewOnlyBadge to strings.scopeViewOnlyHint
+        permissions.scopeMode == BotScopeMode.WriteOnly -> strings.scopeWriteOnlyBadge to strings.scopeWriteOnlyHint
+        else -> strings.scopeApprovalsOnlyBadge to strings.scopeApprovalsOnlyHint
+    }
+
+    InstrumentWell(padding = PaddingValues(horizontal = 11.dp, vertical = 9.dp), spacing = 4.dp) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(14.dp), tint = warnInk)
+            InstrumentLabel(badge, color = warnInk)
+        }
+        Text(
+            detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.mutedInk,
+        )
+    }
+}
+
+@Composable
+private fun BotsFeedbackStrip(error: String?, notice: String?, onDismiss: () -> Unit) {
+    val tokens = LocalInstrumentTokens.current
+    val colors = MaterialTheme.colorScheme
+    val isError = !error.isNullOrBlank()
+    val container = if (isError) colors.errorContainer else tokens.well
+    val content = if (isError) colors.onErrorContainer else tokens.ink
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        color = container,
+        contentColor = content,
+        border = BorderStroke(1.dp, if (isError) colors.error.copy(alpha = 0.45f) else tokens.border),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HardwareLed(
+                color = if (isError) colors.error else StatusColors.Done,
+                lit = true,
+                size = 7.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = error ?: notice.orEmpty(),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(15.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotsEmptyModule(title: String, body: String) {
+    val tokens = LocalInstrumentTokens.current
+    InstrumentModule(spacing = 6.dp) {
+        Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tokens.ink)
+        Text(body, style = MaterialTheme.typography.bodySmall, color = tokens.mutedInk)
+    }
+}
+
+@Composable
+private fun BotInstrumentCard(
+    bot: RemoteBotSummary,
+    dryRun: RemoteBotDryRunReport?,
+    permissions: BotPermissions,
+    strings: BotsStrings,
+    privacy: Boolean,
+    now: Instant,
+    isTriggering: Boolean,
+    isToggling: Boolean,
+    isDryRunning: Boolean,
+    onDryRun: () -> Unit,
+    onOpenRuns: () -> Unit,
+    onTriggerRun: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val colors = MaterialTheme.colorScheme
+    val statusKind = bot.statusKind
+    val ledColor = botStatusColor(statusKind, tokens, colors)
+    val lit = statusKind != BotStatusKind.Paused
+    val projectName = remember(bot.project, privacy) {
+        if (privacy && bot.project.isNotEmpty()) QuotasFormatting.maskLabel(bot.project, true) else bot.project
+    }
+    val effectiveDenial = dryRun?.takeIf { !it.admitted }?.denyReason ?: bot.lastGateDenial
+
+    InstrumentModule(
+        active = statusKind == BotStatusKind.Running || statusKind == BotStatusKind.NeedsYou,
+        accent = when (statusKind) {
+            BotStatusKind.Running, BotStatusKind.NeedsYou -> tokens.signalOrange
+            BotStatusKind.BlockedByGate -> StatusColors.NeedsYou
+            BotStatusKind.Error -> colors.error
+            else -> bot.provider?.brand
+        },
+        spacing = 10.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HardwareLed(color = ledColor, lit = lit, size = 8.dp)
+            Text(
+                bot.name,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            ToneBadge(
+                text = strings.statusLabel(statusKind),
+                ink = botStatusInk(statusKind, tokens, colors),
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            bot.provider?.let { provider ->
+                ProviderBadge(provider = provider)
+            }
+            ToneBadge(
+                text = strings.permissionLabel(bot.permissionKind),
+                ink = if (bot.isWorktreeWrite) tokens.signalOrange else tokens.mutedInk,
+            )
+            if (projectName.isNotBlank()) {
+                ProjectFolderBadge(folder = projectName)
+            }
+            if (bot.pendingNeedsYouCount > 0) {
+                ToneBadge(
+                    text = "${strings.tabNeedsYou} ${bot.pendingNeedsYouCount}",
+                    ink = tokens.signalOrange,
+                )
+            }
+        }
+
+        if (!bot.description.isNullOrBlank()) {
+            Text(
+                bot.description,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.mutedInk,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 6.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = formatBotSchedule(bot, strings),
+                    style = MaterialTheme.typography.labelMedium.telemetry(),
+                    color = tokens.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "${strings.gateFloorLabel} +${bot.minSurplusPct.roundToInt()}%",
+                    style = MaterialTheme.typography.labelSmall.telemetry(),
+                    color = tokens.mutedInk,
+                    maxLines = 1,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                MiniReadout(
+                    label = strings.nextRunLabel,
+                    value = formatRelativeTimestamp(bot.nextRunAt, now, strings.korean),
+                )
+                MiniReadout(
+                    label = strings.lastRunLabel,
+                    value = bot.lastOutcomeKind?.let(strings::outcomeLabel)
+                        ?: formatRelativeTimestamp(bot.lastRunAt, now, strings.korean),
+                )
+                MiniReadout(
+                    label = strings.runsTodayLabel,
+                    value = "${bot.runsToday}/${bot.maxRunsPerDay}",
+                )
+            }
+
+            if (!effectiveDenial.isNullOrBlank()) {
+                val warnInk = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
+                HorizontalDivider(color = tokens.border)
+                Text(
+                    text = strings.gateDenyExplanation(effectiveDenial),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = warnInk,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            InstrumentKey(
+                onClick = onDryRun,
+                enabled = permissions.canDryRun && !isDryRunning,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Text(if (isDryRunning) strings.actionSimulating else strings.actionDryRun, maxLines = 1)
+            }
+            InstrumentKey(
+                onClick = onOpenRuns,
+                enabled = permissions.canFetchRuns,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                Text(strings.actionRunsAndGate, maxLines = 1)
+            }
+            InstrumentKey(
+                onClick = { onToggleEnabled(!bot.enabled) },
+                enabled = permissions.canToggleBot && !isToggling,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+            ) {
+                if (!permissions.allowWrite) {
+                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(if (bot.enabled) strings.actionPause else strings.actionEnable, maxLines = 1)
+            }
+            InstrumentKey(
+                onClick = onTriggerRun,
+                enabled = permissions.canTriggerRun && !isTriggering && statusKind != BotStatusKind.Running,
+                primary = permissions.canTriggerRun,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                if (!permissions.allowWrite) {
+                    Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(
+                    if (isTriggering || statusKind == BotStatusKind.Running) strings.actionRunning else strings.actionRunNow,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NeedsYouDecisionCard(
+    item: RemoteNeedsYouItem,
+    permissions: BotPermissions,
+    strings: BotsStrings,
+    now: Instant,
+    isResponding: Boolean,
+    highlighted: Boolean,
+    onRespond: (actionId: String, note: String) -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val colors = MaterialTheme.colorScheme
+    var note by rememberSaveable(item.id) { mutableStateOf("") }
+    val pending = item.isPending
+    val expiryText = remember(item.expiresAt, now, strings.korean) {
+        formatExpiryBadge(item.expiresAt, now, strings)
+    }
+    val actions = remember(item.suggestedActions) {
+        item.suggestedActions.ifEmpty {
+            listOf(
+                RemoteNeedsYouAction(id = "acknowledge", labelEn = "Acknowledge", labelKo = "확인", style = "primary"),
+                RemoteNeedsYouAction(id = "dismiss", labelEn = "Dismiss", labelKo = "닫기", style = "secondary"),
+            )
+        }
+    }
+
+    InstrumentModule(
+        active = pending || highlighted,
+        accent = if (pending) tokens.signalOrange else tokens.mutedInk,
+        spacing = 10.dp,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            HardwareLed(
+                color = if (pending) tokens.signalOrange else StatusColors.Done,
+                lit = pending,
+                size = 8.dp,
+            )
+            ProviderBadge(provider = item.provider)
+            Text(
+                item.botName.ifBlank { item.botId },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                color = tokens.mutedInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (expiryText != null && pending) {
+                ToneBadge(
+                    text = expiryText,
+                    ink = if (expiryText == strings.expiredBadge) colors.error else tokens.signalOrange,
+                )
+            } else if (!pending) {
+                ToneBadge(
+                    text = item.resolvedAction ?: item.status.uppercase(Locale.ROOT),
+                    ink = tokens.mutedInk,
+                )
+            }
+        }
+
+        Text(
+            item.title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.ink,
+        )
+
+        if (item.summary.isNotBlank()) {
+            Text(
+                item.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.ink.copy(alpha = 0.88f),
+            )
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            item.project?.takeIf { it.isNotBlank() }?.let { folder ->
+                ProjectFolderBadge(folder = folder)
+            }
+            item.worktreeBranch?.takeIf { it.isNotBlank() }?.let { branch ->
+                ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
+            }
+        }
+
+        if (!item.diffPreview.isNullOrBlank()) {
+            InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
+                InstrumentLabel(strings.diffPreviewLabel, color = tokens.mutedInk)
+                RedactedDiffBlock(diff = item.diffPreview, maxLines = 16)
+            }
+        }
+
+        if (pending) {
+            InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 0.dp) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                    if (note.isEmpty()) {
+                        Text(
+                            strings.notePlaceholder,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.mutedInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = note,
+                        onValueChange = { if (it.length <= 500) note = it },
+                        enabled = permissions.canRespondNeedsYou && !isResponding,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(color = tokens.ink),
+                        cursorBrush = SolidColor(tokens.signalOrange),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (action in actions) {
+                    val canAct = permissions.canRespondNeedsYou && !isResponding
+                    InstrumentKey(
+                        onClick = { onRespond(action.id, note) },
+                        enabled = canAct,
+                        primary = action.isPrimary && canAct,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        if (!permissions.allowApprovals) {
+                            Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = action.localizedLabel(strings.korean),
+                            color = if (action.isDanger && canAct && !action.isPrimary) colors.error else Color.Unspecified,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ProviderBadge(provider: Provider) {
+    val tokens = LocalInstrumentTokens.current
+    val accentInk = provider.accent()
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = provider.brand.copy(alpha = if (tokens.dark) 0.18f else 0.12f),
+        border = BorderStroke(1.dp, provider.brand.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            ProviderEmblem(provider = provider, size = 12.dp, dark = tokens.dark)
+            Text(
+                quotaServiceName(provider),
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+                color = accentInk,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ProjectFolderBadge(folder: String) {
+    val tokens = LocalInstrumentTokens.current
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = tokens.well,
+        border = BorderStroke(1.dp, tokens.border),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(Icons.Outlined.Folder, contentDescription = null, modifier = Modifier.size(12.dp), tint = tokens.mutedInk)
+            Text(
+                folder,
+                style = MaterialTheme.typography.labelSmall.telemetry(),
+                color = tokens.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ToneBadge(text: String, ink: Color) {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = ink.copy(alpha = 0.13f),
+        border = BorderStroke(1.dp, ink.copy(alpha = 0.32f)),
+    ) {
+        Text(
+            text = text.uppercase(Locale.ROOT),
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            style = NocapTypography.labelSmall,
+            color = ink,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun MiniReadout(label: String, value: String) {
+    val tokens = LocalInstrumentTokens.current
+    Column {
+        InstrumentLabel(label, color = tokens.mutedInk)
+        Text(
+            value,
+            style = MaterialTheme.typography.labelMedium.telemetry(),
+            color = tokens.ink,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun RedactedDiffBlock(diff: String, maxLines: Int = 24) {
+    val tokens = LocalInstrumentTokens.current
+    val addColor = StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark)
+    val delColor = MaterialTheme.colorScheme.error
+    val lines = remember(diff, maxLines) { diff.lines().take(maxLines) }
+    val truncated = remember(diff, maxLines) { diff.lines().size > maxLines }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+        for (line in lines) {
+            val lineColor = when {
+                line.startsWith("+") && !line.startsWith("+++") -> addColor
+                line.startsWith("-") && !line.startsWith("---") -> delColor
+                line.startsWith("@@") -> tokens.signalOrange
+                else -> tokens.ink.copy(alpha = 0.86f)
+            }
+            Text(
+                text = line,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = lineColor,
+                maxLines = 1,
+            )
+        }
+        if (truncated) {
+            Text(
+                text = "…",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = tokens.mutedInk,
+            )
+        }
+    }
+}
+
+internal fun botStatusColor(status: BotStatusKind, tokens: InstrumentTokens, colors: ColorScheme): Color = when (status) {
+    BotStatusKind.Running, BotStatusKind.NeedsYou -> tokens.signalOrange
+    BotStatusKind.Idle -> StatusColors.Done
+    BotStatusKind.BlockedByGate -> StatusColors.NeedsYou
+    BotStatusKind.Error -> colors.error
+    BotStatusKind.Paused -> tokens.mutedInk
+}
+
+internal fun botStatusInk(status: BotStatusKind, tokens: InstrumentTokens, colors: ColorScheme): Color = when (status) {
+    BotStatusKind.Running, BotStatusKind.NeedsYou -> tokens.signalOrange
+    BotStatusKind.Idle -> StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark)
+    BotStatusKind.BlockedByGate -> StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
+    BotStatusKind.Error -> colors.error
+    BotStatusKind.Paused -> tokens.mutedInk
+}
+
+internal fun formatBotSchedule(bot: RemoteBotSummary, strings: BotsStrings): String {
+    bot.scheduleSummary?.takeIf { it.isNotBlank() }?.let { raw ->
+        return if (raw.equals("manual", ignoreCase = true)) strings.scheduleManual else raw.uppercase(Locale.ROOT)
+    }
+    return when (bot.scheduleKind?.lowercase(Locale.ROOT)) {
+        "cron" -> bot.cronExpr?.let { "CRON $it" } ?: strings.scheduleManual
+        "interval" -> bot.intervalMins?.let { mins ->
+            if (mins >= 60 && mins % 60 == 0) "EVERY ${mins / 60}H" else "EVERY ${mins}M"
+        } ?: strings.scheduleManual
+        else -> strings.scheduleManual
+    }
+}
+
+private val hhmmFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.US)
+
+internal fun formatRelativeTimestamp(iso: String?, now: Instant, korean: Boolean): String {
+    val target = QuotasFormatting.instant(iso) ?: return "—"
+    val diffSecs = Duration.between(now, target).seconds
+    val absMins = abs(diffSecs) / 60
+    if (abs(diffSecs) < 60) return if (korean) "방금" else "now"
+    val span = when {
+        absMins >= 1440 -> "${absMins / 1440}d"
+        absMins >= 60 -> "${absMins / 60}h${absMins % 60}m"
+        else -> "${absMins}m"
+    }
+    return if (diffSecs >= 0) {
+        if (korean) "${span} 후" else "in $span"
+    } else {
+        if (korean) "${span} 전" else "$span ago"
+    }
+}
+
+internal fun formatAbsoluteLocal(iso: String?): String {
+    val target = QuotasFormatting.instant(iso) ?: return iso.orEmpty()
+    return hhmmFormatter.format(target.atZone(ZoneId.systemDefault()))
+}
+
+private fun formatExpiryBadge(expiresIso: String?, now: Instant, strings: BotsStrings): String? {
+    val exp = QuotasFormatting.instant(expiresIso) ?: return null
+    val mins = Duration.between(now, exp).toMinutes()
+    if (mins <= 0) return strings.expiredBadge
+    val span = if (mins >= 60) "${mins / 60}h" else "${mins}m"
+    return "${strings.expiresPrefix} $span"
+}

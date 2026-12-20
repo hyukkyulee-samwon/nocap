@@ -1,8 +1,13 @@
+pub mod bots;
 pub mod client;
 mod jni_bridge;
 pub mod reconnect;
 pub mod state;
 
+pub use bots::{
+    dry_run_remote_bot, fetch_remote_bot_runs, fetch_remote_bots, project_folder_basename,
+    respond_remote_needs_you, toggle_remote_bot, trigger_remote_bot_run,
+};
 pub use client::{
     MobileCoreEngine, NormalizedEndpoints, activate_remote_account, fetch_remote_quotas,
     fetch_session_transcript, pair_device, refresh_remote_quotas, search_remote_sessions,

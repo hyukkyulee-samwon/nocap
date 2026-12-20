@@ -31,5 +31,11 @@ object NativeCore {
     @JvmStatic external fun nativeStart5h(endpoint: String, bearer: String, accountId: String, windowId: String, lang: String, range: String): String
     @JvmStatic external fun nativeActivateAccount(endpoint: String, bearer: String, provider: String, accountId: String): String
     @JvmStatic external fun nativeToggleRemoteNotifications(endpoint: String, bearer: String, enabled: Boolean): String
+    @JvmStatic external fun nativeFetchBots(endpoint: String, bearer: String): String
+    @JvmStatic external fun nativeFetchBotRuns(endpoint: String, bearer: String, botId: String, limit: Int): String
+    @JvmStatic external fun nativeDryRunBot(endpoint: String, bearer: String, botId: String): String
+    @JvmStatic external fun nativeTriggerBotRun(endpoint: String, bearer: String, botId: String): String
+    @JvmStatic external fun nativeToggleBot(endpoint: String, bearer: String, botId: String, enabled: Boolean): String
+    @JvmStatic external fun nativeRespondNeedsYou(endpoint: String, bearer: String, itemId: String, actionId: String, note: String): String
     @JvmStatic external fun nativeVersion(): String
 }
