@@ -117,6 +117,7 @@ impl BotSchedule {
 pub enum QuotaTriggerMode {
     #[default]
     ScheduleOnly,
+    #[serde(rename = "idle_5h", alias = "idle5h")]
     Idle5h,
     ExpiringBankedReset {
         within_hours: u32,
@@ -336,6 +337,7 @@ pub enum GateDenyReason {
     BelowProtectedCapacity,
     StaleQuota,
     UnknownQuota,
+    #[serde(rename = "session_5h_headroom_low", alias = "session5h_headroom_low")]
     Session5hHeadroomLow,
     TriggerConditionUnmet,
     OutsideActiveHours,
@@ -1429,12 +1431,38 @@ mod tests {
             trigger
         );
 
-        // GateDenyReason snake_case parity
+        // GateDenyReason & QuotaTriggerMode snake_case parity (including digit-adjacent tags)
+        let idle5h_json = serde_json::to_value(&QuotaTriggerMode::Idle5h).unwrap();
+        assert_eq!(idle5h_json["kind"], "idle_5h");
+        assert_eq!(
+            serde_json::from_str::<QuotaTriggerMode>(r#"{"kind":"idle_5h"}"#).unwrap(),
+            QuotaTriggerMode::Idle5h
+        );
+        assert_eq!(
+            serde_json::from_str::<QuotaTriggerMode>(r#"{"kind":"idle5h"}"#).unwrap(),
+            QuotaTriggerMode::Idle5h
+        );
+
         let deny_json = serde_json::to_string(&GateDenyReason::QuotaDepletedOrBankedTrap).unwrap();
         assert_eq!(deny_json, "\"quota_depleted_or_banked_trap\"");
         assert_eq!(
             serde_json::from_str::<GateDenyReason>(&deny_json).unwrap(),
             GateDenyReason::QuotaDepletedOrBankedTrap
+        );
+
+        let deny_5h_json = serde_json::to_string(&GateDenyReason::Session5hHeadroomLow).unwrap();
+        assert_eq!(deny_5h_json, "\"session_5h_headroom_low\"");
+        assert_eq!(
+            deny_5h_json,
+            format!("\"{}\"", GateDenyReason::Session5hHeadroomLow.as_str())
+        );
+        assert_eq!(
+            serde_json::from_str::<GateDenyReason>("\"session_5h_headroom_low\"").unwrap(),
+            GateDenyReason::Session5hHeadroomLow
+        );
+        assert_eq!(
+            serde_json::from_str::<GateDenyReason>("\"session5h_headroom_low\"").unwrap(),
+            GateDenyReason::Session5hHeadroomLow
         );
 
         // DryRunResponse flatten wire parity with #30 §0
