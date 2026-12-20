@@ -228,6 +228,7 @@ impl BotManager {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_bins(self, bins: RunnerBins) -> Self {
         *self.inner.bins.write().unwrap_or_else(|e| e.into_inner()) = bins;
         self
@@ -1093,9 +1094,9 @@ impl BotManager {
         rt: BotRuntimeState,
     ) -> Result<(), BotError> {
         let mut guard = self.inner.state.lock().await;
-        if !guard.bots_file.bots.iter().any(|b| b.id == bot_id) {
+        let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == bot_id) else {
             return Err(BotError::NotFound);
-        }
+        };
 
         let current = guard
             .bots_file
@@ -1103,7 +1104,15 @@ impl BotManager {
             .get(bot_id)
             .cloned()
             .unwrap_or_default();
-        let merged = merge_scheduler_runtime(&current, rt);
+        let mut merged = current.clone();
+        merged.next_run_at = if spec.enabled && !matches!(spec.schedule.schedule, BotScheduleKind::ManualOnly) {
+            rt.next_run_at
+        } else {
+            None
+        };
+        if rt.backoff_until.is_some() && merged.backoff_until.is_none() {
+            merged.backoff_until = rt.backoff_until;
+        }
         if runtime_eq(&current, &merged) {
             return Ok(());
         }
@@ -1276,13 +1285,13 @@ async fn finalize_bot_run(
                     .flatten();
             }
 
-            if let Err(err) = persist_bots_atomic(&inner.bots_path, &staged_bots).await {
-                tracing::error!("Failed to persist bots.json: {err}");
-            } else {
-                guard.bots_file = staged_bots;
-                inner.refresh_pending_counter(&guard.bots_file.needs_you);
-            }
+            let persist_res = persist_bots_atomic(&inner.bots_path, &staged_bots).await;
+            guard.bots_file = staged_bots;
+            inner.refresh_pending_counter(&guard.bots_file.needs_you);
             inner.bump_generation();
+            if let Err(err) = persist_res {
+                tracing::error!("Failed to persist bots.json: {err}");
+            }
         }
     }
 
@@ -1290,7 +1299,7 @@ async fn finalize_bot_run(
         inner.host.notify_needs_you(item);
     } else if notify_success {
         let title = format!("Bot finished · {}", bot_snapshot.name);
-        let action = format!("bot_run_done:{}", record.id);
+        let action = format!("bot_run_done:{}", bot_snapshot.id);
         inner
             .host
             .notify_bot_event(record.provider, &title, &record.summary, &action);
@@ -1446,13 +1455,28 @@ fn resolve_execution_target(
     (ProviderKind::Codex, spec.account_id.clone(), None)
 }
 
+fn truncate_utf8_compact(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let cut = s.floor_char_boundary(max_bytes);
+    s.truncate(cut);
+    s.push_str("\n…[archived]");
+}
+
 fn enforce_run_retention(runs: &mut Vec<BotRunRecord>) {
     runs.sort_by_key(|r| std::cmp::Reverse(r.started_at));
     let mut per_bot: HashMap<String, usize> = HashMap::new();
-    runs.retain(|record| {
+    runs.retain_mut(|record| {
         let count = per_bot.entry(record.bot_id.clone()).or_insert(0);
         if *count < MAX_RUN_HISTORY_PER_BOT {
             *count += 1;
+            if *count > 3 {
+                truncate_utf8_compact(&mut record.output_redacted, 4096);
+                if let Some(ref mut diff) = record.diff_redacted {
+                    truncate_utf8_compact(diff, 2048);
+                }
+            }
             true
         } else {
             false
@@ -1531,6 +1555,7 @@ fn sync_bot_needs_you_status(bots_file: &mut PersistedBotsFile, bot_id: &str) {
     }
 }
 
+#[allow(dead_code)]
 fn merge_scheduler_runtime(current: &BotRuntimeState, incoming: BotRuntimeState) -> BotRuntimeState {
     if current.active_run_id.is_some() {
         let mut keep = current.clone();

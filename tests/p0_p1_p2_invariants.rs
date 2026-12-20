@@ -848,10 +848,13 @@ fn p1_ordered_thread_state_tracks_transport_closed_and_clears_on_turn_started() 
     let mut ordered = OrderedThreadState::from_snapshot(snap);
 
     ordered.apply_event(HarnessEvent {
+        v: PROTOCOL_VERSION,
         thread_id: "t-transport".into(),
         epoch: "ep-fixture".into(),
         seq: 5,
+        provider: Provider::Codex,
         turn_id: Some("turn-1".into()),
+        item_id: None,
         timestamp: "2026-12-19T12:01:00Z".into(),
         payload: HarnessEventPayload::TurnStarted {
             turn_id: "turn-1".into(),
@@ -861,10 +864,13 @@ fn p1_ordered_thread_state_tracks_transport_closed_and_clears_on_turn_started() 
     assert_eq!(ordered.snapshot.thread.interrupted_reason, None);
 
     ordered.apply_event(HarnessEvent {
+        v: PROTOCOL_VERSION,
         thread_id: "t-transport".into(),
         epoch: "ep-fixture".into(),
         seq: 6,
+        provider: Provider::Codex,
         turn_id: Some("turn-1".into()),
+        item_id: None,
         timestamp: "2026-12-19T12:02:00Z".into(),
         payload: HarnessEventPayload::TurnCompleted {
             turn_id: "turn-1".into(),
@@ -879,10 +885,13 @@ fn p1_ordered_thread_state_tracks_transport_closed_and_clears_on_turn_started() 
 
     // Explicit next turn clears interrupted_reason
     ordered.apply_event(HarnessEvent {
+        v: PROTOCOL_VERSION,
         thread_id: "t-transport".into(),
         epoch: "ep-fixture".into(),
         seq: 7,
+        provider: Provider::Codex,
         turn_id: Some("turn-2".into()),
+        item_id: None,
         timestamp: "2026-12-19T12:03:00Z".into(),
         payload: HarnessEventPayload::TurnStarted {
             turn_id: "turn-2".into(),

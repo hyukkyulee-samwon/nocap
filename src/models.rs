@@ -500,6 +500,8 @@ pub struct DashboardResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub api_credit_summaries: Vec<ApiCreditAccountSummary>,
     #[serde(default)] pub unread_notifications_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub protected_capacity: Vec<ProtectedCapacityPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub bots_active_runs: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub bots_pending_needs_you: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

@@ -1558,7 +1558,7 @@ impl HarnessManager {
                 r.ready && !r.closing && r.state.snapshot.thread.remote_shared
                     && thread_epoch.as_ref().is_none_or(|e| *e == r.state.snapshot.epoch)
             }),
-            MobileAlertTarget::Inbox | MobileAlertTarget::Quotas => true,
+            MobileAlertTarget::Inbox | MobileAlertTarget::Quotas | MobileAlertTarget::Bots { .. } => true,
         }
     }
 

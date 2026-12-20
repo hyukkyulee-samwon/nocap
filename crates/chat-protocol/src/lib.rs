@@ -411,6 +411,10 @@ pub enum MobileAlertTarget {
     },
     Inbox,
     Quotas,
+    Bots {
+        #[serde(default, skip_serializing_if = "Option::is_none")] bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] needs_you_id: Option<String>,
+    },
 }
 
 wire! {

@@ -64,6 +64,9 @@ pub fn classify_notification(
         || action == "open_session_chat"
         || action == "open_sessions"
         || action.starts_with("open_thread:")
+        || action == "open_bots"
+        || action.starts_with("bot_needs_you:")
+        || action.starts_with("bot_run_done:")
     {
         return NotificationCategory::Session;
     }
@@ -1090,7 +1093,7 @@ impl Notifier {
         refresh_ids
     }
 
-    fn evaluate_reset_timers_at(
+    pub(crate) fn evaluate_reset_timers_at(
         &self,
         accounts: &[AccountRecord],
         upcoming_resets: &[UpcomingGlobalReset],

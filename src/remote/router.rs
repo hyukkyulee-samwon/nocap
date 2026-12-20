@@ -61,6 +61,27 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn thread_recovery(&self, _thread_id: String) -> BridgeFuture<'_, Result<ThreadRecoveryContext, String>> { ready!(Err("thread_not_found".into())) }
     fn recover_thread(&self, _device: AuthenticatedDevice, _thread_id: String, _req: ThreadRecoverReq) -> BridgeFuture<'_, Result<ThreadRecoverReply, String>> { ready!(Err("unavailable".into())) }
     fn dismiss_thread_recovery(&self, _device: AuthenticatedDevice, _thread_id: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> { ready!(Err("unavailable".into())) }
+    fn remote_bots(&self) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_runs(&self, _bot_id: String, _limit: Option<i64>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_dry_run(&self, _bot_id: String) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_needs_you(&self, _status: Option<String>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_run(&self, _device: AuthenticatedDevice, _bot_id: String) -> BridgeFuture<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_toggle(&self, _device: AuthenticatedDevice, _bot_id: String, _enabled: bool) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_bot_respond_needs_you(&self, _device: AuthenticatedDevice, _item_id: String, _action_id: String, _note: Option<String>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
     fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>>;
     fn handle_ws(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> BridgeFuture<'_, ()>;
     fn handle_ws_with_shutdown(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, _shutdown: Option<watch::Receiver<bool>>) -> BridgeFuture<'_, ()> {
@@ -101,9 +122,12 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/relay/preview", post(relay_preview))
         .route("/api/remote/relay/execute", post(relay_execute))
         .route("/api/remote/sessions/{provider}/{id}/queue", post(queue_session_prompt))
+        .route("/api/remote/bots/{id}/run", post(remote_trigger_bot_run))
+        .route("/api/remote/bots/{id}/toggle", post(remote_toggle_bot))
         .route_layer(middleware::from_fn(require_write));
     let approvals = Router::new()
         .route("/api/remote/approvals/{id}", post(resolve_approval))
+        .route("/api/remote/bots/needs-you/{item_id}/respond", post(remote_respond_bot_needs_you))
         .route_layer(middleware::from_fn(require_approvals));
     let protected = Router::new()
         .route("/api/remote/health", get(|| async { Json(json!({"ok": true})) }))
@@ -115,6 +139,10 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
+        .route("/api/remote/bots", get(remote_list_bots))
+        .route("/api/remote/bots/needs-you", get(remote_list_bot_needs_you))
+        .route("/api/remote/bots/{id}/runs", get(remote_list_bot_runs))
+        .route("/api/remote/bots/{id}/dry-run", get(remote_dry_run_bot).post(remote_dry_run_bot))
         .route("/ws/chat", get(chat))
         .merge(writes).merge(approvals)
         .route_layer(middleware::from_fn(reject_origin))
@@ -463,6 +491,52 @@ async fn dismiss_thread_recovery(State(s): S, Extension(d): Device, Path(id): Pa
         Ok(_) => command_failed("thread_not_found"),
         Err(e) => command_failed(&e),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct RemoteBotRunsParams { #[serde(default)] limit: Option<i64> }
+#[derive(Deserialize, Default)]
+struct RemoteBotNeedsYouParams { #[serde(default)] status: Option<String> }
+#[derive(Deserialize)]
+struct RemoteBotToggleReq { enabled: bool }
+#[derive(Deserialize)]
+struct RemoteBotRespondNeedsYouReq { action_id: String, #[serde(default)] note: Option<String> }
+
+fn bot_bridge_response(res: Result<Value, (StatusCode, Value)>) -> Response {
+    match res {
+        Ok(val) => json(val),
+        Err((status, body)) => (status, Json(body)).into_response(),
+    }
+}
+
+async fn remote_list_bots(State(s): S) -> Response {
+    bot_bridge_response(s.bridge.remote_bots().await)
+}
+async fn remote_list_bot_runs(State(s): S, Path(id): Path<String>, Query(q): Query<RemoteBotRunsParams>) -> Response {
+    bot_bridge_response(s.bridge.remote_bot_runs(id, q.limit).await)
+}
+async fn remote_dry_run_bot(State(s): S, Path(id): Path<String>) -> Response {
+    bot_bridge_response(s.bridge.remote_bot_dry_run(id).await)
+}
+async fn remote_list_bot_needs_you(State(s): S, Query(q): Query<RemoteBotNeedsYouParams>) -> Response {
+    bot_bridge_response(s.bridge.remote_bot_needs_you(q.status).await)
+}
+async fn remote_trigger_bot_run(State(s): S, Extension(d): Device, Path(id): Path<String>) -> Response {
+    match s.bridge.remote_bot_run(d, id).await {
+        Ok((status, body)) => (status, Json(body)).into_response(),
+        Err((status, body)) => (status, Json(body)).into_response(),
+    }
+}
+async fn remote_toggle_bot(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<RemoteBotToggleReq>) -> Response {
+    bot_bridge_response(s.bridge.remote_bot_toggle(d, id, p.enabled).await)
+}
+async fn remote_respond_bot_needs_you(
+    State(s): S,
+    Extension(d): Device,
+    Path(item_id): Path<String>,
+    Payload(p): Payload<RemoteBotRespondNeedsYouReq>,
+) -> Response {
+    bot_bridge_response(s.bridge.remote_bot_respond_needs_you(d, item_id, p.action_id, p.note).await)
 }
 async fn upload_attachment(State(s): S, Extension(d): Device, Payload(p): Payload<AttachmentUpload>) -> Response {
     use StatusCode as C;

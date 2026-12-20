@@ -43,6 +43,7 @@ pub struct CronSchedule {
 
 impl CronSchedule {
     /// Checks whether `dt_utc` (truncated to minute precision in `tz`) matches this schedule.
+    #[allow(dead_code)]
     pub fn matches(&self, dt_utc: DateTime<Utc>, tz: &str) -> bool {
         let offset = resolve_tz_offset(tz, dt_utc);
         let local = dt_utc.with_timezone(&offset).naive_local();

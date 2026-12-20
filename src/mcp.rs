@@ -1449,6 +1449,7 @@ mod tests {
             service_status: vec![], default_country: None, resolved_default_country: "OTHER".into(),
             active_api_accounts: std::collections::HashMap::new(), api_credit_summaries: vec![],
             unread_notifications_count: 0, protected_capacity: vec![],
+            bots_active_runs: None, bots_pending_needs_you: None,
         }
     }
 

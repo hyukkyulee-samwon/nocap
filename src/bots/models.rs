@@ -916,6 +916,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait BotHost: Send + Sync + 'static {
     fn store_snapshot(&self) -> BoxFuture<'_, Arc<PersistedStore>>;
+    #[allow(dead_code)]
     fn news_snapshot(&self) -> BoxFuture<'_, NewsSnapshot>;
     fn api_credit_summaries(&self, now: DateTime<Utc>) -> BoxFuture<'_, Vec<ApiCreditAccountSummary>>;
     fn notify_bot_event(&self, provider: Option<ProviderKind>, title: &str, body: &str, action: &str);

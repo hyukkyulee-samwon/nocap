@@ -293,6 +293,8 @@ export interface DashboardResponse {
   active_api_accounts?: Partial<Record<ProviderKind, string>>; api_credit_summaries?: ApiCreditAccountSummary[];
   unread_notifications_count?: number;
   protected_capacity?: ProtectedCapacityPolicy[];
+  bots_active_runs?: number;
+  bots_pending_needs_you?: number;
 }
 export interface OAuthSessionView {
   id: string; provider: ProviderKind; workflow: 'browser_callback' | 'manual_code'; auth_url: string;
