@@ -27,6 +27,7 @@ import {
   SidebarReopen, SidebarResizeHandle, StatusDot, useSidebarResize, useStoredFlag, useStoredState, WorkspaceLanding,
 } from './studio/sessionChrome';
 
+import InterruptedRecoveryCard from './studio/InterruptedRecoveryCard';
 const SideChatPanel = lazy(() => import('./studio/SideChatPanel'));
 const ApprovalCard = lazy(() => import('./studio/ApprovalCard'));
 const emptySideChat: SideChatSession = { exchanges: [] };
@@ -123,7 +124,12 @@ const harnessErrors: Record<string, [string, string]> = {
   subscription_limit: ['Plan limit reached. Switch accounts or wait.', '요금제 한도에 도달했습니다. 계정을 전환하거나 리셋을 기다려 주세요.'],
   monthly_limit: ['Monthly limit reached.', '월간 한도에 도달했습니다.'], rate_limit: ['Rate limited. Try again shortly.', '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.'],
   request_timeout: ['nocap timed out.', '응답이 지연되고 있습니다.'], rpc_timeout: ['CLI timed out.', 'CLI 응답이 지연되고 있습니다.'], write_timeout: ['CLI write timed out.', 'CLI가 메시지를 제때 받지 못했습니다.'],
+  interrupted_by_restart: ['Previous turn stopped when nocap restarted.', 'nocap이 재시작되면서 이전 턴이 중단되었습니다.'],
+  transport_closed: ['CLI stream closed before completing the turn.', '턴 완료 전 CLI 스트림 연결이 닫혔습니다.'],
+  not_interrupted: ['Session is no longer interrupted.', '이미 복구되었거나 중단 상태가 아닙니다.'],
 };
+const INTERRUPTED_ERRS = new Set(['interrupted_by_restart', 'transport_closed']);
+const isInterruptedError = (raw?: string | null) => !!raw && INTERRUPTED_ERRS.has(raw.trim());
 const errCodes = Object.keys(harnessErrors);
 const knownErr = (raw: string, ko: boolean) => { const c = errCodes.find(k => raw.includes(k)); return c ? harnessErrors[c][ko ? 1 : 0] : undefined; };
 const errText = (raw: string, ko: boolean) => knownErr(raw, ko) ?? raw;
@@ -766,6 +772,9 @@ export default function SessionsView({
     if (a) { const s = archivedSettingsByKey[key] ?? defaultSettingsFor(a.provider); return { provider: a.provider, id: a.id, liveId: undefined, cwd: a.cwd ?? undefined, title: a.title, settings: s, model: s.model ?? a.model ?? undefined }; }
   }
   type PaneSource = NonNullable<ReturnType<typeof sourceFor>>;
+  const threadsRef = useRef(stream.threads);
+  useLayoutEffect(() => { threadsRef.current = stream.threads; }, [stream.threads]);
+  const [deepLinkThread, setDeepLinkThread] = useState<{ threadId: string; nonce: number } | null>(null);
   useLayoutEffect(() => { shortcuts.current = { newChat: () => openNewChat(), find: () => openFind(focus), toggleSide: () => { if (focusKey) toggleSide(focusKey); }, canFind: !!liveIdOf(focusKey) || (!!focusKey && sessionByKey.has(focusKey)) }; });
   useEffect(() => {
     if (!navigation) return;
@@ -773,8 +782,19 @@ export default function SessionsView({
     else {
       setNewChatSeed(null);
       if (navigation.kind === 'thread') {
-        const k = 'live:' + navigation.threadId, now = panes.current, hit = (h: string | null) => h === k || (!!h && linksRef.current.get(h)?.thread_id === navigation.threadId);
-        place(now.splitOpen && hit(now.secondaryKey) ? 'b' : hit(now.primaryKey) ? 'a' : now.focus, k); void stream.refresh();
+        const rawId = navigation.threadId.trim();
+        if (rawId) {
+          const matched = threadsRef.current.find(t => t.thread_id === rawId) ?? threadsRef.current.find(t => t.native_resume_id === rawId);
+          const targetThreadId = matched?.thread_id ?? rawId;
+          const k = 'live:' + targetThreadId, now = panes.current;
+          const hit = (h: string | null) => h === k || (!!h && linksRef.current.get(h)?.thread_id === targetThreadId);
+          const targetPane: PaneId = now.splitOpen && hit(now.secondaryKey) ? 'b' : hit(now.primaryKey) ? 'a' : now.focus;
+          restored.current[targetPane] = null;
+          didInitialSelectRef.current = true;
+          place(targetPane, k, undefined, true);
+          setDeepLinkThread(prev => ({ threadId: targetThreadId, nonce: (prev?.nonce ?? 0) + 1 }));
+          void stream.refresh();
+        }
       }
     }
     onNavigated(navigation);
@@ -925,7 +945,8 @@ export default function SessionsView({
     const key = pane === 'a' ? primaryKey : paneBKey, chrome = pane === 'a' ? chromeA : chromeB, lid = liveIdOf(key);
     if (key && lid) {
       return <LivePane key={pane + key} paneKey={key} threadId={lid} workspace={workspace} chrome={chrome} snapshot={stream.snapshotsById[lid] ?? null} synchronized={!!stream.synchronizedById[lid]}
-        streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}/>;
+        streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}
+        deepLinkNonce={deepLinkThread?.threadId === lid ? deepLinkThread.nonce : 0}/>;
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
@@ -1354,9 +1375,9 @@ function ThreadFailoverBanner({ thread, ko, privacy }: { thread: HarnessThreadSu
   </div>;
 }
 
-const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, priorMessages, boundary }: {
+const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, priorMessages, boundary, deepLinkNonce = 0 }: {
   paneKey: string; threadId: string; workspace: Workspace; chrome: PaneChrome; snapshot: StudioSnapshot | null; synchronized: boolean; streamError: string;
-  listedThread?: HarnessThreadSummary; draft: string; priorMessages?: SessionMessage[]; boundary?: HistoryBoundary;
+  listedThread?: HarnessThreadSummary; draft: string; priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; deepLinkNonce?: number;
 }) {
   const { ko, privacy, privacyRef, onToast, accounts, command, connected, capabilities, refreshStream, rememberThread, setDraftFor } = workspace;
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
@@ -1364,8 +1385,53 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const cap = capForSettings(capabilities.find(c => c.provider === thread?.provider), thread?.settings), apiMode = !!thread?.settings.api_credit_account_id;
   const [sendLimited, setSendLimited] = useState(false);
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), content = useRef<HTMLDivElement>(null), pending = useRef(false);
+  const recoveryWrapRef = useRef<HTMLDivElement>(null), handledDeepLinkRef = useRef(0);
+  const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]), pendingApprovals = snapshot?.pending_approvals ?? [];
   const ready = !!(connected && synchronized && cap?.available && snapshot), active = !!thread && isActiveThread(thread);
+  const currentSeq = Math.max(thread?.last_seq ?? 0, snapshot?.seq ?? 0);
+  useEffect(() => {
+    if (active && thread) {
+      setClearedInterrupt(prev => (prev?.epoch === thread.epoch && prev.seq >= currentSeq ? prev : { epoch: thread.epoch, seq: currentSeq }));
+      if (thread.interrupted_reason) void refreshStream();
+    }
+  }, [active, thread, currentSeq, refreshStream]);
+  const isInterrupted = useMemo(() => {
+    if (!thread || active || thread.active_turn_id) return false;
+    const errInterrupted = isInterruptedError(thread.last_error);
+    const reason = thread.interrupted_reason?.trim();
+    if (!reason && !errInterrupted) return false;
+    if (clearedInterrupt && clearedInterrupt.epoch === thread.epoch) {
+      if (currentSeq <= clearedInterrupt.seq) return false;
+      if (!errInterrupted && (thread.last_completed_seq ?? 0) > clearedInterrupt.seq) return false;
+    }
+    return true;
+  }, [thread, active, clearedInterrupt, currentSeq]);
+  const clearInterruptedState = useCallback(() => {
+    if (thread) {
+      setClearedInterrupt({ epoch: thread.epoch, seq: currentSeq });
+      rememberThread({
+        ...thread,
+        interrupted_reason: undefined,
+        last_error: isInterruptedError(thread.last_error) ? undefined : thread.last_error,
+      });
+    }
+    void refreshStream();
+  }, [thread, currentSeq, rememberThread, refreshStream]);
+  useEffect(() => {
+    if (!deepLinkNonce || handledDeepLinkRef.current === deepLinkNonce || !snapshot) return;
+    handledDeepLinkRef.current = deepLinkNonce;
+    const frame = requestAnimationFrame(() => {
+      const cardEl = recoveryWrapRef.current;
+      if (cardEl) {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        cardEl.querySelector<HTMLButtonElement>('button[data-recovery-resume]:not(:disabled)')?.focus({ preventScroll: true });
+      } else {
+        scroll.jumpBottom(false);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [deepLinkNonce, snapshot, scroll]);
   const timeline = useMemo(() => { const live = snapshot?.items ?? []; return live.some(it => it.id.startsWith('hist:')) ? { prior: [], items: live } : reconcileHistory(priorMessages ?? [], live, boundary); }, [priorMessages, snapshot?.items, boundary]);
   const canSteer = !!steerTurnId(thread, cap), canSend = ready && !busy && (!active || canSteer);
   useLayoutEffect(() => {
@@ -1390,9 +1456,9 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   return <section data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col overflow-y-auto">
     <PaneHeader onRelay={relay} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} nativeApi={usesNativeApi(thread?.settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
       title={workspace.agentLabels.get(paneKey) ?? (!thread || privacy ? L(ko, 'Live chat', '라이브 대화') : thread.title || L(ko, 'New chat', '새 대화'))} cwd={thread?.cwd} gitKey={thread && thread.status + (thread.last_completed_seq ?? 0)} diff={thread ? diff : undefined}
-      status={thread && <span className={'inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]' : needsYou ? 'text-[var(--warn-ink)]' : thread.status === 'error' ? 'text-[var(--danger-ink)]' : 'text-[var(--ink-muted)]')}>
-        {connected && (needsYou || thread.status === 'running' || thread.status === 'stopping') && <StatusDot status={needsYou ? 'needs_you' : 'working'} decorative/>}
-        <span className="hidden @[480px]:inline">{connected ? statusLabel(thread.status, ko) : L(ko, 'Reconnecting', '재연결 중')}</span>
+      status={thread && <span className={'inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]' : needsYou || isInterrupted ? 'text-[var(--warn-ink)]' : thread.status === 'error' ? 'text-[var(--danger-ink)]' : 'text-[var(--ink-muted)]')}>
+        {connected && (needsYou || isInterrupted || thread.status === 'running' || thread.status === 'stopping') && <StatusDot status={needsYou || isInterrupted ? 'needs_you' : 'working'} decorative/>}
+        <span className="hidden @[480px]:inline">{!connected ? L(ko, 'Reconnecting', '재연결 중') : isInterrupted ? L(ko, 'Interrupted', '중단됨') : statusLabel(thread.status, ko)}</span>
       </span>}>
       {thread && <>
         {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={privacy ? undefined : snapshot?.rate_limit}/>}
@@ -1409,12 +1475,27 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={thread.provider} ko={ko}/>}
       {!snapshot ? <p role="status" hidden={!!streamError || (!privacy && !!timeline.prior.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">{connected ? L(ko, 'Loading conversation…', '대화 불러오는 중…') : L(ko, 'Connecting…', '연결 중…')}</p>
-        : privacy ? <AnonymousTimeline items={timeline.items} selected={selection}/>
         : <>
-          {!timeline.prior.length && !snapshot.items.length && !pendingApprovals.length && thread && <div className="py-16 text-center"><ProviderMark provider={thread.provider} size={32} className="mx-auto mb-4 text-[var(--ink)]"/><h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || L(ko, 'New conversation', '새 대화')}</p></div>}
-          <ChatItemRenderer selection={selection} items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
-          {!!snapshot.latest_plan.length && !hasCurrentPlan(snapshot.items, active ? thread?.active_turn_id : undefined) && <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko} streaming={active}/></div>}
-          {thread?.last_error && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
+          {privacy ? <AnonymousTimeline items={timeline.items} selected={selection}/>
+            : <>
+              {!timeline.prior.length && !snapshot.items.length && !pendingApprovals.length && !isInterrupted && thread && <div className="py-16 text-center"><ProviderMark provider={thread.provider} size={32} className="mx-auto mb-4 text-[var(--ink)]"/><h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || L(ko, 'New conversation', '새 대화')}</p></div>}
+              <ChatItemRenderer selection={selection} items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
+              {!!snapshot.latest_plan.length && !hasCurrentPlan(snapshot.items, active ? thread?.active_turn_id : undefined) && <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko} streaming={active}/></div>}
+            </>}
+          {thread && isInterrupted && (
+            <div ref={recoveryWrapRef}>
+              <InterruptedRecoveryCard
+                thread={thread}
+                ko={ko}
+                privacy={privacy}
+                disabled={!connected || !synchronized || busy || workspace.presentationMode}
+                onRecovered={() => clearInterruptedState()}
+                onDismissed={() => clearInterruptedState()}
+                onToast={onToast}
+              />
+            </div>
+          )}
+          {!privacy && thread?.last_error && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
       {limited && <RelayNotice onClick={relay} ko={ko}/>}
     </PaneViewport>
