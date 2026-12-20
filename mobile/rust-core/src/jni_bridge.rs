@@ -118,6 +118,12 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativeDrainState", "(J)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDrainState),
             m!("nativeDestroy", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDestroy),
             m!("nativeVersion", "()Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeVersion),
+            m!("nativeFetchBots", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeFetchBots),
+            m!("nativeFetchBotRuns", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeFetchBotRuns),
+            m!("nativeDryRunBot", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDryRunBot),
+            m!("nativeTriggerBotRun", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeTriggerBotRun),
+            m!("nativeToggleBot", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeToggleBot),
+            m!("nativeRespondNeedsYou", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeRespondNeedsYou),
         ];
         if env.register_native_methods("com/nocap/mobile/core/NativeCore", &methods).is_err() { return JNI_ERR; }
         let ((tx, rx), (ready, attached)) = (sync_channel(1), sync_channel(1));
@@ -182,7 +188,25 @@ jni_json_strs!(
     Java_com_nocap_mobile_core_NativeCore_nativeStart5h(ep, b, a, w, l, r) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::start_remote_5h,
     Java_com_nocap_mobile_core_NativeCore_nativeActivateAccount(ep, b, p, a) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::activate_remote_account,
     Java_com_nocap_mobile_core_NativeCore_nativePair(ep, code, name) [r#"{"ok":false,"error":"Invalid pairing arguments"}"#] => MobileCoreEngine::pair_device,
+    Java_com_nocap_mobile_core_NativeCore_nativeFetchBots(ep, b) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::fetch_remote_bots,
+    Java_com_nocap_mobile_core_NativeCore_nativeDryRunBot(ep, b, id) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::dry_run_remote_bot,
+    Java_com_nocap_mobile_core_NativeCore_nativeTriggerBotRun(ep, b, id) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::trigger_remote_bot_run,
+    Java_com_nocap_mobile_core_NativeCore_nativeRespondNeedsYou(ep, b, item, action, note) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::respond_remote_needs_you,
 );
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchBotRuns(env: JNIEnv, _c: JClass, ep: JString, b: JString, bot_id: JString, limit: jint) -> jstring {
+    json_call(env, r#"{"ok":false,"error":"invalid_command"}"#, |env| {
+        Some(crate::fetch_remote_bot_runs(&jstr(env, &ep)?, &jstr(env, &b)?, &jstr(env, &bot_id)?, limit))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeToggleBot(env: JNIEnv, _c: JClass, ep: JString, b: JString, bot_id: JString, enabled: jboolean) -> jstring {
+    json_call(env, r#"{"ok":false,"error":"invalid_command"}"#, |env| {
+        Some(crate::toggle_remote_bot(&jstr(env, &ep)?, &jstr(env, &b)?, &jstr(env, &bot_id)?, enabled != 0))
+    })
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeConnect(mut env: JNIEnv, _c: JClass, handle: jlong, ep: JString, bearer: JString) {
