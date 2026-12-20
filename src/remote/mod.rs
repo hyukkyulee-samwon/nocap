@@ -506,20 +506,25 @@ async fn poll_tunnel(base_client: &reqwest::Client, base_url: &str, max_wait: Du
 struct CliRun { success: bool, output: Vec<u8> }
 
 fn run_cli(binary: &Path, args: &[&str], limit: Duration, with_stderr: bool) -> Option<CliRun> {
-    use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}, time::Instant};
+    use std::{io::{ErrorKind, Read}, os::{fd::OwnedFd, unix::net::UnixStream}, time::Instant};
     let deadline = Instant::now() + limit;
     let (mut stdout, writer) = UnixStream::pair().ok()?;
+    if !limit.is_zero() {
+        stdout.set_read_timeout(Some(limit)).ok()?;
+    }
     let stderr = if with_stderr { Stdio::from(OwnedFd::from(writer.try_clone().ok()?)) } else { Stdio::null() };
     let mut child = std::process::Command::new(binary)
         .args(args).stdin(Stdio::null()).stdout(Stdio::from(OwnedFd::from(writer))).stderr(stderr).spawn().ok()?;
     let (mut output, mut buf) = (Vec::new(), [0u8; 8192]);
     let drained = loop {
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() || stdout.set_read_timeout(Some(rem)).is_err() { break false; }
+        if rem.is_zero() || stdout.set_read_timeout(Some(rem)).is_err_and(|e| e.kind() != ErrorKind::InvalidInput) {
+            break false;
+        }
         match stdout.read(&mut buf) {
             Ok(0) => break true,
             Ok(n) => output.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => break false,
         }
     };
@@ -2102,7 +2107,12 @@ mod tunnel_tests {
             assert!(tokio::task::spawn_blocking(move || run_bounded(&bin, &["serve", "status", "--json"], Duration::from_millis(200))).await.unwrap().is_none() && t0.elapsed() < Duration::from_secs(5));
             let (inherited, t0) = (FakeCli::new("sleep 2 &"), std::time::Instant::now());
             assert!(run_bounded(&inherited.0, &[], Duration::from_millis(150)).is_none() && t0.elapsed() < Duration::from_secs(1));
-            assert_eq!(run_bounded(&FakeCli::new("echo '{}'").0, &[], TAILSCALE_TIMEOUT).as_deref(), Some(b"{}\n".as_slice()));
+            let fast = FakeCli::new("echo '{}'");
+            for _ in 0..10 {
+                assert_eq!(run_bounded(&fast.0, &[], TAILSCALE_TIMEOUT).as_deref(), Some(b"{}\n".as_slice()));
+            }
+            let multi_chunk = FakeCli::new("head -c 10000 /dev/zero | tr '\\0' x");
+            assert_eq!(run_bounded(&multi_chunk.0, &[], TAILSCALE_TIMEOUT).as_deref().map(<[u8]>::len), Some(10_000));
         }
 
         #[tokio::test]
