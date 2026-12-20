@@ -58,6 +58,9 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn resolve_approval(&self, device: AuthenticatedDevice, approval_id: String, resolution: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>>;
     fn relay_preview(&self, _device: AuthenticatedDevice, _req: RemoteRelayPreviewReq) -> BridgeFuture<'_, Result<RemoteRelayPreview, String>> { ready!(Err("unavailable".into())) }
     fn relay_execute(&self, _device: AuthenticatedDevice, _req: RemoteRelayExecuteReq) -> BridgeFuture<'_, Result<RemoteRelayExecuteReply, String>> { ready!(Err("unavailable".into())) }
+    fn thread_recovery(&self, _thread_id: String) -> BridgeFuture<'_, Result<ThreadRecoveryContext, String>> { ready!(Err("thread_not_found".into())) }
+    fn recover_thread(&self, _device: AuthenticatedDevice, _thread_id: String, _req: ThreadRecoverReq) -> BridgeFuture<'_, Result<ThreadRecoverReply, String>> { ready!(Err("unavailable".into())) }
+    fn dismiss_thread_recovery(&self, _device: AuthenticatedDevice, _thread_id: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> { ready!(Err("unavailable".into())) }
     fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>>;
     fn handle_ws(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> BridgeFuture<'_, ()>;
     fn handle_ws_with_shutdown(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, _shutdown: Option<watch::Receiver<bool>>) -> BridgeFuture<'_, ()> {
@@ -87,6 +90,8 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/attachments", post(upload_attachment).layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT)))
         .route("/api/remote/threads/{id}/steer", post(steer_turn))
         .route("/api/remote/threads/{id}/interrupt", post(interrupt_turn))
+        .route("/api/remote/threads/{id}/recover", post(recover_thread))
+        .route("/api/remote/threads/{id}/recovery/dismiss", post(dismiss_thread_recovery))
         .route("/api/remote/threads/{id}", delete(close_thread))
         .route("/api/remote/accounts/activate-codex", post(activate))
         .route("/api/remote/quotas/refresh", post(refresh_quotas))
@@ -109,6 +114,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/sessions/{provider}/{id}", get(session_transcript))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
+        .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
         .route("/ws/chat", get(chat))
         .merge(writes).merge(approvals)
         .route_layer(middleware::from_fn(reject_origin))
@@ -370,6 +376,17 @@ fn command_failed(reason: &str) -> Response {
         "worktree_create_failed" => error(C::INTERNAL_SERVER_ERROR, "worktree_create_failed"),
         "not_a_git_repo" => error(C::BAD_REQUEST, "not_a_git_repo"),
         "git_repo_has_no_commits" => error(C::BAD_REQUEST, "git_repo_has_no_commits"),
+        "preview_required" => error(C::BAD_REQUEST, "preview_required"),
+        "preview_expired" => error(C::BAD_REQUEST, "preview_expired"),
+        "preview_mismatch" => error(C::BAD_REQUEST, "preview_mismatch"),
+        "same_provider" => error(C::BAD_REQUEST, "same_provider"),
+        "command_id_required" => error(C::BAD_REQUEST, "command_id_required"),
+        "target_protected_capacity" => error(C::CONFLICT, "target_protected_capacity"),
+        "target_banked_reset_required" => error(C::CONFLICT, "target_banked_reset_required"),
+        "target_not_ready" => error(C::CONFLICT, "target_not_ready"),
+        "not_interrupted" => error(C::CONFLICT, "not_interrupted"),
+        "turn_active" => error(C::CONFLICT, "turn_active"),
+        "relay_dispatch_failed" => error(C::BAD_GATEWAY, "relay_dispatch_failed"),
         _ => error(C::CONFLICT, "command failed"),
     }
 }
@@ -424,6 +441,26 @@ async fn relay_preview(State(s): S, Extension(d): Device, Payload(p): Payload<Re
 async fn relay_execute(State(s): S, Extension(d): Device, Payload(p): Payload<RemoteRelayExecuteReq>) -> Response {
     match s.bridge.relay_execute(d, p).await {
         Ok(reply) => json(reply),
+        Err(e) => command_failed(&e),
+    }
+}
+async fn thread_recovery(State(s): S, Path(id): Path<String>) -> Response {
+    match s.bridge.thread_recovery(id.clone()).await {
+        Ok(ctx) if ctx.thread_id == id => json(ctx),
+        Ok(_) => command_failed("thread_not_found"),
+        Err(e) => command_failed(&e),
+    }
+}
+async fn recover_thread(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<ThreadRecoverReq>) -> Response {
+    match s.bridge.recover_thread(d, id, p).await {
+        Ok(reply) => json(reply),
+        Err(e) => command_failed(&e),
+    }
+}
+async fn dismiss_thread_recovery(State(s): S, Extension(d): Device, Path(id): Path<String>) -> Response {
+    match s.bridge.dismiss_thread_recovery(d, id).await {
+        Ok(thread) if thread.remote_shared => json(json!({ "ok": true, "thread": thread })),
+        Ok(_) => command_failed("thread_not_found"),
         Err(e) => command_failed(&e),
     }
 }

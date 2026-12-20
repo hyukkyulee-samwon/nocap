@@ -767,6 +767,15 @@ impl RemoteBridge for AppRemoteBridge {
             handle_remote_relay_execute(&state, Some(&dev), &req).await
         })
     }
+    fn thread_recovery(&self, thread_id: String) -> Bf<'_, Result<ThreadRecoveryContext, String>> {
+        Box::pin(async move { crate::recovery::build_recovery_context(&self.harness, &thread_id).await })
+    }
+    fn recover_thread(&self, dev: AuthenticatedDevice, thread_id: String, req: ThreadRecoverReq) -> Bf<'_, Result<ThreadRecoverReply, String>> {
+        Box::pin(async move { crate::recovery::recover_thread(&self.acting_for(&dev), &thread_id, &req).await })
+    }
+    fn dismiss_thread_recovery(&self, dev: AuthenticatedDevice, thread_id: String) -> Bf<'_, Result<HarnessThreadSummary, String>> {
+        Box::pin(async move { crate::recovery::dismiss_recovery(&self.acting_for(&dev), &thread_id) })
+    }
     fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("gateway stopped")?;
@@ -839,13 +848,53 @@ pub async fn post_relay_preview(State(state): App, Json(req): Json<RemoteRelayPr
     }
 }
 
+fn relay_execute_error_status(err: &str) -> StatusCode {
+    if err == "thread_not_found" || err == "not_found" {
+        StatusCode::NOT_FOUND
+    } else if err.starts_with("target_") {
+        StatusCode::CONFLICT
+    } else if err.starts_with("preview_") || err == "same_provider" {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
 pub async fn post_relay_execute(State(state): App, Json(req): Json<RemoteRelayExecuteReq>) -> impl IntoResponse {
     match handle_remote_relay_execute(&state, None, &req).await {
         Ok(reply) => Json(reply).into_response(),
-        Err(e) => {
-            let code = if e == "thread_not_found" || e == "not_found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
-            (code, Json(serde_json::json!({ "error": e }))).into_response()
-        }
+        Err(e) => (relay_execute_error_status(&e), Json(serde_json::json!({ "error": e }))).into_response(),
+    }
+}
+
+fn recovery_error_status(err: &str) -> StatusCode {
+    match err {
+        "thread_not_found" | "not_found" => StatusCode::NOT_FOUND,
+        "not_interrupted" | "turn_active" => StatusCode::CONFLICT,
+        "permission_denied" | "approval_scope_required" | "api_credit_mode_desktop_only" => StatusCode::FORBIDDEN,
+        "command_id_required" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+pub async fn get_harness_thread_recovery(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
+    match crate::recovery::build_recovery_context(&state.harness, &id).await {
+        Ok(ctx) => Json(ctx).into_response(),
+        Err(e) => err_json(recovery_error_status(&e), e),
+    }
+}
+
+pub async fn post_harness_thread_recover(State(state): App, Path(id): Path<String>, Json(req): Json<ThreadRecoverReq>) -> impl IntoResponse {
+    match crate::recovery::recover_thread(&state.harness, &id, &req).await {
+        Ok(reply) => Json(reply).into_response(),
+        Err(e) => err_json(recovery_error_status(&e), e),
+    }
+}
+
+pub async fn post_harness_thread_recovery_dismiss(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
+    match crate::recovery::dismiss_recovery(&state.harness, &id) {
+        Ok(thread) => Json(serde_json::json!({ "ok": true, "thread": thread })).into_response(),
+        Err(e) => err_json(recovery_error_status(&e), e),
     }
 }
 
@@ -1390,6 +1439,7 @@ mod tests {
             settings: ProviderSettings::default_for(provider), pending_approval_count: 0, epoch: "fixture".into(),
             last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
             model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
+            interrupted_reason: None,
         };
         let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
         ThreadSnapshot {
@@ -1896,5 +1946,24 @@ mod tests {
             r#".route("/remote/ensure", post(chat_api::post_remote_ensure))"#,
             "chat_api::spawn_remote_supervisor(&state)",
         ] { assert!(main.contains(w), "main.rs is missing {w}"); }
+    }
+
+    #[test]
+    fn relay_and_recovery_http_error_status_mapping() {
+        assert_eq!(relay_execute_error_status("target_protected_capacity"), StatusCode::CONFLICT);
+        assert_eq!(relay_execute_error_status("target_banked_reset_required"), StatusCode::CONFLICT);
+        assert_eq!(relay_execute_error_status("target_not_ready"), StatusCode::CONFLICT);
+        assert_eq!(relay_execute_error_status("preview_required"), StatusCode::BAD_REQUEST);
+        assert_eq!(relay_execute_error_status("preview_expired"), StatusCode::BAD_REQUEST);
+        assert_eq!(relay_execute_error_status("preview_mismatch"), StatusCode::BAD_REQUEST);
+        assert_eq!(relay_execute_error_status("same_provider"), StatusCode::BAD_REQUEST);
+        assert_eq!(relay_execute_error_status("thread_not_found"), StatusCode::NOT_FOUND);
+        assert_eq!(relay_execute_error_status("not_found"), StatusCode::NOT_FOUND);
+
+        assert_eq!(recovery_error_status("thread_not_found"), StatusCode::NOT_FOUND);
+        assert_eq!(recovery_error_status("not_interrupted"), StatusCode::CONFLICT);
+        assert_eq!(recovery_error_status("turn_active"), StatusCode::CONFLICT);
+        assert_eq!(recovery_error_status("permission_denied"), StatusCode::FORBIDDEN);
+        assert_eq!(recovery_error_status("command_id_required"), StatusCode::BAD_REQUEST);
     }
 }
