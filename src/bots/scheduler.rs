@@ -18,8 +18,8 @@ pub const CATCH_UP_THRESHOLD_SECS: i64 = 120;
 /// Maximum retry backoff window in minutes (caps both exponential ladder and backward clock skew).
 pub const MAX_BACKOFF_MINS: i64 = 60;
 
-/// Post-wake / startup grace window (2 minutes) during which a `CatchUp` run denied solely by
-/// `StaleQuota` preserves its due `next_run_at` while background quota sync refreshes.
+/// Post-wake / startup grace window (2 minutes) during which a due `Scheduled` or `CatchUp` run
+/// denied solely by `StaleQuota` preserves its due `next_run_at` while background quota sync refreshes.
 pub const WAKE_STALE_QUOTA_GRACE_SECS: i64 = 120;
 
 /// Inter-tick wall-clock jump (3 minutes, >> 15s cadence) indicating system sleep/wake.
@@ -45,9 +45,9 @@ pub struct CronSchedule {
     pub month: u16,
     /// Allowed days of week (`0..=6` -> bits `0..=6`, where `0 = Sunday`).
     pub dow: u8,
-    /// True when the day-of-month field started with `*` (POSIX/Vixie DOM/DOW intersection rule).
+    /// True when the day-of-month field is bare `*` (POSIX/Vixie DOM/DOW intersection rule).
     pub dom_wildcard: bool,
-    /// True when the day-of-week field started with `*` (POSIX/Vixie DOM/DOW intersection rule).
+    /// True when the day-of-week field is bare `*` (POSIX/Vixie DOM/DOW intersection rule).
     pub dow_wildcard: bool,
 }
 
@@ -767,6 +767,14 @@ pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
                 {
                     Ok(crate::bots::DispatchRunOutcome::ConcurrencyLimited) => {
                         // Preserve `rt.next_run_at <= now` so the next tick retries once a slot frees.
+                        // When `catch_up_missed == false`, refresh `next_run_at` to `now` so a multi-minute
+                        // global concurrency wait (> 120s) is not mistaken for a missed sleep slot and dropped.
+                        if !bot.schedule.catch_up_missed
+                            && rt.next_run_at.is_some_and(|due| due < now)
+                        {
+                            rt.next_run_at = Some(now);
+                            let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
+                        }
                     }
                     Ok(crate::bots::DispatchRunOutcome::AlreadyRunning { .. }) => {
                         rt.next_run_at = next_run_at;

@@ -806,6 +806,18 @@ pub struct NeedsYouItem {
     pub note: Option<String>,
 }
 
+impl NeedsYouItem {
+    pub fn has_worktree(&self) -> bool {
+        self.worktree_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+            || self
+                .worktree_branch
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+    }
+}
+
 impl Default for NeedsYouItem {
     fn default() -> Self {
         Self {
@@ -1055,12 +1067,19 @@ pub fn resolve_needs_you_callback<'a>(
     match parse_bot_callback_data(callback_data)? {
         BotTelegramCallback::NeedsYouHash(_) => {
             for item in items {
+                let has_wt = item.has_worktree();
                 for act in &item.suggested_actions {
+                    if has_wt && act.id == "acknowledge" {
+                        continue;
+                    }
                     if needs_you_callback_data(&item.id, &act.id) == callback_data {
                         return Some((item, act.id.clone()));
                     }
                 }
                 for &fallback in FALLBACK_ACTION_IDS {
+                    if has_wt && fallback == "acknowledge" {
+                        continue;
+                    }
                     if needs_you_callback_data(&item.id, fallback) == callback_data {
                         return Some((item, fallback.to_owned()));
                     }
@@ -1955,11 +1974,20 @@ pub fn format_bot_run_telegram_html(
 }
 
 pub fn build_needs_you_item_keyboard(item: &NeedsYouItem) -> Option<Value> {
-    if item.status != NeedsYouStatus::Pending || item.suggested_actions.is_empty() {
+    if item.status != NeedsYouStatus::Pending {
+        return None;
+    }
+    let has_wt = item.has_worktree();
+    let allowed: Vec<&NeedsYouAction> = item
+        .suggested_actions
+        .iter()
+        .filter(|act| !(has_wt && act.id == "acknowledge"))
+        .collect();
+    if allowed.is_empty() {
         return None;
     }
     let mut rows = Vec::new();
-    for chunk in item.suggested_actions.chunks(2) {
+    for chunk in allowed.chunks(2) {
         let row: Vec<Value> = chunk
             .iter()
             .map(|act| {
@@ -2029,7 +2057,13 @@ pub fn format_needs_you_telegram_html_and_keyboard(
             );
         }
         if allow_remote && !item.suggested_actions.is_empty() {
-            for chunk in item.suggested_actions.chunks(2) {
+            let has_wt = item.has_worktree();
+            let allowed: Vec<&NeedsYouAction> = item
+                .suggested_actions
+                .iter()
+                .filter(|act| !(has_wt && act.id == "acknowledge"))
+                .collect();
+            for chunk in allowed.chunks(2) {
                 let row: Vec<Value> = chunk
                     .iter()
                     .map(|act| {
@@ -2079,16 +2113,27 @@ pub async fn telegram_needs_you_notification_keyboard_at(
     }
     if let Ok(list) = fetch_needs_you_at(client, base_url, false, true).await
         && let Some(item) = list.items.iter().find(|i| i.id == item_id)
-        && let Some(kb) = build_needs_you_item_keyboard(item)
     {
-        return Some(kb);
+        if let Some(kb) = build_needs_you_item_keyboard(item) {
+            return Some(kb);
+        }
+        if !item.has_worktree() {
+            return Some(json!({
+                "inline_keyboard": [[
+                    {
+                        "text": "✅ 확인",
+                        "callback_data": needs_you_callback_data(item_id, "acknowledge"),
+                    },
+                    {
+                        "text": "📬 대기함 열기",
+                        "callback_data": "cb:needs_you",
+                    }
+                ]]
+            }));
+        }
     }
     Some(json!({
         "inline_keyboard": [[
-            {
-                "text": "✅ 확인",
-                "callback_data": needs_you_callback_data(item_id, "acknowledge"),
-            },
             {
                 "text": "📬 대기함 열기",
                 "callback_data": "cb:needs_you",
@@ -2113,8 +2158,12 @@ pub async fn try_handle_telegram_bot_command_at(
     chat_id: i64,
     text: &str,
 ) -> Option<(String, Option<Value>)> {
-    let mut words = text.split_whitespace();
-    let cmd = words.next().unwrap_or("").split('@').next().unwrap_or("");
+    let trimmed = text.trim();
+    let (cmd_token, rest_raw) = match trimmed.split_once(char::is_whitespace) {
+        Some((first, rest)) => (first, rest.trim()),
+        None => (trimmed, ""),
+    };
+    let cmd = cmd_token.split('@').next().unwrap_or("");
     if !matches!(cmd, "/bots" | "/bot_run" | "/needs_you") {
         return None;
     }
@@ -2130,13 +2179,13 @@ pub async fn try_handle_telegram_bot_command_at(
             Err(e) => (format!("❌ 봇 목록 조회 실패: {}", escape_html(&e)), None),
         },
         "/bot_run" => {
-            let Some(target) = words.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            if rest_raw.is_empty() {
                 return Some((
                     "사용법: <code>/bot_run &lt;봇ID_또는_이름&gt;</code>\n먼저 /bots 명령으로 목록을 확인하세요.".into(),
                     Some(json!({ "inline_keyboard": [[{ "text": "🤖 봇 목록 보기", "callback_data": "cb:bots" }]] })),
                 ));
-            };
-            match post_bot_run_at(client, base_url, target, false, true).await {
+            }
+            match post_bot_run_at(client, base_url, rest_raw, false, true).await {
                 Ok((bot_id, bot_name, outcome, _)) => (
                     format_bot_run_telegram_html(&bot_name, &bot_id, &outcome),
                     Some(quick_actions_keyboard()),
@@ -3109,6 +3158,23 @@ mod tests {
                 .unwrap();
         assert!(br_reply.contains("봇 실행 시작됨") && br_reply.contains("run-for-"));
 
+        // Multi-word `/bot_run <name with spaces>` resolves full bot name cleanly
+        let (multi_word_reply, _) = try_handle_telegram_bot_command_at(
+            &client,
+            &base_url,
+            &cfg,
+            4242,
+            "/bot_run Test & Build Health",
+        )
+        .await
+        .unwrap();
+        assert!(
+            multi_word_reply.contains("봇 실행 시작됨")
+                && multi_word_reply.contains("bot-heal")
+                && multi_word_reply.contains("run-for-"),
+            "multi-word /bot_run failed: {multi_word_reply}"
+        );
+
         let notif_kb = telegram_needs_you_notification_keyboard_at(
             &client,
             &base_url,
@@ -3122,6 +3188,42 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(ny_cb.starts_with("cb:ny:") && ny_cb.len() == 22);
+
+        // Fallback notification keyboard for unknown/worktree item MUST omit `acknowledge`
+        let fallback_kb = telegram_needs_you_notification_keyboard_at(
+            &client,
+            &base_url,
+            "bot_needs_you:bot-alpha-1234567890:ny-unknown-worktree",
+            true,
+        )
+        .await
+        .unwrap();
+        let fallback_str = fallback_kb.to_string();
+        assert!(
+            !fallback_str.contains(&needs_you_callback_data("ny-unknown-worktree", "acknowledge")),
+            "fallback keyboard must never offer acknowledge: {fallback_str}"
+        );
+        assert!(fallback_str.contains("cb:needs_you"));
+
+        // Worktree-bearing NeedsYouItem must omit `acknowledge` even if injected into suggested_actions
+        let mut wt_item = sample_needs_you("ny-wt-no-ack");
+        wt_item.worktree_path = Some("/tmp/repo/.nocap-worktrees/ny-wt".into());
+        wt_item.suggested_actions.push(NeedsYouAction {
+            id: "acknowledge".into(),
+            label_en: "Acknowledge".into(),
+            label_ko: "확인".into(),
+            style: NeedsYouActionStyle::Secondary,
+        });
+        let wt_kb = build_needs_you_item_keyboard(&wt_item).unwrap().to_string();
+        let ack_cb = needs_you_callback_data("ny-wt-no-ack", "acknowledge");
+        assert!(
+            !wt_kb.contains(&ack_cb),
+            "worktree item keyboard must omit acknowledge: {wt_kb}"
+        );
+        assert!(
+            resolve_needs_you_callback(&[wt_item], &ack_cb).is_none(),
+            "worktree item callback resolver must reject acknowledge hash"
+        );
 
         let (ny_reply, _) =
             try_handle_telegram_bot_callback_at(&client, &base_url, &cfg, 4242, &ny_cb)
