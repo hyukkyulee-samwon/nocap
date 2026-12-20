@@ -1,0 +1,1381 @@
+//! Quota-Gated Bot Admission Engine (`evaluate_gate`).
+//!
+//! Explicitly avoids the Cook Order recommendation trap (`src/advisor.rs:736-745`), where an
+//! account at `0%` quota with an expiring Banked Reset receives a high urgency score (up to 95)
+//! for human redemption. Background bots cannot redeem Banked Resets interactively and must NEVER
+//! admit a depleted (`<= 1.0%`) account regardless of attached Banked Resets.
+
+use chrono::{DateTime, Duration, Utc};
+use std::cmp::Ordering;
+
+use crate::advisor;
+use crate::models::{
+    AccountRecord, AccountSource, ApiCreditAccountSummary, BankedResetCredit, PersistedStore,
+    ProviderKind, QuotaWindow, Session5hMode, is_aggregate_weekly_window, is_primary_5h_window,
+};
+use crate::providers;
+use crate::routing::{AccountModelQuota, resolve_record_model_quota};
+
+use super::models::{
+    BotSpec, GateCandidateEval, GateDecision, GateDenyReason, QuotaTriggerMode,
+    is_within_active_hours,
+};
+
+/// Quota percentage at or below which an account/window is treated as depleted (`routing::EMPTY_PCT`).
+const DEPLETED_PCT: f64 = 1.0;
+
+/// Small floating-point tolerance for exact percentage and USD boundary comparisons.
+const EPSILON: f64 = 1e-9;
+
+#[derive(Debug, Clone)]
+pub struct GateContext<'a> {
+    pub store: &'a PersistedStore,
+    pub api_credits: &'a [ApiCreditAccountSummary],
+    pub now: DateTime<Utc>,
+    pub runs_today: u32,
+    pub spend_today_usd: f64,
+    pub is_running: bool,
+    pub backoff_until: Option<DateTime<Utc>>,
+    pub bypass_schedule_checks: bool,
+}
+
+/// Pure, deterministic quota admission check for scheduled and on-demand bot runs.
+pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
+    let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
+    let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
+    let require_5h_headroom_pct = sanitize_pct(bot.gate.require_5h_headroom_pct, 10.0);
+
+    let bot_level_denial = check_bot_preconditions(bot, ctx);
+
+    let evaluated: Vec<(GateCandidateEval, Option<DateTime<Utc>>)> = ctx
+        .store
+        .accounts
+        .iter()
+        .filter(|acc| matches_candidate_filter(acc, bot))
+        .map(|acc| {
+            evaluate_candidate(
+                acc,
+                bot,
+                ctx,
+                safety_margin_pct,
+                min_surplus_pct,
+                require_5h_headroom_pct,
+            )
+        })
+        .collect();
+
+    let candidates: Vec<GateCandidateEval> = evaluated.iter().map(|(c, _)| c.clone()).collect();
+
+    if let Some(reason) = bot_level_denial {
+        return GateDecision::deny(reason, candidates, ctx.now);
+    }
+
+    if candidates.is_empty() {
+        return GateDecision::deny(GateDenyReason::NoMatchingAccounts, candidates, ctx.now);
+    }
+
+    let winner = evaluated
+        .iter()
+        .filter(|(c, _)| c.admitted)
+        .max_by(|a, b| compare_admitted_candidates(a, b));
+
+    if let Some((best, _)) = winner {
+        return GateDecision::allow(
+            best.provider,
+            best.account_id.clone(),
+            best.label.clone(),
+            candidates,
+            ctx.now,
+        );
+    }
+
+    let primary_reason = candidates
+        .iter()
+        .filter_map(|c| c.deny_reason)
+        .max_by_key(|r| deny_reason_specificity(*r))
+        .unwrap_or(GateDenyReason::NoMatchingAccounts);
+
+    GateDecision::deny(primary_reason, candidates, ctx.now)
+}
+
+fn sanitize_pct(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        fallback
+    }
+}
+
+fn check_bot_preconditions(bot: &BotSpec, ctx: &GateContext<'_>) -> Option<GateDenyReason> {
+    if !bot.enabled {
+        return Some(GateDenyReason::BotDisabled);
+    }
+    if ctx.is_running {
+        return Some(GateDenyReason::AlreadyRunning);
+    }
+    if ctx.backoff_until.is_some_and(|until| until > ctx.now) {
+        return Some(GateDenyReason::InBackoff);
+    }
+    if !ctx.bypass_schedule_checks
+        && !is_within_active_hours(
+            bot.schedule.active_hours.as_ref(),
+            &bot.schedule.timezone,
+            ctx.now,
+        )
+    {
+        return Some(GateDenyReason::OutsideActiveHours);
+    }
+    if ctx.runs_today >= bot.gate.max_runs_per_day {
+        return Some(GateDenyReason::DailyRunCapReached);
+    }
+    if let Some(max_spend) = bot
+        .gate
+        .max_daily_spend_usd
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        && (!ctx.spend_today_usd.is_finite() || ctx.spend_today_usd >= max_spend)
+    {
+        return Some(GateDenyReason::DailySpendCapReached);
+    }
+    None
+}
+
+fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
+    if !acc.enabled {
+        return false;
+    }
+    if let Some(req_provider) = bot.provider
+        && acc.provider != req_provider
+    {
+        return false;
+    }
+    if let Some(req_account_id) = bot
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && acc.id != req_account_id
+    {
+        return false;
+    }
+    bot.gate.allow_manual_accounts || acc.source != AccountSource::Manual
+}
+
+struct PoolGauges {
+    remaining_pct: Option<f64>,
+    session_5h_remaining_pct: Option<f64>,
+    has_session_5h_window: bool,
+}
+
+fn window_percent(w: &QuotaWindow) -> Option<f64> {
+    w.remaining_percent
+        .or_else(|| w.used_percent.map(|u| 100.0 - u))
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+fn has_word(text: &str, needle: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part.eq_ignore_ascii_case(needle))
+}
+
+fn window_tagged(w: &QuotaWindow, needle: &str) -> bool {
+    has_word(&w.id, needle) || has_word(&w.label, needle)
+}
+
+fn model_scope(text: &str) -> Option<&'static str> {
+    ["opus", "sonnet", "haiku", "fable"]
+        .into_iter()
+        .find(|s| has_word(text, s))
+}
+
+fn antigravity_pool_name(w: &QuotaWindow) -> Option<&'static str> {
+    if window_tagged(w, "gemini") {
+        Some("Gemini")
+    } else if window_tagged(w, "claude") || window_tagged(w, "3p") || model_scope(&w.label).is_some()
+    {
+        Some("Claude")
+    } else {
+        None
+    }
+}
+
+/// Extracts `(weekly_or_primary_remaining_pct, session_5h_remaining_pct)` from the exact model pool
+/// resolved by `routing::resolve_record_model_quota`, preserving `mq.remaining_pct` whenever any
+/// binding window in that pool is depleted (`<= 1.0%`).
+fn extract_pool_gauges(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+    mq: &AccountModelQuota,
+) -> PoolGauges {
+    let weekly_only = acc.session_5h_mode() == Session5hMode::WeeklyOnly;
+    if !mq.is_known {
+        return PoolGauges {
+            remaining_pct: None,
+            session_5h_remaining_pct: None,
+            has_session_5h_window: false,
+        };
+    }
+    if weekly_only {
+        return PoolGauges {
+            remaining_pct: mq.remaining_pct,
+            session_5h_remaining_pct: None,
+            has_session_5h_window: false,
+        };
+    }
+
+    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
+    let usable: Vec<&QuotaWindow> = acc
+        .windows
+        .iter()
+        .filter(|w| !w.label.to_ascii_lowercase().contains("extra usage"))
+        .collect();
+
+    let pool_windows: Vec<&QuotaWindow> = match acc.provider {
+        ProviderKind::Antigravity => match mq.pool_label.as_deref() {
+            Some(family @ ("Gemini" | "Claude")) => usable
+                .into_iter()
+                .filter(|w| {
+                    antigravity_pool_name(w) == Some(family)
+                        && (primary(w) || w.window_seconds.is_none())
+                })
+                .collect(),
+            _ => usable.into_iter().filter(|w| primary(w)).collect(),
+        },
+        ProviderKind::Claude => {
+            let req_scope = requested_model.and_then(model_scope);
+            usable
+                .into_iter()
+                .filter(|w| {
+                    let win_scope = model_scope(&w.id)
+                        .or_else(|| model_scope(&w.label))
+                        .or_else(|| (w.id == "seven_day_overage_included").then_some("fable"));
+                    if let Some(tag) = win_scope {
+                        Some(tag) == req_scope
+                    } else {
+                        primary(w)
+                    }
+                })
+                .collect()
+        }
+        ProviderKind::Codex => {
+            if mq.pool_label.as_deref() == Some("Codex Spark") {
+                usable
+                    .into_iter()
+                    .filter(|w| window_tagged(w, "spark"))
+                    .collect()
+            } else {
+                usable
+                    .into_iter()
+                    .filter(|w| {
+                        !w.id.starts_with("codex-add-")
+                            && !window_tagged(w, "spark")
+                            && (primary(w)
+                                || matches!(
+                                    w.id.as_str(),
+                                    "codex-primary"
+                                        | "codex-secondary"
+                                        | "primary_window"
+                                        | "secondary_window"
+                                ))
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    let has_session_5h_window = pool_windows.iter().any(|w| is_primary_5h_window(w));
+    let session_5h_remaining_pct = pool_windows
+        .iter()
+        .filter(|w| is_primary_5h_window(w))
+        .filter_map(|w| window_percent(w))
+        .min_by(f64::total_cmp);
+
+    let non_session_remaining_pct = pool_windows
+        .iter()
+        .filter(|w| !is_primary_5h_window(w))
+        .filter_map(|w| window_percent(w))
+        .min_by(f64::total_cmp);
+
+    let remaining_pct = if mq.depleted {
+        mq.remaining_pct
+    } else {
+        non_session_remaining_pct
+            .or(session_5h_remaining_pct)
+            .or(mq.remaining_pct)
+    };
+
+    PoolGauges {
+        remaining_pct,
+        session_5h_remaining_pct,
+        has_session_5h_window,
+    }
+}
+
+fn active_banked_resets(
+    acc: &AccountRecord,
+    now: DateTime<Utc>,
+) -> impl Iterator<Item = (&BankedResetCredit, Option<DateTime<Utc>>)> {
+    acc.api_banked_resets
+        .iter()
+        .chain(&acc.manual_banked_resets)
+        .filter_map(move |b| {
+            let eff = b.effective_expires_at.or(b.expires_at);
+            if b.expires_at.is_some_and(|e| e <= now) || eff.is_some_and(|e| e <= now) {
+                None
+            } else {
+                Some((b, eff))
+            }
+        })
+}
+
+fn earliest_expiring_banked_within(
+    acc: &AccountRecord,
+    now: DateTime<Utc>,
+    within_hours: u32,
+) -> Option<DateTime<Utc>> {
+    if within_hours == 0 {
+        return None;
+    }
+    let deadline = now + Duration::hours(i64::from(within_hours));
+    active_banked_resets(acc, now)
+        .filter_map(|(_, exp)| exp.filter(|&e| e > now && e <= deadline))
+        .min()
+}
+
+fn earliest_banked_or_weekly_reset(acc: &AccountRecord, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let banked = active_banked_resets(acc, now).filter_map(|(_, exp)| exp.filter(|&t| t > now));
+    let weekly = acc
+        .windows
+        .iter()
+        .filter(|w| is_aggregate_weekly_window(w))
+        .filter_map(|w| w.resets_at.filter(|&t| t > now));
+    banked.chain(weekly).min()
+}
+
+fn has_matching_idle_5h_window(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+    mq: &AccountModelQuota,
+    now: DateTime<Utc>,
+) -> bool {
+    if acc.is_weekly_only() {
+        return false;
+    }
+    let idle = providers::find_idle_5h_windows(acc, now);
+    if idle.is_empty() {
+        return false;
+    }
+    if acc.provider == ProviderKind::Antigravity
+        && requested_model.is_some()
+        && let Some(pool_name @ ("Gemini" | "Claude")) = mq.pool_label.as_deref()
+    {
+        return idle.iter().any(|(id, label)| {
+            let is_claude = has_word(id, "claude")
+                || has_word(id, "3p")
+                || has_word(label, "claude")
+                || has_word(label, "3p")
+                || model_scope(label).is_some();
+            let is_gemini = has_word(id, "gemini") || has_word(label, "gemini");
+            match pool_name {
+                "Gemini" => is_gemini || !is_claude,
+                "Claude" => is_claude || !is_gemini,
+                _ => true,
+            }
+        });
+    }
+    true
+}
+
+fn evaluate_candidate(
+    acc: &AccountRecord,
+    bot: &BotSpec,
+    ctx: &GateContext<'_>,
+    safety_margin_pct: f64,
+    min_surplus_pct: f64,
+    require_5h_headroom_pct: f64,
+) -> (GateCandidateEval, Option<DateTime<Utc>>) {
+    let protected_pct = advisor::active_policy(&ctx.store.protected_capacity, acc.provider, ctx.now)
+        .map_or(0.0, |p| p.protected_pct)
+        .clamp(0.0, 100.0);
+    let quota_age_secs = acc
+        .last_synced_at
+        .map(|synced| (ctx.now - synced).num_seconds().max(0));
+    let requested_model = bot.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mq = resolve_record_model_quota(acc, requested_model);
+    let gauges = extract_pool_gauges(acc, requested_model, &mq);
+    let surplus_pct = gauges
+        .remaining_pct
+        .map(|rem| rem - protected_pct - safety_margin_pct);
+    let tie_reset = earliest_banked_or_weekly_reset(acc, ctx.now);
+
+    let deny = |reason: GateDenyReason, detail: String| {
+        (
+            GateCandidateEval {
+                account_id: acc.id.clone(),
+                label: acc.label.clone(),
+                provider: acc.provider,
+                remaining_pct: gauges.remaining_pct,
+                protected_pct,
+                safety_margin_pct,
+                surplus_pct,
+                session_5h_remaining_pct: gauges.session_5h_remaining_pct,
+                quota_age_secs,
+                admitted: false,
+                deny_reason: Some(reason),
+                detail,
+            },
+            tie_reset,
+        )
+    };
+
+    // 1. Freshness & sync error check
+    if acc.last_error.is_some() {
+        let reason = if acc.last_synced_at.is_none() || !mq.is_known {
+            GateDenyReason::UnknownQuota
+        } else {
+            GateDenyReason::StaleQuota
+        };
+        return deny(
+            reason,
+            "Denied: account has an unresolved quota sync error".to_owned(),
+        );
+    }
+    let Some(age_secs) = quota_age_secs else {
+        return deny(
+            GateDenyReason::UnknownQuota,
+            "Denied: account quota has never been synced".to_owned(),
+        );
+    };
+    if age_secs as u64 > bot.gate.max_quota_age_secs {
+        return deny(
+            GateDenyReason::StaleQuota,
+            format!(
+                "Denied: quota age {}s exceeds max {}s",
+                age_secs, bot.gate.max_quota_age_secs
+            ),
+        );
+    }
+
+    // 2. Known & non-depleted model pool check (explicit Cook-Order trap prevention!)
+    if !mq.is_known {
+        return deny(
+            GateDenyReason::UnknownQuota,
+            "Denied: requested model quota pool is unknown".to_owned(),
+        );
+    }
+    let Some(rem) = gauges.remaining_pct else {
+        return deny(
+            GateDenyReason::UnknownQuota,
+            "Denied: remaining quota percentage is unavailable".to_owned(),
+        );
+    };
+    if mq.depleted || rem <= DEPLETED_PCT {
+        let banked_cnt = active_banked_resets(acc, ctx.now).count();
+        let detail = if banked_cnt > 0 {
+            format!(
+                "Denied: quota depleted ({:.1}% <= {:.1}%); {} active banked reset(s) ignored to prevent Cook-Order trap",
+                mq.remaining_pct.unwrap_or(rem),
+                DEPLETED_PCT,
+                banked_cnt
+            )
+        } else {
+            format!(
+                "Denied: quota depleted ({:.1}% <= {:.1}%)",
+                mq.remaining_pct.unwrap_or(rem),
+                DEPLETED_PCT
+            )
+        };
+        return deny(GateDenyReason::QuotaDepletedOrBankedTrap, detail);
+    }
+
+    // 3. Protected capacity + safety margin + minimum surplus check
+    let surplus = rem - protected_pct - safety_margin_pct;
+    if surplus <= EPSILON || surplus + EPSILON < min_surplus_pct {
+        return deny(
+            GateDenyReason::BelowProtectedCapacity,
+            format!(
+                "Denied: surplus {:.1}% below required {:.1}% (remaining {:.1}%, protected {:.1}%, margin {:.1}%)",
+                surplus, min_surplus_pct, rem, protected_pct, safety_margin_pct
+            ),
+        );
+    }
+
+    // 4. 5h session headroom check (skipped on WeeklyOnly accounts)
+    if acc.session_5h_mode() != Session5hMode::WeeklyOnly && gauges.has_session_5h_window {
+        let Some(rem_5h) = gauges.session_5h_remaining_pct else {
+            return deny(
+                GateDenyReason::UnknownQuota,
+                "Denied: 5h session remaining percentage is unknown".to_owned(),
+            );
+        };
+        let required_5h = require_5h_headroom_pct + safety_margin_pct;
+        if rem_5h + EPSILON < required_5h {
+            return deny(
+                GateDenyReason::Session5hHeadroomLow,
+                format!(
+                    "Denied: 5h session remaining {:.1}% below required {:.1}% (headroom {:.1}% + margin {:.1}%)",
+                    rem_5h, required_5h, require_5h_headroom_pct, safety_margin_pct
+                ),
+            );
+        }
+    }
+
+    // 5. QuotaTriggerMode condition check
+    match &bot.gate.trigger {
+        QuotaTriggerMode::ScheduleOnly => {}
+        QuotaTriggerMode::Idle5h => {
+            if !has_matching_idle_5h_window(acc, requested_model, &mq, ctx.now) {
+                return deny(
+                    GateDenyReason::TriggerConditionUnmet,
+                    "Denied: no idle unstarted 5h session window available".to_owned(),
+                );
+            }
+        }
+        QuotaTriggerMode::ExpiringBankedReset { within_hours } => {
+            if surplus <= EPSILON
+                || earliest_expiring_banked_within(acc, ctx.now, *within_hours).is_none()
+            {
+                return deny(
+                    GateDenyReason::TriggerConditionUnmet,
+                    format!(
+                        "Denied: no banked reset expiring within {}h",
+                        within_hours
+                    ),
+                );
+            }
+        }
+        QuotaTriggerMode::ExpiringApiCredit {
+            within_days,
+            min_remaining_usd,
+        } => {
+            let min_usd = if min_remaining_usd.is_finite() && *min_remaining_usd >= 0.0 {
+                *min_remaining_usd
+            } else {
+                0.0
+            };
+            let max_days = i64::from(*within_days);
+            let matched = ctx.api_credits.iter().any(|s| {
+                s.account_id == acc.id
+                    && s.provider == acc.provider
+                    && !s.exhausted
+                    && !s.over_allowance
+                    && s.remaining_usd.is_finite()
+                    && s.remaining_usd > EPSILON
+                    && s.remaining_usd + EPSILON >= min_usd
+                    && s.days_until_expiry
+                        .is_some_and(|days| (0..=max_days).contains(&days))
+            });
+            if !matched {
+                return deny(
+                    GateDenyReason::TriggerConditionUnmet,
+                    format!(
+                        "Denied: no non-exhausted API credit >= ${:.2} expiring within {}d",
+                        min_usd, within_days
+                    ),
+                );
+            }
+        }
+    }
+
+    let detail = format!(
+        "Admitted: {:.1}% remaining, +{:.1}% surplus (protected {:.1}%, margin {:.1}%)",
+        rem, surplus, protected_pct, safety_margin_pct
+    );
+
+    (
+        GateCandidateEval {
+            account_id: acc.id.clone(),
+            label: acc.label.clone(),
+            provider: acc.provider,
+            remaining_pct: gauges.remaining_pct,
+            protected_pct,
+            safety_margin_pct,
+            surplus_pct: Some(surplus),
+            session_5h_remaining_pct: gauges.session_5h_remaining_pct,
+            quota_age_secs,
+            admitted: true,
+            deny_reason: None,
+            detail,
+        },
+        tie_reset,
+    )
+}
+
+fn compare_admitted_candidates(
+    (a, a_tie): &(GateCandidateEval, Option<DateTime<Utc>>),
+    (b, b_tie): &(GateCandidateEval, Option<DateTime<Utc>>),
+) -> Ordering {
+    let sa = a.surplus_pct.unwrap_or(0.0);
+    let sb = b.surplus_pct.unwrap_or(0.0);
+    if (sa - sb).abs() > EPSILON {
+        return sa.total_cmp(&sb);
+    }
+    let tie_cmp = match (a_tie, b_tie) {
+        (Some(ta), Some(tb)) => tb.cmp(ta),
+        (Some(_), None) => Ordering::Greater,
+        (None, Some(_)) => Ordering::Less,
+        (None, None) => Ordering::Equal,
+    };
+    tie_cmp.then_with(|| b.account_id.cmp(&a.account_id))
+}
+
+fn deny_reason_specificity(reason: GateDenyReason) -> u8 {
+    match reason {
+        GateDenyReason::TriggerConditionUnmet => 6,
+        GateDenyReason::Session5hHeadroomLow => 5,
+        GateDenyReason::BelowProtectedCapacity => 4,
+        GateDenyReason::QuotaDepletedOrBankedTrap => 3,
+        GateDenyReason::StaleQuota => 2,
+        GateDenyReason::UnknownQuota => 1,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{BillingInfo, NewsSnapshot, ProtectedCapacityPolicy};
+    use crate::bots::models::{ActiveHours, BotSchedule, QuotaGatePolicy};
+    use chrono::TimeZone;
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 20, 14, 0, 0)
+            .single()
+            .expect("valid test timestamp")
+    }
+
+    fn weekly_window(remaining: f64, reset_in_hours: i64) -> QuotaWindow {
+        QuotaWindow {
+            id: "seven_day".to_owned(),
+            label: "Weekly (7d)".to_owned(),
+            remaining_percent: Some(remaining),
+            used_percent: Some((100.0 - remaining).clamp(0.0, 100.0)),
+            window_seconds: Some(604_800),
+            resets_at: Some(now() + Duration::hours(reset_in_hours)),
+            extra_note: None,
+        }
+    }
+
+    fn session_5h_window(id: &str, remaining: f64, resets_at: Option<DateTime<Utc>>) -> QuotaWindow {
+        QuotaWindow {
+            id: id.to_owned(),
+            label: "Session (5h)".to_owned(),
+            remaining_percent: Some(remaining),
+            used_percent: Some((100.0 - remaining).clamp(0.0, 100.0)),
+            window_seconds: Some(18_000),
+            resets_at,
+            extra_note: None,
+        }
+    }
+
+    fn banked_reset(id: &str, expires_in_hours: i64) -> BankedResetCredit {
+        BankedResetCredit {
+            id: id.to_owned(),
+            label: format!("Banked Reset {id}"),
+            expires_at: Some(now() + Duration::hours(expires_in_hours)),
+            source: "api".to_owned(),
+            grant_id: None,
+            usable_now: Some(true),
+            use_requires_limit: Some(true),
+            effective_expires_at: None,
+            cutoff_by_subscription: None,
+            survival_policy: None,
+            clears: Vec::new(),
+        }
+    }
+
+    fn make_account(
+        id: &str,
+        provider: ProviderKind,
+        source: AccountSource,
+        plan: Option<&str>,
+        windows: Vec<QuotaWindow>,
+    ) -> AccountRecord {
+        AccountRecord {
+            id: id.to_owned(),
+            provider,
+            source,
+            label: format!("{id}-label"),
+            email: None,
+            plan: plan.map(str::to_owned),
+            native_app_note: None,
+            preferred_browser: None,
+            task_tags: Vec::new(),
+            billing: BillingInfo::default(),
+            manual_banked_resets: Vec::new(),
+            api_banked_resets: Vec::new(),
+            windows,
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: Some(now() - Duration::seconds(60)),
+            last_error: None,
+            enabled: true,
+            credentials: None,
+            claimed_perks: Vec::new(),
+        }
+    }
+
+    fn default_bot() -> BotSpec {
+        BotSpec {
+            id: "bot-test".to_owned(),
+            name: "Health Watch".to_owned(),
+            enabled: true,
+            cwd: "/tmp/repo".to_owned(),
+            prompt: "cargo test".to_owned(),
+            schedule: BotSchedule {
+                timezone: "UTC".to_owned(),
+                ..Default::default()
+            },
+            gate: QuotaGatePolicy::default(),
+            ..Default::default()
+        }
+    }
+
+    fn default_ctx<'a>(
+        store: &'a PersistedStore,
+        api_credits: &'a [ApiCreditAccountSummary],
+    ) -> GateContext<'a> {
+        GateContext {
+            store,
+            api_credits,
+            now: now(),
+            runs_today: 0,
+            spend_today_usd: 0.0,
+            is_running: false,
+            backoff_until: None,
+            bypass_schedule_checks: false,
+        }
+    }
+
+    #[test]
+    fn cook_order_trap_never_admits_zero_quota_account_with_expiring_banked_reset() {
+        // Account A has 0% weekly quota and an imminent expiring Banked Reset (2h left).
+        // `advisor::build_dashboard_at` ranks it #1 in Cook Order so a human redeems the reset.
+        // Background bots MUST reject it with `QuotaDepletedOrBankedTrap`.
+        let mut trap_acc = make_account(
+            "acc-trap",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(0.0, 96)],
+        );
+        trap_acc.api_banked_resets.push(banked_reset("br-urgent", 2));
+
+        let store_only_trap = PersistedStore {
+            accounts: vec![trap_acc.clone()],
+            ..Default::default()
+        };
+        let dash = advisor::build_dashboard_at(
+            &store_only_trap,
+            NewsSnapshot::default(),
+            "en",
+            now(),
+        );
+        assert_eq!(dash.recommendations.len(), 1);
+        assert_eq!(dash.recommendations[0].account_id, "acc-trap");
+        assert!(
+            dash.recommendations[0].score >= 60.0,
+            "Cook Order scores 0% + 2h expiring Banked Reset urgently: {}",
+            dash.recommendations[0].score
+        );
+
+        // 1. Standard ScheduleOnly bot rejects the 0% + expiring Banked Reset account.
+        let mut bot = default_bot();
+        let ctx = default_ctx(&store_only_trap, &[]);
+        let decision = evaluate_gate(&bot, &ctx);
+        assert!(!decision.admitted);
+        assert_eq!(
+            decision.deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+        assert!(decision.selected_account_id.is_none());
+        assert_eq!(decision.candidates.len(), 1);
+        assert_eq!(
+            decision.candidates[0].deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+        assert!(!decision.candidates[0].admitted);
+
+        // 2. Even when trigger is `ExpiringBankedReset`, 0% (and 1.0%) quota is NEVER admitted.
+        bot.gate.trigger = QuotaTriggerMode::ExpiringBankedReset { within_hours: 24 };
+        let decision_trigger = evaluate_gate(&bot, &ctx);
+        assert!(!decision_trigger.admitted);
+        assert_eq!(
+            decision_trigger.deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+
+        let mut boundary_1pct = trap_acc.clone();
+        boundary_1pct.windows = vec![weekly_window(1.0, 96)];
+        let store_1pct = PersistedStore {
+            accounts: vec![boundary_1pct],
+            ..Default::default()
+        };
+        let decision_1pct = evaluate_gate(&default_bot(), &default_ctx(&store_1pct, &[]));
+        assert!(!decision_1pct.admitted);
+        assert_eq!(
+            decision_1pct.deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+
+        // 3. When paired with a healthy 65%-quota account (ranked #2 by Cook Order),
+        //    evaluate_gate rejects `acc-trap` and selects `acc-healthy`.
+        let healthy_acc = make_account(
+            "acc-healthy",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(65.0, 120)],
+        );
+        let store_two = PersistedStore {
+            accounts: vec![trap_acc, healthy_acc],
+            ..Default::default()
+        };
+        let dash_two = advisor::build_dashboard_at(
+            &store_two,
+            NewsSnapshot::default(),
+            "en",
+            now(),
+        );
+        assert_eq!(
+            dash_two.recommendations[0].account_id, "acc-trap",
+            "Cook Order ranks trap #1 above healthy account"
+        );
+
+        let decision_two = evaluate_gate(&default_bot(), &default_ctx(&store_two, &[]));
+        assert!(decision_two.admitted);
+        assert_eq!(
+            decision_two.selected_account_id.as_deref(),
+            Some("acc-healthy")
+        );
+        assert_eq!(decision_two.selected_provider, Some(ProviderKind::Codex));
+        assert_eq!(
+            decision_two.candidates[0].deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+        assert!(decision_two.candidates[1].admitted);
+    }
+
+    #[test]
+    fn enforces_freshness_unknown_and_sync_error_denials() {
+        let bot = default_bot(); // max_quota_age_secs = 900
+
+        // Stale sync (901s > 900s)
+        let mut stale = make_account(
+            "acc-stale",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(90.0, 72)],
+        );
+        stale.last_synced_at = Some(now() - Duration::seconds(901));
+        let store_stale = PersistedStore {
+            accounts: vec![stale],
+            ..Default::default()
+        };
+        let dec_stale = evaluate_gate(&bot, &default_ctx(&store_stale, &[]));
+        assert!(!dec_stale.admitted);
+        assert_eq!(dec_stale.deny_reason, Some(GateDenyReason::StaleQuota));
+        assert_eq!(dec_stale.candidates[0].quota_age_secs, Some(901));
+
+        // Exact boundary (900s == 900s) passes
+        let mut exact_age = store_stale.accounts[0].clone();
+        exact_age.last_synced_at = Some(now() - Duration::seconds(900));
+        let store_exact = PersistedStore {
+            accounts: vec![exact_age],
+            ..Default::default()
+        };
+        assert!(evaluate_gate(&bot, &default_ctx(&store_exact, &[])).admitted);
+
+        // Never synced -> UnknownQuota
+        let mut unsynced = store_exact.accounts[0].clone();
+        unsynced.last_synced_at = None;
+        let store_unsynced = PersistedStore {
+            accounts: vec![unsynced],
+            ..Default::default()
+        };
+        let dec_unsynced = evaluate_gate(&bot, &default_ctx(&store_unsynced, &[]));
+        assert!(!dec_unsynced.admitted);
+        assert_eq!(dec_unsynced.deny_reason, Some(GateDenyReason::UnknownQuota));
+
+        // Unresolved sync error with cached windows -> StaleQuota
+        let mut sync_err = store_exact.accounts[0].clone();
+        sync_err.last_error = Some("HTTP 503 upstream unavailable".to_owned());
+        let store_err = PersistedStore {
+            accounts: vec![sync_err],
+            ..Default::default()
+        };
+        let dec_err = evaluate_gate(&bot, &default_ctx(&store_err, &[]));
+        assert!(!dec_err.admitted);
+        assert_eq!(dec_err.deny_reason, Some(GateDenyReason::StaleQuota));
+
+        // Incompatible model for provider -> UnknownQuota
+        let mut mismatched_model_bot = default_bot();
+        mismatched_model_bot.model = Some("claude-sonnet-4-5".to_owned());
+        let dec_unknown_pool = evaluate_gate(&mismatched_model_bot, &default_ctx(&store_exact, &[]));
+        assert!(!dec_unknown_pool.admitted);
+        assert_eq!(
+            dec_unknown_pool.deny_reason,
+            Some(GateDenyReason::UnknownQuota)
+        );
+    }
+
+    #[test]
+    fn enforces_protected_capacity_safety_margin_and_min_surplus() {
+        let bot = default_bot(); // safety_margin = 10%, min_surplus = 15%
+
+        // Active ProtectedCapacityPolicy = 30% -> requires >= 30 + 10 + 15 = 55%
+        let acc_54 = make_account(
+            "acc-54",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Ultra"),
+            vec![weekly_window(54.0, 96)],
+        );
+        let mut store = PersistedStore {
+            accounts: vec![acc_54],
+            protected_capacity: vec![ProtectedCapacityPolicy {
+                provider: ProviderKind::Claude,
+                protected_pct: 30.0,
+                protected_until: Some(now() + Duration::hours(4)),
+                note: Some("Reserved for interactive work".to_owned()),
+            }],
+            ..Default::default()
+        };
+
+        let denied = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(!denied.admitted);
+        assert_eq!(
+            denied.deny_reason,
+            Some(GateDenyReason::BelowProtectedCapacity)
+        );
+        assert_eq!(denied.candidates[0].protected_pct, 30.0);
+        assert_eq!(denied.candidates[0].surplus_pct, Some(14.0));
+
+        // At 55.0%, surplus is 15.0% >= 15.0% -> admitted
+        store.accounts[0].windows = vec![weekly_window(55.0, 96)];
+        let admitted = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(admitted.admitted);
+        assert_eq!(admitted.candidates[0].surplus_pct, Some(15.0));
+
+        // Expired ProtectedCapacityPolicy (`protected_until <= now`) is no longer active
+        store.accounts[0].windows = vec![weekly_window(35.0, 96)];
+        store.protected_capacity[0].protected_until = Some(now());
+        let after_expiry = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(after_expiry.admitted);
+        assert_eq!(after_expiry.candidates[0].protected_pct, 0.0);
+        assert_eq!(after_expiry.candidates[0].surplus_pct, Some(25.0));
+
+        // Even when min_surplus_pct == 0.0, surplus must still be strictly > 0.0
+        let mut zero_min_bot = default_bot();
+        zero_min_bot.gate.min_surplus_pct = 0.0;
+        zero_min_bot.gate.safety_margin_pct = 10.0;
+        store.protected_capacity[0].protected_until = None; // 30% active
+        store.accounts[0].windows = vec![weekly_window(40.0, 96)]; // surplus == 0.0
+        let zero_surplus = evaluate_gate(&zero_min_bot, &default_ctx(&store, &[]));
+        assert!(!zero_surplus.admitted);
+        assert_eq!(
+            zero_surplus.deny_reason,
+            Some(GateDenyReason::BelowProtectedCapacity)
+        );
+    }
+
+    #[test]
+    fn enforces_bot_level_preconditions_in_strict_order_and_active_hours_bypass() {
+        // now() is 2026-12-20T14:00:00Z (14:00 UTC)
+        let store = PersistedStore {
+            accounts: vec![make_account(
+                "acc-1",
+                ProviderKind::Codex,
+                AccountSource::OAuth,
+                Some("Pro"),
+                vec![weekly_window(90.0, 72)],
+            )],
+            ..Default::default()
+        };
+
+        let mut bot = default_bot();
+        bot.enabled = false;
+        bot.schedule.timezone = "UTC".to_owned();
+        bot.schedule.active_hours = Some(ActiveHours {
+            start_hour: 22,
+            end_hour: 6,
+        }); // 14:00 UTC is outside 22..06
+        bot.gate.max_runs_per_day = 3;
+        bot.gate.max_daily_spend_usd = Some(2.50);
+
+        let mut ctx = GateContext {
+            store: &store,
+            api_credits: &[],
+            now: now(),
+            runs_today: 3,
+            spend_today_usd: 2.50,
+            is_running: true,
+            backoff_until: Some(now() + Duration::minutes(10)),
+            bypass_schedule_checks: false,
+        };
+
+        // 1. disabled
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::BotDisabled)
+        );
+        bot.enabled = true;
+
+        // 2. already running
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::AlreadyRunning)
+        );
+        ctx.is_running = false;
+
+        // 3. backoff_until > now
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::InBackoff)
+        );
+        ctx.backoff_until = Some(now()); // expired backoff at `now` passes
+
+        // 4. outside active hours (unless bypass_schedule_checks)
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::OutsideActiveHours)
+        );
+        ctx.bypass_schedule_checks = true;
+
+        // 5. daily run cap
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::DailyRunCapReached)
+        );
+        ctx.runs_today = 2;
+
+        // 6. daily spend cap
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::DailySpendCapReached)
+        );
+        ctx.spend_today_usd = 2.49;
+
+        // All preconditions satisfied (with bypass_schedule_checks = true)
+        let admitted = evaluate_gate(&bot, &ctx);
+        assert!(admitted.admitted);
+        assert_eq!(admitted.selected_account_id.as_deref(), Some("acc-1"));
+
+        // Asia/Seoul (+09:00): 14:00 UTC == 23:00 KST, which IS inside 22..06 overnight window!
+        ctx.bypass_schedule_checks = false;
+        bot.schedule.timezone = "Asia/Seoul".to_owned();
+        assert!(evaluate_gate(&bot, &ctx).admitted);
+    }
+
+    #[test]
+    fn enforces_5h_headroom_on_capped_plans_and_skips_on_weekly_only_plans() {
+        let bot = default_bot(); // require_5h_headroom = 10%, safety_margin = 10% -> needs >= 20% 5h
+
+        // Capped Claude Max 5x with 85% weekly, 15% 5h -> denied with Session5hHeadroomLow
+        let capped_low = make_account(
+            "claude-capped",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Max 5x"),
+            vec![
+                session_5h_window("five_hour", 15.0, Some(now() + Duration::hours(2))),
+                weekly_window(85.0, 96),
+            ],
+        );
+        assert_eq!(capped_low.session_5h_mode(), Session5hMode::Capped);
+        let store_low = PersistedStore {
+            accounts: vec![capped_low],
+            ..Default::default()
+        };
+        let dec_low = evaluate_gate(&bot, &default_ctx(&store_low, &[]));
+        assert!(!dec_low.admitted);
+        assert_eq!(
+            dec_low.deny_reason,
+            Some(GateDenyReason::Session5hHeadroomLow)
+        );
+        assert_eq!(dec_low.candidates[0].remaining_pct, Some(85.0));
+        assert_eq!(dec_low.candidates[0].session_5h_remaining_pct, Some(15.0));
+
+        // Capped Claude Max 5x with 20% 5h -> admitted
+        let mut store_ok = store_low;
+        store_ok.accounts[0].windows[0].remaining_percent = Some(20.0);
+        assert!(evaluate_gate(&bot, &default_ctx(&store_ok, &[])).admitted);
+
+        // WeeklyOnly Claude Ultra & Codex Pro Max skip 5h headroom even when manual-session is 5%
+        let claude_ultra = make_account(
+            "claude-ultra",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Ultra"),
+            vec![
+                session_5h_window("manual-session", 5.0, None),
+                weekly_window(80.0, 96),
+            ],
+        );
+        assert_eq!(claude_ultra.session_5h_mode(), Session5hMode::WeeklyOnly);
+
+        let codex_promax = make_account(
+            "codex-promax",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro Max"),
+            vec![
+                session_5h_window("manual-session", 0.0, None),
+                weekly_window(70.0, 96),
+            ],
+        );
+        assert_eq!(codex_promax.session_5h_mode(), Session5hMode::WeeklyOnly);
+
+        for acc in [claude_ultra, codex_promax] {
+            let store = PersistedStore {
+                accounts: vec![acc],
+                ..Default::default()
+            };
+            let dec = evaluate_gate(&bot, &default_ctx(&store, &[]));
+            assert!(dec.admitted);
+            assert_eq!(dec.candidates[0].session_5h_remaining_pct, None);
+        }
+    }
+
+    #[test]
+    fn enforces_manual_account_opt_in_and_provider_account_filters() {
+        let manual_acc = make_account(
+            "manual-1",
+            ProviderKind::Claude,
+            AccountSource::Manual,
+            Some("Ultra"),
+            vec![weekly_window(90.0, 72)],
+        );
+        let store = PersistedStore {
+            accounts: vec![manual_acc],
+            ..Default::default()
+        };
+
+        let mut bot = default_bot();
+        let denied = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(!denied.admitted);
+        assert_eq!(
+            denied.deny_reason,
+            Some(GateDenyReason::NoMatchingAccounts)
+        );
+        assert!(denied.candidates.is_empty());
+
+        bot.gate.allow_manual_accounts = true;
+        let allowed = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(allowed.admitted);
+        assert_eq!(allowed.selected_account_id.as_deref(), Some("manual-1"));
+
+        // Provider mismatch -> NoMatchingAccounts
+        bot.provider = Some(ProviderKind::Codex);
+        assert_eq!(
+            evaluate_gate(&bot, &default_ctx(&store, &[])).deny_reason,
+            Some(GateDenyReason::NoMatchingAccounts)
+        );
+    }
+
+    #[test]
+    fn trigger_modes_idle_5h_expiring_banked_reset_and_expiring_api_credit() {
+        // 1. Idle5h: requires unstarted 5h window (>= 99%, resets_at None or <= now) on non-WeeklyOnly
+        let mut idle_bot = default_bot();
+        idle_bot.gate.trigger = QuotaTriggerMode::Idle5h;
+
+        let active_5h_acc = make_account(
+            "claude-active-5h",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Max 5x"),
+            vec![
+                session_5h_window("five_hour", 100.0, Some(now() + Duration::hours(3))),
+                weekly_window(85.0, 96),
+            ],
+        );
+        let weekly_only_acc = make_account(
+            "codex-weekly",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(90.0, 96)],
+        );
+        let store_unmet = PersistedStore {
+            accounts: vec![active_5h_acc, weekly_only_acc],
+            ..Default::default()
+        };
+        let dec_idle_unmet = evaluate_gate(&idle_bot, &default_ctx(&store_unmet, &[]));
+        assert!(!dec_idle_unmet.admitted);
+        assert_eq!(
+            dec_idle_unmet.deny_reason,
+            Some(GateDenyReason::TriggerConditionUnmet)
+        );
+
+        let idle_5h_acc = make_account(
+            "claude-idle-5h",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Max 5x"),
+            vec![
+                session_5h_window("five_hour", 100.0, None),
+                weekly_window(85.0, 96),
+            ],
+        );
+        let store_idle_ok = PersistedStore {
+            accounts: vec![idle_5h_acc],
+            ..Default::default()
+        };
+        let dec_idle_ok = evaluate_gate(&idle_bot, &default_ctx(&store_idle_ok, &[]));
+        assert!(dec_idle_ok.admitted);
+        assert_eq!(
+            dec_idle_ok.selected_account_id.as_deref(),
+            Some("claude-idle-5h")
+        );
+
+        // 2. ExpiringBankedReset { within_hours: 24 }
+        let mut banked_bot = default_bot();
+        banked_bot.gate.trigger = QuotaTriggerMode::ExpiringBankedReset { within_hours: 24 };
+
+        let mut far_banked = make_account(
+            "codex-far",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(75.0, 96)],
+        );
+        far_banked.api_banked_resets.push(banked_reset("br-far", 48));
+        let store_far = PersistedStore {
+            accounts: vec![far_banked.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_gate(&banked_bot, &default_ctx(&store_far, &[])).deny_reason,
+            Some(GateDenyReason::TriggerConditionUnmet)
+        );
+
+        let mut soon_banked = far_banked;
+        soon_banked.id = "codex-soon".to_owned();
+        soon_banked.manual_banked_resets.push(banked_reset("br-soon", 18));
+        let store_soon = PersistedStore {
+            accounts: vec![soon_banked],
+            ..Default::default()
+        };
+        let dec_banked_ok = evaluate_gate(&banked_bot, &default_ctx(&store_soon, &[]));
+        assert!(dec_banked_ok.admitted);
+        assert_eq!(
+            dec_banked_ok.selected_account_id.as_deref(),
+            Some("codex-soon")
+        );
+
+        // 3. ExpiringApiCredit { within_days: 7, min_remaining_usd: 5.0 }
+        let mut credit_bot = default_bot();
+        credit_bot.gate.trigger = QuotaTriggerMode::ExpiringApiCredit {
+            within_days: 7,
+            min_remaining_usd: 5.0,
+        };
+        let credit_acc = make_account(
+            "codex-credit",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(80.0, 96)],
+        );
+        let store_credit = PersistedStore {
+            accounts: vec![credit_acc],
+            ..Default::default()
+        };
+
+        let make_credit = |remaining_usd: f64, days: Option<i64>, exhausted: bool| {
+            ApiCreditAccountSummary {
+                account_id: "codex-credit".to_owned(),
+                provider: ProviderKind::Codex,
+                has_key: true,
+                has_admin_key: false,
+                is_active_api_credit: true,
+                monthly_allowance_usd: 25.0,
+                spent_usd: (25.0 - remaining_usd).max(0.0),
+                remaining_usd,
+                balance_source: "local_estimate".to_owned(),
+                live_synced_at: None,
+                resets_monthly: true,
+                next_expiry_iso: Some("2026-12-25".to_owned()),
+                days_until_expiry: days,
+                exhausted,
+                over_allowance: false,
+                verified_models: Vec::new(),
+            }
+        };
+
+        // Exhausted, low balance ($4.50), or too far out (10d) -> TriggerConditionUnmet
+        for bad in [
+            make_credit(12.0, Some(3), true),
+            make_credit(4.5, Some(3), false),
+            make_credit(12.0, Some(10), false),
+            make_credit(12.0, Some(-1), false),
+        ] {
+            let dec = evaluate_gate(&credit_bot, &default_ctx(&store_credit, &[bad]));
+            assert!(!dec.admitted);
+            assert_eq!(dec.deny_reason, Some(GateDenyReason::TriggerConditionUnmet));
+        }
+
+        // Valid expiring credit ($12.00 remaining, 0 days = expires today) -> Admitted
+        let valid_credit = [make_credit(12.0, Some(0), false)];
+        let dec_credit_ok = evaluate_gate(&credit_bot, &default_ctx(&store_credit, &valid_credit));
+        assert!(dec_credit_ok.admitted);
+        assert_eq!(
+            dec_credit_ok.selected_account_id.as_deref(),
+            Some("codex-credit")
+        );
+    }
+
+    #[test]
+    fn selects_highest_surplus_and_breaks_ties_by_earliest_expiry_or_reset() {
+        let bot = default_bot(); // safety_margin = 10%, min_surplus = 15%
+
+        // Acc A: 70% remaining, 0% protected -> 60% surplus, resets in 72h
+        let acc_a = make_account(
+            "acc-a",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(70.0, 72)],
+        );
+        // Acc B: 85% remaining, 30% protected -> 45% surplus, resets in 12h
+        let acc_b = make_account(
+            "acc-b",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Ultra"),
+            vec![weekly_window(85.0, 12)],
+        );
+        let store_surplus = PersistedStore {
+            accounts: vec![acc_b, acc_a.clone()],
+            protected_capacity: vec![ProtectedCapacityPolicy {
+                provider: ProviderKind::Claude,
+                protected_pct: 30.0,
+                protected_until: None,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        // Acc A wins on higher surplus (60% > 45%)
+        let dec_surplus = evaluate_gate(&bot, &default_ctx(&store_surplus, &[]));
+        assert!(dec_surplus.admitted);
+        assert_eq!(dec_surplus.selected_account_id.as_deref(), Some("acc-a"));
+
+        // Tie-break: Acc C also has 70% remaining (60% surplus) on Codex, with an expiring banked reset in 8h (< 72h)
+        let mut acc_c = make_account(
+            "acc-c",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(70.0, 96)],
+        );
+        acc_c.api_banked_resets.push(banked_reset("br-tie", 8));
+
+        let store_tie = PersistedStore {
+            accounts: vec![acc_a, acc_c],
+            ..Default::default()
+        };
+        let dec_tie = evaluate_gate(&bot, &default_ctx(&store_tie, &[]));
+        assert!(dec_tie.admitted);
+        assert_eq!(dec_tie.selected_account_id.as_deref(), Some("acc-c"));
+    }
+}
