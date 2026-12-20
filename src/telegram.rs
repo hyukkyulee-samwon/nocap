@@ -99,6 +99,9 @@ const BOT_COMMANDS: &[(&str, &str)] = &[
     ("start5h", "⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)"),
     ("switch", "⚡ 계정 전환 (Codex · Claude · Antigravity)"),
     ("sessions", "💻 실행 중인 AI 코딩 세션 확인"),
+    ("bots", "쿼터 게이트 봇 목록 및 상태"),
+    ("bot_run", "특정 봇 즉시 실행 (/bot_run <id>)"),
+    ("needs_you", "내 결정 대기함 (Needs You)"),
     ("refresh", "🔄 전체 쿼터 & 리셋 피드 강제 새로고침"),
     ("help", "📖 명령어 안내"),
 ];
@@ -155,7 +158,7 @@ pub fn perks_message_blocks(report: &str) -> Vec<String> {
     blocks
 }
 
-fn truncate_html_safe(html: &str) -> String {
+pub fn truncate_html_safe(html: &str) -> String {
     let Some((cut, _)) = html.char_indices().nth(3950) else { return html.to_owned() };
     if html.chars().count() <= 4000 {
         return html.to_owned();
@@ -197,8 +200,115 @@ pub async fn answer_callback_query(client: &Client, token: &str, callback_id: &s
 pub fn quick_actions_keyboard() -> Value {
     json!({ "inline_keyboard": [
         [{ "text": "🔥 1순위 조회", "callback_data": "cb:cook" }, { "text": "⏱️ 5h 시동", "callback_data": "cb:start5h" }],
-        [{ "text": "⚡ 계정 전환", "callback_data": "cb:switch_menu" }, { "text": "💻 세션 상태", "callback_data": "cb:sessions" }]
+        [{ "text": "⚡ 계정 전환", "callback_data": "cb:switch_menu" }, { "text": "💻 세션 상태", "callback_data": "cb:sessions" }],
+        [{ "text": "🤖 쿼터 봇", "callback_data": "cb:bots" }, { "text": "📬 내 결정 대기함", "callback_data": "cb:needs_you" }]
     ]})
+}
+
+pub const TELEGRAM_CALLBACK_DATA_MAX_BYTES: usize = 64;
+
+pub fn is_authorized_remote_command(cfg: &TelegramSettings, chat_id: i64) -> bool {
+    cfg.enabled && cfg.allow_remote_commands && cfg.chat_id == Some(chat_id)
+}
+
+/// Compact deterministic Telegram `callback_data` (22 bytes, well under Telegram's 64-byte cap)
+/// for triggering a bot run (`cb:br:<16hex>`).
+pub fn bot_run_callback_data(bot_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(bot_id.as_bytes());
+    format!("cb:br:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+}
+
+/// Compact deterministic Telegram `callback_data` (22 bytes, well under Telegram's 64-byte cap)
+/// for responding to a `(item_id, action_id)` Needs-You prompt (`cb:ny:<16hex>`).
+pub fn needs_you_callback_data(item_id: &str, action_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(item_id.as_bytes());
+    h.update([0u8]);
+    h.update(action_id.as_bytes());
+    let d = h.finalize();
+    format!("cb:ny:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+}
+
+/// Encodes `bot_run:<id>` when it fits cleanly within Telegram's 64-byte cap, falling back to `cb:br:<16hex>`.
+#[allow(dead_code)]
+pub fn bot_run_direct_callback_data(bot_id: &str) -> String {
+    let clean = bot_id.trim();
+    if !clean.is_empty()
+        && !clean.bytes().any(|b| b.is_ascii_whitespace())
+        && "bot_run:".len() + clean.len() <= TELEGRAM_CALLBACK_DATA_MAX_BYTES
+    {
+        format!("bot_run:{clean}")
+    } else {
+        bot_run_callback_data(clean)
+    }
+}
+
+/// Encodes `bot_ny:<item_id>:<action_id>` when it fits cleanly within Telegram's 64-byte cap,
+/// falling back to `cb:ny:<16hex>`.
+#[allow(dead_code)]
+pub fn bot_ny_direct_callback_data(item_id: &str, action_id: &str) -> String {
+    let (item, act) = (item_id.trim(), action_id.trim());
+    if !item.is_empty()
+        && !act.is_empty()
+        && !item.contains(':')
+        && !act.contains(':')
+        && !item.bytes().any(|b| b.is_ascii_whitespace())
+        && !act.bytes().any(|b| b.is_ascii_whitespace())
+        && "bot_ny:".len() + item.len() + 1 + act.len() <= TELEGRAM_CALLBACK_DATA_MAX_BYTES
+    {
+        format!("bot_ny:{item}:{act}")
+    } else {
+        needs_you_callback_data(item, act)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotTelegramCallback {
+    ListBots,
+    ListNeedsYou,
+    RunBotHash(String),
+    RunBotDirect(String),
+    NeedsYouHash(String),
+    NeedsYouDirect { item_id: String, action_id: String },
+}
+
+pub fn parse_bot_callback_data(data: &str) -> Option<BotTelegramCallback> {
+    if data.is_empty() || data.len() > TELEGRAM_CALLBACK_DATA_MAX_BYTES {
+        return None;
+    }
+    match data {
+        "cb:bots" => return Some(BotTelegramCallback::ListBots),
+        "cb:needs_you" => return Some(BotTelegramCallback::ListNeedsYou),
+        _ => {}
+    }
+    if let Some(hex) = data.strip_prefix("cb:br:") {
+        return (hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| BotTelegramCallback::RunBotHash(hex.to_ascii_lowercase()));
+    }
+    if let Some(id) = data.strip_prefix("bot_run:").or_else(|| data.strip_prefix("cb:bot_run:")) {
+        let clean = id.trim();
+        return (!clean.is_empty() && !clean.bytes().any(|b| b.is_ascii_whitespace()))
+            .then(|| BotTelegramCallback::RunBotDirect(clean.to_owned()));
+    }
+    if let Some(hex) = data.strip_prefix("cb:ny:") {
+        return (hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| BotTelegramCallback::NeedsYouHash(hex.to_ascii_lowercase()));
+    }
+    if let Some(rest) = data.strip_prefix("bot_ny:").or_else(|| data.strip_prefix("cb:bot_ny:")) {
+        let (item_id, action_id) = rest.rsplit_once(':')?;
+        let (item_clean, act_clean) = (item_id.trim(), action_id.trim());
+        return (!item_clean.is_empty()
+            && !act_clean.is_empty()
+            && !item_clean.bytes().any(|b| b.is_ascii_whitespace())
+            && !act_clean.bytes().any(|b| b.is_ascii_whitespace()))
+        .then(|| BotTelegramCallback::NeedsYouDirect {
+            item_id: item_clean.to_owned(),
+            action_id: act_clean.to_owned(),
+        });
+    }
+    None
 }
 
 #[allow(dead_code)]
@@ -332,5 +442,77 @@ mod tests {
         let cb = redeem_kb.unwrap()["inline_keyboard"][0][0]["callback_data"].as_str().unwrap().to_owned();
         assert!(cb.len() <= 64 && cb.starts_with("cb:rd:"));
         assert_eq!(cb, redeem_callback_data("claude-oauth-12345678-1234-4567-8901-abcdef123456", "claude-ce-grant-1234567890-0-0"));
+    }
+
+    #[test]
+    fn bot_commands_and_64_byte_bot_callbacks_build_and_parse_safely() {
+        let cmds: Vec<&str> = BOT_COMMANDS.iter().map(|(c, _)| *c).collect();
+        for required in ["bots", "bot_run", "needs_you"] {
+            assert!(cmds.contains(&required), "missing command {required}");
+        }
+        let kb = quick_actions_keyboard().to_string();
+        assert!(kb.contains("cb:bots") && kb.contains("cb:needs_you"));
+
+        let huge_id = "bot-".to_owned() + &"a1b2c3d4e5f6".repeat(12);
+        let br = bot_run_callback_data(&huge_id);
+        assert_eq!(br.len(), 22);
+        assert!(br.len() <= TELEGRAM_CALLBACK_DATA_MAX_BYTES && br.starts_with("cb:br:"));
+        assert!(matches!(parse_bot_callback_data(&br), Some(BotTelegramCallback::RunBotHash(_))));
+
+        let ny1 = needs_you_callback_data("item:alpha", "merge_worktree");
+        let ny2 = needs_you_callback_data("item", "alpha:merge_worktree");
+        assert_eq!(ny1.len(), 22);
+        assert_ne!(ny1, ny2, "NUL delimiter must prevent tuple boundary collisions");
+        assert!(matches!(parse_bot_callback_data(&ny1), Some(BotTelegramCallback::NeedsYouHash(_))));
+
+        let direct_br = bot_run_direct_callback_data("health-01");
+        assert_eq!(direct_br, "bot_run:health-01");
+        assert_eq!(
+            parse_bot_callback_data(&direct_br),
+            Some(BotTelegramCallback::RunBotDirect("health-01".into()))
+        );
+        let fallback_br = bot_run_direct_callback_data(&huge_id);
+        assert_eq!(fallback_br, br);
+
+        let direct_ny = bot_ny_direct_callback_data("ny-001", "merge_worktree");
+        assert_eq!(direct_ny, "bot_ny:ny-001:merge_worktree");
+        assert_eq!(
+            parse_bot_callback_data(&direct_ny),
+            Some(BotTelegramCallback::NeedsYouDirect {
+                item_id: "ny-001".into(),
+                action_id: "merge_worktree".into(),
+            })
+        );
+        let fallback_ny = bot_ny_direct_callback_data(&huge_id, "discard_worktree");
+        assert_eq!(fallback_ny.len(), 22);
+        assert!(fallback_ny.starts_with("cb:ny:"));
+
+        assert_eq!(parse_bot_callback_data("cb:bots"), Some(BotTelegramCallback::ListBots));
+        assert_eq!(parse_bot_callback_data("cb:needs_you"), Some(BotTelegramCallback::ListNeedsYou));
+        for invalid in [
+            "",
+            "cb:cook",
+            "bot_run:",
+            "bot_ny:only_one",
+            "bot_ny::act",
+            "bot_ny:item:",
+            "cb:br:not16hex",
+            "cb:ny:zzzzzzzzzzzzzzzz",
+            &format!("bot_run:{}", "x".repeat(60)),
+            &format!("bot_ny:{}:merge", "y".repeat(60)),
+        ] {
+            assert!(parse_bot_callback_data(invalid).is_none(), "expected None for {invalid}");
+        }
+
+        let mut cfg = TelegramSettings {
+            enabled: true,
+            chat_id: Some(777),
+            allow_remote_commands: true,
+            ..Default::default()
+        };
+        assert!(is_authorized_remote_command(&cfg, 777));
+        assert!(!is_authorized_remote_command(&cfg, 888));
+        cfg.allow_remote_commands = false;
+        assert!(!is_authorized_remote_command(&cfg, 777));
     }
 }
