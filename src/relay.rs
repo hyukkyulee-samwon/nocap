@@ -555,6 +555,35 @@ pub fn assemble_relay_prompt(
     prompt
 }
 
+pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: Provider) -> Result<(), String> {
+    let target_kind = provider_kind(target);
+    if !dash.accounts.iter().any(|a| a.enabled && a.provider == target_kind) {
+        return Ok(());
+    }
+    let plan = crate::routing::plan_execution(
+        dash,
+        &crate::routing::RoutingQuery {
+            provider: Some(target_kind),
+            ..Default::default()
+        },
+    );
+    if !plan.ready_to_launch && plan.alternative.is_none() {
+        if plan.blocking_reason.as_deref() == Some("Protected capacity")
+            || plan
+                .selected
+                .as_ref()
+                .is_some_and(|r| r.eligible_remaining_pct.is_some_and(|p| p <= 0.0))
+        {
+            return Err("target_protected_capacity".into());
+        }
+        if plan.required_action.is_some() {
+            return Err("target_banked_reset_required".into());
+        }
+        return Err("target_not_ready".into());
+    }
+    Ok(())
+}
+
 pub async fn execute_relay_handoff(
     harness: &HarnessManager,
     dash: &DashboardResponse,
@@ -571,35 +600,42 @@ pub async fn execute_relay_handoff(
         harness
     };
     harness.require_write()?;
-    let preview = if let Some(pid) = req.preview_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        let cached = take_cached_preview(pid, harness.is_remote()).ok_or_else(|| "preview_expired".to_owned())?;
-        // Re-verify live visibility if remote so unshared sources still fail closed.
-        if harness.is_remote() {
-            if let Some(tid) = cached.source_thread_id.as_deref() {
-                let still_shared = harness.get_snapshot(tid).is_some_and(|s| s.thread.remote_shared);
-                if !still_shared { return Err("thread_not_found".into()); }
-            } else if let Some(sid) = cached.source_session_id.as_deref() {
-                if !harness.may_resume(cached.source_provider, sid) { return Err("thread_not_found".into()); }
+    let pid = req
+        .preview_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "preview_required".to_owned())?;
+    let preview = take_cached_preview(pid, harness.is_remote()).ok_or_else(|| "preview_expired".to_owned())?;
+    // Re-verify live visibility if remote so unshared sources still fail closed.
+    if harness.is_remote() {
+        if let Some(tid) = preview.source_thread_id.as_deref() {
+            let still_shared = harness.get_snapshot(tid).is_some_and(|s| s.thread.remote_shared);
+            if !still_shared {
+                return Err("thread_not_found".into());
+            }
+        } else if let Some(sid) = preview.source_session_id.as_deref() {
+            if !harness.may_resume(preview.source_provider, sid) {
+                return Err("thread_not_found".into());
             }
         }
-        cached
-    } else {
-        build_relay_preview(
-            harness,
-            dash,
-            &RemoteRelayPreviewReq {
-                source_thread_id: req.source_thread_id.clone(),
-                source_provider: req.source_provider,
-                source_session_id: req.source_session_id.clone(),
-                target_provider: Some(req.target_provider),
-            },
-            harness.is_remote(),
-        )
-        .await?
-    };
+    }
+    if req
+        .source_thread_id
+        .as_deref()
+        .is_some_and(|tid| preview.source_thread_id.as_deref() != Some(tid))
+        || req
+            .source_session_id
+            .as_deref()
+            .is_some_and(|sid| preview.source_session_id.as_deref() != Some(sid))
+        || req.source_provider.is_some_and(|sp| sp != preview.source_provider)
+    {
+        return Err("preview_mismatch".into());
+    }
     if req.target_provider == preview.source_provider {
         return Err("same_provider".into());
     }
+    check_target_dispatch_readiness(dash, req.target_provider)?;
     let shared = if harness.is_remote() {
         if !preview.preserve_remote_shared {
             return Err("thread_not_found".into());
@@ -609,12 +645,12 @@ pub async fn execute_relay_handoff(
         req.preserve_remote_shared.unwrap_or(preview.preserve_remote_shared)
     };
     let prompt = assemble_relay_prompt(&preview, &req.included_section_ids, req.custom_prompt.as_deref());
-    let dedupe_key = req.preview_id.as_deref().filter(|s| !s.trim().is_empty()).map(|pid| launch_key(pid, req, &prompt));
-    if let Some(ref key) = dedupe_key {
+    let dedupe_key = launch_key(pid, req, &prompt);
+    {
         let now = Instant::now();
         let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, (_, at)| now.duration_since(*at) < PREVIEW_TTL);
-        if let Some((existing_id, _)) = guard.get(key) {
+        if let Some((existing_id, _)) = guard.get(&dedupe_key) {
             return Ok(RemoteRelayExecuteReply {
                 ok: true,
                 thread_id: Some(existing_id.clone()),
@@ -657,13 +693,13 @@ pub async fn execute_relay_handoff(
                 err
             }
         })?;
-    if let Some(key) = dedupe_key {
+    {
         let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
         while guard.len() >= PREVIEW_CACHE_CAP {
             let Some(oldest) = guard.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else { break };
             guard.remove(&oldest);
         }
-        guard.insert(key, (thread.thread_id.clone(), Instant::now()));
+        guard.insert(dedupe_key, (thread.thread_id.clone(), Instant::now()));
     }
     Ok(RemoteRelayExecuteReply {
         ok: true,
@@ -908,9 +944,9 @@ while read -r _; do :; done
             custom_prompt: Some("Continue".into()),
             create_worktree: false,
             preserve_remote_shared: None,
-            preview_id: None,
+            preview_id: p.preview_id.clone(),
         };
-        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, true).await.unwrap_err(), "thread_not_found");
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, true).await.unwrap_err(), "preview_expired");
         assert_eq!(
             execute_relay_handoff(&harness.remote_only(), &dash, &execute, false).await.unwrap_err(),
             "permission_denied"
@@ -933,14 +969,185 @@ while read -r _; do :; done
             if !thread.remote_shared && thread.parent_thread_id.as_deref() == Some("source")));
 
         harness.set_remote_shared("source", true).unwrap();
+        let remote = harness.with_remote_scope(true, false);
+        let rp = build_relay_preview(&remote, &dash, &request(), true).await.unwrap();
+        assert!(rp.preserve_remote_shared);
+        execute.preview_id = rp.preview_id.clone();
         execute.cwd = None;
         execute.preserve_remote_shared = Some(false);
-        let remote = harness.with_remote_scope(true, false);
+        harness.set_remote_shared("source", false).unwrap();
+        assert_eq!(execute_relay_handoff(&remote, &dash, &execute, true).await.unwrap_err(), "thread_not_found");
+        harness.set_remote_shared("source", true).unwrap();
         let reply = execute_relay_handoff(&remote, &dash, &execute, true).await.unwrap();
         let id = reply.thread_id.unwrap();
         let child = remote.list_threads().into_iter().find(|t| t.thread_id == id).unwrap();
         assert!(child.remote_shared);
         assert_eq!(child.parent_thread_id.as_deref(), Some("source"));
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn execute_requires_valid_non_expired_matching_preview_id() {
+        let dir = Fixture::new();
+        let harness = dir.harness(snapshot());
+        let dash = dashboard();
+        let req = request();
+        let mut execute = RemoteRelayExecuteReq {
+            source_thread_id: Some("source".into()),
+            source_provider: Some(Provider::Codex),
+            source_session_id: Some("native".into()),
+            target_provider: Provider::Claude,
+            cwd: Some(dir.0.to_string_lossy().into_owned()),
+            included_section_ids: vec!["objective".into()],
+            custom_prompt: Some("Continue".into()),
+            create_worktree: false,
+            preserve_remote_shared: None,
+            preview_id: None,
+        };
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_required");
+        execute.preview_id = Some("   ".into());
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_required");
+        execute.preview_id = Some("missing-preview-id".into());
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_expired");
+
+        let expired = build_relay_preview(&harness, &dash, &req, false).await.unwrap();
+        let expired_id = expired.preview_id.clone().unwrap();
+        {
+            let mut guard = preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.get_mut(&expired_id).unwrap().created_at = Instant::now() - PREVIEW_TTL - Duration::from_secs(1);
+        }
+        execute.preview_id = Some(expired_id);
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_expired");
+
+        let valid = build_relay_preview(&harness, &dash, &req, false).await.unwrap();
+        execute.preview_id = valid.preview_id.clone();
+
+        execute.source_thread_id = Some("wrong-thread".into());
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_mismatch");
+        execute.source_thread_id = Some("source".into());
+
+        execute.source_session_id = Some("wrong-session".into());
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_mismatch");
+        execute.source_session_id = Some("native".into());
+
+        execute.source_provider = Some(Provider::Antigravity);
+        assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_mismatch");
+        execute.source_provider = Some(Provider::Codex);
+
+        let reply = execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap();
+        assert!(reply.ok && reply.thread_id.is_some());
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn execute_enforces_protected_capacity_and_launch_readiness_with_alternative_fallback() {
+        use crate::models::{AccountRecord, ProtectedCapacityPolicy, ProviderKind};
+        use chrono::{DateTime, Duration as ChronoDuration, Utc};
+
+        let now: DateTime<Utc> = "2030-01-12T11:00:00Z".parse().unwrap();
+        let claude_account = |id: &str, rem: f64, reset_mins: i64, banked_hours: Option<i64>| -> AccountRecord {
+            let banked = banked_hours
+                .map(|hrs| {
+                    json!([{
+                        "id": format!("grant-{id}"),
+                        "source": "manual",
+                        "label": "Banked Reset",
+                        "usable_now": true,
+                        "expires_at": now + ChronoDuration::hours(hrs),
+                    }])
+                })
+                .unwrap_or_else(|| json!([]));
+            serde_json::from_value(json!({
+                "id": id,
+                "provider": "claude",
+                "label": format!("Claude {id}"),
+                "enabled": true,
+                "source": "manual",
+                "task_tags": ["coding"],
+                "manual_banked_resets": banked,
+                "windows": [{
+                    "id": "seven_day",
+                    "label": "Weekly (7d)",
+                    "remaining_percent": rem,
+                    "used_percent": 100.0 - rem,
+                    "window_seconds": 604_800,
+                    "resets_at": now + ChronoDuration::minutes(reset_mins),
+                }],
+            }))
+            .unwrap()
+        };
+        let build_dash = |accounts: Vec<AccountRecord>, protected_capacity: Vec<ProtectedCapacityPolicy>| {
+            advisor::build_dashboard_at(
+                &PersistedStore { accounts, protected_capacity, ..Default::default() },
+                NewsSnapshot::default(),
+                "en",
+                now,
+            )
+        };
+
+        let dir = Fixture::new();
+        let harness = dir.harness(snapshot());
+        let p = build_relay_preview(&harness, &dashboard(), &request(), false).await.unwrap();
+        let execute = RemoteRelayExecuteReq {
+            source_thread_id: Some("source".into()),
+            source_provider: Some(Provider::Codex),
+            source_session_id: None,
+            target_provider: Provider::Claude,
+            cwd: Some(dir.0.to_string_lossy().into_owned()),
+            included_section_ids: vec!["plan".into()],
+            custom_prompt: Some("Continue".into()),
+            create_worktree: false,
+            preserve_remote_shared: None,
+            preview_id: p.preview_id.clone(),
+        };
+
+        // 1. Protected capacity blocks when remaining <= protected_pct and no alternative exists.
+        let dash_protected = build_dash(
+            vec![claude_account("c-prot", 30.0, 3600, None)],
+            vec![ProtectedCapacityPolicy {
+                provider: ProviderKind::Claude,
+                protected_pct: 40.0,
+                protected_until: Some(now + ChronoDuration::hours(6)),
+                note: Some("Reserve for review".into()),
+            }],
+        );
+        assert_eq!(
+            execute_relay_handoff(&harness, &dash_protected, &execute, false).await.unwrap_err(),
+            "target_protected_capacity"
+        );
+        assert_eq!(harness.list_threads().len(), 1);
+
+        // 2. Exhausted account with a usable banked reset requires redeeming first.
+        let dash_banked = build_dash(vec![claude_account("c-banked", 0.0, 3600, Some(2))], vec![]);
+        assert_eq!(
+            execute_relay_handoff(&harness, &dash_banked, &execute, false).await.unwrap_err(),
+            "target_banked_reset_required"
+        );
+        assert_eq!(harness.list_threads().len(), 1);
+
+        // 3. Exhausted account with no banked reset (or no ready capacity) is rejected as target_not_ready.
+        let dash_not_ready = build_dash(vec![claude_account("c-empty", 0.0, 3600, None)], vec![]);
+        assert_eq!(
+            execute_relay_handoff(&harness, &dash_not_ready, &execute, false).await.unwrap_err(),
+            "target_not_ready"
+        );
+        assert_eq!(harness.list_threads().len(), 1);
+
+        // 4. Another ready account on the same provider (even when top-ranked account needs a banked reset) allows dispatch via plan.alternative.
+        let dash_with_alt = build_dash(
+            vec![
+                claude_account("c-top-blocked", 0.0, 3600, Some(1)),
+                claude_account("c-alt-ready", 65.0, 8640, None),
+            ],
+            vec![],
+        );
+        let plan = crate::routing::plan_execution(
+            &dash_with_alt,
+            &crate::routing::RoutingQuery { provider: Some(ProviderKind::Claude), ..Default::default() },
+        );
+        assert!(!plan.ready_to_launch && plan.alternative.is_some());
+        let reply = execute_relay_handoff(&harness, &dash_with_alt, &execute, false).await.unwrap();
+        assert!(reply.ok && reply.thread_id.is_some());
         harness.shutdown().await;
     }
 
