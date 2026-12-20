@@ -1185,6 +1185,7 @@ impl Notifier {
 
         for (credit, is_api) in credits {
             let Some(exp) = credit.effective_expires_at.or(credit.expires_at) else { continue };
+            let cid = credit.id.trim();
             let auto_key = (is_api && auto_enabled_for_acc)
                 .then(|| crate::auto_redeem_credit_key(acc, credit))
                 .flatten();
@@ -1196,7 +1197,7 @@ impl Notifier {
                 if auto_key.is_some() && (now - exp) <= Duration::hours(6) {
                     let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
                     let bucket = (exp.timestamp() + 300) / 600;
-                    if st.should_fire_bucketed(&format!("banked-auto-missed-{}", acc.id), bucket, "", now, 24) {
+                    if st.should_fire_bucketed(&format!("banked-auto-missed-{}-{cid}", acc.id), bucket, "", now, 24) {
                         fired.push(self.quota_alert(
                             acc.provider,
                             format!("❌ 리셋권 자동 사용 놓침 · {provider}"),
@@ -1215,7 +1216,7 @@ impl Notifier {
                 let bucket = (trigger_at.timestamp() + 300) / 600;
                 for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분"), (1, "1분")] {
                     if !in_countdown_window(secs_to_trigger, m)
-                        || !st.should_fire_bucketed(&format!("banked-auto-pre-{}", acc.id), bucket, &format!("-{m}"), now, 24)
+                        || !st.should_fire_bucketed(&format!("banked-auto-pre-{}-{cid}", acc.id), bucket, &format!("-{m}"), now, 24)
                     {
                         continue;
                     }
@@ -1248,7 +1249,7 @@ impl Notifier {
                 let bucket = (exp.timestamp() + 300) / 600;
                 for &(m, label) in &[(60u32, "1시간"), (15, "15분"), (5, "5분"), (1, "1분")] {
                     if !in_countdown_window(secs_left, m)
-                        || !st.should_fire_bucketed(&format!("banked-exp-pre-{}", acc.id), bucket, &format!("-{m}"), now, 24)
+                        || !st.should_fire_bucketed(&format!("banked-exp-pre-{}-{cid}", acc.id), bucket, &format!("-{m}"), now, 24)
                     {
                         continue;
                     }
@@ -1633,6 +1634,110 @@ mod tests {
             ("⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!".into(), "important".into()),
         ]);
         assert!(coalesced[0].0.contains("리셋권 5분 뒤 자동 사용"));
+
+        // 8) Two distinct credits on the same account expiring 10 minutes apart (adjacent 10m buckets)
+        // must NOT suppress each other's 1m pre-redeem or manual expiry alerts.
+        let exp_a = base + Duration::minutes(20);
+        let exp_b = base + Duration::minutes(30); // +10m => bucket + 1
+        let mut two_credits = make_acc(25.0, 604_800, "Weekly (7d)", 5 * 86_400);
+        two_credits.id = "codex-two-credits".into();
+        two_credits.provider = ProviderKind::Codex;
+        two_credits.api_banked_resets = vec![
+            BankedResetCredit {
+                id: "br-a".into(),
+                label: "Reset #A".into(),
+                source: "codex_api".into(),
+                expires_at: Some(exp_a),
+                effective_expires_at: None,
+                cutoff_by_subscription: None,
+                grant_id: None,
+                survival_policy: None,
+                usable_now: Some(true),
+                use_requires_limit: Some(false),
+                clears: vec![],
+            },
+            BankedResetCredit {
+                id: "br-b".into(),
+                label: "Reset #B".into(),
+                source: "codex_api".into(),
+                expires_at: Some(exp_b),
+                effective_expires_at: None,
+                cutoff_by_subscription: None,
+                grant_id: None,
+                survival_policy: None,
+                usable_now: Some(true),
+                use_requires_limit: Some(false),
+                clears: vec![],
+            },
+        ];
+
+        // Manual expiry 1m alert for both credits 10m apart
+        let n_adj_man = Notifier::new();
+        let (f_a_man, _) = n_adj_man.evaluate_reset_timers_at(
+            &[two_credits.clone()],
+            &[],
+            &ar_off,
+            &fin,
+            &s,
+            exp_a - Duration::minutes(1),
+        );
+        assert_eq!(f_a_man.len(), 1);
+        assert!(f_a_man[0].1.contains("Reset #A"));
+        let (f_b_man, _) = n_adj_man.evaluate_reset_timers_at(
+            &[two_credits.clone()],
+            &[],
+            &ar_off,
+            &fin,
+            &s,
+            exp_b - Duration::minutes(1),
+        );
+        assert_eq!(f_b_man.len(), 1, "second credit 10m later must not be suppressed by first credit's bucket");
+        assert!(f_b_man[0].1.contains("Reset #B"));
+
+        // Auto-redeem 1m pre-alert + missed alert for both credits 10m apart:
+        // At `exp_b - 4m` (`exp_a + 6m`), unfinalized `br-a` emits its `자동 사용 놓침` alert
+        // while `br-b` independently emits its `1분 뒤 자동 사용!` pre-alert.
+        let ar_on = AutoRedeemBankedSettings { enabled: true, lead_minutes: 3, claude: true, codex: true };
+        let n_adj_auto = Notifier::new();
+        let (f_a_auto, _) = n_adj_auto.evaluate_reset_timers_at(
+            &[two_credits.clone()],
+            &[],
+            &ar_on,
+            &fin,
+            &s,
+            exp_a - Duration::minutes(4), // 1m before trigger_at (exp_a - 3m)
+        );
+        assert_eq!(f_a_auto.len(), 1);
+        assert!(f_a_auto[0].1.contains("Reset #A"));
+        let (f_b_auto, _) = n_adj_auto.evaluate_reset_timers_at(
+            &[two_credits.clone()],
+            &[],
+            &ar_on,
+            &fin,
+            &s,
+            exp_b - Duration::minutes(4), // 1m before trigger_at (exp_b - 3m), 6m after exp_a
+        );
+        assert_eq!(f_b_auto.len(), 2);
+        assert!(
+            f_b_auto.iter().any(|(t, b)| t.contains("자동 사용 놓침") && b.contains("Reset #A")),
+            "expected missed alert for unfinalized Reset #A: {f_b_auto:?}"
+        );
+        assert!(
+            f_b_auto.iter().any(|(t, b)| t.contains("1분 뒤 자동 사용") && b.contains("Reset #B")),
+            "second credit 10m later must fire its own 1m auto-redeem alert: {f_b_auto:?}"
+        );
+        // And 15m later (`exp_b + 11m`), unfinalized `br-b` also fires its own `자동 사용 놓침` alert
+        // (not suppressed by `br-a`'s earlier missed alert in the adjacent bucket!).
+        let (f_b_missed, _) = n_adj_auto.evaluate_reset_timers_at(
+            &[two_credits],
+            &[],
+            &ar_on,
+            &fin,
+            &s,
+            exp_b + Duration::minutes(6),
+        );
+        assert_eq!(f_b_missed.len(), 1, "second credit missed alert must not be suppressed by first credit");
+        assert!(f_b_missed[0].0.contains("자동 사용 놓침") && f_b_missed[0].1.contains("Reset #B"));
     }
 
     #[test]

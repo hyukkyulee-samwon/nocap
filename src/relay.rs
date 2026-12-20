@@ -17,7 +17,7 @@ use std::{
     sync::{Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{io::AsyncReadExt, process::Command, sync::watch, time::timeout};
 
 const DIFF_BYTES: usize = 8 * 1024;
 const EXCERPT_BYTES: usize = 12 * 1024;
@@ -39,9 +39,91 @@ fn preview_cache() -> &'static StdMutex<HashMap<String, CachedPreview>> {
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-fn launched_cache() -> &'static StdMutex<HashMap<String, (String, Instant)>> {
-    static LAUNCHED: OnceLock<StdMutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+#[derive(Clone)]
+enum LaunchEntry {
+    InFlight {
+        dedupe_key: String,
+        rx: watch::Receiver<Option<Result<String, String>>>,
+    },
+    Done {
+        dedupe_key: String,
+        thread_id: String,
+        finished_at: Instant,
+    },
+}
+
+fn launched_cache() -> &'static StdMutex<HashMap<String, LaunchEntry>> {
+    static LAUNCHED: OnceLock<StdMutex<HashMap<String, LaunchEntry>>> = OnceLock::new();
     LAUNCHED.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+struct InFlightLaunchGuard {
+    pid: String,
+    tx: Option<watch::Sender<Option<Result<String, String>>>>,
+}
+
+impl InFlightLaunchGuard {
+    fn succeed(mut self, dedupe_key: String, thread_id: &str) {
+        consume_cached_preview(&self.pid);
+        {
+            let now = Instant::now();
+            let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, v| match v {
+                LaunchEntry::InFlight { .. } => true,
+                LaunchEntry::Done { finished_at, .. } => now.duration_since(*finished_at) < PREVIEW_TTL,
+            });
+            while guard
+                .values()
+                .filter(|v| matches!(v, LaunchEntry::Done { .. }))
+                .count()
+                >= PREVIEW_CACHE_CAP
+            {
+                let oldest = guard
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        LaunchEntry::Done { finished_at, .. } => Some((k.clone(), *finished_at)),
+                        LaunchEntry::InFlight { .. } => None,
+                    })
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(k, _)| k);
+                let Some(oldest) = oldest else { break };
+                guard.remove(&oldest);
+            }
+            guard.insert(
+                self.pid.clone(),
+                LaunchEntry::Done {
+                    dedupe_key,
+                    thread_id: thread_id.to_owned(),
+                    finished_at: now,
+                },
+            );
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(Some(Ok(thread_id.to_owned())));
+        }
+    }
+
+    fn fail(mut self, err: &str) {
+        {
+            let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.pid);
+        }
+        if let Some(tx) = self.tx.take() {
+            tx.send_replace(Some(Err(err.to_owned())));
+        }
+    }
+}
+
+impl Drop for InFlightLaunchGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&self.pid);
+            }
+            tx.send_replace(Some(Err("relay_dispatch_failed".to_owned())));
+        }
+    }
 }
 
 fn launch_key(pid: &str, req: &RemoteRelayExecuteReq, prompt: &str) -> String {
@@ -69,7 +151,7 @@ fn cache_preview(mut preview: RemoteRelayPreview, remote_scoped: bool) -> Remote
     preview
 }
 
-fn take_cached_preview(id: &str, remote_caller: bool) -> Option<RemoteRelayPreview> {
+fn peek_cached_preview(id: &str, remote_caller: bool) -> Option<RemoteRelayPreview> {
     let now = Instant::now();
     let mut guard = preview_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|_, v| now.duration_since(v.created_at) < PREVIEW_TTL);
@@ -78,6 +160,11 @@ fn take_cached_preview(id: &str, remote_caller: bool) -> Option<RemoteRelayPrevi
         return None;
     }
     Some(entry.preview.clone())
+}
+
+fn consume_cached_preview(id: &str) {
+    let mut guard = preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(id);
 }
 
 #[derive(Default)]
@@ -95,14 +182,21 @@ const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
     ":(top,exclude,glob,icase)**/*.key",
     ":(top,exclude,glob,icase)**/*.p12",
     ":(top,exclude,glob,icase)**/*.pfx",
+    ":(top,exclude,glob,icase)**/*.keystore",
     ":(top,exclude,glob,icase)**/id_rsa",
+    ":(top,exclude,glob,icase)**/id_ecdsa",
     ":(top,exclude,glob,icase)**/id_ed25519",
+    ":(top,exclude,glob,icase)**/.netrc",
+    ":(top,exclude,glob,icase)**/.npmrc",
+    ":(top,exclude,glob,icase)**/.pypirc",
+    ":(top,exclude,glob,icase)**/.git-credentials",
     ":(top,exclude,glob,icase)**/store.json",
     ":(top,exclude,glob,icase)**/.codex/**",
     ":(top,exclude,glob,icase)**/.claude/**",
     ":(top,exclude,glob,icase)**/.gemini/**",
     ":(top,exclude,glob,icase)**/.ssh/**",
     ":(top,exclude,glob,icase)**/.aws/**",
+    ":(top,exclude,glob,icase)**/.gnupg/**",
 ];
 
 fn is_sensitive_path(path: &str) -> bool {
@@ -115,6 +209,7 @@ fn is_sensitive_path(path: &str) -> bool {
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".keystore")
     {
         return true;
     }
@@ -127,9 +222,15 @@ fn is_sensitive_path(path: &str) -> bool {
                     | ".gemini"
                     | ".ssh"
                     | ".aws"
+                    | ".gnupg"
                     | "store.json"
                     | "id_rsa"
+                    | "id_ecdsa"
                     | "id_ed25519"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
             )
         {
             return true;
@@ -776,7 +877,7 @@ pub async fn execute_relay_handoff(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "preview_required".to_owned())?;
-    let preview = take_cached_preview(pid, harness.is_remote()).ok_or_else(|| "preview_expired".to_owned())?;
+    let preview = peek_cached_preview(pid, harness.is_remote()).ok_or_else(|| "preview_expired".to_owned())?;
     // Re-verify live visibility if remote so unshared sources still fail closed.
     if harness.is_remote() {
         if let Some(tid) = preview.source_thread_id.as_deref() {
@@ -816,20 +917,89 @@ pub async fn execute_relay_handoff(
     };
     let prompt = assemble_relay_prompt(&preview, &req.included_section_ids, req.custom_prompt.as_deref());
     let dedupe_key = launch_key(pid, req, &prompt);
-    {
+    enum LaunchSlot {
+        AlreadyDone(Result<String, String>),
+        WaitForInFlight {
+            same_key: bool,
+            rx: watch::Receiver<Option<Result<String, String>>>,
+        },
+        Reserved(InFlightLaunchGuard),
+    }
+    let slot = {
         let now = Instant::now();
         let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (_, at)| now.duration_since(*at) < PREVIEW_TTL);
-        if let Some((existing_id, _)) = guard.get(&dedupe_key) {
+        guard.retain(|_, v| match v {
+            LaunchEntry::InFlight { .. } => true,
+            LaunchEntry::Done { finished_at, .. } => now.duration_since(*finished_at) < PREVIEW_TTL,
+        });
+        match guard.get(pid) {
+            Some(LaunchEntry::Done {
+                dedupe_key: existing_key,
+                thread_id,
+                ..
+            }) => {
+                if existing_key == &dedupe_key {
+                    LaunchSlot::AlreadyDone(Ok(thread_id.clone()))
+                } else {
+                    LaunchSlot::AlreadyDone(Err("preview_expired".into()))
+                }
+            }
+            Some(LaunchEntry::InFlight {
+                dedupe_key: existing_key,
+                rx,
+            }) => LaunchSlot::WaitForInFlight {
+                same_key: existing_key == &dedupe_key,
+                rx: rx.clone(),
+            },
+            None => {
+                let (tx, rx) = watch::channel(None);
+                guard.insert(
+                    pid.to_owned(),
+                    LaunchEntry::InFlight {
+                        dedupe_key: dedupe_key.clone(),
+                        rx,
+                    },
+                );
+                LaunchSlot::Reserved(InFlightLaunchGuard {
+                    pid: pid.to_owned(),
+                    tx: Some(tx),
+                })
+            }
+        }
+    };
+
+    let flight = match slot {
+        LaunchSlot::AlreadyDone(Ok(existing_id)) => {
             return Ok(RemoteRelayExecuteReply {
                 ok: true,
-                thread_id: Some(existing_id.clone()),
+                thread_id: Some(existing_id),
                 target_provider: req.target_provider,
                 message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
             });
         }
-    }
-    let thread = harness
+        LaunchSlot::AlreadyDone(Err(err)) => return Err(err),
+        LaunchSlot::WaitForInFlight { same_key, mut rx } => {
+            let outcome = rx
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|v| v.clone())
+                .unwrap_or_else(|| Err("relay_dispatch_failed".into()));
+            return match (same_key, outcome) {
+                (true, Ok(existing_id)) => Ok(RemoteRelayExecuteReply {
+                    ok: true,
+                    thread_id: Some(existing_id),
+                    target_provider: req.target_provider,
+                    message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
+                }),
+                (true, Err(err)) => Err(err),
+                (false, _) => Err("preview_expired".into()),
+            };
+        }
+        LaunchSlot::Reserved(flight) => flight,
+    };
+
+    let thread = match harness
         .create_relay_thread(
             CreateThreadReq {
                 provider: req.target_provider,
@@ -845,9 +1015,11 @@ pub async fn execute_relay_handoff(
             shared,
         )
         .await
-        .map_err(|err| {
+    {
+        Ok(t) => t,
+        Err(err) => {
             // Provider launch errors can contain local paths and CLI stderr.
-            if harness.is_remote()
+            let mapped = if harness.is_remote()
                 && !matches!(
                     err.as_str(),
                     "permission_denied"
@@ -861,16 +1033,12 @@ pub async fn execute_relay_handoff(
                 "relay_dispatch_failed".to_owned()
             } else {
                 err
-            }
-        })?;
-    {
-        let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
-        while guard.len() >= PREVIEW_CACHE_CAP {
-            let Some(oldest) = guard.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k.clone()) else { break };
-            guard.remove(&oldest);
+            };
+            flight.fail(&mapped);
+            return Err(mapped);
         }
-        guard.insert(dedupe_key, (thread.thread_id.clone(), Instant::now()));
-    }
+    };
+    flight.succeed(dedupe_key, &thread.thread_id);
     Ok(RemoteRelayExecuteReply {
         ok: true,
         thread_id: Some(thread.thread_id),
@@ -1508,8 +1676,94 @@ while read -r _; do :; done
         assert_eq!(live.files, vec!["토큰.rs"]);
         let patch = live.patch.expect("live patch");
         assert!(patch.contains("토큰.rs"));
-        for forbidden in [".ENV", "CERT.PEM", "store.json", "id_rsa", "id_ed25519", "CERT.P12", "CERT.PFX", ".SSH", ".AWS"] {
+        for forbidden in [
+            ".ENV",
+            "CERT.PEM",
+            "store.json",
+            "id_rsa",
+            "id_ed25519",
+            "CERT.P12",
+            "CERT.PFX",
+            ".SSH",
+            ".AWS",
+        ] {
             assert!(!patch.contains(forbidden), "live patch leaked {forbidden}: {patch}");
         }
+
+        // Verify newly added credential / keystore / gnupg sensitive paths are also excluded.
+        for s in [
+            "id_ecdsa",
+            "keys/ID_ECDSA",
+            ".netrc",
+            "sub/.NETRC",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "android/release.keystore",
+            "APP.KEYSTORE",
+            ".gnupg/secring.gpg",
+            ".GNUPG/private-keys-v1.d/k.key",
+        ] {
+            assert!(is_sensitive_path(s), "expected `{s}` to be sensitive");
+        }
+        fs::create_dir_all(repo.join(".gnupg")).unwrap();
+        for (rel, txt) in [
+            ("id_ecdsa", "ECDSA_SECRET\n"),
+            (".netrc", "machine api password secret\n"),
+            (".npmrc", "//registry.npmjs.org/:_authToken=secret\n"),
+            (".pypirc", "password = secret\n"),
+            (".git-credentials", "https://user:secret@example.com\n"),
+            ("release.keystore", "KEYSTORE_BYTES\n"),
+            (".gnupg/secring.gpg", "GPG_SECRET\n"),
+        ] {
+            fs::write(repo.join(rel), txt).unwrap();
+        }
+        let live2 = inspect_git(repo.to_str().unwrap(), Some(&dir.0)).await;
+        assert_eq!(live2.files, vec!["토큰.rs"]);
+    }
+
+    #[tokio::test]
+    async fn execute_consumes_preview_id_on_success_and_deduplicates_concurrent_launches() {
+        let dir = Fixture::new();
+        let harness = dir.harness(snapshot());
+        let dash = dashboard();
+        let preview = build_relay_preview(&harness, &dash, &request(), false).await.unwrap();
+        let pid = preview.preview_id.clone().unwrap();
+
+        let exec_req = RemoteRelayExecuteReq {
+            source_thread_id: Some("source".into()),
+            source_provider: Some(Provider::Codex),
+            source_session_id: None,
+            target_provider: Provider::Claude,
+            cwd: Some(dir.0.to_string_lossy().into_owned()),
+            included_section_ids: vec!["objective".into()],
+            custom_prompt: Some("Continue cleanly".into()),
+            create_worktree: false,
+            preserve_remote_shared: None,
+            preview_id: Some(pid.clone()),
+        };
+
+        // Fire two concurrent execute calls with the exact same preview_id + payload.
+        let (r1, r2) = tokio::join!(
+            execute_relay_handoff(&harness, &dash, &exec_req, false),
+            execute_relay_handoff(&harness, &dash, &exec_req, false),
+        );
+        let rep1 = r1.expect("first concurrent execute succeeds");
+        let rep2 = r2.expect("second concurrent duplicate deduplicates");
+        assert_eq!(rep1.thread_id, rep2.thread_id, "concurrent duplicates must share 1 thread_id");
+        assert_eq!(
+            harness.list_threads().len(),
+            2,
+            "must spawn only 1 relay child thread alongside source"
+        );
+
+        // Once succeeded, `preview_id` is consumed from `preview_cache`: subsequent reuse fails closed.
+        let reuse_err = execute_relay_handoff(&harness, &dash, &exec_req, false)
+            .await
+            .unwrap_err();
+        assert_eq!(reuse_err, "preview_expired");
+        assert_eq!(harness.list_threads().len(), 2);
+
+        harness.shutdown().await;
     }
 }

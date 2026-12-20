@@ -780,91 +780,37 @@ impl RemoteBridge for AppRemoteBridge {
     fn remote_bots(&self) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let list = state.bots.list_bots().await;
-            let ny = state.bots.list_needs_you(false).await;
-            Ok(json!({
-                "bots": list.bots.into_iter().map(sanitize_remote_bot_view).collect::<Vec<_>>(),
-                "needs_you": ny.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
-                "active_run_count": list.active_run_count,
-                "pending_needs_you_count": list.pending_needs_you_count,
-                "generated_at": chrono::Utc::now().to_rfc3339(),
-            }))
+            remote_bots_with_manager(&state.bots).await
         })
     }
     fn remote_bot_runs(&self, bot_id: String, limit: Option<i64>) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
-            let clamped = crate::bots::api::clamp_runs_limit(limit);
-            let resp = state.bots.list_runs(&id, clamped).await.map_err(map_remote_bot_err)?;
-            Ok(json!({
-                "bot_id": resp.bot_id,
-                "runs": resp.runs.into_iter().map(sanitize_remote_bot_run).collect::<Vec<_>>(),
-            }))
+            remote_bot_runs_with_manager(&state.bots, &bot_id, limit).await
         })
     }
     fn remote_bot_dry_run(&self, bot_id: String) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
-            let report = state.bots.dry_run(&id).await.map_err(map_remote_bot_err)?;
-            Ok(sanitize_remote_dry_run_value(
-                serde_json::to_value(report).map_err(|_| remote_bots_unavailable())?,
-            ))
+            remote_bot_dry_run_with_manager(&state.bots, &bot_id).await
         })
     }
     fn remote_bot_needs_you(&self, status: Option<String>) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let include_resolved = crate::bots::api::parse_needs_you_include_resolved(status.as_deref())
-                .map_err(map_remote_bot_err)?;
-            let resp = state.bots.list_needs_you(include_resolved).await;
-            Ok(json!({
-                "items": resp.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
-                "pending_count": resp.pending_count,
-            }))
+            remote_bot_needs_you_with_manager(&state.bots, status.as_deref()).await
         })
     }
     fn remote_bot_run(&self, dev: AuthenticatedDevice, bot_id: String) -> Bf<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
         Box::pin(async move {
-            if !dev.allow_write {
-                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
-            }
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
-            let outcome = state
-                .bots
-                .dispatch_run(&id, crate::bots::BotRunTrigger::Manual, false, false)
-                .await
-                .map_err(map_remote_bot_err)?;
-            let (status, mut payload) = crate::bots::api::map_dispatch_outcome(outcome);
-            payload = sanitize_remote_dry_run_value(payload);
-            if let Ok(bot) = state.bots.get_bot(&id).await
-                && let Some(obj) = payload.as_object_mut()
-            {
-                obj.insert("bot".into(), sanitize_remote_bot_view(bot));
-            }
-            Ok((status, payload))
+            remote_bot_run_with_manager(&state.bots, &dev, &bot_id).await
         })
     }
     fn remote_bot_toggle(&self, dev: AuthenticatedDevice, bot_id: String, enabled: bool) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
-            if !dev.allow_write {
-                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
-            }
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
-            let bot = state
-                .bots
-                .update_bot(&id, crate::bots::UpdateBotRequest { enabled: Some(enabled), ..Default::default() })
-                .await
-                .map_err(map_remote_bot_err)?;
-            let confirmed = bot.spec.enabled;
-            Ok(json!({
-                "ok": true,
-                "enabled": confirmed,
-                "bot": sanitize_remote_bot_view(bot),
-            }))
+            remote_bot_toggle_with_manager(&state.bots, &dev, &bot_id, enabled).await
         })
     }
     fn remote_bot_respond_needs_you(
@@ -875,25 +821,8 @@ impl RemoteBridge for AppRemoteBridge {
         note: Option<String>,
     ) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
-            if !dev.allow_approvals {
-                return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
-            }
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
-            let clean_item_id = crate::bots::api::validate_resource_id(&item_id, "item_id").map_err(map_remote_bot_err)?;
-            let reply = state
-                .bots
-                .respond_needs_you(&clean_item_id, crate::bots::RespondNeedsYouRequest { action_id, note })
-                .await
-                .map_err(map_remote_bot_err)?;
-            let safe_msg = reply
-                .message
-                .as_deref()
-                .map(|m| crate::bots::api::sanitize_error_message(m, "completed"));
-            Ok(json!({
-                "ok": reply.ok,
-                "item": sanitize_remote_needs_you_item(reply.item),
-                "message": safe_msg,
-            }))
+            remote_bot_respond_needs_you_with_manager(&state.bots, &dev, &item_id, action_id, note).await
         })
     }
     fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
@@ -925,6 +854,136 @@ fn remote_bots_unavailable() -> (StatusCode, Value) {
 fn map_remote_bot_err(err: crate::bots::BotError) -> (StatusCode, Value) {
     let (status, body) = crate::bots::api::map_bot_error(&err);
     (status, serde_json::to_value(body).unwrap_or_else(|_| json!({ "ok": false, "error": "bot request failed" })))
+}
+
+async fn remote_bots_with_manager(bots: &crate::bots::BotManager) -> Result<Value, (StatusCode, Value)> {
+    let list = bots.list_bots().await;
+    let ny = bots.list_needs_you(false).await;
+    Ok(json!({
+        "bots": list.bots.into_iter().map(sanitize_remote_bot_view).collect::<Vec<_>>(),
+        "needs_you": ny.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
+        "active_run_count": list.active_run_count,
+        "pending_needs_you_count": list.pending_needs_you_count,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
+async fn remote_bot_runs_with_manager(
+    bots: &crate::bots::BotManager,
+    bot_id: &str,
+    limit: Option<i64>,
+) -> Result<Value, (StatusCode, Value)> {
+    let id = crate::bots::api::validate_resource_id(bot_id, "bot id").map_err(map_remote_bot_err)?;
+    let clamped = crate::bots::api::clamp_runs_limit(limit);
+    let resp = bots.list_runs(&id, clamped).await.map_err(map_remote_bot_err)?;
+    Ok(json!({
+        "bot_id": resp.bot_id,
+        "runs": resp.runs.into_iter().map(sanitize_remote_bot_run).collect::<Vec<_>>(),
+    }))
+}
+
+async fn remote_bot_dry_run_with_manager(
+    bots: &crate::bots::BotManager,
+    bot_id: &str,
+) -> Result<Value, (StatusCode, Value)> {
+    let id = crate::bots::api::validate_resource_id(bot_id, "bot id").map_err(map_remote_bot_err)?;
+    let report = bots.dry_run(&id).await.map_err(map_remote_bot_err)?;
+    Ok(sanitize_remote_dry_run_value(
+        serde_json::to_value(report).map_err(|_| remote_bots_unavailable())?,
+    ))
+}
+
+async fn remote_bot_needs_you_with_manager(
+    bots: &crate::bots::BotManager,
+    status: Option<&str>,
+) -> Result<Value, (StatusCode, Value)> {
+    let include_resolved = crate::bots::api::parse_needs_you_include_resolved(status).map_err(map_remote_bot_err)?;
+    let resp = bots.list_needs_you(include_resolved).await;
+    Ok(json!({
+        "items": resp.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
+        "pending_count": resp.pending_count,
+    }))
+}
+
+async fn remote_bot_run_with_manager(
+    bots: &crate::bots::BotManager,
+    dev: &AuthenticatedDevice,
+    bot_id: &str,
+) -> Result<(StatusCode, Value), (StatusCode, Value)> {
+    if !dev.allow_write {
+        return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+    }
+    let id = crate::bots::api::validate_resource_id(bot_id, "bot id").map_err(map_remote_bot_err)?;
+    let existing = bots.get_bot(&id).await.map_err(map_remote_bot_err)?;
+    if existing.spec.permission_mode == crate::bots::BotPermissionMode::WorktreeWrite && !dev.allow_approvals {
+        return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+    }
+    let outcome = bots
+        .dispatch_run(&id, crate::bots::BotRunTrigger::Manual, false, false)
+        .await
+        .map_err(map_remote_bot_err)?;
+    let (status, mut payload) = crate::bots::api::map_dispatch_outcome(outcome);
+    payload = sanitize_remote_dry_run_value(payload);
+    if let Ok(bot) = bots.get_bot(&id).await
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("bot".into(), sanitize_remote_bot_view(bot));
+    }
+    Ok((status, payload))
+}
+
+async fn remote_bot_toggle_with_manager(
+    bots: &crate::bots::BotManager,
+    dev: &AuthenticatedDevice,
+    bot_id: &str,
+    enabled: bool,
+) -> Result<Value, (StatusCode, Value)> {
+    if !dev.allow_write {
+        return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+    }
+    let id = crate::bots::api::validate_resource_id(bot_id, "bot id").map_err(map_remote_bot_err)?;
+    if enabled {
+        let existing = bots.get_bot(&id).await.map_err(map_remote_bot_err)?;
+        if existing.spec.permission_mode == crate::bots::BotPermissionMode::WorktreeWrite && !dev.allow_approvals {
+            return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+        }
+    }
+    let bot = bots
+        .update_bot(&id, crate::bots::UpdateBotRequest { enabled: Some(enabled), ..Default::default() })
+        .await
+        .map_err(map_remote_bot_err)?;
+    let confirmed = bot.spec.enabled;
+    Ok(json!({
+        "ok": true,
+        "enabled": confirmed,
+        "bot": sanitize_remote_bot_view(bot),
+    }))
+}
+
+async fn remote_bot_respond_needs_you_with_manager(
+    bots: &crate::bots::BotManager,
+    dev: &AuthenticatedDevice,
+    item_id: &str,
+    action_id: String,
+    note: Option<String>,
+) -> Result<Value, (StatusCode, Value)> {
+    if !dev.allow_approvals {
+        return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+    }
+    let clean_item_id = crate::bots::api::validate_resource_id(item_id, "item_id").map_err(map_remote_bot_err)?;
+    let reply = bots
+        .respond_needs_you(&clean_item_id, crate::bots::RespondNeedsYouRequest { action_id, note })
+        .await
+        .map_err(map_remote_bot_err)?;
+    let safe_msg = reply
+        .message
+        .as_deref()
+        .map(|m| crate::bots::api::sanitize_error_message(m, "completed"));
+    Ok(json!({
+        "ok": reply.ok,
+        "item": sanitize_remote_needs_you_item(reply.item),
+        "message": safe_msg,
+    }))
 }
 
 fn project_remote_folder_basename(raw: &str) -> Option<String> {
@@ -959,14 +1018,49 @@ fn sanitize_remote_bot_view(mut view: crate::bots::BotView) -> Value {
     val
 }
 
+fn sanitize_gate_map(gate: &mut serde_json::Map<String, Value>) {
+    if let Some(lbl) = gate
+        .get("selected_account_label")
+        .and_then(Value::as_str)
+        .map(harness::mobile_alerts::public_text)
+    {
+        gate.insert("selected_account_label".into(), json!(lbl));
+    }
+    if let Some(cands) = gate.get_mut("candidates").and_then(Value::as_array_mut) {
+        for cand in cands {
+            if let Some(obj) = cand.as_object_mut() {
+                if let Some(lbl) = obj
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(harness::mobile_alerts::public_text)
+                {
+                    obj.insert("label".into(), json!(lbl));
+                }
+                if let Some(det) = obj
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(harness::mobile_alerts::public_text)
+                {
+                    obj.insert("detail".into(), json!(det));
+                }
+            }
+        }
+    }
+}
+
 fn sanitize_remote_bot_run(mut rec: crate::bots::BotRunRecord) -> Value {
     let wt_folder = rec.worktree_path.take().and_then(|p| project_remote_folder_basename(&p));
     rec.bot_name = harness::mobile_alerts::public_text(&rec.bot_name);
     rec.account_label = rec.account_label.map(|l| harness::mobile_alerts::public_text(&l));
     rec.summary = harness::mobile_alerts::public_text(&rec.summary);
     let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
-    if let (Some(obj), Some(folder)) = (val.as_object_mut(), wt_folder) {
-        obj.insert("worktree_folder".into(), json!(folder));
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(folder) = wt_folder {
+            obj.insert("worktree_folder".into(), json!(folder));
+        }
+        if let Some(gate_obj) = obj.get_mut("gate_decision").and_then(Value::as_object_mut) {
+            sanitize_gate_map(gate_obj);
+        }
     }
     val
 }
@@ -984,27 +1078,27 @@ fn sanitize_remote_needs_you_item(mut item: crate::bots::NeedsYouItem) -> Value 
 }
 
 fn sanitize_remote_dry_run_value(mut val: Value) -> Value {
-    let sanitize_gate = |gate: &mut serde_json::Map<String, Value>| {
-        if let Some(lbl) = gate.get("selected_account_label").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
-            gate.insert("selected_account_label".into(), json!(lbl));
+    if let Some(obj) = val.as_object_mut() {
+        sanitize_gate_map(obj);
+        if let Some(gate_obj) = obj.get_mut("gate").and_then(Value::as_object_mut) {
+            sanitize_gate_map(gate_obj);
         }
-        if let Some(cands) = gate.get_mut("candidates").and_then(Value::as_array_mut) {
-            for cand in cands {
-                if let Some(obj) = cand.as_object_mut() {
-                    if let Some(lbl) = obj.get("label").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
-                        obj.insert("label".into(), json!(lbl));
-                    }
-                    if let Some(det) = obj.get("detail").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
-                        obj.insert("detail".into(), json!(det));
-                    }
+        if let Some(gate_obj) = obj.get_mut("gate_decision").and_then(Value::as_object_mut) {
+            sanitize_gate_map(gate_obj);
+        }
+        if let Some(run_obj) = obj.get_mut("run").and_then(Value::as_object_mut) {
+            for field in ["account_label", "bot_name", "summary"] {
+                if let Some(masked) = run_obj
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(harness::mobile_alerts::public_text)
+                {
+                    run_obj.insert(field.into(), json!(masked));
                 }
             }
-        }
-    };
-    if let Some(obj) = val.as_object_mut() {
-        sanitize_gate(obj);
-        if let Some(gate_obj) = obj.get_mut("gate").and_then(Value::as_object_mut) {
-            sanitize_gate(gate_obj);
+            if let Some(gate_obj) = run_obj.get_mut("gate_decision").and_then(Value::as_object_mut) {
+                sanitize_gate_map(gate_obj);
+            }
         }
     }
     val
@@ -2177,5 +2271,175 @@ mod tests {
         assert_eq!(recovery_error_status("turn_active"), StatusCode::CONFLICT);
         assert_eq!(recovery_error_status("permission_denied"), StatusCode::FORBIDDEN);
         assert_eq!(recovery_error_status("command_id_required"), StatusCode::BAD_REQUEST);
+        assert_eq!(recovery_error_status("prompt_too_long"), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn sanitize_remote_bot_run_masks_gate_decision_labels_and_worktree_path() {
+        let now = chrono::Utc::now();
+        let rec = crate::bots::BotRunRecord {
+            id: "run-1".into(),
+            bot_id: "bot-1".into(),
+            bot_name: "Bot owner@example.invalid".into(),
+            trigger: crate::bots::BotRunTrigger::Manual,
+            outcome: crate::bots::BotRunOutcome::Success,
+            provider: Some(models::ProviderKind::Claude),
+            account_id: Some("acc-1".into()),
+            account_label: Some("owner@example.invalid".into()),
+            summary: "Completed for owner@example.invalid".into(),
+            worktree_path: Some("/Users/private/repo/.nocap-worktrees/wt-run-1".into()),
+            gate_decision: Some(crate::bots::GateDecision::allow(
+                models::ProviderKind::Claude,
+                "acc-1".into(),
+                "owner@example.invalid".into(),
+                vec![crate::bots::GateCandidateEval {
+                    account_id: "acc-1".into(),
+                    label: "owner@example.invalid".into(),
+                    provider: models::ProviderKind::Claude,
+                    remaining_pct: Some(80.0),
+                    protected_pct: 20.0,
+                    safety_margin_pct: 10.0,
+                    surplus_pct: Some(50.0),
+                    session_5h_remaining_pct: Some(90.0),
+                    quota_age_secs: Some(15),
+                    admitted: true,
+                    deny_reason: None,
+                    detail: "Admitted candidate@example.invalid".into(),
+                }],
+                now,
+            )),
+            ..Default::default()
+        };
+        let sanitized = sanitize_remote_bot_run(rec);
+        let wire = serde_json::to_string(&sanitized).unwrap();
+        assert!(!wire.contains("owner@example.invalid"), "leaked owner email: {wire}");
+        assert!(!wire.contains("candidate@example.invalid"), "leaked candidate email: {wire}");
+        assert!(!wire.contains("/Users/private"), "leaked raw worktree path: {wire}");
+        assert_eq!(sanitized["worktree_folder"], json!("wt-run-1"));
+        assert_eq!(sanitized["gate_decision"]["selected_account_label"], json!("ow•••"));
+        assert_eq!(sanitized["gate_decision"]["candidates"][0]["label"], json!("ow•••"));
+    }
+
+    #[tokio::test]
+    async fn remote_bot_run_and_enable_require_approvals_scope_for_worktree_write_bots() {
+        use axum::{body::{Body, to_bytes}, extract::Request};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TestBotHost(Arc<models::PersistedStore>);
+        impl crate::bots::BotHost for TestBotHost {
+            fn store_snapshot(&self) -> crate::bots::BoxFuture<'_, Arc<models::PersistedStore>> {
+                let s = Arc::clone(&self.0);
+                Box::pin(async move { s })
+            }
+            fn news_snapshot(&self) -> crate::bots::BoxFuture<'_, models::NewsSnapshot> {
+                Box::pin(async { models::NewsSnapshot::default() })
+            }
+            fn api_credit_summaries(&self, _: chrono::DateTime<chrono::Utc>) -> crate::bots::BoxFuture<'_, Vec<models::ApiCreditAccountSummary>> {
+                Box::pin(async { vec![] })
+            }
+            fn notify_bot_event(&self, _: Option<models::ProviderKind>, _: &str, _: &str, _: &str) {}
+            fn notify_needs_you(&self, _: &crate::bots::NeedsYouItem) {}
+        }
+
+        struct BotBridge(crate::bots::BotManager);
+        impl RemoteBridge for BotBridge {
+            fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async { vec![] }) }
+            fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> { Box::pin(async { vec![] }) }
+            fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async { vec![] }) }
+            fn get_snapshot(&self, _: String) -> Bf<'_, Option<ThreadSnapshot>> { Box::pin(async { None }) }
+            fn create_thread(&self, _: AuthenticatedDevice, _: Provider, _: Option<String>, _: Option<String>, _: Option<ProviderSettings>, _: Option<String>, _: String) -> Bf<'_, Result<HarnessThreadSummary, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn send_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: Option<ProviderSettings>, _: String) -> Bf<'_, Result<Option<String>, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn steer_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: String, _: String) -> Bf<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn interrupt_turn(&self, _: AuthenticatedDevice, _: String, _: Option<String>, _: String) -> Bf<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn resolve_approval(&self, _: AuthenticatedDevice, _: String, _: ApprovalResolution) -> Bf<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn activate_codex_account(&self, _: String) -> Bf<'_, Result<String, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn handle_ws(&self, _: WebSocket, _: AuthenticatedDevice, _: broadcast::Receiver<String>) -> Bf<'_, ()> { Box::pin(async {}) }
+            fn remote_bots(&self) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+                Box::pin(async move { remote_bots_with_manager(&self.0).await })
+            }
+            fn remote_bot_run(&self, dev: AuthenticatedDevice, bot_id: String) -> Bf<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
+                Box::pin(async move { remote_bot_run_with_manager(&self.0, &dev, &bot_id).await })
+            }
+            fn remote_bot_toggle(&self, dev: AuthenticatedDevice, bot_id: String, enabled: bool) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+                Box::pin(async move { remote_bot_toggle_with_manager(&self.0, &dev, &bot_id, enabled).await })
+            }
+        }
+
+        let dir = temp_dir();
+        let data_dir = dir.join("data");
+        let work_dir = dir.join("repo");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["init", "-b", "main"]).status().unwrap().success());
+        std::fs::write(work_dir.join("README.md"), "ok\n").unwrap();
+        assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["add", "."]).status().unwrap().success());
+        assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "init"]).status().unwrap().success());
+
+        let fake_codex = dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mgr = crate::bots::BotManager::load(data_dir, Arc::new(TestBotHost(Arc::new(models::PersistedStore::default()))))
+            .with_bins(crate::bots::RunnerBins { codex: fake_codex, claude: dir.join("claude"), agy: dir.join("agy") });
+
+        let ro_bot = mgr.create_bot(crate::bots::CreateBotRequest {
+            name: "ReadOnly Bot".into(),
+            provider: Some(models::ProviderKind::Codex),
+            cwd: work_dir.display().to_string(),
+            prompt: "Inspect".into(),
+            permission_mode: crate::bots::BotPermissionMode::ReadOnly,
+            enabled: false,
+            ..Default::default()
+        }).await.unwrap();
+
+        let ww_bot = mgr.create_bot(crate::bots::CreateBotRequest {
+            name: "WorktreeWrite Bot".into(),
+            provider: Some(models::ProviderKind::Codex),
+            cwd: work_dir.display().to_string(),
+            prompt: "Fix lint".into(),
+            permission_mode: crate::bots::BotPermissionMode::WorktreeWrite,
+            enabled: false,
+            ..Default::default()
+        }).await.unwrap();
+
+        let auth = remote::RemoteAuthStore::new();
+        let write_only = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, true, false).code, "WriteOnly").unwrap();
+        let full_approver = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, true, true).code, "Approver").unwrap();
+        let router = remote::build_remote_router(auth, Arc::new(BotBridge(mgr.clone())));
+
+        async fn call(router: axum::Router, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+            async fn dispatch<S: axum::ServiceExt<Request>>(mut r: S, req: Request) -> S::Response
+            where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
+            let req = Request::post(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())).unwrap();
+            let res = dispatch(router, req).await;
+            let st = res.status();
+            let b = to_bytes(res.into_body(), 8192).await.unwrap();
+            (st, serde_json::from_slice(&b).unwrap_or(Value::Null))
+        }
+
+        // Write-only (`allow_write && !allow_approvals`) CAN toggle/run ReadOnly bot
+        let (st, _) = call(router.clone(), &format!("/api/remote/bots/{}/toggle", ro_bot.spec.id), &write_only.bearer_token, json!({"enabled": true})).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Write-only MUST BE BLOCKED with 403 {"error":"approval access required"} on WorktreeWrite run and enable
+        let (st_run, body_run) = call(router.clone(), &format!("/api/remote/bots/{}/run", ww_bot.spec.id), &write_only.bearer_token, json!({})).await;
+        assert_eq!(st_run, StatusCode::FORBIDDEN);
+        assert_eq!(body_run["error"], "approval access required");
+
+        let (st_en, body_en) = call(router.clone(), &format!("/api/remote/bots/{}/toggle", ww_bot.spec.id), &write_only.bearer_token, json!({"enabled": true})).await;
+        assert_eq!(st_en, StatusCode::FORBIDDEN);
+        assert_eq!(body_en["error"], "approval access required");
+
+        // Full approver (`allow_write && allow_approvals`) CAN enable WorktreeWrite bot, and write-only CAN pause (`enabled: false`)
+        let (st_ap_en, _) = call(router.clone(), &format!("/api/remote/bots/{}/toggle", ww_bot.spec.id), &full_approver.bearer_token, json!({"enabled": true})).await;
+        assert_eq!(st_ap_en, StatusCode::OK);
+        let (st_wo_pause, _) = call(router, &format!("/api/remote/bots/{}/toggle", ww_bot.spec.id), &write_only.bearer_token, json!({"enabled": false})).await;
+        assert_eq!(st_wo_pause, StatusCode::OK);
+
+        mgr.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -16,12 +16,18 @@ use chat_protocol::{
     ChatItemKind, ChatRole, HarnessThreadSummary, ThreadRecoverReply, ThreadRecoverReq,
     ThreadRecoveryContext, ThreadRecoveryWorkspace,
 };
-use std::{process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncReadExt, process::Command, sync::Mutex as AsyncMutex, time::timeout};
 
 pub const SUGGESTED_RESUME_PROMPT: &str =
     "Previous turn was interrupted. Inspect current workspace/git state first, keep valid edits, and continue from where we stopped.";
 
+pub const MAX_RECOVERY_PROMPT_CHARS: usize = 16_384;
 const MAX_PROMPT_PREVIEW_CHARS: usize = 600;
 const MAX_STATUS_LINES: usize = 48;
 const MAX_STATUS_LINE_BYTES: usize = 256;
@@ -29,6 +35,8 @@ const MAX_STATUS_BYTES: usize = 64 * 1024;
 const MAX_DIFF_STAT_BYTES: usize = 4 * 1024;
 const REDACTION_LOOKAHEAD: usize = 512;
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+const RECOVERY_RECEIPT_CAP: usize = 256;
+const RECOVERY_RECEIPT_TTL: Duration = Duration::from_secs(15 * 60);
 
 const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
     "--",
@@ -37,14 +45,21 @@ const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
     ":(top,exclude,glob,icase)**/*.key",
     ":(top,exclude,glob,icase)**/*.p12",
     ":(top,exclude,glob,icase)**/*.pfx",
+    ":(top,exclude,glob,icase)**/*.keystore",
     ":(top,exclude,glob,icase)**/id_rsa",
+    ":(top,exclude,glob,icase)**/id_ecdsa",
     ":(top,exclude,glob,icase)**/id_ed25519",
+    ":(top,exclude,glob,icase)**/.netrc",
+    ":(top,exclude,glob,icase)**/.npmrc",
+    ":(top,exclude,glob,icase)**/.pypirc",
+    ":(top,exclude,glob,icase)**/.git-credentials",
     ":(top,exclude,glob,icase)**/store.json",
     ":(top,exclude,glob,icase)**/.codex/**",
     ":(top,exclude,glob,icase)**/.claude/**",
     ":(top,exclude,glob,icase)**/.gemini/**",
     ":(top,exclude,glob,icase)**/.ssh/**",
     ":(top,exclude,glob,icase)**/.aws/**",
+    ":(top,exclude,glob,icase)**/.gnupg/**",
 ];
 
 pub fn interrupted_reason_for(thread: &HarnessThreadSummary) -> Option<String> {
@@ -104,6 +119,7 @@ fn is_sensitive_path(path: &str) -> bool {
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".pfx")
+        || lower.ends_with(".keystore")
     {
         return true;
     }
@@ -116,9 +132,15 @@ fn is_sensitive_path(path: &str) -> bool {
                     | ".gemini"
                     | ".ssh"
                     | ".aws"
+                    | ".gnupg"
                     | "store.json"
                     | "id_rsa"
+                    | "id_ecdsa"
                     | "id_ed25519"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
             )
         {
             return true;
@@ -288,7 +310,7 @@ pub async fn build_recovery_context(
     if thread.active_turn_id.is_some() {
         return Err("not_interrupted".into());
     }
-    let reason = interrupted_reason_for(thread).ok_or_else(|| "not_interrupted".to_owned())?;
+    let _initial_reason = interrupted_reason_for(thread).ok_or_else(|| "not_interrupted".to_owned())?;
 
     let last_prompt_preview = snap
         .items
@@ -309,24 +331,63 @@ pub async fn build_recovery_context(
         None => None,
     };
 
-    // Re-check visibility after async git I/O in case the thread was unshared or closed.
+    // Re-check visibility and live interrupted state after async git I/O in case the thread
+    // was unshared, closed, dismissed, or resumed while git inspection was running.
     harness.ensure_visible(thread_id)?;
-
-    let can_resume_native = thread.native_resume_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let fresh = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
+    if fresh.thread.active_turn_id.is_some() {
+        return Err("not_interrupted".into());
+    }
+    let reason = interrupted_reason_for(&fresh.thread).ok_or_else(|| "not_interrupted".to_owned())?;
+    let stale_approvals_cleared =
+        fresh.pending_approvals.is_empty() && fresh.thread.pending_approval_count == 0;
+    let can_resume_native = fresh.thread.native_resume_id.as_deref().is_some_and(|s| !s.trim().is_empty());
     Ok(ThreadRecoveryContext {
-        thread_id: thread.thread_id.clone(),
-        provider: thread.provider,
+        thread_id: fresh.thread.thread_id,
+        provider: fresh.thread.provider,
         reason,
-        interrupted_at: thread.updated_at.clone(),
+        interrupted_at: fresh.thread.updated_at,
         last_prompt_preview,
         last_turn_id,
-        native_resume_id: thread.native_resume_id.clone(),
-        cwd: thread.cwd.clone(),
+        native_resume_id: fresh.thread.native_resume_id,
+        cwd: fresh.thread.cwd,
         workspace,
         suggested_resume_prompt: SUGGESTED_RESUME_PROMPT.to_owned(),
-        stale_approvals_cleared: true,
+        stale_approvals_cleared,
         can_resume_native,
     })
+}
+
+#[derive(Clone)]
+struct CachedRecoveryReceipt {
+    prompt: String,
+    reply: ThreadRecoverReply,
+    created_at: Instant,
+}
+
+type ThreadGateKey = (usize, String);
+type ReceiptKey = (usize, String, String);
+
+fn recovery_thread_gates() -> &'static StdMutex<HashMap<ThreadGateKey, Arc<AsyncMutex<()>>>> {
+    static GATES: OnceLock<StdMutex<HashMap<ThreadGateKey, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    GATES.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn recovery_receipts() -> &'static StdMutex<HashMap<ReceiptKey, CachedRecoveryReceipt>> {
+    static RECEIPTS: OnceLock<StdMutex<HashMap<ReceiptKey, CachedRecoveryReceipt>>> = OnceLock::new();
+    RECEIPTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn thread_recovery_gate(manager_id: usize, thread_id: &str) -> Arc<AsyncMutex<()>> {
+    let mut guard = recovery_thread_gates().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > RECOVERY_RECEIPT_CAP {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry((manager_id, thread_id.to_owned()))
+            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+    )
 }
 
 pub async fn recover_thread(
@@ -339,14 +400,11 @@ pub async fn recover_thread(
     if command_id.is_empty() {
         return Err("command_id_required".into());
     }
-    let snap = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
-    if snap.thread.active_turn_id.is_some() {
-        return Err("turn_active".into());
+    if let Some(raw) = req.prompt.as_deref()
+        && raw.trim().chars().count() > MAX_RECOVERY_PROMPT_CHARS
+    {
+        return Err("prompt_too_long".into());
     }
-    if interrupted_reason_for(&snap.thread).is_none() {
-        return Err("not_interrupted".into());
-    }
-
     let prompt = req
         .prompt
         .as_deref()
@@ -355,13 +413,58 @@ pub async fn recover_thread(
         .unwrap_or(SUGGESTED_RESUME_PROMPT)
         .to_owned();
 
+    let manager_id = Arc::as_ptr(harness.mobile_alerts()) as usize;
+    let gate = thread_recovery_gate(manager_id, thread_id);
+    let _serial = gate.lock().await;
+
+    let snap = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
+    let receipt_key = (manager_id, thread_id.to_owned(), command_id.to_owned());
+    {
+        let now = Instant::now();
+        let mut guard = recovery_receipts().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| now.duration_since(v.created_at) < RECOVERY_RECEIPT_TTL);
+        if let Some(existing) = guard.get(&receipt_key) {
+            return if existing.prompt == prompt {
+                Ok(existing.reply.clone())
+            } else {
+                Err("command_id_conflict".into())
+            };
+        }
+    }
+
+    if snap.thread.active_turn_id.is_some() {
+        return Err("turn_active".into());
+    }
+    if interrupted_reason_for(&snap.thread).is_none() {
+        return Err("not_interrupted".into());
+    }
+
     let receipt = harness.send_turn(thread_id, &prompt, None, command_id).await?;
-    Ok(ThreadRecoverReply {
+    let reply = ThreadRecoverReply {
         ok: true,
         thread_id: receipt.thread_id,
         turn_id: Some(receipt.turn_id),
         message: Some("Session recovery started.".into()),
-    })
+    };
+    {
+        let now = Instant::now();
+        let mut guard = recovery_receipts().lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= RECOVERY_RECEIPT_CAP {
+            let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.created_at).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(
+            receipt_key,
+            CachedRecoveryReceipt {
+                prompt,
+                reply: reply.clone(),
+                created_at: now,
+            },
+        );
+    }
+    Ok(reply)
 }
 
 pub fn dismiss_recovery(
@@ -755,6 +858,42 @@ mod tests {
         let cli_args = fs::read_to_string(tmp.0.join("claude-args.log")).unwrap();
         assert!(cli_args.contains("--resume=native-t-resume"), "expected native resume, got: {cli_args}");
 
+        // Idempotent retry with the exact same command_id returns the cached receipt instead of turn_active.
+        let retry_same_cmd = recover_thread(
+            &mgr,
+            "t-resume",
+            &ThreadRecoverReq { prompt: None, command_id: "user-click-1".into() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(retry_same_cmd.turn_id, reply.turn_id);
+
+        // Same command_id with a different prompt fails with command_id_conflict.
+        let conflict = recover_thread(
+            &mgr,
+            "t-resume",
+            &ThreadRecoverReq {
+                prompt: Some("Different prompt".into()),
+                command_id: "user-click-1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(conflict, "command_id_conflict");
+
+        // Oversized prompt (> 16,384 chars) is rejected with prompt_too_long.
+        let too_long = recover_thread(
+            &mgr,
+            "t-resume",
+            &ThreadRecoverReq {
+                prompt: Some("x".repeat(MAX_RECOVERY_PROMPT_CHARS + 1)),
+                command_id: "user-click-oversized".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(too_long, "prompt_too_long");
+
         mgr.shutdown().await;
     }
 
@@ -937,6 +1076,13 @@ mod tests {
         assert!(is_sensitive_path("\"dir/cert.PFX \""));
         assert!(is_sensitive_path("\".ssh/authorized_keys \""));
         assert!(is_sensitive_path("\".aws/credentials \""));
+        assert!(is_sensitive_path("\"id_ecdsa \""));
+        assert!(is_sensitive_path("\".netrc\""));
+        assert!(is_sensitive_path("\".npmrc\""));
+        assert!(is_sensitive_path("\".pypirc\""));
+        assert!(is_sensitive_path("\".git-credentials\""));
+        assert!(is_sensitive_path("\"android/app.KEYSTORE\""));
+        assert!(is_sensitive_path("\".gnupg/secring.gpg\""));
         assert!(!is_sensitive_path("src/토큰.rs"));
 
         let tmp = TempDir::new("nocap-rec-icase-ko");
