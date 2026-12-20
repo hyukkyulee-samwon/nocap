@@ -1492,6 +1492,11 @@ impl HarnessManager {
         if matches!(self.remote_scope, Some(RemoteScope { write: false, .. })) { Err("permission_denied".into()) } else { Ok(()) }
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn workspace_home(&self) -> Option<&Path> {
+        self.inner.workspace_home.as_deref()
+    }
+
     #[cfg_attr(test, allow(dead_code))] // Standalone harness tests omit the relay module.
     pub(crate) fn relay_workspace(&self, cwd: &str) -> Option<String> {
         if cwd.trim().is_empty() { return None; }

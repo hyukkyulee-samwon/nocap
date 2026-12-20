@@ -88,12 +88,147 @@ struct GitState {
     patch: Option<String>,
 }
 
+const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
+    "--",
+    ":(top,exclude,glob,icase)**/.env*",
+    ":(top,exclude,glob,icase)**/*.pem",
+    ":(top,exclude,glob,icase)**/*.key",
+    ":(top,exclude,glob,icase)**/*.p12",
+    ":(top,exclude,glob,icase)**/*.pfx",
+    ":(top,exclude,glob,icase)**/id_rsa",
+    ":(top,exclude,glob,icase)**/id_ed25519",
+    ":(top,exclude,glob,icase)**/store.json",
+    ":(top,exclude,glob,icase)**/.codex/**",
+    ":(top,exclude,glob,icase)**/.claude/**",
+    ":(top,exclude,glob,icase)**/.gemini/**",
+    ":(top,exclude,glob,icase)**/.ssh/**",
+    ":(top,exclude,glob,icase)**/.aws/**",
+];
+
+fn is_sensitive_path(path: &str) -> bool {
+    let cleaned = path.trim().trim_matches('"').trim();
+    if cleaned.is_empty() || cleaned == "/dev/null" {
+        return false;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+    {
+        return true;
+    }
+    for segment in lower.split(['/', '\\']) {
+        if segment.starts_with(".env")
+            || matches!(
+                segment,
+                ".codex"
+                    | ".claude"
+                    | ".gemini"
+                    | ".ssh"
+                    | ".aws"
+                    | "store.json"
+                    | "id_rsa"
+                    | "id_ed25519"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_diff_prefix(raw: &str) -> &str {
+    let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"').trim();
+    p.strip_prefix("a/").or_else(|| p.strip_prefix("b/")).unwrap_or(p)
+}
+
+fn diff_git_header_is_sensitive(rest: &str) -> bool {
+    if let Some((left, right)) = rest.rsplit_once(" b/") {
+        let a = left.trim().trim_matches('"').trim();
+        let a = a.strip_prefix("a/").unwrap_or(a);
+        return is_sensitive_path(a) || is_sensitive_path(right);
+    }
+    rest.split_whitespace().any(|tok| is_sensitive_path(strip_diff_prefix(tok)))
+}
+
+fn filter_sensitive_diff_blocks(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out = String::new();
+    let mut skip_file = false;
+    for (idx, &line) in lines.iter().enumerate() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            skip_file = diff_git_header_is_sensitive(rest);
+        } else if line.starts_with("--- ")
+            && lines.get(idx + 1).is_some_and(|next| next.starts_with("+++ "))
+        {
+            let old_p = strip_diff_prefix(&line[4..]);
+            let new_p = strip_diff_prefix(&lines[idx + 1][4..]);
+            skip_file = is_sensitive_path(old_p) || is_sensitive_path(new_p);
+        } else if line.starts_with("+++ ")
+            && (idx == 0 || !lines[idx - 1].starts_with("--- "))
+            && (idx == 0 || lines.get(idx + 1).is_some_and(|next| next.starts_with("@@ ")))
+        {
+            skip_file = is_sensitive_path(strip_diff_prefix(&line[4..]));
+        }
+        if !skip_file {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+fn diff_has_file_headers(raw: &str) -> bool {
+    raw.lines().any(|l| l.starts_with("diff --git ") || l.starts_with("--- ") || l.starts_with("+++ "))
+}
+
+fn item_single_path_is_sensitive(item: &ChatItem) -> bool {
+    if item.metadata["path"].as_str().is_some_and(is_sensitive_path)
+        || item.title.as_deref().is_some_and(is_sensitive_path)
+    {
+        return true;
+    }
+    let params = &item.metadata["tool_info"]["parameters"];
+    if ["Path", "path", "file_path", "TargetFile"]
+        .into_iter()
+        .any(|k| params[k].as_str().is_some_and(is_sensitive_path))
+    {
+        return true;
+    }
+    if let Some(arr) = item.metadata["changes"].as_array()
+        && !arr.is_empty()
+    {
+        let any_sens = arr.iter().any(|c| c["path"].as_str().is_some_and(is_sensitive_path));
+        let all_sens = arr.iter().all(|c| c["path"].as_str().is_some_and(is_sensitive_path));
+        if all_sens {
+            return true;
+        }
+        if any_sens {
+            let raw = item
+                .diff
+                .as_deref()
+                .or_else(|| (item.kind == ChatItemKind::Diff).then_some(item.text.as_str()))
+                .unwrap_or_default();
+            if !diff_has_file_headers(raw) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Read at most one bounded prefix, including when Git or a filesystem stalls.
 // No shell, inherited Git overrides, optional index writes, pagers or diff drivers.
-async fn git(cwd: &str, args: &[&str], limit: usize) -> Option<String> {
+async fn git(cwd: &str, ceiling_dir: Option<&std::path::Path>, args: &[&str], limit: usize) -> Option<String> {
     timeout(Duration::from_secs(2), async {
-        let mut child = Command::new("/usr/bin/git")
-            .current_dir(cwd)
+        let mut cmd = Command::new("/usr/bin/git");
+        cmd.current_dir(cwd)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LC_ALL", "C")
@@ -101,18 +236,28 @@ async fn git(cwd: &str, args: &[&str], limit: usize) -> Option<String> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
-            .args(args)
+            .env("GIT_NO_LAZY_FETCH", "1");
+        if let Some(home) = ceiling_dir {
+            cmd.env("GIT_CEILING_DIRECTORIES", home);
+        }
+        let mut child = cmd
             .args([
-                "--",
-                ":(top,exclude,glob)**/.env*",
-                ":(top,exclude,glob)**/*.pem",
-                ":(top,exclude,glob)**/*.key",
-                ":(top,exclude,glob)**/.codex/**",
-                ":(top,exclude,glob)**/.claude/**",
-                ":(top,exclude,glob)**/.gemini/**",
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.smudge=cat",
+                "-c",
+                "filter.lfs.required=false",
             ])
+            .args(args)
+            .args(GIT_EXCLUDE_PATHSPECS)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
@@ -133,10 +278,11 @@ async fn git(cwd: &str, args: &[&str], limit: usize) -> Option<String> {
     .flatten()
 }
 
-async fn inspect_git(cwd: &str) -> GitState {
+async fn inspect_git(cwd: &str, ceiling_dir: Option<&std::path::Path>) -> GitState {
     let mut state = GitState::default();
     let Some(status) = git(
         cwd,
+        ceiling_dir,
         &[
             "status",
             "--porcelain=v2",
@@ -170,6 +316,9 @@ async fn inspect_git(cwd: &str) -> GitState {
                 _ => record.strip_prefix("? "),
             };
             if let Some(file) = file {
+                if is_sensitive_path(file) {
+                    continue;
+                }
                 tracked |= !record.starts_with('?');
                 state.files.push(file.to_owned());
                 if state.files.len() == FILE_LIMIT {
@@ -181,6 +330,7 @@ async fn inspect_git(cwd: &str) -> GitState {
     if tracked && state.revision.is_some() {
         state.patch = git(
             cwd,
+            ceiling_dir,
             &[
                 "diff",
                 "--no-ext-diff",
@@ -455,30 +605,50 @@ fn build_preview(
     let changes =
         || source.items.iter().rev().filter(|i| matches!(i.kind, ChatItemKind::FileChange | ChatItemKind::Diff));
     if git.files.is_empty() && git.revision.is_none() {
-        for path in changes().filter_map(|i| i.metadata["path"].as_str().or(i.title.as_deref())).take(FILE_LIMIT) {
-            if !git.files.iter().any(|s| s == path) {
+        for item in changes() {
+            if let Some(arr) = item.metadata["changes"].as_array()
+                && !arr.is_empty()
+            {
+                for path in arr.iter().filter_map(|c| c["path"].as_str()) {
+                    if !is_sensitive_path(path) && !git.files.iter().any(|s| s == path) {
+                        git.files.push(path.to_owned());
+                        if git.files.len() == FILE_LIMIT {
+                            break;
+                        }
+                    }
+                }
+            } else if !item_single_path_is_sensitive(item)
+                && let Some(path) = item.metadata["path"].as_str().or(item.title.as_deref())
+                && !is_sensitive_path(path)
+                && !git.files.iter().any(|s| s == path)
+            {
                 git.files.push(path.to_owned());
+            }
+            if git.files.len() == FILE_LIMIT {
+                break;
             }
         }
     }
     let patch = git
         .patch
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .and_then(filter_sensitive_diff_blocks)
         .map(|s| ("Git diff", s))
-        .or_else(|| source.diff.as_deref().filter(|s| !s.trim().is_empty()).map(|s| ("Recorded diff", s)))
+        .or_else(|| source.diff.as_deref().and_then(filter_sensitive_diff_blocks).map(|s| ("Recorded diff", s)))
         .or_else(|| {
             changes()
+                .filter(|i| !item_single_path_is_sensitive(i))
                 .find_map(|i| {
-                    i.diff
+                    let raw = i
+                        .diff
                         .as_deref()
-                        .or_else(|| (i.kind == ChatItemKind::Diff).then_some(i.text.as_str()))
-                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| (i.kind == ChatItemKind::Diff).then_some(i.text.as_str()))?;
+                    filter_sensitive_diff_blocks(raw)
                 })
                 .map(|s| ("Recorded diff", s))
         });
     let files = git.files.iter().map(|f| format!("- {}", sample(f, 512)));
-    let preview = patch.map(|(label, text)| format!("{label}:\n{}", sample(text, DIFF_BYTES)));
+    let preview = patch.as_ref().map(|(label, text)| format!("{label}:\n{}", sample(text, DIFF_BYTES)));
     let head = git
         .revision
         .as_ref()
@@ -525,7 +695,7 @@ pub async fn build_relay_preview(
     let harness = if is_remote { &remote } else { harness };
     let mut source = load_source(harness, req).await?;
     let git = match source.cwd.as_deref().and_then(|cwd| harness.relay_workspace(cwd)) {
-        Some(cwd) => inspect_git(&cwd).await,
+        Some(cwd) => inspect_git(&cwd, harness.workspace_home()).await,
         None => GitState::default(),
     };
     source.shared &= source.remotely_visible(&remote);
@@ -1156,7 +1326,7 @@ while read -r _; do :; done
     async fn git_reads_only_a_bounded_patch_and_handles_missing_repositories() {
         let dir = Fixture::new();
         let cwd = dir.0.to_str().unwrap();
-        assert!(inspect_git(cwd).await.revision.is_none());
+        assert!(inspect_git(cwd, None).await.revision.is_none());
         let run = |args: &[&str]| {
             assert!(
                 std::process::Command::new("/usr/bin/git")
@@ -1179,7 +1349,7 @@ while read -r _; do :; done
         run(&["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base"]);
         fs::write(file, format!("{KEY1}\n{}", "hello\n".repeat(4096))).unwrap();
         fs::write(dir.0.join("new-file"), "fixture").unwrap();
-        let git = inspect_git(cwd).await;
+        let git = inspect_git(cwd, None).await;
         assert_eq!(git.branch.as_deref(), Some("fixture"));
         assert_eq!(git.revision.as_ref().unwrap().len(), 12);
         assert_eq!(git.files, ["file with spaces", "new-file"]);
@@ -1187,5 +1357,159 @@ while read -r _; do :; done
         let diff = &p.sections[2];
         assert!(diff.content.contains("Git diff") && diff.content.contains("[REDACTED_SECRET]"));
         assert!(diff.content.len() <= DIFF_BYTES && !diff.content.contains(KEY1));
+    }
+
+    #[tokio::test]
+    async fn recorded_diff_and_git_inspection_exclude_expanded_and_uppercase_sensitive_paths() {
+        let mut snap = snapshot();
+        snap.latest_diff = Some(
+            [
+                "--- a/store.json",
+                "+++ b/store.json",
+                "@@ -1 +1 @@",
+                "+{\"oauth_token\":\"unprefixed-store-secret\"}",
+                "--- a/.ENV",
+                "+++ /dev/null",
+                "@@ -1 +0,0 @@",
+                "-DB_PASSWORD=deleted-env-secret",
+                "--- a/src/토큰.rs",
+                "+++ b/src/토큰.rs",
+                "@@ -1 +1 @@",
+                "+pub fn safe_token_helper() {}",
+            ]
+            .join("\n"),
+        );
+        let file_change = |id: &str, path: Option<&str>, title: Option<&str>, diff: &str, meta: serde_json::Value| {
+            ChatItem {
+                id: id.into(),
+                turn_id: None,
+                role: ChatRole::Tool,
+                kind: ChatItemKind::FileChange,
+                text: String::new(),
+                title: title.map(str::to_owned),
+                status: Some("completed".into()),
+                tool_name: Some("edit_file".into()),
+                command: None,
+                cwd: None,
+                diff: Some(diff.into()),
+                parent_tool_use_id: None,
+                plan_steps: vec![],
+                metadata: if let Some(p) = path { json!({"path": p}) } else { meta },
+                timestamp: String::new(),
+            }
+        };
+        snap.items.push(file_change("fc-safe", Some("src/토큰.rs"), None, "+++ b/src/토큰.rs\n+safe_line", json!(null)));
+        snap.items.push(file_change("fc-store", Some("store.json"), None, "+raw_store_secret", json!(null)));
+        snap.items.push(file_change("fc-rsa", None, Some("id_rsa"), "+raw_rsa_material", json!(null)));
+        snap.items.push(file_change("fc-ed", Some("keys/ID_ED25519"), None, "+raw_ed25519_material", json!(null)));
+        snap.items.push(file_change("fc-p12", Some("certs/BUNDLE.P12"), None, "+raw_p12", json!(null)));
+        snap.items.push(file_change("fc-pfx", Some("certs/client.pfx"), None, "+raw_pfx", json!(null)));
+        snap.items.push(file_change("fc-ssh", Some(".ssh/authorized_keys"), None, "+ssh_secret", json!(null)));
+        snap.items.push(file_change(
+            "fc-aws",
+            None,
+            None,
+            "+aws_secret_access_key = raw_aws",
+            json!({"changes": [{"path": ".aws/credentials"}]}),
+        ));
+
+        let p = build_preview(Source::from_snapshot(snap.clone()), GitState::default(), &dashboard(), None);
+        assert_eq!(p.changed_files, vec!["src/토큰.rs"]);
+        let diff_sec = p.sections.iter().find(|s| s.id == "diff").expect("diff section");
+        assert!(diff_sec.content.contains("src/토큰.rs"));
+        assert!(diff_sec.content.contains("safe_token_helper"));
+        for leaked in [
+            "store.json",
+            "unprefixed-store-secret",
+            "deleted-env-secret",
+            "raw_store_secret",
+            "id_rsa",
+            "raw_rsa_material",
+            "ID_ED25519",
+            "raw_ed25519_material",
+            "BUNDLE.P12",
+            "client.pfx",
+            ".ssh",
+            ".aws",
+            "raw_aws",
+        ] {
+            assert!(!diff_sec.content.contains(leaked), "Recorded diff leaked {leaked}: {}", diff_sec.content);
+        }
+
+        // Also verify fallback when `latest_diff` contains ONLY a sensitive file: falls through to `fc-safe`
+        // while skipping all newer sensitive `FileChange` items.
+        snap.latest_diff = Some("+++ b/.ssh/id_rsa\n+only_sensitive_latest_diff".into());
+        let p2 = build_preview(Source::from_snapshot(snap), GitState::default(), &dashboard(), None);
+        let diff_sec2 = p2.sections.iter().find(|s| s.id == "diff").expect("fallback diff section");
+        assert!(diff_sec2.content.contains("safe_line"));
+        assert!(!diff_sec2.content.contains("only_sensitive_latest_diff"));
+        assert!(!diff_sec2.content.contains("raw_aws"));
+
+        // Verify live `inspect_git` icase exclusions + `$HOME/.git` ceiling isolation in relay.rs too.
+        let dir = Fixture::new();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            assert!(
+                std::process::Command::new("/usr/bin/git")
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .current_dir(cwd)
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        // `$HOME/.git` dotfiles repo must not leak into a non-git child `projects/scratch` when ceiling is `$HOME`.
+        run(&dir.0, &["init", "-b", "dotfiles"]);
+        fs::write(dir.0.join("home_note.txt"), "home\n").unwrap();
+        let scratch = dir.0.join("projects").join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let isolated = inspect_git(scratch.to_str().unwrap(), Some(&dir.0)).await;
+        assert!(isolated.branch.is_none() && isolated.files.is_empty());
+
+        let repo = dir.0.join("projects").join("repo");
+        fs::create_dir_all(repo.join(".SSH")).unwrap();
+        fs::create_dir_all(repo.join(".AWS")).unwrap();
+        run(&repo, &["init", "-b", "main"]);
+        for (rel, txt) in [
+            ("토큰.rs", "fn a() {}\n"),
+            (".ENV", "S=1\n"),
+            ("CERT.PEM", "P=1\n"),
+            ("store.json", "{}\n"),
+            ("id_rsa", "K=1\n"),
+            ("id_ed25519", "K=1\n"),
+            ("CERT.P12", "P12\n"),
+            ("CERT.PFX", "PFX\n"),
+            (".SSH/id_rsa", "SSH\n"),
+            (".AWS/credentials", "AWS\n"),
+        ] {
+            fs::write(repo.join(rel), txt).unwrap();
+        }
+        run(&repo, &["add", "-f", "."]);
+        run(&repo, &["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "init"]);
+        for (rel, txt) in [
+            ("토큰.rs", "fn a() { let ok = true; }\n"),
+            (".ENV", "S=secret\n"),
+            ("CERT.PEM", "P=secret\n"),
+            ("store.json", "{\"secret\":1}\n"),
+            ("id_rsa", "K=secret\n"),
+            ("id_ed25519", "K=secret\n"),
+            ("CERT.P12", "P12_secret\n"),
+            ("CERT.PFX", "PFX_secret\n"),
+            (".SSH/id_rsa", "SSH_secret\n"),
+            (".AWS/credentials", "AWS_secret\n"),
+        ] {
+            fs::write(repo.join(rel), txt).unwrap();
+        }
+        let live = inspect_git(repo.to_str().unwrap(), Some(&dir.0)).await;
+        assert_eq!(live.files, vec!["토큰.rs"]);
+        let patch = live.patch.expect("live patch");
+        assert!(patch.contains("토큰.rs"));
+        for forbidden in [".ENV", "CERT.PEM", "store.json", "id_rsa", "id_ed25519", "CERT.P12", "CERT.PFX", ".SSH", ".AWS"] {
+            assert!(!patch.contains(forbidden), "live patch leaked {forbidden}: {patch}");
+        }
     }
 }
