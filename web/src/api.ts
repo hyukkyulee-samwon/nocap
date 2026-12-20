@@ -5,7 +5,8 @@ import type {
   NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
   ProtectedCapacityPolicy, ProviderCapabilities, ProviderKind, ProviderSettings, RelayExecuteReply, RelayExecuteRequest, RelayPreview, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
-  SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse, ThreadSnapshot,
+  SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse,
+  ThreadRecoverReply, ThreadRecoverReq, ThreadRecoveryReply, ThreadSnapshot,
   UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
   RecapRange, RecapResponse, VaultExportResult, VaultSearchResponse, VaultSessionRecord, VaultStatusResponse, VaultSyncResult,
 } from './types';
@@ -96,6 +97,16 @@ export const api = {
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body)),
   getHarnessThread: (id: string) => request<ThreadSnapshot>(tp(id)),
+  getThreadRecovery: (id: string, signal?: AbortSignal) =>
+    request<ThreadRecoveryReply>(`${tp(id)}/recovery`, signal ? { signal } : undefined),
+  recoverThread: (id: string, body: ThreadRecoverReq) => {
+    etagCache.delete(`${tp(id)}/recovery`);
+    return request<ThreadRecoverReply>(`${tp(id)}/recover`, post(body));
+  },
+  dismissThreadRecovery: (id: string) => {
+    etagCache.delete(`${tp(id)}/recovery`);
+    return request<HarnessThreadSummary>(`${tp(id)}/recovery/dismiss`, post({}));
+  },
   sendHarnessTurn: (id: string, body: CommandBody<'send_turn'> & { attachments?: AttachmentRef[] }) => request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${tp(id)}/turns`, post(body)),
   askSideQuestion: (threadId: string, question: string, history: SideExchange[] = []) => request<SideQuestionResponse>(`${tp(threadId)}/side-question`, post({ question, history }), SLOW),
   runThreadCommand: (threadId: string, command: string, argument?: string) => request<ThreadCommandResponse>(`${tp(threadId)}/command`, post({ command, argument }), SLOW),

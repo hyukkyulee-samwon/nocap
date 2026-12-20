@@ -360,6 +360,7 @@ export interface HarnessThreadSummary {
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
   last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
   parent_thread_id?: string | null;
+  interrupted_reason?: 'interrupted_by_restart' | 'transport_closed' | string | null;
 }
 export interface PlanStep { step: string; status: string; }
 export interface ChatItem {
@@ -396,6 +397,39 @@ export interface HarnessEvent {
 export interface ThreadSnapshot {
   thread: HarnessThreadSummary; items: ChatItem[]; pending_approvals: ApprovalRequest[]; latest_diff?: string;
   latest_plan: PlanStep[]; token_usage?: TurnTokenUsage; rate_limit?: LiveRateLimit; epoch: string; seq: number;
+}
+export type InterruptedReason = 'interrupted_by_restart' | 'transport_closed' | string;
+export interface ThreadRecoveryWorkspace {
+  git_branch?: string | null;
+  git_revision?: string | null;
+  git_status_short?: string[];
+  git_diff_stat?: string | null;
+  dirty_files?: number;
+}
+export interface ThreadRecoveryContext {
+  thread_id: string;
+  provider: ProviderKind;
+  reason: InterruptedReason;
+  interrupted_at: string;
+  last_prompt_preview?: string | null;
+  last_turn_id?: string | null;
+  native_resume_id?: string | null;
+  cwd?: string | null;
+  workspace?: ThreadRecoveryWorkspace | null;
+  suggested_resume_prompt: string;
+  stale_approvals_cleared?: boolean;
+  can_resume_native?: boolean;
+}
+export type ThreadRecoveryReply = ThreadRecoveryContext;
+export interface ThreadRecoverReq {
+  prompt?: string | null;
+  command_id: string;
+}
+export interface ThreadRecoverReply {
+  ok: boolean;
+  thread_id: string;
+  turn_id?: string | null;
+  message?: string | null;
 }
 export interface CookOrderProjection {
   session_5h_mode?: Session5hMode; rank: number; account_id: string; provider: ProviderKind; label: string; tier_label: string;
