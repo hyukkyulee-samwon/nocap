@@ -120,6 +120,7 @@ export function BotEditorModal({
   const [cwdFocused, setCwdFocused] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [permissionMode, setPermissionMode] = useState<BotPermissionMode>('read_only');
+  const [worktreeWriteConfirmed, setWorktreeWriteConfirmed] = useState(false);
 
   // Schedule fields
   const [schedTab, setSchedTab] = useState<SchedTab>('interval');
@@ -154,12 +155,17 @@ export function BotEditorModal({
   const [simResult, setSimResult] = useState<DryRunResponse | null>(null);
   const [simError, setSimError] = useState<string | null>(null);
   const simAbortRef = useRef<AbortController | null>(null);
+  const koRef = useRef(ko);
+  koRef.current = ko;
 
-  // Hydrate form whenever `open` + `seed` changes
+  // Hydrate form whenever `open` + `seed` changes (excluding `ko` so language switches never wipe user edits)
   useEffect(() => {
     if (!open || !seed) return;
-    setFormError(null);
+    simAbortRef.current?.abort();
+    setSimLoading(false);
+    setSimResult(null);
     setSimError(null);
+    setFormError(null);
     setCwdFocused(false);
 
     if (seed.mode === 'edit' && seed.bot) {
@@ -174,6 +180,7 @@ export function BotEditorModal({
       setCwd(s.cwd);
       setPrompt(s.prompt);
       setPermissionMode(s.permission_mode);
+      setWorktreeWriteConfirmed(s.permission_mode === 'worktree_write');
 
       const sk = s.schedule.schedule;
       setSchedTab(sk.kind);
@@ -206,20 +213,22 @@ export function BotEditorModal({
       return;
     }
 
+    const initialKo = koRef.current;
     const tpl = seed.template;
     const sched = tpl?.default_schedule ?? defaultBotSchedule();
     const gate = tpl?.default_gate ?? defaultQuotaGatePolicy();
 
-    setName(tpl ? (ko ? tpl.name_ko : tpl.name_en) : '');
-    setDescription(tpl ? (ko ? tpl.summary_ko : tpl.summary_en) : '');
+    setName(tpl ? (initialKo ? tpl.name_ko : tpl.name_en) : '');
+    setDescription(tpl ? (initialKo ? tpl.summary_ko : tpl.summary_en) : '');
     setTemplateId(tpl?.id ?? null);
     setEnabled(true);
     setProviderRoute('auto');
     setAccountId('');
     setModel('');
     setCwd(seed.defaultCwd ?? '');
-    setPrompt(tpl ? (ko ? tpl.prompt_ko : tpl.prompt_en) : '');
+    setPrompt(tpl ? (initialKo ? tpl.prompt_ko : tpl.prompt_en) : '');
     setPermissionMode(tpl?.default_permission ?? 'read_only');
+    setWorktreeWriteConfirmed(false);
 
     const sk = sched.schedule;
     setSchedTab(sk.kind);
@@ -246,7 +255,7 @@ export function BotEditorModal({
     setTimeoutSecs('300');
     setNotifySuccess(false);
     setNotifyNeedsYou(true);
-  }, [open, seed, ko]);
+  }, [open, seed]);
 
   useEscape(open, onClose, () => saving);
 
@@ -375,6 +384,7 @@ export function BotEditorModal({
         if (!ctrl.signal.aborted) setSimResult(res);
       } catch (e) {
         if (ctrl.signal.aborted) return;
+        setSimResult(null);
         const fallback = t('드라이런 시뮬레이터에 연결하지 못했습니다.', 'Could not reach dry-run simulator.');
         setSimError(!privacy && e instanceof Error && e.message ? e.message : fallback);
       } finally {
@@ -401,6 +411,7 @@ export function BotEditorModal({
 
   const isEdit = seed.mode === 'edit' && Boolean(seed.bot);
   const minSurplusNum = draftRequest.gate?.min_surplus_pct ?? 15;
+  const needsWorktreeAck = permissionMode === 'worktree_write' && !worktreeWriteConfirmed;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -420,6 +431,10 @@ export function BotEditorModal({
     }
     if (schedTab === 'cron' && cronExpr.trim().split(/\s+/).length !== 5) {
       setFormError(t('5필드 크론 표현식을 입력해 주세요 (예: 0 9 * * 1-5).', 'Enter a valid 5-field cron expression (e.g. 0 9 * * 1-5).'));
+      return;
+    }
+    if (permissionMode === 'worktree_write' && !worktreeWriteConfirmed) {
+      setFormError(txt.permWorktreeConfirmRequired);
       return;
     }
 
@@ -566,7 +581,10 @@ export function BotEditorModal({
               <SegmentedControl
                 ariaLabel={txt.fieldPermission}
                 value={permissionMode}
-                onChange={setPermissionMode}
+                onChange={next => {
+                  setPermissionMode(next);
+                  setWorktreeWriteConfirmed(false);
+                }}
                 options={[
                   { id: 'read_only', label: txt.permReadOnly },
                   { id: 'worktree_write', label: txt.permWorktree },
@@ -576,9 +594,22 @@ export function BotEditorModal({
                 <Notice tone="warn" className="mt-1">
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <div className="font-bold">{txt.permWorktreeWarnTitle}</div>
                       <p className="mt-0.5 leading-relaxed">{txt.permWorktreeWarnBody}</p>
+                      <label className="mt-2.5 flex cursor-pointer items-start gap-2 border-t border-dashed border-[var(--border)] pt-2 text-xs font-semibold text-[var(--ink)]">
+                        <input
+                          type="checkbox"
+                          checked={worktreeWriteConfirmed}
+                          onChange={e => {
+                            setWorktreeWriteConfirmed(e.target.checked);
+                            if (e.target.checked && formError) setFormError(null);
+                          }}
+                          disabled={presentationMode || saving}
+                          className="mt-0.5 shrink-0"
+                        />
+                        <span>{txt.permWorktreeConfirmLabel}</span>
+                      </label>
                     </div>
                   </div>
                 </Notice>
@@ -1052,8 +1083,14 @@ export function BotEditorModal({
             </button>
             <button
               type="submit"
-              disabled={presentationMode || saving}
-              title={presentationMode ? txt.demoReadOnlyBanner : undefined}
+              disabled={presentationMode || saving || needsWorktreeAck}
+              title={
+                presentationMode
+                  ? txt.demoReadOnlyBanner
+                  : needsWorktreeAck
+                    ? txt.permWorktreeConfirmRequired
+                    : undefined
+              }
               className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-4 py-1.5 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45"
             >
               {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}

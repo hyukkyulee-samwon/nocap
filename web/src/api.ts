@@ -105,7 +105,7 @@ export const api = {
   },
   dismissThreadRecovery: (id: string) => {
     etagCache.delete(`${tp(id)}/recovery`);
-    return request<HarnessThreadSummary>(`${tp(id)}/recovery/dismiss`, post({}));
+    return request<{ ok: boolean; thread: HarnessThreadSummary }>(`${tp(id)}/recovery/dismiss`, post({}));
   },
   sendHarnessTurn: (id: string, body: CommandBody<'send_turn'> & { attachments?: AttachmentRef[] }) => request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${tp(id)}/turns`, post(body)),
   askSideQuestion: (threadId: string, question: string, history: SideExchange[] = []) => request<SideQuestionResponse>(`${tp(threadId)}/side-question`, post({ question, history }), SLOW),

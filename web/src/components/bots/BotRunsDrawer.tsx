@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -86,29 +86,38 @@ export function BotRunsDrawer({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [paneTab, setPaneTab] = useState<'output' | 'diff'>('output');
   const [copied, setCopied] = useState(false);
+  const runsReqSeqRef = useRef(0);
 
   const botId = bot?.spec.id ?? null;
 
   const loadRuns = useCallback(async () => {
     if (!botId) return;
+    const seq = ++runsReqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const list = await botsApi.listRuns(botId, 30);
+      if (seq !== runsReqSeqRef.current) return;
       setRuns(list);
       setSelectedId(cur => (cur && list.some(r => r.id === cur) ? cur : list[0]?.id ?? null));
     } catch (e) {
+      if (seq !== runsReqSeqRef.current) return;
       const fallback = t('실행 기록을 불러오지 못했습니다.', 'Could not load bot run history.');
       setError(!privacy && e instanceof Error && e.message ? e.message : fallback);
     } finally {
-      setLoading(false);
+      if (seq === runsReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [botId, privacy, t]);
 
   useEffect(() => {
     if (!botId) {
+      runsReqSeqRef.current += 1;
       setRuns([]);
       setSelectedId(null);
+      setError(null);
+      setLoading(false);
       return;
     }
     setPaneTab('output');
