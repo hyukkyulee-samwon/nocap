@@ -215,10 +215,16 @@ fn model_pool<'a>(
             [gemini, third_party]
                 .into_iter()
                 .filter(|p| !p.windows.is_empty())
-                .min_by_key(|p| match p.remaining() {
-                    Some(v) if v > EMPTY_PCT => 0,
-                    None => 1,
-                    _ => 2,
+                .min_by_key(|p| {
+                    if p.has_depleted_window() {
+                        2
+                    } else {
+                        match p.remaining() {
+                            Some(v) if v > EMPTY_PCT => 0,
+                            None => 1,
+                            _ => 2,
+                        }
+                    }
                 })
                 .unwrap_or_default()
         }
@@ -465,20 +471,19 @@ fn candidate<'a>(
     if !pool.windows.is_empty() {
         (rec.session_remaining, rec.weekly_remaining) = pool.gauges();
     }
-    let pool_unknown =
-        !pool.windows.is_empty() && pool.remaining().is_none() && !pool.has_depleted_window();
-    let remaining = if pool_unknown {
-        None
+    let depleted = pool.has_depleted_window()
+        || [rec.session_remaining, rec.weekly_remaining]
+            .into_iter()
+            .flatten()
+            .any(|p| p <= EMPTY_PCT);
+    let remaining = if !pool.windows.is_empty() && pool.remaining().is_none() {
+        depleted.then_some(0.0)
     } else {
         rec.weekly_remaining.or(rec.session_remaining)
     };
     if rec.protected_pct > 0.0 && model.is_some() {
         rec.eligible_remaining_pct = remaining.map(|p| (p - rec.protected_pct).max(0.0));
     }
-    let depleted = [rec.session_remaining, rec.weekly_remaining]
-        .into_iter()
-        .flatten()
-        .any(|p| p <= EMPTY_PCT);
     let protected = rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0);
     let redeem = depleted
         && !protected
@@ -1066,5 +1071,129 @@ mod tests {
         let q_sonnet = resolve_record_model_quota(&claude_scoped, Some("sonnet"));
         assert!(q_sonnet.is_known);
         assert_eq!(q_sonnet.remaining_pct, Some(60.0));
+    }
+
+    #[test]
+    fn depleted_window_paired_with_nan_sibling_never_fails_open() {
+        // Regression for P1 #2: `seven_day = 0%`, `seven_day_opus = NaN`, `five_hour = 85%`
+        // wiped `weekly_remaining` to `None` in `Pool::gauges()`, which previously fell back
+        // to `session_remaining = Some(85.0)` with `depleted = false` -> `ready_to_launch = true`.
+        let mut claude_exhausted = account(Claude, 0.0);
+        claude_exhausted.windows = vec![
+            window("seven_day", "Weekly (7d)", 0.0, 3600),
+            QuotaWindow {
+                id: "seven_day_opus".into(),
+                label: "Opus Weekly".into(),
+                remaining_percent: Some(f64::NAN),
+                used_percent: None,
+                window_seconds: Some(604_800),
+                resets_at: Some(now() + Duration::hours(72)),
+                extra_note: None,
+            },
+            window("five_hour", "Session (5h)", 85.0, 180),
+        ];
+
+        let q_opus = resolve_record_model_quota(&claude_exhausted, Some("opus"));
+        assert!(q_opus.is_known);
+        assert!(q_opus.depleted);
+        assert_eq!(q_opus.remaining_pct, Some(0.0));
+
+        // 1) Scoped Opus depleted (`0%`) + NaN Opus sibling while aggregate `seven_day` (`85%`) keeps
+        //    the account ranked in `dash.recommendations` even without Banked Resets:
+        let mut opus_exhausted = account(Claude, 85.0);
+        opus_exhausted.windows = vec![
+            window("seven_day", "Weekly (7d)", 85.0, 3600),
+            window("seven_day_opus", "Opus Weekly", 0.0, 3600),
+            QuotaWindow {
+                id: "seven_day_opus_tier2".into(),
+                label: "Opus Extended Weekly".into(),
+                remaining_percent: Some(f64::NAN),
+                used_percent: None,
+                window_seconds: Some(604_800),
+                resets_at: Some(now() + Duration::hours(72)),
+                extra_note: None,
+            },
+            window("five_hour", "Session (5h)", 85.0, 180),
+        ];
+        let dash_opus = dashboard(vec![opus_exhausted]);
+        assert_eq!(dash_opus.recommendations.len(), 1);
+        let plan_opus = plan_execution(
+            &dash_opus,
+            &RoutingQuery {
+                provider: Some(Claude),
+                model: Some("opus".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !plan_opus.ready_to_launch,
+            "exhausted Opus window paired with NaN Opus sibling must never fail open"
+        );
+        assert_eq!(plan_opus.blocking_reason.as_deref(), Some("Quota exhausted"));
+
+        // 2) `seven_day = 0%`, `seven_day_opus = NaN`, `five_hour = 85%`:
+        //    - Without Banked Reset: omitted from `recommendations`, so `ready_to_launch = false`.
+        //    - With a usable Banked Reset: ranked #1 in `recommendations`; previously `depleted` was
+        //      falsely `false` so `redeem` was `false` and `ready_to_launch` was `true`! Now blocked
+        //      with `Redeem Banked Reset`.
+        let dash_unbanked = dashboard(vec![claude_exhausted.clone()]);
+        assert!(
+            !plan_execution(
+                &dash_unbanked,
+                &RoutingQuery {
+                    provider: Some(Claude),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                },
+            )
+            .ready_to_launch
+        );
+
+        claude_exhausted.manual_banked_resets = serde_json::from_value(json!([{
+            "id": "br-opus",
+            "source": "manual",
+            "label": "Banked Reset",
+            "usable_now": true,
+            "expires_at": now() + Duration::hours(4)
+        }]))
+        .unwrap();
+        let dash_banked = dashboard(vec![claude_exhausted.clone()]);
+        assert_eq!(dash_banked.recommendations.len(), 1);
+        let plan_banked = plan_execution(
+            &dash_banked,
+            &RoutingQuery {
+                provider: Some(Claude),
+                model: Some("opus".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!plan_banked.ready_to_launch);
+        assert_eq!(plan_banked.required_action.as_deref(), Some("Redeem Banked Reset"));
+        assert_eq!(
+            plan_banked.blocking_reason.as_deref(),
+            Some("Quota exhausted. A Banked Reset is required.")
+        );
+
+        // Mirror case on 5h session group: leading NaN/None 5h sibling (so advisor still ranks the
+        // account on its 85% weekly window) followed by a depleted 0% 5h window.
+        let mut session_exhausted = account(Claude, 85.0);
+        session_exhausted.windows = vec![
+            window("seven_day", "Weekly (7d)", 85.0, 3600),
+            QuotaWindow {
+                id: "five_hour_alt".into(),
+                label: "Primary Session (5h)".into(),
+                remaining_percent: None,
+                used_percent: None,
+                window_seconds: Some(18_000),
+                resets_at: Some(now() + Duration::hours(2)),
+                extra_note: None,
+            },
+            window("five_hour", "Session (5h)", 0.0, 120),
+        ];
+        let dash_sess = dashboard(vec![session_exhausted]);
+        assert_eq!(dash_sess.recommendations.len(), 1);
+        let plan_sess = plan_execution(&dash_sess, &RoutingQuery::default());
+        assert!(!plan_sess.ready_to_launch);
+        assert_eq!(plan_sess.blocking_reason.as_deref(), Some("Quota exhausted"));
     }
 }

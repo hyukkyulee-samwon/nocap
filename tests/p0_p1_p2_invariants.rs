@@ -1999,3 +1999,992 @@ async fn p2_persistence_enforces_0600_permissions_on_bots_json_and_bot_runs_json
 
     mgr.shutdown();
 }
+
+// ============================================================================
+// Fable Audit Regression Invariants (P1 Routing NaN+Depleted, P1/P2 Remote Bot
+// 4-Tier Scope Matrix, Telegram 64B Callbacks, Needs-You Idempotency)
+// ============================================================================
+
+#[tokio::test]
+async fn p1_routing_nan_sibling_never_hides_depleted_quota_window_or_admits_relay() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+    let opus_nan_window = QuotaWindow {
+        id: "seven_day_opus".into(),
+        label: "Opus Weekly (7d)".into(),
+        remaining_percent: Some(f64::NAN),
+        used_percent: None,
+        window_seconds: Some(604_800),
+        resets_at: Some(now + Duration::days(3)),
+        extra_note: None,
+    };
+    let mut exhausted_claude = synthetic_account(
+        "claude-nan-depleted",
+        ProviderKind::Claude,
+        "Max 5x",
+        vec![
+            weekly_window(0.0, now + Duration::days(3)),
+            opus_nan_window,
+            session_5h_window(85.0, now + Duration::hours(3)),
+        ],
+        Some(now - Duration::seconds(15)),
+    );
+
+    // Model-scoped Opus quota must report known + depleted (0.0%), never unknown or 85%.
+    let mq = routing::resolve_record_model_quota(&exhausted_claude, Some("opus"));
+    assert!(mq.is_known);
+    assert!(mq.depleted);
+    assert_eq!(mq.remaining_pct, Some(0.0));
+
+    // Case A: Scoped Opus depleted (`0%`) + NaN Opus sibling while aggregate `seven_day` (`85%`)
+    // keeps the account ranked in `dash.recommendations` even without Banked Resets:
+    let mut scoped_opus_depleted = synthetic_account(
+        "claude-scoped-opus-nan",
+        ProviderKind::Claude,
+        "Max 5x",
+        vec![
+            weekly_window(85.0, now + Duration::days(3)),
+            QuotaWindow {
+                id: "seven_day_opus".into(),
+                label: "Opus Weekly (7d)".into(),
+                remaining_percent: Some(0.0),
+                used_percent: Some(100.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + Duration::days(3)),
+                extra_note: None,
+            },
+            QuotaWindow {
+                id: "seven_day_opus_tier2".into(),
+                label: "Opus Extended Weekly".into(),
+                remaining_percent: Some(f64::NAN),
+                used_percent: None,
+                window_seconds: Some(604_800),
+                resets_at: Some(now + Duration::days(3)),
+                extra_note: None,
+            },
+            session_5h_window(85.0, now + Duration::hours(3)),
+        ],
+        Some(now - Duration::seconds(15)),
+    );
+    let scoped_dash = advisor::build_dashboard_at(
+        &PersistedStore {
+            accounts: vec![scoped_opus_depleted.clone()],
+            ..Default::default()
+        },
+        NewsSnapshot::default(),
+        "en",
+        now,
+    );
+    assert_eq!(scoped_dash.recommendations.len(), 1);
+    for model in [Some("opus".to_owned()), Some("claude-opus-4-6".to_owned())] {
+        let plan = routing::plan_execution(
+            &scoped_dash,
+            &routing::RoutingQuery {
+                provider: Some(ProviderKind::Claude),
+                model,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !plan.ready_to_launch,
+            "depleted Opus window paired with NaN Opus sibling must never fail open"
+        );
+        assert_eq!(plan.blocking_reason.as_deref(), Some("Quota exhausted"));
+    }
+    let _ = &mut scoped_opus_depleted;
+
+    // Case B: `seven_day = 0%`, `seven_day_opus = NaN`, `five_hour = 85%` without Banked Reset
+    // blocks both `plan_execution` and `execute_relay_handoff` (`target_not_ready`).
+    let store = PersistedStore {
+        accounts: vec![exhausted_claude.clone()],
+        ..Default::default()
+    };
+    let dash = advisor::build_dashboard_at(&store, NewsSnapshot::default(), "en", now);
+    for model in [None, Some("opus".to_owned())] {
+        let plan = routing::plan_execution(
+            &dash,
+            &routing::RoutingQuery {
+                provider: Some(ProviderKind::Claude),
+                model,
+                ..Default::default()
+            },
+        );
+        assert!(!plan.ready_to_launch);
+    }
+
+    // Relay readiness targeting Claude must also reject dispatch when the only Claude account is depleted+NaN.
+    let ws = TempWorkspace::new("p1-routing-nan-relay");
+    let args_log = ws.path().join("claude-args.log");
+    let claude_bin = ws.install_fake_claude(&args_log);
+    let mut src_snap = base_snapshot("src-cdx", Provider::Codex, false, None);
+    src_snap
+        .items
+        .push(chat_msg("u1", ChatRole::User, Some("t1"), "Handoff check"));
+    let harness = ws.harness_with_snapshots(vec![src_snap], Some(claude_bin));
+
+    let preview = relay::build_relay_preview(
+        &harness,
+        &dash,
+        &RemoteRelayPreviewReq {
+            source_thread_id: Some("src-cdx".into()),
+            source_provider: None,
+            source_session_id: None,
+            target_provider: Some(Provider::Claude),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let exec_err = relay::execute_relay_handoff(
+        &harness,
+        &dash,
+        &RemoteRelayExecuteReq {
+            source_thread_id: Some("src-cdx".into()),
+            source_provider: Some(Provider::Codex),
+            source_session_id: None,
+            target_provider: Provider::Claude,
+            cwd: None,
+            included_section_ids: vec!["objective".into()],
+            custom_prompt: None,
+            create_worktree: false,
+            preserve_remote_shared: None,
+            preview_id: preview.preview_id,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(exec_err, "target_not_ready");
+
+    // Adding a usable Banked Reset still blocks launch and requires explicit Banked Reset redemption.
+    exhausted_claude
+        .manual_banked_resets
+        .push(banked_credit("br-nan", "manual", now + Duration::hours(3)));
+    let banked_dash = advisor::build_dashboard_at(
+        &PersistedStore {
+            accounts: vec![exhausted_claude],
+            ..Default::default()
+        },
+        NewsSnapshot::default(),
+        "en",
+        now,
+    );
+    let banked_plan = routing::plan_execution(
+        &banked_dash,
+        &routing::RoutingQuery {
+            provider: Some(ProviderKind::Claude),
+            model: Some("opus".into()),
+            ..Default::default()
+        },
+    );
+    assert!(!banked_plan.ready_to_launch);
+    assert_eq!(
+        banked_plan.required_action.as_deref(),
+        Some("Redeem Banked Reset")
+    );
+    assert!(!args_log.exists(), "blocked target must never launch CLI");
+    harness.shutdown().await;
+}
+
+struct RemoteBotsMatrixBridge {
+    bots: BotManager,
+}
+
+impl RemoteBotsMatrixBridge {
+    fn map_err(err: bots::BotError) -> (StatusCode, Value) {
+        let (status, body) = bots::api::map_bot_error(&err);
+        (
+            status,
+            serde_json::to_value(body).unwrap_or_else(|_| json!({"error": "bot request failed"})),
+        )
+    }
+
+    fn sanitize_gate_map(gate: &mut serde_json::Map<String, Value>) {
+        if let Some(lbl) = gate
+            .get("selected_account_label")
+            .and_then(Value::as_str)
+            .map(harness::mobile_alerts::public_text)
+        {
+            gate.insert("selected_account_label".into(), json!(lbl));
+        }
+        if let Some(cands) = gate.get_mut("candidates").and_then(Value::as_array_mut) {
+            for cand in cands {
+                if let Some(obj) = cand.as_object_mut() {
+                    for k in ["label", "detail"] {
+                        if let Some(v) = obj
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(harness::mobile_alerts::public_text)
+                        {
+                            obj.insert(k.into(), json!(v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn sanitize_view(mut view: bots::BotView) -> Value {
+        let folder = view
+            .spec
+            .cwd
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        view.spec.cwd = folder.clone();
+        view.spec.prompt.clear();
+        view.spec.name = harness::mobile_alerts::public_text(&view.spec.name);
+        let mut val = serde_json::to_value(view).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("project".into(), json!(folder));
+        }
+        val
+    }
+
+    fn sanitize_run(mut rec: bots::BotRunRecord) -> Value {
+        let wt_folder = rec.worktree_path.take().map(|p| {
+            p.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        rec.bot_name = harness::mobile_alerts::public_text(&rec.bot_name);
+        rec.account_label = rec
+            .account_label
+            .map(|l| harness::mobile_alerts::public_text(&l));
+        rec.summary = harness::mobile_alerts::public_text(&rec.summary);
+        let mut val = serde_json::to_value(rec).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(f) = wt_folder {
+                obj.insert("worktree_folder".into(), json!(f));
+            }
+            if let Some(gate_obj) = obj.get_mut("gate_decision").and_then(Value::as_object_mut) {
+                Self::sanitize_gate_map(gate_obj);
+            }
+        }
+        val
+    }
+
+    fn sanitize_needs_you(mut item: NeedsYouItem) -> Value {
+        let wt_folder = item.worktree_path.take().map(|p| {
+            p.trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        item.bot_name = harness::mobile_alerts::public_text(&item.bot_name);
+        item.title = harness::mobile_alerts::public_text(&item.title);
+        item.summary = harness::mobile_alerts::public_text(&item.summary);
+        let mut val = serde_json::to_value(item).unwrap();
+        if let (Some(obj), Some(f)) = (val.as_object_mut(), wt_folder) {
+            obj.insert("worktree_folder".into(), json!(f));
+        }
+        val
+    }
+}
+
+impl RemoteBridge for RemoteBotsMatrixBridge {
+    fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>> {
+        Box::pin(async { vec![] })
+    }
+    fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> {
+        Box::pin(async { vec![] })
+    }
+    fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> {
+        Box::pin(async { vec![] })
+    }
+    fn get_snapshot(&self, _: String) -> BridgeFuture<'_, Option<ThreadSnapshot>> {
+        Box::pin(async { None })
+    }
+    fn create_thread(
+        &self,
+        _: AuthenticatedDevice,
+        _: Provider,
+        _: Option<String>,
+        _: Option<String>,
+        _: Option<ProviderSettings>,
+        _: Option<String>,
+        _: String,
+    ) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn send_turn(
+        &self,
+        _: AuthenticatedDevice,
+        _: String,
+        _: String,
+        _: Option<ProviderSettings>,
+        _: String,
+    ) -> BridgeFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn steer_turn(
+        &self,
+        _: AuthenticatedDevice,
+        _: String,
+        _: String,
+        _: String,
+        _: String,
+    ) -> BridgeFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn interrupt_turn(
+        &self,
+        _: AuthenticatedDevice,
+        _: String,
+        _: Option<String>,
+        _: String,
+    ) -> BridgeFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn resolve_approval(
+        &self,
+        _: AuthenticatedDevice,
+        _: String,
+        _: ApprovalResolution,
+    ) -> BridgeFuture<'_, Result<(), String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn activate_codex_account(&self, _: String) -> BridgeFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("unsupported".into()) })
+    }
+    fn handle_ws(
+        &self,
+        _: WebSocket,
+        _: AuthenticatedDevice,
+        _: broadcast::Receiver<String>,
+    ) -> BridgeFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn remote_bots(&self) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let list = self.bots.list_bots().await;
+            let ny = self.bots.list_needs_you(false).await;
+            Ok(json!({
+                "bots": list.bots.into_iter().map(Self::sanitize_view).collect::<Vec<_>>(),
+                "needs_you": ny.items.into_iter().map(Self::sanitize_needs_you).collect::<Vec<_>>(),
+                "active_run_count": list.active_run_count,
+                "pending_needs_you_count": list.pending_needs_you_count,
+            }))
+        })
+    }
+    fn remote_bot_runs(&self, bot_id: String, limit: Option<i64>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let id = bots::api::validate_resource_id(&bot_id, "bot id").map_err(Self::map_err)?;
+            let clamped = bots::api::clamp_runs_limit(limit);
+            let resp = self.bots.list_runs(&id, clamped).await.map_err(Self::map_err)?;
+            Ok(json!({
+                "bot_id": resp.bot_id,
+                "runs": resp.runs.into_iter().map(Self::sanitize_run).collect::<Vec<_>>(),
+            }))
+        })
+    }
+    fn remote_bot_dry_run(&self, bot_id: String) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let id = bots::api::validate_resource_id(&bot_id, "bot id").map_err(Self::map_err)?;
+            let report = self.bots.dry_run(&id).await.map_err(Self::map_err)?;
+            let mut val = serde_json::to_value(report).unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                Self::sanitize_gate_map(obj);
+            }
+            Ok(val)
+        })
+    }
+    fn remote_bot_needs_you(&self, status: Option<String>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let include_resolved = bots::api::parse_needs_you_include_resolved(status.as_deref())
+                .map_err(Self::map_err)?;
+            let resp = self.bots.list_needs_you(include_resolved).await;
+            Ok(json!({
+                "items": resp.items.into_iter().map(Self::sanitize_needs_you).collect::<Vec<_>>(),
+                "pending_count": resp.pending_count,
+            }))
+        })
+    }
+    fn remote_bot_run(
+        &self,
+        dev: AuthenticatedDevice,
+        bot_id: String,
+    ) -> BridgeFuture<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_write {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+            }
+            let id = bots::api::validate_resource_id(&bot_id, "bot id").map_err(Self::map_err)?;
+            let existing = self.bots.get_bot(&id).await.map_err(Self::map_err)?;
+            if existing.spec.permission_mode == BotPermissionMode::WorktreeWrite && !dev.allow_approvals {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+            }
+            let outcome = self
+                .bots
+                .dispatch_run(&id, BotRunTrigger::Manual, false, false)
+                .await
+                .map_err(Self::map_err)?;
+            let (status, mut payload) = bots::api::map_dispatch_outcome(outcome);
+            if let Some(obj) = payload.as_object_mut() {
+                Self::sanitize_gate_map(obj);
+                if let Some(g) = obj.get_mut("gate").and_then(Value::as_object_mut) {
+                    Self::sanitize_gate_map(g);
+                }
+            }
+            Ok((status, payload))
+        })
+    }
+    fn remote_bot_toggle(
+        &self,
+        dev: AuthenticatedDevice,
+        bot_id: String,
+        enabled: bool,
+    ) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_write {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+            }
+            let id = bots::api::validate_resource_id(&bot_id, "bot id").map_err(Self::map_err)?;
+            if enabled {
+                let existing = self.bots.get_bot(&id).await.map_err(Self::map_err)?;
+                if existing.spec.permission_mode == BotPermissionMode::WorktreeWrite && !dev.allow_approvals {
+                    return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+                }
+            }
+            let bot = self
+                .bots
+                .update_bot(
+                    &id,
+                    bots::UpdateBotRequest {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(Self::map_err)?;
+            Ok(json!({
+                "ok": true,
+                "enabled": bot.spec.enabled,
+                "bot": Self::sanitize_view(bot),
+            }))
+        })
+    }
+    fn remote_bot_respond_needs_you(
+        &self,
+        dev: AuthenticatedDevice,
+        item_id: String,
+        action_id: String,
+        note: Option<String>,
+    ) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_approvals {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+            }
+            let clean_id = bots::api::validate_resource_id(&item_id, "item_id").map_err(Self::map_err)?;
+            let reply = self
+                .bots
+                .respond_needs_you(&clean_id, bots::RespondNeedsYouRequest { action_id, note })
+                .await
+                .map_err(Self::map_err)?;
+            Ok(json!({
+                "ok": reply.ok,
+                "item": Self::sanitize_needs_you(reply.item),
+                "message": reply.message,
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_p2_remote_bots_4_tier_scope_matrix_and_payload_sanitization() {
+    let ws = TempWorkspace::new("p1-p2-remote-bots-matrix");
+    let data_dir = ws.path().join("data");
+    let repo_dir = ws.path().join("secret-project-repo");
+    fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    // Fake codex modifies tracked file when run inside a worktree so WorktreeWrite produces a NeedsYouItem.
+    let fake_codex = ws.install_script(
+        "codex",
+        "#!/bin/sh\n\
+         if [ -f lib.rs ]; then\n\
+           echo 'pub fn v() -> i32 { 2 }' > lib.rs\n\
+         fi\n\
+         echo 'done'\n\
+         exit 0\n",
+    );
+
+    let now = Utc::now();
+    let store = Arc::new(PersistedStore {
+        accounts: vec![synthetic_account(
+            "cdx-matrix",
+            ProviderKind::Codex,
+            "Pro 200",
+            vec![weekly_window(90.0, now + Duration::days(5))],
+            Some(now - Duration::seconds(10)),
+        )],
+        ..Default::default()
+    });
+    let mgr = BotManager::load(
+        data_dir,
+        Arc::new(MockBotHost {
+            store,
+            api_credits: vec![],
+        }),
+    )
+    .with_bins(RunnerBins {
+        codex: fake_codex,
+        claude: ws.path().join("claude"),
+        agy: ws.path().join("agy"),
+    });
+
+    let ro_bot = mgr
+        .create_bot(CreateBotRequest {
+            name: "ReadOnly Watch".into(),
+            provider: Some(ProviderKind::Codex),
+            cwd: repo_dir.display().to_string(),
+            prompt: format!("Check build with {SYNTHETIC_OPENAI_KEY}"),
+            permission_mode: BotPermissionMode::ReadOnly,
+            enabled: false,
+            schedule: BotSchedule {
+                schedule: BotScheduleKind::ManualOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ww_bot = mgr
+        .create_bot(CreateBotRequest {
+            name: "Worktree Fixer".into(),
+            provider: Some(ProviderKind::Codex),
+            cwd: repo_dir.display().to_string(),
+            prompt: "Update lib.rs in isolated worktree".into(),
+            permission_mode: BotPermissionMode::WorktreeWrite,
+            enabled: false,
+            schedule: BotSchedule {
+                schedule: BotScheduleKind::ManualOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let auth = RemoteAuthStore::new();
+    let tier1_view = auth
+        .redeem_invite(
+            &auth.create_invite("https://fixture.invalid", 60, false, false).code,
+            "Tier1-ViewOnly",
+        )
+        .unwrap()
+        .bearer_token;
+    let tier2_write = auth
+        .redeem_invite(
+            &auth.create_invite("https://fixture.invalid", 60, true, false).code,
+            "Tier2-WriteOnly",
+        )
+        .unwrap()
+        .bearer_token;
+    let tier3_approver = auth
+        .redeem_invite(
+            &auth.create_invite("https://fixture.invalid", 60, true, true).code,
+            "Tier3-FullApprover",
+        )
+        .unwrap()
+        .bearer_token;
+
+    let app = build_remote_router(auth, Arc::new(RemoteBotsMatrixBridge { bots: mgr.clone() }));
+
+    // --- Tier 0: Unauthenticated / invalid bearer -> 401 across all endpoints ---
+    for (method, path) in [
+        ("GET", "/api/remote/bots".to_owned()),
+        ("GET", format!("/api/remote/bots/{}/runs", ro_bot.spec.id)),
+        ("POST", format!("/api/remote/bots/{}/dry-run", ro_bot.spec.id)),
+        ("GET", "/api/remote/bots/needs-you".to_owned()),
+        ("POST", format!("/api/remote/bots/{}/run", ro_bot.spec.id)),
+        ("POST", format!("/api/remote/bots/{}/toggle", ro_bot.spec.id)),
+        ("POST", "/api/remote/bots/needs-you/item-1/respond".to_owned()),
+    ] {
+        let (st, _) = send_router_request(app.clone(), method, &path, "invalid-token", json!({})).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "Tier 0 must reject {method} {path} with 401");
+    }
+
+    // --- Tier 1: View-Only (`allow_write=false, allow_approvals=false`) ---
+    let (st_list, list_json) = send_router_request(app.clone(), "GET", "/api/remote/bots", &tier1_view, Value::Null).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_wire = list_json.to_string();
+    assert!(!list_wire.contains(SYNTHETIC_OPENAI_KEY), "remote bot list must never leak prompt secrets");
+    assert!(
+        !list_wire.contains(&ws.path().display().to_string()),
+        "remote bot list must strip full host cwd path"
+    );
+
+    let (st_dry, dry_json) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/dry-run", ro_bot.spec.id),
+        &tier1_view,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_dry, StatusCode::OK);
+    assert!(
+        !dry_json.to_string().contains("cdx-matrix@fixture.invalid"),
+        "dry-run must mask account email via public_text"
+    );
+
+    // Tier 1 blocked on run, toggle, and needs-you respond
+    let (st_t1_run, b_t1_run) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/run", ro_bot.spec.id),
+        &tier1_view,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_t1_run, StatusCode::FORBIDDEN);
+    assert_eq!(b_t1_run["error"], "write access required");
+
+    let (st_t1_tog, _) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/toggle", ro_bot.spec.id),
+        &tier1_view,
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(st_t1_tog, StatusCode::FORBIDDEN);
+
+    let (st_t1_ny, b_t1_ny) = send_router_request(
+        app.clone(),
+        "POST",
+        "/api/remote/bots/needs-you/item-1/respond",
+        &tier1_view,
+        json!({"action_id": "dismiss"}),
+    )
+    .await;
+    assert_eq!(st_t1_ny, StatusCode::FORBIDDEN);
+    assert_eq!(b_t1_ny["error"], "approval access required");
+
+    // --- Tier 2: Write-Only (`allow_write=true, allow_approvals=false`) ---
+    // Allowed on ReadOnly bot toggle & run
+    let (st_t2_ro_tog, _) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/toggle", ro_bot.spec.id),
+        &tier2_write,
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(st_t2_ro_tog, StatusCode::OK);
+
+    let (st_t2_ro_run, _) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/run", ro_bot.spec.id),
+        &tier2_write,
+        json!({}),
+    )
+    .await;
+    assert!(matches!(st_t2_ro_run, StatusCode::OK | StatusCode::ACCEPTED));
+
+    // CRITICAL P1 #4: Tier 2 MUST BE BLOCKED with 403 `approval access required` on WorktreeWrite run & enable!
+    let (st_t2_ww_run, b_t2_ww_run) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/run", ww_bot.spec.id),
+        &tier2_write,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st_t2_ww_run, StatusCode::FORBIDDEN);
+    assert_eq!(b_t2_ww_run["error"], "approval access required");
+
+    let (st_t2_ww_en, b_t2_ww_en) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/toggle", ww_bot.spec.id),
+        &tier2_write,
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(st_t2_ww_en, StatusCode::FORBIDDEN);
+    assert_eq!(b_t2_ww_en["error"], "approval access required");
+
+    // Tier 2 blocked on needs-you respond
+    let (st_t2_ny, b_t2_ny) = send_router_request(
+        app.clone(),
+        "POST",
+        "/api/remote/bots/needs-you/item-1/respond",
+        &tier2_write,
+        json!({"action_id": "dismiss"}),
+    )
+    .await;
+    assert_eq!(st_t2_ny, StatusCode::FORBIDDEN);
+    assert_eq!(b_t2_ny["error"], "approval access required");
+
+    // --- Tier 3: Full Approver (`allow_write=true, allow_approvals=true`) ---
+    let (st_t3_ww_en, _) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/toggle", ww_bot.spec.id),
+        &tier3_approver,
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(st_t3_ww_en, StatusCode::OK);
+
+    let (st_t3_ww_run, _) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/{}/run", ww_bot.spec.id),
+        &tier3_approver,
+        json!({}),
+    )
+    .await;
+    assert!(matches!(st_t3_ww_run, StatusCode::OK | StatusCode::ACCEPTED));
+
+    // Wait for the fake runs to complete and verify run record gate_decision masking + Tier 3 needs-you respond
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(10);
+    let ny_id = loop {
+        let ny = mgr.list_needs_you(false).await;
+        if mgr.active_run_count() == 0 && !ny.items.is_empty() {
+            break ny.items[0].id.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for WorktreeWrite NeedsYou item"
+        );
+        tokio::time::sleep(StdDuration::from_millis(25)).await;
+    };
+
+    let (st_runs, runs_json) = send_router_request(
+        app.clone(),
+        "GET",
+        &format!("/api/remote/bots/{}/runs", ww_bot.spec.id),
+        &tier1_view,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st_runs, StatusCode::OK);
+    assert!(
+        !runs_json.to_string().contains("cdx-matrix@fixture.invalid"),
+        "remote run history must mask gate_decision account labels: {runs_json}"
+    );
+
+    let (st_t3_ny, ny_resp) = send_router_request(
+        app.clone(),
+        "POST",
+        &format!("/api/remote/bots/needs-you/{ny_id}/respond"),
+        &tier3_approver,
+        json!({"action_id": "discard_worktree"}),
+    )
+    .await;
+    assert_eq!(st_t3_ny, StatusCode::OK);
+    assert_eq!(ny_resp["ok"], json!(true));
+
+    // Desktop-only create/update/delete routes are NEVER exposed on remote router even for Tier 3
+    for (method, path) in [
+        ("POST", "/api/remote/bots".to_owned()),
+        ("PATCH", format!("/api/remote/bots/{}", ro_bot.spec.id)),
+        ("DELETE", format!("/api/remote/bots/{}", ro_bot.spec.id)),
+    ] {
+        let (st_crud, _) = send_router_request(app.clone(), method, &path, &tier3_approver, json!({})).await;
+        assert!(
+            matches!(st_crud, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED),
+            "remote router must never expose desktop CRUD {method} {path}, got {st_crud}"
+        );
+    }
+
+    mgr.shutdown();
+}
+
+#[test]
+fn p2_telegram_bot_and_needs_you_callbacks_stay_within_64_bytes_and_authorize() {
+    let long_bot_id = format!("bot-{}-{}", Uuid::new_v4(), "가나다라마바사".repeat(12));
+    let long_item_id = format!("ny-{}-{}", Uuid::new_v4(), "worktree-review-segment".repeat(4));
+
+    for action_id in ["merge_worktree", "discard_worktree", "dismiss", "snooze_4h", "acknowledge"] {
+        let hash_cb = telegram::needs_you_callback_data(&long_item_id, action_id);
+        assert_eq!(hash_cb.len(), 22);
+        assert!(hash_cb.len() <= telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES);
+        assert!(matches!(
+            telegram::parse_bot_callback_data(&hash_cb),
+            Some(telegram::BotTelegramCallback::NeedsYouHash(_))
+        ));
+
+        let direct_or_fallback = telegram::bot_ny_direct_callback_data(&long_item_id, action_id);
+        assert!(
+            direct_or_fallback.len() <= telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES,
+            "bot_ny_direct_callback_data exceeded 64B: {}",
+            direct_or_fallback.len()
+        );
+        assert!(telegram::parse_bot_callback_data(&direct_or_fallback).is_some());
+    }
+
+    let br_hash = telegram::bot_run_callback_data(&long_bot_id);
+    assert_eq!(br_hash.len(), 22);
+    assert!(br_hash.len() <= telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES);
+    assert!(matches!(
+        telegram::parse_bot_callback_data(&br_hash),
+        Some(telegram::BotTelegramCallback::RunBotHash(_))
+    ));
+
+    let br_direct_fallback = telegram::bot_run_direct_callback_data(&long_bot_id);
+    assert!(br_direct_fallback.len() <= telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES);
+
+    let rd_hash = telegram::redeem_callback_data(&long_bot_id, &long_item_id);
+    assert_eq!(rd_hash.len(), 22);
+    assert!(rd_hash.len() <= telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES);
+
+    // Forged >64B or malformed callback_data must fail closed.
+    let oversized = format!("bot_run:{}", "a".repeat(64));
+    assert!(oversized.len() > telegram::TELEGRAM_CALLBACK_DATA_MAX_BYTES);
+    assert_eq!(telegram::parse_bot_callback_data(&oversized), None);
+    assert_eq!(telegram::parse_bot_callback_data("cb:br:not16hex"), None);
+    assert_eq!(telegram::parse_bot_callback_data("cb:ny:zzzzzzzzzzzzzzzz"), None);
+
+    // Authorization check requires enabled + allow_remote_commands + exact paired chat_id.
+    let cfg = models::TelegramSettings {
+        enabled: true,
+        bot_token: Some("123456:SYNTHETIC_TOKEN_VALUE_0000".into()),
+        bot_username: Some("nocap_test_bot".into()),
+        chat_id: Some(777_888),
+        chat_label: Some("Owner".into()),
+        notify_alerts: true,
+        notify_sessions: true,
+        allow_remote_commands: true,
+    };
+    assert!(telegram::is_authorized_remote_command(&cfg, 777_888));
+    assert!(!telegram::is_authorized_remote_command(&cfg, 999_000));
+    let mut remote_off = cfg.clone();
+    remote_off.allow_remote_commands = false;
+    assert!(!telegram::is_authorized_remote_command(&remote_off, 777_888));
+    let mut disabled = cfg;
+    disabled.enabled = false;
+    assert!(!telegram::is_authorized_remote_command(&disabled, 777_888));
+}
+
+#[tokio::test]
+async fn p2_respond_needs_you_enforces_single_resolution_idempotency_and_concurrent_conflict() {
+    let ws = TempWorkspace::new("p2-ny-idempotency");
+    let data_dir = ws.path().join("data");
+    let repo_dir = ws.path().join("repo");
+    fs::DirBuilder::new().mode(0o700).create(&data_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("app.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "v1"]);
+
+    let fake_codex = ws.install_script(
+        "codex",
+        "#!/bin/sh\necho 'v2' > app.txt\nexit 0\n",
+    );
+
+    let now = Utc::now();
+    let store = Arc::new(PersistedStore {
+        accounts: vec![synthetic_account(
+            "cdx-ny",
+            ProviderKind::Codex,
+            "Pro 200",
+            vec![weekly_window(90.0, now + Duration::days(5))],
+            Some(now - Duration::seconds(10)),
+        )],
+        ..Default::default()
+    });
+    let mgr = BotManager::load(
+        data_dir,
+        Arc::new(MockBotHost {
+            store,
+            api_credits: vec![],
+        }),
+    )
+    .with_bins(RunnerBins {
+        codex: fake_codex,
+        claude: ws.path().join("claude"),
+        agy: ws.path().join("agy"),
+    });
+
+    let bot = mgr
+        .create_bot(CreateBotRequest {
+            name: "Idempotency Bot".into(),
+            provider: Some(ProviderKind::Codex),
+            cwd: repo_dir.display().to_string(),
+            prompt: "Edit app.txt".into(),
+            permission_mode: BotPermissionMode::WorktreeWrite,
+            schedule: BotSchedule {
+                schedule: BotScheduleKind::ManualOnly,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    mgr.dispatch_run(&bot.spec.id, BotRunTrigger::Manual, true, false)
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(10);
+    let item = loop {
+        let ny = mgr.list_needs_you(false).await;
+        if mgr.active_run_count() == 0 && !ny.items.is_empty() {
+            break ny.items[0].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pending NeedsYouItem"
+        );
+        tokio::time::sleep(StdDuration::from_millis(25)).await;
+    };
+    let wt_path = PathBuf::from(item.worktree_path.as_deref().expect("worktree_path present"));
+    assert!(wt_path.exists(), "isolated worktree should exist before resolution");
+
+    // Fire two concurrent respond_needs_you requests on the exact same pending item.
+    let req1 = bots::RespondNeedsYouRequest {
+        action_id: "discard_worktree".into(),
+        note: Some("first".into()),
+    };
+    let req2 = bots::RespondNeedsYouRequest {
+        action_id: "discard_worktree".into(),
+        note: Some("duplicate".into()),
+    };
+    let (r1, r2) = tokio::join!(
+        mgr.respond_needs_you(&item.id, req1),
+        mgr.respond_needs_you(&item.id, req2),
+    );
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(ok_count, 1, "exactly one concurrent respond_needs_you must succeed: r1={r1:?}, r2={r2:?}");
+    let conflict = r1.err().or_else(|| r2.err()).expect("loser must return Conflict");
+    assert!(
+        matches!(conflict, bots::BotError::Conflict(_)),
+        "concurrent duplicate resolution must fail with BotError::Conflict, got {conflict:?}"
+    );
+
+    // Subsequent sequential replay on the already-resolved item must also fail with BotError::Conflict.
+    let replay = mgr
+        .respond_needs_you(
+            &item.id,
+            bots::RespondNeedsYouRequest {
+                action_id: "dismiss".into(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(replay, bots::BotError::Conflict(_)));
+
+    let after = mgr.list_needs_you(true).await;
+    assert_eq!(after.pending_count, 0);
+    let resolved = after.items.iter().find(|i| i.id == item.id).unwrap();
+    assert_eq!(resolved.status, bots::NeedsYouStatus::Resolved);
+    assert!(!wt_path.exists(), "discarded worktree directory must be removed");
+
+    mgr.shutdown();
+}

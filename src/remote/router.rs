@@ -409,6 +409,8 @@ fn command_failed(reason: &str) -> Response {
         "preview_mismatch" => error(C::BAD_REQUEST, "preview_mismatch"),
         "same_provider" => error(C::BAD_REQUEST, "same_provider"),
         "command_id_required" => error(C::BAD_REQUEST, "command_id_required"),
+        "prompt_too_long" => error(C::BAD_REQUEST, "prompt_too_long"),
+        "command_id_conflict" => error(C::CONFLICT, "command_id_conflict"),
         "target_protected_capacity" => error(C::CONFLICT, "target_protected_capacity"),
         "target_banked_reset_required" => error(C::CONFLICT, "target_banked_reset_required"),
         "target_not_ready" => error(C::CONFLICT, "target_not_ready"),
@@ -480,6 +482,9 @@ async fn thread_recovery(State(s): S, Path(id): Path<String>) -> Response {
     }
 }
 async fn recover_thread(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<ThreadRecoverReq>) -> Response {
+    if p.prompt.as_deref().is_some_and(|pr| pr.trim().chars().count() > 16_384) {
+        return error(StatusCode::BAD_REQUEST, "prompt_too_long");
+    }
     match s.bridge.recover_thread(d, id, p).await {
         Ok(reply) => json(reply),
         Err(e) => command_failed(&e),
