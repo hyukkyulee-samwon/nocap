@@ -72,6 +72,16 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
       const raw = e instanceof Error ? e.message : String(e);
       if (raw.includes('preview_expired')) {
         setError(t('미리보기가 만료되었습니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Preview expired. Refresh the handoff preview and confirm again.'));
+      } else if (raw.includes('preview_required')) {
+        setError(t('인계 미리보기가 필요합니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Handoff preview is required. Refresh the preview and confirm again.'));
+      } else if (raw.includes('preview_mismatch')) {
+        setError(t('원본 대화 정보가 미리보기와 일치하지 않습니다. 다시 불러온 뒤 계속해 주세요.', 'Source session no longer matches this preview. Refresh and confirm again.'));
+      } else if (raw.includes('target_protected_capacity')) {
+        setError(t('선택한 제공자의 보호된 용량(Protected Capacity) 한도에 도달했습니다. 다른 제공자를 선택하거나 보호 설정을 조정해 주세요.', 'Target provider is reserved by Protected Capacity. Choose another provider or adjust your reserve policy.'));
+      } else if (raw.includes('target_banked_reset_required')) {
+        setError(t('선택한 제공자의 쿼터가 소진되어 Banked Reset 사용이 필요합니다. 먼저 리셋을 적용하거나 다른 제공자를 선택해 주세요.', 'Target provider quota is exhausted and requires a Banked Reset. Redeem a reset first or choose another provider.'));
+      } else if (raw.includes('target_not_ready')) {
+        setError(t('선택한 제공자의 사용 가능한 쿼터가 없습니다. 다른 제공자를 선택하거나 쿼터 상태를 확인해 주세요.', 'Target provider has no launchable quota right now. Choose another provider or check quota status.'));
       } else if (raw.includes('same_provider')) {
         setError(t('원본과 다른 AI 제공자를 선택해 주세요.', 'Choose a different target provider.'));
       } else if (raw.includes('not_a_git_repo')) {
