@@ -15,7 +15,14 @@ struct TRPendingNotification: Decodable {
     let id, title, body, action: String
     let session_target: TRNotificationSessionTarget?
 
+    var isBotAction: Bool {
+        action == "open_bots"
+            || action == "bot_needs_you" || action.hasPrefix("bot_needs_you:")
+            || action == "bot_run_done" || action.hasPrefix("bot_run_done:")
+    }
+
     var threadIdentifier: String {
+        if isBotAction { return "nocap.bots" }
         if title.contains("리셋권") { return "nocap.auto_redeem" }
         if action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") { return "nocap.session" }
         if action == "open_update" || action.hasPrefix("switch_account:") || title.contains("자동 페일오버") { return "nocap.system" }
@@ -35,6 +42,42 @@ struct TRDashboard: Decodable {
     let menu_bar_mode: String?; let service_status: [TRServiceStatus]?
     let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
     let unread_notifications_count: Int?
+    let bots_active_runs, bots_pending_needs_you: Int?
+}
+struct TRNeedsYouItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let bot_id, bot_name, run_id, provider, status, title, summary, worktree_branch, expires_at: String?
+
+    var isPending: Bool {
+        let s = status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "pending"
+        return s.isEmpty || s == "pending"
+    }
+    var normalizedProvider: String { provider?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" }
+    var providerCode: String { MixerChannel(rawValue: normalizedProvider)?.code ?? "BOT" }
+
+    func displayTitle(privacyMode: Bool) -> String {
+        if privacyMode { return "\(providerCode) Needs You" }
+        let bot = bot_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let combined: String = if !bot.isEmpty && !rawTitle.isEmpty && bot != rawTitle {
+            "\(bot) · \(rawTitle)"
+        } else if !rawTitle.isEmpty {
+            rawTitle
+        } else if !bot.isEmpty {
+            bot
+        } else {
+            "Bot decision needed"
+        }
+        return nativeDisplayText(combined, maskEmails: true)
+    }
+}
+struct TRBotsListResponse: Decodable {
+    let active_run_count, pending_needs_you_count: Int?
+    let pending_items: [TRNeedsYouItem]?
+}
+struct TRNeedsYouListResponse: Decodable {
+    let items: [TRNeedsYouItem]?
+    let pending_count: Int?
 }
 struct TRRec: Decodable, Identifiable {
     var id: String { account_id }
@@ -523,10 +566,14 @@ final class RadarStore: ObservableObject {
     @Published private(set) var pendingApprovalThreads: [PendingApprovalThread] = []
     @Published private(set) var interruptedThreads: [InterruptedThread] = []
     @Published private(set) var runningAgentCount = 0
+    @Published private(set) var activeBotRunCount = 0
+    @Published private(set) var needsYouItems: [TRNeedsYouItem] = []
+    @Published private(set) var needsYouCount = 0
     @Published private(set) var activityUnavailable = false
     @Published private(set) var accountSwitch: AccountSwitch?
     var pendingApprovalCount: Int { pendingApprovalThreads.reduce(0) { $0 + $1.count } }
     var interruptedCount: Int { interruptedThreads.count }
+    var hasActiveBotRun: Bool { activeBotRunCount > 0 }
 
     var onStatusChange: (() -> Void)?
     var onConnectionLost, onRemoteNeedsPairing: (() -> Void)?
@@ -536,25 +583,26 @@ final class RadarStore: ObservableObject {
     private let cache = ConditionalFetchCache(), failureLimit = 4
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
     private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence()
-    private var fetchingActivity = false, fetchingRemote = false, pendingRemote = false
+    private var fetchingActivity = false, fetchingBots = false, fetchingNeedsYou = false, fetchingRemote = false, pendingRemote = false
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
     private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
     private var lastKnownDesiredRemote = false, lastKnownDesiredRemoteAt: Date?
     private let desiredRemoteFailureTTL: TimeInterval = 600
     private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?
-    private var remoteFailures = 0, activityFailures = 0, dashboardFailures = 0
+    private var remoteFailures = 0, activityFailures = 0, botsFailures = 0, needsYouFailures = 0, dashboardFailures = 0
 
     var isKeepAwakeForBankedRedeem: Bool { keepAwakeForBankedRedeem }
     var isArmedBankedRedeem: Bool { hasArmedBankedRedeem }
     var isKeepAwakeNeeded: Bool {
         let rememberedRemote = lastKnownDesiredRemote &&
             (lastKnownDesiredRemoteAt.map { Date().timeIntervalSince($0) < desiredRemoteFailureTTL } ?? false)
-        return (remote?.desired_enabled ?? remote?.enabled ?? rememberedRemote) || hasActiveTurn || keepAwakeForBankedRedeem
+        // Active bot runs hold keep-awake; pending Needs You items and interrupted threads never hold keep-awake.
+        return (remote?.desired_enabled ?? remote?.enabled ?? rememberedRemote) || hasActiveTurn || hasActiveBotRun || keepAwakeForBankedRedeem
     }
     func startPolling(cadence: PollCadence = .active) { setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
     private func pollTick() { lastPollDate = Date(); refresh(forceBackend: false); refreshKeepAwakeSignals() }
-    func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity() }
+    func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity(); fetchBotActivity() }
     private func publishKeepAwake() {
         let n = isKeepAwakeNeeded
         if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem || lastArmedBankedRedeem != hasArmedBankedRedeem {
@@ -682,6 +730,116 @@ final class RadarStore: ObservableObject {
         publishKeepAwake()
     }
 
+    func fetchBotActivity() {
+        if !fetchingBots {
+            fetchingBots = true
+            cachedGet("bots", key: "bots") { [weak self] (out: ConditionalFetchCache.Outcome<TRBotsListResponse>) in
+                guard let self else { return }
+                self.fetchingBots = false
+                self.applyBotsOutcome(out)
+            }
+        }
+        if !fetchingNeedsYou {
+            fetchingNeedsYou = true
+            cachedGet("bots/needs-you?status=pending", key: "needs_you") { [weak self] (out: ConditionalFetchCache.Outcome<TRNeedsYouListResponse>) in
+                guard let self else { return }
+                self.fetchingNeedsYou = false
+                self.applyNeedsYouOutcome(out)
+            }
+        }
+    }
+
+    fileprivate func applyBotsOutcome(_ outcome: ConditionalFetchCache.Outcome<TRBotsListResponse>) {
+        switch outcome {
+        case .unchanged:
+            botsFailures = 0
+        case .updated(let response):
+            botsFailures = 0
+            applyBotsList(response)
+        case .failed:
+            botsFailures += 1
+            if botsFailures >= failureLimit {
+                cache.invalidate("bots")
+                if activeBotRunCount != 0 {
+                    activeBotRunCount = 0
+                    onStatusChange?()
+                }
+                publishKeepAwake()
+            }
+        }
+    }
+
+    fileprivate func applyBotsList(_ response: TRBotsListResponse) {
+        var statusChanged = false
+        let nextActive = max(0, response.active_run_count ?? 0)
+        if activeBotRunCount != nextActive {
+            activeBotRunCount = nextActive
+            statusChanged = true
+        }
+        if let inline = response.pending_items {
+            let pending = inline.filter { $0.isPending && !$0.id.isEmpty }
+            if needsYouItems != pending {
+                needsYouItems = pending
+                statusChanged = true
+            }
+            let nextNeedsYou = max(pending.count, max(0, response.pending_needs_you_count ?? pending.count))
+            if needsYouCount != nextNeedsYou {
+                needsYouCount = nextNeedsYou
+                statusChanged = true
+            }
+        } else if let reported = response.pending_needs_you_count {
+            let nextNeedsYou = max(0, reported)
+            if nextNeedsYou == 0, !needsYouItems.isEmpty {
+                needsYouItems = []
+                cache.invalidate("needs_you")
+                statusChanged = true
+            } else if nextNeedsYou != needsYouCount, needsYouItems.count != nextNeedsYou {
+                cache.invalidate("needs_you")
+            }
+            if needsYouCount != nextNeedsYou {
+                needsYouCount = nextNeedsYou
+                statusChanged = true
+            }
+        }
+        if statusChanged { onStatusChange?() }
+        publishKeepAwake()
+    }
+
+    fileprivate func applyNeedsYouOutcome(_ outcome: ConditionalFetchCache.Outcome<TRNeedsYouListResponse>) {
+        switch outcome {
+        case .unchanged:
+            needsYouFailures = 0
+        case .updated(let response):
+            needsYouFailures = 0
+            applyNeedsYouList(response)
+        case .failed:
+            needsYouFailures += 1
+            if needsYouFailures >= failureLimit {
+                cache.invalidate("needs_you")
+                let changed = !needsYouItems.isEmpty || needsYouCount != 0
+                needsYouItems = []
+                needsYouCount = 0
+                if changed { onStatusChange?() }
+            }
+        }
+    }
+
+    fileprivate func applyNeedsYouList(_ response: TRNeedsYouListResponse) {
+        var statusChanged = false
+        let pending = (response.items ?? []).filter { $0.isPending && !$0.id.isEmpty }
+        if needsYouItems != pending {
+            needsYouItems = pending
+            statusChanged = true
+        }
+        let nextCount = max(pending.count, max(0, response.pending_count ?? pending.count))
+        if needsYouCount != nextCount {
+            needsYouCount = nextCount
+            statusChanged = true
+        }
+        if statusChanged { onStatusChange?() }
+        publishKeepAwake()
+    }
+
     func setRemoteEnabled(_ enabled: Bool) {
         guard !remoteBusy else { return }
         _ = remoteSeq.next()
@@ -801,11 +959,26 @@ final class RadarStore: ObservableObject {
         }
     }
 
-    private func applyDashboard(_ decoded: TRDashboard) {
+    fileprivate func applyDashboard(_ decoded: TRDashboard) {
         dashboard = decoded
         dashboardFailures = 0
         if errorText != nil { errorText = nil }
         if case .failed = accountSwitch { accountSwitch = nil }
+        if let active = decoded.bots_active_runs {
+            let clamped = max(0, active)
+            if activeBotRunCount != clamped {
+                activeBotRunCount = clamped
+                cache.invalidate("bots")
+            }
+        }
+        if let pending = decoded.bots_pending_needs_you {
+            let clamped = max(0, pending)
+            if clamped == 0, !needsYouItems.isEmpty { needsYouItems = [] }
+            if needsYouCount != clamped {
+                needsYouCount = clamped
+                cache.invalidate("needs_you")
+            }
+        }
         keepAwakeForBankedRedeem = (decoded.keep_awake_for_banked_redeem ?? false) || (decoded.auto_redeem_status?.keep_awake_active ?? false)
         hasArmedBankedRedeem = (decoded.auto_redeem_status?.armed_count ?? 0) > 0
         publishKeepAwake()
@@ -878,10 +1051,13 @@ final class RadarStore: ObservableObject {
 
 // MARK: - Menu bar template image
 
-func statusBarSummary(channels: String, approvals: Int, interrupted: Int = 0) -> String {
+func statusBarSummary(channels: String, approvals: Int, interrupted: Int = 0,
+                      botsRunning: Int = 0, needsYou: Int = 0) -> String {
     "nocap · \(channels)"
         + (approvals > 0 ? " · \(approvals) awaiting approval" : "")
         + (interrupted > 0 ? " · \(interrupted) interrupted" : "")
+        + (botsRunning > 0 ? " · \(botsRunning) bot running" : "")
+        + (needsYou > 0 ? " · \(needsYou) needs you" : "")
 }
 
 private struct MenuBarGauge: Equatable {
@@ -1188,6 +1364,83 @@ private struct ApprovalQueue: View {
     }
 }
 
+private struct BotRunningPill: View {
+    let count: Int
+    let needsYou: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(count > 0 ? Color.mint : mixerOrange)
+                .frame(width: 5, height: 5)
+            Text(count > 0 ? "\(count) bot" : "BOT")
+            if needsYou { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel("Needs You waiting") }
+        }
+        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+        .lineLimit(1)
+        .fixedSize()
+        .foregroundStyle(.white).padding(.horizontal, 7).frame(height: 21)
+        .background(Color(white: 0.16), in: Capsule())
+        .overlay(Capsule().stroke((needsYou ? mixerOrange : Color.secondary).opacity(0.35)))
+    }
+}
+
+private struct NeedsYouQueue: View {
+    let items: [TRNeedsYouItem]
+    let count: Int
+    let onOpenBots: (String, String?) -> Void
+    @AppStorage("nocap-privacy") private var privacyMode = false
+
+    var body: some View {
+        let visibleItems = items.filter { !$0.id.isEmpty }
+        VStack(alignment: .leading, spacing: 2) {
+            Button { onOpenBots("needs_you", nil) } label: {
+                HStack(spacing: 5) {
+                    Text("◆").foregroundStyle(mixerOrange)
+                    Text(count == 1 ? "1 bot Needs You" : "\(count) bots Need You")
+                    Spacer(minLength: 0)
+                    Text("INBOX")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if visibleItems.isEmpty {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 14)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open Bots Needs You inbox in Studio")
+            if !visibleItems.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(visibleItems) { item in
+                            Button { onOpenBots("needs_you", item.id) } label: {
+                                HStack(spacing: 8) {
+                                    Text(item.providerCode)
+                                        .padding(.vertical, 2).frame(width: 32)
+                                        .background(providerColor(item.normalizedProvider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
+                                    Text(item.displayTitle(privacyMode: privacyMode))
+                                        .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                                    Spacer(minLength: 0)
+                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                }
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .frame(height: 26).padding(.horizontal, 14).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Review Needs You item in Studio")
+                        }
+                    }
+                }.frame(height: CGFloat(min(visibleItems.count, 3)) * 26)
+            }
+        }.padding(.vertical, 7).background(mixerOrange.opacity(0.12))
+    }
+}
+
 private struct InterruptedQueue: View {
     let threads: [InterruptedThread]
     let count: Int
@@ -1298,6 +1551,7 @@ struct MenuBarPopoverView: View {
     @ObservedObject var store: RadarStore
     let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates, onQuit: () -> Void
     let onOpenThread: (String) -> Void
+    var onOpenBots: (String, String?) -> Void = { _, _ in }
     @Environment(\.colorScheme) private var colorScheme
     @State private var expanded: MixerChannel?
     @State private var showSettings = false
@@ -1309,14 +1563,22 @@ struct MenuBarPopoverView: View {
 
     private var header: some View {
         let unread = store.dashboard?.unread_notifications_count ?? 0
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             NocapLogoBadge()
-            Text("nocap").font(.system(size: 14, weight: .bold))
+            Text("nocap").font(.system(size: 14, weight: .bold)).lineLimit(1).fixedSize()
             if let percent = store.dashboard.flatMap(computeOverallRemainingPercent) {
-                Text("\(percent)%").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
+                Text("\(percent)%").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
             }
             Spacer(minLength: 0)
-            RunningPill(count: store.runningAgentCount, waiting: store.pendingApprovalCount > 0)
+            if store.activeBotRunCount > 0 || store.needsYouCount > 0 {
+                Button {
+                    onOpenBots(store.needsYouCount > 0 ? "needs_you" : "bots", nil)
+                } label: {
+                    BotRunningPill(count: store.activeBotRunCount, needsYou: store.needsYouCount > 0)
+                }
+                .help(store.needsYouCount > 0 ? "Open Bots Needs You inbox" : "Open Bots fleet")
+            }
+            RunningPill(count: store.runningAgentCount, waiting: store.pendingApprovalCount > 0).fixedSize()
             Button(action: onOpenNotifications) {
                 Image(systemName: unread > 0 ? "bell.badge.fill" : "bell")
                     .foregroundStyle(unread > 0 ? NocapPalette.red : Color.primary).frame(width: 20, height: 24)
@@ -1453,6 +1715,10 @@ struct MenuBarPopoverView: View {
             }
             if !store.interruptedThreads.isEmpty {
                 InterruptedQueue(threads: store.interruptedThreads, count: store.interruptedCount, onOpenThread: onOpenThread)
+                Divider()
+            }
+            if store.needsYouCount > 0 {
+                NeedsYouQueue(items: store.needsYouItems, count: store.needsYouCount, onOpenBots: onOpenBots)
                 Divider()
             }
             ScrollView {
@@ -2280,10 +2546,15 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 
 // MARK: - AppDelegate
 
-private enum PendingWebAction {
+enum PendingWebAction: Equatable {
     case openThread(String), switchAccount(String), newChat, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
+    case bots(tab: String, id: String?)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
+        if case .bots(let tab, let id) = self {
+            let idArg = id.flatMap { $0.isEmpty ? nil : lit($0) } ?? "undefined"
+            return "typeof window.__nocapOpenBots === 'function' ? (window.__nocapOpenBots(\(lit(tab)), \(idArg)), true) : (typeof window.__nocapOpenView === 'function' ? (window.__nocapOpenView('bots'), true) : false)"
+        }
         let (h, a): (String, String) = switch self {
         case .openThread(let id): ("__nocapOpenThread", lit(id))
         case .switchAccount(let id): ("__nocapSwitchAccount", lit(id))
@@ -2292,6 +2563,7 @@ private enum PendingWebAction {
         case .sessions: ("__nocapOpenView", "'sessions'")
         case .notifications: ("__nocapOpenNotifications", "")
         case .settings(let t, let c): ("__nocapOpenSettings", "\(lit(t)), \(c)")
+        case .bots: ("", "")
         }
         return "typeof window.\(h) === 'function' ? (window.\(h)(\(a)), true) : false"
     }
@@ -2442,7 +2714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if keepAwake {
             guard sleepAssertion == nil else { return }
             sleepAssertion = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled],
-                reason: "nocap active background task (remote gateway, live turn, or expiring banked reset)")
+                reason: "nocap active background task (remote gateway, live turn, active bot run, or expiring banked reset)")
         } else if let a = sleepAssertion { ProcessInfo.processInfo.endActivity(a); sleepAssertion = nil }
     }
 
@@ -2558,7 +2830,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "NOCAP_UPDATE", actions: [UNNotificationAction(identifier: "OPEN_UPDATE", title: "Open Update Settings", options: [.foreground])], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: "nocap에서 보기", options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: "전환 확인", options: [.foreground])], intentIdentifiers: [], options: [])
+            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: "전환 확인", options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_BOTS", actions: [UNNotificationAction(identifier: "OPEN_BOTS", title: "Open Bots", options: [.foreground])], intentIdentifiers: [], options: [])
         ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.refreshNotificationAuthStatus() }
@@ -2619,6 +2892,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 c.categoryIdentifier = "NOCAP_SESSION"
             } else if item.action == "open_update" { c.categoryIdentifier = "NOCAP_UPDATE" }
             else if Self.switchAccountID(fromAction: item.action) != nil { c.categoryIdentifier = "NOCAP_FAILOVER" }
+            else if item.isBotAction { c.categoryIdentifier = "NOCAP_BOTS" }
             c.userInfo = info
             let idx = requests.count
             let trigger = idx == 0 ? nil : UNTimeIntervalNotificationTrigger(timeInterval: Double(idx) * 0.8, repeats: false)
@@ -2644,6 +2918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             forwardLiveNotificationsToWebView(items)
         }
         store.refresh(forceBackend: false)
+        if items.contains(where: \.isBotAction) { store.fetchBotActivity() }
     }
 
     private func forwardLiveNotificationsToWebView(_ items: [TRPendingNotification]) {
@@ -2683,12 +2958,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             } else if aid == "OPEN_UPDATE" || action == "open_update" { self.enqueueWebAction(.settings("general", checkUpdate: true)); done() }
             else if let accId = Self.switchAccountID(fromAction: action) { self.enqueueWebAction(.switchAccount(accId)); done() }
             else if let tid = Self.threadID(fromAction: action) { self.enqueueWebAction(.openThread(tid)); done() }
+            else if let botAction = Self.botWebAction(fromAction: action) { self.enqueueWebAction(botAction); done() }
+            else if aid == "OPEN_BOTS" { self.enqueueWebAction(.bots(tab: "bots", id: nil)); done() }
             else if action == "open_sessions" || aid == "OPEN_IN_NOCAP" { self.enqueueWebAction(.sessions); done() }
             else { self.openDashboardWindow(); done() }
         }
     }
 
     private static let tidChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:")
+    private static let botIdChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
+    private static func sanitizedBotTargetID(_ raw: Substring?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128, trimmed.unicodeScalars.allSatisfy(botIdChars.contains) else { return nil }
+        return trimmed
+    }
+    static func botWebAction(fromAction a: String) -> PendingWebAction? {
+        if a == "open_bots" { return .bots(tab: "bots", id: nil) }
+        if a == "bot_needs_you" { return .bots(tab: "needs_you", id: nil) }
+        if a.hasPrefix("bot_needs_you:") {
+            let rest = a.dropFirst("bot_needs_you:".count)
+            let segments = rest.split(separator: ":", omittingEmptySubsequences: true)
+            return .bots(tab: "needs_you", id: sanitizedBotTargetID(segments.last))
+        }
+        if a == "bot_run_done" { return .bots(tab: "bots", id: nil) }
+        if a.hasPrefix("bot_run_done:") {
+            let rest = a.dropFirst("bot_run_done:".count)
+            let segments = rest.split(separator: ":", omittingEmptySubsequences: true)
+            return .bots(tab: "bots", id: sanitizedBotTargetID(segments.first))
+        }
+        return nil
+    }
     private static func threadID(fromAction a: String) -> String? {
         guard a.hasPrefix("open_thread:") else { return nil }
         let raw = a.dropFirst("open_thread:".count).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2886,7 +3186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let title = store.menuBarMode == "icon" ? "" : dashboard.map(formatMenuBarTitle) ?? "--%"
         let approvals = store.pendingApprovalCount
         let interrupted = store.interruptedCount
-        let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0, hasInterrupted: interrupted > 0)
+        let botsRunning = store.activeBotRunCount
+        let needsYou = store.needsYouCount
+        let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0 || needsYou > 0, hasInterrupted: interrupted > 0)
         if gauge != lastGauge {
             button.image = gauge.image()
             lastGauge = gauge
@@ -2894,7 +3196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if button.title != title { button.title = title }
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         let channels = dashboard == nil ? "Waiting for dashboard" : gauge.summary
-        let summary = statusBarSummary(channels: channels, approvals: approvals, interrupted: interrupted)
+        let summary = statusBarSummary(channels: channels, approvals: approvals, interrupted: interrupted,
+                                       botsRunning: botsRunning, needsYou: needsYou)
         button.toolTip = summary
         button.setAccessibilityLabel(summary)
     }
@@ -2912,7 +3215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 onOpenPairing: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) },
                 onCheckUpdates: { [weak self] in self?.popover.performClose(nil); self?.checkForUpdatesFromMenu() },
                 onQuit: { NSApp.terminate(nil) },
-                onOpenThread: { [weak self] id in self?.popover.performClose(nil); self?.enqueueWebAction(.openThread(id)) }
+                onOpenThread: { [weak self] id in self?.popover.performClose(nil); self?.enqueueWebAction(.openThread(id)) },
+                onOpenBots: { [weak self] tab, id in self?.popover.performClose(nil); self?.enqueueWebAction(.bots(tab: tab, id: id)) }
             ))
             controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
             popover.contentViewController = controller
@@ -3128,6 +3432,68 @@ private func testMixer() throws {
     store.applyThreadActivity([])
     precondition(store.interruptedCount == 0 && !store.isKeepAwakeNeeded && updates == 4)
 
+    var botKeepAwakeEvents: [Bool] = []
+    store.onKeepAwakeChange = { botKeepAwakeEvents.append($0) }
+    let runningBots = try decoder.decode(TRBotsListResponse.self, from: Data(#"""
+    {"bots":[],"active_run_count":2,"pending_needs_you_count":0}
+    """#.utf8))
+    store.applyBotsOutcome(.updated(runningBots))
+    precondition(store.activeBotRunCount == 2 && store.hasActiveBotRun && store.needsYouCount == 0)
+    precondition(store.isKeepAwakeNeeded && botKeepAwakeEvents == [true] && updates == 5)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false,
+                                     isUIVisible: false, isKeepAwakeNeeded: store.isKeepAwakeNeeded,
+                                     keepAwakeForBankedRedeem: false).interval == 120)
+
+    let needsYouResp = try decoder.decode(TRNeedsYouListResponse.self, from: Data(#"""
+    {"pending_count":2,"items":[
+        {"id":"ny-1","bot_id":"b1","bot_name":"Nightly","run_id":"r1","provider":"codex","status":"pending",
+         "title":"Merge patch for ops@example.org","summary":"1 file","worktree_path":"/Users/secret/repo"},
+        {"id":"ny-2","bot_id":"b2","bot_name":"Audit","run_id":"r2","provider":"claude","status":"pending",
+         "title":"","summary":"Review findings"},
+        {"id":"ny-done","bot_id":"b1","bot_name":"Nightly","run_id":"r0","provider":"codex","status":"resolved",
+         "title":"Already merged","summary":"done"}
+    ]}
+    """#.utf8))
+    store.applyNeedsYouOutcome(.updated(needsYouResp))
+    precondition(store.needsYouCount == 2 && store.needsYouItems.map(\.id) == ["ny-1", "ny-2"] && updates == 6)
+    precondition(store.needsYouItems[0].displayTitle(privacyMode: false) == "Nightly · Merge patch for o***@example.org")
+    precondition(store.needsYouItems[0].displayTitle(privacyMode: true) == "CDX Needs You")
+    precondition(store.needsYouItems[1].displayTitle(privacyMode: false) == "Audit")
+    precondition(store.needsYouItems[1].displayTitle(privacyMode: true) == "CLD Needs You")
+    precondition(!store.needsYouItems[0].displayTitle(privacyMode: false).contains("/Users/secret"))
+
+    // Hard safety invariant: once active_run_count drops to 0, pending Needs You items + interrupted threads MUST NOT hold keep-awake.
+    let finishedBots = try decoder.decode(TRBotsListResponse.self, from: Data(#"""
+    {"bots":[],"active_run_count":0,"pending_needs_you_count":2}
+    """#.utf8))
+    store.applyBotsOutcome(.updated(finishedBots))
+    store.applyThreadActivity(interruptedOnly)
+    precondition(store.activeBotRunCount == 0 && !store.hasActiveBotRun && store.needsYouCount == 2 && store.interruptedCount == 3)
+    precondition(!store.isKeepAwakeNeeded && botKeepAwakeEvents == [true, false])
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false,
+                                     isUIVisible: false, isKeepAwakeNeeded: store.isKeepAwakeNeeded,
+                                     keepAwakeForBankedRedeem: false).interval == nil)
+    store.applyThreadActivity([])
+
+    // Repeated /api/bots failures also release bot keep-awake cleanly.
+    store.applyBotsOutcome(.updated(runningBots))
+    precondition(store.isKeepAwakeNeeded && botKeepAwakeEvents == [true, false, true])
+    for _ in 0..<4 { store.applyBotsOutcome(.failed(nil)) }
+    precondition(store.activeBotRunCount == 0 && !store.isKeepAwakeNeeded && botKeepAwakeEvents == [true, false, true, false])
+    for _ in 0..<4 { store.applyNeedsYouOutcome(.failed(nil)) }
+    precondition(store.needsYouCount == 0 && store.needsYouItems.isEmpty)
+
+    // TRDashboard optional bot counters also sync keep-awake & release when 0.
+    let dashWithBotRun = try decoder.decode(TRDashboard.self, from: Data(#"{"recommendations":[],"accounts":[],"bots_active_runs":1,"bots_pending_needs_you":3}"#.utf8))
+    store.applyDashboard(dashWithBotRun)
+    precondition(store.activeBotRunCount == 1 && store.needsYouCount == 3 && store.isKeepAwakeNeeded)
+    let dashIdleNeedsYou = try decoder.decode(TRDashboard.self, from: Data(#"{"recommendations":[],"accounts":[],"bots_active_runs":0,"bots_pending_needs_you":3}"#.utf8))
+    store.applyDashboard(dashIdleNeedsYou)
+    precondition(store.activeBotRunCount == 0 && store.needsYouCount == 3 && !store.isKeepAwakeNeeded)
+    let dashCleared = try decoder.decode(TRDashboard.self, from: Data(#"{"recommendations":[],"accounts":[],"bots_active_runs":0,"bots_pending_needs_you":0}"#.utf8))
+    store.applyDashboard(dashCleared)
+    precondition(store.needsYouCount == 0)
+
     let fixture = #"""
     {"recommendations":[],"accounts":[
         {"id":"g","provider":"antigravity","label":"G","enabled":true,"has_credentials":true,
@@ -3163,6 +3529,10 @@ private func testMixer() throws {
     precondition(interruptedGauge.image().isTemplate && bothGauge.image().size == NSSize(width: 18, height: 16))
     precondition(statusBarSummary(channels: gauge.summary, approvals: 0, interrupted: 2) == "nocap · \(gauge.summary) · 2 interrupted")
     precondition(statusBarSummary(channels: gauge.summary, approvals: 1, interrupted: 1) == "nocap · \(gauge.summary) · 1 awaiting approval · 1 interrupted")
+    precondition(statusBarSummary(channels: gauge.summary, approvals: 0, interrupted: 0, botsRunning: 1, needsYou: 2)
+        == "nocap · \(gauge.summary) · 1 bot running · 2 needs you")
+    let needsYouGauge = MenuBarGauge(dashboard: dash, hasApprovals: 0 > 0 || 2 > 0, hasInterrupted: false)
+    precondition(needsYouGauge == gauge && needsYouGauge.hasApprovals)
     let now = parseISO8601Date("2026-01-01T00:00:00Z")!
     precondition(Recovery.upcoming(disabledDash.accounts, now: now).isEmpty)
     precondition(Recovery.upcoming(dash.accounts, now: now).map(\.label) == ["7D 30m", "5H 6h0m"])
@@ -3269,6 +3639,30 @@ private func testNativeShell() throws {
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:") == nil)
     precondition(AppDelegate.switchAccountID(fromAction: "open_dashboard") == nil)
     precondition(PendingWebAction.switchAccount("claude-bak").script.contains("__nocapSwitchAccount"))
+    let botsFleetScript = PendingWebAction.bots(tab: "bots", id: nil).script
+    precondition(botsFleetScript.contains(#"window.__nocapOpenBots("bots", undefined)"#) && botsFleetScript.contains("window.__nocapOpenView('bots')"))
+    let botsNeedsYouScript = PendingWebAction.bots(tab: "needs_you", id: "ny-42").script
+    precondition(botsNeedsYouScript.contains(#"window.__nocapOpenBots("needs_you", "ny-42")"#) && botsNeedsYouScript.contains("window.__nocapOpenView('bots')"))
+    precondition(AppDelegate.botWebAction(fromAction: "open_bots") == .bots(tab: "bots", id: nil))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_needs_you:ny-42") == .bots(tab: "needs_you", id: "ny-42"))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_needs_you:bot-1:ny-42") == .bots(tab: "needs_you", id: "ny-42"))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_needs_you:") == .bots(tab: "needs_you", id: nil))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_needs_you:bad'id") == .bots(tab: "needs_you", id: nil))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_run_done:bot-7") == .bots(tab: "bots", id: "bot-7"))
+    precondition(AppDelegate.botWebAction(fromAction: "bot_run_done:bot-7:run-9") == .bots(tab: "bots", id: "bot-7"))
+    precondition(AppDelegate.botWebAction(fromAction: "open_sessions") == nil)
+
+    let botNotices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"b1","title":"Bot Needs You · dev@example.org","body":"Worktree ready","action":"bot_needs_you:ny-42"},
+        {"id":"b2","title":"리셋권 Bot Done","body":"0 issues","action":"bot_run_done:bot-7"},
+        {"id":"b3","title":"Bots Fleet","body":"","action":"open_bots"}
+    ]
+    """#.utf8))
+    let botBatch = AppDelegate.notificationBatch(botNotices, maskEmails: true)
+    precondition(botBatch.requests.map(\.content.threadIdentifier) == ["nocap.bots", "nocap.bots", "nocap.bots"])
+    precondition(botBatch.requests.allSatisfy { $0.content.categoryIdentifier == "NOCAP_BOTS" })
+    precondition(botBatch.requests[0].content.title == "Bot Needs You · d***@example.org")
 
     let notices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
     [
