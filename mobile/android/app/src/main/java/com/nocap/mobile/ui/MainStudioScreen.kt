@@ -343,8 +343,28 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val workspaces = remember(state.recentCwds, state.threads, state.recentSessions) {
         WorkspaceRules.merge(state.recentCwds, state.threads, state.recentSessions)
     }
+    val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    val recoveryState = thread?.let { current ->
+        studio.recoveryStateFor(
+            thread = current,
+            allowWrite = effectiveAllowWrite,
+            online = online,
+            privacy = quotasUi.privacy,
+        )
+    }
+    val showRecoveryCard = RecoveryRules.shouldDisplayCard(thread, recoveryState)
+    val recoveryMarker = thread?.let(RecoveryRules::markerFor)
+    LaunchedEffect(studio, thread?.threadId, recoveryMarker, online) {
+        val current = thread
+        if (current != null && RecoveryRules.shouldAutoFetchContext(online, current, recoveryState)) {
+            studio.loadThreadRecovery(current.threadId)
+        }
+    }
+    val surfacedThreadError = thread?.lastError?.takeUnless { err ->
+        showRecoveryCard && RecoveryRules.isInterruptedCode(err)
+    }
     val problem = (session.error ?: state.lastError ?: rejected?.let { it.error ?: stringResource(R.string.command_declined) }
-        ?: thread?.lastError)?.takeUnless { it == studio.dismissedProblem }
+        ?: surfacedThreadError)?.takeUnless { it == studio.dismissedProblem }
     val needsRepair = DrawerRules.needsRepair(state.connection)
 
     AnimatedContent(detail, transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) }, label = "screen") { open ->
@@ -515,6 +535,16 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     externalActivity = externalMacActivity, showWorkingFooter = false, live = live)
                             }
                             UnavailableBanner(capability)
+                            if (showRecoveryCard && recoveryState != null) {
+                                InterruptedRecoveryCard(
+                                    state = recoveryState,
+                                    skin = skin,
+                                    canWrite = canWrite && !externalMacWorking,
+                                    onRefresh = { studio.loadThreadRecovery(thread.threadId, force = true) },
+                                    onResume = { prompt -> studio.recoverThread(thread.threadId, prompt) },
+                                    onDismiss = { studio.dismissThreadRecovery(thread.threadId) },
+                                )
+                            }
                             // Approvals stay reachable from the top bar while the keyboard hides this row.
                             AnimatedVisibility(!imeVisible || quotaFailure) {
                                 SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }

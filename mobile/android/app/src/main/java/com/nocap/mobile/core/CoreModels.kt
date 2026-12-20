@@ -104,6 +104,12 @@ data class ProviderCapabilities(
     @SerialName("observed_at") val observedAt: String,
 )
 
+internal val KNOWN_INTERRUPTED_REASONS = setOf("interrupted_by_restart", "transport_closed")
+private val ACTIVE_THREAD_STATUSES = setOf("in_progress", "inprogress", "running", "active", "stopping")
+
+const val DEFAULT_SUGGESTED_RESUME_PROMPT =
+    "Previous turn was interrupted. Inspect current workspace/git state first, keep valid edits, and continue from where we stopped."
+
 @Serializable
 data class HarnessThreadSummary(
     @SerialName("thread_id") val threadId: String,
@@ -123,7 +129,92 @@ data class HarnessThreadSummary(
     @SerialName("last_error") val lastError: String? = null,
     @SerialName("remote_shared") val remoteShared: Boolean = false,
     @SerialName("parent_thread_id") val parentThreadId: String? = null,
+    @SerialName("interrupted_reason") val interruptedReason: String? = null,
+) {
+    /**
+     * Non-null when the thread's last turn was interrupted (by restart or transport close)
+     * and no active turn is currently running. Falls back to [lastError] on older snapshots.
+     */
+    val effectiveInterruptedReason: String?
+        get() {
+            if (activeTurnId != null || status.lowercase() in ACTIVE_THREAD_STATUSES) return null
+            val explicit = interruptedReason?.trim()?.takeIf { it.isNotEmpty() }
+            if (explicit != null) return explicit
+            val code = lastError?.trim()?.substringBefore(':')?.trim()
+            return code?.takeIf { it in KNOWN_INTERRUPTED_REASONS }
+        }
+
+    val isInterrupted: Boolean
+        get() = effectiveInterruptedReason != null
+}
+
+@Serializable
+data class ThreadRecoveryWorkspace(
+    @SerialName("git_branch") val gitBranch: String? = null,
+    @SerialName("git_revision") val gitRevision: String? = null,
+    @SerialName("git_status_short") val gitStatusShort: List<String> = emptyList(),
+    @SerialName("git_diff_stat") val gitDiffStat: String? = null,
+    @SerialName("dirty_files") val dirtyFiles: Int = 0,
 )
+
+@Serializable
+data class ThreadRecoveryContext(
+    @SerialName("thread_id") val threadId: String,
+    val provider: Provider,
+    val reason: String = "interrupted_by_restart",
+    @SerialName("interrupted_at") val interruptedAt: String = "",
+    @SerialName("last_prompt_preview") val lastPromptPreview: String? = null,
+    @SerialName("last_turn_id") val lastTurnId: String? = null,
+    @SerialName("native_resume_id") val nativeResumeId: String? = null,
+    val cwd: String? = null,
+    val workspace: ThreadRecoveryWorkspace? = null,
+    @SerialName("suggested_resume_prompt") val suggestedResumePrompt: String = DEFAULT_SUGGESTED_RESUME_PROMPT,
+    @SerialName("stale_approvals_cleared") val staleApprovalsCleared: Boolean = false,
+    @SerialName("can_resume_native") val canResumeNative: Boolean = false,
+)
+
+@Serializable
+data class ThreadRecoverReq(
+    val prompt: String? = null,
+    @SerialName("command_id") val commandId: String,
+)
+
+@Serializable
+data class ThreadRecoverReply(
+    val ok: Boolean = false,
+    @SerialName("thread_id") val threadId: String = "",
+    @SerialName("turn_id") val turnId: String? = null,
+    val message: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class ThreadRecoveryState(
+    @SerialName("thread_id") val threadId: String,
+    val provider: Provider,
+    @SerialName("fallback_reason") val fallbackReason: String? = null,
+    val context: ThreadRecoveryContext? = null,
+    val loading: Boolean = false,
+    val resuming: Boolean = false,
+    val dismissing: Boolean = false,
+    val dismissed: Boolean = false,
+    @SerialName("dismissed_marker") val dismissedMarker: String? = null,
+    @SerialName("loaded_marker") val loadedMarker: String? = null,
+    @SerialName("last_command_id") val lastCommandId: String? = null,
+    val error: String? = null,
+    @SerialName("allow_write") val allowWrite: Boolean = true,
+    val offline: Boolean = false,
+    val privacy: Boolean = false,
+) {
+    val effectiveReason: String
+        get() = context?.reason?.takeIf { it.isNotBlank() }
+            ?: fallbackReason?.takeIf { it.isNotBlank() }
+            ?: "interrupted_by_restart"
+
+    val suggestedPrompt: String
+        get() = context?.suggestedResumePrompt?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_SUGGESTED_RESUME_PROMPT
+}
 
 @Serializable
 data class RemoteRelaySection(

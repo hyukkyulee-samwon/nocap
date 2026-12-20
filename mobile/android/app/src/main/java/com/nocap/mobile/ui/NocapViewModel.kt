@@ -353,6 +353,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val chosen = if (preferHttps) {
             active?.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: paired.allEndpoints().firstOrNull { it.startsWith("https://", ignoreCase = true) }
+                ?: ui.advertisedEndpoints.asSequence().mapNotNull(PairingUriParser::validEndpointOrNull)
+                    .firstOrNull { it.startsWith("https://", ignoreCase = true) }
                 ?: active
                 ?: paired.endpoint
         } else {
@@ -398,7 +400,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal var relay by mutableStateOf<RelayHandoffState?>(null)
         private set
     private var relayJob: Job? = null
-    internal val commandPending get() = activeOwner != null || relay?.executing == true
+    private val recoveryStates = mutableStateMapOf<String, ThreadRecoveryState>()
+    private val recoveryJobs = HashMap<String, Job>()
+    private val recoveryMutating get() = recoveryStates.values.any { it.resuming || it.dismissing }
+    internal val commandPending get() = activeOwner != null || relay?.executing == true || recoveryMutating
     internal var sideChat by mutableStateOf<SideChatSession?>(null)
         private set
     internal var submittedApproval by mutableStateOf<ApprovalRequest?>(null)
@@ -466,14 +471,30 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     if (prior.epoch != next.epoch) {
                         tapes.clear()
                         sessionTapes.clear()
+                        clearRecoveryState()
                     }
                     if (prior.recentSessions != next.recentSessions) {
                         sessionTapes.keys.retainAll(next.recentSessions.mapTo(mutableSetOf()) { it.rowKey })
                     }
                     next.watchedSession?.takeIf { it != prior.watchedSession }?.let(::recordSessionTape)
-                    if (prior.threads != next.threads) tapes.keys.retainAll(next.threads.mapTo(mutableSetOf()) { it.threadId })
+                    if (prior.threads != next.threads) {
+                        val liveIds = next.threads.mapTo(mutableSetOf()) { it.threadId }
+                        tapes.keys.retainAll(liveIds)
+                        val activeInterruptedIds = next.threads.asSequence()
+                            .filter { it.isInterrupted }
+                            .mapTo(mutableSetOf()) { it.threadId }
+                        val staleRecoveryIds = recoveryStates.keys.filter { it !in activeInterruptedIds }
+                        for (staleId in staleRecoveryIds) {
+                            recoveryJobs.remove(staleId)?.cancel()
+                            recoveryStates.remove(staleId)
+                        }
+                    }
                     next.activeSnapshot?.takeIf { it != prior.activeSnapshot }?.let {
                         tapes[it.thread.threadId] = TapeRules.steps(it.items, it.thread.activeTurnId)
+                        if (!it.thread.isInterrupted) {
+                            recoveryJobs.remove(it.thread.threadId)?.cancel()
+                            recoveryStates.remove(it.thread.threadId)
+                        }
                     }
                     trackUnread(prior, next)
                 }
@@ -744,6 +765,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         tapes.clear()
         sessionTapes.clear()
         rememberedSearchSessions.clear()
+        clearRecoveryState()
         lastSyncedAt = null
         resetQuotasState()
         resetSessionSearchState()
@@ -1480,8 +1502,361 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
+    private data class PairedHttpsReply(
+        val status: Int,
+        val json: JsonObject?,
+        val error: String? = null,
+    )
+
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
-    // same bearer + JSON contract for relay. Never follow a redirect with pairing credentials.
+    // same bearer + JSON contract over HTTPS. Never follow a redirect with pairing credentials.
+    private suspend fun requestPairedHttpsJson(
+        paired: PairingRecord,
+        method: String,
+        path: String,
+        body: String? = null,
+        connectTimeoutMs: Int = 20_000,
+        readTimeoutMs: Int = 45_000,
+    ): PairedHttpsReply {
+        val base = PairingUriParser.validateEndpoint(paired.endpoint)
+        if (!base.startsWith("https://", ignoreCase = true)) {
+            return PairedHttpsReply(status = 0, json = null, error = "https_required")
+        }
+        return withContext(Dispatchers.IO) {
+            val http = URL(base + path).openConnection() as HttpURLConnection
+            try {
+                http.instanceFollowRedirects = false
+                http.connectTimeout = connectTimeoutMs
+                http.readTimeout = readTimeoutMs
+                http.requestMethod = method
+                http.useCaches = false
+                http.setRequestProperty("Accept", "application/json")
+                http.setRequestProperty("Authorization", "Bearer ${paired.bearerToken}")
+                if (body != null) {
+                    http.doOutput = true
+                    http.setRequestProperty("Content-Type", "application/json")
+                    val bytes = body.toByteArray(Charsets.UTF_8)
+                    http.setFixedLengthStreamingMode(bytes.size)
+                    http.outputStream.use { it.write(bytes) }
+                }
+                val code = http.responseCode
+                val stream = if (code in 200..299) http.inputStream else http.errorStream
+                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val parsed = if (raw.isBlank()) JsonObject(emptyMap())
+                else runCatching { WireJson.parseToJsonElement(raw).jsonObject }.getOrNull()
+                val errCode = if (code !in 200..299 || parsed?.get("ok") == JsonPrimitive(false)) {
+                    (parsed?.get("error") as? JsonPrimitive)?.content?.takeIf(String::isNotBlank)
+                        ?: (parsed?.get("message") as? JsonPrimitive)?.content?.takeIf(String::isNotBlank)
+                        ?: "http_$code"
+                } else null
+                PairedHttpsReply(status = code, json = parsed, error = errCode)
+            } finally {
+                http.disconnect()
+            }
+        }
+    }
+
+    private fun clearRecoveryState() {
+        for (job in recoveryJobs.values) job.cancel()
+        recoveryJobs.clear()
+        recoveryStates.clear()
+    }
+
+    private fun findLiveThread(threadId: String): HarnessThreadSummary? {
+        val ui = state.value
+        return ui.activeSnapshot?.thread?.takeIf { it.threadId == threadId }
+            ?: ui.threads.find { it.threadId == threadId }
+    }
+
+    private fun encodedPathSegment(raw: String): String =
+        URLEncoder.encode(raw, Charsets.UTF_8.name()).replace("+", "%20")
+
+    internal fun recoveryStateFor(
+        thread: HarnessThreadSummary,
+        allowWrite: Boolean,
+        online: Boolean,
+        privacy: Boolean,
+    ): ThreadRecoveryState? {
+        if (!thread.isInterrupted) return null
+        val marker = RecoveryRules.markerFor(thread)
+        val stored = recoveryStates[thread.threadId]
+        val base = if (stored == null || (stored.dismissed && stored.dismissedMarker != null && stored.dismissedMarker != marker)) {
+            ThreadRecoveryState(
+                threadId = thread.threadId,
+                provider = thread.provider,
+                fallbackReason = thread.effectiveInterruptedReason,
+            )
+        } else {
+            stored.copy(
+                provider = thread.provider,
+                fallbackReason = thread.effectiveInterruptedReason ?: stored.fallbackReason,
+            )
+        }
+        return base.copy(
+            allowWrite = allowWrite,
+            offline = !online,
+            privacy = privacy,
+        )
+    }
+
+    /**
+     * Read-only fetch of an interrupted thread's recovery summary (`GET /api/remote/threads/{id}/recovery`).
+     * Works for `View only` pairings as well; NEVER triggers or auto-replays a turn.
+     */
+    fun loadThreadRecovery(threadId: String, force: Boolean = false) {
+        val ui = state.value
+        if (ui.connection.status != "connected") return
+        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val paired = restPairing(preferHttps = true) ?: return
+        val marker = RecoveryRules.markerFor(thread)
+        val current = recoveryStates[threadId]
+        if (current?.resuming == true || current?.dismissing == true) return
+        if (!force && current != null) {
+            if (current.loading) return
+            if (current.dismissed && current.dismissedMarker == marker) return
+            if (current.context != null && current.loadedMarker == marker && current.error == null) return
+        }
+        recoveryJobs.remove(threadId)?.cancel()
+        val loadingState = (current ?: ThreadRecoveryState(
+            threadId = threadId,
+            provider = thread.provider,
+            fallbackReason = thread.effectiveInterruptedReason,
+        )).copy(
+            provider = thread.provider,
+            fallbackReason = thread.effectiveInterruptedReason,
+            loading = true,
+            dismissed = false,
+            dismissedMarker = null,
+            error = null,
+        )
+        recoveryStates[threadId] = loadingState
+        val encodedId = encodedPathSegment(threadId)
+        recoveryJobs[threadId] = viewModelScope.launch {
+            try {
+                val reply = requestPairedHttpsJson(
+                    paired = paired,
+                    method = "GET",
+                    path = "/api/remote/threads/$encodedId/recovery",
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 30_000,
+                )
+                if (!isActive) return@launch
+                if (!paired.samePairing(device)) {
+                    recoveryStates.remove(threadId)
+                    return@launch
+                }
+                if (reply.error == "https_required") {
+                    recoveryStates[threadId] = loadingState.copy(
+                        loading = false,
+                        error = text(R.string.recovery_requires_https),
+                    )
+                    return@launch
+                }
+                if (reply.error != null || reply.json == null) {
+                    val err = reply.error?.let { code ->
+                        if (code.startsWith("http_")) text(R.string.recovery_load_failed)
+                        else RecoveryRules.errorResId(code)?.let(::text) ?: code
+                    } ?: text(R.string.recovery_load_failed)
+                    recoveryStates[threadId] = loadingState.copy(loading = false, error = err)
+                    return@launch
+                }
+                val ctx = RecoveryRules.decodeContext(reply.json)
+                recoveryStates[threadId] = loadingState.copy(
+                    loading = false,
+                    context = ctx,
+                    loadedMarker = marker,
+                    error = null,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (isActive) {
+                    recoveryStates[threadId] = loadingState.copy(
+                        loading = false,
+                        error = text(R.string.recovery_load_failed),
+                    )
+                }
+            } finally {
+                recoveryJobs.remove(threadId)
+            }
+        }
+    }
+
+    /**
+     * Explicit 1-click user action (`POST /api/remote/threads/{id}/recover`).
+     * NEVER called automatically; strictly gated on `canWrite` and always mints a fresh UUID `commandId`.
+     */
+    fun recoverThread(threadId: String, customPrompt: String? = null) {
+        val ui = state.value
+        val allowWrite = session.value.effectiveAllowWrite(ui)
+        val canWriteNow = ui.connection.status == "connected" && allowWrite && !commandPending
+        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val current = recoveryStates[threadId] ?: ThreadRecoveryState(
+            threadId = threadId,
+            provider = thread.provider,
+            fallbackReason = thread.effectiveInterruptedReason,
+        )
+        val gatedState = current.copy(allowWrite = allowWrite, offline = ui.connection.status != "connected")
+        if (!RecoveryRules.canResume(canWriteNow, gatedState)) {
+            if (!allowWrite) {
+                recoveryStates[threadId] = current.copy(error = text(R.string.vm_not_allowed))
+            }
+            return
+        }
+        val paired = restPairing(preferHttps = true) ?: return
+        val req = RecoveryRules.buildRecoverRequest(
+            customPrompt = customPrompt,
+            suggestedPrompt = current.context?.suggestedResumePrompt,
+            commandId = commandId(),
+        )
+        recoveryJobs.remove(threadId)?.cancel()
+        val executing = current.copy(
+            loading = false,
+            resuming = true,
+            dismissing = false,
+            lastCommandId = req.commandId,
+            error = null,
+        )
+        recoveryStates[threadId] = executing
+        val marker = RecoveryRules.markerFor(thread)
+        val encodedId = encodedPathSegment(threadId)
+        val payload = WireJson.encodeToString(ThreadRecoverReq.serializer(), req)
+        recoveryJobs[threadId] = viewModelScope.launch {
+            try {
+                val reply = requestPairedHttpsJson(
+                    paired = paired,
+                    method = "POST",
+                    path = "/api/remote/threads/$encodedId/recover",
+                    body = payload,
+                )
+                if (!isActive) return@launch
+                if (!paired.samePairing(device)) {
+                    recoveryStates.remove(threadId)
+                    return@launch
+                }
+                if (reply.error == "https_required") {
+                    recoveryStates[threadId] = executing.copy(
+                        resuming = false,
+                        error = text(R.string.recovery_requires_https),
+                    )
+                    return@launch
+                }
+                val decoded = reply.json?.let { runCatching { RecoveryRules.decodeRecoverReply(it) }.getOrNull() }
+                if (reply.error != null || decoded?.ok == false) {
+                    val rawErr = decoded?.error ?: decoded?.message ?: reply.error
+                    val err = rawErr?.let { code ->
+                        if (code.startsWith("http_")) text(R.string.command_declined)
+                        else RecoveryRules.errorResId(code)?.let(::text) ?: code
+                    } ?: text(R.string.command_declined)
+                    recoveryStates[threadId] = executing.copy(resuming = false, error = err)
+                    return@launch
+                }
+                clearError()
+                dismissedProblem = null
+                recoveryStates[threadId] = executing.copy(
+                    resuming = false,
+                    dismissed = true,
+                    dismissedMarker = marker,
+                    error = null,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (isActive) {
+                    recoveryStates[threadId] = executing.copy(
+                        resuming = false,
+                        error = text(R.string.vm_unconfirmed),
+                    )
+                }
+            } finally {
+                recoveryJobs.remove(threadId)
+            }
+        }
+    }
+
+    /**
+     * Explicit user dismissal of an interrupted session card (`POST /api/remote/threads/{id}/recovery/dismiss`).
+     * Strictly gated on `canWrite`.
+     */
+    fun dismissThreadRecovery(threadId: String) {
+        val ui = state.value
+        val allowWrite = session.value.effectiveAllowWrite(ui)
+        val canWriteNow = ui.connection.status == "connected" && allowWrite && !commandPending
+        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val current = recoveryStates[threadId] ?: ThreadRecoveryState(
+            threadId = threadId,
+            provider = thread.provider,
+            fallbackReason = thread.effectiveInterruptedReason,
+        )
+        val gatedState = current.copy(allowWrite = allowWrite, offline = ui.connection.status != "connected")
+        if (!RecoveryRules.canDismiss(canWriteNow, gatedState)) {
+            if (!allowWrite) {
+                recoveryStates[threadId] = current.copy(error = text(R.string.vm_not_allowed))
+            }
+            return
+        }
+        val paired = restPairing(preferHttps = true) ?: return
+        recoveryJobs.remove(threadId)?.cancel()
+        val executing = current.copy(
+            loading = false,
+            resuming = false,
+            dismissing = true,
+            error = null,
+        )
+        recoveryStates[threadId] = executing
+        val marker = RecoveryRules.markerFor(thread)
+        val encodedId = encodedPathSegment(threadId)
+        recoveryJobs[threadId] = viewModelScope.launch {
+            try {
+                val reply = requestPairedHttpsJson(
+                    paired = paired,
+                    method = "POST",
+                    path = "/api/remote/threads/$encodedId/recovery/dismiss",
+                    body = "{}",
+                )
+                if (!isActive) return@launch
+                if (!paired.samePairing(device)) {
+                    recoveryStates.remove(threadId)
+                    return@launch
+                }
+                if (reply.error == "https_required") {
+                    recoveryStates[threadId] = executing.copy(
+                        dismissing = false,
+                        error = text(R.string.recovery_requires_https),
+                    )
+                    return@launch
+                }
+                if (reply.error != null) {
+                    val err = reply.error.let { code ->
+                        if (code.startsWith("http_")) text(R.string.command_declined)
+                        else RecoveryRules.errorResId(code)?.let(::text) ?: code
+                    }
+                    recoveryStates[threadId] = executing.copy(dismissing = false, error = err)
+                    return@launch
+                }
+                clearError()
+                dismissedProblem = null
+                recoveryStates[threadId] = executing.copy(
+                    dismissing = false,
+                    dismissed = true,
+                    dismissedMarker = marker,
+                    error = null,
+                )
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                if (isActive) {
+                    recoveryStates[threadId] = executing.copy(
+                        dismissing = false,
+                        error = text(R.string.vm_unconfirmed),
+                    )
+                }
+            } finally {
+                recoveryJobs.remove(threadId)
+            }
+        }
+    }
+
     private fun requestRelay(loading: RelayHandoffState, path: String, body: String, accept: (JsonObject) -> Unit) {
         val paired = restPairing(preferHttps = true) ?: return
         val ui = state.value
@@ -1490,42 +1865,28 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         relay = loading
         relayJob = viewModelScope.launch {
             try {
-                val base = PairingUriParser.validateEndpoint(paired.endpoint)
-                if (!base.startsWith("https://", ignoreCase = true)) {
-                    relay = loading.copy(executing = false, error = text(R.string.relay_requires_https))
-                    return@launch
-                }
-                val (status, json) = withContext(Dispatchers.IO) {
-                    val http = URL(base + path).openConnection() as HttpURLConnection
-                    try {
-                        http.instanceFollowRedirects = false
-                        http.connectTimeout = 20_000
-                        http.readTimeout = 45_000
-                        http.requestMethod = "POST"
-                        http.doOutput = true
-                        http.useCaches = false
-                        http.setRequestProperty("Content-Type", "application/json")
-                        http.setRequestProperty("Authorization", "Bearer ${paired.bearerToken}")
-                        val bytes = body.toByteArray(Charsets.UTF_8)
-                        http.setFixedLengthStreamingMode(bytes.size)
-                        http.outputStream.use { it.write(bytes) }
-                        val code = http.responseCode
-                        val stream = if (code in 200..299) http.inputStream else http.errorStream
-                        val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                        code to WireJson.parseToJsonElement(raw).jsonObject
-                    } finally {
-                        http.disconnect()
-                    }
-                }
+                val reply = requestPairedHttpsJson(
+                    paired = paired,
+                    method = "POST",
+                    path = path,
+                    body = body,
+                )
                 if (!isActive) return@launch
                 if (!paired.samePairing(device)) {
                     relay = null
                     return@launch
                 }
-                if (status !in 200..299 || json["ok"] == JsonPrimitive(false)) {
-                    val error = (json["error"] as? JsonPrimitive)?.content ?: (json["message"] as? JsonPrimitive)?.content
-                    relay = loading.copy(executing = false, error = error ?: text(R.string.command_declined))
-                } else accept(json)
+                if (reply.error == "https_required") {
+                    relay = loading.copy(executing = false, error = text(R.string.relay_requires_https))
+                    return@launch
+                }
+                if (reply.error != null || reply.json == null) {
+                    val formatted = reply.error?.let { code ->
+                        if (code.startsWith("http_")) text(R.string.command_declined)
+                        else RecoveryRules.errorResId(code)?.let(::text) ?: code
+                    }
+                    relay = loading.copy(executing = false, error = formatted ?: text(R.string.command_declined))
+                } else accept(reply.json)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -1773,6 +2134,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     override fun onCleared() {
+        clearRecoveryState()
         clearSessionWatches()
         runtime.updateActiveForegroundThread(null)
         if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
