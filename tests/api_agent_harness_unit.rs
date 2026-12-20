@@ -2374,7 +2374,7 @@ fn command_temp_removes_unreadable_workdirs_without_chmodding_symlink_targets() 
     fs::set_permissions(&external, fs::Permissions::from_mode(0o750)).unwrap();
     symlink(&external, path.join("upper/work/link")).unwrap();
     for dir in ["upper/work", "upper"] {
-        fs::set_permissions(path.join(dir), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path.join(dir), fs::Permissions::from_mode(0o0)).unwrap();
     }
     drop(temp);
     assert!(!path.exists());
