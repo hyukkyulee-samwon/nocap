@@ -1,0 +1,472 @@
+import { memo, useMemo } from 'react';
+import {
+  Clock,
+  FolderGit2,
+  Gauge,
+  History,
+  Inbox,
+  Loader2,
+  Pause,
+  Pencil,
+  Play,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
+import type { Lang } from '../../i18n';
+import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
+import {
+  Countdown,
+  formatShortDate,
+  isAggregateWeeklyWindow,
+  maskIdentity,
+  providerMeta,
+  RelativeTime,
+} from '../../utils';
+import {
+  botOutcomeLabel,
+  botPermissionLabel,
+  BOTS_TEXT,
+  botsTr,
+  botStatusLabel,
+  gateDenyDetail,
+  gateDenyLabel,
+} from '../../botsI18n';
+import { HardwareLed, LedMeter, ToneChip, type Tone } from '../InstrumentPrimitives';
+import {
+  formatAgeSecs,
+  formatScheduleSummary,
+  maskBotName,
+  maskBotPath,
+  type BotRunOutcome,
+  type BotStatus,
+  type BotView,
+  type DryRunResponse,
+} from './botsTypes';
+
+export interface BotCardProps {
+  bot: BotView;
+  index: number;
+  lang: Lang;
+  privacy: boolean;
+  presentationMode: boolean;
+  accounts: PublicAccount[];
+  protectedCapacity?: ProtectedCapacityPolicy[];
+  dryRunResult?: DryRunResponse | null;
+  busyAction?: 'run' | 'dry_run' | 'toggle' | 'delete' | null;
+  onDryRun: (bot: BotView) => void;
+  onRunNow: (bot: BotView) => void;
+  onOpenRuns: (bot: BotView) => void;
+  onEdit: (bot: BotView) => void;
+  onToggleEnabled: (bot: BotView) => void;
+  onDelete: (bot: BotView) => void;
+  onOpenNeedsYou: (botId: string) => void;
+}
+
+function statusLedTone(status: BotStatus): 'signal' | 'ok' | 'warn' | 'danger' | 'idle' {
+  switch (status) {
+    case 'running':
+    case 'needs_you':
+      return 'signal';
+    case 'idle':
+      return 'ok';
+    case 'blocked_by_gate':
+      return 'warn';
+    case 'error':
+      return 'danger';
+    case 'paused':
+      return 'idle';
+  }
+}
+
+function statusChipTone(status: BotStatus): Tone {
+  switch (status) {
+    case 'running':
+    case 'needs_you':
+      return 'signal';
+    case 'idle':
+      return 'ok';
+    case 'blocked_by_gate':
+      return 'warn';
+    case 'error':
+      return 'danger';
+    case 'paused':
+      return 'muted';
+  }
+}
+
+function outcomeChipTone(outcome: BotRunOutcome): Tone {
+  switch (outcome) {
+    case 'success':
+      return 'ok';
+    case 'needs_you':
+      return 'signal';
+    case 'skipped_by_gate':
+    case 'cancelled':
+      return 'warn';
+    case 'failed':
+    case 'timed_out':
+      return 'danger';
+  }
+}
+
+export const BotCard = memo(function BotCard({
+  bot,
+  index,
+  lang,
+  privacy,
+  presentationMode,
+  accounts,
+  protectedCapacity,
+  dryRunResult,
+  busyAction = null,
+  onDryRun,
+  onRunNow,
+  onOpenRuns,
+  onEdit,
+  onToggleEnabled,
+  onDelete,
+  onOpenNeedsYou,
+}: BotCardProps) {
+  const txt = BOTS_TEXT[lang];
+  const t = botsTr(lang);
+  const { spec } = bot;
+
+  // Derive live gauge preview from either latest dryRunResult or matching dashboard accounts
+  const meterState = useMemo(() => {
+    if (dryRunResult && dryRunResult.candidates.length > 0) {
+      const chosen =
+        dryRunResult.candidates.find(c => c.account_id === dryRunResult.selected_account_id) ??
+        dryRunResult.candidates.find(c => c.admitted) ??
+        dryRunResult.candidates[0];
+      const floor = chosen.protected_pct + chosen.safety_margin_pct;
+      return {
+        provider: chosen.provider,
+        accountLabel: maskIdentity(chosen.label, privacy),
+        remainingPct: chosen.remaining_pct,
+        floorPct: floor,
+        admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
+        surplusPct: chosen.surplus_pct,
+        ageSecs: chosen.quota_age_secs,
+      };
+    }
+
+    const candidates = accounts.filter(acc => {
+      if (!acc.enabled) return false;
+      if (spec.account_id && acc.id !== spec.account_id) return false;
+      if (spec.provider && acc.provider !== spec.provider) return false;
+      if (!spec.gate.allow_manual_accounts && acc.source === 'manual') return false;
+      return true;
+    });
+
+    let best: {
+      provider: ProviderKind;
+      label: string;
+      rem: number | null;
+      prot: number;
+      surplus: number | null;
+    } | null = null;
+
+    for (const acc of candidates) {
+      const weekly = acc.windows.find(isAggregateWeeklyWindow) ?? acc.windows[0];
+      const rem = weekly?.remaining_percent ?? null;
+      const prot = protectedCapacity?.find(p => p.provider === acc.provider)?.protected_pct ?? 0;
+      const surplus = rem !== null ? rem - prot - spec.gate.safety_margin_pct : null;
+      if (!best || (surplus ?? -999) > (best.surplus ?? -999)) {
+        best = { provider: acc.provider, label: acc.label, rem, prot, surplus };
+      }
+    }
+
+    const fallbackProvider = spec.provider ?? best?.provider;
+    const prot =
+      best?.prot ??
+      (fallbackProvider ? (protectedCapacity?.find(p => p.provider === fallbackProvider)?.protected_pct ?? 0) : 0);
+    const floor = prot + spec.gate.safety_margin_pct;
+
+    return {
+      provider: best?.provider ?? spec.provider ?? undefined,
+      accountLabel: best ? maskIdentity(best.label, privacy) : null,
+      remainingPct: best?.rem ?? null,
+      floorPct: floor,
+      admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
+      surplusPct: best?.surplus ?? null,
+      ageSecs: null as number | null,
+    };
+  }, [accounts, dryRunResult, privacy, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
+
+  const displayName = maskBotName(spec.name, index, presentationMode);
+  const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);
+  const scheduleSummary = formatScheduleSummary(spec.schedule, lang);
+  const pinnedProvider = spec.provider ?? null;
+  const pMeta = pinnedProvider ? providerMeta(pinnedProvider) : null;
+  const anyBusy = busyAction !== null;
+
+  return (
+    <article
+      data-active={bot.status === 'running' ? 'true' : undefined}
+      className="bento-card flex flex-col justify-between gap-3 p-4"
+    >
+      <div className="space-y-3">
+        {/* Top Hardware Header */}
+        <div className="flex items-start justify-between gap-2.5">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <HardwareLed tone={statusLedTone(bot.status)} size="sm" />
+              <h3 className="truncate text-[13.5px] font-bold tracking-tight text-[var(--ink)]">
+                {displayName}
+              </h3>
+              <ToneChip tone={statusChipTone(bot.status)}>
+                {botStatusLabel(bot.status, lang)}
+              </ToneChip>
+              {bot.pending_needs_you_count > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenNeedsYou(spec.id)}
+                  className="te-key-signal inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1.5 py-0.5 font-mono-num text-[10.5px] font-bold"
+                >
+                  <Inbox className="h-3 w-3" aria-hidden />
+                  <span>{bot.pending_needs_you_count} {txt.tabNeedsYou}</span>
+                </button>
+              )}
+            </div>
+            {spec.description && !presentationMode && (
+              <p className="line-clamp-2 text-xs text-[var(--ink-secondary)]">{spec.description}</p>
+            )}
+          </div>
+
+          {/* Provider & Permission Chips */}
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+            {pinnedProvider && pMeta ? (
+              <span
+                data-provider={pinnedProvider}
+                className="te-provider-chip inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10.5px] font-semibold text-[var(--ink)]"
+              >
+                <span className="te-provider-mark" aria-hidden="true" />
+                <span>{pMeta.short}</span>
+              </span>
+            ) : (
+              <ToneChip tone="info">{txt.labelAutoProvider}</ToneChip>
+            )}
+            <ToneChip tone={spec.permission_mode === 'worktree_write' ? 'warn' : 'ok'}>
+              {botPermissionLabel(spec.permission_mode)}
+            </ToneChip>
+          </div>
+        </div>
+
+        {/* Schedule & Workspace Metadata */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--ink-secondary)]">
+          <span className="inline-flex items-center gap-1 font-mono-num">
+            <Clock className="h-3 w-3 text-[var(--ink-muted)]" aria-hidden />
+            <span>{scheduleSummary}</span>
+          </span>
+          <span className="inline-flex min-w-0 items-center gap-1 font-mono-num text-[var(--ink-muted)]">
+            <FolderGit2 className="h-3 w-3 shrink-0" aria-hidden />
+            <span className="truncate">{displayCwd}</span>
+          </span>
+        </div>
+
+        {/* Quota Gate Fuel Reserve Meter Well */}
+        <div className="te-well space-y-2 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-num text-[11px]">
+            <div className="flex items-center gap-1.5">
+              <Gauge className="h-3 w-3 text-[var(--ink-muted)]" aria-hidden />
+              <span className="te-label">
+                {t('쿼터 게이트 여유', 'QUOTA GATE RESERVE')}
+              </span>
+              {meterState.accountLabel && (
+                <span className="truncate text-[var(--ink-secondary)]">· {meterState.accountLabel}</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[var(--ink-muted)]">
+                {txt.simColFloor} {Math.round(meterState.floorPct)}% · +{Math.round(spec.gate.min_surplus_pct)}%
+              </span>
+              <span className="font-bold text-[var(--ink)]">
+                {meterState.remainingPct !== null ? `${Math.round(meterState.remainingPct)}%` : '—'}
+              </span>
+            </div>
+          </div>
+
+          <LedMeter
+            pct={meterState.remainingPct}
+            provider={meterState.provider}
+            protectedPct={meterState.floorPct}
+            pacePin={meterState.admitPinPct}
+            paceTitle={t(
+              `게이트 통과 최소선: ${Math.round(meterState.admitPinPct)}% (보호+안전마진 ${Math.round(meterState.floorPct)}% + 잉여 ${Math.round(spec.gate.min_surplus_pct)}%)`,
+              `Gate admission threshold: ${Math.round(meterState.admitPinPct)}% (floor ${Math.round(meterState.floorPct)}% + surplus ${Math.round(spec.gate.min_surplus_pct)}%)`,
+            )}
+            height="sm"
+          />
+
+          {/* Telemetry Readout Grid */}
+          <div className="grid grid-cols-2 gap-2 border-t border-dashed border-[var(--border)] pt-2 font-mono-num text-[11px] sm:grid-cols-4">
+            <div>
+              <div className="te-label text-[9.5px]">{txt.labelNextRun}</div>
+              <div className="mt-0.5 truncate font-semibold text-[var(--ink)]" title={formatShortDate(bot.next_run_at, lang, true)}>
+                {!spec.enabled
+                  ? botStatusLabel('paused', lang)
+                  : bot.next_run_at
+                    ? <Countdown iso={bot.next_run_at} lang={lang} />
+                    : txt.labelManualOnly}
+              </div>
+            </div>
+            <div>
+              <div className="te-label text-[9.5px]">{txt.labelLastRun}</div>
+              <div className="mt-0.5 flex items-center gap-1 truncate font-semibold text-[var(--ink)]">
+                {bot.last_run_at ? <RelativeTime iso={bot.last_run_at} lang={lang} /> : <span>{txt.labelNeverRun}</span>}
+                {bot.last_outcome && (
+                  <ToneChip tone={outcomeChipTone(bot.last_outcome)} className="px-1 py-0 text-[9.5px]">
+                    {botOutcomeLabel(bot.last_outcome, lang)}
+                  </ToneChip>
+                )}
+              </div>
+            </div>
+            <div>
+              <div className="te-label text-[9.5px]">{txt.labelRunsToday}</div>
+              <div className="mt-0.5 font-semibold text-[var(--ink)]">
+                {bot.runs_today} / {spec.gate.max_runs_per_day}
+              </div>
+            </div>
+            <div>
+              <div className="te-label text-[9.5px]">{txt.labelSpendToday}</div>
+              <div className="mt-0.5 font-semibold text-[var(--ink)]">
+                ${bot.spend_today_usd.toFixed(2)}
+                {spec.gate.max_daily_spend_usd != null ? ` / $${spec.gate.max_daily_spend_usd.toFixed(2)}` : ''}
+              </div>
+            </div>
+          </div>
+
+          {/* Gate Denial or Backoff Explanation */}
+          {(bot.last_gate_denial || bot.backoff_until) && (
+            <div
+              data-tone="warn"
+              className="te-chip flex items-start gap-2 rounded-[5px] border px-2.5 py-1.5 text-[11px]"
+            >
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+              <div className="min-w-0 flex-1">
+                {bot.last_gate_denial ? (
+                  <>
+                    <div className="font-semibold">{gateDenyLabel(bot.last_gate_denial, lang)}</div>
+                    <div className="text-[10.5px] opacity-90">{gateDenyDetail(bot.last_gate_denial, lang)}</div>
+                  </>
+                ) : (
+                  <div className="font-mono-num font-semibold">
+                    {txt.labelBackoffUntil}: {formatShortDate(bot.backoff_until, lang, true)}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Inline Dry-Run Snapshot */}
+          {dryRunResult && (
+            <div
+              data-tone={dryRunResult.admitted ? 'ok' : 'warn'}
+              className="te-chip space-y-1 rounded-[5px] border px-2.5 py-2 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-num">
+                <span className="font-bold">
+                  {dryRunResult.admitted ? txt.simAdmitted : txt.simDenied}
+                </span>
+                {dryRunResult.admitted && dryRunResult.selected_provider && (
+                  <span>
+                    {providerMeta(dryRunResult.selected_provider).name}
+                    {meterState.accountLabel ? ` · ${meterState.accountLabel}` : ''}
+                    {meterState.surplusPct != null ? ` (+${Math.round(meterState.surplusPct)}%)` : ''}
+                    {meterState.ageSecs != null ? ` · ${formatAgeSecs(meterState.ageSecs, lang)}` : ''}
+                  </span>
+                )}
+              </div>
+              {!dryRunResult.admitted && dryRunResult.deny_reason && (
+                <div className="text-[10.5px]">
+                  <span className="font-semibold">{gateDenyLabel(dryRunResult.deny_reason, lang)}: </span>
+                  <span>{gateDenyDetail(dryRunResult.deny_reason, lang)}</span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 1-Click Tactile Action Keycaps */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-dashed border-[var(--border)] pt-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={anyBusy}
+            onClick={() => onDryRun(bot)}
+            className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {busyAction === 'dry_run' ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <Gauge className="h-3 w-3" aria-hidden />}
+            <span>{txt.btnDryRun}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={presentationMode || anyBusy || bot.status === 'running'}
+            onClick={() => onRunNow(bot)}
+            title={presentationMode ? txt.demoReadOnlyBanner : undefined}
+            className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {busyAction === 'run' || bot.status === 'running' ? (
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+            ) : (
+              <Play className="h-3 w-3" aria-hidden />
+            )}
+            <span>{txt.btnRunNow}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onOpenRuns(bot)}
+            className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11.5px] font-semibold"
+          >
+            <History className="h-3 w-3" aria-hidden />
+            <span>{txt.btnRuns}</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={presentationMode || anyBusy}
+            onClick={() => onToggleEnabled(bot)}
+            title={presentationMode ? txt.demoReadOnlyBanner : spec.enabled ? txt.btnPause : txt.btnEnable}
+            className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2 py-1 text-[11px] font-semibold text-[var(--ink-secondary)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {busyAction === 'toggle' ? (
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+            ) : spec.enabled ? (
+              <Pause className="h-3 w-3" aria-hidden />
+            ) : (
+              <Play className="h-3 w-3" aria-hidden />
+            )}
+            <span>{spec.enabled ? txt.btnPause : txt.btnEnable}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={presentationMode || anyBusy}
+            onClick={() => onEdit(bot)}
+            title={presentationMode ? txt.demoReadOnlyBanner : txt.btnEdit}
+            aria-label={txt.btnEdit}
+            className="te-key inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            disabled={presentationMode || anyBusy}
+            onClick={() => onDelete(bot)}
+            title={presentationMode ? txt.demoReadOnlyBanner : txt.btnDelete}
+            aria-label={txt.btnDelete}
+            className="te-key inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--danger-ink)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {busyAction === 'delete' ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : <Trash2 className="h-3.5 w-3.5" aria-hidden />}
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+});

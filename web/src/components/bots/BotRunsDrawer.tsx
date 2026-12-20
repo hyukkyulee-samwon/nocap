@@ -1,0 +1,380 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  FileDiff,
+  GitBranch,
+  History,
+  Inbox,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
+import type { Lang } from '../../i18n';
+import { formatShortDate, maskIdentity, providerMeta, RelativeTime } from '../../utils';
+import { botOutcomeLabel, BOTS_TEXT, botsTr, botTriggerLabel } from '../../botsI18n';
+import { HardwareLed, SegmentedControl, ToneChip, type Tone } from '../InstrumentPrimitives';
+import { CloseButton, modalHeader, ModalShell, Notice, useEscape } from '../modalShared';
+import { botsApi } from './botsApi';
+import {
+  formatDurationMs,
+  maskBotName,
+  maskBotPath,
+  type BotRunOutcome,
+  type BotRunRecord,
+  type BotView,
+} from './botsTypes';
+import { UnifiedDiffView } from './NeedsYouInbox';
+
+export interface BotRunsDrawerProps {
+  bot: BotView | null;
+  botIndex?: number;
+  lang: Lang;
+  privacy: boolean;
+  presentationMode: boolean;
+  onClose: () => void;
+  onOpenNeedsYouItem?: (needsYouId: string) => void;
+}
+
+function outcomeTone(outcome: BotRunOutcome): Tone {
+  switch (outcome) {
+    case 'success':
+      return 'ok';
+    case 'needs_you':
+      return 'signal';
+    case 'skipped_by_gate':
+    case 'cancelled':
+      return 'warn';
+    case 'failed':
+    case 'timed_out':
+      return 'danger';
+  }
+}
+
+function outcomeLed(outcome: BotRunOutcome): 'ok' | 'signal' | 'warn' | 'danger' {
+  switch (outcome) {
+    case 'success':
+      return 'ok';
+    case 'needs_you':
+      return 'signal';
+    case 'skipped_by_gate':
+    case 'cancelled':
+      return 'warn';
+    case 'failed':
+    case 'timed_out':
+      return 'danger';
+  }
+}
+
+export function BotRunsDrawer({
+  bot,
+  botIndex = 0,
+  lang,
+  privacy,
+  presentationMode,
+  onClose,
+  onOpenNeedsYouItem,
+}: BotRunsDrawerProps) {
+  const txt = BOTS_TEXT[lang];
+  const t = botsTr(lang);
+  const open = Boolean(bot);
+
+  const [runs, setRuns] = useState<BotRunRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [paneTab, setPaneTab] = useState<'output' | 'diff'>('output');
+  const [copied, setCopied] = useState(false);
+
+  const botId = bot?.spec.id ?? null;
+
+  const loadRuns = useCallback(async () => {
+    if (!botId) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await botsApi.listRuns(botId, 30);
+      setRuns(list);
+      setSelectedId(cur => (cur && list.some(r => r.id === cur) ? cur : list[0]?.id ?? null));
+    } catch (e) {
+      const fallback = t('실행 기록을 불러오지 못했습니다.', 'Could not load bot run history.');
+      setError(!privacy && e instanceof Error && e.message ? e.message : fallback);
+    } finally {
+      setLoading(false);
+    }
+  }, [botId, privacy, t]);
+
+  useEffect(() => {
+    if (!botId) {
+      setRuns([]);
+      setSelectedId(null);
+      return;
+    }
+    setPaneTab('output');
+    void loadRuns();
+  }, [botId, loadRuns]);
+
+  useEscape(open, onClose);
+  if (!bot) return null;
+
+  const selected = runs.find(r => r.id === selectedId) ?? runs[0] ?? null;
+  const displayBotName = maskBotName(bot.spec.name, botIndex, presentationMode);
+
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      /* clipboard denied */
+    }
+  };
+
+  return (
+    <ModalShell framed labelledBy="bot-runs-title" onClose={onClose} className="max-w-5xl">
+      <header className={modalHeader}>
+        <HardwareLed tone="ok" size="sm" />
+        <History className="h-4 w-4 text-[var(--ink-secondary)]" aria-hidden />
+        <div className="min-w-0 flex-1">
+          <h2 id="bot-runs-title" className="truncate text-sm font-bold tracking-tight">
+            {displayBotName} — {txt.runsTitle}
+          </h2>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadRuns()}
+          disabled={loading}
+          className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-xs font-semibold text-[var(--ink-secondary)] disabled:opacity-45"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden />
+          <span>{txt.btnRefresh}</span>
+        </button>
+        <CloseButton onClick={onClose} label={txt.btnClose} />
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        {error && <Notice tone="danger" className="mb-3 mt-0">{error}</Notice>}
+
+        {loading && runs.length === 0 ? (
+          <div className="flex items-center justify-center gap-2 py-16 font-mono-num text-xs text-[var(--ink-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            <span>{t('불러오는 중...', 'Loading runs...')}</span>
+          </div>
+        ) : runs.length === 0 ? (
+          <div className="te-well space-y-1.5 px-6 py-12 text-center">
+            <div className="text-sm font-bold text-[var(--ink)]">{txt.emptyRunsTitle}</div>
+            <p className="mx-auto max-w-md text-xs text-[var(--ink-muted)]">{txt.emptyRunsBody}</p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            {/* Left List: Run Records */}
+            <div className="max-h-[62dvh] space-y-1.5 overflow-y-auto pr-1 lg:col-span-4">
+              {runs.map(r => {
+                const active = selected?.id === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedId(r.id);
+                      if (paneTab === 'diff' && !r.diff_redacted) setPaneTab('output');
+                    }}
+                    className={`w-full cursor-pointer rounded-[8px] border p-2.5 text-left transition-colors ${
+                      active
+                        ? 'border-[var(--border-strong)] bg-[var(--surface-hover)]'
+                        : 'border-[var(--border)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <HardwareLed tone={outcomeLed(r.outcome)} size="xs" />
+                        <ToneChip tone={outcomeTone(r.outcome)}>
+                          {botOutcomeLabel(r.outcome, lang)}
+                        </ToneChip>
+                      </div>
+                      <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                        <RelativeTime iso={r.started_at} lang={lang} />
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
+                      <span>{botTriggerLabel(r.trigger, lang)}</span>
+                      <span>·</span>
+                      <span>{formatDurationMs(r.duration_ms)}</span>
+                      {r.exit_code != null && (
+                        <>
+                          <span>·</span>
+                          <span>{txt.runsExitCode} {r.exit_code}</span>
+                        </>
+                      )}
+                    </div>
+
+                    {r.summary && !presentationMode && (
+                      <p className="mt-1 line-clamp-2 text-[11px] text-[var(--ink-muted)]">{r.summary}</p>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Right Detail: Redacted Output & Unified Diff */}
+            {selected && (
+              <div className="space-y-3 lg:col-span-8">
+                {/* Metadata Strip */}
+                <div className="te-well flex flex-wrap items-center justify-between gap-2 p-2.5 font-mono-num text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selected.provider && (
+                      <span
+                        data-provider={selected.provider}
+                        className="te-provider-chip inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--ink)]"
+                      >
+                        <span className="te-provider-mark" aria-hidden="true" />
+                        <span>{providerMeta(selected.provider).short}</span>
+                      </span>
+                    )}
+                    {selected.account_label && (
+                      <span className="font-semibold text-[var(--ink)]">
+                        {maskIdentity(selected.account_label, privacy)}
+                      </span>
+                    )}
+                    {selected.model && (
+                      <span className="text-[var(--ink-muted)]">· {selected.model}</span>
+                    )}
+                    <span className="text-[var(--ink-muted)]">
+                      · {formatShortDate(selected.started_at, lang, true)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <ToneChip tone={selected.redactions_applied > 0 ? 'warn' : 'ok'}>
+                      <ShieldCheck className="h-3 w-3" aria-hidden />
+                      <span>
+                        {selected.redactions_applied > 0
+                          ? `${selected.redactions_applied} ${txt.runsRedactedBadge}`
+                          : txt.runsVaultClean}
+                      </span>
+                    </ToneChip>
+                    {selected.est_cost_usd != null && (
+                      <ToneChip tone="muted">${selected.est_cost_usd.toFixed(3)}</ToneChip>
+                    )}
+                  </div>
+                </div>
+
+                {/* Worktree & Needs You Link */}
+                {(selected.worktree_branch || selected.worktree_path || selected.needs_you_id) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--ink-secondary)]">
+                      {selected.worktree_branch && (
+                        <span className="te-well inline-flex items-center gap-1 px-2 py-0.5">
+                          <GitBranch className="h-3 w-3" aria-hidden />
+                          <span>{presentationMode ? 'nocap/bot-worktree' : selected.worktree_branch}</span>
+                        </span>
+                      )}
+                      {selected.worktree_path && (
+                        <span className="text-[var(--ink-muted)]">
+                          {maskBotPath(selected.worktree_path, privacy, presentationMode)}
+                        </span>
+                      )}
+                    </div>
+
+                    {selected.needs_you_id && onOpenNeedsYouItem && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const nyId = selected.needs_you_id!;
+                          onClose();
+                          onOpenNeedsYouItem(nyId);
+                        }}
+                        className="te-key-signal inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-bold"
+                      >
+                        <Inbox className="h-3.5 w-3.5" aria-hidden />
+                        <span>{txt.runsOpenNeedsYou}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Summary Box */}
+                {selected.summary && !presentationMode && (
+                  <div className="bento-card p-3 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                    {selected.summary}
+                  </div>
+                )}
+
+                {/* Output / Diff Switcher */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SegmentedControl
+                    ariaLabel={txt.runsTitle}
+                    value={paneTab}
+                    onChange={setPaneTab}
+                    options={[
+                      {
+                        id: 'output',
+                        label: (
+                          <span className="inline-flex items-center gap-1">
+                            <Terminal className="h-3 w-3" aria-hidden />
+                            <span>{txt.runsTabOutput}</span>
+                          </span>
+                        ),
+                      },
+                      {
+                        id: 'diff',
+                        label: (
+                          <span className="inline-flex items-center gap-1">
+                            <FileDiff className="h-3 w-3" aria-hidden />
+                            <span>{txt.runsTabDiff}</span>
+                          </span>
+                        ),
+                      },
+                    ]}
+                  />
+
+                  {!presentationMode && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(
+                          paneTab === 'diff'
+                            ? selected.diff_redacted ?? ''
+                            : selected.output_redacted ?? '',
+                        )
+                      }
+                      className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-[var(--ok-ink)]" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+                      <span>{copied ? txt.btnCopied : txt.btnCopy}</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Redacted Viewer Body */}
+                {presentationMode ? (
+                  <div className="te-well px-4 py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">
+                    {txt.demoReadOnlyBanner}
+                  </div>
+                ) : paneTab === 'diff' ? (
+                  selected.diff_redacted ? (
+                    <UnifiedDiffView diff={selected.diff_redacted} maxLines={400} />
+                  ) : (
+                    <div className="te-well px-4 py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">
+                      {txt.runsNoDiff}
+                    </div>
+                  )
+                ) : selected.output_redacted ? (
+                  <pre className="te-well max-h-[46dvh] overflow-auto p-3 font-mono-num text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--ink-on-well)]">
+                    {selected.output_redacted}
+                  </pre>
+                ) : (
+                  <div className="te-well px-4 py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">
+                    {txt.runsNoOutput}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </ModalShell>
+  );
+}
