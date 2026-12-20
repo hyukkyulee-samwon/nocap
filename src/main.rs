@@ -1,6 +1,6 @@
 mod advisor; mod analytics; mod api_credits; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
-mod oauth; mod perks; mod providers; mod recap; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
+mod oauth; mod perks; mod providers; mod recap; mod recovery; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
 mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
 
 use axum::{
@@ -896,6 +896,8 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/oauth/google/callback", get(get_google_callback))
         .route("/sessions", get(get_sessions))
         .route("/sessions/search", get(get_sessions_search))
+        .route("/sessions/{provider}/recovery", get(chat_api::get_harness_thread_recovery))
+        .route("/sessions/{provider}/recover", post(chat_api::post_harness_thread_recover))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/send", post(post_send_session_prompt))
@@ -921,6 +923,9 @@ fn build_api_router() -> Router<Arc<AppState>> {
         .route("/harness/threads/{id}/interrupt", post(chat_api::post_harness_interrupt))
         .route("/harness/threads/{id}/command", post(chat_api::post_harness_thread_command))
         .route("/harness/threads/{id}/side-question", post(chat_api::post_harness_side_question))
+        .route("/harness/threads/{id}/recovery", get(chat_api::get_harness_thread_recovery))
+        .route("/harness/threads/{id}/recover", post(chat_api::post_harness_thread_recover))
+        .route("/harness/threads/{id}/recovery/dismiss", post(chat_api::post_harness_thread_recovery_dismiss))
         .route("/harness/threads/{id}/settings", patch(chat_api::patch_harness_settings))
         .route("/harness/approvals/{approval_id}", post(chat_api::post_harness_approval))
         .route("/remote/status", get(chat_api::get_remote_status))

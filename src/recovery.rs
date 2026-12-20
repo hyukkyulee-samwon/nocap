@@ -1,0 +1,861 @@
+//! Manual 1-click interrupted session recovery.
+//!
+//! Hard safety invariants:
+//! - NEVER auto-resend on restart, reconnect, or mount.
+//! - NEVER restore stale approvals.
+//! - ALWAYS require explicit user action with a non-empty `command_id`.
+//! - ALWAYS reuse the existing thread's `native_resume_id` via `HarnessManager::send_turn`.
+//! - ALWAYS scrub secrets/PII via `vault::redact_secrets_in_text` + `public_text`.
+//! - ALWAYS enforce `remote_shared` visibility and `allow_write` scope on remote callers.
+
+use crate::{
+    harness::{HarnessManager, mobile_alerts::public_text},
+    vault::redact_secrets_in_text,
+};
+use chat_protocol::{
+    ChatItemKind, ChatRole, HarnessThreadSummary, ThreadRecoverReply, ThreadRecoverReq,
+    ThreadRecoveryContext, ThreadRecoveryWorkspace,
+};
+use std::{process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+pub const SUGGESTED_RESUME_PROMPT: &str =
+    "Previous turn was interrupted. Inspect current workspace/git state first, keep valid edits, and continue from where we stopped.";
+
+const MAX_PROMPT_PREVIEW_CHARS: usize = 600;
+const MAX_STATUS_LINES: usize = 48;
+const MAX_STATUS_LINE_BYTES: usize = 256;
+const MAX_STATUS_BYTES: usize = 64 * 1024;
+const MAX_DIFF_STAT_BYTES: usize = 4 * 1024;
+const REDACTION_LOOKAHEAD: usize = 512;
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
+    "--",
+    ":(top,exclude,glob)**/.env*",
+    ":(top,exclude,glob)**/*.pem",
+    ":(top,exclude,glob)**/*.key",
+    ":(top,exclude,glob)**/.codex/**",
+    ":(top,exclude,glob)**/.claude/**",
+    ":(top,exclude,glob)**/.gemini/**",
+];
+
+pub fn interrupted_reason_for(thread: &HarnessThreadSummary) -> Option<String> {
+    if let Some(reason) = thread.interrupted_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(reason.to_owned());
+    }
+    match thread.last_error.as_deref() {
+        Some(reason @ ("interrupted_by_restart" | "transport_closed")) => Some(reason.to_owned()),
+        _ => None,
+    }
+}
+
+fn scrub_secrets(raw: &str) -> String {
+    let (mut out, _) = redact_secrets_in_text(raw);
+    if let Some(start) = out.find("-----BEGIN ")
+        && out[start..].contains("PRIVATE KEY-----")
+    {
+        out.truncate(start);
+        out.push_str("[REDACTED_PRIVATE_KEY]");
+    }
+    public_text(&out)
+}
+
+fn scrub_chars(text: &str, max_chars: usize) -> String {
+    let sample_chars = max_chars.saturating_add(REDACTION_LOOKAHEAD);
+    let sampled = match text.char_indices().nth(sample_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    };
+    let mut out = scrub_secrets(sampled);
+    if let Some((end, _)) = out.char_indices().nth(max_chars) {
+        let trim_at = out[..end].char_indices().next_back().map_or(0, |(idx, _)| idx);
+        out.truncate(trim_at);
+        out.push('…');
+    }
+    out
+}
+
+fn scrub_bytes(text: &str, max_bytes: usize) -> String {
+    let sample_end = text.floor_char_boundary(max_bytes.saturating_add(REDACTION_LOOKAHEAD));
+    let mut out = scrub_secrets(&text[..sample_end]);
+    if out.len() > max_bytes {
+        let ellipsis = '…'.len_utf8();
+        out.truncate(out.floor_char_boundary(max_bytes.saturating_sub(ellipsis)));
+        out.push('…');
+    }
+    out
+}
+
+fn is_sensitive_path(path: &str) -> bool {
+    let cleaned = path.trim().trim_matches('"');
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(".pem") || lower.ends_with(".key") {
+        return true;
+    }
+    for segment in lower.split(['/', '\\']) {
+        if segment.starts_with(".env")
+            || matches!(segment, ".codex" | ".claude" | ".gemini")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn status_line_is_sensitive(line: &str) -> bool {
+    // `git status --short` lines start with a 2-char status code + space (`XY path` or `XY old -> new`).
+    let path_part = line.get(3..).unwrap_or(line).trim();
+    path_part.split(" -> ").any(is_sensitive_path)
+}
+
+async fn git_cmd(cwd: &str, args: &[&str], with_excludes: bool, limit: usize) -> Option<String> {
+    timeout(GIT_TIMEOUT, async {
+        let mut cmd = Command::new("/usr/bin/git");
+        cmd.current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+            .args(args);
+        if with_excludes {
+            cmd.args(GIT_EXCLUDE_PATHSPECS);
+        }
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut bytes = Vec::new();
+        child.stdout.take()?.take(limit as u64).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() == limit {
+            let _ = child.kill().await;
+        } else if !child.wait().await.ok()?.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn inspect_git_workspace(cwd: &str) -> Option<ThreadRecoveryWorkspace> {
+    let status = git_cmd(
+        cwd,
+        &["status", "--short", "--untracked-files=all", "--ignore-submodules=all"],
+        true,
+        MAX_STATUS_BYTES,
+    )
+    .await?;
+
+    let mut dirty_files: u32 = 0;
+    let mut git_status_short = Vec::new();
+    for raw_line in status.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() || status_line_is_sensitive(line) {
+            continue;
+        }
+        dirty_files = dirty_files.saturating_add(1);
+        if git_status_short.len() < MAX_STATUS_LINES {
+            git_status_short.push(scrub_bytes(line, MAX_STATUS_LINE_BYTES));
+        }
+    }
+
+    let git_branch = git_cmd(cwd, &["rev-parse", "--abbrev-ref", "HEAD"], false, 512)
+        .await
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+        .map(|s| scrub_bytes(&s, 256));
+
+    let git_revision = git_cmd(cwd, &["rev-parse", "--short=12", "HEAD"], false, 64)
+        .await
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let git_diff_stat = if git_revision.is_some() {
+        git_cmd(
+            cwd,
+            &[
+                "diff",
+                "--stat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--ignore-submodules=all",
+                "HEAD",
+            ],
+            true,
+            MAX_DIFF_STAT_BYTES + REDACTION_LOOKAHEAD,
+        )
+        .await
+        .map(|s| s.trim_end().to_owned())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| scrub_bytes(&s, MAX_DIFF_STAT_BYTES))
+    } else {
+        None
+    };
+
+    Some(ThreadRecoveryWorkspace {
+        git_branch,
+        git_revision,
+        git_status_short,
+        git_diff_stat,
+        dirty_files,
+    })
+}
+
+pub async fn build_recovery_context(
+    harness: &HarnessManager,
+    thread_id: &str,
+) -> Result<ThreadRecoveryContext, String> {
+    let snap = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
+    let thread = &snap.thread;
+    if thread.active_turn_id.is_some() {
+        return Err("not_interrupted".into());
+    }
+    let reason = interrupted_reason_for(thread).ok_or_else(|| "not_interrupted".to_owned())?;
+
+    let last_prompt_preview = snap
+        .items
+        .iter()
+        .rev()
+        .find(|i| i.role == ChatRole::User && i.kind == ChatItemKind::Message && !i.text.trim().is_empty())
+        .or_else(|| snap.items.iter().rev().find(|i| i.role == ChatRole::User && !i.text.trim().is_empty()))
+        .map(|i| scrub_chars(i.text.trim(), MAX_PROMPT_PREVIEW_CHARS));
+
+    let last_turn_id = snap
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| i.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+
+    let workspace = match thread.cwd.as_deref().and_then(|cwd| harness.relay_workspace(cwd)) {
+        Some(cwd) => inspect_git_workspace(&cwd).await,
+        None => None,
+    };
+
+    // Re-check visibility after async git I/O in case the thread was unshared or closed.
+    harness.ensure_visible(thread_id)?;
+
+    let can_resume_native = thread.native_resume_id.as_deref().is_some_and(|s| !s.trim().is_empty());
+    Ok(ThreadRecoveryContext {
+        thread_id: thread.thread_id.clone(),
+        provider: thread.provider,
+        reason,
+        interrupted_at: thread.updated_at.clone(),
+        last_prompt_preview,
+        last_turn_id,
+        native_resume_id: thread.native_resume_id.clone(),
+        cwd: thread.cwd.clone(),
+        workspace,
+        suggested_resume_prompt: SUGGESTED_RESUME_PROMPT.to_owned(),
+        stale_approvals_cleared: true,
+        can_resume_native,
+    })
+}
+
+pub async fn recover_thread(
+    harness: &HarnessManager,
+    thread_id: &str,
+    req: &ThreadRecoverReq,
+) -> Result<ThreadRecoverReply, String> {
+    harness.require_write()?;
+    let command_id = req.command_id.trim();
+    if command_id.is_empty() {
+        return Err("command_id_required".into());
+    }
+    let snap = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
+    if snap.thread.active_turn_id.is_some() {
+        return Err("turn_active".into());
+    }
+    if interrupted_reason_for(&snap.thread).is_none() {
+        return Err("not_interrupted".into());
+    }
+
+    let prompt = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SUGGESTED_RESUME_PROMPT)
+        .to_owned();
+
+    let receipt = harness.send_turn(thread_id, &prompt, None, command_id).await?;
+    Ok(ThreadRecoverReply {
+        ok: true,
+        thread_id: receipt.thread_id,
+        turn_id: Some(receipt.turn_id),
+        message: Some("Session recovery started.".into()),
+    })
+}
+
+pub fn dismiss_recovery(
+    harness: &HarnessManager,
+    thread_id: &str,
+) -> Result<HarnessThreadSummary, String> {
+    harness.dismiss_interrupted(thread_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{self, AuthenticatedDevice, BridgeFuture, RemoteAuthStore, RemoteBridge};
+    use axum::{
+        body::{Body, to_bytes},
+        extract::{Path, Request},
+        http::StatusCode,
+        routing::{get, post},
+        Router,
+    };
+    use chat_protocol::{
+        ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalResolution, ChatItem, CookOrderProjection,
+        HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, ThreadRunStatus,
+        ThreadSnapshot,
+    };
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command as StdCommand, sync::Arc};
+    use tokio::sync::broadcast;
+
+    async fn dispatch<S: axum::ServiceExt<Request>>(mut svc: S, req: Request) -> S::Response
+    where
+        S::Error: std::fmt::Debug,
+    {
+        svc.call(req).await.unwrap()
+    }
+
+    const SECRET_KEY: &str = "sk-ant-syntheticabcdefghijklmnopqrstuvwxyz";
+    const OPENAI_KEY: &str = "sk-synthetic0123456789abcdefghijklmnop";
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn harness_with_snapshots(&self, snaps: Vec<ThreadSnapshot>, with_fake_claude: bool) -> HarnessManager {
+            let path = self.0.join("harness-threads.json");
+            fs::write(&path, json!({"version": 1, "threads": snaps}).to_string()).unwrap();
+            let claude_bin = self.0.join("claude");
+            if with_fake_claude {
+                let args_log = self.0.join("claude-args.log");
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*)\n      echo '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"c1\",\"response\":{{\"current_permission_mode\":\"default\"}}}}}}'\n      ;;\n  esac\ndone\n",
+                    args_log.display()
+                );
+                fs::write(&claude_bin, script).unwrap();
+                fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let mgr = HarnessManager::with_binaries(self.0.join("codex"), claude_bin, self.0.join("agy"))
+                .with_workspace_home(self.0.clone())
+                .with_persistence(path);
+            mgr.set_rpc_timeout(Duration::from_secs(30));
+            mgr
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn base_snapshot(id: &str, shared: bool, cwd: Option<String>) -> ThreadSnapshot {
+        let thread = HarnessThreadSummary {
+            thread_id: id.into(),
+            native_resume_id: Some(format!("native-{id}")),
+            provider: Provider::Claude,
+            title: "Interrupted session".into(),
+            cwd,
+            status: ThreadRunStatus::Idle,
+            active_turn_id: None,
+            settings: ProviderSettings::default_for(Provider::Claude),
+            pending_approval_count: 0,
+            epoch: "ep-1".into(),
+            last_seq: 4,
+            last_completed_seq: None,
+            updated_at: "2026-12-19T12:00:00Z".into(),
+            model: Some("claude-sonnet".into()),
+            last_error: None,
+            remote_shared: shared,
+            api_credit_route: None,
+            parent_thread_id: None,
+            interrupted_reason: None,
+        };
+        ThreadSnapshot {
+            epoch: thread.epoch.clone(),
+            thread,
+            items: vec![],
+            pending_approvals: vec![],
+            latest_diff: None,
+            latest_plan: vec![],
+            token_usage: None,
+            rate_limit: None,
+            seq: 4,
+        }
+    }
+
+    fn user_item(id: &str, turn_id: &str, text: &str) -> ChatItem {
+        ChatItem {
+            id: id.into(),
+            turn_id: Some(turn_id.into()),
+            role: ChatRole::User,
+            kind: ChatItemKind::Message,
+            text: text.into(),
+            title: None,
+            status: Some("completed".into()),
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: vec![],
+            metadata: serde_json::Value::Null,
+            timestamp: "2026-12-19T11:59:00Z".into(),
+        }
+    }
+
+    fn run_git(cwd: &std::path::Path, args: &[&str]) {
+        let out = StdCommand::new("/usr/bin/git")
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test]
+    async fn detects_interrupted_threads_and_rejects_idle_or_active_threads() {
+        let tmp = TempDir::new("nocap-rec-detect");
+
+        // 1. Restart-interrupted (active turn persisted -> sanitize_restored_snapshot marks interrupted_by_restart)
+        let mut restart_snap = base_snapshot("t-restart", true, None);
+        restart_snap.thread.status = ThreadRunStatus::Running;
+        restart_snap.thread.active_turn_id = Some("turn-old".into());
+        restart_snap.items.push(user_item("u1", "turn-old", "Fix parser bug"));
+
+        // 2. Legacy transport_closed via last_error only (no interrupted_reason field set)
+        let mut legacy_snap = base_snapshot("t-legacy", true, None);
+        legacy_snap.thread.last_error = Some("transport_closed".into());
+        legacy_snap.items.push(user_item("u2", "turn-2", "Run tests"));
+
+        // 3. Normal idle thread (not interrupted)
+        let idle_snap = base_snapshot("t-idle", true, None);
+
+        let mgr = tmp.harness_with_snapshots(vec![restart_snap, legacy_snap, idle_snap], false);
+
+        let ctx1 = build_recovery_context(&mgr, "t-restart").await.unwrap();
+        assert_eq!(ctx1.reason, "interrupted_by_restart");
+        assert_eq!(ctx1.last_prompt_preview.as_deref(), Some("Fix parser bug"));
+        assert_eq!(ctx1.last_turn_id.as_deref(), Some("turn-old"));
+        assert!(ctx1.can_resume_native);
+        assert!(ctx1.stale_approvals_cleared);
+        assert_eq!(ctx1.suggested_resume_prompt, SUGGESTED_RESUME_PROMPT);
+
+        let ctx2 = build_recovery_context(&mgr, "t-legacy").await.unwrap();
+        assert_eq!(ctx2.reason, "transport_closed");
+        assert_eq!(ctx2.last_prompt_preview.as_deref(), Some("Run tests"));
+
+        assert_eq!(build_recovery_context(&mgr, "t-idle").await.unwrap_err(), "not_interrupted");
+        assert_eq!(build_recovery_context(&mgr, "missing").await.unwrap_err(), "thread_not_found");
+    }
+
+    #[tokio::test]
+    async fn scrubs_secrets_and_bounds_prompt_preview_to_600_chars() {
+        let tmp = TempDir::new("nocap-rec-redact");
+        let mut snap = base_snapshot("t-secret", true, None);
+        snap.thread.interrupted_reason = Some("transport_closed".into());
+        let long_prompt = format!(
+            "Deploy with {SECRET_KEY} and email dev@example.invalid and {} and {OPENAI_KEY}",
+            "a".repeat(800)
+        );
+        snap.items.push(user_item("u1", "t1", &long_prompt));
+
+        let mut pem_snap = base_snapshot("t-pem", true, None);
+        pem_snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        pem_snap.items.push(user_item(
+            "u2",
+            "t2",
+            "Use key -----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----",
+        ));
+
+        let mgr = tmp.harness_with_snapshots(vec![snap, pem_snap], false);
+
+        let ctx = build_recovery_context(&mgr, "t-secret").await.unwrap();
+        let preview = ctx.last_prompt_preview.unwrap();
+        assert!(!preview.contains(SECRET_KEY));
+        assert!(!preview.contains(OPENAI_KEY));
+        assert!(!preview.contains("dev@example.invalid"));
+        assert!(preview.chars().count() <= MAX_PROMPT_PREVIEW_CHARS);
+
+        let pem_ctx = build_recovery_context(&mgr, "t-pem").await.unwrap();
+        let pem_preview = pem_ctx.last_prompt_preview.unwrap();
+        assert!(!pem_preview.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(pem_preview.contains("[REDACTED_PRIVATE_KEY]"));
+    }
+
+    #[tokio::test]
+    async fn git_workspace_excludes_sensitive_files_scrubs_output_and_caps_lines_and_diff() {
+        let tmp = TempDir::new("nocap-rec-git");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("tracked.rs"), "fn main() {}\n").unwrap();
+        run_git(&repo, &["add", "tracked.rs"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // Modify tracked file + add sensitive files + add 60 regular untracked files
+        fs::write(repo.join("tracked.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+        fs::write(repo.join(".env"), format!("API_KEY={SECRET_KEY}\n")).unwrap();
+        fs::write(repo.join(".env.local"), "SECRET=1\n").unwrap();
+        fs::write(repo.join("cert.pem"), "pem").unwrap();
+        fs::write(repo.join("private.key"), "key").unwrap();
+        fs::create_dir_all(repo.join(".codex")).unwrap();
+        fs::write(repo.join(".codex/auth.json"), "{}").unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(repo.join(".claude/settings.json"), "{}").unwrap();
+        fs::create_dir_all(repo.join(".gemini")).unwrap();
+        fs::write(repo.join(".gemini/creds.json"), "{}").unwrap();
+
+        for i in 0..60 {
+            fs::write(repo.join(format!("file_{i:02}.txt")), "x").unwrap();
+        }
+        // Also test a filename embedding an API key gets scrubbed
+        fs::write(repo.join(format!("note_{OPENAI_KEY}.txt")), "x").unwrap();
+
+        let mut snap = base_snapshot("t-git", true, Some(repo.to_string_lossy().into_owned()));
+        snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        let mgr = tmp.harness_with_snapshots(vec![snap], false);
+
+        let ctx = build_recovery_context(&mgr, "t-git").await.unwrap();
+        let ws = ctx.workspace.expect("git workspace");
+        assert_eq!(ws.git_branch.as_deref(), Some("main"));
+        assert!(ws.git_revision.as_deref().is_some_and(|r| r.len() >= 7));
+        assert_eq!(ws.git_status_short.len(), MAX_STATUS_LINES);
+        assert!(ws.dirty_files >= 61);
+        for line in &ws.git_status_short {
+            assert!(!line.contains(".env"), "leaked .env: {line}");
+            assert!(!line.contains(".pem"), "leaked .pem: {line}");
+            assert!(!line.contains(".key"), "leaked .key: {line}");
+            assert!(!line.contains(".codex"), "leaked .codex: {line}");
+            assert!(!line.contains(".claude"), "leaked .claude: {line}");
+            assert!(!line.contains(".gemini"), "leaked .gemini: {line}");
+            assert!(!line.contains(OPENAI_KEY), "leaked secret: {line}");
+        }
+        let diff_stat = ws.git_diff_stat.expect("diff stat");
+        assert!(diff_stat.contains("tracked.rs"));
+        assert!(diff_stat.len() <= MAX_DIFF_STAT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn recover_rejects_empty_command_id_not_interrupted_and_turn_active() {
+        let tmp = TempDir::new("nocap-rec-reject");
+        let mut interrupted = base_snapshot("t-int", true, None);
+        interrupted.thread.interrupted_reason = Some("transport_closed".into());
+
+        let idle = base_snapshot("t-idle", true, None);
+
+        let mgr = tmp.harness_with_snapshots(vec![interrupted, idle], false);
+
+        // Empty / whitespace command_id rejected
+        for blank in ["", "   "] {
+            let err = recover_thread(
+                &mgr,
+                "t-int",
+                &ThreadRecoverReq { prompt: None, command_id: blank.into() },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "command_id_required");
+        }
+
+        // Non-interrupted thread rejected
+        let err = recover_thread(
+            &mgr,
+            "t-idle",
+            &ThreadRecoverReq { prompt: None, command_id: "cmd-1".into() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "not_interrupted");
+
+        // Active turn rejected with turn_active
+        mgr.publish_event(
+            "t-idle",
+            Some("turn-live"),
+            chat_protocol::HarnessEventPayload::TurnStarted { turn_id: "turn-live".into(), model: None },
+        );
+        let err = recover_thread(
+            &mgr,
+            "t-idle",
+            &ThreadRecoverReq { prompt: None, command_id: "cmd-2".into() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "turn_active");
+        assert_eq!(build_recovery_context(&mgr, "t-idle").await.unwrap_err(), "not_interrupted");
+    }
+
+    #[tokio::test]
+    async fn dismiss_clears_interrupted_reason_and_blocks_subsequent_recovery() {
+        let tmp = TempDir::new("nocap-rec-dismiss");
+        let mut snap = base_snapshot("t-dis", true, None);
+        snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        snap.thread.last_error = Some("interrupted_by_restart".into());
+
+        let mgr = tmp.harness_with_snapshots(vec![snap], false);
+        assert!(build_recovery_context(&mgr, "t-dis").await.is_ok());
+
+        let updated = dismiss_recovery(&mgr, "t-dis").unwrap();
+        assert_eq!(updated.interrupted_reason, None);
+        assert_eq!(updated.last_error, None);
+
+        assert_eq!(build_recovery_context(&mgr, "t-dis").await.unwrap_err(), "not_interrupted");
+        assert_eq!(
+            recover_thread(&mgr, "t-dis", &ThreadRecoverReq { prompt: None, command_id: "cmd-1".into() })
+                .await
+                .unwrap_err(),
+            "not_interrupted"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_click_recover_resumes_native_session_clears_interrupted_reason_and_keeps_approvals_cleared() {
+        let tmp = TempDir::new("nocap-rec-resume");
+        let mut snap = base_snapshot("t-resume", true, None);
+        snap.thread.status = ThreadRunStatus::NeedsApproval;
+        snap.thread.active_turn_id = Some("turn-prev".into());
+        snap.thread.pending_approval_count = 1;
+        snap.pending_approvals.push(ApprovalRequest {
+            approval_id: "stale-approval-1".into(),
+            thread_id: "t-resume".into(),
+            turn_id: Some("turn-prev".into()),
+            item_id: None,
+            provider: Provider::Claude,
+            kind: ApprovalKind::CommandExecution,
+            title: "Run rm".into(),
+            description: None,
+            command: Some("echo stale".into()),
+            cwd: None,
+            diff: None,
+            tool_name: None,
+            tool_input: None,
+            questions: vec![],
+            options: vec![ApprovalOption { id: "accept".into(), label: "Accept".into(), style: "primary".into() }],
+            suppress_always_allow_rule: false,
+            revision: 1,
+            created_at: "2026-12-19T11:59:00Z".into(),
+        });
+        snap.items.push(user_item("u1", "turn-prev", "Continue refactor"));
+
+        // Restore simulates server restart: NEVER auto-resends, clears stale approvals, sets interrupted_reason.
+        let mgr = tmp.harness_with_snapshots(vec![snap], true);
+        let restored = mgr.get_snapshot("t-resume").unwrap();
+        assert_eq!(restored.thread.interrupted_reason.as_deref(), Some("interrupted_by_restart"));
+        assert_eq!(restored.thread.active_turn_id, None);
+        assert!(restored.pending_approvals.is_empty());
+        assert_eq!(restored.thread.pending_approval_count, 0);
+        assert!(!tmp.0.join("claude-args.log").exists(), "must never auto-resend on restart");
+
+        // Explicit 1-click recover with command_id
+        let reply = recover_thread(
+            &mgr,
+            "t-resume",
+            &ThreadRecoverReq { prompt: None, command_id: "user-click-1".into() },
+        )
+        .await
+        .unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.thread_id, "t-resume");
+        assert!(reply.turn_id.is_some());
+
+        let after = mgr.get_snapshot("t-resume").unwrap();
+        assert_eq!(after.thread.interrupted_reason, None);
+        assert_eq!(after.thread.active_turn_id, reply.turn_id);
+        assert!(after.pending_approvals.is_empty());
+
+        let cli_args = fs::read_to_string(tmp.0.join("claude-args.log")).unwrap();
+        assert!(cli_args.contains("--resume=native-t-resume"), "expected native resume, got: {cli_args}");
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_scope_enforces_remote_shared_and_view_only_cannot_recover_or_dismiss() {
+        let tmp = TempDir::new("nocap-rec-remote");
+        let mut shared_snap = base_snapshot("t-shared", true, None);
+        shared_snap.thread.interrupted_reason = Some("transport_closed".into());
+        let mut private_snap = base_snapshot("t-private", false, None);
+        private_snap.thread.interrupted_reason = Some("transport_closed".into());
+
+        let mgr = tmp.harness_with_snapshots(vec![shared_snap, private_snap], false);
+
+        let view_only = mgr.with_remote_scope(false, false);
+        let writer = mgr.with_remote_scope(true, false);
+
+        // Private thread is invisible to all remote scopes
+        assert_eq!(build_recovery_context(&view_only, "t-private").await.unwrap_err(), "thread_not_found");
+        assert_eq!(build_recovery_context(&writer, "t-private").await.unwrap_err(), "thread_not_found");
+        assert_eq!(
+            recover_thread(&writer, "t-private", &ThreadRecoverReq { prompt: None, command_id: "c1".into() })
+                .await
+                .unwrap_err(),
+            "thread_not_found"
+        );
+        assert_eq!(dismiss_recovery(&writer, "t-private").unwrap_err(), "thread_not_found");
+
+        // View-only can inspect shared recovery context, but cannot recover or dismiss
+        assert_eq!(build_recovery_context(&view_only, "t-shared").await.unwrap().reason, "transport_closed");
+        assert_eq!(
+            recover_thread(&view_only, "t-shared", &ThreadRecoverReq { prompt: None, command_id: "c2".into() })
+                .await
+                .unwrap_err(),
+            "permission_denied"
+        );
+        assert_eq!(dismiss_recovery(&view_only, "t-shared").unwrap_err(), "permission_denied");
+
+        // Router-level enforcement with RemoteAuthStore (View only vs Write) + P0a/P1 HTTP status mapping
+        struct Bridge {
+            harness: HarnessManager,
+            relay_err: Option<&'static str>,
+        }
+        impl RemoteBridge for Bridge {
+            fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>> { Box::pin(async { vec![] }) }
+            fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> { Box::pin(async { vec![] }) }
+            fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> { Box::pin(async { self.harness.remote_only().list_threads() }) }
+            fn get_snapshot(&self, id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>> { Box::pin(async move { self.harness.remote_only().get_snapshot(&id) }) }
+            fn create_thread(&self, _: AuthenticatedDevice, _: Provider, _: Option<String>, _: Option<String>, _: Option<ProviderSettings>, _: Option<String>, _: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn send_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: Option<ProviderSettings>, _: String) -> BridgeFuture<'_, Result<Option<String>, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn steer_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: String, _: String) -> BridgeFuture<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn interrupt_turn(&self, _: AuthenticatedDevice, _: String, _: Option<String>, _: String) -> BridgeFuture<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn resolve_approval(&self, _: AuthenticatedDevice, _: String, _: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn activate_codex_account(&self, _: String) -> BridgeFuture<'_, Result<String, String>> { Box::pin(async { Err("unsupported".into()) }) }
+            fn handle_ws(&self, _: axum::extract::ws::WebSocket, _: AuthenticatedDevice, _: broadcast::Receiver<String>) -> BridgeFuture<'_, ()> { Box::pin(async {}) }
+            fn thread_recovery(&self, id: String) -> BridgeFuture<'_, Result<ThreadRecoveryContext, String>> {
+                Box::pin(async move { build_recovery_context(&self.harness.remote_only(), &id).await })
+            }
+            fn recover_thread(&self, dev: AuthenticatedDevice, id: String, req: ThreadRecoverReq) -> BridgeFuture<'_, Result<ThreadRecoverReply, String>> {
+                Box::pin(async move { recover_thread(&self.harness.with_remote_scope(dev.allow_write, dev.allow_approvals), &id, &req).await })
+            }
+            fn dismiss_thread_recovery(&self, dev: AuthenticatedDevice, id: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> {
+                Box::pin(async move { dismiss_recovery(&self.harness.with_remote_scope(dev.allow_write, dev.allow_approvals), &id) })
+            }
+            fn relay_execute(&self, _: AuthenticatedDevice, _: chat_protocol::RemoteRelayExecuteReq) -> BridgeFuture<'_, Result<chat_protocol::RemoteRelayExecuteReply, String>> {
+                let err = self.relay_err.unwrap_or("preview_required");
+                Box::pin(async move { Err(err.into()) })
+            }
+        }
+
+        let auth = RemoteAuthStore::new();
+        let ro_dev = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, false, false).code, "RO").unwrap();
+        let rw_dev = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, true, false).code, "RW").unwrap();
+        let router = remote::build_remote_router(auth.clone(), Arc::new(Bridge { harness: mgr.clone(), relay_err: None }));
+
+        // View only: GET /recovery allowed (200), POST /recover & /dismiss forbidden (403)
+        let res = dispatch(router.clone(),
+            Request::get("/api/remote/threads/t-shared/recovery")
+                .header("authorization", format!("Bearer {}", ro_dev.bearer_token))
+                .body(Body::empty()).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = dispatch(router.clone(),
+            Request::post("/api/remote/threads/t-shared/recover")
+                .header("authorization", format!("Bearer {}", ro_dev.bearer_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command_id":"c1"}"#)).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        let res = dispatch(router.clone(),
+            Request::post("/api/remote/threads/t-shared/recovery/dismiss")
+                .header("authorization", format!("Bearer {}", ro_dev.bearer_token))
+                .body(Body::empty()).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Write device: empty command_id -> 400 command_id_required; dismiss -> 200; subsequent GET -> 409 not_interrupted
+        let res = dispatch(router.clone(),
+            Request::post("/api/remote/threads/t-shared/recover")
+                .header("authorization", format!("Bearer {}", rw_dev.bearer_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"command_id":""}"#)).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "command_id_required");
+
+        let res = dispatch(router.clone(),
+            Request::post("/api/remote/threads/t-shared/recovery/dismiss")
+                .header("authorization", format!("Bearer {}", rw_dev.bearer_token))
+                .body(Body::empty()).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = dispatch(router.clone(),
+            Request::get("/api/remote/threads/t-shared/recovery")
+                .header("authorization", format!("Bearer {}", rw_dev.bearer_token))
+                .body(Body::empty()).unwrap()
+        ).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body["error"], "not_interrupted");
+
+        // P0a relay HTTP status passthrough verification on remote router
+        for (code, expected_status) in [
+            ("preview_required", StatusCode::BAD_REQUEST),
+            ("preview_expired", StatusCode::BAD_REQUEST),
+            ("preview_mismatch", StatusCode::BAD_REQUEST),
+            ("same_provider", StatusCode::BAD_REQUEST),
+            ("target_protected_capacity", StatusCode::CONFLICT),
+            ("target_banked_reset_required", StatusCode::CONFLICT),
+            ("target_not_ready", StatusCode::CONFLICT),
+            ("relay_dispatch_failed", StatusCode::BAD_GATEWAY),
+        ] {
+            let r = remote::build_remote_router(auth.clone(), Arc::new(Bridge { harness: mgr.clone(), relay_err: Some(code) }));
+            let req_body = json!({"target_provider": "claude", "included_section_ids": []}).to_string();
+            let res = dispatch(r,
+                Request::post("/api/remote/relay/execute")
+                    .header("authorization", format!("Bearer {}", rw_dev.bearer_token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(req_body)).unwrap()
+            ).await;
+            assert_eq!(res.status(), expected_status, "wrong status for {code}");
+            let body: serde_json::Value = serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap()).unwrap();
+            assert_eq!(body["error"], code);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_recovery_alias_routes_coexist_with_provider_session_route() {
+        async fn recovery_alias(Path(id): Path<String>) -> String { format!("recovery:{id}") }
+        async fn recover_alias(Path(id): Path<String>) -> String { format!("recover:{id}") }
+        async fn detail_route(Path((p, id)): Path<(String, String)>) -> String { format!("detail:{p}:{id}") }
+
+        let app = Router::new()
+            .route("/sessions/{provider}/recovery", get(recovery_alias))
+            .route("/sessions/{provider}/recover", post(recover_alias))
+            .route("/sessions/{provider}/{id}", get(detail_route));
+
+        let r1 = dispatch(app.clone(), Request::get("/sessions/thread-9/recovery").body(Body::empty()).unwrap()).await;
+        assert_eq!(to_bytes(r1.into_body(), 1024).await.unwrap(), "recovery:thread-9");
+
+        let r2 = dispatch(app.clone(), Request::post("/sessions/thread-9/recover").body(Body::empty()).unwrap()).await;
+        assert_eq!(to_bytes(r2.into_body(), 1024).await.unwrap(), "recover:thread-9");
+
+        let r3 = dispatch(app, Request::get("/sessions/claude/sess-1").body(Body::empty()).unwrap()).await;
+        assert_eq!(to_bytes(r3.into_body(), 1024).await.unwrap(), "detail:claude:sess-1");
+    }
+}

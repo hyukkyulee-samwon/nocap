@@ -1025,6 +1025,7 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
         snap.thread.status = ThreadRunStatus::Idle;
         snap.thread.pending_approval_count = 0;
         snap.pending_approvals.clear();
+        snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
         if snap.thread.last_error.is_none() {
             snap.thread.last_error = Some("interrupted_by_restart".into());
         }
@@ -1640,6 +1641,18 @@ impl HarnessManager {
         self.summary(id)
     }
 
+    pub fn dismiss_interrupted(&self, id: &str) -> Result<HarnessThreadSummary> {
+        self.require_write()?;
+        self.ensure_visible(id)?;
+        self.modify_summary(id, |t| {
+            t.interrupted_reason = None;
+            if matches!(t.last_error.as_deref(), Some("interrupted_by_restart" | "transport_closed")) {
+                t.last_error = None;
+            }
+        });
+        self.summary(id).map(|t| self.project_summary(t))
+    }
+
     fn pipe(&self, id: &str) -> Result<Arc<Pipe>> {
         let generation = self.threads().get(id).filter(|t| self.visible(t)).ok_or("thread_not_found")?.generation.clone();
         lock(&self.inner.children).get(&generation).filter(|p| p.alive()).cloned().ok_or_else(|| "transport_closed".into())
@@ -2099,7 +2112,7 @@ impl HarnessManager {
             thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
             active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
             last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
-            api_credit_route: None, parent_thread_id: None,
+            api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
         }
     }
 
@@ -3236,6 +3249,7 @@ mod tests {
         assert_eq!(r1.thread.status, ThreadRunStatus::Idle);
         assert_eq!(r1.thread.active_turn_id, None);
         assert_eq!(r1.thread.last_error.as_deref(), Some("interrupted_by_restart"));
+        assert_eq!(r1.thread.interrupted_reason.as_deref(), Some("interrupted_by_restart"));
         assert_ne!(r1.epoch, old_epoch);
         assert_eq!(r1.items.iter().find(|i| i.id == "done-1").unwrap().status.as_deref(), Some("completed"));
         assert_eq!(r1.items.iter().find(|i| i.id == "live-1").unwrap().status.as_deref(), Some("interrupted"));
@@ -3246,6 +3260,18 @@ mod tests {
         assert_eq!(r2.thread.status, ThreadRunStatus::Idle);
         assert_eq!(r2.thread.pending_approval_count, 0);
         assert!(r2.pending_approvals.is_empty());
+        assert_eq!(r2.thread.interrupted_reason.as_deref(), Some("interrupted_by_restart"));
+
+        // Dismiss clears interrupted_reason + interrupted last_error and persists.
+        assert_eq!(m2.remote_only().dismiss_interrupted(&running_id).unwrap_err(), "permission_denied");
+        let dismissed = m2.dismiss_interrupted(&running_id).unwrap();
+        assert_eq!(dismissed.interrupted_reason, None);
+        assert_eq!(dismissed.last_error, None);
+        m2.flush_persistence().await.unwrap();
+        let m3 = HarnessManager::with_persistence_path(&path);
+        let r1_after = m3.get_snapshot(&running_id).unwrap();
+        assert_eq!(r1_after.thread.interrupted_reason, None);
+        assert_eq!(r1_after.thread.last_error, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -172,6 +172,7 @@ wire! {
         pub model: Option<String>, pub last_error: Option<String>, #[serde(default)] pub remote_shared: bool,
         pub api_credit_route: Option<ApiCreditRouteInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub interrupted_reason: Option<String>,
     }
     #[derive(Eq)] pub struct PlanStep { pub step: String, pub status: String, }
     pub struct ChatItem {
@@ -576,6 +577,41 @@ wire! {
     pub struct RemoteRelayExecuteReply {
         pub ok: bool, pub thread_id: Option<String>, pub target_provider: Provider, pub message: Option<String>,
     }
+    #[derive(Eq)]
+    pub struct ThreadRecoveryWorkspace {
+        pub git_branch: Option<String>,
+        pub git_revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub git_status_short: Vec<String>,
+        pub git_diff_stat: Option<String>,
+        #[serde(default)] pub dirty_files: u32,
+    }
+    #[derive(Eq)]
+    pub struct ThreadRecoveryContext {
+        pub thread_id: String,
+        pub provider: Provider,
+        pub reason: String,
+        pub interrupted_at: String,
+        pub last_prompt_preview: Option<String>,
+        pub last_turn_id: Option<String>,
+        pub native_resume_id: Option<String>,
+        pub cwd: Option<String>,
+        pub workspace: Option<ThreadRecoveryWorkspace>,
+        pub suggested_resume_prompt: String,
+        #[serde(default)] pub stale_approvals_cleared: bool,
+        #[serde(default)] pub can_resume_native: bool,
+    }
+    #[derive(Eq)]
+    pub struct ThreadRecoverReq {
+        pub prompt: Option<String>,
+        #[serde(default)] pub command_id: String,
+    }
+    #[derive(Eq)]
+    pub struct ThreadRecoverReply {
+        pub ok: bool,
+        pub thread_id: String,
+        pub turn_id: Option<String>,
+        pub message: Option<String>,
+    }
     pub struct RemoteQuotas {
         pub generated_at: String, pub range: String, pub notifications_enabled: bool, pub auto_start_5h_enabled: bool,
         pub monthly_utilization_pct: Option<f64>, pub monthly_utilized_usd: Option<f64>,
@@ -678,6 +714,7 @@ impl OrderedThreadState {
                 thread.status = ThreadRunStatus::Running;
                 thread.active_turn_id = Some(turn_id);
                 thread.last_error = None;
+                thread.interrupted_reason = None;
                 if model.is_some() {
                     thread.model = model;
                 }
@@ -717,6 +754,9 @@ impl OrderedThreadState {
                 };
                 if terminal == "completed" {
                     thread.last_completed_seq = Some(seq);
+                }
+                if error.as_deref() == Some("transport_closed") {
+                    thread.interrupted_reason = Some("transport_closed".into());
                 }
                 thread.last_error = error;
             }
@@ -827,6 +867,7 @@ mod tests {
                 pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None,
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
                 remote_shared: false, api_credit_route: None, parent_thread_id: None,
+                interrupted_reason: None,
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
             latest_plan: Vec::new(), token_usage: None, rate_limit: None,
@@ -987,6 +1028,75 @@ mod tests {
         final_ev.payload = HarnessEventPayload::ItemUpserted { item };
         assert_eq!(state.apply_event(final_ev), ApplyOutcome::Applied(1));
         assert_eq!((state.snapshot.items.len(), state.snapshot.items[0].text.as_str(), state.snapshot.items[0].status.as_deref()), (1, "안녕하세요 🚀 노캡!", Some("completed")));
+    }
+
+    #[test]
+    fn interrupted_reason_tracks_transport_closed_and_clears_on_turn_started() {
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t1", "ep1"));
+        let mut ev = delta_event("t1", "ep1", 1, "");
+        ev.payload = HarnessEventPayload::TurnStarted { turn_id: "turn-1".into(), model: None };
+        state.apply_event(ev.clone());
+        assert_eq!(state.snapshot.thread.interrupted_reason, None);
+
+        ev.seq = 2;
+        ev.payload = HarnessEventPayload::TurnCompleted {
+            turn_id: "turn-1".into(),
+            status: "failed".into(),
+            error: Some("transport_closed".into()),
+        };
+        state.apply_event(ev.clone());
+        assert_eq!(state.snapshot.thread.interrupted_reason.as_deref(), Some("transport_closed"));
+        assert_eq!(state.snapshot.thread.active_turn_id, None);
+
+        ev.seq = 3;
+        ev.payload = HarnessEventPayload::TurnStarted { turn_id: "turn-2".into(), model: None };
+        state.apply_event(ev);
+        assert_eq!(state.snapshot.thread.interrupted_reason, None);
+        assert_eq!(state.snapshot.thread.active_turn_id.as_deref(), Some("turn-2"));
+    }
+
+    #[test]
+    fn recovery_wire_types_round_trip_and_summary_is_backwards_compatible() {
+        let legacy: HarnessThreadSummary = from_value(json!({
+            "thread_id": "t1", "provider": "codex", "title": "Legacy",
+            "status": "idle", "settings": { "provider": "codex" },
+            "epoch": "ep1", "last_seq": 0, "updated_at": "2026-12-05T00:00:00Z"
+        })).unwrap();
+        assert_eq!(legacy.interrupted_reason, None);
+        assert!(to_value(&legacy).unwrap().get("interrupted_reason").is_none());
+
+        let ctx = ThreadRecoveryContext {
+            thread_id: "t1".into(),
+            provider: Provider::Claude,
+            reason: "interrupted_by_restart".into(),
+            interrupted_at: "2026-12-05T00:00:00Z".into(),
+            last_prompt_preview: Some("Finish refactor".into()),
+            last_turn_id: Some("turn-1".into()),
+            native_resume_id: Some("native-1".into()),
+            cwd: Some("/work/demo".into()),
+            workspace: Some(ThreadRecoveryWorkspace {
+                git_branch: Some("main".into()),
+                git_revision: Some("abcdef123456".into()),
+                git_status_short: vec![" M src/lib.rs".into()],
+                git_diff_stat: Some(" src/lib.rs | 2 +-".into()),
+                dirty_files: 1,
+            }),
+            suggested_resume_prompt: "Continue".into(),
+            stale_approvals_cleared: true,
+            can_resume_native: true,
+        };
+        let wire = to_value(&ctx).unwrap();
+        assert_eq!(from_value::<ThreadRecoveryContext>(wire).unwrap(), ctx);
+
+        let req: ThreadRecoverReq = from_value(json!({"prompt": "go", "command_id": "cmd-1"})).unwrap();
+        assert_eq!(req, ThreadRecoverReq { prompt: Some("go".into()), command_id: "cmd-1".into() });
+        let reply = ThreadRecoverReply {
+            ok: true,
+            thread_id: "t1".into(),
+            turn_id: Some("turn-2".into()),
+            message: Some("started".into()),
+        };
+        assert_eq!(from_value::<ThreadRecoverReply>(to_value(&reply).unwrap()).unwrap(), reply);
     }
 
     proptest! {
