@@ -1,3 +1,8 @@
+#[path = "bots_client.rs"]
+pub mod bots_client;
+#[allow(unused_imports)]
+pub use bots_client::run_cli_bots;
+
 use crate::{PerksReport, advisor, models::*, news, perks, providers, store::Store};
 use crate::routing::{self, ExecutionPlan, RoutingQuery};
 use chrono::{DateTime, Datelike, Local, Utc, Weekday};
@@ -266,6 +271,7 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
 - `nocap cook [--bar] [--task <task>] [--model <model>] [--duration <mins>] [--fallback]` — Check task fit, model quota, and interruption risk.
 - `nocap run [--dry-run] [--task <task>] [--model <model>] [--duration <mins>] [--fallback]` — Preview or launch. Only --fallback relaxes task matching.
 - `nocap sessions [--active] [--provider <name>] [--limit <1-50>] [--json]` — Recent session metadata only.
+- `nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <txt>]] [--json] [--lang ko|en]` — Inspect Quota-Gated Bots, simulate Quota Gate admission, trigger runs, view redacted run logs, and resolve Needs You decisions.
 - `nocap status [--lang ko|en]` — Full quota breakdown for every connected account + 30-day local-TZ deadline agenda + codex-reset.com odds.
 - `nocap perks [--country CODE] [--json] [--lang ko|en]` — Show subscription benefits, claim status, and availability in the selected country.
 - `nocap refresh [--lang ko|en]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
@@ -1077,6 +1083,15 @@ fn mcp_tools() -> &'static Value {
                 json!({ "active": { "type": "boolean" }, "json": { "type": "boolean" },
                     "provider": { "type": "string", "enum": ["codex", "claude", "antigravity"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum sessions to return (default 15)." }, "lang": lang() }), &[], true),
+            tool("nocap_bots_status",
+                "Read-only status of Quota-Gated Bots, built-in templates, Quota Gate dry-run simulation, redacted run history, and pending Needs You decisions.",
+                json!({
+                    "view": { "type": "string", "enum": ["list", "templates", "needs_you", "dry_run", "runs"], "description": "Which bots surface to inspect (default 'list')." },
+                    "bot_id": { "type": "string", "description": "Bot ID or unique prefix (required for 'dry_run' and 'runs')." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum runs to return when view is 'runs' (default 15)." },
+                    "json": { "type": "boolean", "default": false },
+                    "lang": lang()
+                }), &[], true),
         ])
     })
 }
@@ -1132,6 +1147,10 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
                 "nocap_sessions" => match serde_json::from_value::<SessionsToolArgs>(args_obj()) {
                     Ok(a) => mcp_sessions(a).await,
                     Err(_) => Err("Invalid nocap_sessions arguments".into()),
+                },
+                "nocap_bots_status" => match serde_json::from_value::<bots_client::BotsStatusToolArgs>(args_obj()) {
+                    Ok(a) => bots_client::mcp_bots_status(a).await,
+                    Err(_) => Err("Invalid nocap_bots_status arguments".into()),
                 },
                 other => Err(format!("Unknown tool: {other}")),
             };
@@ -1246,9 +1265,9 @@ mod tests {
         assert_eq!(handle_mcp_request(json!({"jsonrpc":"2.0","id":2,"method":"ping"})).await.unwrap()["result"], json!({}));
         let tools = handle_mcp_request(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await.unwrap();
         let arr = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(arr.len(), 8);
+        assert_eq!(arr.len(), 9);
         let names: Vec<_> = arr.iter().filter_map(|t| t["name"].as_str()).collect();
-        for expected in ["nocap_switch", "nocap_start_5h", "nocap_api_credits", "nocap_sessions"] {
+        for expected in ["nocap_switch", "nocap_start_5h", "nocap_api_credits", "nocap_sessions", "nocap_bots_status"] {
             assert!(names.contains(&expected), "missing MCP tool {expected}");
         }
         assert!(arr.iter().all(|t| t["inputSchema"]["properties"]["lang"]["enum"] == json!(["ko", "en"])));
@@ -1264,6 +1283,9 @@ mod tests {
             ("nocap_switch", json!({"provider":"invalid"})),
             ("nocap_start_5h", json!({"unknown":true})),
             ("nocap_sessions", json!({"limit":"bad"})),
+            ("nocap_bots_status", json!({"extra":true})),
+            ("nocap_bots_status", json!({"view":"dry_run"})),
+            ("nocap_bots_status", json!({"limit":99})),
         ] {
             let r = handle_mcp_request(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})).await.unwrap();
             assert_eq!(r["result"]["isError"], true, "{name} {args}");
