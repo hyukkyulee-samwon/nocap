@@ -477,4 +477,5 @@
     <string name="error_target_protected_capacity">Target AI is at protected quota capacity. Choose another AI or adjust quota protection on your Mac.</string>
     <string name="error_target_banked_reset_required">Target AI needs a banked reset redeemed before launching. Redeem it on your Mac or choose another AI.</string>
     <string name="error_target_not_ready">Target AI has no ready account with available quota right now.</string>
+    <string name="tab_bots">Bots</string>
 </resources>

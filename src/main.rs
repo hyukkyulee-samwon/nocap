@@ -1,7 +1,9 @@
-mod advisor; mod analytics; mod api_credits; mod chat_api; mod harness;
+mod advisor; mod analytics; mod api_credits; mod bots; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
 mod oauth; mod perks; mod providers; mod recap; mod recovery; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
 mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
+
+use mcp::bots_client;
 
 use axum::{
     Json, Router, body::Bytes,
@@ -115,6 +117,7 @@ struct AppState {
     notification_history: Arc<notifier::NotificationHistoryStore>,
     updater: Arc<updater::UpdateManager>,
     harness: harness::HarnessManager,
+    bots: Arc<bots::BotManager>,
     remote: Arc<remote::RemoteGateway>,
     notification_settings_lock: Mutex<()>,
     account_locks: AccountLocks,
@@ -214,13 +217,76 @@ impl AppState {
         self.bump_auto_redeem_gen();
     }
     fn dashboard_gen(&self) -> u64 {
-        mix_gen(&[self.store.generation(), self.news_gen.load(Ordering::Acquire), self.status_gen.load(Ordering::Acquire), self.auto_redeem_gen.load(Ordering::Acquire), self.notification_history.generation()])
+        mix_gen(&[self.store.generation(), self.news_gen.load(Ordering::Acquire), self.status_gen.load(Ordering::Acquire), self.auto_redeem_gen.load(Ordering::Acquire), self.notification_history.generation(), self.bots.generation()])
     }
 }
 
-/// Updater safety gate: true while a harness turn or a `/v1/*` proxy request is in flight.
+struct AppBotHost {
+    store: Arc<Store>,
+    mobile_alerts: Arc<harness::mobile_alerts::MobileAlertBus>,
+    state: OnceLock<std::sync::Weak<AppState>>,
+}
+
+impl bots::BotHost for AppBotHost {
+    fn store_snapshot(&self) -> bots::BoxFuture<'_, Arc<PersistedStore>> {
+        Box::pin(async move { self.store.snapshot_arc().await })
+    }
+    fn news_snapshot(&self) -> bots::BoxFuture<'_, NewsSnapshot> {
+        Box::pin(async move {
+            if let Some(st) = self.state.get().and_then(std::sync::Weak::upgrade) {
+                st.news.read().await.clone()
+            } else {
+                NewsSnapshot::default()
+            }
+        })
+    }
+    fn api_credit_summaries(&self, now: DateTime<Utc>) -> bots::BoxFuture<'_, Vec<ApiCreditAccountSummary>> {
+        Box::pin(async move {
+            let snap = self.store.snapshot_arc().await;
+            api_credits::build_credit_pool(&snap, now).into_iter().map(|p| ApiCreditAccountSummary {
+                is_active_api_credit: snap.active_api_accounts.get(&p.provider).map(String::as_str) == Some(p.account_id.as_str()),
+                account_id: p.account_id, provider: p.provider, has_key: p.has_key, has_admin_key: p.has_admin_key,
+                monthly_allowance_usd: p.monthly_allowance_usd, spent_usd: p.spent_usd, remaining_usd: p.remaining_usd,
+                balance_source: p.balance_source, live_synced_at: p.live_synced_at, resets_monthly: p.resets_monthly,
+                next_expiry_iso: p.next_expiry_iso, days_until_expiry: p.days_until_expiry,
+                exhausted: p.exhausted, over_allowance: p.over_allowance, verified_models: p.verified_models,
+            }).collect()
+        })
+    }
+    fn notify_bot_event(&self, provider: Option<ProviderKind>, title: &str, body: &str, action: &str) {
+        notifier::enqueue_notification(title, body, action);
+        let bot_id = action.strip_prefix("bot_run_done:").and_then(|s| s.split(':').next()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        self.mobile_alerts.publish(
+            chat_protocol::MobileAlertCategory::SessionDone,
+            provider.map(chat_api::map_provider),
+            title,
+            body,
+            chat_protocol::MobileAlertTarget::Bots { bot_id, needs_you_id: None },
+        );
+    }
+    fn notify_needs_you(&self, item: &bots::NeedsYouItem) {
+        let title = format!("Needs You · {}", item.bot_name);
+        let body = format!("{}\n{}", item.title, item.summary);
+        let action = format!("bot_needs_you:{}", item.id);
+        notifier::enqueue_notification(&title, &body, &action);
+        self.mobile_alerts.publish(
+            chat_protocol::MobileAlertCategory::ApprovalNeeded,
+            Some(chat_api::map_provider(item.provider)),
+            &title,
+            &item.title,
+            chat_protocol::MobileAlertTarget::Bots {
+                bot_id: Some(item.bot_id.clone()),
+                needs_you_id: Some(item.id.clone()),
+            },
+        );
+    }
+}
+
+/// Updater safety gate: true while a harness turn, bot run, or `/v1/*` proxy request is in flight.
 fn has_active_work(state: &AppState) -> bool {
-    state.active_proxy_requests.load(Ordering::Relaxed) > 0 || state.harness.active_turn_count() > 0
+    state.active_proxy_requests.load(Ordering::Relaxed) > 0
+        || state.harness.active_turn_count() > 0
+        || state.bots.active_run_count() > 0
 }
 
 struct ActiveRequestGuard(Arc<AtomicUsize>);
@@ -257,10 +323,15 @@ fn main() {
             "--help" | "-h" | "help" => return println!(
                 "nocap {} — Multi-account AI quota & burn-priority advisor\n\nUSAGE:\n  \
                  nocap                       Start local server (http://127.0.0.1:4747)\n  \
-                 nocap cook [--task T] [--model M] [--duration MINS] [--fallback] [--bar] [--ko] [--refresh]\n  nocap status [--ko]\n  \
-                 nocap sessions [--active] [--provider P] [--limit N] [--json]\n  \
-                 nocap perks [--country CODE] [--json] [--lang ko|en]\n  nocap refresh [--ko]\n  \
-                 nocap run [--task T] [--model M] [--duration MINS] [--fallback] [--dry-run] [prompt]\n  nocap switch [email|label|id]   List or switch local accounts\n  \
+                 nocap cook [--task T] [--model M] [--duration MINS] [--fallback] [--bar] [--lang ko|en|--ko] [--refresh]\n  nocap status [--lang ko|en|--ko]\n  \
+                 nocap sessions [--active] [--provider P] [--limit N] [--json] [--lang ko|en]\n  \
+                 nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko|en|--ko]\n  \
+                 nocap perks [--country CODE] [--json] [--lang ko|en]\n  nocap refresh [--lang ko|en|--ko]\n  \
+                 nocap run [--task T] [--model M] [--duration MINS] [--fallback] [--dry-run] [prompt]\n  nocap switch [<provider>:][email|label|id]   List or switch local accounts\n  \
+                 nocap api [status|env]      Inspect or export API credit proxy env\n  \
+                 nocap vault [status|sync|export|search <q>] [--json]   Personal AI Vault\n  \
+                 nocap recap [--range year|30d|90d|365d|all] [--json] [--url]\n  \
+                 nocap skill                 Print in-chat CLI skill guide\n  \
                  nocap open                  Open dashboard in browser\n  nocap update [--check]      Check or install latest update\n  \
                  nocap --mcp                 Run stdio MCP server\n  nocap --version             Print version & commit",
                 updater::CURRENT_VERSION
@@ -276,6 +347,7 @@ fn main() {
             },
             "api" => return run_cli_async(mcp::run_cli_api(args.get(1).map(String::as_str).unwrap_or("status"))),
             "sessions" => return run_cli_async(mcp::run_cli_sessions(&args[1..])),
+            "bots" => return run_cli_async(bots_client::run_cli_bots(&args[1..])),
             "recap" => {
                 let (mut range_arg, mut as_json, mut url_only, mut i) = (None::<String>, false, false, 1);
                 while i < args.len() {
@@ -403,7 +475,7 @@ fn main() {
             }
             "update" => return run_cli_async(updater::run_cli_update(args.iter().any(|a| a == "--check" || a == "-c"))),
             other if other.starts_with('-') => { eprintln!("Unknown option: {other}. Run `nocap --help` for usage."); std::process::exit(2); }
-            _ => {}
+            other => { eprintln!("Unknown command: {other}. Run `nocap --help` for usage."); std::process::exit(2); }
         }
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio multi_thread runtime").block_on(run_server());
@@ -516,6 +588,18 @@ async fn run_server() {
     let notification_history = Arc::new(notifier::NotificationHistoryStore::load_at(notification_history_path));
     notifier::init_history_store(Arc::clone(&notification_history));
 
+    let bots_data_dir = store
+        .store_path()
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let bot_host = Arc::new(AppBotHost {
+        store: Arc::clone(&store),
+        mobile_alerts: harness_mgr.mobile_alerts().clone(),
+        state: OnceLock::new(),
+    });
+    let bots_mgr = Arc::new(bots::BotManager::load(bots_data_dir, bot_host.clone()));
+
     let state = Arc::new(AppState {
         store, api_credits, http: shared_http().clone(),
         news: RwLock::new(NewsSnapshot::default()), news_gen: AtomicU64::new(0),
@@ -525,7 +609,7 @@ async fn run_server() {
         notifier: Arc::new(Notifier::with_mobile_alerts(harness_mgr.mobile_alerts().clone())),
         notification_history,
         updater: Arc::new(updater::UpdateManager::new()),
-        harness: harness_mgr, remote: remote_gw,
+        harness: harness_mgr, bots: Arc::clone(&bots_mgr), remote: remote_gw,
         notification_settings_lock: Mutex::default(), account_locks: AccountLocks::default(),
         sync_inflight: Arc::new(InflightSyncs::default()),
         codex_switch_lock: Mutex::new(()), claude_switch_lock: Arc::new(Mutex::new(())),
@@ -537,12 +621,14 @@ async fn run_server() {
         telegram_pairing: Mutex::new(false), telegram_pairing_nonce: RwLock::new(None),
         web_dist: web_dist.clone(), read_cache: ReadCache::default(),
     });
+    let _ = bot_host.state.set(Arc::downgrade(&state));
     {
         let st = Arc::clone(&state);
         state.updater.set_busy_check(Arc::new(move || has_active_work(&st)));
     }
 
     let remote_supervisor = chat_api::spawn_remote_supervisor(&state);
+    let bots_scheduler = bots::spawn_scheduler(Arc::clone(&state.bots));
     spawn_background_tasks(&state);
 
     let cors = CorsLayer::new()
@@ -556,7 +642,7 @@ async fn run_server() {
         .route("/recap", get(get_recap_viewer))
         .route("/recap/", get(get_recap_viewer))
         .route("/recap/art/{name}", get(get_recap_art))
-        .nest("/api", build_api_router())
+        .nest("/api", build_api_router(Arc::clone(&state.bots)))
         .nest("/v1", build_v1_router(Arc::clone(&state)))
         .nest("/v1beta", build_v1beta_router(Arc::clone(&state)))
         .layer(cors)
@@ -586,6 +672,9 @@ async fn run_server() {
             #[cfg(not(unix))]
             { let _ = tokio::signal::ctrl_c().await; }
             if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
+            shutdown_state.bots.shutdown();
+            bots_scheduler.abort();
+            let _ = bots_scheduler.await;
             shutdown_state.harness.shutdown().await;
             shutdown_state.remote.shutdown_for_process_exit().await;
             shutdown_state.harness.shutdown().await;
@@ -816,8 +905,9 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
     });
 }
 
-fn build_api_router() -> Router<Arc<AppState>> {
+fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
     Router::new()
+        .nest_service("/bots", bots::api::router(bots_mgr))
         .route("/perks", get(get_perks))
         .route("/settings/region", patch(patch_region))
         .route("/accounts/{id}/perks/{perk_id}/claim", post(claim_perk))
@@ -984,6 +1074,9 @@ async fn wait_for_parent_exit() {
 }
 
 fn telegram_notice_enabled(action: &str, title: &str, sessions: bool, alerts: bool) -> bool {
+    if action == "open_bots" || action.starts_with("bot_needs_you:") || action.starts_with("bot_run_done:") {
+        return sessions || alerts;
+    }
     if matches!(action, "open_sessions" | "open_session_chat") || harness::is_completion_notice(title) { sessions } else { alerts }
 }
 
@@ -1501,6 +1594,8 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardOut {
     let (redeem_states, now) = (state.auto_redeem_state.lock().await, Utc::now());
     dash.keep_awake_for_banked_redeem = should_keep_awake_for_banked_redeem(&persisted, &redeem_states, now);
     dash.unread_notifications_count = state.notification_history.unread_count();
+    dash.bots_active_runs = Some(state.bots.active_run_count());
+    dash.bots_pending_needs_you = Some(state.bots.pending_needs_you_count_sync());
     let last = state.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let auto_redeem_status = auto_redeem_status_summary(&persisted, &redeem_states, last, dash.keep_awake_for_banked_redeem, lang, now);
     DashboardOut { dash, auto_redeem_status }
@@ -3467,6 +3562,9 @@ fn parse_switch_account_action(action: &str) -> Option<(Option<ProviderKind>, &s
 
 async fn telegram_notification_keyboard(state: &AppState, action: &str, allow_remote: bool) -> Option<serde_json::Value> {
     if !allow_remote { return None; }
+    if let Some(kb) = bots_client::telegram_needs_you_notification_keyboard(&state.http, action, allow_remote).await {
+        return Some(kb);
+    }
     let (prov_opt, target_id) = parse_switch_account_action(action)?;
     let target = state.store.account_by_id(target_id).await?;
     if !target.enabled || target.credentials.is_none() || prov_opt.is_some_and(|p| target.provider != p) {
@@ -3757,6 +3855,10 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         let Some(chat_id) = cb.pointer("/message/chat/id").and_then(serde_json::Value::as_i64) else { return };
         if cfg.chat_id != Some(chat_id) || !cfg.allow_remote_commands { return; }
         telegram::answer_callback_query(&state.http, token, cb_id, "실행 중...").await;
+        if let Some((html, kb)) = bots_client::try_handle_telegram_bot_callback(&state.http, &cfg, chat_id, data).await {
+            tg_send(state, token, chat_id, &html, kb).await;
+            return;
+        }
         if let Some((target_key, prefix_only)) = data.strip_prefix("cb:sw:").or_else(|| data.strip_prefix("cb:switch:")).map(|k| (k, false)).or_else(|| data.strip_prefix("cb:swp:").map(|k| (k, true))) {
             let snap = state.store.snapshot_arc().await;
             let result = match resolve_telegram_switch(&snap.accounts, target_key, prefix_only) {
@@ -3856,6 +3958,11 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
     let mut words = text.split_whitespace();
     let cmd = words.next().unwrap_or("").split('@').next().unwrap_or("");
     let kb = Some(telegram::quick_actions_keyboard());
+    let tg_cfg = state.store.telegram_settings().await;
+    if let Some((html, reply_kb)) = bots_client::try_handle_telegram_bot_command(&state.http, &tg_cfg, chat_id, text).await {
+        tg_send(state, token, chat_id, &html, reply_kb.or(kb)).await;
+        return;
+    }
     match cmd {
         "/perks" => {
             let report = match optional_country(words.next()) {
@@ -3950,6 +4057,8 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
                 /perks [CODE] — 구독별 Usage 외 혜택 및 국가별 지원 조회\n/credits — 💳 API 크레딧 잔액 현황\n\
                 /redeem — 🎟️ 만료 예정 리셋권 조회 및 즉시 발동\n/start5h — ⏱️ 유휴 5시간 타이머 시동 (5h 한도 계정)\n\
                 /switch — ⚡ Codex · Claude · Antigravity 계정 원격 전환\n/sessions — 💻 실행 중/최근 코딩 세션\n\
+                /bots — 🤖 쿼터 게이트 봇 목록 및 원격 실행\n/bot_run <id> — ▶️ 특정 쿼터 봇 즉시 실행\n\
+                /needs_you — 📬 내 결정 대기함 (Needs You)\n\
                 /refresh — 🔄 전체 쿼터·리셋 뉴스 강제 새로고침";
             let _ = telegram::send_message(&state.http, token, chat_id, help, kb).await;
         }

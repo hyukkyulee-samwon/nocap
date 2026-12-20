@@ -1198,6 +1198,8 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
             .filter(|p| p.protected_pct > 0.0 && p.protected_until.map_or(true, |u| u > now))
             .cloned()
             .collect(),
+        bots_active_runs: None,
+        bots_pending_needs_you: None,
     }
 }
 

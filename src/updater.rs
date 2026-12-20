@@ -197,9 +197,12 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 }
 
 fn select_checksums_asset_url(assets: &[Value]) -> Option<String> {
+    let per_asset_sha = format!("{}.sha256", default_macos_asset_name());
     assets.iter().find_map(|a| {
         let name = a.get("name").and_then(Value::as_str)?;
-        (name.eq_ignore_ascii_case("SHA256SUMS") || name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        (name.eq_ignore_ascii_case("SHA256SUMS")
+            || name.eq_ignore_ascii_case("SHA256SUMS.txt")
+            || name.eq_ignore_ascii_case(&per_asset_sha))
             .then(|| a.get("browser_download_url").and_then(Value::as_str).map(str::to_owned))
             .flatten()
     })

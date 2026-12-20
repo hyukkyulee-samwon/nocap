@@ -185,7 +185,7 @@ class MobileAlertNotifier(context: Context) {
                     putExtra(MainActivity.EXTRA_THREAD_ID, alert.target.threadId)
                     putExtra(MainActivity.EXTRA_APPROVAL_ID, alert.target.approvalId)
                 }
-                "quotas", "inbox" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                "quotas", "inbox", "bots" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
             }
         }
         return PendingIntent.getActivity(context, 0, intent, PENDING_FLAGS)

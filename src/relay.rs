@@ -779,6 +779,7 @@ while read -r _; do :; done
             remote_shared: false,
             api_credit_route: None,
             parent_thread_id: None,
+            interrupted_reason: None,
         };
         let message = |id: usize, role, text: String| ChatItem {
             id: id.to_string(),

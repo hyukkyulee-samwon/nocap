@@ -386,10 +386,6 @@ async fn execute_bot_run_with_timeout(
 
     let (mut outcome, exit_code, mut transient_failure) = match wait_res {
         WaitResult::Exited(Ok(status)) => {
-            #[cfg(unix)]
-            if let Some(guard) = pgid_guard.as_mut() {
-                guard.disarm();
-            }
             let code = status.code();
             if status.success() {
                 (BotRunOutcome::Success, code, false)
@@ -404,6 +400,8 @@ async fn execute_bot_run_with_timeout(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             let _ = stdout_task.await;
             let _ = stderr_task.await;
             if let Some(wt) = worktree_ctx {
@@ -438,17 +436,27 @@ async fn execute_bot_run_with_timeout(
         }
     };
 
-    // Wait briefly for pipe readers to drain after the process group has terminated.
-    let stdout_bytes = tokio::time::timeout(Duration::from_secs(2), stdout_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let stderr_bytes = tokio::time::timeout(Duration::from_secs(2), stderr_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    // Wait briefly for pipe readers to drain, aborting any hung reader and cleaning up lingering PGID descendants.
+    let mut stdout_task = stdout_task;
+    let mut stderr_task = stderr_task;
+    let stdout_bytes = match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stdout_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr_bytes = match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stderr_task.abort();
+            Vec::new()
+        }
+    };
+    #[cfg(unix)]
+    if let Some(guard) = pgid_guard.as_mut() {
+        guard.kill_now();
+    }
 
     let combined_raw = combine_output(
         &stdout_bytes,
@@ -747,6 +755,7 @@ impl ProcessGroupGuard {
         }
     }
 
+    #[allow(dead_code)]
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -1005,18 +1014,42 @@ fn git_bin() -> &'static str {
     }
 }
 
+const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
+    ":(top,exclude,glob)**/.env*",
+    ":(top,exclude,glob)**/*.pem",
+    ":(top,exclude,glob)**/*.key",
+    ":(top,exclude,glob)**/*.p12",
+    ":(top,exclude,glob)**/*.pfx",
+    ":(top,exclude,glob)**/id_rsa",
+    ":(top,exclude,glob)**/id_ed25519",
+    ":(top,exclude,glob)**/store.json",
+    ":(top,exclude,glob)**/bots.json",
+    ":(top,exclude,glob)**/bot_runs.json",
+    ":(top,exclude,glob)**/.codex/**",
+    ":(top,exclude,glob)**/.claude/**",
+    ":(top,exclude,glob)**/.gemini/**",
+    ":(top,exclude,glob)**/.ssh/**",
+    ":(top,exclude,glob)**/.aws/**",
+];
+
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = std::process::Command::new(git_bin());
-    #[cfg(test)]
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.args([
+        "--no-pager",
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
         "safe.bareRepository=explicit",
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.smudge=cat",
+        "-c",
+        "filter.lfs.required=false",
     ])
     .arg("-C")
     .arg(dir)
@@ -1083,6 +1116,16 @@ fn git_rev_parse_head(dir: &Path) -> Option<String> {
 }
 
 fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges {
+    // Worktree `.git` must remain a regular gitfile pointing at the parent repository's worktrees dir;
+    // refuse to execute host `git` if an untrusted tool replaced `.git` with a standalone directory or symlink.
+    if !std::fs::symlink_metadata(wt_root.join(".git")).is_ok_and(|m| m.file_type().is_file()) {
+        return WorktreeChanges {
+            ahead_commits: 0,
+            dirty_files: 1,
+            diff_text: "[worktree .git metadata modified; diff preview omitted for safety]".to_owned(),
+        };
+    }
+
     let status_out =
         run_git_sync(wt_root, &["status", "--porcelain", "--untracked-files=all"])
             .unwrap_or_default();
@@ -1109,15 +1152,35 @@ fn inspect_worktree_changes(wt_root: &Path, base_head: &str) -> WorktreeChanges 
 
     let mut sections = Vec::new();
     if ahead_commits > 0 {
-        if let Some(commit_diff) =
-            run_git_sync(wt_root, &["diff", &format!("{base_head}..HEAD")])
+        let range = format!("{base_head}..HEAD");
+        let mut diff_args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            range.as_str(),
+            "--",
+        ];
+        diff_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+        if let Some(commit_diff) = run_git_sync(wt_root, &diff_args)
             && !commit_diff.trim().is_empty()
         {
             sections.push(commit_diff);
         }
     }
     if dirty_files > 0 {
-        if let Some(wt_diff) = run_git_sync(wt_root, &["diff", "HEAD"])
+        let mut wt_args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "HEAD",
+            "--",
+        ];
+        wt_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+        if let Some(wt_diff) = run_git_sync(wt_root, &wt_args)
             && !wt_diff.trim().is_empty()
         {
             sections.push(wt_diff);

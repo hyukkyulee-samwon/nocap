@@ -19,10 +19,12 @@ enum class MobileAlertCategory {
 
 @Serializable
 data class MobileAlertTarget(
-    val kind: String, // "thread" | "inbox" | "quotas"
+    val kind: String, // "thread" | "inbox" | "quotas" | "bots"
     @SerialName("thread_id") val threadId: String? = null,
     @SerialName("thread_epoch") val threadEpoch: String? = null,
     @SerialName("approval_id") val approvalId: String? = null,
+    @SerialName("bot_id") val botId: String? = null,
+    @SerialName("needs_you_id") val needsYouId: String? = null,
 )
 
 @Serializable

@@ -1,6 +1,7 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
 import { api, type RelayPreviewRequest } from './api';
+import type { BotsNavigation } from './components/bots/botsTypes';
 import { CloseButton, isModalOpen, modalBody, modalHeader, ModalShell, useEscape } from './components/modalShared';
 import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
@@ -24,6 +25,7 @@ const RelayHandoffModal = lazy(() => import('./components/studio/RelayHandoffMod
 const RemotePairingModal = lazy(() => import('./components/studio/RemotePairingModal'));
 const SessionsView = lazy(() => import('./components/SessionsView'));
 const ApiStudioView = lazy(() => import('./components/ApiStudioView'));
+const BotsView = lazy(() => import('./components/bots/BotsView'));
 const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
 const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
 const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
@@ -70,7 +72,8 @@ declare global {
     __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
     __nocapOpenNotifications?: () => void;
     __nocapOnLiveNotifications?: (items: LiveNotification[]) => void;
-    __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api') => void;
+    __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api' | 'bots') => void;
+    __nocapOpenBots?: (tab?: 'bots' | 'needs_you', id?: string) => void;
     __nocapOpenThread?: (threadId: string) => void; __nocapSwitchAccount?: (accountId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncPayload) => void;
     __nocapOnClaudeBillingSynced?: (payload: BillingSyncPayload) => void;
@@ -94,7 +97,7 @@ const DASH_KEYS = [
   'summary', 'protected_capacity', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
   'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
-const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count'] as const;
+const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count', 'bots_active_runs', 'bots_pending_needs_you'] as const;
 
 /** Preserves unchanged panel & per-account references so unchanged memo'd cards skip re-rendering. */
 function reconcileDashboard(prev: DashboardResponse | null, next: DashboardResponse): DashboardResponse {
@@ -308,7 +311,7 @@ function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
     previousCount.current = unread;
     if (previous == null || unread <= previous) return;
     let cancelled = false;
-    void api.getNotificationHistory('quota', 3).then(({ items }) => {
+    void api.getNotificationHistory('all', 3).then(({ items }) => {
       if (cancelled) return;
       const latest = items.find(item => !item.read);
       if (!latest) return;
@@ -365,7 +368,9 @@ export default function App() {
   const [recapOpen, setRecapOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
-  const [view, setView] = useStoredState<'quotas' | 'sessions' | 'api'>('nocap-view', s => (s === 'sessions' || s === 'api' ? s : 'quotas'), idStr);
+  const [view, setView] = useStoredState<'quotas' | 'sessions' | 'api' | 'bots'>('nocap-view', s => (s === 'sessions' || s === 'api' || s === 'bots' ? s : 'quotas'), idStr);
+  const [botsNav, setBotsNav] = useState<BotsNavigation | null>(null);
+  const [botsCounts, setBotsCounts] = useState<{ activeRuns: number; pendingNeedsYou: number } | null>(null);
   const [apiStudioVisited, setApiStudioVisited] = useState(() => localStorage.getItem('nocap-view') === 'api');
   useEffect(() => { if (view === 'api') setApiStudioVisited(true); }, [view]);
 
@@ -675,6 +680,14 @@ export default function App() {
       setNotifHistoryOpen(true);
     };
     window.__nocapOpenView = v => { setCmdkOpen(false); setView(v); };
+    window.__nocapOpenBots = (tab = 'bots', id) => {
+      refs.current.nativeNav = true;
+      setCmdkOpen(false);
+      setSetupOpen(o => (o === null ? null : false));
+      setAddOpen(false); setEditing(null); setConfirmDialog(null); setNotifHistoryOpen(false); setPairingOpen(false); setVaultOpen(false); setRecapOpen(false);
+      setBotsNav({ tab: tab === 'needs_you' ? 'needs_you' : 'bots', targetId: id ?? null, seq: ++refs.current.handoffSeq });
+      setView('bots');
+    };
     window.__nocapNewChat = () => navigate({ kind: 'new' });
     window.__nocapOpenPairing = () => navigate({ kind: 'pairing' });
     window.__nocapOpenThread = id => { if (id) navigate({ kind: 'thread', threadId: id }); };
@@ -699,7 +712,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenThread;
+      delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenBots; delete window.__nocapOpenThread;
       delete window.__nocapSwitchAccount; delete window.__nocapNewChat; delete window.__nocapOpenPairing; delete window.__nocapOnGoogleBillingSynced;
       delete window.__nocapOnClaudeBillingSynced; delete window.__nocapOnApiCreditBalanceSynced;
       window.removeEventListener('keydown', onKeyDown);
@@ -1175,6 +1188,25 @@ export default function App() {
       }).catch(() => setView('sessions'));
       return;
     }
+    if (item.action.startsWith('bot_needs_you:')) {
+      const rest = item.action.slice('bot_needs_you:'.length).trim();
+      const targetId = (rest.includes(':') ? rest.split(':').pop() : rest)?.trim() || null;
+      setBotsNav({ tab: 'needs_you', targetId, seq: ++refs.current.handoffSeq });
+      setView('bots');
+      return;
+    }
+    if (item.action.startsWith('bot_run_done:')) {
+      const rest = item.action.slice('bot_run_done:'.length).trim();
+      const targetId = (rest.includes(':') ? rest.split(':')[0] : rest)?.trim() || null;
+      setBotsNav({ tab: 'bots', targetId, seq: ++refs.current.handoffSeq });
+      setView('bots');
+      return;
+    }
+    if (item.action === 'open_bots' || item.action === 'bot_needs_you' || item.action === 'bot_run_done') {
+      setBotsNav({ tab: item.action === 'bot_needs_you' ? 'needs_you' : 'bots', targetId: null, seq: ++refs.current.handoffSeq });
+      setView('bots');
+      return;
+    }
     if (item.action === 'open_sessions') { setView('sessions'); return; }
     if (item.action === 'open_update') { openSettings('general', true); return; }
     if (view !== 'quotas') setView('quotas');
@@ -1235,6 +1267,15 @@ export default function App() {
     return null;
   }, [data?.accounts]);
 
+  const botsNeedsYou = botsCounts?.pendingNeedsYou ?? data?.bots_pending_needs_you ?? 0;
+  const botsRunning = botsCounts?.activeRuns ?? data?.bots_active_runs ?? 0;
+  const botsNavBadge = useMemo(() => (
+    botsNeedsYou > 0 ? { kind: 'signal' as const, text: String(botsNeedsYou) }
+      : botsRunning > 0 ? { kind: 'text' as const, text: String(botsRunning) }
+        : null
+  ), [botsNeedsYou, botsRunning]);
+  const onBotsNavigated = useCallback((req: BotsNavigation) => setBotsNav(cur => (cur === req ? null : cur)), []);
+
   const activeIncidents = useMemo(
     () => (data?.service_status ?? EMPTY_STATUS).filter(s => s.indicator !== 'none' && s.indicator !== 'unknown'),
     [data?.service_status],
@@ -1253,6 +1294,7 @@ export default function App() {
       { id: 'v-quotas', group: t('뷰 전환', 'Views'), label: `01 · ${t('쿼터 대시보드', 'Quotas Dashboard')}`, detail: `${counts.all} ${t('계정', 'accounts')}`, icon: <Gauge className="h-3.5 w-3.5" />, onRun: () => setView('quotas') },
       { id: 'v-sessions', group: t('뷰 전환', 'Views'), label: `02 · ${t('통합 세션', 'Unified Sessions')}`, detail: t('Codex · Claude · Antigravity 채팅', 'Codex · Claude · Antigravity chats'), icon: <Terminal className="h-3.5 w-3.5" />, onRun: () => setView('sessions') },
       { id: 'v-api', group: t('뷰 전환', 'Views'), label: `03 · ${t('API 스튜디오', 'API Studio')}`, detail: apiNavBadge ? apiNavBadge.text : undefined, icon: <KeyRound className="h-3.5 w-3.5" />, onRun: () => setView('api') },
+      { id: 'v-bots', group: t('뷰 전환', 'Views'), label: `04 · ${t('쿼터 게이트 봇', 'Quota-Gated Bots')}`, detail: botsNavBadge ? botsNavBadge.text : undefined, icon: <Bot className="h-3.5 w-3.5" />, onRun: () => setView('bots') },
     ];
     const topAcc = topRecId ? data?.accounts.find(a => a.id === topRecId) : undefined;
     if (topAcc && !topAcc.is_active_local && topAcc.has_credentials) {
@@ -1281,7 +1323,7 @@ export default function App() {
       { id: 'act-lang', group: t('환경 설정', 'Preferences'), label: lang === 'ko' ? 'Switch Language → English' : '언어 전환 → 한국어', onRun: () => setLang(l => (l === 'ko' ? 'en' : 'ko')) },
     );
     return items;
-  }, [lang, counts.all, apiNavBadge, topRecId, data?.accounts, privacy, privacyMask, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
+  }, [lang, counts.all, apiNavBadge, botsNavBadge, topRecId, data?.accounts, privacy, privacyMask, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
 
   // The projection already contains aliases. Avoid hashing them again in legacy cards.
   const maskDashboardLabels = privacyMask && !presentationMode;
@@ -1317,11 +1359,12 @@ export default function App() {
               <LogoMark size={22} className="shrink-0 rounded-[5px]" />
               <span className="font-mono-num text-[13.5px] font-bold tracking-[0.06em] uppercase">nocap</span>
             </div>
-            <nav className="te-well flex items-center gap-0.5 p-0.5 text-xs" aria-label={t('주요 뷰', 'Primary views')}>
+            <nav className="te-well flex max-w-full items-center gap-0.5 overflow-x-auto p-0.5 text-xs" aria-label={t('주요 뷰', 'Primary views')}>
               {([
                 ['quotas', '01', t('쿼터', 'Quotas'), counts.all > 0 ? { kind: 'text' as const, text: String(counts.all) } : null],
                 ['sessions', '02', t('통합 세션', 'Sessions'), null],
                 ['api', '03', t('API 스튜디오', 'API Studio'), apiNavBadge],
+                ['bots', '04', t('봇', 'Bots'), botsNavBadge],
               ] as const).map(([id, code, label, badge]) => {
                 const active = view === id;
                 return (
@@ -1330,16 +1373,18 @@ export default function App() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => setView(id)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-xs font-semibold ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[5px] px-2 py-1 text-xs font-semibold sm:px-2.5 ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
                   >
                     <span className="hidden font-mono-num text-[10px] opacity-65 sm:inline">{code}</span>
                     <span>{label}</span>
                     {badge && (
                       <span
                         className="inline-flex items-center gap-0.5 rounded-[3px] px-1 py-0.2 font-mono-num text-[10px]"
-                        style={active
-                          ? { backgroundColor: 'rgba(128,128,128,0.22)', color: 'var(--btn-primary-ink)' }
-                          : { backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
+                        style={badge.kind === 'signal'
+                          ? { backgroundColor: 'var(--signal)', color: 'var(--signal-ink)' }
+                          : active
+                            ? { backgroundColor: 'rgba(128,128,128,0.22)', color: 'var(--btn-primary-ink)' }
+                            : { backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
                       >
                         {badge.kind === 'key' && (
                           <>
@@ -1573,6 +1618,22 @@ export default function App() {
             onOpenPairing={() => setPairingOpen(true)} onToast={showToast}
           />
         </LazySlot>
+      ) : view === 'bots' ? (
+        <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
+          <LazySlot lang={lang} fallback={loadFallback}>
+            <BotsView
+              lang={lang}
+              privacy={privacy}
+              presentationMode={presentationMode}
+              accounts={displayData?.accounts ?? EMPTY_ACCOUNTS}
+              protectedCapacity={protectedCapacity}
+              navigation={botsNav}
+              onNavigated={onBotsNavigated}
+              onCountsChange={setBotsCounts}
+              onToast={showToast}
+            />
+          </LazySlot>
+        </main>
       ) : view === 'quotas' ? (
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (

@@ -9,7 +9,9 @@ import type {
 } from './components/bots/botsTypes';
 
 /** Curried bilingual picker for Bots UI: `const t = botsTr(lang); t('한국어', 'English')`. */
-export const botsTr = (lang: Lang) => <T,>(ko: T, en: T): T => (lang === 'ko' ? ko : en);
+const TR_KO = <T,>(ko: T, _en: T): T => ko;
+const TR_EN = <T,>(_ko: T, en: T): T => en;
+export const botsTr = (lang: Lang) => (lang === 'ko' ? TR_KO : TR_EN);
 
 const PAIRS = {
   deckTag: ['FIELD INSTRUMENT // QUOTA-GATED BOTS', 'FIELD INSTRUMENT // QUOTA-GATED BOTS'],

@@ -10,6 +10,7 @@ use axum::{
 };
 use chat_protocol::*;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
@@ -776,6 +777,125 @@ impl RemoteBridge for AppRemoteBridge {
     fn dismiss_thread_recovery(&self, dev: AuthenticatedDevice, thread_id: String) -> Bf<'_, Result<HarnessThreadSummary, String>> {
         Box::pin(async move { crate::recovery::dismiss_recovery(&self.acting_for(&dev), &thread_id) })
     }
+    fn remote_bots(&self) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let list = state.bots.list_bots().await;
+            let ny = state.bots.list_needs_you(false).await;
+            Ok(json!({
+                "bots": list.bots.into_iter().map(sanitize_remote_bot_view).collect::<Vec<_>>(),
+                "needs_you": ny.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
+                "active_run_count": list.active_run_count,
+                "pending_needs_you_count": list.pending_needs_you_count,
+                "generated_at": chrono::Utc::now().to_rfc3339(),
+            }))
+        })
+    }
+    fn remote_bot_runs(&self, bot_id: String, limit: Option<i64>) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
+            let clamped = crate::bots::api::clamp_runs_limit(limit);
+            let resp = state.bots.list_runs(&id, clamped).await.map_err(map_remote_bot_err)?;
+            Ok(json!({
+                "bot_id": resp.bot_id,
+                "runs": resp.runs.into_iter().map(sanitize_remote_bot_run).collect::<Vec<_>>(),
+            }))
+        })
+    }
+    fn remote_bot_dry_run(&self, bot_id: String) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
+            let report = state.bots.dry_run(&id).await.map_err(map_remote_bot_err)?;
+            Ok(sanitize_remote_dry_run_value(
+                serde_json::to_value(report).map_err(|_| remote_bots_unavailable())?,
+            ))
+        })
+    }
+    fn remote_bot_needs_you(&self, status: Option<String>) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let include_resolved = crate::bots::api::parse_needs_you_include_resolved(status.as_deref())
+                .map_err(map_remote_bot_err)?;
+            let resp = state.bots.list_needs_you(include_resolved).await;
+            Ok(json!({
+                "items": resp.items.into_iter().map(sanitize_remote_needs_you_item).collect::<Vec<_>>(),
+                "pending_count": resp.pending_count,
+            }))
+        })
+    }
+    fn remote_bot_run(&self, dev: AuthenticatedDevice, bot_id: String) -> Bf<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_write {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+            }
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
+            let outcome = state
+                .bots
+                .dispatch_run(&id, crate::bots::BotRunTrigger::Manual, false, false)
+                .await
+                .map_err(map_remote_bot_err)?;
+            let (status, mut payload) = crate::bots::api::map_dispatch_outcome(outcome);
+            payload = sanitize_remote_dry_run_value(payload);
+            if let Ok(bot) = state.bots.get_bot(&id).await
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("bot".into(), sanitize_remote_bot_view(bot));
+            }
+            Ok((status, payload))
+        })
+    }
+    fn remote_bot_toggle(&self, dev: AuthenticatedDevice, bot_id: String, enabled: bool) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_write {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "write access required"})));
+            }
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let id = crate::bots::api::validate_resource_id(&bot_id, "bot id").map_err(map_remote_bot_err)?;
+            let bot = state
+                .bots
+                .update_bot(&id, crate::bots::UpdateBotRequest { enabled: Some(enabled), ..Default::default() })
+                .await
+                .map_err(map_remote_bot_err)?;
+            let confirmed = bot.spec.enabled;
+            Ok(json!({
+                "ok": true,
+                "enabled": confirmed,
+                "bot": sanitize_remote_bot_view(bot),
+            }))
+        })
+    }
+    fn remote_bot_respond_needs_you(
+        &self,
+        dev: AuthenticatedDevice,
+        item_id: String,
+        action_id: String,
+        note: Option<String>,
+    ) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            if !dev.allow_approvals {
+                return Err((StatusCode::FORBIDDEN, json!({"error": "approval access required"})));
+            }
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let clean_item_id = crate::bots::api::validate_resource_id(&item_id, "item_id").map_err(map_remote_bot_err)?;
+            let reply = state
+                .bots
+                .respond_needs_you(&clean_item_id, crate::bots::RespondNeedsYouRequest { action_id, note })
+                .await
+                .map_err(map_remote_bot_err)?;
+            let safe_msg = reply
+                .message
+                .as_deref()
+                .map(|m| crate::bots::api::sanitize_error_message(m, "completed"));
+            Ok(json!({
+                "ok": reply.ok,
+                "item": sanitize_remote_needs_you_item(reply.item),
+                "message": safe_msg,
+            }))
+        })
+    }
     fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("gateway stopped")?;
@@ -796,6 +916,98 @@ impl RemoteBridge for AppRemoteBridge {
                 Some(native_session_watcher()), shutdown).await;
         })
     }
+}
+
+fn remote_bots_unavailable() -> (StatusCode, Value) {
+    (StatusCode::SERVICE_UNAVAILABLE, json!({ "ok": false, "code": "unavailable", "error": "gateway unavailable" }))
+}
+
+fn map_remote_bot_err(err: crate::bots::BotError) -> (StatusCode, Value) {
+    let (status, body) = crate::bots::api::map_bot_error(&err);
+    (status, serde_json::to_value(body).unwrap_or_else(|_| json!({ "ok": false, "error": "bot request failed" })))
+}
+
+fn project_remote_folder_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if last.is_empty()
+        || matches!(last, "." | ".." | "~")
+        || (last.len() == 2 && last.as_bytes()[1] == b':' && last.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return None;
+    }
+    Some(last.to_owned())
+}
+
+fn sanitize_remote_bot_view(mut view: crate::bots::BotView) -> Value {
+    let folder = project_remote_folder_basename(&view.spec.cwd).unwrap_or_default();
+    view.spec.cwd = folder.clone();
+    // Never ship raw unredacted prompt text to remote devices; mobile UI only displays summary metadata.
+    view.spec.prompt.clear();
+    if let Some(desc) = view.spec.description.take() {
+        let (redacted, _) = crate::vault::redact_secrets_in_text(&desc);
+        view.spec.description = Some(harness::mobile_alerts::public_text(&redacted));
+    }
+    view.spec.name = harness::mobile_alerts::public_text(&view.spec.name);
+    let mut val = serde_json::to_value(view).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("project".into(), json!(folder));
+    }
+    val
+}
+
+fn sanitize_remote_bot_run(mut rec: crate::bots::BotRunRecord) -> Value {
+    let wt_folder = rec.worktree_path.take().and_then(|p| project_remote_folder_basename(&p));
+    rec.bot_name = harness::mobile_alerts::public_text(&rec.bot_name);
+    rec.account_label = rec.account_label.map(|l| harness::mobile_alerts::public_text(&l));
+    rec.summary = harness::mobile_alerts::public_text(&rec.summary);
+    let mut val = serde_json::to_value(rec).unwrap_or_else(|_| json!({}));
+    if let (Some(obj), Some(folder)) = (val.as_object_mut(), wt_folder) {
+        obj.insert("worktree_folder".into(), json!(folder));
+    }
+    val
+}
+
+fn sanitize_remote_needs_you_item(mut item: crate::bots::NeedsYouItem) -> Value {
+    let wt_folder = item.worktree_path.take().and_then(|p| project_remote_folder_basename(&p));
+    item.bot_name = harness::mobile_alerts::public_text(&item.bot_name);
+    item.title = harness::mobile_alerts::public_text(&item.title);
+    item.summary = harness::mobile_alerts::public_text(&item.summary);
+    let mut val = serde_json::to_value(item).unwrap_or_else(|_| json!({}));
+    if let (Some(obj), Some(folder)) = (val.as_object_mut(), wt_folder) {
+        obj.insert("worktree_folder".into(), json!(folder));
+    }
+    val
+}
+
+fn sanitize_remote_dry_run_value(mut val: Value) -> Value {
+    let sanitize_gate = |gate: &mut serde_json::Map<String, Value>| {
+        if let Some(lbl) = gate.get("selected_account_label").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
+            gate.insert("selected_account_label".into(), json!(lbl));
+        }
+        if let Some(cands) = gate.get_mut("candidates").and_then(Value::as_array_mut) {
+            for cand in cands {
+                if let Some(obj) = cand.as_object_mut() {
+                    if let Some(lbl) = obj.get("label").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
+                        obj.insert("label".into(), json!(lbl));
+                    }
+                    if let Some(det) = obj.get("detail").and_then(Value::as_str).map(harness::mobile_alerts::public_text) {
+                        obj.insert("detail".into(), json!(det));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(obj) = val.as_object_mut() {
+        sanitize_gate(obj);
+        if let Some(gate_obj) = obj.get_mut("gate").and_then(Value::as_object_mut) {
+            sanitize_gate(gate_obj);
+        }
+    }
+    val
 }
 
 pub async fn ws_chat(State(state): App, headers: HeaderMap, ws: WebSocketUpgrade) -> impl IntoResponse {

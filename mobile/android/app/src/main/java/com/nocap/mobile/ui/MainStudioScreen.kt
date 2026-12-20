@@ -95,6 +95,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.bots.*
 import java.time.OffsetDateTime
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -284,6 +285,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val inboxList = rememberLazyListState()
     val projectList = rememberLazyListState()
     val quotasList = rememberLazyListState()
+    val botsList = rememberLazyListState()
+    val botsController = rememberBotsController(studio, state, session)
     LaunchedEffect(studio.requestedHomeTabVersion) {
         if (studio.requestedHomeTabVersion > 0) {
             home.tab = studio.requestedHomeTab
@@ -369,7 +372,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
     AnimatedContent(detail, transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) }, label = "screen") { open ->
         if (!open) {
-            HomeScreen(state, session, studio, home, inboxList, projectList, quotasList, allowWrite = effectiveAllowWrite, canWrite = canWrite,
+            HomeScreen(state, session, studio, home, inboxList, projectList, quotasList, botsList, botsController,
+                allowWrite = effectiveAllowWrite, canWrite = canWrite,
                 problem = problem, onConnection = { preferences = true },
                 onNewChat = { cwd ->
                     newChatProvider = null
@@ -884,10 +888,12 @@ private fun SessionSwitcher(
 @Composable
 private fun HomeScreen(
     state: MobileUiState, session: SessionUi, studio: NocapViewModel, home: HomeState, inboxList: LazyListState,
-    projectList: LazyListState, quotasList: LazyListState, allowWrite: Boolean, canWrite: Boolean, problem: String?, onConnection: () -> Unit,
+    projectList: LazyListState, quotasList: LazyListState, botsList: LazyListState, botsController: BotsController,
+    allowWrite: Boolean, canWrite: Boolean, problem: String?, onConnection: () -> Unit,
     onNewChat: (String?) -> Unit, onApprove: (String) -> Unit,
 ) {
     val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    val botsUi by botsController.ui.collectAsStateWithLifecycle()
     val searchUi by studio.sessionSearchUi.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val dark = isSystemInDarkTheme()
@@ -903,7 +909,7 @@ private fun HomeScreen(
     val threads = remember(state.threads) { state.threads.distinctBy { it.threadId } }
 
     LaunchedEffect(home.query, filter, online, home.tab, session.homeVisible, state.epoch) {
-        if (home.tab != 2 && session.homeVisible) {
+        if (home.tab < 2 && session.homeVisible) {
             studio.updateSessionSearch(if (online) home.query else "", filter, epoch = state.epoch)
         }
     }
@@ -984,8 +990,10 @@ private fun HomeScreen(
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SegmentedTabs(home.tab, attention.live.needsYou.size + attention.live.working.size + attention.active.size + attention.live.doneUnread.size,
                 urgent = attention.live.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
-                hasWorking = allGroups.any { it.workingCount > 0 }, dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
-            if (home.tab != 2) {
+                hasWorking = allGroups.any { it.workingCount > 0 },
+                pendingNeedsYouCount = botsUi.pendingNeedsYouCount, activeBotRuns = botsUi.activeRunCount,
+                dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
+            if (home.tab < 2) {
                 SearchField(home.query, onSubmit = {
                     if (online) studio.updateSessionSearch(home.query, filter, immediate = true)
                 }) { home.query = it }
@@ -993,7 +1001,7 @@ private fun HomeScreen(
                 Spacer(Modifier.height(2.dp))
             }
         }
-        if (home.tab != 2) {
+        if (home.tab < 2) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val matchedLive = allMatches.live
@@ -1127,7 +1135,7 @@ private fun HomeScreen(
                         }
                     }
                 }
-                else -> QuotasScreen(
+                2 -> QuotasScreen(
                     ui = quotasUi,
                     online = online,
                     canWrite = online && allowWrite,
@@ -1143,8 +1151,17 @@ private fun HomeScreen(
                     onRequestNotificationPermission = studio::requestNotificationPermission,
                     modifier = Modifier.fillMaxSize(),
                 )
+                else -> BotsScreen(
+                    studio = studio,
+                    state = state,
+                    session = session,
+                    privacy = quotasUi.privacy,
+                    controller = botsController,
+                    listState = botsList,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
-            if (home.tab != 2) {
+            if (home.tab < 2) {
                 FloatingActionButton(onClick = { if (canWrite) onNewChat(null) else if (!allowWrite) readOnly() },
                     modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(16.dp).alpha(if (canWrite) 1f else .45f),
                     shape = RoundedCornerShape(16.dp), containerColor = colors.primary, contentColor = colors.onPrimary) {
@@ -1225,22 +1242,24 @@ private fun ConnectionChip(connection: ConnectionStatus, needsRepair: Boolean, o
 
 @Composable
 private fun SegmentedTabs(
-    selected: Int, attention: Int, urgent: Boolean, activeProjectsCount: Int, hasWorking: Boolean, dark: Boolean,
+    selected: Int, attention: Int, urgent: Boolean, activeProjectsCount: Int, hasWorking: Boolean,
+    pendingNeedsYouCount: Int = 0, activeBotRuns: Int = 0, dark: Boolean,
     modifier: Modifier = Modifier, onSelect: (Int) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(11.dp), color = if (dark) colors.surfaceContainerLow else colors.surfaceVariant) {
         Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            for ((index, label) in listOf(R.string.tab_inbox, R.string.tab_projects, R.string.tab_quotas).withIndex()) {
+            for ((index, label) in listOf(R.string.tab_inbox, R.string.tab_projects, R.string.tab_quotas, R.string.tab_bots).withIndex()) {
                 val chosen = index == selected
                 Surface(selected = chosen, onClick = { onSelect(index) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
                     color = if (!chosen) Color.Transparent else if (dark) colors.surfaceContainerHigh else colors.surface,
                     contentColor = if (chosen) colors.onSurface else colors.onSurfaceVariant,
                     border = if (chosen) BorderStroke(1.dp, colors.outlineVariant) else null) {
-                    Row(Modifier.height(34.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                    Row(Modifier.height(34.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
                         Text(stringResource(label), style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1)
+                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (index == 1 && activeProjectsCount > 0) {
                             val status = if (urgent) AgentInboxStatus.NeedsYou else AgentInboxStatus.Working
                             StatusPill(activeProjectsCount.toString(), status, dark, pulse = hasWorking)
@@ -1251,6 +1270,15 @@ private fun SegmentedTabs(
                                 Text(attention.toString(), Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                                     style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
                             }
+                        }
+                        if (index == 3 && pendingNeedsYouCount > 0) {
+                            val tone = amber()
+                            Surface(shape = CircleShape, color = tone.copy(alpha = .18f), contentColor = tone) {
+                                Text(pendingNeedsYouCount.toString(), Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                    style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (index == 3 && activeBotRuns > 0) {
+                            StatusPill(activeBotRuns.toString(), AgentInboxStatus.Working, dark, pulse = true)
                         }
                     }
                 }
