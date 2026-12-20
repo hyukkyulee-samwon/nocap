@@ -128,11 +128,12 @@ fn check_bot_preconditions(bot: &BotSpec, ctx: &GateContext<'_>) -> Option<GateD
     if ctx.runs_today >= bot.gate.max_runs_per_day {
         return Some(GateDenyReason::DailyRunCapReached);
     }
-    if let Some(max_spend) = bot
-        .gate
-        .max_daily_spend_usd
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        && (!ctx.spend_today_usd.is_finite() || ctx.spend_today_usd >= max_spend)
+    if let Some(max_spend) = bot.gate.max_daily_spend_usd
+        && (!max_spend.is_finite()
+            || max_spend < 0.0
+            || !ctx.spend_today_usd.is_finite()
+            || ctx.spend_today_usd < 0.0
+            || ctx.spend_today_usd + EPSILON >= max_spend)
     {
         return Some(GateDenyReason::DailySpendCapReached);
     }
@@ -168,8 +169,8 @@ struct PoolGauges {
 
 fn window_percent(w: &QuotaWindow) -> Option<f64> {
     w.remaining_percent
-        .or_else(|| w.used_percent.map(|u| 100.0 - u))
         .filter(|p| p.is_finite())
+        .or_else(|| w.used_percent.filter(|u| u.is_finite()).map(|u| 100.0 - u))
         .map(|p| p.clamp(0.0, 100.0))
 }
 
@@ -284,6 +285,38 @@ fn extract_pool_gauges(
     };
 
     let has_session_5h_window = pool_windows.iter().any(|w| is_primary_5h_window(w));
+    if mq.depleted {
+        let session_5h_remaining_pct = if has_session_5h_window {
+            let mut min_5h: Option<f64> = None;
+            for w in pool_windows.iter().filter(|w| is_primary_5h_window(w)) {
+                let Some(p) = window_percent(w) else {
+                    min_5h = None;
+                    break;
+                };
+                min_5h = Some(match min_5h {
+                    Some(cur) => cur.min(p),
+                    None => p,
+                });
+            }
+            min_5h
+        } else {
+            None
+        };
+        return PoolGauges {
+            remaining_pct: mq.remaining_pct,
+            session_5h_remaining_pct,
+            has_session_5h_window,
+        };
+    }
+
+    if pool_windows.is_empty() || pool_windows.iter().any(|w| window_percent(w).is_none()) {
+        return PoolGauges {
+            remaining_pct: None,
+            session_5h_remaining_pct: None,
+            has_session_5h_window,
+        };
+    }
+
     let session_5h_remaining_pct = pool_windows
         .iter()
         .filter(|w| is_primary_5h_window(w))
@@ -296,13 +329,9 @@ fn extract_pool_gauges(
         .filter_map(|w| window_percent(w))
         .min_by(f64::total_cmp);
 
-    let remaining_pct = if mq.depleted {
-        mq.remaining_pct
-    } else {
-        non_session_remaining_pct
-            .or(session_5h_remaining_pct)
-            .or(mq.remaining_pct)
-    };
+    let remaining_pct = non_session_remaining_pct
+        .or(session_5h_remaining_pct)
+        .or(mq.remaining_pct);
 
     PoolGauges {
         remaining_pct,
@@ -1377,5 +1406,162 @@ mod tests {
         let dec_tie = evaluate_gate(&bot, &default_ctx(&store_tie, &[]));
         assert!(dec_tie.admitted);
         assert_eq!(dec_tie.selected_account_id.as_deref(), Some("acc-c"));
+    }
+
+    #[test]
+    fn nan_binding_window_recovers_from_used_percent_or_fails_closed_unknown_quota() {
+        let bot = default_bot();
+
+        // 1. seven_day = NaN (used_percent = None) + five_hour = 85% -> fail closed with UnknownQuota
+        let mut nan_weekly = make_account(
+            "codex-nan-weekly",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Plus"),
+            vec![
+                QuotaWindow {
+                    id: "seven_day".to_owned(),
+                    label: "Weekly (7d)".to_owned(),
+                    remaining_percent: Some(f64::NAN),
+                    used_percent: None,
+                    window_seconds: Some(604_800),
+                    resets_at: Some(now() + Duration::hours(96)),
+                    extra_note: None,
+                },
+                session_5h_window("five_hour", 85.0, Some(now() + Duration::hours(3))),
+            ],
+        );
+        let store_nan = PersistedStore {
+            accounts: vec![nan_weekly.clone()],
+            ..Default::default()
+        };
+        let dec_nan = evaluate_gate(&bot, &default_ctx(&store_nan, &[]));
+        assert!(!dec_nan.admitted);
+        assert_eq!(dec_nan.deny_reason, Some(GateDenyReason::UnknownQuota));
+        assert_eq!(dec_nan.candidates[0].remaining_pct, None);
+
+        // 2. seven_day = NaN with finite used_percent = Some(95.0) -> recovers 5.0% -> BelowProtectedCapacity
+        nan_weekly.windows[0].used_percent = Some(95.0);
+        let store_recovered = PersistedStore {
+            accounts: vec![nan_weekly],
+            ..Default::default()
+        };
+        let dec_recovered = evaluate_gate(&bot, &default_ctx(&store_recovered, &[]));
+        assert!(!dec_recovered.admitted);
+        assert_eq!(
+            dec_recovered.deny_reason,
+            Some(GateDenyReason::BelowProtectedCapacity)
+        );
+        assert_eq!(dec_recovered.candidates[0].remaining_pct, Some(5.0));
+
+        // 3. WeeklyOnly Claude with seven_day = 85% and seven_day_opus = NaN for Opus -> UnknownQuota
+        let claude_opus_nan = make_account(
+            "claude-opus-nan",
+            ProviderKind::Claude,
+            AccountSource::OAuth,
+            Some("Ultra"),
+            vec![
+                weekly_window(85.0, 96),
+                QuotaWindow {
+                    id: "seven_day_opus".to_owned(),
+                    label: "Opus Weekly".to_owned(),
+                    remaining_percent: Some(f64::NAN),
+                    used_percent: None,
+                    window_seconds: Some(604_800),
+                    resets_at: Some(now() + Duration::hours(96)),
+                    extra_note: None,
+                },
+            ],
+        );
+        let store_opus = PersistedStore {
+            accounts: vec![claude_opus_nan],
+            ..Default::default()
+        };
+        let mut opus_bot = default_bot();
+        opus_bot.provider = Some(ProviderKind::Claude);
+        opus_bot.model = Some("claude-opus-4-6".to_owned());
+        let dec_opus = evaluate_gate(&opus_bot, &default_ctx(&store_opus, &[]));
+        assert!(!dec_opus.admitted);
+        assert_eq!(dec_opus.deny_reason, Some(GateDenyReason::UnknownQuota));
+
+        // 4. Depleted seven_day = 0.0% (+ banked reset) with NaN five_hour stays QuotaDepletedOrBankedTrap
+        let mut depleted_with_nan_5h = make_account(
+            "codex-depleted-nan5h",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Plus"),
+            vec![
+                weekly_window(0.0, 96),
+                QuotaWindow {
+                    id: "five_hour".to_owned(),
+                    label: "Session (5h)".to_owned(),
+                    remaining_percent: Some(f64::NAN),
+                    used_percent: None,
+                    window_seconds: Some(18_000),
+                    resets_at: None,
+                    extra_note: None,
+                },
+            ],
+        );
+        depleted_with_nan_5h
+            .api_banked_resets
+            .push(banked_reset("br-1", 2));
+        let store_dep = PersistedStore {
+            accounts: vec![depleted_with_nan_5h],
+            ..Default::default()
+        };
+        let dec_dep = evaluate_gate(&bot, &default_ctx(&store_dep, &[]));
+        assert!(!dec_dep.admitted);
+        assert_eq!(
+            dec_dep.deny_reason,
+            Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        );
+    }
+
+    #[test]
+    fn daily_spend_cap_enforces_ieee754_epsilon_and_fails_closed_on_invalid_cap() {
+        let store = PersistedStore {
+            accounts: vec![make_account(
+                "acc-spend",
+                ProviderKind::Codex,
+                AccountSource::OAuth,
+                Some("Pro"),
+                vec![weekly_window(90.0, 72)],
+            )],
+            ..Default::default()
+        };
+
+        // 0.1 + 0.7 == 0.7999999999999999 in IEEE-754 f64; must still hit 0.80 spend cap!
+        let mut bot = default_bot();
+        bot.gate.max_daily_spend_usd = Some(0.80);
+        let mut ctx = default_ctx(&store, &[]);
+        ctx.spend_today_usd = 0.1_f64 + 0.7_f64;
+        assert!(ctx.spend_today_usd < 0.80);
+        let dec_boundary = evaluate_gate(&bot, &ctx);
+        assert!(!dec_boundary.admitted);
+        assert_eq!(
+            dec_boundary.deny_reason,
+            Some(GateDenyReason::DailySpendCapReached)
+        );
+
+        // Non-finite or negative max_daily_spend_usd must fail closed (DailySpendCapReached), never unlimited!
+        ctx.spend_today_usd = 0.0;
+        for bad_cap in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, -1.0] {
+            if bad_cap == f64::INFINITY {
+                continue;
+            }
+            bot.gate.max_daily_spend_usd = Some(bad_cap);
+            let dec = evaluate_gate(&bot, &ctx);
+            assert!(
+                !dec.admitted,
+                "expected bad max_daily_spend_usd={bad_cap} to fail closed"
+            );
+            assert_eq!(dec.deny_reason, Some(GateDenyReason::DailySpendCapReached));
+        }
+        bot.gate.max_daily_spend_usd = Some(f64::INFINITY);
+        assert_eq!(
+            evaluate_gate(&bot, &ctx).deny_reason,
+            Some(GateDenyReason::DailySpendCapReached)
+        );
     }
 }

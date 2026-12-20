@@ -923,6 +923,27 @@ pub trait BotHost: Send + Sync + 'static {
     fn notify_needs_you(&self, item: &NeedsYouItem);
 }
 
+/// Returns whether `tz` is `"local"` (or empty, which normalizes to `"local"`), UTC/GMT,
+/// a valid fixed numeric offset (`±HH`, `±HHMM`, `±HH:MM`, optionally prefixed by case-insensitive
+/// `UTC`/`GMT`), or a supported IANA timezone name.
+pub fn is_valid_timezone(tz: &str) -> bool {
+    let raw = tz.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("local") {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "utc" | "gmt" | "z" | "etc/utc" | "etc/gmt"
+    ) {
+        return true;
+    }
+    if parse_fixed_offset(raw).is_some() {
+        return true;
+    }
+    resolve_common_iana(&lower, Utc::now()).is_some()
+}
+
 /// Resolves a timezone label (`"local"`, `"utc"`, `"±HH:MM"`, `"±HHMM"`, `"±HH"`, or common IANA
 /// zone names) into a `chrono::FixedOffset` at `now`, falling back to the machine's local offset.
 pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
@@ -967,13 +988,15 @@ pub fn local_day_bucket(tz: &str, now: DateTime<Utc>) -> String {
 }
 
 fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
-    let stripped = raw
-        .strip_prefix("UTC")
-        .or_else(|| raw.strip_prefix("utc"))
-        .or_else(|| raw.strip_prefix("GMT"))
-        .or_else(|| raw.strip_prefix("gmt"))
-        .unwrap_or(raw)
-        .trim();
+    let trimmed = raw.trim();
+    let stripped = match trimmed.get(..3) {
+        Some(prefix)
+            if prefix.eq_ignore_ascii_case("utc") || prefix.eq_ignore_ascii_case("gmt") =>
+        {
+            trimmed[3..].trim()
+        }
+        _ => trimmed,
+    };
 
     let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
         (1i32, r)
@@ -1607,5 +1630,53 @@ mod tests {
         spec.enabled = false;
         let view_paused = rt.to_view(spec, 2);
         assert_eq!(view_paused.status, BotStatus::Paused);
+    }
+
+    #[test]
+    fn timezone_validation_accepts_known_and_case_insensitive_offsets_and_rejects_unknown() {
+        let sample_ts = utc(2026, 6, 15, 12, 0);
+        for valid in [
+            "",
+            "   ",
+            "local",
+            "LOCAL",
+            "UTC",
+            "utc",
+            "gmt",
+            "Etc/UTC",
+            "+09:00",
+            "-05:00",
+            "Utc+05:30",
+            "Gmt-4",
+            "Asia/Seoul",
+            "America/New_York",
+            "Europe/Berlin",
+        ] {
+            assert!(
+                is_valid_timezone(valid),
+                "expected timezone '{valid}' to be valid"
+            );
+        }
+        assert_eq!(
+            resolve_tz_offset("Utc+05:30", sample_ts).local_minus_utc(),
+            5 * 3600 + 30 * 60
+        );
+        assert_eq!(
+            resolve_tz_offset("Gmt-4", sample_ts).local_minus_utc(),
+            -4 * 3600
+        );
+
+        for invalid in [
+            "+99:00",
+            "UTC+25:00",
+            "Mars/Olympus",
+            "America/NewYork",
+            "NotATimezone",
+        ] {
+            assert!(
+                !is_valid_timezone(invalid),
+                "expected timezone '{invalid}' to be rejected"
+            );
+        }
     }
 }

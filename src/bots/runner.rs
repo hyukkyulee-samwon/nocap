@@ -218,18 +218,20 @@ async fn execute_bot_run_with_timeout(
         );
     }
 
-    let expanded_cwd = expand_tilde(&req.bot.cwd);
-    if !expanded_cwd.is_dir() {
-        return finish_early(
-            &req,
-            started_at,
-            started_mono,
-            BotRunOutcome::Failed,
-            format!("Working directory not found: {}", req.bot.cwd),
-            false,
-        );
-    }
-    let cwd_str = expanded_cwd.to_string_lossy().into_owned();
+    let canon_cwd = match validate_and_canonicalize_bot_cwd(&req.bot.cwd, None) {
+        Ok(path) => path,
+        Err(reason) => {
+            return finish_early(
+                &req,
+                started_at,
+                started_mono,
+                BotRunOutcome::Failed,
+                format!("Working directory rejected: {reason}"),
+                false,
+            );
+        }
+    };
+    let cwd_str = canon_cwd.to_string_lossy().into_owned();
 
     let Some(resolved_bin) = bins.resolve_for(req.provider) else {
         return finish_early(
@@ -669,12 +671,152 @@ fn sanitize_model_arg(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
-    let trimmed = path.trim();
-    match (Path::new(trimmed).strip_prefix("~"), dirs::home_dir()) {
-        (Ok(rest), Some(home)) => home.join(rest),
-        _ => PathBuf::from(trimmed),
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_)) | None
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
     }
+    out
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let cleaned = lexical_clean_path(path);
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = cleaned.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for seg in tail.into_iter().rev() {
+                rebuilt.push(seg);
+            }
+            return rebuilt;
+        }
+        cursor = parent;
+    }
+    cleaned
+}
+
+fn forbidden_bot_cwd_roots(extra_store_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(env_dir) = std::env::var_os("NOCAP_DATA_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(env_dir));
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        roots.push(cfg.join("nocap"));
+        roots.push(cfg.join("token-radar"));
+    }
+    let mut homes = Vec::new();
+    if let Some(h) = dirs::home_dir() {
+        homes.push(h);
+    }
+    if let Some(env_home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && !homes.contains(&env_home)
+    {
+        homes.push(env_home);
+    }
+    for home in homes {
+        roots.push(home.join(".ssh"));
+        roots.push(home.join(".aws"));
+        roots.push(home.join(".gnupg"));
+        roots.push(home.join("Library").join("Application Support").join("nocap"));
+        roots.push(home.join("Library").join("Application Support").join("token-radar"));
+        roots.push(home.join(".config").join("nocap"));
+        roots.push(home.join(".config").join("token-radar"));
+    }
+    if let Some(extra) = extra_store_dir {
+        roots.push(extra.to_path_buf());
+    }
+    roots
+}
+
+/// Validates that `raw_cwd` is an absolute path (`/` or `~` / `~/...`), canonicalizes it on disk,
+/// ensures it is an existing directory, and rejects paths equal to or inside `nocap`'s `data_dir`
+/// (`store.json` parent) or sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`).
+pub(crate) fn validate_and_canonicalize_bot_cwd(
+    raw_cwd: &str,
+    extra_store_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("bot cwd must not be empty".to_owned());
+    }
+    let is_abs_or_tilde =
+        trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/");
+    if !is_abs_or_tilde {
+        return Err("bot cwd must be an absolute path starting with '/' or '~/'".to_owned());
+    }
+
+    let expanded = if trimmed == "~" {
+        dirs::home_dir().ok_or_else(|| "cannot resolve '~' without home directory".to_owned())?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = dirs::home_dir()
+            .ok_or_else(|| "cannot resolve '~/' without home directory".to_owned())?;
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let cleaned_expanded = lexical_clean_path(&expanded);
+    let forbidden_roots = forbidden_bot_cwd_roots(extra_store_dir);
+    for root in &forbidden_roots {
+        let cleaned_root = lexical_clean_path(root);
+        if !cleaned_root.as_os_str().is_empty() && cleaned_expanded.starts_with(&cleaned_root) {
+            return Err(
+                "bot cwd cannot point to nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let canon_cwd = std::fs::canonicalize(&expanded)
+        .map_err(|_| "bot cwd must be an existing directory".to_owned())?;
+    if !canon_cwd.is_dir() {
+        return Err("bot cwd must be a directory".to_owned());
+    }
+
+    for root in &forbidden_roots {
+        let canon_root = canonicalize_with_existing_ancestor(root);
+        if !canon_root.as_os_str().is_empty() && canon_cwd.starts_with(&canon_root) {
+            return Err(
+                "bot cwd cannot point to nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
+                    .to_owned(),
+            );
+        }
+    }
+
+    // Defense in depth: reject any directory (or child of a directory) that houses nocap's store.json + bots.json.
+    for anc in canon_cwd.ancestors() {
+        if anc.join("store.json").is_file()
+            && (anc.join("bots.json").is_file() || anc.join("bot_runs.json").is_file())
+        {
+            return Err("bot cwd cannot point to nocap store directory".to_owned());
+        }
+    }
+
+    Ok(canon_cwd)
 }
 
 fn candidate_cli_dirs() -> Vec<PathBuf> {
@@ -1030,6 +1172,7 @@ const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
     ":(top,exclude,glob)**/.gemini/**",
     ":(top,exclude,glob)**/.ssh/**",
     ":(top,exclude,glob)**/.aws/**",
+    ":(top,exclude,glob)**/.gnupg/**",
 ];
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
@@ -1241,7 +1384,7 @@ fn is_sensitive_rel_path(rel: &str) -> bool {
             let low = seg.to_string_lossy().to_ascii_lowercase();
             if matches!(
                 low.as_str(),
-                ".codex" | ".claude" | ".gemini" | ".ssh" | ".aws" | "store.json"
+                ".codex" | ".claude" | ".gemini" | ".ssh" | ".aws" | ".gnupg" | "store.json"
             ) {
                 return true;
             }
@@ -1258,6 +1401,78 @@ fn is_sensitive_rel_path(rel: &str) -> bool {
         || file_name.ends_with(".pfx")
         || file_name == "id_rsa"
         || file_name == "id_ed25519"
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // Linux ARM/AArch64/PowerPC: O_NOFOLLOW (0o100000) | O_NONBLOCK (0o4000)
+        0o100000 | 0o4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        0x20000 | 0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x20000 | 0x4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        // Linux x86/x86_64/RISC-V/s390x/generic: O_NOFOLLOW (0o400000) | O_NONBLOCK (0o4000)
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
 }
 
 fn read_regular_file_bounded(wt_root: &Path, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -1278,10 +1493,10 @@ fn read_regular_file_bounded(wt_root: &Path, rel: &str, max_bytes: usize) -> Opt
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW on Darwin
+        opts.custom_flags(unix_open_nofollow_nonblock_flags());
     }
     let file = opts.open(&target).ok()?;
     let fmeta = file.metadata().ok()?;
@@ -1744,20 +1959,115 @@ echo "done editing"
         );
         let head = git_rev_parse_head(&repo).unwrap();
 
-        // Untracked sensitive files & symlink pointing outside repo
-        fs::write(repo.join(".env"), "DB_PASSWORD=super_secret_env\n").unwrap();
-        fs::write(repo.join("cert.pem"), "PEM_PRIVATE_DATA\n").unwrap();
-        fs::write(repo.join("notes.txt"), "safe_note_line\n").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, repo.join("escape_link.txt")).unwrap();
+        // Passing a standalone `.git/` directory instead of a linked worktree gitfile must trigger the safety sentinel.
+        let non_wt_changes = inspect_worktree_changes(&repo, &head);
+        assert!(
+            non_wt_changes
+                .diff_text
+                .contains("worktree .git metadata modified"),
+            "standalone .git directory must trigger safety sentinel: {}",
+            non_wt_changes.diff_text
+        );
 
-        let changes = inspect_worktree_changes(&repo, &head);
+        // Create a real linked git worktree (where `.git` is a regular gitfile).
+        let wt = dir.path().join("wt");
+        assert!(
+            run_git_sync(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    "nocap/wt-test",
+                    wt.to_str().unwrap(),
+                ],
+            )
+            .is_some()
+        );
+
+        // Untracked sensitive files, FIFO, & symlink pointing outside worktree
+        fs::write(wt.join(".env"), "DB_PASSWORD=super_secret_env\n").unwrap();
+        fs::write(wt.join("cert.pem"), "PEM_PRIVATE_DATA\n").unwrap();
+        fs::write(wt.join("notes.txt"), "safe_note_line\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, wt.join("escape_link.txt")).unwrap();
+            let fifo_path = wt.join("trap_pipe.txt");
+            let _ = std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&fifo_path)
+                .status();
+            if fifo_path.exists() {
+                assert!(read_regular_file_bounded(&wt, "trap_pipe.txt", 2048).is_none());
+            }
+        }
+
+        let changes = inspect_worktree_changes(&wt, &head);
         assert!(changes.has_changes());
         assert!(!changes.diff_text.contains("TOP_SECRET_OUTSIDE_CONTENT"));
         assert!(!changes.diff_text.contains("super_secret_env"));
         assert!(!changes.diff_text.contains("PEM_PRIVATE_DATA"));
         assert!(changes.diff_text.contains("safe_note_line"));
-        assert!(read_regular_file_bounded(&repo, "../outside_secret.txt", 2048).is_none());
-        assert!(read_regular_file_bounded(&repo, "/etc/passwd", 2048).is_none());
+        assert!(read_regular_file_bounded(&wt, "../outside_secret.txt", 2048).is_none());
+        assert!(read_regular_file_bounded(&wt, "/etc/passwd", 2048).is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_relative_dash_and_sensitive_or_symlinked_cwd_before_spawning_cli() {
+        let dir = TempDir::new("cwd-guard");
+        let marker = dir.path().join("cli_ran.marker");
+        let script = dir.write_script(
+            "marker.sh",
+            &format!("#!/bin/sh\ntouch \"{}\"\necho ran\n", marker.display()),
+        );
+        let bins = bins_with(script);
+
+        // Synthetic nocap store directory (never touches real user store.json)
+        let fake_store_dir = dir.path().join("fake-nocap-data");
+        fs::create_dir_all(&fake_store_dir).unwrap();
+        fs::write(fake_store_dir.join("store.json"), "{}").unwrap();
+        fs::write(fake_store_dir.join("bots.json"), "{}").unwrap();
+
+        #[cfg(unix)]
+        let symlink_to_store = {
+            let link = dir.path().join("innocent-repo-link");
+            std::os::unix::fs::symlink(&fake_store_dir, &link).unwrap();
+            link
+        };
+
+        let mut forbidden_cwds = vec![
+            "relative/repo".to_owned(),
+            ".".to_owned(),
+            "..".to_owned(),
+            "-o".to_owned(),
+            "--help".to_owned(),
+            "~/.ssh".to_owned(),
+            "~/.ssh/keys".to_owned(),
+            "~/.aws".to_owned(),
+            "~/.gnupg".to_owned(),
+            "~/Library/Application Support/nocap".to_owned(),
+            fake_store_dir.to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        forbidden_cwds.push(symlink_to_store.to_string_lossy().into_owned());
+
+        for bad_cwd in forbidden_cwds {
+            assert!(
+                validate_and_canonicalize_bot_cwd(&bad_cwd, None).is_err(),
+                "expected cwd '{bad_cwd}' to be rejected by validator"
+            );
+            let (_tx, rx) = watch::channel(false);
+            let req = make_req(ProviderKind::Codex, bad_cwd.clone(), "echo hi");
+            let exec = execute_bot_run(req, &bins, rx).await;
+            assert_eq!(
+                exec.record.outcome,
+                BotRunOutcome::Failed,
+                "expected Failed outcome for forbidden cwd '{bad_cwd}'"
+            );
+            assert!(
+                !marker.exists(),
+                "CLI must never be spawned for forbidden cwd '{bad_cwd}'"
+            );
+        }
     }
 }

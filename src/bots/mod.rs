@@ -39,11 +39,13 @@ struct BotManagerInner {
     bots_path: PathBuf,
     runs_path: PathBuf,
     host: Arc<dyn BotHost>,
+    persist_lock: AsyncMutex<()>,
     state: AsyncMutex<ManagerState>,
     bins: StdRwLock<RunnerBins>,
     global_sem: Arc<Semaphore>,
     bot_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     resolving_items: StdMutex<HashSet<String>>,
+    scheduler_clock: StdMutex<Option<(DateTime<Utc>, DateTime<Utc>)>>,
     active_runs: AtomicUsize,
     pending_needs_you: AtomicUsize,
     generation: AtomicU64,
@@ -133,11 +135,21 @@ impl BotManagerInner {
         self.pending_needs_you.store(pending, Ordering::Release);
         pending
     }
+
+    fn extra_store_dir(&self) -> Option<&Path> {
+        let parent = self.bots_path.parent()?;
+        parent.join("store.json").is_file().then_some(parent)
+    }
 }
 
 impl BotManager {
     pub fn load(data_dir: PathBuf, host: Arc<dyn BotHost>) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700));
+        }
         let bots_path = data_dir.join(BOTS_FILENAME);
         let runs_path = data_dir.join(BOT_RUNS_FILENAME);
 
@@ -183,9 +195,14 @@ impl BotManager {
                 rt.next_run_at = None;
                 bots_dirty = true;
             }
+            let clamped_backoff = scheduler::clamp_backoff_until(rt.backoff_until, now);
+            if clamped_backoff != rt.backoff_until {
+                rt.backoff_until = clamped_backoff;
+                bots_dirty = true;
+            }
             if spec.enabled
-                && rt.next_run_at.is_none()
                 && let Ok(Some(next)) = scheduler::compute_next_run(&spec.schedule, now)
+                && rt.next_run_at.is_none_or(|due| due > next)
             {
                 rt.next_run_at = Some(next);
                 bots_dirty = true;
@@ -211,6 +228,7 @@ impl BotManager {
                 bots_path,
                 runs_path,
                 host,
+                persist_lock: AsyncMutex::new(()),
                 state: AsyncMutex::new(ManagerState {
                     bots_file,
                     runs_file,
@@ -219,6 +237,7 @@ impl BotManager {
                 global_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BOT_RUNS)),
                 bot_locks: StdMutex::new(bot_locks),
                 resolving_items: StdMutex::new(HashSet::new()),
+                scheduler_clock: StdMutex::new(None),
                 active_runs: AtomicUsize::new(0),
                 pending_needs_you: AtomicUsize::new(initial_pending),
                 generation: AtomicU64::new(1),
@@ -302,7 +321,7 @@ impl BotManager {
     pub async fn create_bot(&self, req: CreateBotRequest) -> Result<BotView, BotError> {
         let now = Utc::now();
         let raw_spec = spec_from_create_request(Uuid::new_v4().to_string(), req, now);
-        let spec = validate_and_normalize_spec(raw_spec)?;
+        let spec = validate_and_normalize_spec_with_dir(raw_spec, self.inner.extra_store_dir())?;
         let next_run_at = if spec.enabled {
             scheduler::compute_next_run(&spec.schedule, now).map_err(BotError::Validation)?
         } else {
@@ -319,163 +338,219 @@ impl BotManager {
             ..Default::default()
         };
 
-        let mut guard = self.inner.state.lock().await;
-        let mut staged = guard.bots_file.clone();
-        staged.schema_version = BOTS_SCHEMA_VERSION;
-        staged.bots.push(spec.clone());
-        staged.runtime.insert(spec.id.clone(), rt.clone());
-        persist_bots_atomic(&self.inner.bots_path, &staged).await?;
-        guard.bots_file = staged;
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let staged = {
+            let guard = self.inner.state.lock().await;
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            staged.bots.push(spec.clone());
+            staged.runtime.insert(spec.id.clone(), rt.clone());
+            staged
+        };
+        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+        {
+            let mut guard = self.inner.state.lock().await;
+            guard.bots_file = staged;
+        }
         let _ = self.inner.bot_lock_for(&spec.id);
         self.inner.bump_generation();
         Ok(rt.to_view(spec, 0))
     }
 
     pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> Result<BotView, BotError> {
-        let mut guard = self.inner.state.lock().await;
-        let idx = guard
-            .bots_file
-            .bots
-            .iter()
-            .position(|b| b.id == id)
-            .ok_or(BotError::NotFound)?;
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let (spec, rt, pending_cnt, staged) = {
+            let guard = self.inner.state.lock().await;
+            let idx = guard
+                .bots_file
+                .bots
+                .iter()
+                .position(|b| b.id == id)
+                .ok_or(BotError::NotFound)?;
 
-        let prev = &guard.bots_file.bots[idx];
-        let was_enabled = prev.enabled;
-        let schedule_patched = req.schedule.is_some();
+            let prev = &guard.bots_file.bots[idx];
+            let was_enabled = prev.enabled;
+            let schedule_patched = req.schedule.is_some();
 
-        let mut updated = prev.clone();
-        if let Some(name) = req.name {
-            updated.name = name;
-        }
-        if let Some(description) = req.description {
-            updated.description = description;
-        }
-        if let Some(enabled) = req.enabled {
-            updated.enabled = enabled;
-        }
-        if let Some(provider) = req.provider {
-            updated.provider = provider;
-        }
-        if let Some(account_id) = req.account_id {
-            updated.account_id = account_id;
-        }
-        if let Some(model) = req.model {
-            updated.model = model;
-        }
-        if let Some(cwd) = req.cwd {
-            updated.cwd = cwd;
-        }
-        if let Some(prompt) = req.prompt {
-            updated.prompt = prompt;
-        }
-        if let Some(permission_mode) = req.permission_mode {
-            updated.permission_mode = permission_mode;
-        }
-        if let Some(schedule) = req.schedule {
-            updated.schedule = schedule;
-        }
-        if let Some(gate) = req.gate {
-            updated.gate = gate;
-        }
-        if let Some(timeout_secs) = req.timeout_secs {
-            updated.timeout_secs = timeout_secs;
-        }
-        if let Some(max_output_bytes) = req.max_output_bytes {
-            updated.max_output_bytes = max_output_bytes;
-        }
-        if let Some(notify_on_success) = req.notify_on_success {
-            updated.notify_on_success = notify_on_success;
-        }
-        if let Some(notify_on_needs_you) = req.notify_on_needs_you {
-            updated.notify_on_needs_you = notify_on_needs_you;
-        }
-
-        let now = Utc::now();
-        updated.updated_at = now;
-        let spec = validate_and_normalize_spec(updated)?;
-        let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
-
-        let pending_cnt = count_pending_for_bot(&guard.bots_file.needs_you, &spec.id);
-        let mut rt = guard
-            .bots_file
-            .runtime
-            .get(&spec.id)
-            .cloned()
-            .unwrap_or_default();
-        rt.reset_daily_if_needed(&spec.schedule.timezone, now);
-
-        if !spec.enabled {
-            rt.next_run_at = None;
-            if rt.active_run_id.is_none() {
-                rt.status = BotStatus::Paused;
+            let mut updated = prev.clone();
+            if let Some(name) = req.name {
+                updated.name = name;
             }
-        } else {
-            if !was_enabled || schedule_changed || rt.next_run_at.is_none() {
-                rt.next_run_at =
-                    scheduler::compute_next_run(&spec.schedule, now).map_err(BotError::Validation)?;
+            if let Some(description) = req.description {
+                updated.description = description;
             }
-            if !was_enabled {
-                rt.consecutive_failures = 0;
-                rt.backoff_until = None;
-                rt.last_gate_denial = None;
+            if let Some(enabled) = req.enabled {
+                updated.enabled = enabled;
+            }
+            if let Some(provider) = req.provider {
+                updated.provider = provider;
+            }
+            if let Some(account_id) = req.account_id {
+                updated.account_id = account_id;
+            }
+            if let Some(model) = req.model {
+                updated.model = model;
+            }
+            if let Some(cwd) = req.cwd {
+                updated.cwd = cwd;
+            }
+            if let Some(prompt) = req.prompt {
+                updated.prompt = prompt;
+            }
+            if let Some(permission_mode) = req.permission_mode {
+                updated.permission_mode = permission_mode;
+            }
+            if let Some(schedule) = req.schedule {
+                updated.schedule = schedule;
+            }
+            if let Some(gate) = req.gate {
+                updated.gate = gate;
+            }
+            if let Some(timeout_secs) = req.timeout_secs {
+                updated.timeout_secs = timeout_secs;
+            }
+            if let Some(max_output_bytes) = req.max_output_bytes {
+                updated.max_output_bytes = max_output_bytes;
+            }
+            if let Some(notify_on_success) = req.notify_on_success {
+                updated.notify_on_success = notify_on_success;
+            }
+            if let Some(notify_on_needs_you) = req.notify_on_needs_you {
+                updated.notify_on_needs_you = notify_on_needs_you;
+            }
+
+            let now = Utc::now();
+            updated.updated_at = now;
+            let spec =
+                validate_and_normalize_spec_with_dir(updated, self.inner.extra_store_dir())?;
+            let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
+            let tz_changed = spec.schedule.timezone != prev.schedule.timezone;
+
+            let pending_cnt = count_pending_for_bot(&guard.bots_file.needs_you, &spec.id);
+            let mut rt = guard
+                .bots_file
+                .runtime
+                .get(&spec.id)
+                .cloned()
+                .unwrap_or_default();
+            if tz_changed {
+                recompute_daily_usage_for_timezone(
+                    &mut rt,
+                    &spec.id,
+                    &spec.schedule.timezone,
+                    now,
+                    &guard.runs_file.runs,
+                );
+            } else {
+                rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+            }
+            rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
+
+            if !spec.enabled {
+                rt.next_run_at = None;
                 if rt.active_run_id.is_none() {
-                    rt.status = idle_or_needs_you_status(true, pending_cnt);
+                    rt.status = BotStatus::Paused;
+                }
+            } else {
+                if !was_enabled || schedule_changed || rt.next_run_at.is_none() {
+                    rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
+                        .map_err(BotError::Validation)?;
+                }
+                if !was_enabled {
+                    rt.consecutive_failures = 0;
+                    rt.backoff_until = None;
+                    rt.last_gate_denial = None;
+                    if rt.active_run_id.is_none() {
+                        rt.status = idle_or_needs_you_status(true, pending_cnt);
+                    }
                 }
             }
-        }
 
-        let mut staged = guard.bots_file.clone();
-        staged.schema_version = BOTS_SCHEMA_VERSION;
-        staged.bots[idx] = spec.clone();
-        staged.runtime.insert(spec.id.clone(), rt.clone());
-        persist_bots_atomic(&self.inner.bots_path, &staged).await?;
-        guard.bots_file = staged;
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            staged.bots[idx] = spec.clone();
+            staged.runtime.insert(spec.id.clone(), rt.clone());
+            (spec, rt, pending_cnt, staged)
+        };
+
+        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+        {
+            let mut guard = self.inner.state.lock().await;
+            guard.bots_file = staged;
+        }
         self.inner.bump_generation();
         Ok(rt.to_view(spec, pending_cnt))
     }
 
     pub async fn delete_bot(&self, id: &str) -> Result<(), BotError> {
-        let mut guard = self.inner.state.lock().await;
-        let idx = guard
-            .bots_file
-            .bots
-            .iter()
-            .position(|b| b.id == id)
-            .ok_or(BotError::NotFound)?;
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let (staged_bots, staged_runs, worktrees_to_remove) = {
+            let guard = self.inner.state.lock().await;
+            let idx = guard
+                .bots_file
+                .bots
+                .iter()
+                .position(|b| b.id == id)
+                .ok_or(BotError::NotFound)?;
 
-        if guard
-            .bots_file
-            .runtime
-            .get(id)
-            .is_some_and(|rt| rt.active_run_id.is_some())
+            if guard
+                .bots_file
+                .runtime
+                .get(id)
+                .is_some_and(|rt| rt.active_run_id.is_some())
+            {
+                return Err(BotError::Conflict(
+                    "cannot delete bot while a run is active".to_owned(),
+                ));
+            }
+
+            let mut worktrees = Vec::new();
+            for item in guard.bots_file.needs_you.iter().filter(|i| i.bot_id == id) {
+                push_unique_worktree(&mut worktrees, item.worktree_path.as_deref());
+            }
+            for run in guard.runs_file.runs.iter().filter(|r| r.bot_id == id) {
+                push_unique_worktree(&mut worktrees, run.worktree_path.as_deref());
+            }
+
+            let mut staged_bots = guard.bots_file.clone();
+            staged_bots.schema_version = BOTS_SCHEMA_VERSION;
+            staged_bots.bots.remove(idx);
+            staged_bots.runtime.remove(id);
+            staged_bots.needs_you.retain(|item| item.bot_id != id);
+
+            let had_runs = guard.runs_file.runs.iter().any(|r| r.bot_id == id);
+            let staged_runs = if had_runs {
+                let mut sr = guard.runs_file.clone();
+                sr.schema_version = BOTS_SCHEMA_VERSION;
+                sr.runs.retain(|r| r.bot_id != id);
+                Some(sr)
+            } else {
+                None
+            };
+
+            (staged_bots, staged_runs, worktrees)
+        };
+
+        let staged_bots = persist_bots_atomic(&self.inner.bots_path, staged_bots).await?;
+        let persisted_runs = match staged_runs {
+            Some(sr) => Some(persist_runs_atomic(&self.inner.runs_path, sr).await?),
+            None => None,
+        };
+
         {
-            return Err(BotError::Conflict(
-                "cannot delete bot while a run is active".to_owned(),
-            ));
+            let mut guard = self.inner.state.lock().await;
+            if let Some(sr) = persisted_runs {
+                guard.runs_file = sr;
+            }
+            guard.bots_file = staged_bots;
+            self.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
         }
-
-        let mut staged_bots = guard.bots_file.clone();
-        staged_bots.schema_version = BOTS_SCHEMA_VERSION;
-        staged_bots.bots.remove(idx);
-        staged_bots.runtime.remove(id);
-        staged_bots.needs_you.retain(|item| item.bot_id != id);
-        persist_bots_atomic(&self.inner.bots_path, &staged_bots).await?;
-
-        let had_runs = guard.runs_file.runs.iter().any(|r| r.bot_id == id);
-        if had_runs {
-            let mut staged_runs = guard.runs_file.clone();
-            staged_runs.schema_version = BOTS_SCHEMA_VERSION;
-            staged_runs.runs.retain(|r| r.bot_id != id);
-            persist_runs_atomic(&self.inner.runs_path, &staged_runs).await?;
-            guard.runs_file = staged_runs;
-        }
-
-        guard.bots_file = staged_bots;
-        self.inner
-            .refresh_pending_counter(&guard.bots_file.needs_you);
         self.inner.remove_bot_lock(id);
         self.inner.bump_generation();
+        drop(_persist_guard);
+
+        remove_worktrees_best_effort(worktrees_to_remove).await;
         Ok(())
     }
 
@@ -636,11 +711,21 @@ impl BotManager {
                 };
                 (NeedsYouStatus::Resolved, Some(msg), None)
             }
-            "dismiss" => (
-                NeedsYouStatus::Dismissed,
-                Some("Dismissed.".to_owned()),
-                None,
-            ),
+            "dismiss" => {
+                if let Some(wt_path) = snapshot_item
+                    .worktree_path
+                    .clone()
+                    .map(|p| p.trim().to_owned())
+                    .filter(|p| !p.is_empty())
+                {
+                    remove_worktrees_best_effort(vec![wt_path]).await;
+                }
+                (
+                    NeedsYouStatus::Dismissed,
+                    Some("Dismissed.".to_owned()),
+                    None,
+                )
+            }
             "snooze_4h" => (
                 NeedsYouStatus::Pending,
                 Some("Snoozed by 4 hours.".to_owned()),
@@ -654,42 +739,49 @@ impl BotManager {
         };
 
         let now = Utc::now();
-        let mut guard = self.inner.state.lock().await;
-        let mut staged = guard.bots_file.clone();
-        staged.schema_version = BOTS_SCHEMA_VERSION;
-        let item = staged
-            .needs_you
-            .iter_mut()
-            .find(|i| i.id == item_id)
-            .ok_or(BotError::NotFound)?;
-        if item.status != NeedsYouStatus::Pending {
-            return Err(BotError::Conflict(
-                "needs_you item is no longer pending".to_owned(),
-            ));
-        }
-
-        if let Some(delta) = snooze_delta {
-            let base = item.expires_at.filter(|&exp| exp > now).unwrap_or(now);
-            item.expires_at = Some(base + delta);
-            if clean_note.is_some() {
-                item.note = clean_note;
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let (updated_item, staged) = {
+            let guard = self.inner.state.lock().await;
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            let item = staged
+                .needs_you
+                .iter_mut()
+                .find(|i| i.id == item_id)
+                .ok_or(BotError::NotFound)?;
+            if item.status != NeedsYouStatus::Pending {
+                return Err(BotError::Conflict(
+                    "needs_you item is no longer pending".to_owned(),
+                ));
             }
-        } else {
-            item.status = next_status;
-            item.resolved_at = Some(now);
-            item.resolved_action = Some(action_id);
-            if clean_note.is_some() {
-                item.note = clean_note;
-            }
-        }
-        let bot_id = item.bot_id.clone();
-        let updated_item = item.clone();
 
-        sync_bot_needs_you_status(&mut staged, &bot_id);
-        persist_bots_atomic(&self.inner.bots_path, &staged).await?;
-        guard.bots_file = staged;
-        self.inner
-            .refresh_pending_counter(&guard.bots_file.needs_you);
+            if let Some(delta) = snooze_delta {
+                let base = item.expires_at.filter(|&exp| exp > now).unwrap_or(now);
+                item.expires_at = Some(base + delta);
+                if clean_note.is_some() {
+                    item.note = clean_note;
+                }
+            } else {
+                item.status = next_status;
+                item.resolved_at = Some(now);
+                item.resolved_action = Some(action_id);
+                if clean_note.is_some() {
+                    item.note = clean_note;
+                }
+            }
+            let bot_id = item.bot_id.clone();
+            let updated_item = item.clone();
+            sync_bot_needs_you_status(&mut staged, &bot_id);
+            (updated_item, staged)
+        };
+
+        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+        {
+            let mut guard = self.inner.state.lock().await;
+            guard.bots_file = staged;
+            self.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+        }
         self.inner.bump_generation();
 
         Ok(RespondNeedsYouResponse {
@@ -700,46 +792,68 @@ impl BotManager {
     }
 
     pub async fn expire_needs_you(&self, now: DateTime<Utc>) -> usize {
-        let mut guard = self.inner.state.lock().await;
-        let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
-            item.status == NeedsYouStatus::Pending
-                && item.expires_at.is_some_and(|exp| exp <= now)
-        });
-        let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
-        if !has_expirable && !needs_history_prune {
-            return 0;
-        }
-
-        let mut staged = guard.bots_file.clone();
-        staged.schema_version = BOTS_SCHEMA_VERSION;
-        let mut expired_count = 0usize;
-        let mut affected_bots = HashSet::new();
-
-        for item in &mut staged.needs_you {
-            if item.status == NeedsYouStatus::Pending
-                && item.expires_at.is_some_and(|exp| exp <= now)
-            {
-                item.status = NeedsYouStatus::Expired;
-                item.resolved_at = Some(now);
-                item.resolved_action = Some("expired".to_owned());
-                affected_bots.insert(item.bot_id.clone());
-                expired_count += 1;
+        {
+            let guard = self.inner.state.lock().await;
+            let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
+                item.status == NeedsYouStatus::Pending
+                    && item.expires_at.is_some_and(|exp| exp <= now)
+            });
+            let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
+            if !has_expirable && !needs_history_prune {
+                return 0;
             }
         }
 
-        for bot_id in affected_bots {
-            sync_bot_needs_you_status(&mut staged, &bot_id);
-        }
-        prune_needs_you_history(&mut staged.needs_you);
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let (staged, expired_count, worktrees_to_remove) = {
+            let guard = self.inner.state.lock().await;
+            let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
+                item.status == NeedsYouStatus::Pending
+                    && item.expires_at.is_some_and(|exp| exp <= now)
+            });
+            let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
+            if !has_expirable && !needs_history_prune {
+                return 0;
+            }
 
-        if persist_bots_atomic(&self.inner.bots_path, &staged)
-            .await
-            .is_ok()
-        {
-            guard.bots_file = staged;
-            self.inner
-                .refresh_pending_counter(&guard.bots_file.needs_you);
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            let mut expired_count = 0usize;
+            let mut affected_bots = HashSet::new();
+            let mut worktrees = Vec::new();
+
+            for item in &mut staged.needs_you {
+                if item.status == NeedsYouStatus::Pending
+                    && item.expires_at.is_some_and(|exp| exp <= now)
+                {
+                    item.status = NeedsYouStatus::Expired;
+                    item.resolved_at = Some(now);
+                    item.resolved_action = Some("expired".to_owned());
+                    push_unique_worktree(&mut worktrees, item.worktree_path.as_deref());
+                    affected_bots.insert(item.bot_id.clone());
+                    expired_count += 1;
+                }
+            }
+
+            for bot_id in affected_bots {
+                sync_bot_needs_you_status(&mut staged, &bot_id);
+            }
+            for wt in prune_needs_you_history(&mut staged.needs_you) {
+                push_unique_worktree(&mut worktrees, Some(wt.as_str()));
+            }
+            (staged, expired_count, worktrees)
+        };
+
+        if let Ok(staged) = persist_bots_atomic(&self.inner.bots_path, staged).await {
+            {
+                let mut guard = self.inner.state.lock().await;
+                guard.bots_file = staged;
+                self.inner
+                    .refresh_pending_counter(&guard.bots_file.needs_you);
+            }
             self.inner.bump_generation();
+            drop(_persist_guard);
+            remove_worktrees_best_effort(worktrees_to_remove).await;
             expired_count
         } else {
             0
@@ -764,6 +878,7 @@ impl BotManager {
                 .cloned()
                 .unwrap_or_default();
             rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+            rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
             (spec, rt)
         };
 
@@ -812,13 +927,60 @@ impl BotManager {
         bypass_schedule: bool,
         bypass_gate: bool,
     ) -> Result<DispatchRunOutcome, BotError> {
+        self.dispatch_run_inner(id, trigger, bypass_schedule, bypass_gate, None, false, Utc::now())
+            .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn dispatch_run_at(
+        &self,
+        id: &str,
+        trigger: BotRunTrigger,
+        bypass_schedule: bool,
+        bypass_gate: bool,
+        now: DateTime<Utc>,
+    ) -> Result<DispatchRunOutcome, BotError> {
+        self.dispatch_run_inner(id, trigger, bypass_schedule, bypass_gate, None, false, now)
+            .await
+    }
+
+    pub(crate) async fn dispatch_scheduled_run_at(
+        &self,
+        id: &str,
+        trigger: BotRunTrigger,
+        planned_next_run_at: Option<DateTime<Utc>>,
+        in_wake_grace: bool,
+        now: DateTime<Utc>,
+    ) -> Result<DispatchRunOutcome, BotError> {
+        self.dispatch_run_inner(
+            id,
+            trigger,
+            false,
+            false,
+            Some(planned_next_run_at),
+            in_wake_grace,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_run_inner(
+        &self,
+        id: &str,
+        trigger: BotRunTrigger,
+        bypass_schedule: bool,
+        bypass_gate: bool,
+        planned_next_run_at: Option<Option<DateTime<Utc>>>,
+        in_wake_grace: bool,
+        now: DateTime<Utc>,
+    ) -> Result<DispatchRunOutcome, BotError> {
         if *self.inner.cancel_rx.borrow() {
             return Err(BotError::Conflict(
                 "bot manager is shutting down".to_owned(),
             ));
         }
 
-        let now = Utc::now();
         let (spec_snapshot, rt_snapshot, bot_lock) = {
             let guard = self.inner.state.lock().await;
             let spec = guard
@@ -840,6 +1002,7 @@ impl BotManager {
                 });
             }
             rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+            rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
             (spec, rt, self.inner.bot_lock_for(id))
         };
 
@@ -876,17 +1039,54 @@ impl BotManager {
             gate::evaluate_gate(&spec_snapshot, &ctx)
         };
 
-        if !bypass_gate && !gate_decision.admitted {
-            self.record_gate_denial(id, trigger, &gate_decision, now)
-                .await;
+        // Hard safety invariants: NEVER bypass BotDisabled or QuotaDepletedOrBankedTrap even when `bypass_gate == true`.
+        let non_bypassable_denial = !spec_snapshot.enabled
+            || matches!(
+                gate_decision.deny_reason,
+                Some(GateDenyReason::BotDisabled | GateDenyReason::QuotaDepletedOrBankedTrap)
+            );
+
+        if non_bypassable_denial || (!bypass_gate && !gate_decision.admitted) {
+            let defer_stale_catch_up = !bypass_gate
+                && trigger == BotRunTrigger::CatchUp
+                && in_wake_grace
+                && gate_decision.deny_reason == Some(GateDenyReason::StaleQuota);
+            if defer_stale_catch_up {
+                self.record_deferred_wake_denial(id, &gate_decision, now).await;
+            } else {
+                self.record_gate_denial(id, trigger, &gate_decision, planned_next_run_at, now)
+                    .await;
+            }
             drop(bot_guard);
             return Ok(DispatchRunOutcome::Denied {
                 gate: gate_decision,
             });
         }
 
-        let (provider, account_id, account_label) =
-            resolve_execution_target(&spec_snapshot, &gate_decision, &store);
+        let Some((provider, account_id, account_label)) =
+            resolve_execution_target(&spec_snapshot, &gate_decision, &store)
+        else {
+            let fallback_reason = if gate_decision
+                .candidates
+                .iter()
+                .any(|c| c.deny_reason == Some(GateDenyReason::QuotaDepletedOrBankedTrap))
+            {
+                GateDenyReason::QuotaDepletedOrBankedTrap
+            } else {
+                gate_decision
+                    .deny_reason
+                    .unwrap_or(GateDenyReason::NoMatchingAccounts)
+            };
+            let denied_gate = GateDecision::deny(
+                fallback_reason,
+                gate_decision.candidates.clone(),
+                now,
+            );
+            self.record_gate_denial(id, trigger, &denied_gate, planned_next_run_at, now)
+                .await;
+            drop(bot_guard);
+            return Ok(DispatchRunOutcome::Denied { gate: denied_gate });
+        };
 
         let Ok(sem_permit) = Arc::clone(&self.inner.global_sem).try_acquire_owned() else {
             drop(bot_guard);
@@ -895,36 +1095,48 @@ impl BotManager {
 
         let run_id = Uuid::new_v4().to_string();
         let spec_for_run = {
-            let mut guard = self.inner.state.lock().await;
-            let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == id).cloned() else {
-                return Err(BotError::NotFound);
-            };
-            if let Some(existing_active) = guard
-                .bots_file
-                .runtime
-                .get(id)
-                .and_then(|rt| rt.active_run_id.clone())
-            {
-                return Ok(DispatchRunOutcome::AlreadyRunning {
-                    active_run_id: Some(existing_active),
-                });
-            }
+            let _persist_guard = self.inner.persist_lock.lock().await;
+            let (spec, staged) = {
+                let guard = self.inner.state.lock().await;
+                let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == id).cloned() else {
+                    return Err(BotError::NotFound);
+                };
+                if let Some(existing_active) = guard
+                    .bots_file
+                    .runtime
+                    .get(id)
+                    .and_then(|rt| rt.active_run_id.clone())
+                {
+                    return Ok(DispatchRunOutcome::AlreadyRunning {
+                        active_run_id: Some(existing_active),
+                    });
+                }
 
-            let mut staged = guard.bots_file.clone();
-            staged.schema_version = BOTS_SCHEMA_VERSION;
-            let rt = staged.runtime.entry(spec.id.clone()).or_default();
-            rt.reset_daily_if_needed(&spec.schedule.timezone, now);
-            rt.active_run_id = Some(run_id.clone());
-            rt.status = BotStatus::Running;
-            rt.last_gate_denial = None;
-            rt.runs_today = rt.runs_today.saturating_add(1);
-            if spec.enabled && rt.next_run_at.is_none_or(|next| next <= now) {
-                rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
-                    .ok()
-                    .flatten();
+                let mut staged = guard.bots_file.clone();
+                staged.schema_version = BOTS_SCHEMA_VERSION;
+                let rt = staged.runtime.entry(spec.id.clone()).or_default();
+                rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+                rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
+                rt.active_run_id = Some(run_id.clone());
+                rt.status = BotStatus::Running;
+                rt.last_gate_denial = None;
+                rt.runs_today = rt.runs_today.saturating_add(1);
+                if spec.enabled {
+                    if let Some(planned) = planned_next_run_at {
+                        rt.next_run_at = planned;
+                    } else if rt.next_run_at.is_none_or(|next| next <= now) {
+                        rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
+                            .ok()
+                            .flatten();
+                    }
+                }
+                (spec, staged)
+            };
+            let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+            {
+                let mut guard = self.inner.state.lock().await;
+                guard.bots_file = staged;
             }
-            persist_bots_atomic(&self.inner.bots_path, &staged).await?;
-            guard.bots_file = staged;
             self.inner.bump_generation();
             spec
         };
@@ -942,9 +1154,11 @@ impl BotManager {
         let run_id_for_task = run_id.clone();
 
         tokio::spawn(async move {
-            let _bot_guard = bot_guard;
-            let _sem_permit = sem_permit;
+            // Declared first so `_bot_guard` and `_sem_permit` drop BEFORE `_active_guard`
+            // decrements `active_runs` (AcqRel), guaranteeing permits are free once `active_run_count() == 0`.
             let _active_guard = active_guard;
+            let _sem_permit = sem_permit;
+            let _bot_guard = bot_guard;
 
             let req = runner::RunRequest {
                 bot: spec_for_run.clone(),
@@ -974,106 +1188,193 @@ impl BotManager {
         })
     }
 
+    async fn record_deferred_wake_denial(
+        &self,
+        bot_id: &str,
+        gate_decision: &GateDecision,
+        now: DateTime<Utc>,
+    ) {
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let staged = {
+            let guard = self.inner.state.lock().await;
+            let Some(spec) = guard
+                .bots_file
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .cloned()
+            else {
+                return;
+            };
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            let pending_cnt = count_pending_for_bot(&staged.needs_you, bot_id);
+            let rt = staged.runtime.entry(bot_id.to_owned()).or_default();
+            rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+            rt.last_gate_denial = gate_decision.deny_reason;
+            if rt.active_run_id.is_none() {
+                rt.status = if !spec.enabled {
+                    BotStatus::Paused
+                } else if pending_cnt > 0 {
+                    BotStatus::NeedsYou
+                } else {
+                    BotStatus::BlockedByGate
+                };
+            }
+            staged
+        };
+        if let Ok(staged) = persist_bots_atomic(&self.inner.bots_path, staged).await {
+            let mut guard = self.inner.state.lock().await;
+            guard.bots_file = staged;
+            self.inner.bump_generation();
+        }
+    }
+
     async fn record_gate_denial(
         &self,
         bot_id: &str,
         trigger: BotRunTrigger,
         gate_decision: &GateDecision,
+        planned_next_run_at: Option<Option<DateTime<Utc>>>,
         now: DateTime<Utc>,
     ) {
-        let mut guard = self.inner.state.lock().await;
-        let Some(spec) = guard
-            .bots_file
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .cloned()
-        else {
-            return;
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let (staged_bots, staged_runs) = {
+            let guard = self.inner.state.lock().await;
+            let Some(spec) = guard
+                .bots_file
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .cloned()
+            else {
+                return;
+            };
+
+            let mut staged_bots = guard.bots_file.clone();
+            staged_bots.schema_version = BOTS_SCHEMA_VERSION;
+            let pending_cnt = count_pending_for_bot(&staged_bots.needs_you, bot_id);
+            let rt = staged_bots.runtime.entry(bot_id.to_owned()).or_default();
+            rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+            rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
+            rt.last_gate_denial = gate_decision.deny_reason;
+            rt.last_outcome = Some(BotRunOutcome::SkippedByGate);
+            if rt.active_run_id.is_none() {
+                rt.status = if !spec.enabled {
+                    BotStatus::Paused
+                } else if pending_cnt > 0 {
+                    BotStatus::NeedsYou
+                } else {
+                    BotStatus::BlockedByGate
+                };
+            }
+            if spec.enabled
+                && matches!(trigger, BotRunTrigger::Scheduled | BotRunTrigger::CatchUp)
+            {
+                if let Some(planned) = planned_next_run_at {
+                    rt.next_run_at = planned;
+                } else if rt.next_run_at.is_none_or(|next| next <= now) {
+                    rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
+                        .ok()
+                        .flatten();
+                }
+            }
+
+            let staged_runs = if trigger != BotRunTrigger::DryRun
+                && gate_decision.deny_reason != Some(GateDenyReason::AlreadyRunning)
+            {
+                let reason_label = gate_decision
+                    .deny_reason
+                    .map_or("gate_denied", GateDenyReason::as_str);
+                let skipped_record = BotRunRecord {
+                    id: Uuid::new_v4().to_string(),
+                    bot_id: spec.id.clone(),
+                    bot_name: spec.name.clone(),
+                    trigger,
+                    outcome: BotRunOutcome::SkippedByGate,
+                    provider: spec.provider,
+                    account_id: spec.account_id.clone(),
+                    account_label: None,
+                    model: spec.model.clone(),
+                    started_at: now,
+                    finished_at: Some(now),
+                    duration_ms: Some(0),
+                    exit_code: None,
+                    summary: format!("Skipped by quota gate ({reason_label})"),
+                    output_redacted: String::new(),
+                    diff_redacted: None,
+                    worktree_path: None,
+                    worktree_branch: None,
+                    redactions_applied: 0,
+                    est_cost_usd: None,
+                    needs_you_id: None,
+                    gate_decision: Some(gate_decision.clone()),
+                };
+                rt.last_run_at = Some(now);
+                rt.last_run_id = Some(skipped_record.id.clone());
+
+                let mut sr = guard.runs_file.clone();
+                sr.schema_version = BOTS_SCHEMA_VERSION;
+                sr.runs.insert(0, skipped_record);
+                enforce_run_retention(&mut sr.runs);
+                Some(sr)
+            } else {
+                None
+            };
+
+            (staged_bots, staged_runs)
         };
 
-        let mut staged_bots = guard.bots_file.clone();
-        staged_bots.schema_version = BOTS_SCHEMA_VERSION;
-        let pending_cnt = count_pending_for_bot(&staged_bots.needs_you, bot_id);
-        let rt = staged_bots.runtime.entry(bot_id.to_owned()).or_default();
-        rt.reset_daily_if_needed(&spec.schedule.timezone, now);
-        rt.last_gate_denial = gate_decision.deny_reason;
-        rt.last_outcome = Some(BotRunOutcome::SkippedByGate);
-        if rt.active_run_id.is_none() {
-            rt.status = if !spec.enabled {
-                BotStatus::Paused
-            } else if pending_cnt > 0 {
-                BotStatus::NeedsYou
-            } else {
-                BotStatus::BlockedByGate
-            };
-        }
-        if spec.enabled
-            && matches!(trigger, BotRunTrigger::Scheduled | BotRunTrigger::CatchUp)
-            && rt.next_run_at.is_none_or(|next| next <= now)
-        {
-            rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
-                .ok()
-                .flatten();
-        }
-
-        if trigger != BotRunTrigger::DryRun
-            && gate_decision.deny_reason != Some(GateDenyReason::AlreadyRunning)
-        {
-            let reason_label = gate_decision
-                .deny_reason
-                .map_or("gate_denied", GateDenyReason::as_str);
-            let skipped_record = BotRunRecord {
-                id: Uuid::new_v4().to_string(),
-                bot_id: spec.id.clone(),
-                bot_name: spec.name.clone(),
-                trigger,
-                outcome: BotRunOutcome::SkippedByGate,
-                provider: spec.provider,
-                account_id: spec.account_id.clone(),
-                account_label: None,
-                model: spec.model.clone(),
-                started_at: now,
-                finished_at: Some(now),
-                duration_ms: Some(0),
-                exit_code: None,
-                summary: format!("Skipped by quota gate ({reason_label})"),
-                output_redacted: String::new(),
-                diff_redacted: None,
-                worktree_path: None,
-                worktree_branch: None,
-                redactions_applied: 0,
-                est_cost_usd: None,
-                needs_you_id: None,
-                gate_decision: Some(gate_decision.clone()),
-            };
-            rt.last_run_at = Some(now);
-            rt.last_run_id = Some(skipped_record.id.clone());
-
-            let mut staged_runs = guard.runs_file.clone();
-            staged_runs.schema_version = BOTS_SCHEMA_VERSION;
-            staged_runs.runs.insert(0, skipped_record);
-            enforce_run_retention(&mut staged_runs.runs);
-            if persist_runs_atomic(&self.inner.runs_path, &staged_runs)
-                .await
-                .is_ok()
-            {
-                guard.runs_file = staged_runs;
-            }
-        }
-
-        if persist_bots_atomic(&self.inner.bots_path, &staged_bots)
+        let persisted_runs = match staged_runs {
+            Some(sr) => persist_runs_atomic(&self.inner.runs_path, sr).await.ok(),
+            None => None,
+        };
+        let persisted_bots = persist_bots_atomic(&self.inner.bots_path, staged_bots)
             .await
-            .is_ok()
-        {
-            guard.bots_file = staged_bots;
+            .ok();
+
+        let mut guard = self.inner.state.lock().await;
+        if let Some(sr) = persisted_runs {
+            guard.runs_file = sr;
+        }
+        if let Some(sb) = persisted_bots {
+            guard.bots_file = sb;
             self.inner.bump_generation();
         }
     }
 
+    pub(crate) fn note_scheduler_tick(&self, now: DateTime<Utc>) -> bool {
+        let mut clock = self
+            .inner
+            .scheduler_clock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let wake_at = match *clock {
+            None => now,
+            Some((last_tick, prev_wake)) => {
+                let delta = (now - last_tick).num_seconds();
+                if delta > scheduler::WAKE_GAP_DETECT_SECS || delta < 0 {
+                    now
+                } else {
+                    prev_wake
+                }
+            }
+        };
+        *clock = Some((now, wake_at));
+        let since_wake = (now - wake_at).num_seconds();
+        (0..=scheduler::WAKE_STALE_QUOTA_GRACE_SECS).contains(&since_wake)
+    }
+
+    #[allow(dead_code)]
     pub async fn snapshot_for_scheduler(&self) -> Vec<(BotSpec, BotRuntimeState)> {
+        self.snapshot_for_scheduler_at(Utc::now()).await
+    }
+
+    pub async fn snapshot_for_scheduler_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<(BotSpec, BotRuntimeState)> {
         let guard = self.inner.state.lock().await;
-        let now = Utc::now();
         let mut out = Vec::with_capacity(guard.bots_file.bots.len());
         for spec in &guard.bots_file.bots {
             let mut rt = guard
@@ -1088,40 +1389,62 @@ impl BotManager {
         out
     }
 
+    #[allow(dead_code)]
     pub async fn apply_scheduler_runtime(
         &self,
         bot_id: &str,
         rt: BotRuntimeState,
     ) -> Result<(), BotError> {
-        let mut guard = self.inner.state.lock().await;
-        let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == bot_id) else {
-            return Err(BotError::NotFound);
+        self.apply_scheduler_runtime_at(bot_id, rt, Utc::now())
+            .await
+    }
+
+    pub async fn apply_scheduler_runtime_at(
+        &self,
+        bot_id: &str,
+        rt: BotRuntimeState,
+        now: DateTime<Utc>,
+    ) -> Result<(), BotError> {
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let staged = {
+            let guard = self.inner.state.lock().await;
+            let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == bot_id) else {
+                return Err(BotError::NotFound);
+            };
+
+            let current = guard
+                .bots_file
+                .runtime
+                .get(bot_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut merged = current.clone();
+            merged.next_run_at = if spec.enabled
+                && !matches!(spec.schedule.schedule, BotScheduleKind::ManualOnly)
+            {
+                rt.next_run_at
+            } else {
+                None
+            };
+            if merged.backoff_until.is_none() && rt.backoff_until.is_some() {
+                merged.backoff_until = rt.backoff_until;
+            }
+            merged.backoff_until = scheduler::clamp_backoff_until(merged.backoff_until, now);
+            if runtime_eq(&current, &merged) {
+                return Ok(());
+            }
+
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            staged.runtime.insert(bot_id.to_owned(), merged);
+            staged
         };
 
-        let current = guard
-            .bots_file
-            .runtime
-            .get(bot_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut merged = current.clone();
-        merged.next_run_at = if spec.enabled && !matches!(spec.schedule.schedule, BotScheduleKind::ManualOnly) {
-            rt.next_run_at
-        } else {
-            None
-        };
-        if rt.backoff_until.is_some() && merged.backoff_until.is_none() {
-            merged.backoff_until = rt.backoff_until;
+        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+        {
+            let mut guard = self.inner.state.lock().await;
+            guard.bots_file = staged;
         }
-        if runtime_eq(&current, &merged) {
-            return Ok(());
-        }
-
-        let mut staged = guard.bots_file.clone();
-        staged.schema_version = BOTS_SCHEMA_VERSION;
-        staged.runtime.insert(bot_id.to_owned(), merged);
-        persist_bots_atomic(&self.inner.bots_path, &staged).await?;
-        guard.bots_file = staged;
         self.inner.bump_generation();
         Ok(())
     }
@@ -1196,103 +1519,131 @@ async fn finalize_bot_run(
 
     let mut notify_ny: Option<NeedsYouItem> = None;
     let mut notify_success = false;
+    let mut evicted_worktrees: Vec<String> = Vec::new();
 
     {
-        let mut guard = inner.state.lock().await;
-        let current_spec = guard
-            .bots_file
-            .bots
-            .iter()
-            .find(|b| b.id == bot_snapshot.id)
-            .cloned();
+        let _persist_guard = inner.persist_lock.lock().await;
+        let (runs_to_persist, bots_to_persist) = {
+            let mut guard = inner.state.lock().await;
+            let current_spec = guard
+                .bots_file
+                .bots
+                .iter()
+                .find(|b| b.id == bot_snapshot.id)
+                .cloned();
 
-        let mut staged_runs = guard.runs_file.clone();
-        staged_runs.schema_version = BOTS_SCHEMA_VERSION;
-        if current_spec.is_some() {
-            staged_runs.runs.insert(0, record.clone());
-            enforce_run_retention(&mut staged_runs.runs);
-            if let Err(err) = persist_runs_atomic(&inner.runs_path, &staged_runs).await {
-                tracing::error!("Failed to persist bot_runs.json: {err}");
+            let runs_to_persist = if current_spec.is_some() {
+                let mut staged_runs = guard.runs_file.clone();
+                staged_runs.schema_version = BOTS_SCHEMA_VERSION;
+                staged_runs.runs.insert(0, record.clone());
+                enforce_run_retention(&mut staged_runs.runs);
+                guard.runs_file = staged_runs.clone();
+                Some(staged_runs)
             } else {
-                guard.runs_file = staged_runs;
-            }
-        }
+                None
+            };
 
-        if let Some(spec) = current_spec {
-            let mut staged_bots = guard.bots_file.clone();
-            staged_bots.schema_version = BOTS_SCHEMA_VERSION;
+            let bots_to_persist = if let Some(spec) = current_spec {
+                let mut staged_bots = guard.bots_file.clone();
+                staged_bots.schema_version = BOTS_SCHEMA_VERSION;
 
-            if let Some(ref ny_item) = prepared_needs_you {
-                staged_bots.needs_you.insert(0, ny_item.clone());
-                prune_needs_you_history(&mut staged_bots.needs_you);
-                if spec.notify_on_needs_you {
-                    notify_ny = Some(ny_item.clone());
-                }
-            } else if record.outcome == BotRunOutcome::Success && spec.notify_on_success {
-                notify_success = true;
-            }
-
-            let pending_cnt = count_pending_for_bot(&staged_bots.needs_you, &spec.id);
-            let rt = staged_bots.runtime.entry(spec.id.clone()).or_default();
-            rt.reset_daily_if_needed(&spec.schedule.timezone, finish_now);
-            if rt.active_run_id.as_deref() == Some(run_id) {
-                rt.active_run_id = None;
-            }
-            rt.last_run_at = Some(finish_now);
-            rt.last_run_id = Some(record.id.clone());
-            rt.last_outcome = Some(record.outcome);
-            if let Some(cost) = record.est_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
-                rt.spend_today_usd += cost;
-            }
-
-            match record.outcome {
-                BotRunOutcome::Success | BotRunOutcome::NeedsYou => {
-                    rt.consecutive_failures = 0;
-                    rt.backoff_until = None;
-                    rt.last_error = None;
-                    rt.status = idle_or_needs_you_status(spec.enabled, pending_cnt);
-                }
-                BotRunOutcome::Failed | BotRunOutcome::TimedOut => {
-                    rt.last_error = Some(record.summary.clone());
-                    if transient_failure || record.outcome == BotRunOutcome::TimedOut {
-                        rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
-                        let delay = scheduler::backoff_duration(rt.consecutive_failures);
-                        rt.backoff_until = Some(finish_now + delay);
-                    } else {
-                        rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                if let Some(ref ny_item) = prepared_needs_you {
+                    staged_bots.needs_you.insert(0, ny_item.clone());
+                    for wt in prune_needs_you_history(&mut staged_bots.needs_you) {
+                        push_unique_worktree(&mut evicted_worktrees, Some(wt.as_str()));
                     }
-                    rt.status = if spec.enabled {
-                        BotStatus::Error
-                    } else {
-                        BotStatus::Paused
-                    };
+                    if spec.notify_on_needs_you {
+                        notify_ny = Some(ny_item.clone());
+                    }
+                } else if record.outcome == BotRunOutcome::Success && spec.notify_on_success {
+                    notify_success = true;
                 }
-                BotRunOutcome::Cancelled => {
-                    rt.status = idle_or_needs_you_status(spec.enabled, pending_cnt);
-                }
-                BotRunOutcome::SkippedByGate => {
-                    rt.status = if spec.enabled {
-                        BotStatus::BlockedByGate
-                    } else {
-                        BotStatus::Paused
-                    };
-                }
-            }
 
-            if spec.enabled && rt.next_run_at.is_none_or(|next| next <= finish_now) {
-                rt.next_run_at = scheduler::compute_next_run(&spec.schedule, finish_now)
-                    .ok()
-                    .flatten();
-            }
+                let pending_cnt = count_pending_for_bot(&staged_bots.needs_you, &spec.id);
+                let rt = staged_bots.runtime.entry(spec.id.clone()).or_default();
+                rt.reset_daily_if_needed(&spec.schedule.timezone, finish_now);
+                rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, finish_now);
+                if rt.active_run_id.as_deref() == Some(run_id) {
+                    rt.active_run_id = None;
+                }
+                rt.last_run_at = Some(finish_now);
+                rt.last_run_id = Some(record.id.clone());
+                rt.last_outcome = Some(record.outcome);
+                if let Some(cost) = record.est_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+                    let started_bucket =
+                        local_day_bucket(&spec.schedule.timezone, record.started_at);
+                    if rt.day_bucket.as_deref() == Some(started_bucket.as_str()) {
+                        rt.spend_today_usd += cost;
+                    }
+                }
 
-            let persist_res = persist_bots_atomic(&inner.bots_path, &staged_bots).await;
-            guard.bots_file = staged_bots;
-            inner.refresh_pending_counter(&guard.bots_file.needs_you);
-            inner.bump_generation();
-            if let Err(err) = persist_res {
-                tracing::error!("Failed to persist bots.json: {err}");
-            }
+                match record.outcome {
+                    BotRunOutcome::Success | BotRunOutcome::NeedsYou => {
+                        rt.consecutive_failures = 0;
+                        rt.backoff_until = None;
+                        rt.last_error = None;
+                        rt.status = idle_or_needs_you_status(spec.enabled, pending_cnt);
+                    }
+                    BotRunOutcome::Failed | BotRunOutcome::TimedOut => {
+                        rt.last_error = Some(record.summary.clone());
+                        if transient_failure || record.outcome == BotRunOutcome::TimedOut {
+                            rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                            let delay = scheduler::backoff_duration(rt.consecutive_failures);
+                            rt.backoff_until = Some(finish_now + delay);
+                        } else {
+                            rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                        }
+                        rt.status = if spec.enabled {
+                            BotStatus::Error
+                        } else {
+                            BotStatus::Paused
+                        };
+                    }
+                    BotRunOutcome::Cancelled => {
+                        rt.status = idle_or_needs_you_status(spec.enabled, pending_cnt);
+                    }
+                    BotRunOutcome::SkippedByGate => {
+                        rt.status = if spec.enabled {
+                            BotStatus::BlockedByGate
+                        } else {
+                            BotStatus::Paused
+                        };
+                    }
+                }
+
+                if spec.enabled && rt.next_run_at.is_none_or(|next| next <= finish_now) {
+                    rt.next_run_at = scheduler::compute_next_run(&spec.schedule, finish_now)
+                        .ok()
+                        .flatten();
+                }
+
+                // Always commit finalized runtime state in memory before disk I/O so a transient
+                // fsync error can never wedge `rt.active_run_id` in `BotStatus::Running`.
+                guard.bots_file = staged_bots.clone();
+                inner.refresh_pending_counter(&guard.bots_file.needs_you);
+                inner.bump_generation();
+                Some(staged_bots)
+            } else {
+                None
+            };
+
+            (runs_to_persist, bots_to_persist)
+        };
+
+        if let Some(staged_runs) = runs_to_persist
+            && let Err(err) = persist_runs_atomic(&inner.runs_path, staged_runs).await
+        {
+            tracing::error!("Failed to persist bot_runs.json: {err}");
         }
+        if let Some(staged_bots) = bots_to_persist
+            && let Err(err) = persist_bots_atomic(&inner.bots_path, staged_bots).await
+        {
+            tracing::error!("Failed to persist bots.json: {err}");
+        }
+    }
+
+    if !evicted_worktrees.is_empty() {
+        remove_worktrees_best_effort(evicted_worktrees).await;
     }
 
     if let Some(ref item) = notify_ny {
@@ -1330,18 +1681,33 @@ fn spec_from_create_request(id: String, req: CreateBotRequest, now: DateTime<Utc
     }
 }
 
+#[allow(dead_code)]
 fn validate_and_normalize_spec(raw: BotSpec) -> Result<BotSpec, BotError> {
+    validate_and_normalize_spec_with_dir(raw, None)
+}
+
+fn validate_and_normalize_spec_with_dir(
+    mut raw: BotSpec,
+    extra_store_dir: Option<&Path>,
+) -> Result<BotSpec, BotError> {
     if raw.name.trim().is_empty() {
         return Err(BotError::Validation(
             "bot name must not be empty".to_owned(),
         ));
     }
-    if raw.cwd.trim().is_empty() || raw.cwd.contains('\0') {
-        return Err(BotError::Validation("bot cwd must not be empty".to_owned()));
-    }
+    let canon_cwd = runner::validate_and_canonicalize_bot_cwd(&raw.cwd, extra_store_dir)
+        .map_err(BotError::Validation)?;
+    raw.cwd = canon_cwd.to_string_lossy().into_owned();
     if raw.prompt.trim().is_empty() {
         return Err(BotError::Validation(
             "bot prompt must not be empty".to_owned(),
+        ));
+    }
+    if let Some(max_spend) = raw.gate.max_daily_spend_usd
+        && (!max_spend.is_finite() || max_spend < 0.0)
+    {
+        return Err(BotError::Validation(
+            "max_daily_spend_usd must be a non-negative finite number".to_owned(),
         ));
     }
     validate_schedule(&raw.schedule)?;
@@ -1354,6 +1720,11 @@ fn validate_schedule(schedule: &BotSchedule) -> Result<(), BotError> {
     {
         return Err(BotError::Validation(
             "active_hours must be between 0 and 23".to_owned(),
+        ));
+    }
+    if !models::is_valid_timezone(&schedule.timezone) {
+        return Err(BotError::Validation(
+            "unsupported or invalid schedule timezone".to_owned(),
         ));
     }
     match &schedule.schedule {
@@ -1375,9 +1746,15 @@ fn validate_schedule(schedule: &BotSchedule) -> Result<(), BotError> {
                 ));
             }
         }
-        BotScheduleKind::ManualOnly => {}
+        BotScheduleKind::ManualOnly => return Ok(()),
     }
-    Ok(())
+    match scheduler::compute_next_run(schedule, Utc::now()) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(BotError::Validation(
+            "schedule matches no upcoming execution slot within search horizon".to_owned(),
+        )),
+        Err(err) => Err(BotError::Validation(format!("invalid schedule: {err}"))),
+    }
 }
 
 fn preview_next_scheduled_runs(
@@ -1403,56 +1780,124 @@ fn resolve_execution_target(
     spec: &BotSpec,
     gate_decision: &GateDecision,
     store: &PersistedStore,
-) -> (ProviderKind, Option<String>, Option<String>) {
-    if let Some(provider) = gate_decision.selected_provider {
-        return (
-            provider,
-            gate_decision.selected_account_id.clone(),
-            gate_decision.selected_account_label.clone(),
-        );
-    }
+) -> Option<(ProviderKind, Option<String>, Option<String>)> {
+    let req_account_id = spec
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_model = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    if let Some(ref acc_id) = spec.account_id
-        && let Some(acc) = store.accounts.iter().find(|a| &a.id == acc_id)
+    let account_matches_spec = |acc: &AccountRecord| -> bool {
+        acc.enabled
+            && spec.provider.is_none_or(|p| acc.provider == p)
+            && req_account_id.is_none_or(|id| acc.id == id)
+            && !crate::routing::is_account_depleted_for_failover(acc, req_model)
+    };
+
+    if gate_decision.admitted
+        && let Some(provider) = gate_decision.selected_provider
     {
-        return (acc.provider, Some(acc.id.clone()), Some(acc.label.clone()));
-    }
-
-    if let Some(provider) = spec.provider {
-        let matched: Option<&AccountRecord> = store
-            .accounts
-            .iter()
-            .find(|a| a.enabled && a.provider == provider);
-        return (
-            provider,
-            matched
-                .map(|a| a.id.clone())
-                .or_else(|| spec.account_id.clone()),
-            matched.map(|a| a.label.clone()),
-        );
+        if let Some(ref sel_id) = gate_decision.selected_account_id {
+            if let Some(acc) = store
+                .accounts
+                .iter()
+                .find(|a| &a.id == sel_id && a.enabled && a.provider == provider)
+                && spec.provider.is_none_or(|p| p == acc.provider)
+                && req_account_id.is_none_or(|id| id == acc.id)
+            {
+                return Some((
+                    acc.provider,
+                    Some(acc.id.clone()),
+                    Some(acc.label.clone()),
+                ));
+            }
+            return None;
+        }
+        if spec.provider.is_none_or(|p| p == provider) && req_account_id.is_none() {
+            return Some((
+                provider,
+                None,
+                gate_decision.selected_account_label.clone(),
+            ));
+        }
+        return None;
     }
 
     if let Some(best) = gate_decision
         .candidates
         .iter()
+        .filter(|c| c.deny_reason != Some(GateDenyReason::QuotaDepletedOrBankedTrap))
+        .filter(|c| {
+            store
+                .accounts
+                .iter()
+                .any(|a| a.id == c.account_id && account_matches_spec(a))
+        })
         .max_by(|a, b| {
             a.remaining_pct
                 .unwrap_or(-1.0)
                 .total_cmp(&b.remaining_pct.unwrap_or(-1.0))
         })
     {
-        return (
+        return Some((
             best.provider,
             Some(best.account_id.clone()),
             Some(best.label.clone()),
-        );
+        ));
     }
 
-    if let Some(acc) = store.accounts.iter().find(|a| a.enabled) {
-        return (acc.provider, Some(acc.id.clone()), Some(acc.label.clone()));
-    }
+    store
+        .accounts
+        .iter()
+        .find(|a| account_matches_spec(a))
+        .map(|acc| (acc.provider, Some(acc.id.clone()), Some(acc.label.clone())))
+}
 
-    (ProviderKind::Codex, spec.account_id.clone(), None)
+fn recompute_daily_usage_for_timezone(
+    rt: &mut BotRuntimeState,
+    bot_id: &str,
+    tz: &str,
+    now: DateTime<Utc>,
+    runs: &[BotRunRecord],
+) {
+    let today = local_day_bucket(tz, now);
+    let mut count = u32::from(rt.active_run_id.is_some());
+    let mut spend = 0.0_f64;
+    for run in runs.iter().filter(|r| r.bot_id == bot_id) {
+        if run.outcome == BotRunOutcome::SkippedByGate || run.trigger == BotRunTrigger::DryRun {
+            continue;
+        }
+        if local_day_bucket(tz, run.started_at) == today {
+            count = count.saturating_add(1);
+            if let Some(cost) = run.est_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+                spend += cost;
+            }
+        }
+    }
+    rt.day_bucket = Some(today);
+    rt.runs_today = count;
+    rt.spend_today_usd = spend;
+}
+
+fn push_unique_worktree(out: &mut Vec<String>, maybe_path: Option<&str>) {
+    if let Some(clean) = maybe_path.map(str::trim).filter(|s| !s.is_empty())
+        && !out.iter().any(|existing| existing == clean)
+    {
+        out.push(clean.to_owned());
+    }
+}
+
+async fn remove_worktrees_best_effort(paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        for wt_path in paths {
+            let _ = crate::harness::worktree::remove_worktree(&wt_path);
+        }
+    })
+    .await;
 }
 
 fn truncate_utf8_compact(s: &mut String, max_bytes: usize) {
@@ -1487,9 +1932,10 @@ fn enforce_run_retention(runs: &mut Vec<BotRunRecord>) {
     }
 }
 
-fn prune_needs_you_history(items: &mut Vec<NeedsYouItem>) {
+fn prune_needs_you_history(items: &mut Vec<NeedsYouItem>) -> Vec<String> {
+    let mut evicted_worktrees = Vec::new();
     if items.len() <= MAX_NEEDS_YOU_HISTORY {
-        return;
+        return evicted_worktrees;
     }
     let pending_count = count_pending_needs_you(items);
     let mut non_pending_budget = MAX_NEEDS_YOU_HISTORY.saturating_sub(pending_count);
@@ -1500,9 +1946,11 @@ fn prune_needs_you_history(items: &mut Vec<NeedsYouItem>) {
             non_pending_budget -= 1;
             true
         } else {
+            push_unique_worktree(&mut evicted_worktrees, item.worktree_path.as_deref());
             false
         }
     });
+    evicted_worktrees
 }
 
 fn count_pending_needs_you(items: &[NeedsYouItem]) -> usize {
@@ -1595,6 +2043,48 @@ fn runtime_eq(a: &BotRuntimeState, b: &BotRuntimeState) -> bool {
         && a.backoff_until == b.backoff_until
 }
 
+fn write_backup_file_0600(path: &Path, tag: &str, raw_bytes: Option<&[u8]>) -> Option<PathBuf> {
+    use std::io::{Read, Write};
+    let bytes = match raw_bytes {
+        Some(b) => b.to_vec(),
+        None => {
+            let mut read_opts = std::fs::OpenOptions::new();
+            read_opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                read_opts.custom_flags(runner::unix_open_nofollow_nonblock_flags());
+            }
+            let file = read_opts.open(path).ok()?;
+            if !file.metadata().ok()?.file_type().is_file() {
+                return None;
+            }
+            let mut buf = Vec::new();
+            file.take(16 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+            buf
+        }
+    };
+
+    let bak = path.with_extension(format!(
+        "json.{tag}.{}.{}.bak",
+        Utc::now().timestamp(),
+        Uuid::new_v4().simple()
+    ));
+    let mut write_opts = std::fs::OpenOptions::new();
+    write_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        write_opts.mode(0o600);
+    }
+    let mut out = write_opts.open(&bak).ok()?;
+    if out.write_all(&bytes).and_then(|()| out.sync_all()).is_err() {
+        let _ = std::fs::remove_file(&bak);
+        return None;
+    }
+    Some(bak)
+}
+
 fn load_json_with_backup<T>(path: &Path, label: &str) -> (T, bool)
 where
     T: serde::de::DeserializeOwned + Default,
@@ -1602,37 +2092,45 @@ where
     if !path.exists() {
         return (T::default(), false);
     }
-    let backup_and_default = |tag: &str, err: &dyn std::fmt::Display| -> (T, bool) {
-        tracing::error!("Failed to load {label} ({tag}): {err}; backing up");
-        let bak = path.with_extension(format!("json.{tag}.{}.bak", Utc::now().timestamp()));
-        let _ = std::fs::copy(path, bak);
-        (T::default(), true)
-    };
+    let backup_and_default =
+        |tag: &str, err: &dyn std::fmt::Display, raw: Option<&[u8]>| -> (T, bool) {
+            tracing::error!("Failed to load {label} ({tag}): {err}; backing up");
+            let _ = write_backup_file_0600(path, tag, raw);
+            (T::default(), true)
+        };
     match std::fs::read(path) {
         Ok(raw) => match serde_json::from_slice::<T>(&raw) {
             Ok(parsed) => (parsed, false),
-            Err(err) => backup_and_default("corrupt", &err),
+            Err(err) => backup_and_default("corrupt", &err, Some(&raw)),
         },
-        Err(err) => backup_and_default("readerr", &err),
+        Err(err) => backup_and_default("readerr", &err, None),
     }
 }
 
-async fn persist_bots_atomic(path: &Path, data: &PersistedBotsFile) -> Result<(), BotError> {
+async fn persist_bots_atomic(
+    path: &Path,
+    payload: PersistedBotsFile,
+) -> Result<PersistedBotsFile, BotError> {
     let target = path.to_path_buf();
-    let payload = data.clone();
-    tokio::task::spawn_blocking(move || crate::store::write_json_atomic_0600(&target, &payload))
-        .await
-        .map_err(|e| BotError::Internal(format!("bots.json persist join error: {e}")))?
-        .map_err(|e| BotError::Internal(format!("failed to write bots.json: {e}")))
+    tokio::task::spawn_blocking(move || {
+        crate::store::write_json_atomic_0600(&target, &payload).map(|()| payload)
+    })
+    .await
+    .map_err(|e| BotError::Internal(format!("bots.json persist join error: {e}")))?
+    .map_err(|e| BotError::Internal(format!("failed to write bots.json: {e}")))
 }
 
-async fn persist_runs_atomic(path: &Path, data: &PersistedBotRunsFile) -> Result<(), BotError> {
+async fn persist_runs_atomic(
+    path: &Path,
+    payload: PersistedBotRunsFile,
+) -> Result<PersistedBotRunsFile, BotError> {
     let target = path.to_path_buf();
-    let payload = data.clone();
-    tokio::task::spawn_blocking(move || crate::store::write_json_atomic_0600(&target, &payload))
-        .await
-        .map_err(|e| BotError::Internal(format!("bot_runs.json persist join error: {e}")))?
-        .map_err(|e| BotError::Internal(format!("failed to write bot_runs.json: {e}")))
+    tokio::task::spawn_blocking(move || {
+        crate::store::write_json_atomic_0600(&target, &payload).map(|()| payload)
+    })
+    .await
+    .map_err(|e| BotError::Internal(format!("bot_runs.json persist join error: {e}")))?
+    .map_err(|e| BotError::Internal(format!("failed to write bot_runs.json: {e}")))
 }
 
 #[cfg(test)]
@@ -2144,5 +2642,528 @@ mod tests {
             mgr.get_bot(&bot.spec.id).await.unwrap().status,
             BotStatus::Idle
         );
+    }
+
+    #[tokio::test]
+    async fn validates_cwd_timezone_unsatisfiable_schedule_and_enforces_0700_dir_and_0600_bak() {
+        let tmp = TempDirGuard::new("sec-validation");
+        let data_dir = tmp.path().join("nocap-data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Write synthetic store.json + corrupt bots.json to verify 0700 dir chmod and 0600 UUID .bak
+        std::fs::write(data_dir.join("store.json"), r#"{"ledger_version":2}"#).unwrap();
+        std::fs::write(data_dir.join("bots.json"), b"{corrupt-json").unwrap();
+
+        let host: Arc<dyn BotHost> = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(data_dir.clone(), host);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "data_dir must be tightened to 0700");
+
+            let baks: Vec<PathBuf> = std::fs::read_dir(&data_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("bots.json.corrupt.") && n.ends_with(".bak"))
+                })
+                .collect();
+            assert_eq!(baks.len(), 1, "corrupt bots.json must produce one .bak backup");
+            let bak_mode = std::fs::metadata(&baks[0]).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bak_mode, 0o600, ".bak file must have strict 0600 permissions");
+        }
+
+        let safe_repo = tmp.path().join("safe-repo");
+        std::fs::create_dir_all(&safe_repo).unwrap();
+
+        // Reject relative, dash-prefixed, credential dirs, and data_dir (store.json parent)
+        for bad_cwd in [
+            "relative/path",
+            "-o",
+            "../escape",
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            data_dir.to_str().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    mgr.create_bot(sample_create_req(bad_cwd)).await,
+                    Err(BotError::Validation(_))
+                ),
+                "expected create_bot to reject cwd '{bad_cwd}'"
+            );
+        }
+
+        // Reject unrecognized timezone strings
+        let mut bad_tz = sample_create_req(safe_repo.to_str().unwrap());
+        bad_tz.schedule.timezone = "Mars/Olympus".to_owned();
+        assert!(matches!(
+            mgr.create_bot(bad_tz).await,
+            Err(BotError::Validation(_))
+        ));
+
+        // Reject non-ManualOnly schedules with compute_next_run == Ok(None)
+        let mut disjoint_sched = sample_create_req(safe_repo.to_str().unwrap());
+        disjoint_sched.schedule.schedule = BotScheduleKind::Cron {
+            expr: "0 3 * * *".to_owned(),
+        };
+        disjoint_sched.schedule.active_hours = Some(ActiveHours {
+            start_hour: 9,
+            end_hour: 18,
+        });
+        assert!(matches!(
+            mgr.create_bot(disjoint_sched).await,
+            Err(BotError::Validation(_))
+        ));
+
+        let mut leap_disjoint = sample_create_req(safe_repo.to_str().unwrap());
+        leap_disjoint.schedule.active_hours = Some(ActiveHours {
+            start_hour: 9,
+            end_hour: 18,
+        });
+        leap_disjoint.schedule.schedule = BotScheduleKind::Cron {
+            expr: "30 4 29 2 *".to_owned(),
+        };
+        assert!(matches!(
+            mgr.create_bot(leap_disjoint).await,
+            Err(BotError::Validation(_))
+        ));
+
+        // Comma-list wildcards (`1,*` and `*,1`) must both be rejected symmetrically
+        for list_wild in ["0 9 30 2 1,*", "0 9 30 2 *,1"] {
+            let mut bad_list = sample_create_req(safe_repo.to_str().unwrap());
+            bad_list.schedule.schedule = BotScheduleKind::Cron {
+                expr: list_wild.to_owned(),
+            };
+            assert!(matches!(
+                mgr.create_bot(bad_list).await,
+                Err(BotError::Validation(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn bypass_gate_refuses_disabled_bot_depleted_trap_and_disabled_or_cross_provider_accounts() {
+        let tmp = TempDirGuard::new("bypass-gate");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let data_dir = tmp.path().join("data");
+        let bins = write_mock_cli(tmp.path(), "mock-ok.sh", "echo ok");
+
+        let now = Utc::now();
+        let trap_codex = AccountRecord {
+            id: "codex-trap".to_owned(),
+            provider: ProviderKind::Codex,
+            source: AccountSource::OAuth,
+            label: "Codex Trap".to_owned(),
+            email: None,
+            plan: Some("Pro".to_owned()),
+            native_app_note: None,
+            preferred_browser: None,
+            task_tags: Vec::new(),
+            billing: BillingInfo::default(),
+            manual_banked_resets: Vec::new(),
+            api_banked_resets: vec![crate::models::BankedResetCredit {
+                id: "br-1".to_owned(),
+                label: "Expiring Reset".to_owned(),
+                expires_at: Some(now + chrono::Duration::hours(2)),
+                source: "api".to_owned(),
+                grant_id: None,
+                usable_now: Some(true),
+                use_requires_limit: Some(true),
+                effective_expires_at: None,
+                cutoff_by_subscription: None,
+                survival_policy: None,
+                clears: Vec::new(),
+            }],
+            windows: vec![QuotaWindow {
+                id: "seven_day".to_owned(),
+                label: "Weekly (7d)".to_owned(),
+                remaining_percent: Some(0.0),
+                used_percent: Some(100.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now + chrono::Duration::days(4)),
+                extra_note: None,
+            }],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: Some(now),
+            last_error: None,
+            enabled: true,
+            credentials: None,
+            claimed_perks: Vec::new(),
+        };
+        let mut disabled_claude = trap_codex.clone();
+        disabled_claude.id = "claude-disabled".to_owned();
+        disabled_claude.provider = ProviderKind::Claude;
+        disabled_claude.enabled = false;
+        disabled_claude.api_banked_resets.clear();
+        disabled_claude.windows[0].remaining_percent = Some(80.0);
+        disabled_claude.windows[0].used_percent = Some(20.0);
+
+        let host = Arc::new(TestHost {
+            store: StdRwLock::new(Arc::new(PersistedStore {
+                ledger_version: 2,
+                accounts: vec![trap_codex, disabled_claude],
+                ..Default::default()
+            })),
+            events: StdMutex::new(Vec::new()),
+            needs_you_alerts: StdMutex::new(Vec::new()),
+        });
+        let mgr = BotManager::load(data_dir, host.clone()).with_bins(bins);
+
+        // 1. Disabled bot refused even when bypass_gate == true
+        let mut disabled_req = sample_create_req(repo_dir.to_str().unwrap());
+        disabled_req.enabled = false;
+        let disabled_bot = mgr.create_bot(disabled_req).await.unwrap();
+        let out_disabled = mgr
+            .dispatch_run(&disabled_bot.spec.id, BotRunTrigger::Manual, true, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_disabled,
+            DispatchRunOutcome::Denied { ref gate }
+                if gate.deny_reason == Some(GateDenyReason::BotDisabled)
+        ));
+
+        // 2. 0% QuotaDepletedOrBankedTrap refused even when bypass_gate == true
+        let mut trap_req = sample_create_req(repo_dir.to_str().unwrap());
+        trap_req.provider = Some(ProviderKind::Codex);
+        let trap_bot = mgr.create_bot(trap_req).await.unwrap();
+        let out_trap = mgr
+            .dispatch_run(&trap_bot.spec.id, BotRunTrigger::Manual, true, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_trap,
+            DispatchRunOutcome::Denied { ref gate }
+                if gate.deny_reason == Some(GateDenyReason::QuotaDepletedOrBankedTrap)
+        ));
+
+        // 3. Disabled pinned account / cross-provider fallback refused even when bypass_gate == true
+        let mut claude_req = sample_create_req(repo_dir.to_str().unwrap());
+        claude_req.provider = Some(ProviderKind::Claude);
+        claude_req.account_id = Some("claude-disabled".to_owned());
+        let claude_bot = mgr.create_bot(claude_req).await.unwrap();
+        let out_claude = mgr
+            .dispatch_run(&claude_bot.spec.id, BotRunTrigger::Manual, true, true)
+            .await
+            .unwrap();
+        assert!(matches!(out_claude, DispatchRunOutcome::Denied { .. }));
+    }
+
+    #[tokio::test]
+    async fn cleans_up_orphaned_worktrees_on_dismiss_expire_and_delete_bot() {
+        let tmp = TempDirGuard::new("wt-cleanup");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=nocap",
+                    "-c",
+                    "user.email=nocap@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&repo_dir, &["init", "--quiet"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "--quiet", "-m", "init"]);
+
+        let wt_dismiss = crate::harness::worktree::create_worktree(
+            repo_dir.to_str().unwrap(),
+            Some("wt-dismiss"),
+        )
+        .unwrap();
+        let wt_expire = crate::harness::worktree::create_worktree(
+            repo_dir.to_str().unwrap(),
+            Some("wt-expire"),
+        )
+        .unwrap();
+        let wt_delete = crate::harness::worktree::create_worktree(
+            repo_dir.to_str().unwrap(),
+            Some("wt-delete"),
+        )
+        .unwrap();
+        assert!(Path::new(&wt_dismiss.path).exists());
+        assert!(Path::new(&wt_expire.path).exists());
+        assert!(Path::new(&wt_delete.path).exists());
+
+        let host: Arc<dyn BotHost> = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(tmp.path().join("data"), host);
+        let bot = mgr
+            .create_bot(sample_create_req(repo_dir.to_str().unwrap()))
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        {
+            let mut guard = mgr.inner.state.lock().await;
+            guard.bots_file.needs_you = vec![
+                NeedsYouItem {
+                    id: "ny-dismiss".to_owned(),
+                    bot_id: bot.spec.id.clone(),
+                    bot_name: bot.spec.name.clone(),
+                    run_id: "r-dis".to_owned(),
+                    provider: ProviderKind::Codex,
+                    status: NeedsYouStatus::Pending,
+                    title: "Dismiss me".to_owned(),
+                    worktree_path: Some(wt_dismiss.path.clone()),
+                    worktree_branch: wt_dismiss.branch.clone(),
+                    created_at: now,
+                    expires_at: Some(now + chrono::Duration::hours(24)),
+                    ..Default::default()
+                },
+                NeedsYouItem {
+                    id: "ny-expire".to_owned(),
+                    bot_id: bot.spec.id.clone(),
+                    bot_name: bot.spec.name.clone(),
+                    run_id: "r-exp".to_owned(),
+                    provider: ProviderKind::Codex,
+                    status: NeedsYouStatus::Pending,
+                    title: "Expire me".to_owned(),
+                    worktree_path: Some(wt_expire.path.clone()),
+                    worktree_branch: wt_expire.branch.clone(),
+                    created_at: now - chrono::Duration::hours(25),
+                    expires_at: Some(now - chrono::Duration::minutes(1)),
+                    ..Default::default()
+                },
+                NeedsYouItem {
+                    id: "ny-delete".to_owned(),
+                    bot_id: bot.spec.id.clone(),
+                    bot_name: bot.spec.name.clone(),
+                    run_id: "r-del".to_owned(),
+                    provider: ProviderKind::Codex,
+                    status: NeedsYouStatus::Pending,
+                    title: "Delete bot".to_owned(),
+                    worktree_path: Some(wt_delete.path.clone()),
+                    worktree_branch: wt_delete.branch.clone(),
+                    created_at: now,
+                    expires_at: Some(now + chrono::Duration::hours(24)),
+                    ..Default::default()
+                },
+            ];
+            mgr.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+        }
+
+        // 1. respond_needs_you("dismiss") removes wt_dismiss
+        mgr.respond_needs_you(
+            "ny-dismiss",
+            RespondNeedsYouRequest {
+                action_id: "dismiss".to_owned(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !Path::new(&wt_dismiss.path).exists(),
+            "dismiss must remove orphaned worktree"
+        );
+
+        // 2. expire_needs_you removes wt_expire
+        assert_eq!(mgr.expire_needs_you(now).await, 1);
+        assert!(
+            !Path::new(&wt_expire.path).exists(),
+            "expire_needs_you must remove orphaned worktree"
+        );
+
+        // 3. delete_bot removes wt_delete
+        mgr.delete_bot(&bot.spec.id).await.unwrap();
+        assert!(
+            !Path::new(&wt_delete.path).exists(),
+            "delete_bot must remove orphaned worktree"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_retries_on_concurrency_limit_and_post_wake_stale_quota_and_attributes_cross_midnight_spend() {
+        let tmp = TempDirGuard::new("sched-retry");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let bins = write_mock_cli(tmp.path(), "mock-sleep.sh", "sleep 0.25\necho done");
+
+        let host = TestHost::with_healthy_codex();
+        let t0 = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 20, 10, 0, 10).unwrap();
+        {
+            let mut store_guard = host.store.write().unwrap();
+            let mut cloned = (**store_guard).clone();
+            cloned.accounts[0].last_synced_at = Some(t0 - chrono::Duration::seconds(30));
+            *store_guard = Arc::new(cloned);
+        }
+
+        let mgr = Arc::new(
+            BotManager::load(tmp.path().join("data"), host.clone()).with_bins(bins),
+        );
+
+        // 1. ConcurrencyLimited preservation across 3 simultaneous due bots (MAX_CONCURRENT_BOT_RUNS == 2)
+        let mut bot_ids = Vec::new();
+        for i in 0..3 {
+            let mut req = sample_create_req(repo_dir.to_str().unwrap());
+            req.name = format!("Concurrent Bot {i}");
+            req.schedule.active_hours = None;
+            req.schedule.schedule = BotScheduleKind::Cron {
+                expr: "0 * * * *".to_owned(),
+            };
+            let created = mgr.create_bot(req).await.unwrap();
+            bot_ids.push(created.spec.id);
+        }
+        {
+            let mut guard = mgr.inner.state.lock().await;
+            for id in &bot_ids {
+                if let Some(rt) = guard.bots_file.runtime.get_mut(id) {
+                    rt.next_run_at = Some(t0 - chrono::Duration::seconds(5));
+                }
+            }
+        }
+
+        scheduler::run_tick(&mgr, t0).await;
+        // 2 bots started, 3rd bot hit ConcurrencyLimited and MUST still have next_run_at <= t0
+        let still_due_count = {
+            let guard = mgr.inner.state.lock().await;
+            bot_ids
+                .iter()
+                .filter(|id| {
+                    guard
+                        .bots_file
+                        .runtime
+                        .get(*id)
+                        .and_then(|rt| rt.next_run_at)
+                        .is_some_and(|next| next <= t0)
+                })
+                .count()
+        };
+        assert_eq!(
+            still_due_count, 1,
+            "3rd concurrency-limited bot must retain due next_run_at for next tick retry"
+        );
+
+        for _ in 0..40 {
+            if mgr.active_run_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Next 15s tick dispatches the 3rd bot!
+        scheduler::run_tick(&mgr, t0 + chrono::Duration::seconds(15)).await;
+        for _ in 0..40 {
+            if mgr.active_run_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        for id in &bot_ids {
+            assert_eq!(
+                mgr.list_runs(id, 10).await.unwrap().total,
+                1,
+                "all 3 due bots must execute once after concurrency retry"
+            );
+        }
+
+        // 2. Post-wake CatchUp with StaleQuota within 2m grace preserves next_run_at until sync refreshes
+        let wake_t = t0 + chrono::Duration::hours(6);
+        {
+            // Quota last synced 6h ago -> StaleQuota at wake_t
+            let mut guard = mgr.inner.state.lock().await;
+            if let Some(rt) = guard.bots_file.runtime.get_mut(&bot_ids[0]) {
+                rt.next_run_at = Some(t0 + chrono::Duration::hours(1));
+            }
+            for id in &bot_ids[1..] {
+                if let Some(rt) = guard.bots_file.runtime.get_mut(id) {
+                    rt.next_run_at = Some(wake_t + chrono::Duration::hours(1));
+                }
+            }
+        }
+        scheduler::run_tick(&mgr, wake_t).await;
+        let preserved_due = {
+            let guard = mgr.inner.state.lock().await;
+            guard.bots_file.runtime[&bot_ids[0]].next_run_at
+        };
+        assert_eq!(
+            preserved_due,
+            Some(t0 + chrono::Duration::hours(1)),
+            "post-wake CatchUp denied by StaleQuota within 2m grace must preserve due next_run_at"
+        );
+
+        // Background quota sync finishes 15s after wake -> next tick dispatches the CatchUp run!
+        {
+            let mut store_guard = host.store.write().unwrap();
+            let mut cloned = (**store_guard).clone();
+            cloned.accounts[0].last_synced_at = Some(wake_t + chrono::Duration::seconds(10));
+            *store_guard = Arc::new(cloned);
+        }
+        scheduler::run_tick(&mgr, wake_t + chrono::Duration::seconds(15)).await;
+        for _ in 0..40 {
+            if mgr.active_run_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.list_runs(&bot_ids[0], 10).await.unwrap().total, 2);
+
+        // 3. Cross-midnight run (started Day 1 23:59 UTC, finished Day 2 00:01 UTC) must NOT charge Day 2 spend
+        let spec_0 = mgr.get_bot(&bot_ids[0]).await.unwrap().spec;
+        let day1_start = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 20, 23, 59, 0).unwrap();
+        let day2_finish = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 0, 1, 0).unwrap();
+        finalize_bot_run(
+            &mgr.inner,
+            &spec_0,
+            "run-cross-midnight",
+            BotRunTrigger::Scheduled,
+            ProviderKind::Codex,
+            GateDecision::allow(
+                ProviderKind::Codex,
+                "codex-1".to_owned(),
+                "Codex #1".to_owned(),
+                Vec::new(),
+                day1_start,
+            ),
+            runner::RunExecution {
+                record: BotRunRecord {
+                    id: "run-cross-midnight".to_owned(),
+                    bot_id: spec_0.id.clone(),
+                    bot_name: spec_0.name.clone(),
+                    trigger: BotRunTrigger::Scheduled,
+                    outcome: BotRunOutcome::Success,
+                    started_at: day1_start,
+                    finished_at: Some(day2_finish),
+                    est_cost_usd: Some(1.75),
+                    summary: "ok".to_owned(),
+                    ..Default::default()
+                },
+                needs_you: None,
+                transient_failure: false,
+            },
+        )
+        .await;
+        {
+            let guard = mgr.inner.state.lock().await;
+            let rt = &guard.bots_file.runtime[&spec_0.id];
+            assert_eq!(rt.day_bucket.as_deref(), Some("2026-12-21"));
+            assert_eq!(
+                rt.spend_today_usd, 0.0,
+                "Day 1 run finishing after midnight must not charge Day 2 spend_today_usd"
+            );
+        }
     }
 }

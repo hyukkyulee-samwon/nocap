@@ -69,8 +69,8 @@ pub struct SequencerSimulation {
 
 fn percent(w: &QuotaWindow) -> Option<f64> {
     w.remaining_percent
-        .or_else(|| w.used_percent.map(|p| 100.0 - p))
         .filter(|p| p.is_finite())
+        .or_else(|| w.used_percent.filter(|p| p.is_finite()).map(|p| 100.0 - p))
         .map(|p| p.clamp(0.0, 100.0))
 }
 
@@ -109,29 +109,60 @@ struct Pool<'a> {
 
 impl Pool<'_> {
     fn remaining(&self) -> Option<f64> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let mut min_pct: Option<f64> = None;
+        for w in &self.windows {
+            let p = percent(w)?;
+            min_pct = Some(match min_pct {
+                Some(cur) => cur.min(p),
+                None => p,
+            });
+        }
+        min_pct
+    }
+
+    fn has_depleted_window(&self) -> bool {
         self.windows
             .iter()
             .filter_map(|w| percent(w))
-            .min_by(f64::total_cmp)
+            .any(|v| v <= EMPTY_PCT)
     }
 
     fn quota(&self) -> AccountModelQuota {
         let remaining_pct = self.remaining();
+        let any_depleted = self.has_depleted_window();
         AccountModelQuota {
-            remaining_pct,
+            remaining_pct: if remaining_pct.is_none() && any_depleted {
+                self.windows
+                    .iter()
+                    .filter_map(|w| percent(w))
+                    .min_by(f64::total_cmp)
+            } else {
+                remaining_pct
+            },
             pool_label: self.label.map(str::to_owned),
-            is_known: remaining_pct.is_some(),
-            depleted: remaining_pct.is_some_and(|v| v <= EMPTY_PCT),
+            is_known: remaining_pct.is_some() || any_depleted,
+            depleted: any_depleted,
         }
     }
 
     fn gauges(&self) -> (Option<f64>, Option<f64>) {
         let min_for = |session| {
-            self.windows
+            let mut min_pct: Option<f64> = None;
+            for w in self
+                .windows
                 .iter()
                 .filter(|w| is_primary_5h_window(w) == session)
-                .filter_map(|w| percent(w))
-                .min_by(f64::total_cmp)
+            {
+                let p = percent(w)?;
+                min_pct = Some(match min_pct {
+                    Some(cur) => cur.min(p),
+                    None => p,
+                });
+            }
+            min_pct
         };
         (min_for(true), min_for(false))
     }
@@ -434,7 +465,13 @@ fn candidate<'a>(
     if !pool.windows.is_empty() {
         (rec.session_remaining, rec.weekly_remaining) = pool.gauges();
     }
-    let remaining = rec.weekly_remaining.or(rec.session_remaining);
+    let pool_unknown =
+        !pool.windows.is_empty() && pool.remaining().is_none() && !pool.has_depleted_window();
+    let remaining = if pool_unknown {
+        None
+    } else {
+        rec.weekly_remaining.or(rec.session_remaining)
+    };
     if rec.protected_pct > 0.0 && model.is_some() {
         rec.eligible_remaining_pct = remaining.map(|p| (p - rec.protected_pct).max(0.0));
     }
@@ -973,5 +1010,61 @@ mod tests {
         let released = sim(420);
         assert_eq!(released.channels[0].weekly_7d_pct, Some(43.0));
         assert_eq!(released.channels[0].status, "ready");
+    }
+
+    #[test]
+    fn nan_or_missing_binding_window_recovers_used_percent_or_fails_closed() {
+        // 1. remaining_percent = NaN with valid used_percent = 95.0 recovers 5.0% instead of dropping window
+        let mut acc_recover = account(Codex, 85.0);
+        acc_recover.windows = vec![
+            QuotaWindow {
+                id: "seven_day".into(),
+                label: "Weekly (7d)".into(),
+                remaining_percent: Some(f64::NAN),
+                used_percent: Some(95.0),
+                window_seconds: Some(604_800),
+                resets_at: Some(now() + Duration::hours(72)),
+                extra_note: None,
+            },
+            window("five_hour", "Session (5h)", 85.0, 180),
+        ];
+        let q_recover = resolve_record_model_quota(&acc_recover, None);
+        assert!(q_recover.is_known);
+        assert_eq!(q_recover.remaining_pct, Some(5.0));
+        assert!(!q_recover.depleted);
+
+        // 2. remaining_percent = NaN and used_percent = None on weekly window MUST NOT admit on 5h window alone
+        let mut acc_nan = acc_recover.clone();
+        acc_nan.windows[0].used_percent = None;
+        let q_nan = resolve_record_model_quota(&acc_nan, None);
+        assert!(!q_nan.is_known);
+        assert_eq!(q_nan.remaining_pct, None);
+        assert!(!q_nan.depleted);
+
+        let dash_nan = dashboard(vec![acc_nan]);
+        let plan_nan = plan_execution(&dash_nan, &RoutingQuery::default());
+        assert!(!plan_nan.ready_to_launch);
+        assert_eq!(plan_nan.blocking_reason.as_deref(), Some("Quota unknown"));
+
+        // 3. Scoped Opus window = NaN fails closed for Opus while Sonnet remains known
+        let mut claude_scoped = account(Claude, 85.0);
+        claude_scoped.windows.extend([
+            QuotaWindow {
+                id: "seven_day_opus".into(),
+                label: "Opus Weekly".into(),
+                remaining_percent: Some(f64::NAN),
+                used_percent: None,
+                window_seconds: Some(604_800),
+                resets_at: Some(now() + Duration::hours(72)),
+                extra_note: None,
+            },
+            window("seven_day_sonnet", "Sonnet Weekly", 60.0, 700),
+        ]);
+        let q_opus = resolve_record_model_quota(&claude_scoped, Some("opus"));
+        assert!(!q_opus.is_known);
+        assert_eq!(q_opus.remaining_pct, None);
+        let q_sonnet = resolve_record_model_quota(&claude_scoped, Some("sonnet"));
+        assert!(q_sonnet.is_known);
+        assert_eq!(q_sonnet.remaining_pct, Some(60.0));
     }
 }
