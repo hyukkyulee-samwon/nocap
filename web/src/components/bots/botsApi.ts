@@ -20,18 +20,27 @@ const RUN_TIMEOUT = 180_000;
 
 const etagCache = new Map<string, { etag: string; data: unknown }>();
 const inflightGet = new Map<string, Promise<unknown>>();
+let cacheEpoch = 0;
 
-function invalidateBotsCache() {
+export function invalidateBotsCache() {
+  cacheEpoch += 1;
   etagCache.clear();
+  inflightGet.clear();
 }
 
-async function botRequest<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT): Promise<T> {
+async function botRequest<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = TIMEOUT,
+  acceptedStatuses?: readonly number[],
+): Promise<T> {
   const isGet = !init?.method || init.method === 'GET';
   if (isGet && !init?.signal) {
     const active = inflightGet.get(path);
     if (active) return active as Promise<T>;
   }
   if (!isGet) invalidateBotsCache();
+  const reqEpoch = cacheEpoch;
 
   const run = (async (): Promise<T> => {
     const ctrl = new AbortController();
@@ -54,7 +63,8 @@ async function botRequest<T>(path: string, init?: RequestInit, timeoutMs = TIMEO
       };
       const res = await fetch(path, { ...init, headers, signal: ctrl.signal });
       if (res.status === 304 && cached) return cached.data as T;
-      if (!res.ok) {
+      const isAccepted = Boolean(acceptedStatuses?.includes(res.status));
+      if (!res.ok && !isAccepted) {
         let msg = `HTTP ${res.status}`;
         try {
           const b = await res.json();
@@ -67,8 +77,8 @@ async function botRequest<T>(path: string, init?: RequestInit, timeoutMs = TIMEO
       }
       const text = await res.text();
       const data = text ? (JSON.parse(text) as T) : (undefined as T);
-      const etag = isGet ? res.headers.get('etag') : null;
-      if (etag) {
+      const etag = res.ok && isGet ? res.headers.get('etag') : null;
+      if (etag && reqEpoch === cacheEpoch) {
         if (etagCache.size >= 32) etagCache.delete(etagCache.keys().next().value!);
         etagCache.set(path, { etag, data });
       }
@@ -128,17 +138,59 @@ export const botsApi = {
     botRequest<DryRunResponse>(bp(id, '/dry-run'), { ...send('POST'), ...(signal ? { signal } : {}) }),
 
   runBot: async (id: string, req?: RunNowRequest): Promise<RunBotResponse> => {
-    const raw = await botRequest<Record<string, unknown>>(bp(id, '/run'), send('POST', req ?? {}), RUN_TIMEOUT);
-    const statusTag = typeof raw?.status === 'string' ? raw.status : undefined;
+    const raw = await botRequest<Record<string, unknown>>(
+      bp(id, '/run'),
+      send('POST', req ?? {}),
+      RUN_TIMEOUT,
+      [409, 429],
+    );
+    const codeTag = typeof raw?.code === 'string' ? raw.code : undefined;
+    const errStr =
+      typeof raw?.error === 'string'
+        ? raw.error
+        : typeof raw?.message === 'string'
+          ? raw.message
+          : undefined;
+    const inferredConflictStatus =
+      !raw?.status && !codeTag && errStr
+        ? /concurren/i.test(errStr)
+          ? 'concurrency_limited'
+          : /already.*(running|progress)/i.test(errStr)
+            ? 'already_running'
+            : undefined
+        : undefined;
+    const rawStatus =
+      typeof raw?.status === 'string' ? raw.status : (codeTag ?? inferredConflictStatus);
+    if (
+      rawStatus &&
+      rawStatus !== 'started' &&
+      rawStatus !== 'denied' &&
+      rawStatus !== 'already_running' &&
+      rawStatus !== 'concurrency_limited'
+    ) {
+      const errMsg =
+        typeof raw?.error === 'string' && raw.error
+          ? raw.error
+          : typeof raw?.message === 'string' && raw.message
+            ? raw.message
+            : 'HTTP 409';
+      throw new HttpError(409, errMsg);
+    }
+    const statusTag = rawStatus as RunBotResponse['status'];
     const ok = typeof raw?.ok === 'boolean' ? raw.ok : statusTag === 'started';
     return {
       ok,
-      status: statusTag as RunBotResponse['status'],
+      status: statusTag,
       run_id: typeof raw?.run_id === 'string' ? raw.run_id : null,
       active_run_id: typeof raw?.active_run_id === 'string' ? raw.active_run_id : null,
       record: (raw?.record as RunBotResponse['record']) ?? null,
       gate: (raw?.gate as RunBotResponse['gate']) ?? null,
-      message: typeof raw?.message === 'string' ? raw.message : null,
+      message:
+        typeof raw?.message === 'string'
+          ? raw.message
+          : typeof raw?.error === 'string'
+            ? raw.error
+            : null,
     };
   },
 

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   CheckCircle2,
   Clock,
+  EyeOff,
   FileDiff,
   GitBranch,
   History,
@@ -24,7 +25,8 @@ export interface NeedsYouInboxProps {
   privacy: boolean;
   presentationMode: boolean;
   highlightId?: string | null;
-  busyKey?: string | null;
+  busyKeys?: ReadonlySet<string>;
+  botIndexById?: ReadonlyMap<string, number>;
   onFilterChange: (filter: 'pending' | 'all') => void;
   onRefresh: () => void;
   onRespond: (item: NeedsYouItem, actionId: string, note: string) => Promise<void>;
@@ -115,7 +117,8 @@ export function NeedsYouInbox({
   privacy,
   presentationMode,
   highlightId,
-  busyKey,
+  busyKeys,
+  botIndexById,
   onFilterChange,
   onRefresh,
   onRespond,
@@ -126,6 +129,7 @@ export function NeedsYouInbox({
   const txt = BOTS_TEXT[lang];
   const t = botsTr(lang);
   const ko = lang === 'ko';
+  const blindMergeBlocked = privacy && !presentationMode;
 
   return (
     <section className="space-y-3">
@@ -169,8 +173,20 @@ export function NeedsYouInbox({
             const isHighlighted = highlightId === item.id;
             const note = notes[item.id] ?? '';
             const showDiff = expandedDiffs[item.id] ?? true;
-            const itemBusy = Boolean(busyKey && busyKey.startsWith(`${item.id}:`));
-            const botLabel = maskBotName(item.bot_name, idx, presentationMode);
+            let itemBusy = false;
+            if (busyKeys && busyKeys.size > 0) {
+              const prefix = `${item.id}:`;
+              for (const k of busyKeys) {
+                if (k.startsWith(prefix)) {
+                  itemBusy = true;
+                  break;
+                }
+              }
+            }
+            const botIdx = botIndexById?.get(item.bot_id) ?? idx;
+            const botLabel = maskBotName(item.bot_name, botIdx, presentationMode);
+            const hasMergeAction =
+              isPending && item.suggested_actions.some(act => act.id === 'merge_worktree');
 
             return (
               <article
@@ -274,6 +290,15 @@ export function NeedsYouInbox({
                 {/* Pending Action Controls vs Resolution Footer */}
                 {isPending ? (
                   <div className="space-y-2.5 border-t border-dashed border-[var(--border)] pt-3">
+                    {hasMergeAction && blindMergeBlocked && (
+                      <div
+                        data-tone="warn"
+                        className="te-chip flex items-start gap-2 rounded-[5px] border px-2.5 py-1.5 text-[11px] leading-relaxed"
+                      >
+                        <EyeOff className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+                        <span>{txt.privacyMergeBlockedHint}</span>
+                      </div>
+                    )}
                     <Input
                       value={note}
                       disabled={presentationMode || itemBusy}
@@ -285,15 +310,22 @@ export function NeedsYouInbox({
                     <div className="flex flex-wrap items-center gap-2">
                       {item.suggested_actions.map(act => {
                         const { className, tone } = actionButtonClass(act);
-                        const thisBusy = busyKey === `${item.id}:${act.id}`;
+                        const thisBusy = Boolean(busyKeys?.has(`${item.id}:${act.id}`));
+                        const isBlindMerge = act.id === 'merge_worktree' && blindMergeBlocked;
                         const label = ko ? act.label_ko : act.label_en;
                         return (
                           <button
                             key={act.id}
                             type="button"
                             data-tone={tone}
-                            disabled={presentationMode || itemBusy}
-                            title={presentationMode ? txt.demoReadOnlyBanner : undefined}
+                            disabled={presentationMode || itemBusy || isBlindMerge}
+                            title={
+                              presentationMode
+                                ? txt.demoReadOnlyBanner
+                                : isBlindMerge
+                                  ? txt.privacyMergeBlockedHint
+                                  : undefined
+                            }
                             onClick={() => void onRespond(item, act.id, note)}
                             className={className}
                           >

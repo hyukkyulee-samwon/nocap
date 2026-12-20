@@ -540,6 +540,39 @@ func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLo
     return isUIVisible ? .active : .background
 }
 
+fileprivate func isDaemonDownConnectionError(_ error: Error?, depth: Int = 0) -> Bool {
+    guard let error, depth < 4 else { return false }
+    if let urlError = error as? URLError {
+        switch urlError.code {
+        case .cannotConnectToHost, .networkConnectionLost, .cannotFindHost, .notConnectedToInternet:
+            return true
+        default:
+            break
+        }
+    }
+    let nsError = error as NSError
+    if nsError.domain == NSURLErrorDomain {
+        switch nsError.code {
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorCannotFindHost, NSURLErrorNotConnectedToInternet:
+            return true
+        default:
+            break
+        }
+    }
+    if nsError.domain == NSPOSIXErrorDomain {
+        switch Int32(nsError.code) {
+        case ECONNREFUSED, ECONNRESET, EPIPE:
+            return true
+        default:
+            break
+        }
+    }
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+        return isDaemonDownConnectionError(underlying, depth: depth + 1)
+    }
+    return false
+}
+
 // MARK: - RadarStore
 
 final class RadarStore: ObservableObject {
@@ -749,6 +782,14 @@ final class RadarStore: ObservableObject {
         }
     }
 
+    fileprivate func clearActiveBotRunsForDaemonDown(notifyStatus: Bool = true) {
+        cache.invalidate("bots")
+        let changed = activeBotRunCount != 0
+        activeBotRunCount = 0
+        if changed && notifyStatus { onStatusChange?() }
+        publishKeepAwake()
+    }
+
     fileprivate func applyBotsOutcome(_ outcome: ConditionalFetchCache.Outcome<TRBotsListResponse>) {
         switch outcome {
         case .unchanged:
@@ -756,15 +797,10 @@ final class RadarStore: ObservableObject {
         case .updated(let response):
             botsFailures = 0
             applyBotsList(response)
-        case .failed:
+        case .failed(let error):
             botsFailures += 1
-            if botsFailures >= failureLimit {
-                cache.invalidate("bots")
-                if activeBotRunCount != 0 {
-                    activeBotRunCount = 0
-                    onStatusChange?()
-                }
-                publishKeepAwake()
+            if isDaemonDownConnectionError(error) || botsFailures >= failureLimit {
+                clearActiveBotRunsForDaemonDown(notifyStatus: true)
             }
         }
     }
@@ -1031,7 +1067,11 @@ final class RadarStore: ObservableObject {
                         self.applyDashboard(decoded)
                     case .failed(let error):
                         self.dashboardFailures += 1
+                        if isDaemonDownConnectionError(error ?? err) {
+                            self.clearActiveBotRunsForDaemonDown(notifyStatus: false)
+                        }
                         if self.dashboardFailures >= self.failureLimit {
+                            self.clearActiveBotRunsForDaemonDown(notifyStatus: false)
                             self.keepAwakeForBankedRedeem = false; self.hasArmedBankedRedeem = false; self.publishKeepAwake()
                         }
                         if let nsErr = err as NSError? {
@@ -3610,6 +3650,49 @@ private func testNativeShell() throws {
     precondition(!remoteStore.isKeepAwakeNeeded && keepAwakeChanges == [true, false])
     for _ in 0..<4 { remoteStore.applyRemoteStatus(.failed(nil)) }
     precondition(remoteStore.remote == nil && !remoteStore.isKeepAwakeNeeded)
+
+    // Daemon-down / connection-refused errors release bot keep-awake immediately on the first failure
+    // instead of holding idleSystemSleepDisabled across failureLimit × 120s.
+    let botShutdownStore = RadarStore()
+    var botShutdownKeepAwake: [Bool] = []
+    var botShutdownStatusChanges = 0
+    botShutdownStore.onKeepAwakeChange = { botShutdownKeepAwake.append($0) }
+    botShutdownStore.onStatusChange = { botShutdownStatusChanges += 1 }
+    let activeBotsPayload = try JSONDecoder().decode(
+        TRBotsListResponse.self,
+        from: Data(#"{"bots":[],"active_run_count":2,"pending_needs_you_count":0}"#.utf8)
+    )
+    botShutdownStore.applyBotsOutcome(.updated(activeBotsPayload))
+    precondition(botShutdownStore.activeBotRunCount == 2 && botShutdownStore.isKeepAwakeNeeded)
+    precondition(botShutdownKeepAwake == [true] && botShutdownStatusChanges == 1)
+    // A single transient timeout while the daemon is busy does NOT drop keep-awake immediately.
+    botShutdownStore.applyBotsOutcome(.failed(URLError(.timedOut)))
+    precondition(botShutdownStore.activeBotRunCount == 2 && botShutdownStore.isKeepAwakeNeeded)
+    // Connection-refused (cannotConnectToHost) clears activeBotRunCount = 0 immediately on 1st failure.
+    botShutdownStore.applyBotsOutcome(.failed(URLError(.cannotConnectToHost)))
+    precondition(botShutdownStore.activeBotRunCount == 0 && !botShutdownStore.hasActiveBotRun && !botShutdownStore.isKeepAwakeNeeded)
+    precondition(botShutdownKeepAwake == [true, false] && botShutdownStatusChanges == 2)
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false,
+                                     isUIVisible: false, isKeepAwakeNeeded: botShutdownStore.isKeepAwakeNeeded,
+                                     keepAwakeForBankedRedeem: false).interval == nil)
+    // networkConnectionLost also releases bot keep-awake immediately on 1st failure.
+    botShutdownStore.applyBotsOutcome(.updated(activeBotsPayload))
+    precondition(botShutdownStore.activeBotRunCount == 2 && botShutdownStore.isKeepAwakeNeeded)
+    botShutdownStore.applyBotsOutcome(.failed(URLError(.networkConnectionLost)))
+    precondition(botShutdownStore.activeBotRunCount == 0 && !botShutdownStore.isKeepAwakeNeeded)
+    precondition(botShutdownKeepAwake == [true, false, true, false] && botShutdownStatusChanges == 4)
+    // POSIX ECONNREFUSED (direct or wrapped) also releases bot keep-awake immediately.
+    let dashBotActive = try JSONDecoder().decode(
+        TRDashboard.self,
+        from: Data(#"{"recommendations":[],"accounts":[],"bots_active_runs":1,"bots_pending_needs_you":0}"#.utf8)
+    )
+    botShutdownStore.applyDashboard(dashBotActive)
+    precondition(botShutdownStore.activeBotRunCount == 1 && botShutdownStore.isKeepAwakeNeeded)
+    let posixRefused = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED))
+    precondition(isDaemonDownConnectionError(posixRefused) && !isDaemonDownConnectionError(URLError(.cancelled)))
+    botShutdownStore.applyBotsOutcome(.failed(posixRefused))
+    precondition(botShutdownStore.activeBotRunCount == 0 && !botShutdownStore.isKeepAwakeNeeded)
+    precondition(botShutdownKeepAwake == [true, false, true, false, true, false])
 
     let cache = ConditionalFetchCache(), url = NocapEndpoint.api("setup/status"), body = Data(#"{"launch_at_login":true}"#.utf8)
     let r200 = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "\"v1\""])!

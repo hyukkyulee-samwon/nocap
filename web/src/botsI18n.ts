@@ -88,6 +88,14 @@ const PAIRS = {
     '별도 임시 Git 워크트리에서만 파일 수정을 허용합니다. 변경이 없으면 자동 정리되며, 변경 발생 시 본 브랜치에 자동 반영하지 않고 24시간 만료 Needs You 승인 카드를 생성합니다.',
     'Edits happen strictly inside a disposable git worktree. Clean runs auto-prune; dirty/committed runs emit a 24h Needs You review card and never auto-merge into your working tree.',
   ],
+  permWorktreeConfirmLabel: [
+    '격리 Git 워크트리에서 에이전트가 자율적으로 파일을 수정·실행할 수 있음을 이해했으며 승인합니다.',
+    'I understand and confirm autonomous file edits inside an isolated git worktree.',
+  ],
+  permWorktreeConfirmRequired: [
+    '격리 워크트리 쓰기 모드를 사용하려면 주의 사항 확인 체크박스에 동의해 주세요.',
+    'Please confirm the isolated worktree write mode acknowledgment before saving.',
+  ],
 
   labelNextRun: ['다음 실행', 'NEXT RUN'],
   labelLastRun: ['최근 실행', 'LAST RUN'],
@@ -192,6 +200,18 @@ const PAIRS = {
   privacyHiddenRuns: [
     '프라이버시 모드가 켜져 있어 실행 출력과 Git 변경 Diff를 숨깁니다.',
     'Run output and git diff are hidden while privacy mask is active.',
+  ],
+  privacyMergeBlockedHint: [
+    '프라이버시 모드에서는 Diff 미리보기가 숨겨져 무검토 병합이 차단됩니다. 프라이버시 마스크를 끄고 변경 내용을 검토한 뒤 병합하세요.',
+    'Merge is disabled while Privacy mode hides the diff preview to prevent blind merges. Turn off Privacy mode to inspect changes first.',
+  ],
+  runConflictAlreadyRunning: [
+    '이미 실행 중입니다.',
+    'Bot run is already in progress.',
+  ],
+  runConflictConcurrencyLimited: [
+    '최대 동시 실행 수 한도에 도달했습니다. 진행 중인 실행이 끝난 뒤 다시 시도하세요.',
+    'Maximum concurrent bot runs reached. Try again once an active run finishes.',
   ],
 
   confirmDeleteTitle: ['쿼터 게이트 봇 삭제', 'Delete Quota-Gated Bot'],

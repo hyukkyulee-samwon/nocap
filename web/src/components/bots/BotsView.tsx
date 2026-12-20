@@ -10,6 +10,7 @@ import {
   Shield,
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
+import { HttpError } from '../../api';
 import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
 import { providerAccent } from '../../utils';
 import { BOTS_TEXT, botsTr, gateDenyLabel } from '../../botsI18n';
@@ -80,7 +81,7 @@ export function BotsView({
 
   const [dryRunMap, setDryRunMap] = useState<Record<string, DryRunResponse>>({});
   const [cardBusy, setCardBusy] = useState<Record<string, 'run' | 'dry_run' | 'toggle' | 'delete'>>({});
-  const [needsYouBusyKey, setNeedsYouBusyKey] = useState<string | null>(null);
+  const [needsYouBusyKeys, setNeedsYouBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [editorSeed, setEditorSeed] = useState<BotEditorSeed | null>(null);
@@ -92,6 +93,8 @@ export function BotsView({
   privacyRef.current = privacy;
   const countsCbRef = useRef(onCountsChange);
   countsCbRef.current = onCountsChange;
+  const fleetReqSeqRef = useRef(0);
+  const needsYouInFlightRef = useRef<Set<string>>(new Set());
 
   const safeErr = useCallback(
     (e: unknown, fallback: string) =>
@@ -101,12 +104,14 @@ export function BotsView({
 
   const loadFleet = useCallback(
     async (quiet = false) => {
+      const seq = ++fleetReqSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
         const [fleetRes, nyRes] = await Promise.all([
           botsApi.listBots(),
           botsApi.listNeedsYou(needsYouFilter),
         ]);
+        if (seq !== fleetReqSeqRef.current) return;
         setBots(fleetRes.bots);
         setActiveRunCount(fleetRes.active_run_count);
         const pending = nyRes.pending_count ?? fleetRes.pending_needs_you_count;
@@ -118,10 +123,13 @@ export function BotsView({
           pendingNeedsYou: pending,
         });
       } catch (e) {
+        if (seq !== fleetReqSeqRef.current) return;
         setLoadError(safeErr(e, t('봇 상태를 불러오지 못했습니다.', 'Could not load bots fleet.')));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (seq === fleetReqSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [needsYouFilter, safeErr, t],
@@ -179,12 +187,14 @@ export function BotsView({
     [],
   );
 
+  const botIndexById = useMemo(() => new Map(bots.map((b, i) => [b.spec.id, i])), [bots]);
+
   const botDisplayLabel = useCallback(
     (bot: BotView, fallbackIdx = 0) => {
-      const found = bots.findIndex(b => b.spec.id === bot.spec.id);
-      return maskBotName(bot.spec.name, found >= 0 ? found : fallbackIdx, privacy);
+      const found = botIndexById.get(bot.spec.id);
+      return maskBotName(bot.spec.name, found ?? fallbackIdx, presentationMode);
     },
-    [bots, privacy],
+    [botIndexById, presentationMode],
   );
 
   const handleDryRun = useCallback(
@@ -227,19 +237,47 @@ export function BotsView({
         if (res.ok) {
           onToast(t(`"${label}" 실행을 시작했습니다.`, `Started "${label}".`));
         } else {
-          const reason = res.gate?.deny_reason
-            ? gateDenyLabel(res.gate.deny_reason, lang)
-            : res.message ?? txt.simDenied;
+          let reason: string;
+          if (res.status === 'already_running' || res.gate?.deny_reason === 'already_running') {
+            reason = txt.runConflictAlreadyRunning;
+          } else if (res.status === 'concurrency_limited') {
+            reason = txt.runConflictConcurrencyLimited;
+          } else if (res.gate?.deny_reason) {
+            reason = gateDenyLabel(res.gate.deny_reason, lang);
+          } else {
+            reason = txt.simDenied;
+          }
           onToast(`${label}: ${reason}`);
         }
         await loadFleet(true);
       } catch (e) {
-        onToast(safeErr(e, t('봇 실행 요청에 실패했습니다.', 'Failed to trigger bot run.')));
+        if (e instanceof HttpError && (e.status === 409 || e.status === 429)) {
+          const isConcurrency = e.status === 429 || /concurren/i.test(e.message);
+          const reason = isConcurrency
+            ? txt.runConflictConcurrencyLimited
+            : txt.runConflictAlreadyRunning;
+          onToast(`${label}: ${reason}`);
+          void loadFleet(true);
+        } else {
+          onToast(safeErr(e, t('봇 실행 요청에 실패했습니다.', 'Failed to trigger bot run.')));
+        }
       } finally {
         setBotBusy(id, null);
       }
     },
-    [botDisplayLabel, lang, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t, txt.simDenied],
+    [
+      botDisplayLabel,
+      lang,
+      loadFleet,
+      onToast,
+      presentationMode,
+      safeErr,
+      setBotBusy,
+      t,
+      txt.runConflictAlreadyRunning,
+      txt.runConflictConcurrencyLimited,
+      txt.simDenied,
+    ],
   );
 
   const handleToggleEnabled = useCallback(
@@ -271,11 +309,11 @@ export function BotsView({
     async (req: CreateBotRequest) => {
       const created = await botsApi.createBot(req);
       setBots(prev => [created, ...prev]);
-      const label = maskBotName(created.spec.name, 0, privacy);
+      const label = maskBotName(created.spec.name, 0, presentationMode);
       onToast(t(`"${label}" 봇을 생성했습니다.`, `Created bot "${label}".`));
       void loadFleet(true);
     },
-    [loadFleet, onToast, privacy, t],
+    [loadFleet, onToast, presentationMode, t],
   );
 
   const handleSaveUpdate = useCallback(
@@ -292,7 +330,7 @@ export function BotsView({
   const handleConfirmDelete = useCallback(async () => {
     if (!deleteTarget || presentationMode) return;
     const id = deleteTarget.bot.spec.id;
-    const name = maskBotName(deleteTarget.bot.spec.name, deleteTarget.index, privacy);
+    const name = botDisplayLabel(deleteTarget.bot, deleteTarget.index);
     setDeleteBusy(true);
     setBotBusy(id, 'delete');
     try {
@@ -307,15 +345,25 @@ export function BotsView({
       setDeleteBusy(false);
       setBotBusy(id, null);
     }
-  }, [deleteTarget, loadFleet, onToast, presentationMode, privacy, safeErr, setBotBusy, t]);
+  }, [botDisplayLabel, deleteTarget, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t]);
 
   useEscape(Boolean(deleteTarget), () => setDeleteTarget(null), () => deleteBusy);
 
   const handleRespondNeedsYou = useCallback(
     async (item: NeedsYouItem, actionId: string, note: string) => {
       if (presentationMode) return;
+      if (actionId === 'merge_worktree' && privacyRef.current && !presentationMode) {
+        onToast(txt.privacyMergeBlockedHint);
+        return;
+      }
+      if (needsYouInFlightRef.current.has(item.id)) return;
+      needsYouInFlightRef.current.add(item.id);
       const key = `${item.id}:${actionId}`;
-      setNeedsYouBusyKey(key);
+      setNeedsYouBusyKeys(prev => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
       try {
         const res = await botsApi.respondNeedsYou(item.id, {
           action_id: actionId,
@@ -329,10 +377,16 @@ export function BotsView({
       } catch (e) {
         onToast(safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.')));
       } finally {
-        setNeedsYouBusyKey(null);
+        needsYouInFlightRef.current.delete(item.id);
+        setNeedsYouBusyKeys(prev => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
-    [loadFleet, onToast, presentationMode, safeErr, t],
+    [loadFleet, onToast, presentationMode, safeErr, t, txt.privacyMergeBlockedHint],
   );
 
   const summary = useMemo(() => {
@@ -357,12 +411,12 @@ export function BotsView({
     [bots, runsTargetId],
   );
   const runsTargetIdx = useMemo(
-    () => (runsTargetId ? Math.max(0, bots.findIndex(b => b.spec.id === runsTargetId)) : 0),
-    [bots, runsTargetId],
+    () => (runsTargetId ? (botIndexById.get(runsTargetId) ?? 0) : 0),
+    [botIndexById, runsTargetId],
   );
 
   return (
-    <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
+    <div className="space-y-4">
       {/* Top Field Instrument Control Deck */}
       <section className="bento-hero space-y-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -527,7 +581,8 @@ export function BotsView({
           privacy={privacy}
           presentationMode={presentationMode}
           highlightId={highlightNeedsYouId}
-          busyKey={needsYouBusyKey}
+          busyKeys={needsYouBusyKeys}
+          botIndexById={botIndexById}
           onFilterChange={setNeedsYouFilter}
           onRefresh={() => void loadFleet(false)}
           onRespond={handleRespondNeedsYou}
@@ -605,31 +660,34 @@ export function BotsView({
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-              {filteredBots.map((b, idx) => (
-                <BotCard
-                  key={b.spec.id}
-                  bot={b}
-                  index={idx}
-                  lang={lang}
-                  privacy={privacy}
-                  presentationMode={presentationMode}
-                  accounts={accounts}
-                  protectedCapacity={protectedCapacity}
-                  dryRunResult={dryRunMap[b.spec.id] ?? null}
-                  busyAction={cardBusy[b.spec.id] ?? null}
-                  onDryRun={bot => void handleDryRun(bot)}
-                  onRunNow={bot => void handleRunNow(bot)}
-                  onOpenRuns={bot => setRunsTargetId(bot.spec.id)}
-                  onEdit={bot => setEditorSeed({ mode: 'edit', bot })}
-                  onToggleEnabled={bot => void handleToggleEnabled(bot)}
-                  onDelete={bot => setDeleteTarget({ bot, index: idx })}
-                  onOpenNeedsYou={botId => {
-                    const first = needsYouItems.find(n => n.bot_id === botId && n.status === 'pending');
-                    setHighlightNeedsYouId(first?.id ?? null);
-                    setTab('needs_you');
-                  }}
-                />
-              ))}
+              {filteredBots.map((b, idx) => {
+                const fleetIdx = botIndexById.get(b.spec.id) ?? idx;
+                return (
+                  <BotCard
+                    key={b.spec.id}
+                    bot={b}
+                    index={fleetIdx}
+                    lang={lang}
+                    privacy={privacy}
+                    presentationMode={presentationMode}
+                    accounts={accounts}
+                    protectedCapacity={protectedCapacity}
+                    dryRunResult={dryRunMap[b.spec.id] ?? null}
+                    busyAction={cardBusy[b.spec.id] ?? null}
+                    onDryRun={bot => void handleDryRun(bot)}
+                    onRunNow={bot => void handleRunNow(bot)}
+                    onOpenRuns={bot => setRunsTargetId(bot.spec.id)}
+                    onEdit={bot => setEditorSeed({ mode: 'edit', bot })}
+                    onToggleEnabled={bot => void handleToggleEnabled(bot)}
+                    onDelete={bot => setDeleteTarget({ bot, index: fleetIdx })}
+                    onOpenNeedsYou={botId => {
+                      const first = needsYouItems.find(n => n.bot_id === botId && n.status === 'pending');
+                      setHighlightNeedsYouId(first?.id ?? null);
+                      setTab('needs_you');
+                    }}
+                  />
+                );
+              })}
             </div>
           )}
         </section>
@@ -689,7 +747,7 @@ export function BotsView({
           </h3>
           <p className="mt-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
             <strong className="text-[var(--ink)]">
-              {maskBotName(deleteTarget.bot.spec.name, deleteTarget.index, privacy)}
+              {botDisplayLabel(deleteTarget.bot, deleteTarget.index)}
             </strong>{' '}
             — {txt.confirmDeleteBody}
           </p>
@@ -715,7 +773,7 @@ export function BotsView({
           </div>
         </ModalShell>
       )}
-    </main>
+    </div>
   );
 }
 
