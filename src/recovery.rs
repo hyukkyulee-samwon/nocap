@@ -32,12 +32,19 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 const GIT_EXCLUDE_PATHSPECS: &[&str] = &[
     "--",
-    ":(top,exclude,glob)**/.env*",
-    ":(top,exclude,glob)**/*.pem",
-    ":(top,exclude,glob)**/*.key",
-    ":(top,exclude,glob)**/.codex/**",
-    ":(top,exclude,glob)**/.claude/**",
-    ":(top,exclude,glob)**/.gemini/**",
+    ":(top,exclude,glob,icase)**/.env*",
+    ":(top,exclude,glob,icase)**/*.pem",
+    ":(top,exclude,glob,icase)**/*.key",
+    ":(top,exclude,glob,icase)**/*.p12",
+    ":(top,exclude,glob,icase)**/*.pfx",
+    ":(top,exclude,glob,icase)**/id_rsa",
+    ":(top,exclude,glob,icase)**/id_ed25519",
+    ":(top,exclude,glob,icase)**/store.json",
+    ":(top,exclude,glob,icase)**/.codex/**",
+    ":(top,exclude,glob,icase)**/.claude/**",
+    ":(top,exclude,glob,icase)**/.gemini/**",
+    ":(top,exclude,glob,icase)**/.ssh/**",
+    ":(top,exclude,glob,icase)**/.aws/**",
 ];
 
 pub fn interrupted_reason_for(thread: &HarnessThreadSummary) -> Option<String> {
@@ -88,14 +95,31 @@ fn scrub_bytes(text: &str, max_bytes: usize) -> String {
 }
 
 fn is_sensitive_path(path: &str) -> bool {
-    let cleaned = path.trim().trim_matches('"');
+    let cleaned = path.trim().trim_matches('"').trim();
+    if cleaned.is_empty() || cleaned == "/dev/null" {
+        return false;
+    }
     let lower = cleaned.to_ascii_lowercase();
-    if lower.ends_with(".pem") || lower.ends_with(".key") {
+    if lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+    {
         return true;
     }
     for segment in lower.split(['/', '\\']) {
         if segment.starts_with(".env")
-            || matches!(segment, ".codex" | ".claude" | ".gemini")
+            || matches!(
+                segment,
+                ".codex"
+                    | ".claude"
+                    | ".gemini"
+                    | ".ssh"
+                    | ".aws"
+                    | "store.json"
+                    | "id_rsa"
+                    | "id_ed25519"
+            )
         {
             return true;
         }
@@ -109,7 +133,13 @@ fn status_line_is_sensitive(line: &str) -> bool {
     path_part.split(" -> ").any(is_sensitive_path)
 }
 
-async fn git_cmd(cwd: &str, args: &[&str], with_excludes: bool, limit: usize) -> Option<String> {
+async fn git_cmd(
+    cwd: &str,
+    ceiling_dir: Option<&std::path::Path>,
+    args: &[&str],
+    with_excludes: bool,
+    limit: usize,
+) -> Option<String> {
     timeout(GIT_TIMEOUT, async {
         let mut cmd = Command::new("/usr/bin/git");
         cmd.current_dir(cwd)
@@ -120,9 +150,26 @@ async fn git_cmd(cwd: &str, args: &[&str], with_excludes: bool, limit: usize) ->
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
-            .args(args);
+            .env("GIT_NO_LAZY_FETCH", "1");
+        if let Some(home) = ceiling_dir {
+            cmd.env("GIT_CEILING_DIRECTORIES", home);
+        }
+        cmd.args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.smudge=cat",
+            "-c",
+            "filter.lfs.required=false",
+        ])
+        .args(args);
         if with_excludes {
             cmd.args(GIT_EXCLUDE_PATHSPECS);
         }
@@ -137,6 +184,10 @@ async fn git_cmd(cwd: &str, args: &[&str], with_excludes: bool, limit: usize) ->
         child.stdout.take()?.take(limit as u64).read_to_end(&mut bytes).await.ok()?;
         if bytes.len() == limit {
             let _ = child.kill().await;
+            match bytes.iter().rposition(|&b| b == b'\n') {
+                Some(pos) => bytes.truncate(pos + 1),
+                None => bytes.clear(),
+            }
         } else if !child.wait().await.ok()?.success() {
             return None;
         }
@@ -147,10 +198,14 @@ async fn git_cmd(cwd: &str, args: &[&str], with_excludes: bool, limit: usize) ->
     .flatten()
 }
 
-async fn inspect_git_workspace(cwd: &str) -> Option<ThreadRecoveryWorkspace> {
+async fn inspect_git_workspace(
+    cwd: &str,
+    ceiling_dir: Option<&std::path::Path>,
+) -> Option<ThreadRecoveryWorkspace> {
     let status = git_cmd(
         cwd,
-        &["status", "--short", "--untracked-files=all", "--ignore-submodules=all"],
+        ceiling_dir,
+        &["status", "--short", "--untracked-files=normal", "--ignore-submodules=all"],
         true,
         MAX_STATUS_BYTES,
     )
@@ -169,40 +224,51 @@ async fn inspect_git_workspace(cwd: &str) -> Option<ThreadRecoveryWorkspace> {
         }
     }
 
-    let git_branch = git_cmd(cwd, &["rev-parse", "--abbrev-ref", "HEAD"], false, 512)
+    let git_branch = git_cmd(cwd, ceiling_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"], false, 512)
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s != "HEAD")
         .map(|s| scrub_bytes(&s, 256));
 
-    let git_revision = git_cmd(cwd, &["rev-parse", "--short=12", "HEAD"], false, 64)
+    let git_revision = git_cmd(cwd, ceiling_dir, &["rev-parse", "--short=12", "HEAD"], false, 64)
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    let git_diff_stat = if git_revision.is_some() {
-        git_cmd(
-            cwd,
-            &[
-                "diff",
-                "--stat",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--no-renames",
-                "--ignore-submodules=all",
-                "HEAD",
-            ],
-            true,
-            MAX_DIFF_STAT_BYTES + REDACTION_LOOKAHEAD,
-        )
-        .await
-        .map(|s| s.trim_end().to_owned())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| scrub_bytes(&s, MAX_DIFF_STAT_BYTES))
+    let diff_args: &[&str] = if git_revision.is_some() {
+        &[
+            "diff",
+            "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "HEAD",
+        ]
     } else {
-        None
+        &[
+            "diff",
+            "--cached",
+            "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ]
     };
+    let git_diff_stat = git_cmd(
+        cwd,
+        ceiling_dir,
+        diff_args,
+        true,
+        MAX_DIFF_STAT_BYTES + REDACTION_LOOKAHEAD,
+    )
+    .await
+    .map(|s| s.trim_end().to_owned())
+    .filter(|s| !s.trim().is_empty())
+    .map(|s| scrub_bytes(&s, MAX_DIFF_STAT_BYTES));
 
     Some(ThreadRecoveryWorkspace {
         git_branch,
@@ -239,7 +305,7 @@ pub async fn build_recovery_context(
         .find_map(|i| i.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
 
     let workspace = match thread.cwd.as_deref().and_then(|cwd| harness.relay_workspace(cwd)) {
-        Some(cwd) => inspect_git_workspace(&cwd).await,
+        Some(cwd) => inspect_git_workspace(&cwd, harness.workspace_home()).await,
         None => None,
     };
 
@@ -857,5 +923,177 @@ mod tests {
 
         let r3 = dispatch(app, Request::get("/sessions/claude/sess-1").body(Body::empty()).unwrap()).await;
         assert_eq!(to_bytes(r3.into_body(), 1024).await.unwrap(), "detail:claude:sess-1");
+    }
+
+    #[tokio::test]
+    async fn git_icase_excludes_uppercase_and_expanded_secrets_and_preserves_utf8_korean_paths() {
+        // Quoted paths with trailing spaces inside quotes still match sensitive suffixes/names.
+        assert!(is_sensitive_path("\"secret.pem \""));
+        assert!(is_sensitive_path("\"dir/CERT.PEM \""));
+        assert!(is_sensitive_path("\"dir/store.json \""));
+        assert!(is_sensitive_path("\"dir/id_rsa \""));
+        assert!(is_sensitive_path("\"dir/id_ed25519 \""));
+        assert!(is_sensitive_path("\"dir/bundle.P12 \""));
+        assert!(is_sensitive_path("\"dir/cert.PFX \""));
+        assert!(is_sensitive_path("\".ssh/authorized_keys \""));
+        assert!(is_sensitive_path("\".aws/credentials \""));
+        assert!(!is_sensitive_path("src/토큰.rs"));
+
+        let tmp = TempDir::new("nocap-rec-icase-ko");
+        let repo = tmp.0.join("repo");
+        fs::create_dir_all(repo.join(".SSH")).unwrap();
+        fs::create_dir_all(repo.join(".AWS")).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+
+        // Commit tracked uppercase/expanded sensitive files + Korean UTF-8 file, then modify all of them
+        // so `git diff --stat HEAD` would emit them unless `icase` pathspecs exclude every sensitive one.
+        let tracked_files = [
+            ("토큰.rs", "fn init() {}\n", "fn init() { let x = 1; }\n"),
+            (".ENV", "A=1\n", "A=2\n"),
+            ("CERT.PEM", "old\n", "new\n"),
+            ("PRIVATE.KEY", "old\n", "new\n"),
+            ("BUNDLE.P12", "old\n", "new\n"),
+            ("CERT.PFX", "old\n", "new\n"),
+            ("store.json", "{}\n", "{\"tok\":\"secret\"}\n"),
+            ("id_rsa", "k1\n", "k2\n"),
+            ("id_ed25519", "k1\n", "k2\n"),
+            (".SSH/config", "Host a\n", "Host b\n"),
+            (".AWS/credentials", "[a]\n", "[b]\n"),
+        ];
+        for (rel, before, _) in tracked_files {
+            fs::write(repo.join(rel), before).unwrap();
+        }
+        run_git(&repo, &["add", "-f", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        for (rel, _, after) in tracked_files {
+            fs::write(repo.join(rel), after).unwrap();
+        }
+        fs::write(repo.join("복구_노트.md"), "# 복구\n").unwrap();
+
+        let mut snap = base_snapshot("t-ko", true, Some(repo.to_string_lossy().into_owned()));
+        snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        let mgr = tmp.harness_with_snapshots(vec![snap], false);
+
+        let ctx = build_recovery_context(&mgr, "t-ko").await.unwrap();
+        let ws = ctx.workspace.expect("git workspace");
+        assert_eq!(ws.git_branch.as_deref(), Some("main"));
+        assert_eq!(ws.dirty_files, 2, "expected only 2 non-sensitive files, got {:?}", ws.git_status_short);
+        assert!(ws.git_status_short.iter().any(|l| l.contains("토큰.rs") && !l.contains("\\355")));
+        assert!(ws.git_status_short.iter().any(|l| l.contains("복구_노트.md") && !l.contains("\\353")));
+
+        let stat = ws.git_diff_stat.expect("diff stat");
+        assert!(stat.contains("토큰.rs") && !stat.contains("\\355"), "expected unescaped UTF-8 in stat: {stat}");
+        for forbidden in [
+            ".ENV",
+            ".env",
+            "CERT.PEM",
+            "PRIVATE.KEY",
+            "BUNDLE.P12",
+            "CERT.PFX",
+            "store.json",
+            "id_rsa",
+            "id_ed25519",
+            ".SSH",
+            ".AWS",
+        ] {
+            assert!(!stat.contains(forbidden), "diff stat leaked {forbidden}: {stat}");
+            assert!(
+                ws.git_status_short.iter().all(|l| !l.contains(forbidden)),
+                "status leaked {forbidden}: {:?}",
+                ws.git_status_short
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn home_git_ceiling_prevents_climbing_into_home_dotfiles_repo_for_non_git_cwd() {
+        let tmp = TempDir::new("nocap-rec-ceiling");
+        // Initialize a dotfiles repo at $HOME (`tmp.0/.git`) with dirty sensitive/home files.
+        run_git(&tmp.0, &["init", "-b", "dotfiles"]);
+        fs::write(tmp.0.join("zshrc_note.txt"), "home dirty\n").unwrap();
+
+        // Non-git scratch workspace inside $HOME
+        let scratch = tmp.0.join("projects").join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("scratch.txt"), "not a repo\n").unwrap();
+
+        // Real git repository nested inside $HOME/projects/real_repo/sub
+        let real_repo = tmp.0.join("projects").join("real_repo");
+        let real_sub = real_repo.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        run_git(&real_repo, &["init", "-b", "feat/ceiling"]);
+        fs::write(real_sub.join("tracked.rs"), "pub fn base() {}\n").unwrap();
+        run_git(&real_repo, &["add", "sub/tracked.rs"]);
+        run_git(&real_repo, &["commit", "-m", "base"]);
+        fs::write(real_sub.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let mut snap_scratch = base_snapshot("t-scratch", true, Some(scratch.to_string_lossy().into_owned()));
+        snap_scratch.thread.interrupted_reason = Some("transport_closed".into());
+        let mut snap_real = base_snapshot("t-real", true, Some(real_sub.to_string_lossy().into_owned()));
+        snap_real.thread.interrupted_reason = Some("transport_closed".into());
+
+        let mgr = tmp.harness_with_snapshots(vec![snap_scratch, snap_real], false);
+        let remote = mgr.remote_only();
+
+        let scratch_ctx = build_recovery_context(&remote, "t-scratch").await.unwrap();
+        assert!(
+            scratch_ctx.workspace.is_none(),
+            "non-git cwd under $HOME/.git must not climb into $HOME: {:?}",
+            scratch_ctx.workspace
+        );
+
+        let real_ctx = build_recovery_context(&remote, "t-real").await.unwrap();
+        let ws = real_ctx.workspace.expect("nested real git repo should resolve");
+        assert_eq!(ws.git_branch.as_deref(), Some("feat/ceiling"));
+        assert!(ws.git_status_short.iter().any(|l| l.contains("lib.rs")));
+        assert!(ws.git_status_short.iter().all(|l| !l.contains("zshrc_note.txt")));
+    }
+
+    #[tokio::test]
+    async fn unborn_head_reports_branch_and_staged_diff_stat_and_midline_limit_truncates_cleanly() {
+        let tmp = TempDir::new("nocap-rec-unborn");
+        let repo = tmp.0.join("unborn");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("staged_토큰.rs"), "pub fn token() {}\n").unwrap();
+        fs::write(repo.join(".ENV"), "DB_PASSWORD=topsecret\n").unwrap();
+        run_git(&repo, &["add", "-f", "staged_토큰.rs", ".ENV"]);
+
+        let mut snap = base_snapshot("t-unborn", true, Some(repo.to_string_lossy().into_owned()));
+        snap.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        let mgr = tmp.harness_with_snapshots(vec![snap], false);
+
+        let ctx = build_recovery_context(&mgr, "t-unborn").await.unwrap();
+        let ws = ctx.workspace.expect("unborn workspace");
+        assert_eq!(ws.git_branch.as_deref(), Some("main"));
+        assert_eq!(ws.git_revision, None);
+        let stat = ws.git_diff_stat.expect("staged diff stat on unborn HEAD");
+        assert!(stat.contains("staged_토큰.rs"), "expected staged Korean file in stat: {stat}");
+        assert!(!stat.contains(".ENV"), "must exclude staged .ENV on unborn HEAD: {stat}");
+
+        // Detached HEAD returns git_branch == None while keeping git_revision.
+        run_git(&repo, &["commit", "-m", "first"]);
+        run_git(&repo, &["checkout", "--detach", "HEAD"]);
+        let det_ws = inspect_git_workspace(repo.to_str().unwrap(), Some(&tmp.0)).await.unwrap();
+        assert_eq!(det_ws.git_branch, None);
+        assert!(det_ws.git_revision.is_some());
+
+        // Mid-line output cap (`bytes.len() == limit`) truncates back to the last `\n` so a half-cut
+        // sensitive path like `?? z_private.ke` (from `z_private.key`) is never emitted.
+        fs::write(repo.join("a_safe.txt"), "ok\n").unwrap();
+        fs::write(repo.join("z_private.key"), "secret\n").unwrap();
+        // Without excludes (`with_excludes = false`), `"?? a_safe.txt\n?? z_private.ke"` is 29 bytes.
+        let truncated = git_cmd(
+            repo.to_str().unwrap(),
+            Some(&tmp.0),
+            &["status", "--short", "--untracked-files=normal"],
+            false,
+            29,
+        )
+        .await
+        .unwrap();
+        assert_eq!(truncated, "?? a_safe.txt\n");
+        assert!(!truncated.contains("z_private"));
     }
 }
