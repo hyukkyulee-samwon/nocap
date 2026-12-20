@@ -3058,20 +3058,22 @@ mod tests {
             "3rd concurrency-limited bot must retain due next_run_at for next tick retry"
         );
 
-        for _ in 0..40 {
+        for _ in 0..600 {
             if mgr.active_run_count() == 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert_eq!(mgr.active_run_count(), 0, "first 2 concurrent runs must finish within timeout");
         // Next 15s tick dispatches the 3rd bot!
         scheduler::run_tick(&mgr, t0 + chrono::Duration::seconds(15)).await;
-        for _ in 0..40 {
+        for _ in 0..600 {
             if mgr.active_run_count() == 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert_eq!(mgr.active_run_count(), 0, "3rd retried run must finish within timeout");
         for id in &bot_ids {
             assert_eq!(
                 mgr.list_runs(id, 10).await.unwrap().total,
@@ -3113,12 +3115,13 @@ mod tests {
             *store_guard = Arc::new(cloned);
         }
         scheduler::run_tick(&mgr, wake_t + chrono::Duration::seconds(15)).await;
-        for _ in 0..40 {
+        for _ in 0..600 {
             if mgr.active_run_count() == 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+        assert_eq!(mgr.active_run_count(), 0, "post-wake catch-up run must finish within timeout");
         assert_eq!(mgr.list_runs(&bot_ids[0], 10).await.unwrap().total, 2);
 
         // 3. Cross-midnight run (started Day 1 23:59 UTC, finished Day 2 00:01 UTC) must NOT charge Day 2 spend

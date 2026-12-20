@@ -801,7 +801,7 @@ async fn p1_interrupted_threads_never_auto_replay_and_clear_stale_approvals_on_r
         "approval_id": "stale-appr-1",
         "thread_id": "t-crashed",
         "provider": "claude",
-        "kind": "command",
+        "kind": "command_execution",
         "title": "Run rm -rf",
         "command": "echo stale",
         "revision": 1,
@@ -1417,7 +1417,7 @@ fn p2_gate_rejects_cook_order_trap_0pct_with_expiring_banked_reset() {
     };
 
     // Confirm the Cook-Order trap actually gives this 0% account a high advisor score
-    let dash = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+    let dash = advisor::build_dashboard_at(&store, NewsSnapshot::default(), "en", now);
     assert!(
         dash.recommendations
             .first()
