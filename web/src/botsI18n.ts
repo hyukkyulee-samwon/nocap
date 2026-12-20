@@ -77,8 +77,8 @@ const PAIRS = {
     'Redacted stdout/stderr and unified git diffs will be recorded here once this bot runs.',
   ],
 
-  permReadOnly: ['READ-ONLY', 'READ-ONLY'],
-  permWorktree: ['WORKTREE', 'WORKTREE'],
+  permReadOnly: ['읽기 전용', 'READ-ONLY'],
+  permWorktree: ['격리 워크트리', 'WORKTREE'],
   permReadOnlyDesc: [
     '기본값 · 저장소를 수정하지 않는 읽기 전용 샌드박스/플랜 모드로만 실행합니다.',
     'Default · Executes strictly in non-mutating read-only / plan mode.',
@@ -114,6 +114,8 @@ const PAIRS = {
   simColSurplus: ['잉여', 'SURPLUS'],
   simCol5h: ['5H 창', '5H'],
   simColAge: ['동기화', 'AGE'],
+  simCandidatePass: ['통과', 'PASS'],
+  simCandidateDeny: ['차단', 'DENY'],
 
   editorNewTitle: ['새 쿼터 게이트 봇 구성', 'Configure Quota-Gated Bot'],
   editorEditTitle: ['쿼터 게이트 봇 편집', 'Edit Quota-Gated Bot'],
@@ -183,6 +185,14 @@ const PAIRS = {
   nyExpired: ['만료됨', 'Expired'],
   nyResolvedAs: ['처리 결과', 'Resolution'],
   nyDiffPreview: ['변경 Diff 미리보기 (마스킹됨)', 'Redacted Diff Preview'],
+  privacyHiddenSummary: [
+    '프라이버시 모드가 켜져 있어 실행 요약·브랜치·Git 변경 Diff를 숨깁니다.',
+    'Run summary, branch, and git diff are hidden while privacy mask is active.',
+  ],
+  privacyHiddenRuns: [
+    '프라이버시 모드가 켜져 있어 실행 출력과 Git 변경 Diff를 숨깁니다.',
+    'Run output and git diff are hidden while privacy mask is active.',
+  ],
 
   confirmDeleteTitle: ['쿼터 게이트 봇 삭제', 'Delete Quota-Gated Bot'],
   confirmDeleteBody: [
@@ -253,8 +263,48 @@ export function needsYouStatusLabel(status: NeedsYouStatus, lang: Lang): string 
   return pair[lang === 'ko' ? 0 : 1];
 }
 
-export function botPermissionLabel(mode: BotPermissionMode): string {
-  return mode === 'worktree_write' ? 'WORKTREE' : 'READ-ONLY';
+export function botPermissionLabel(mode: BotPermissionMode, lang: Lang = 'en'): string {
+  const txt = BOTS_TEXT[lang];
+  return mode === 'worktree_write' ? txt.permWorktree : txt.permReadOnly;
+}
+
+export function formatTruncatedLines(count: number, lang: Lang): string {
+  return lang === 'ko' ? `… +${count}줄` : `… +${count} lines`;
+}
+
+const NEEDS_YOU_ACTION_LABELS: Record<string, [string, string]> = {
+  merge_worktree: ['워크트리 병합됨', 'Merged Worktree'],
+  discard_worktree: ['워크트리 폐기됨', 'Discarded Worktree'],
+  acknowledge: ['확인 완료', 'Acknowledged'],
+  dismiss: ['닫힘', 'Dismissed'],
+  snooze_4h: ['4시간 보류', 'Snoozed 4h'],
+  expired: ['만료됨', 'Expired'],
+};
+
+export function needsYouActionLabel(
+  item: {
+    resolved_action?: string | null;
+    status: NeedsYouStatus;
+    suggested_actions?: readonly { id: string; label_ko: string; label_en: string }[];
+  },
+  lang: Lang,
+): string {
+  const ko = lang === 'ko';
+  const raw = item.resolved_action?.trim();
+  if (raw) {
+    const matched = item.suggested_actions?.find(a => a.id === raw);
+    if (matched) {
+      const label = ko ? matched.label_ko || matched.label_en : matched.label_en || matched.label_ko;
+      if (label.trim()) return label;
+    }
+    const known = NEEDS_YOU_ACTION_LABELS[raw];
+    if (known) return known[ko ? 0 : 1];
+    if (raw in NEEDS_YOU_STATUS_LABELS) {
+      return NEEDS_YOU_STATUS_LABELS[raw as NeedsYouStatus][ko ? 0 : 1];
+    }
+    return raw.replaceAll('_', ' ');
+  }
+  return needsYouStatusLabel(item.status, lang);
 }
 
 /** Canonical 13 GateDenyReason short labels & detailed explanations (incl. Cook-Order trap). */

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
 import { Countdown, formatShortDate, providerMeta, RelativeTime } from '../../utils';
-import { BOTS_TEXT, botsTr, needsYouStatusLabel } from '../../botsI18n';
+import { BOTS_TEXT, botsTr, formatTruncatedLines, needsYouActionLabel, needsYouStatusLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip, type Tone } from '../InstrumentPrimitives';
 import { Input } from '../modalShared';
 import { maskBotName, maskBotPath, type NeedsYouAction, type NeedsYouItem, type NeedsYouStatus } from './botsTypes';
@@ -43,7 +43,15 @@ function statusChipTone(status: NeedsYouStatus): Tone {
   }
 }
 
-export function UnifiedDiffView({ diff, maxLines = 180 }: { diff: string; maxLines?: number }) {
+export function UnifiedDiffView({
+  diff,
+  maxLines = 180,
+  lang = 'en',
+}: {
+  diff: string;
+  maxLines?: number;
+  lang?: Lang;
+}) {
   const lines = diff.split('\n');
   const shown = lines.slice(0, maxLines);
   const truncated = lines.length - shown.length;
@@ -72,7 +80,7 @@ export function UnifiedDiffView({ diff, maxLines = 180 }: { diff: string; maxLin
       })}
       {truncated > 0 && (
         <div className="mt-1.5 border-t border-dashed border-[var(--border)] px-1.5 pt-1 text-[10.5px] text-[var(--ink-muted)]">
-          … +{truncated} lines
+          {formatTruncatedLines(truncated, lang)}
         </div>
       )}
     </div>
@@ -168,7 +176,7 @@ export function NeedsYouInbox({
               <article
                 key={item.id}
                 data-active={isHighlighted ? 'true' : undefined}
-                className="bento-card space-y-3 p-4"
+                className="bento-card min-w-0 space-y-3 p-4"
               >
                 {/* Header */}
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -180,26 +188,26 @@ export function NeedsYouInbox({
                       />
                       <span
                         data-provider={item.provider}
-                        className="te-provider-chip inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10.5px] font-semibold text-[var(--ink)]"
+                        className="te-provider-chip inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 font-mono-num text-[10.5px] font-semibold text-[var(--ink)]"
                       >
                         <span className="te-provider-mark" aria-hidden="true" />
                         <span>{pMeta.short}</span>
                       </span>
-                      <span className="font-mono-num text-xs font-semibold text-[var(--ink-secondary)]">
+                      <span className="min-w-0 max-w-full truncate font-mono-num text-xs font-semibold text-[var(--ink-secondary)]">
                         {botLabel}
                       </span>
                       <ToneChip tone={statusChipTone(item.status)}>
                         {needsYouStatusLabel(item.status, lang)}
                       </ToneChip>
-                      {item.worktree_branch && (
-                        <span className="te-well inline-flex items-center gap-1 px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
-                          <GitBranch className="h-3 w-3" aria-hidden />
-                          <span>{presentationMode ? 'nocap/bot-worktree' : item.worktree_branch}</span>
+                      {item.worktree_branch && !privacy && (
+                        <span className="te-well inline-flex min-w-0 max-w-full items-center gap-1 px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
+                          <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
+                          <span className="min-w-0 truncate">{item.worktree_branch}</span>
                         </span>
                       )}
                     </div>
-                    <h3 className="text-[13.5px] font-bold text-[var(--ink)]">
-                      {presentationMode ? `${botLabel} — ${txt.tabNeedsYou}` : item.title}
+                    <h3 className="min-w-0 break-words wrap-anywhere text-[13.5px] font-bold text-[var(--ink)]">
+                      {privacy ? `${botLabel} — ${txt.tabNeedsYou}` : item.title}
                     </h3>
                   </div>
 
@@ -230,23 +238,25 @@ export function NeedsYouInbox({
                 </div>
 
                 {/* Summary & Optional Worktree Path */}
-                <p className="whitespace-pre-line text-xs leading-relaxed text-[var(--ink-secondary)]">
+                <p className="whitespace-pre-line break-words wrap-anywhere text-xs leading-relaxed text-[var(--ink-secondary)]">
                   {presentationMode
                     ? t(
                         '격리 워크트리에서 변경 사항이 준비되었습니다. 데모 모드를 끄면 원본 내용을 검토하고 병합할 수 있습니다.',
                         'Changes prepared inside an isolated git worktree. Disable Demo mode to review and apply.',
                       )
-                    : item.summary}
+                    : privacy
+                      ? txt.privacyHiddenSummary
+                      : item.summary}
                 </p>
 
-                {item.worktree_path && !presentationMode && (
-                  <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {item.worktree_path && !privacy && (
+                  <div className="min-w-0 truncate break-all font-mono-num text-[11px] text-[var(--ink-muted)]">
                     {t('워크트리 경로', 'Worktree')}: {maskBotPath(item.worktree_path, privacy, presentationMode)}
                   </div>
                 )}
 
                 {/* Redacted Diff Preview */}
-                {item.diff_preview && !presentationMode && (
+                {item.diff_preview && !privacy && (
                   <div className="space-y-1.5">
                     <button
                       type="button"
@@ -257,7 +267,7 @@ export function NeedsYouInbox({
                       <span>{txt.nyDiffPreview}</span>
                       <span className="text-[var(--ink-muted)]">{showDiff ? '▾' : '▸'}</span>
                     </button>
-                    {showDiff && <UnifiedDiffView diff={item.diff_preview} />}
+                    {showDiff && <UnifiedDiffView diff={item.diff_preview} lang={lang} />}
                   </div>
                 )}
 
@@ -299,7 +309,7 @@ export function NeedsYouInbox({
                     <div className="flex items-center gap-1.5">
                       <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok-ink)]" aria-hidden />
                       <span>
-                        {txt.nyResolvedAs}: <strong className="text-[var(--ink)]">{item.resolved_action ?? item.status}</strong>
+                        {txt.nyResolvedAs}: <strong className="text-[var(--ink)]">{needsYouActionLabel(item, lang)}</strong>
                       </span>
                       {item.note && !privacy && (
                         <span className="text-[var(--ink-secondary)]">· “{item.note}”</span>

@@ -271,10 +271,13 @@ private fun GateSimulatorContent(
                     }
 
                     if (dryRun.admitted) {
-                        val accountLabel = dryRun.resolvedSelectedAccountLabel?.let {
+                        val rawAccountLabel = dryRun.resolvedSelectedAccountLabel
+                            ?: dryRun.selectedAccountId?.takeIf { it.isNotBlank() }
+                        val accountLabel = rawAccountLabel?.let {
                             QuotasFormatting.maskLabel(it, privacy)
-                        } ?: dryRun.selectedAccountId.orEmpty()
+                        }.orEmpty()
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
@@ -283,9 +286,12 @@ private fun GateSimulatorContent(
                             if (accountLabel.isNotBlank()) {
                                 Text(
                                     accountLabel,
+                                    modifier = Modifier.weight(1f, fill = false),
                                     style = MaterialTheme.typography.labelMedium.telemetry(),
                                     fontWeight = FontWeight.SemiBold,
                                     color = tokens.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -368,7 +374,7 @@ private fun GateCandidateCard(
                 overflow = TextOverflow.Ellipsis,
             )
             ToneBadge(
-                text = if (candidate.admitted) strings.gateAdmittedBadge else "DENIED",
+                text = if (candidate.admitted) strings.gateAdmittedBadge else strings.candidateDeniedBadge,
                 ink = if (candidate.admitted) okInk else warnInk,
             )
         }
@@ -416,7 +422,11 @@ private fun GateCandidateCard(
         }
 
         val reasonText = candidate.denyReason?.let(strings::gateDenyExplanation)?.takeIf { it.isNotBlank() }
-            ?: candidate.detail.takeIf { it.isNotBlank() }
+            ?: when {
+                privacy -> null
+                strings.korean -> if (candidate.admitted) strings.admittedCandidateDetail(candidate.surplusPct) else null
+                else -> candidate.detail.takeIf { it.isNotBlank() }
+            }
         if (!reasonText.isNullOrBlank()) {
             Text(
                 text = reasonText,
@@ -563,6 +573,35 @@ private fun RunHistoryContent(
     }
 }
 
+internal const val MAX_RENDERED_RUN_OUTPUT_CHARS = 16_384
+internal const val MAX_RENDERED_RUN_OUTPUT_LINES = 200
+
+internal data class BoundedRunOutput(
+    val text: String,
+    val omittedLines: Int,
+)
+
+internal fun capRunOutput(
+    raw: String,
+    maxChars: Int = MAX_RENDERED_RUN_OUTPUT_CHARS,
+    maxLines: Int = MAX_RENDERED_RUN_OUTPUT_LINES,
+): BoundedRunOutput {
+    if (raw.isEmpty()) return BoundedRunOutput("", 0)
+    val safeChars = maxChars.coerceAtLeast(1)
+    val safeLines = maxLines.coerceAtLeast(1)
+    val totalLines = raw.count { it == '\n' } + 1
+    val charTruncated = raw.length > safeChars
+    val sliced = if (charTruncated) raw.substring(0, safeChars) else raw
+    val keptLines = sliced.lineSequence().take(safeLines).toList()
+    val shownText = keptLines.joinToString("\n")
+    val omitted = when {
+        totalLines > keptLines.size -> totalLines - keptLines.size
+        charTruncated -> maxOf(1, (raw.length - shownText.length + 79) / 80)
+        else -> 0
+    }
+    return BoundedRunOutput(text = shownText, omittedLines = omitted)
+}
+
 @Composable
 private fun BotRunRecordCard(
     run: RemoteBotRunSummary,
@@ -618,7 +657,7 @@ private fun BotRunRecordCard(
             )
         }
 
-        if (run.summary.isNotBlank()) {
+        if (!privacy && run.summary.isNotBlank()) {
             Text(
                 run.summary,
                 style = MaterialTheme.typography.bodySmall,
@@ -652,31 +691,54 @@ private fun BotRunRecordCard(
                     ink = tokens.signalOrange,
                 )
             }
-            run.worktreeBranch?.takeIf { it.isNotBlank() }?.let { branch ->
-                ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
+            if (!privacy) {
+                run.worktreeBranch?.takeIf { it.isNotBlank() }?.let { branch ->
+                    ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
+                }
             }
         }
 
         if (expanded) {
-            if (run.outputRedacted.isNotBlank()) {
-                InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
-                    InstrumentLabel(strings.outputHeading, color = tokens.mutedInk)
-                    SelectionContainer {
+            if (privacy) {
+                if (run.outputRedacted.isNotBlank() || !run.diffRedacted.isNullOrBlank() || run.summary.isNotBlank()) {
+                    InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
                         Text(
-                            text = run.outputRedacted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = tokens.ink,
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            text = strings.privacyMaskedNotice,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.mutedInk,
                         )
                     }
                 }
-            }
-            if (!run.diffRedacted.isNullOrBlank()) {
-                InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
-                    InstrumentLabel(strings.diffHeading, color = tokens.mutedInk)
-                    RedactedDiffBlock(diff = run.diffRedacted, maxLines = 80)
+            } else {
+                if (run.outputRedacted.isNotBlank()) {
+                    val boundedOutput = remember(run.outputRedacted) { capRunOutput(run.outputRedacted) }
+                    InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
+                        InstrumentLabel(strings.outputHeading, color = tokens.mutedInk)
+                        SelectionContainer {
+                            Text(
+                                text = boundedOutput.text,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = tokens.ink,
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            )
+                        }
+                        if (boundedOutput.omittedLines > 0) {
+                            Text(
+                                text = strings.truncatedLinesFooter(boundedOutput.omittedLines),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = tokens.mutedInk,
+                            )
+                        }
+                    }
+                }
+                if (!run.diffRedacted.isNullOrBlank()) {
+                    InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
+                        InstrumentLabel(strings.diffHeading, color = tokens.mutedInk)
+                        RedactedDiffBlock(diff = run.diffRedacted, maxLines = 80)
+                    }
                 }
             }
         }

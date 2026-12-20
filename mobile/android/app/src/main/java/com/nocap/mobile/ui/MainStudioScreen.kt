@@ -1248,7 +1248,7 @@ private fun SegmentedTabs(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(11.dp), color = if (dark) colors.surfaceContainerLow else colors.surfaceVariant) {
-        Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for ((index, label) in listOf(R.string.tab_inbox, R.string.tab_projects, R.string.tab_quotas, R.string.tab_bots).withIndex()) {
                 val chosen = index == selected
                 Surface(selected = chosen, onClick = { onSelect(index) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
@@ -1257,7 +1257,7 @@ private fun SegmentedTabs(
                     border = if (chosen) BorderStroke(1.dp, colors.outlineVariant) else null) {
                     Row(Modifier.height(34.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
-                        Text(stringResource(label), style = MaterialTheme.typography.labelLarge,
+                        Text(stringResource(label), modifier = Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (index == 1 && activeProjectsCount > 0) {

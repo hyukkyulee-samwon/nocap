@@ -169,7 +169,7 @@ export function BotRunsDrawer({
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             {/* Left List: Run Records */}
-            <div className="max-h-[62dvh] space-y-1.5 overflow-y-auto pr-1 lg:col-span-4">
+            <div className="max-h-[62dvh] min-w-0 space-y-1.5 overflow-y-auto pr-1 lg:col-span-4">
               {runs.map(r => {
                 const active = selected?.id === r.id;
                 return (
@@ -210,8 +210,8 @@ export function BotRunsDrawer({
                       )}
                     </div>
 
-                    {r.summary && !presentationMode && (
-                      <p className="mt-1 line-clamp-2 text-[11px] text-[var(--ink-muted)]">{r.summary}</p>
+                    {r.summary && !privacy && (
+                      <p className="mt-1 line-clamp-2 break-words wrap-anywhere text-[11px] text-[var(--ink-muted)]">{r.summary}</p>
                     )}
                   </button>
                 );
@@ -220,26 +220,26 @@ export function BotRunsDrawer({
 
             {/* Right Detail: Redacted Output & Unified Diff */}
             {selected && (
-              <div className="space-y-3 lg:col-span-8">
+              <div className="min-w-0 space-y-3 lg:col-span-8">
                 {/* Metadata Strip */}
                 <div className="te-well flex flex-wrap items-center justify-between gap-2 p-2.5 font-mono-num text-[11px]">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
                     {selected.provider && (
                       <span
                         data-provider={selected.provider}
-                        className="te-provider-chip inline-flex items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--ink)]"
+                        className="te-provider-chip inline-flex shrink-0 items-center gap-1.5 rounded-[4px] border px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--ink)]"
                       >
                         <span className="te-provider-mark" aria-hidden="true" />
                         <span>{providerMeta(selected.provider).short}</span>
                       </span>
                     )}
                     {selected.account_label && (
-                      <span className="font-semibold text-[var(--ink)]">
+                      <span className="min-w-0 max-w-full truncate font-semibold text-[var(--ink)]">
                         {maskIdentity(selected.account_label, privacy)}
                       </span>
                     )}
                     {selected.model && (
-                      <span className="text-[var(--ink-muted)]">· {selected.model}</span>
+                      <span className="min-w-0 max-w-full truncate text-[var(--ink-muted)]">· {selected.model}</span>
                     )}
                     <span className="text-[var(--ink-muted)]">
                       · {formatShortDate(selected.started_at, lang, true)}
@@ -262,17 +262,17 @@ export function BotRunsDrawer({
                 </div>
 
                 {/* Worktree & Needs You Link */}
-                {(selected.worktree_branch || selected.worktree_path || selected.needs_you_id) && (
+                {((!privacy && selected.worktree_branch) || selected.worktree_path || selected.needs_you_id) && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--ink-secondary)]">
-                      {selected.worktree_branch && (
-                        <span className="te-well inline-flex items-center gap-1 px-2 py-0.5">
-                          <GitBranch className="h-3 w-3" aria-hidden />
-                          <span>{presentationMode ? 'nocap/bot-worktree' : selected.worktree_branch}</span>
+                    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 font-mono-num text-[11px] text-[var(--ink-secondary)]">
+                      {selected.worktree_branch && !privacy && (
+                        <span className="te-well inline-flex min-w-0 max-w-full items-center gap-1 px-2 py-0.5">
+                          <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
+                          <span className="min-w-0 truncate">{selected.worktree_branch}</span>
                         </span>
                       )}
                       {selected.worktree_path && (
-                        <span className="text-[var(--ink-muted)]">
+                        <span className="min-w-0 max-w-full truncate break-all text-[var(--ink-muted)]">
                           {maskBotPath(selected.worktree_path, privacy, presentationMode)}
                         </span>
                       )}
@@ -296,8 +296,8 @@ export function BotRunsDrawer({
                 )}
 
                 {/* Summary Box */}
-                {selected.summary && !presentationMode && (
-                  <div className="bento-card p-3 text-xs leading-relaxed text-[var(--ink-secondary)]">
+                {selected.summary && !privacy && (
+                  <div className="bento-card break-words wrap-anywhere p-3 text-xs leading-relaxed text-[var(--ink-secondary)]">
                     {selected.summary}
                   </div>
                 )}
@@ -330,7 +330,7 @@ export function BotRunsDrawer({
                     ]}
                   />
 
-                  {!presentationMode && (
+                  {!privacy && (
                     <button
                       type="button"
                       onClick={() =>
@@ -349,20 +349,20 @@ export function BotRunsDrawer({
                 </div>
 
                 {/* Redacted Viewer Body */}
-                {presentationMode ? (
+                {privacy ? (
                   <div className="te-well px-4 py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">
-                    {txt.demoReadOnlyBanner}
+                    {presentationMode ? txt.demoReadOnlyBanner : txt.privacyHiddenRuns}
                   </div>
                 ) : paneTab === 'diff' ? (
                   selected.diff_redacted ? (
-                    <UnifiedDiffView diff={selected.diff_redacted} maxLines={400} />
+                    <UnifiedDiffView diff={selected.diff_redacted} maxLines={400} lang={lang} />
                   ) : (
                     <div className="te-well px-4 py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">
                       {txt.runsNoDiff}
                     </div>
                   )
                 ) : selected.output_redacted ? (
-                  <pre className="te-well max-h-[46dvh] overflow-auto p-3 font-mono-num text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--ink-on-well)]">
+                  <pre className="te-well max-h-[46dvh] overflow-auto p-3 font-mono-num text-[11px] leading-relaxed whitespace-pre-wrap break-words wrap-anywhere text-[var(--ink-on-well)]">
                     {selected.output_redacted}
                   </pre>
                 ) : (

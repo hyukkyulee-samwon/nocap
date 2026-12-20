@@ -1353,7 +1353,7 @@ export default function App() {
       <header className="sticky top-0 z-30 shrink-0 border-b border-[var(--border)] backdrop-blur-md" style={{ backgroundColor: 'var(--topbar-bg)' }}>
         <div className="mx-auto flex min-h-13 max-w-[1320px] flex-wrap items-center justify-between gap-2 px-4 py-1.5 sm:px-6">
           {/* Left Zone: Hardware Chassis ID + Mechanical Channel Selector */}
-          <div className="flex min-w-0 flex-wrap items-center gap-2.5 sm:gap-3">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5 sm:gap-3">
             <div className="flex min-w-0 items-center gap-2">
               <HardwareLed tone="signal" size="sm" />
               <LogoMark size={22} className="shrink-0 rounded-[5px]" />

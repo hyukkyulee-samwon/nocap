@@ -178,6 +178,7 @@ fun BotsScreen(
                                 item = item,
                                 permissions = permissions,
                                 strings = strings,
+                                privacy = privacy,
                                 now = now,
                                 isResponding = item.id in ui.respondingItemIds,
                                 highlighted = item.id == ui.focusedNeedsYouId,
@@ -192,6 +193,7 @@ fun BotsScreen(
                                     item = item,
                                     permissions = permissions,
                                     strings = strings,
+                                    privacy = privacy,
                                     now = now,
                                     isResponding = false,
                                     highlighted = false,
@@ -354,7 +356,7 @@ private fun BotsScopeLockBanner(permissions: BotPermissions, strings: BotsString
     val tokens = LocalInstrumentTokens.current
     val warnInk = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
     val (badge, detail) = when {
-        !permissions.online -> "OFFLINE" to strings.offlineBanner
+        !permissions.online -> strings.offlineBadge to strings.offlineBanner
         permissions.scopeMode == BotScopeMode.ViewOnly -> strings.scopeViewOnlyBadge to strings.scopeViewOnlyHint
         permissions.scopeMode == BotScopeMode.WriteOnly -> strings.scopeWriteOnlyBadge to strings.scopeWriteOnlyHint
         else -> strings.scopeApprovalsOnlyBadge to strings.scopeApprovalsOnlyHint
@@ -500,7 +502,7 @@ private fun BotInstrumentCard(
             }
         }
 
-        if (!bot.description.isNullOrBlank()) {
+        if (!privacy && !bot.description.isNullOrBlank()) {
             Text(
                 bot.description,
                 style = MaterialTheme.typography.bodySmall,
@@ -616,6 +618,7 @@ private fun NeedsYouDecisionCard(
     item: RemoteNeedsYouItem,
     permissions: BotPermissions,
     strings: BotsStrings,
+    privacy: Boolean = false,
     now: Instant,
     isResponding: Boolean,
     highlighted: Boolean,
@@ -628,6 +631,10 @@ private fun NeedsYouDecisionCard(
     val expiryText = remember(item.expiresAt, now, strings.korean) {
         formatExpiryBadge(item.expiresAt, now, strings)
     }
+    val maskedProject = remember(item.project, privacy) {
+        item.project?.takeIf { it.isNotBlank() }?.let { QuotasFormatting.maskLabel(it, privacy) }
+    }
+    val visibleBranch = if (privacy) null else item.worktreeBranch?.takeIf { it.isNotBlank() }
     val actions = remember(item.suggestedActions) {
         item.suggestedActions.ifEmpty {
             listOf(
@@ -668,20 +675,28 @@ private fun NeedsYouDecisionCard(
                 )
             } else if (!pending) {
                 ToneBadge(
-                    text = item.resolvedAction ?: item.status.uppercase(Locale.ROOT),
+                    text = strings.resolvedNeedsYouLabel(item),
                     ink = tokens.mutedInk,
                 )
             }
         }
 
         Text(
-            item.title,
+            if (privacy) "${item.botName.ifBlank { item.botId }} — ${strings.tabNeedsYou}" else item.title,
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             color = tokens.ink,
         )
 
-        if (item.summary.isNotBlank()) {
+        if (privacy) {
+            if (item.summary.isNotBlank() || !item.diffPreview.isNullOrBlank() || !item.worktreeBranch.isNullOrBlank()) {
+                Text(
+                    strings.privacyMaskedNotice,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.mutedInk,
+                )
+            }
+        } else if (item.summary.isNotBlank()) {
             Text(
                 item.summary,
                 style = MaterialTheme.typography.bodySmall,
@@ -689,19 +704,21 @@ private fun NeedsYouDecisionCard(
             )
         }
 
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            item.project?.takeIf { it.isNotBlank() }?.let { folder ->
-                ProjectFolderBadge(folder = folder)
-            }
-            item.worktreeBranch?.takeIf { it.isNotBlank() }?.let { branch ->
-                ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
+        if (maskedProject != null || visibleBranch != null) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                maskedProject?.let { folder ->
+                    ProjectFolderBadge(folder = folder)
+                }
+                visibleBranch?.let { branch ->
+                    ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
+                }
             }
         }
 
-        if (!item.diffPreview.isNullOrBlank()) {
+        if (!privacy && !item.diffPreview.isNullOrBlank()) {
             InstrumentWell(padding = PaddingValues(10.dp), spacing = 4.dp) {
                 InstrumentLabel(strings.diffPreviewLabel, color = tokens.mutedInk)
                 RedactedDiffBlock(diff = item.diffPreview, maxLines = 16)
@@ -897,17 +914,51 @@ internal fun botStatusInk(status: BotStatusKind, tokens: InstrumentTokens, color
     BotStatusKind.Paused -> tokens.mutedInk
 }
 
+private val englishIntervalSummaryRegex = Regex("""^every\s+(\d+)\s*([hm])$""", RegexOption.IGNORE_CASE)
+private val englishCronSummaryRegex = Regex("""^cron\s+(.+)$""", RegexOption.IGNORE_CASE)
+
+private fun formatIntervalMins(mins: Int, korean: Boolean): String =
+    if (mins >= 60 && mins % 60 == 0) {
+        val hrs = mins / 60
+        if (korean) "${hrs}시간마다" else "EVERY ${hrs}H"
+    } else {
+        if (korean) "${mins}분마다" else "EVERY ${mins}M"
+    }
+
 internal fun formatBotSchedule(bot: RemoteBotSummary, strings: BotsStrings): String {
-    bot.scheduleSummary?.takeIf { it.isNotBlank() }?.let { raw ->
-        return if (raw.equals("manual", ignoreCase = true)) strings.scheduleManual else raw.uppercase(Locale.ROOT)
+    val kind = bot.scheduleKind?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+    val core = when (kind) {
+        "cron" -> bot.cronExpr?.takeIf { it.isNotBlank() }?.let { "CRON $it" } ?: strings.scheduleManual
+        "interval" -> bot.intervalMins?.takeIf { it > 0 }?.let { formatIntervalMins(it, strings.korean) }
+            ?: strings.scheduleManual
+        "manual_only", "manual" -> strings.scheduleManual
+        else -> {
+            val raw = bot.scheduleSummary?.trim()?.takeIf { it.isNotEmpty() }
+            if (raw == null || raw.equals("manual", ignoreCase = true) || raw.equals("manual only", ignoreCase = true)) {
+                strings.scheduleManual
+            } else {
+                val intervalMatch = englishIntervalSummaryRegex.matchEntire(raw)
+                val cronMatch = englishCronSummaryRegex.matchEntire(raw)
+                when {
+                    intervalMatch != null -> {
+                        val value = intervalMatch.groupValues[1].toIntOrNull() ?: 0
+                        val unit = intervalMatch.groupValues[2].lowercase(Locale.ROOT)
+                        val mins = if (unit == "h") value * 60 else value
+                        if (mins > 0) formatIntervalMins(mins, strings.korean) else raw.uppercase(Locale.ROOT)
+                    }
+                    cronMatch != null -> "CRON ${cronMatch.groupValues[1].trim()}"
+                    else -> raw.uppercase(Locale.ROOT)
+                }
+            }
+        }
     }
-    return when (bot.scheduleKind?.lowercase(Locale.ROOT)) {
-        "cron" -> bot.cronExpr?.let { "CRON $it" } ?: strings.scheduleManual
-        "interval" -> bot.intervalMins?.let { mins ->
-            if (mins >= 60 && mins % 60 == 0) "EVERY ${mins / 60}H" else "EVERY ${mins}M"
-        } ?: strings.scheduleManual
-        else -> strings.scheduleManual
+    val startH = bot.activeHoursStart
+    val endH = bot.activeHoursEnd
+    if (startH != null && endH != null && kind != "manual_only" && core != strings.scheduleManual) {
+        val activeSpan = String.format(Locale.US, "%02d:00–%02d:00", startH.coerceIn(0, 23), endH.coerceIn(0, 23))
+        return "$core · $activeSpan"
     }
+    return core
 }
 
 private val hhmmFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm", Locale.US)
