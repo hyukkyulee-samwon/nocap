@@ -2,8 +2,14 @@ package com.nocap.mobile
 
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.bots.*
+import com.nocap.mobile.ui.resolvePairedRestBase
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -86,7 +92,7 @@ class BotPermissionsAndModelsTest {
         }
     }
 
-    private class FakeBotsTransport : BotsTransport {
+    private open class FakeBotsTransport : BotsTransport {
         var fetchCount = 0
         var runsCount = 0
         var dryRunCount = 0
@@ -389,5 +395,242 @@ class BotPermissionsAndModelsTest {
             assertTrue("KO explanation blank for $reason", ko.isNotBlank())
             assertNotEquals("EN and KO should differ for $reason", en, ko)
         }
+    }
+
+    @Test
+    fun writeOnlyDevicesCannotRunOrToggleWorktreeWriteBotsWhileStillAllowedOnReadOnlyBots() {
+        val readOnlyBot = RemoteBotSummary(
+            id = "bot-ro",
+            name = "Read-Only Audit",
+            enabled = true,
+            permissionMode = "read_only",
+        )
+        val worktreeBot = RemoteBotSummary(
+            id = "bot-wt",
+            name = "Worktree Patch Bot",
+            enabled = false,
+            permissionMode = "worktree_write",
+        )
+        assertFalse(readOnlyBot.isWorktreeWrite)
+        assertTrue(worktreeBot.isWorktreeWrite)
+
+        val viewOnly = BotPermissions(online = true, allowWrite = false, allowApprovals = false)
+        assertFalse(viewOnly.canTriggerRun(readOnlyBot))
+        assertFalse(viewOnly.canToggleBot(readOnlyBot))
+        assertFalse(viewOnly.canTriggerRun(worktreeBot))
+        assertFalse(viewOnly.canToggleBot(worktreeBot))
+
+        val writeOnly = BotPermissions(online = true, allowWrite = true, allowApprovals = false)
+        assertTrue("write-only must allow running ReadOnly bots", writeOnly.canTriggerRun(readOnlyBot))
+        assertTrue("write-only must allow toggling ReadOnly bots", writeOnly.canToggleBot(readOnlyBot))
+        assertFalse("write-only MUST NOT run WorktreeWrite bots", writeOnly.canTriggerRun(worktreeBot))
+        assertFalse("write-only MUST NOT enable/toggle WorktreeWrite bots", writeOnly.canToggleBot(worktreeBot))
+
+        val approvalsOnly = BotPermissions(online = true, allowWrite = false, allowApprovals = true)
+        assertFalse(approvalsOnly.canTriggerRun(readOnlyBot))
+        assertFalse(approvalsOnly.canToggleBot(readOnlyBot))
+        assertFalse(approvalsOnly.canTriggerRun(worktreeBot))
+        assertFalse(approvalsOnly.canToggleBot(worktreeBot))
+
+        val fullAccess = BotPermissions(online = true, allowWrite = true, allowApprovals = true)
+        assertTrue(fullAccess.canTriggerRun(readOnlyBot))
+        assertTrue(fullAccess.canToggleBot(readOnlyBot))
+        assertTrue("full-access must allow running WorktreeWrite bots", fullAccess.canTriggerRun(worktreeBot))
+        assertTrue("full-access must allow toggling WorktreeWrite bots", fullAccess.canToggleBot(worktreeBot))
+
+        val offlineFull = fullAccess.copy(online = false)
+        assertFalse(offlineFull.canTriggerRun(worktreeBot))
+        assertFalse(offlineFull.canToggleBot(worktreeBot))
+
+        // Controller-level enforcement with loaded snapshot containing both ReadOnly and WorktreeWrite bots
+        val mixedTransport = object : FakeBotsTransport() {
+            override fun fetchBots(endpoint: String, bearer: String): String {
+                fetchCount++
+                return """
+                    {
+                      "ok": true,
+                      "snapshot": {
+                        "bots": [
+                          {
+                            "id": "bot-ro",
+                            "name": "Read-Only Audit",
+                            "enabled": true,
+                            "status": "idle",
+                            "provider": "codex",
+                            "permission_mode": "read_only"
+                          },
+                          {
+                            "id": "bot-wt",
+                            "name": "Worktree Patch Bot",
+                            "enabled": false,
+                            "status": "paused",
+                            "provider": "claude",
+                            "permission_mode": "worktree_write"
+                          }
+                        ],
+                        "needs_you": [],
+                        "active_run_count": 0,
+                        "pending_needs_you_count": 0
+                      }
+                    }
+                """.trimIndent()
+            }
+        }
+        val creds = BotsCredentials("dev-wo", "https://example.trycloudflare.com", "ncp_dev.secret")
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val writeCtrl = BotsController(scope, mixedTransport, Dispatchers.Unconfined)
+        writeCtrl.syncEnvironment(writeOnly, creds)
+        assertTrue(writeCtrl.refresh())
+
+        // Write-only blocked on WorktreeWrite run & toggle before transport is called
+        assertFalse(writeCtrl.triggerRun("bot-wt"))
+        assertEquals("approval access required", writeCtrl.ui.value.error)
+        assertFalse(writeCtrl.toggleBot("bot-wt", true))
+        assertEquals("approval access required", writeCtrl.ui.value.error)
+        assertFalse(writeCtrl.toggleBot("bot-wt", false))
+        assertEquals("approval access required", writeCtrl.ui.value.error)
+        assertEquals(0, mixedTransport.triggerCount)
+        assertEquals(0, mixedTransport.toggleCount)
+
+        // Write-only still allowed on ReadOnly run & toggle
+        assertTrue(writeCtrl.triggerRun("bot-ro"))
+        assertTrue(writeCtrl.toggleBot("bot-ro", false))
+        assertEquals(1, mixedTransport.triggerCount)
+        assertEquals(1, mixedTransport.toggleCount)
+
+        // Upgrading live permissions to FullAccess unlocks WorktreeWrite run & toggle
+        writeCtrl.syncEnvironment(fullAccess, creds)
+        assertTrue(writeCtrl.triggerRun("bot-wt"))
+        assertTrue(writeCtrl.toggleBot("bot-wt", true))
+        assertEquals(2, mixedTransport.triggerCount)
+        assertEquals(2, mixedTransport.toggleCount)
+    }
+
+    @Test
+    fun activeRunPollingPollsOnlyWhileTabActiveAndActiveRunsPositive() = runBlocking {
+        val fetches = AtomicInteger(0)
+        val remainingActivePolls = AtomicInteger(2)
+        val transport = object : FakeBotsTransport() {
+            override fun fetchBots(endpoint: String, bearer: String): String {
+                fetches.incrementAndGet()
+                val active = if (remainingActivePolls.getAndDecrement() > 0) 1 else 0
+                val status = if (active > 0) "running" else "idle"
+                return """
+                    {
+                      "ok": true,
+                      "snapshot": {
+                        "bots": [{
+                          "id": "bot-1",
+                          "name": "Runner",
+                          "enabled": true,
+                          "status": "$status",
+                          "permission_mode": "read_only"
+                        }],
+                        "needs_you": [],
+                        "active_run_count": $active,
+                        "pending_needs_you_count": 0
+                      }
+                    }
+                """.trimIndent()
+            }
+        }
+        val creds = BotsCredentials("dev-poll", "https://example.trycloudflare.com", "ncp_dev.secret")
+        val pollScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val ctrl = BotsController(
+                scope = pollScope,
+                transport = transport,
+                ioDispatcher = Dispatchers.Default,
+                activePollIntervalMs = 25L,
+            )
+            ctrl.syncEnvironment(BotPermissions(online = true, allowWrite = false, allowApprovals = false), creds)
+
+            // Initial refresh with tab inactive: activeRunCount == 1, but background polling stays idle.
+            assertTrue(ctrl.refresh())
+            delay(80L)
+            assertEquals("must not poll while tab is inactive", 1, fetches.get())
+            assertEquals(1, ctrl.ui.value.activeRunCount)
+
+            // Activating tab starts lightweight polling until activeRunCount drops to 0.
+            ctrl.setTabActive(true)
+            val deadline = System.currentTimeMillis() + 1_500L
+            while (ctrl.ui.value.activeRunCount > 0 && System.currentTimeMillis() < deadline) {
+                delay(15L)
+            }
+            assertEquals("activeRunCount should reach 0", 0, ctrl.ui.value.activeRunCount)
+            val settledCount = fetches.get()
+            assertTrue("expected automatic polling ticks, got $settledCount", settledCount >= 3)
+
+            // Once activeRunCount == 0, polling stops immediately.
+            delay(90L)
+            assertEquals("polling must stop immediately once activeRunCount == 0", settledCount, fetches.get())
+        } finally {
+            pollScope.cancel()
+        }
+    }
+
+    @Test
+    fun tailscaleRecoveryRestEndpointsAndKeystoreExhaustionDispositionAreHardened() {
+        // Validated HTTPS, Tailscale CGNAT http://100.64.0.0/10, loopback, and emulator are allowed
+        assertEquals("https://mac.trycloudflare.com", resolvePairedRestBase("https://mac.trycloudflare.com/"))
+        assertEquals("https://mac.tailnet.ts.net", resolvePairedRestBase("https://mac.tailnet.ts.net"))
+        assertEquals("http://100.64.12.34:4747", resolvePairedRestBase("http://100.64.12.34:4747/"))
+        assertEquals("http://100.127.255.254:4747", resolvePairedRestBase("http://100.127.255.254:4747"))
+        assertEquals("http://127.0.0.1:4747", resolvePairedRestBase("http://127.0.0.1:4747"))
+        assertEquals("http://10.0.2.2:4747", resolvePairedRestBase("http://10.0.2.2:4747"))
+
+        // Non-Tailscale cleartext HTTP or malformed URLs are rejected (mapping to https_required)
+        assertNull(resolvePairedRestBase("http://100.128.0.1:4747"))
+        assertNull(resolvePairedRestBase("http://192.168.1.50:4747"))
+        assertNull(resolvePairedRestBase("http://mac.tailnet.ts.net:4747"))
+        assertNull(resolvePairedRestBase("http://evil.example.com"))
+        assertNull(resolvePairedRestBase(null))
+
+        // Boot-time Keystore unavailability schedule is bounded and transitions out of indefinite connecting
+        assertTrue(VAULT_DELAYED_RETRY_BACKOFF_MS.isNotEmpty())
+        assertTrue(VAULT_DELAYED_RETRY_BACKOFF_MS.sum() in 10_000L..120_000L)
+        assertEquals(
+            VaultRestoreDisposition.StopUnavailableAfterRetries,
+            resolveVaultRestoreDisposition(
+                hasActiveDevice = false,
+                manualDisconnect = false,
+                loaded = null,
+                unavailable = true,
+            ),
+        )
+        assertEquals(
+            VaultRestoreDisposition.StopNoPairing,
+            resolveVaultRestoreDisposition(
+                hasActiveDevice = false,
+                manualDisconnect = false,
+                loaded = null,
+                unavailable = false,
+            ),
+        )
+        val sampleRecord = PairingRecord(
+            endpoint = "http://100.64.1.2:4747",
+            bearerToken = "ncp_dev.secret",
+            deviceId = "dev-ts",
+            allowWrite = true,
+            allowApprovals = false,
+        )
+        assertEquals(
+            VaultRestoreDisposition.Connect,
+            resolveVaultRestoreDisposition(
+                hasActiveDevice = false,
+                manualDisconnect = false,
+                loaded = sampleRecord,
+                unavailable = false,
+            ),
+        )
+        assertEquals(
+            VaultRestoreDisposition.Ignored,
+            resolveVaultRestoreDisposition(
+                hasActiveDevice = true,
+                manualDisconnect = false,
+                loaded = null,
+                unavailable = true,
+            ),
+        )
     }
 }

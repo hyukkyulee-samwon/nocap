@@ -1509,7 +1509,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     )
 
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
-    // same bearer + JSON contract over HTTPS. Never follow a redirect with pairing credentials.
+    // same bearer + JSON contract over HTTPS or validated private Tailscale/loopback transport.
+    // Never follow a redirect with pairing credentials.
     private suspend fun requestPairedHttpsJson(
         paired: PairingRecord,
         method: String,
@@ -1518,10 +1519,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         connectTimeoutMs: Int = 20_000,
         readTimeoutMs: Int = 45_000,
     ): PairedHttpsReply {
-        val base = PairingUriParser.validateEndpoint(paired.endpoint)
-        if (!base.startsWith("https://", ignoreCase = true)) {
-            return PairedHttpsReply(status = 0, json = null, error = "https_required")
-        }
+        val base = resolvePairedRestBase(paired.endpoint)
+            ?: return PairedHttpsReply(status = 0, json = null, error = "https_required")
         return withContext(Dispatchers.IO) {
             val http = URL(base + path).openConnection() as HttpURLConnection
             try {
@@ -2167,6 +2166,14 @@ private fun hasNotificationPermission(context: Context): Boolean =
     Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(
         context, Manifest.permission.POST_NOTIFICATIONS,
     ) == PackageManager.PERMISSION_GRANTED
+
+/**
+ * Resolves a paired REST base URL using [PairingUriParser.validEndpointOrNull], permitting
+ * `https://` endpoints as well as validated Tailscale (`http://100.64.0.0/10`), loopback, and
+ * emulator private transports while rejecting any unencrypted non-private HTTP URL.
+ */
+internal fun resolvePairedRestBase(endpoint: String?): String? =
+    PairingUriParser.validEndpointOrNull(endpoint)
 
 /** The provider's name on the wire, as the Mac's routes expect it. */
 internal val Provider.wireName: String

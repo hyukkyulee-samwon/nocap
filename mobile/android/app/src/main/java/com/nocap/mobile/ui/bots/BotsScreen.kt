@@ -29,6 +29,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
@@ -82,6 +85,19 @@ fun BotsScreen(
     modifier: Modifier = Modifier,
 ) {
     val ui by controller.ui.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(controller, lifecycle) {
+        val syncActive = {
+            controller.setTabActive(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
+        val observer = LifecycleEventObserver { _, _ -> syncActive() }
+        syncActive()
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            controller.setTabActive(false)
+        }
+    }
     val strings = rememberBotsStrings()
     val tokens = LocalInstrumentTokens.current
     val now = remember(ui.snapshot?.generatedAt, ui.refreshing, ui.loading) { Instant.now() }
@@ -583,12 +599,15 @@ private fun BotInstrumentCard(
             ) {
                 Text(strings.actionRunsAndGate, maxLines = 1)
             }
+            val canToggleBot = permissions.canToggleBot(bot)
+            val canTriggerBot = permissions.canTriggerRun(bot)
+            val scopeLocked = !permissions.allowWrite || (bot.isWorktreeWrite && !permissions.allowApprovals)
             InstrumentKey(
                 onClick = { onToggleEnabled(!bot.enabled) },
-                enabled = permissions.canToggleBot && !isToggling,
+                enabled = canToggleBot && !isToggling,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
             ) {
-                if (!permissions.allowWrite) {
+                if (scopeLocked) {
                     Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
                     Spacer(Modifier.width(4.dp))
                 }
@@ -596,11 +615,11 @@ private fun BotInstrumentCard(
             }
             InstrumentKey(
                 onClick = onTriggerRun,
-                enabled = permissions.canTriggerRun && !isTriggering && statusKind != BotStatusKind.Running,
-                primary = permissions.canTriggerRun,
+                enabled = canTriggerBot && !isTriggering && statusKind != BotStatusKind.Running,
+                primary = canTriggerBot,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
             ) {
-                if (!permissions.allowWrite) {
+                if (scopeLocked) {
                     Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(12.dp))
                     Spacer(Modifier.width(4.dp))
                 }

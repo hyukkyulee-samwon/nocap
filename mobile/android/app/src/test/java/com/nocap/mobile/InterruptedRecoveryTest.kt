@@ -44,11 +44,17 @@ class InterruptedRecoveryTest {
         assertTrue(restarted.isInterrupted)
 
         val transportFallback = WireJson.decodeFromString<HarnessThreadSummary>(
-            threadJson(status = "error", extra = ""","last_error":"transport_closed: broken pipe"""")
+            threadJson(status = "error", extra = ""","last_error":"transport_closed"""")
         )
         assertNull(transportFallback.interruptedReason)
         assertEquals("transport_closed", transportFallback.effectiveInterruptedReason)
         assertTrue(transportFallback.isInterrupted)
+
+        val prefixedTransportError = WireJson.decodeFromString<HarnessThreadSummary>(
+            threadJson(status = "error", extra = ""","last_error":"transport_closed: broken pipe"""")
+        )
+        assertNull(prefixedTransportError.effectiveInterruptedReason)
+        assertFalse(prefixedTransportError.isInterrupted)
 
         val unrelatedError = WireJson.decodeFromString<HarnessThreadSummary>(
             threadJson(status = "error", extra = ""","last_error":"rate_limit_exceeded"""")

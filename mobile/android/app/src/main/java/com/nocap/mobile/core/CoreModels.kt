@@ -140,7 +140,7 @@ data class HarnessThreadSummary(
             if (activeTurnId != null || status.lowercase() in ACTIVE_THREAD_STATUSES) return null
             val explicit = interruptedReason?.trim()?.takeIf { it.isNotEmpty() }
             if (explicit != null) return explicit
-            val code = lastError?.trim()?.substringBefore(':')?.trim()
+            val code = lastError?.trim()
             return code?.takeIf { it in KNOWN_INTERRUPTED_REASONS }
         }
 

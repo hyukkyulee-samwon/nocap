@@ -629,7 +629,11 @@ async fn request_across_candidates(
                 if http_certificate_rejected(&err) {
                     return Err("tls_verification_failed".into());
                 }
-                last_err = classify_transport_err(&err).into();
+                let code = classify_transport_err(&err);
+                if method != reqwest::Method::GET && !err.is_connect() {
+                    return Err(code.into());
+                }
+                last_err = code.into();
             }
         }
     }
@@ -1037,11 +1041,10 @@ mod test_fixtures {
         let tx = PORTS.lock().unwrap().get(&port)?.clone();
         let (mut client, server) = duplex(65_536);
         if tx.send(server).is_err() {
-            return Some(
-                reqwest::Response::from(Response::builder().status(502).body("").unwrap())
-                    .error_for_status(),
-            );
+            PORTS.lock().unwrap().remove(&port);
+            return None;
         }
+        let req_timeout = req.timeout().copied().unwrap_or(std::time::Duration::from_secs(30));
         let exchange = async {
             let body = req.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
             let mut head = format!("{} {} HTTP/1.1\r\n", req.method(), &url[url::Position::BeforePath..]);
@@ -1059,9 +1062,9 @@ mod test_fixtures {
                 Response::builder().status(status).body(body.to_owned()).ok()?,
             ))
         };
-        Some(match exchange.await {
-            Some(response) => Ok(response),
-            None => reqwest::Response::from(Response::builder().status(502).body("").unwrap())
+        Some(match tokio::time::timeout(req_timeout, exchange).await {
+            Ok(Some(response)) => Ok(response),
+            _ => reqwest::Response::from(Response::builder().status(502).body("").unwrap())
                 .error_for_status(),
         })
     }
@@ -1428,5 +1431,110 @@ mod tests {
         assert!(diff_str.len() <= MAX_MOBILE_RUN_TEXT_BYTES, "diff_redacted len {}", diff_str.len());
         assert!(out_str.ends_with("\n… [truncated]"));
         assert!(diff_str.ends_with("\n… [truncated]"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_mutations_fail_over_only_on_connect_error_never_after_request_sent() {
+        // 1. Pre-send connect failure (candidate 1 unbound/refused) -> safe to fail over POST to candidate 2.
+        let refused_addr = {
+            let l = Listener::bind().await;
+            format!("http://{}", l.addr())
+        };
+        let (fallback_ep, mut fallback_rx) = spawn_mock_server(|req| {
+            assert_eq!(req.request_line, "POST /api/remote/bots/bot-1/run HTTP/1.1");
+            http_json("200 OK", &json!({ "ok": true, "started": true, "run_id": "run-connect-failover" }))
+        })
+        .await;
+
+        let candidates_connect = format!("{refused_addr}\n{fallback_ep}");
+        let connect_failover: Value =
+            serde_json::from_str(&trigger_remote_bot_run(&candidates_connect, "ncp_dev.secret", "bot-1")).unwrap();
+        assert_eq!(connect_failover["ok"], true);
+        assert_eq!(connect_failover["run_id"], "run-connect-failover");
+        assert!(fallback_rx.recv().await.is_some());
+
+        // 2. Post-send drop / timeout after candidate 1 accepts and reads the request:
+        //    non-idempotent POST MUST NOT replay onto candidate 2, whereas idempotent GET DOES fail over.
+        let mut dropping_listener = Listener::bind().await;
+        let dropping_ep = format!("http://{}", dropping_listener.addr());
+        let (dropped_seen_tx, mut dropped_seen_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(mut stream) = dropping_listener.accept().await {
+                let tx = dropped_seen_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let first_line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let _ = tx.send(first_line);
+                    // Close socket immediately after receiving the request without sending HTTP headers.
+                    drop(stream);
+                });
+            }
+        });
+
+        let (second_ep, mut second_rx) = spawn_mock_server(|req| {
+            if req.request_line.starts_with("GET /api/remote/bots ") {
+                http_json("200 OK", &json!({ "bots": [], "needs_you": [], "active_run_count": 0 }))
+            } else {
+                http_json("200 OK", &json!({ "ok": true, "started": true, "run_id": "duplicate-danger" }))
+            }
+        })
+        .await;
+
+        let candidates_post_drop = format!("{dropping_ep}\n{second_ep}");
+        let post_after_send: Value =
+            serde_json::from_str(&trigger_remote_bot_run(&candidates_post_drop, "ncp_dev.secret", "bot-1")).unwrap();
+        assert_eq!(post_after_send["ok"], false);
+        assert_eq!(post_after_send["error"], "mac_unreachable");
+        assert_eq!(
+            dropped_seen_rx.recv().await.as_deref(),
+            Some("POST /api/remote/bots/bot-1/run HTTP/1.1"),
+        );
+        assert!(
+            second_rx.try_recv().is_err(),
+            "non-idempotent POST must NEVER fail over to candidate 2 after candidate 1 received bytes"
+        );
+
+        // Also verify post-send read timeout on POST never fails over to candidate 2.
+        let mut stalling_listener = Listener::bind().await;
+        let stalling_ep = format!("http://{}", stalling_listener.addr());
+        tokio::spawn(async move {
+            while let Ok(mut stream) = stalling_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    sleep(Duration::from_millis(400)).await;
+                });
+            }
+        });
+        let auth = bearer_header("ncp_dev.secret").unwrap();
+        let bases = vec![stalling_ep, second_ep.clone()];
+        let payload = json!({ "enabled": true });
+        let timed_out_post = request_across_candidates(
+            &bases,
+            &auth,
+            reqwest::Method::POST,
+            &["bots", "bot-1", "toggle"],
+            &[],
+            Duration::from_millis(120),
+            Some(&payload),
+            false,
+        )
+        .await;
+        assert_eq!(timed_out_post.unwrap_err(), "mac_unreachable");
+        assert!(
+            second_rx.try_recv().is_err(),
+            "post-send timeout on POST must NEVER fail over to candidate 2"
+        );
+
+        // Contrast: idempotent GET DOES fail over when candidate 1 drops post-send.
+        let get_failover: Value =
+            serde_json::from_str(&fetch_remote_bots(&candidates_post_drop, "ncp_dev.secret")).unwrap();
+        assert_eq!(get_failover["ok"], true);
+        assert!(second_rx.recv().await.is_some());
     }
 }
