@@ -231,10 +231,62 @@ fn invalidate_cache(common_dir: &Path) {
     cache.retain(|_, (_, r)| r.common_dir != common_dir);
 }
 
+#[allow(dead_code)]
 pub(crate) fn invalidate_repo_cache_for_root(base_repo: &Path) {
     let canon = canonical(base_repo);
     let mut cache = repo_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|k, (_, r)| r.root != canon && !k.starts_with(&canon));
+}
+
+#[cfg(unix)]
+fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100 | 0x0004
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100000 | 0o4000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
 }
 
 /// Before running host `git` inside any path under `.nocap-worktrees/<slug>`, verify `<wt>/.git`
@@ -254,7 +306,7 @@ fn ensure_unforged_worktree_entry(canon_path: &Path) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(crate::bots::runner::unix_open_nofollow_nonblock_flags());
+    opts.custom_flags(unix_open_nofollow_nonblock_flags());
     let file = opts.open(&dot_git).map_err(|_| "not_a_nocap_worktree")?;
     let fmeta = file.metadata().map_err(|_| "not_a_nocap_worktree")?;
     if !fmeta.file_type().is_file() || (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) {
@@ -643,6 +695,7 @@ pub fn remove_worktree(path: &str) -> Result<()> {
 
 /// Force-removes a nocap-managed worktree AND force-deletes its `nocap/<slug>` branch (`git branch -D`),
 /// used when explicitly discarding, dismissing, expiring, or deleting unmerged bot worktrees.
+#[allow(dead_code)]
 pub fn remove_worktree_force(path: &str) -> Result<()> {
     remove_worktree_with_branch_flag(path, "-D")
 }
