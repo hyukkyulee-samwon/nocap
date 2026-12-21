@@ -1,12 +1,24 @@
 package com.nocap.mobile.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.SystemClock
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,14 +31,22 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,9 +60,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -54,8 +77,15 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /** Shown in place of the composer when the pairing has no chat permission. */
 @Composable
@@ -78,11 +108,12 @@ internal fun ReadOnlyBar(modifier: Modifier = Modifier) {
  * provider cannot change settings live. With [imeVisible] on a phone, the
  * settings fold into one bar so the draft sits right above the keyboard.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     allowApprovals: Boolean, settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
-    onSendTurn: (String, ProviderSettings?) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
+    onSendTurn: (String, ProviderSettings?, List<AttachmentRef>) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
     draftState: MutableState<TextFieldValue>, voice: VoiceController, voiceInputPaused: Boolean,
     onSteerQueued: (String) -> Unit, onLocalCommand: (ChatCommand) -> Boolean, imeVisible: Boolean = false,
 ) {
@@ -90,16 +121,117 @@ internal fun Composer(
         ReadOnlyBar()
         return
     }
+    val context = LocalContext.current
     var value by draftState
     var manualPalette by rememberSaveable(thread.threadId) { mutableStateOf<Boolean?>(null) }
     // What a palette opened from a button lists: every command for "/", skills first for "$".
     var manualTrigger by rememberSaveable(thread.threadId) { mutableStateOf("/") }
+    var showAttachSheet by rememberSaveable(thread.threadId) { mutableStateOf(false) }
+
+    // Audio memo recording state (distinct from speech dictation VoiceController!).
+    var activeRecorder by remember(thread.threadId) { mutableStateOf<MediaRecorder?>(null) }
+    var recordingFile by remember(thread.threadId) { mutableStateOf<File?>(null) }
+    var recordingStartedMs by remember(thread.threadId) { mutableLongStateOf(0L) }
+    var recordingElapsedSec by remember(thread.threadId) { mutableIntStateOf(0) }
+    val recordingMemo = activeRecorder != null
+
+    fun releaseRecorder(deleteFile: Boolean) {
+        val recorder = activeRecorder
+        val file = recordingFile
+        activeRecorder = null
+        recordingFile = null
+        recordingStartedMs = 0L
+        recordingElapsedSec = 0
+        if (recorder != null) {
+            runCatching { recorder.stop() }
+            runCatching { recorder.release() }
+        }
+        if (deleteFile && file != null) {
+            runCatching { file.delete() }
+        }
+    }
+
+    fun startAudioMemoRecording() {
+        if (activeRecorder != null) return
+        voice.cancelListening()
+        val outputFile = File(studio.attachmentsDir(), "staged-${UUID.randomUUID()}.m4a")
+        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(context)
+        } else {
+            @Suppress("DEPRECATION") MediaRecorder()
+        }
+        val started = runCatching {
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            recorder.setAudioEncodingBitRate(96_000)
+            recorder.setAudioSamplingRate(44_100)
+            recorder.setOutputFile(outputFile.absolutePath)
+            recorder.prepare()
+            recorder.start()
+        }.isSuccess
+        if (!started) {
+            runCatching { recorder.release() }
+            runCatching { outputFile.delete() }
+            Toast.makeText(context, context.getString(R.string.attachment_error_record), Toast.LENGTH_SHORT).show()
+            return
+        }
+        recordingFile = outputFile
+        recordingStartedMs = SystemClock.elapsedRealtime()
+        recordingElapsedSec = 0
+        activeRecorder = recorder
+    }
+
+    fun stopAndAttachAudioMemo() {
+        val recorder = activeRecorder ?: return
+        val file = recordingFile
+        activeRecorder = null
+        recordingFile = null
+        recordingStartedMs = 0L
+        recordingElapsedSec = 0
+        val stopped = runCatching { recorder.stop() }.isSuccess
+        runCatching { recorder.release() }
+        if (stopped && file != null && file.isFile && file.length() > 0L) {
+            val name = "voice-memo-${System.currentTimeMillis() / 1000L}.m4a"
+            studio.stageAndUploadFile(thread.threadId, file, name, "audio/mp4")
+        } else {
+            if (file != null) runCatching { file.delete() }
+            Toast.makeText(context, context.getString(R.string.attachment_error_record), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(recordingMemo) {
+        while (recordingMemo) {
+            recordingElapsedSec = ((SystemClock.elapsedRealtime() - recordingStartedMs) / 1000L).toInt().coerceAtLeast(0)
+            delay(500)
+        }
+    }
+    DisposableEffect(thread.threadId) {
+        onDispose { releaseRecorder(deleteFile = true) }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
+        for (uri in uris) studio.stageAndUploadUri(thread.threadId, uri)
+    }
+    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        for (uri in uris) studio.stageAndUploadUri(thread.threadId, uri)
+    }
+    val recordPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startAudioMemoRecording()
+        else Toast.makeText(context, context.getString(R.string.attachment_permission_denied), Toast.LENGTH_SHORT).show()
+    }
+
+    val pendingAttachments = studio.attachmentsFor(thread.threadId)
+    val readyAttachments = remember(pendingAttachments) { pendingAttachments.filter { it.isReady } }
+    val hasUploading = remember(pendingAttachments) { pendingAttachments.any { it.uploading } }
+
     val focus = remember { FocusRequester() }
     val turn = thread.activeTurnId
     val canSteer = ComposerRules.canSteer(thread.provider, thread.status, turn, capability?.supportsSteer == true)
     val idle = turn == null && thread.status in setOf("idle", "error")
     val usable = canWrite && capability?.available == true
-    val canDictate = usable && (idle || canSteer) && !voiceInputPaused
+    val canAttach = usable && idle && !recordingMemo
+    val canDictate = usable && (idle || canSteer) && !voiceInputPaused && !recordingMemo
     val provider = thread.provider
     val action = remember(value.text, provider) { ComposerRules.dispatch(value.text, provider) }
     fun canSubmitFor(text: String, current: ChatCommand = ComposerRules.dispatch(text, provider)) = when (current) {
@@ -108,28 +240,40 @@ internal fun Composer(
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
-        ChatCommand.Send -> usable && (idle || canSteer) && ComposerRules.canSubmit(text)
+        ChatCommand.Send -> usable && when {
+            canSteer -> !hasUploading && ComposerRules.canSubmit(text)
+            idle -> ComposerRules.canSubmit(text, hasReadyAttachments = readyAttachments.isNotEmpty(), hasUploading = hasUploading)
+            else -> false
+        }
     }
     val owner = "composer:${thread.threadId}"
     val command = studio.commandFor(owner)
     // The text on its way to the Mac. The field is cleared as it leaves, and gets it back if the send does not go through.
     var pendingDraft by rememberSaveable(thread.threadId) { mutableStateOf<String?>(null) }
+    var pendingSentAttachments by remember(thread.threadId) { mutableStateOf<List<PendingAttachment>>(emptyList()) }
     LaunchedEffect(command) {
         val draft = pendingDraft
+        val sentAtts = pendingSentAttachments
         fun restore() {
-            if (draft == null) return
-            // Anything typed while waiting is kept, below what failed to send.
-            val text = if (value.text.isBlank()) draft else draft + "\n" + value.text
-            value = TextFieldValue(text, TextRange(text.length))
+            if (draft != null && draft.isNotEmpty()) {
+                // Anything typed while waiting is kept, below what failed to send.
+                val text = if (value.text.isBlank()) draft else draft + "\n" + value.text
+                value = TextFieldValue(text, TextRange(text.length))
+            }
+            if (sentAtts.isNotEmpty()) {
+                studio.restorePendingAttachments(thread.threadId, sentAtts)
+            }
         }
         if (command == null) {
             // Forgotten before any answer came, by a disconnect or an app restart.
             pendingDraft = null
+            pendingSentAttachments = emptyList()
             restore()
             return@LaunchedEffect
         }
         val ack = command.ack ?: return@LaunchedEffect
         pendingDraft = null
+        pendingSentAttachments = emptyList()
         if (!ack.ok) restore() else {
             val sent = when (val message = command.message) {
                 is WsClientMsg.SendTurn -> message.prompt
@@ -154,12 +298,17 @@ internal fun Composer(
             return
         }
         val text = ComposerRules.promptForSend(draft)
+        val sendingAttachments = if (canSteer && turn != null) emptyList() else readyAttachments
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
-            else onSendTurn(text, turnSettings)
+            else onSendTurn(text, turnSettings, sendingAttachments.mapNotNull { it.toRef() })
         if (queued) {
             if (canSteer && turn != null) onSteerQueued(turn)
             // Clears even mid-composition: the composing syllable was part of what was sent.
             pendingDraft = draft
+            pendingSentAttachments = sendingAttachments
+            if (sendingAttachments.isNotEmpty()) {
+                studio.clearPendingAttachments(thread.threadId)
+            }
             value = TextFieldValue()
         }
     }
@@ -305,6 +454,21 @@ internal fun Composer(
                     if (voice.partialText.isEmpty()) Text(stringResource(R.string.voice_tap_done), Modifier.padding(horizontal = 16.dp),
                         color = skin.inkMuted, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                if (recordingMemo) {
+                    AudioMemoRecorderBar(
+                        elapsedSec = recordingElapsedSec,
+                        skin = skin,
+                        onCancel = { releaseRecorder(deleteFile = true) },
+                        onStopAndAttach = ::stopAndAttachAudioMemo,
+                    )
+                }
+                if (pendingAttachments.isNotEmpty()) {
+                    AttachmentPreviewStrip(
+                        attachments = pendingAttachments,
+                        skin = skin,
+                        onRemove = { studio.removePendingAttachment(thread.threadId, it) },
+                    )
+                }
                 val textStyle = skin.prose.copy(color = skin.ink, fontSize = 15.5.sp, lineHeight = 23.sp)
                 var expandedInput by rememberSaveable(thread.threadId) { mutableStateOf(false) }
                 var lineCount by remember { mutableIntStateOf(1) }
@@ -374,6 +538,20 @@ internal fun Composer(
                 }
                 val actions: @Composable () -> Unit = {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val attachLabel = stringResource(R.string.attachment_add)
+                        VoiceTooltip(attachLabel) {
+                            IconButton(
+                                onClick = { showAttachSheet = true },
+                                enabled = canAttach && !dictating,
+                                modifier = Modifier.semantics { contentDescription = attachLabel },
+                            ) {
+                                Icon(
+                                    Icons.Default.AttachFile,
+                                    attachLabel,
+                                    tint = if (canAttach && !dictating) skin.accentInk else skin.inkMuted.copy(alpha = .5f),
+                                )
+                            }
+                        }
                         val micLabel = stringResource(when {
                             voice.isListening -> R.string.voice_finish_input
                             canSteer -> R.string.voice_dictate_steer
@@ -481,6 +659,232 @@ internal fun Composer(
                             }
                             if (!narrow) Column(Modifier.weight(1f)) { ribbon() } else if (!typingBar) Spacer(Modifier.weight(1f))
                             actions()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (showAttachSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachSheet = false },
+            containerColor = skin.composer,
+            contentColor = skin.ink,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+                Text(
+                    stringResource(R.string.attachment_sheet_title),
+                    Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = skin.ink,
+                )
+                AttachmentSheetRow(
+                    icon = Icons.Default.PhotoLibrary,
+                    title = stringResource(R.string.attachment_pick_media),
+                    subtitle = stringResource(R.string.attachment_pick_media_sub),
+                    skin = skin,
+                ) {
+                    showAttachSheet = false
+                    mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+                }
+                AttachmentSheetRow(
+                    icon = Icons.Default.Mic,
+                    title = stringResource(R.string.attachment_record_audio),
+                    subtitle = stringResource(R.string.attachment_record_audio_sub),
+                    skin = skin,
+                ) {
+                    showAttachSheet = false
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) startAudioMemoRecording()
+                    else recordPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+                AttachmentSheetRow(
+                    icon = Icons.Default.FolderOpen,
+                    title = stringResource(R.string.attachment_pick_files),
+                    subtitle = stringResource(R.string.attachment_pick_files_sub),
+                    skin = skin,
+                ) {
+                    showAttachSheet = false
+                    docPicker.launch(arrayOf("*/*"))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentSheetRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    skin: ProviderChatSkin,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Surface(shape = CircleShape, color = skin.chip, border = BorderStroke(1.dp, skin.chipBorder)) {
+            Icon(icon, null, Modifier.padding(10.dp).size(20.dp), tint = skin.accentInk)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = skin.ink)
+            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = skin.inkMuted)
+        }
+    }
+}
+
+@Composable
+private fun AudioMemoRecorderBar(
+    elapsedSec: Int,
+    skin: ProviderChatSkin,
+    onCancel: () -> Unit,
+    onStopAndAttach: () -> Unit,
+) {
+    val formatted = String.format(Locale.US, "%d:%02d", elapsedSec / 60, elapsedSec % 60)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(Modifier.size(10.dp), shape = CircleShape, color = MaterialTheme.colorScheme.error) {}
+        Text(
+            stringResource(R.string.attachment_recording),
+            style = MaterialTheme.typography.labelLarge,
+            color = skin.ink,
+        )
+        Text(
+            formatted,
+            fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.labelLarge,
+            color = skin.accentInk,
+        )
+        Spacer(Modifier.weight(1f))
+        TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Text(stringResource(R.string.cancel))
+        }
+        TextButton(onClick = onStopAndAttach, contentPadding = PaddingValues(horizontal = 8.dp)) {
+            Icon(Icons.Default.Stop, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(stringResource(R.string.attachment_record_stop_attach))
+        }
+    }
+}
+
+@Composable
+private fun AttachmentPreviewStrip(
+    attachments: List<PendingAttachment>,
+    skin: ProviderChatSkin,
+    onRemove: (String) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(start = 10.dp, end = 10.dp, top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (att in attachments) {
+            val isError = att.error != null
+            val borderColor = if (isError) MaterialTheme.colorScheme.error else skin.chipBorder
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = skin.chip,
+                border = BorderStroke(1.dp, borderColor),
+            ) {
+                if (att.kind == "image" && att.localPath.isNotEmpty()) {
+                    val thumb by produceState<Bitmap?>(initialValue = null, att.localPath) {
+                        value = withContext(Dispatchers.IO) { decodeSampledBitmap(att.localPath, 160) }
+                    }
+                    Box(Modifier.size(64.dp)) {
+                        if (thumb != null) {
+                            Image(
+                                bitmap = thumb!!.asImageBitmap(),
+                                contentDescription = att.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = skin.accentInk)
+                            }
+                        }
+                        if (att.uploading) {
+                            Box(
+                                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                            }
+                        } else if (isError) {
+                            Box(
+                                Modifier.fillMaxSize().background(MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Default.ErrorOutline, att.error, Modifier.size(20.dp), tint = Color.White)
+                            }
+                        }
+                        Surface(
+                            onClick = { onRemove(att.localId) },
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.65f),
+                            modifier = Modifier.align(Alignment.TopEnd).padding(3.dp).size(20.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Close, stringResource(R.string.attachment_remove), Modifier.size(13.dp), tint = Color.White)
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.height(64.dp).widthIn(min = 136.dp, max = 210.dp).padding(start = 10.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        when {
+                            att.uploading -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = skin.accentInk)
+                            isError -> Icon(Icons.Default.ErrorOutline, att.error, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.error)
+                            else -> Icon(
+                                when (att.kind) {
+                                    "video" -> Icons.Default.Videocam
+                                    "audio" -> Icons.Default.AudioFile
+                                    "pdf" -> Icons.Default.PictureAsPdf
+                                    else -> Icons.Default.InsertDriveFile
+                                },
+                                null,
+                                Modifier.size(20.dp),
+                                tint = skin.accentInk,
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                att.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = skin.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                when {
+                                    att.uploading -> stringResource(R.string.attachment_uploading)
+                                    isError -> att.error.orEmpty()
+                                    else -> AttachmentRules.formatBytes(att.size)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isError) MaterialTheme.colorScheme.error else skin.inkMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(onClick = { onRemove(att.localId) }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Default.Close, stringResource(R.string.attachment_remove), Modifier.size(16.dp), tint = skin.inkMuted)
                         }
                     }
                 }

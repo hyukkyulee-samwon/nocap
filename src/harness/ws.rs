@@ -478,7 +478,22 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
                 .await
                 .map(|t| (Some(t.thread_id), t.active_turn_id))
         }
-        WsClientMsg::SendTurn { thread_id, prompt, settings, attachments, .. } => {
+        WsClientMsg::SendTurn { thread_id, prompt, settings, mut attachments, .. } => {
+            if m.is_remote() && !attachments.is_empty() {
+                let root = std::env::temp_dir().join(ATTACHMENT_DIR);
+                for a in &mut attachments {
+                    if !super::valid_attachment_id(&a.path) {
+                        return WsServerMsg::CommandAck {
+                            command_id,
+                            ok: false,
+                            error: Some("attachment_not_allowed".into()),
+                            thread_id: Some(thread_id),
+                            turn_id: None,
+                        };
+                    }
+                    a.path = root.join(&a.path).to_string_lossy().into_owned();
+                }
+            }
             m.send_turn_with_attachments(&thread_id, &prompt, settings, &attachments, &command_id)
                 .await
                 .map(|t| (Some(t.thread_id), Some(t.turn_id)))
@@ -708,5 +723,45 @@ mod mobile_alert_tests {
         rev.store(2, Ordering::SeqCst);
         assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript } if transcript.id == "conv-2" && transcript.revision == 2 && transcript.turn_completed && transcript.status == "recent"));
         serving.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_ws_send_turn_rejects_invalid_attachment_ids() {
+        let manager = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_remote_scope(true, false);
+        for bad in ["../secret.png", "/tmp/nocap-attachments/a.png", ".hidden.png", "a/b.png", ""] {
+            let reply = command(
+                manager.clone(),
+                WsClientMsg::SendTurn {
+                    command_id: "cmd-1".into(),
+                    thread_id: "t-1".into(),
+                    prompt: "hi".into(),
+                    settings: None,
+                    attachments: vec![AttachmentRef { path: bad.into(), mime: None }],
+                },
+            ).await;
+            assert_eq!(
+                reply,
+                WsServerMsg::CommandAck {
+                    command_id: "cmd-1".into(),
+                    ok: false,
+                    error: Some("attachment_not_allowed".into()),
+                    thread_id: Some("t-1".into()),
+                    turn_id: None,
+                },
+                "bad id: {bad}"
+            );
+        }
+        // A valid bare ID passes the ID check and reaches thread lookup (thread_not_found instead of attachment_not_allowed).
+        let ok_id_reply = command(
+            manager,
+            WsClientMsg::SendTurn {
+                command_id: "cmd-2".into(),
+                thread_id: "t-missing".into(),
+                prompt: "hi".into(),
+                settings: None,
+                attachments: vec![AttachmentRef { path: "123e4567-e89b-12d3-a456-426614174000-photo.png".into(), mime: None }],
+            },
+        ).await;
+        assert!(matches!(ok_id_reply, WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "thread_not_found"));
     }
 }

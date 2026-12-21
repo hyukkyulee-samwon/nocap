@@ -5,7 +5,12 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import java.io.File
+import java.io.FileOutputStream
 import androidx.annotation.StringRes
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -126,6 +131,40 @@ internal fun networkRecovery(
 
 internal data class TrackedCommand(
     val id: String, val message: WsClientMsg, val ack: CommandAckState? = null, val uncertain: Boolean = false,
+)
+
+data class PendingAttachment(
+    val localId: String,
+    val name: String,
+    val mime: String,
+    val size: Long,
+    val kind: String,
+    val localPath: String,
+    val remoteId: String? = null,
+    val uploading: Boolean = true,
+    val error: String? = null,
+) {
+    val isReady: Boolean get() = !uploading && error == null && remoteId != null
+    fun toRef(): AttachmentRef? = remoteId?.let { AttachmentRef(path = it, mime = mime) }
+}
+
+@Serializable
+private class AttachmentUploadReply(
+    val ok: Boolean = false,
+    val id: String? = null,
+    val name: String? = null,
+    val mime: String? = null,
+    val size: Long = 0L,
+    val kind: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+private class AttachmentDownloadReply(
+    val ok: Boolean = false,
+    val path: String? = null,
+    val size: Long = 0L,
+    val error: String? = null,
 )
 
 /** The native client subscribes to one transcript at a time. Keep the parent mounted behind the sheet. */
@@ -395,6 +434,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // Native state exposes only its last ack. Keep one mutation in flight and
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
+    private val pendingAttachmentsMap = mutableStateMapOf<String, List<PendingAttachment>>()
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
     internal var relay by mutableStateOf<RelayHandoffState?>(null)
@@ -774,6 +814,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         ackTimeout?.cancel()
         activeOwner = null
         commands.clear()
+        pendingAttachmentsMap.clear()
         submittedApproval = null
         readPositions = null
         cancelNavigation()
@@ -1432,8 +1473,323 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** Closes a live thread on the Mac. Its session stays in the Mac's history and can be resumed later. */
     fun closeThread(threadId: String) = submit(CLOSE) { WsClientMsg.CloseThread(it, threadId) }
 
-    fun sendTurn(threadId: String, prompt: String, settings: ProviderSettings?) =
-        submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings) }
+    fun sendTurn(
+        threadId: String,
+        prompt: String,
+        settings: ProviderSettings?,
+        attachments: List<AttachmentRef> = emptyList(),
+    ) = submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings, attachments) }
+
+    internal fun attachmentsDir(): File =
+        File(getApplication<Application>().cacheDir, "attachments").apply { mkdirs() }
+
+    internal fun attachmentsFor(threadId: String): List<PendingAttachment> =
+        pendingAttachmentsMap[threadId].orEmpty()
+
+    internal fun removePendingAttachment(threadId: String, localId: String) {
+        val current = pendingAttachmentsMap[threadId].orEmpty()
+        val removed = current.firstOrNull { it.localId == localId }
+        val next = current.filterNot { it.localId == localId }
+        if (next.isEmpty()) pendingAttachmentsMap.remove(threadId) else pendingAttachmentsMap[threadId] = next
+        if (removed != null && removed.localPath.contains("/staged-")) {
+            val file = File(removed.localPath)
+            if (file.isFile) runCatching { file.delete() }
+        }
+    }
+
+    internal fun clearPendingAttachments(threadId: String) {
+        pendingAttachmentsMap.remove(threadId)
+    }
+
+    internal fun restorePendingAttachments(threadId: String, items: List<PendingAttachment>) {
+        if (items.isEmpty()) return
+        val existing = pendingAttachmentsMap[threadId].orEmpty()
+        val existingIds = existing.mapTo(HashSet()) { it.localId }
+        val restored = items.filter { it.localId !in existingIds }
+        if (restored.isNotEmpty()) {
+            pendingAttachmentsMap[threadId] = restored + existing
+        }
+    }
+
+    private fun updatePendingAttachment(
+        threadId: String,
+        localId: String,
+        transform: (PendingAttachment) -> PendingAttachment,
+    ): Boolean {
+        val current = pendingAttachmentsMap[threadId] ?: return false
+        val index = current.indexOfFirst { it.localId == localId }
+        if (index < 0) return false
+        val mutable = current.toMutableList()
+        mutable[index] = transform(mutable[index])
+        pendingAttachmentsMap[threadId] = mutable
+        return true
+    }
+
+    private fun appendPendingAttachment(threadId: String, item: PendingAttachment) {
+        val current = pendingAttachmentsMap[threadId].orEmpty()
+        pendingAttachmentsMap[threadId] = current + item
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        val resolver = getApplication<Application>().contentResolver
+        val queried = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf(String::isNotBlank) else null
+            }
+        }.getOrNull()
+        if (queried != null) return queried
+        val last = uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+        return last ?: "attachment"
+    }
+
+    private fun resolveMimeType(uri: Uri, displayName: String): String {
+        val resolver = getApplication<Application>().contentResolver
+        val fromResolver = runCatching { resolver.getType(uri) }.getOrNull()?.takeIf(String::isNotBlank)
+        if (fromResolver != null) return fromResolver
+        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.takeIf(String::isNotBlank)?.let { return it }
+        }
+        return "application/octet-stream"
+    }
+
+    private fun mapAttachmentError(code: String?): String = when (code) {
+        "attachment_too_large" -> text(R.string.attachment_error_too_large)
+        "empty_file" -> text(R.string.attachment_error_empty)
+        "auth_revoked" -> text(R.string.vm_pair_again)
+        "write access required", "forbidden" -> text(R.string.vm_not_allowed)
+        "mac_unreachable" -> text(R.string.pairing_error_unreachable)
+        "tls_verification_failed" -> text(R.string.error_tls_verification_failed)
+        else -> text(R.string.attachment_error_upload)
+    }
+
+    internal fun stageAndUploadUri(threadId: String, uri: Uri) {
+        val localId = UUID.randomUUID().toString()
+        val displayName = resolveDisplayName(uri)
+        val mime = resolveMimeType(uri, displayName)
+        val kind = AttachmentRules.inferKind(mime, displayName)
+        appendPendingAttachment(
+            threadId,
+            PendingAttachment(
+                localId = localId,
+                name = displayName,
+                mime = mime,
+                size = 0L,
+                kind = kind,
+                localPath = "",
+                uploading = true,
+            ),
+        )
+        viewModelScope.launch {
+            val dir = withContext(Dispatchers.IO) { attachmentsDir() }
+            val ext = displayName.substringAfterLast('.', "").takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }
+            val stagedFile = File(dir, "staged-${localId}" + if (ext != null) ".$ext" else "")
+            val stagedResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = getApplication<Application>().contentResolver
+                    val input = resolver.openInputStream(uri) ?: error("read_failed")
+                    var total = 0L
+                    input.use { src ->
+                        FileOutputStream(stagedFile).use { dst ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = src.read(buf)
+                                if (read <= 0) break
+                                total += read
+                                if (total > AttachmentRules.MAX_UPLOAD_BYTES) {
+                                    throw IllegalStateException("attachment_too_large")
+                                }
+                                dst.write(buf, 0, read)
+                            }
+                            dst.flush()
+                        }
+                    }
+                    if (total == 0L) throw IllegalStateException("empty_file")
+                    total
+                }
+            }
+            val size = stagedResult.getOrNull()
+            if (size == null) {
+                runCatching { stagedFile.delete() }
+                val err = stagedResult.exceptionOrNull()?.message
+                val message = when (err) {
+                    "attachment_too_large" -> text(R.string.attachment_error_too_large)
+                    "empty_file" -> text(R.string.attachment_error_empty)
+                    else -> text(R.string.attachment_error_read)
+                }
+                updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = message) }
+                return@launch
+            }
+            val stillPresent = updatePendingAttachment(threadId, localId) {
+                it.copy(size = size, localPath = stagedFile.absolutePath)
+            }
+            if (!stillPresent) {
+                runCatching { stagedFile.delete() }
+                return@launch
+            }
+            uploadStagedFileInternal(threadId, localId, stagedFile, displayName, mime, size)
+        }
+    }
+
+    internal fun stageAndUploadFile(threadId: String, file: File, displayName: String, mime: String) {
+        val localId = UUID.randomUUID().toString()
+        val kind = AttachmentRules.inferKind(mime, displayName)
+        val initialSize = runCatching { file.length() }.getOrDefault(0L).coerceAtLeast(0L)
+        appendPendingAttachment(
+            threadId,
+            PendingAttachment(
+                localId = localId,
+                name = displayName,
+                mime = mime,
+                size = initialSize,
+                kind = kind,
+                localPath = file.absolutePath,
+                uploading = true,
+            ),
+        )
+        viewModelScope.launch {
+            val dir = withContext(Dispatchers.IO) { attachmentsDir() }
+            val ext = displayName.substringAfterLast('.', "").takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }
+            val stagedFile = if (file.parentFile?.absolutePath == dir.absolutePath && file.name.startsWith("staged-")) {
+                file
+            } else {
+                File(dir, "staged-${localId}" + if (ext != null) ".$ext" else "")
+            }
+            val sizeResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!file.isFile) throw IllegalStateException("read_failed")
+                    val len = file.length()
+                    if (len == 0L) throw IllegalStateException("empty_file")
+                    if (len > AttachmentRules.MAX_UPLOAD_BYTES) throw IllegalStateException("attachment_too_large")
+                    if (stagedFile.absolutePath != file.absolutePath) {
+                        file.copyTo(stagedFile, overwrite = true)
+                    }
+                    stagedFile.length()
+                }
+            }
+            val size = sizeResult.getOrNull()
+            if (size == null) {
+                if (stagedFile.absolutePath != file.absolutePath) runCatching { stagedFile.delete() }
+                val err = sizeResult.exceptionOrNull()?.message
+                val message = when (err) {
+                    "attachment_too_large" -> text(R.string.attachment_error_too_large)
+                    "empty_file" -> text(R.string.attachment_error_empty)
+                    else -> text(R.string.attachment_error_read)
+                }
+                updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = message) }
+                return@launch
+            }
+            val stillPresent = updatePendingAttachment(threadId, localId) {
+                it.copy(size = size, localPath = stagedFile.absolutePath)
+            }
+            if (!stillPresent) {
+                runCatching { stagedFile.delete() }
+                return@launch
+            }
+            uploadStagedFileInternal(threadId, localId, stagedFile, displayName, mime, size)
+        }
+    }
+
+    private suspend fun uploadStagedFileInternal(
+        threadId: String,
+        localId: String,
+        stagedFile: File,
+        displayName: String,
+        mime: String,
+        size: Long,
+    ) {
+        val paired = restPairing()
+        if (paired == null) {
+            updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = text(R.string.connection_disconnected)) }
+            return
+        }
+        val reply = try {
+            withContext(Dispatchers.IO) {
+                WireJson.decodeFromString<AttachmentUploadReply>(
+                    NativeCore.nativeUploadAttachment(
+                        paired.endpoint,
+                        paired.bearerToken,
+                        stagedFile.absolutePath,
+                        displayName,
+                        mime,
+                    )
+                )
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: UnsatisfiedLinkError) {
+            AttachmentUploadReply(error = "upload_failed")
+        } catch (_: Exception) {
+            AttachmentUploadReply(error = "upload_failed")
+        }
+        val remoteId = reply.id?.takeIf { reply.ok && AttachmentRules.validId(it) }
+        if (remoteId == null) {
+            updatePendingAttachment(threadId, localId) {
+                it.copy(uploading = false, error = mapAttachmentError(reply.error))
+            }
+            return
+        }
+        val cachedFile = withContext(Dispatchers.IO) {
+            val target = File(attachmentsDir(), remoteId)
+            val moved = runCatching {
+                if (target.exists()) target.delete()
+                stagedFile.renameTo(target)
+            }.getOrDefault(false)
+            if (moved) target else runCatching {
+                stagedFile.copyTo(target, overwrite = true)
+                stagedFile.delete()
+                target
+            }.getOrDefault(stagedFile)
+        }
+        val resolvedName = reply.name?.takeIf(String::isNotBlank) ?: displayName
+        val resolvedMime = reply.mime?.takeIf(String::isNotBlank) ?: mime
+        val resolvedKind = reply.kind?.takeIf(String::isNotBlank) ?: AttachmentRules.inferKind(resolvedMime, resolvedName)
+        val resolvedSize = if (reply.size > 0L) reply.size else size
+        updatePendingAttachment(threadId, localId) {
+            it.copy(
+                name = resolvedName,
+                mime = resolvedMime,
+                size = resolvedSize,
+                kind = resolvedKind,
+                localPath = cachedFile.absolutePath,
+                remoteId = remoteId,
+                uploading = false,
+                error = null,
+            )
+        }
+    }
+
+    suspend fun ensureAttachmentCached(attachmentId: String): File? {
+        if (!AttachmentRules.validId(attachmentId)) return null
+        val cached = withContext(Dispatchers.IO) {
+            File(attachmentsDir(), attachmentId)
+        }
+        if (withContext(Dispatchers.IO) { cached.isFile && cached.length() > 0L }) {
+            return cached
+        }
+        val paired = restPairing() ?: return null
+        val reply = try {
+            withContext(Dispatchers.IO) {
+                WireJson.decodeFromString<AttachmentDownloadReply>(
+                    NativeCore.nativeDownloadAttachment(
+                        paired.endpoint,
+                        paired.bearerToken,
+                        attachmentId,
+                        cached.absolutePath,
+                    )
+                )
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: UnsatisfiedLinkError) {
+            return null
+        } catch (_: Exception) {
+            return null
+        }
+        return if (reply.ok && withContext(Dispatchers.IO) { cached.isFile && cached.length() > 0L }) {
+            cached
+        } else null
+    }
 
     fun steerTurn(threadId: String, expectedTurnId: String, prompt: String): Boolean {
         val currentState = state.value

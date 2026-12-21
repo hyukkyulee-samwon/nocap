@@ -37,5 +37,7 @@ object NativeCore {
     @JvmStatic external fun nativeTriggerBotRun(endpoint: String, bearer: String, botId: String): String
     @JvmStatic external fun nativeToggleBot(endpoint: String, bearer: String, botId: String, enabled: Boolean): String
     @JvmStatic external fun nativeRespondNeedsYou(endpoint: String, bearer: String, itemId: String, actionId: String, note: String): String
+    @JvmStatic external fun nativeUploadAttachment(endpoint: String, bearer: String, filePath: String, fileName: String, mime: String): String
+    @JvmStatic external fun nativeDownloadAttachment(endpoint: String, bearer: String, attachmentId: String, destPath: String): String
     @JvmStatic external fun nativeVersion(): String
 }

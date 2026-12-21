@@ -83,7 +83,10 @@ wire! {
         pub ok: bool, pub kind: String, pub thread: Option<HarnessThreadSummary>, pub text: Option<String>,
     }
     #[derive(Eq)] pub struct WorkspaceFileEntry { pub path: String, #[serde(default)] pub is_dir: bool, }
-    #[derive(Eq)] pub struct AttachmentUploadResponse { pub path: String, pub name: String, pub size: u64, }
+    #[derive(Eq)] pub struct AttachmentUploadResponse {
+        pub path: String, pub name: String, pub size: u64,
+        pub id: Option<String>, pub mime: Option<String>, pub kind: Option<String>,
+    }
     #[derive(Eq, Default)]
     pub struct CodexSettings {
         pub model: Option<String>, pub effort: Option<String>, pub service_tier: Option<String>,

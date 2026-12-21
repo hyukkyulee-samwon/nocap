@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AtSign, DollarSign, Ellipsis, File, Folder, Image as ImageIcon, Paperclip, Settings, Slash, X } from 'lucide-react';
-import { api } from '../../api';
-import type { AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
+import { AtSign, AudioLines, DollarSign, Ellipsis, File, FileText, Film, Folder, Image as ImageIcon, Paperclip, Settings, Slash, X } from 'lucide-react';
+import { api, HttpError } from '../../api';
+import type { AttachmentKind, AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
 
 export const sideCommandFor = (provider: ProviderKind): 'side' | 'btw' => (provider === 'codex' ? 'side' : 'btw');
 type Builtin = [[en: string, ko: string], hint?: string, aliases?: string[]];
@@ -221,44 +221,163 @@ export function ComposerToolbar({ tools: { provider, locked, privacy, filesAllow
   </>;
 }
 
-export interface ComposedTurn { prompt: string; attachments?: AttachmentRef[] }
-export const composeTurn = (prompt: string, images: AttachmentRef[]): ComposedTurn => (images.length ? { prompt, attachments: images } : { prompt });
-export const flattenTurn = ({ prompt, attachments = [] }: ComposedTurn) => [...attachments.map(img => `[Attached image: ${img.path}]`), prompt].filter(Boolean).join('\n');
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic', 'heif', 'ico', 'tif', 'tiff']);
+const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'mkv', 'avi', 'wmv', 'flv', 'webm', 'ogv', '3gp']);
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'opus', 'flac', 'aac', 'wma', 'aiff', 'amr', 'caf']);
+const DOC_EXTS = new Set([
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'txt', 'md', 'markdown',
+  'csv', 'tsv', 'json', 'jsonl', 'ndjson', 'xml', 'yaml', 'yml', 'toml', 'ini', 'log', 'html', 'htm', 'css',
+  'js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'py', 'rs', 'go', 'java', 'kt', 'kts', 'swift', 'c', 'h', 'cc',
+  'cpp', 'hpp', 'cs', 'rb', 'php', 'sh', 'bash', 'zsh', 'sql',
+]);
 
-interface ImageChip { id: number; name: string; mime: string; preview: string; path?: string }
-const readBase64 = (file: File) => new Promise<string>((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1]); r.onerror = () => reject(r.error); r.readAsDataURL(file); });
+export function inferAttachmentKind(mime?: string, name?: string): AttachmentKind {
+  const m = mime?.toLowerCase().trim() ?? '';
+  if (m.startsWith('image/')) return 'image';
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  if (
+    m === 'application/pdf' || m.startsWith('text/') || m === 'application/json' || m === 'application/xml' ||
+    m === 'application/rtf' || m === 'application/x-ndjson' || m === 'application/javascript' ||
+    m === 'application/typescript' || m.includes('wordprocessingml') || m.includes('spreadsheetml') ||
+    m.includes('presentationml') || m === 'application/msword' || m === 'application/vnd.ms-excel' ||
+    m === 'application/vnd.ms-powerpoint'
+  ) return 'document';
+  const ext = name?.split(/[?#]/, 1)[0].split('.').pop()?.toLowerCase() ?? '';
+  if (ext && IMAGE_EXTS.has(ext)) return 'image';
+  if (ext && VIDEO_EXTS.has(ext)) return 'video';
+  if (ext && AUDIO_EXTS.has(ext)) return 'audio';
+  if (ext && DOC_EXTS.has(ext)) return 'document';
+  return 'file';
+}
+
+export function attachmentKindLabel(kind: AttachmentKind, ko: boolean): string {
+  switch (kind) {
+    case 'image': return ko ? '이미지' : 'Image';
+    case 'video': return ko ? '비디오' : 'Video';
+    case 'audio': return ko ? '오디오' : 'Audio';
+    case 'document': return ko ? '문서' : 'Document';
+    default: return ko ? '파일' : 'File';
+  }
+}
+
+export function formatAttachmentSize(bytes?: number): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+
+function uploadAttachmentError(err: unknown, ko: boolean): string {
+  const status = err instanceof HttpError ? err.status : 0;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (
+    status === 413 || msg.includes('too_large') || msg.includes('too large') ||
+    msg.includes('size_limit') || msg.includes('exceeds') || msg.includes('50 mb') ||
+    msg.includes('50mb') || msg.includes('50 mib')
+  ) {
+    return ko ? '파일 크기가 50MB 제한을 초과했습니다.' : 'File exceeds the 50 MB limit.';
+  }
+  if (
+    status === 422 || msg.includes('mismatch') || msg.includes('magic') ||
+    msg.includes('signature') || msg.includes('sniff')
+  ) {
+    return ko ? '파일 내용이 확장자/형식과 일치하지 않습니다.' : 'File content does not match its declared type.';
+  }
+  if (
+    status === 415 || msg.includes('unsupported') || msg.includes('invalid_type') ||
+    msg.includes('disallowed') || msg.includes('not_allowed') || msg.includes('file_type') ||
+    msg.includes('mime')
+  ) {
+    return ko ? '지원하지 않는 파일 형식입니다.' : 'Unsupported file type.';
+  }
+  return ko ? '파일 업로드 실패. 다시 첨부해 주세요.' : 'File upload failed. Attach again.';
+}
+
+export interface ComposedTurn { prompt: string; attachments?: AttachmentRef[] }
+export const composeTurn = (prompt: string, attachments: AttachmentRef[]): ComposedTurn => (attachments.length ? { prompt, attachments } : { prompt });
+export const flattenTurn = ({ prompt, attachments = [] }: ComposedTurn) =>
+  [...attachments.map(att => `[Attached ${att.kind ?? inferAttachmentKind(att.mime, att.name ?? att.path)}: ${att.path}]`), prompt].filter(Boolean).join('\n');
+
+interface AttachmentChip { id: number; attachmentId?: string; name: string; mime: string; size: number; kind: AttachmentKind; preview?: string; path?: string }
+
+function chipIcon(chip: AttachmentChip, privacy: boolean) {
+  if (chip.kind === 'image') {
+    return privacy || !chip.preview
+      ? <ImageIcon size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>
+      : <img src={chip.preview} alt="" className="size-7 shrink-0 rounded-[4px] object-cover"/>;
+  }
+  if (chip.kind === 'video') return <Film size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
+  if (chip.kind === 'audio') return <AudioLines size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
+  if (chip.kind === 'document') return <FileText size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
+  return <Paperclip size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
+}
 
 export function useComposerImages(ko: boolean, privacy: boolean, onError: (message: string) => void) {
-  const input = useRef<HTMLInputElement>(null), nextId = useRef(0), urls = useRef(new Map<number, string>()), [chips, setChips] = useState<ImageChip[]>([]);
-  useEffect(() => { const m = urls.current; return () => { m.forEach(u => URL.revokeObjectURL(u)); m.clear(); }; }, []);
-  const remove = (id: number) => { const u = urls.current.get(id); if (u) URL.revokeObjectURL(u); urls.current.delete(id); setChips(p => p.filter(c => c.id !== id)); };
-  const clearSent = useCallback(() => { urls.current.forEach(u => URL.revokeObjectURL(u)); urls.current.clear(); setChips([]); }, []);
+  const input = useRef<HTMLInputElement>(null), nextId = useRef(0), activeIds = useRef(new Set<number>()), urls = useRef(new Map<number, string>()), [chips, setChips] = useState<AttachmentChip[]>([]);
+  useEffect(() => {
+    const u = urls.current, a = activeIds.current;
+    return () => { u.forEach(url => URL.revokeObjectURL(url)); u.clear(); a.clear(); };
+  }, []);
+  const remove = (id: number) => {
+    const u = urls.current.get(id); if (u) URL.revokeObjectURL(u);
+    urls.current.delete(id); activeIds.current.delete(id);
+    setChips(p => p.filter(c => c.id !== id));
+  };
+  const clearSent = useCallback(() => {
+    urls.current.forEach(u => URL.revokeObjectURL(u));
+    urls.current.clear(); activeIds.current.clear();
+    setChips([]);
+  }, []);
   async function upload(file: File) {
-    if (!file.type.startsWith('image/') || !file.size || file.size > 10 * 1024 * 1024) { onError(ko ? '10MB 이하의 이미지 파일을 선택하세요.' : 'Choose an image file up to 10 MB.'); return; }
-    const id = ++nextId.current, preview = URL.createObjectURL(file);
-    urls.current.set(id, preview); setChips(p => [...p, { id, preview, name: file.name, mime: file.type }]);
+    if (!file.size) { onError(ko ? '빈 파일은 첨부할 수 없습니다.' : 'Empty files cannot be attached.'); return; }
+    if (file.size > MAX_ATTACHMENT_BYTES) { onError(ko ? '50MB 이하의 파일을 선택하세요.' : 'Choose a file up to 50 MB.'); return; }
+    const id = ++nextId.current, mime = file.type || 'application/octet-stream', kind = inferAttachmentKind(file.type, file.name);
+    const preview = kind === 'image' ? URL.createObjectURL(file) : undefined;
+    activeIds.current.add(id);
+    if (preview) urls.current.set(id, preview);
+    setChips(p => [...p, { id, preview, name: file.name || 'file', mime, size: file.size, kind }]);
     try {
-      const data_base64 = await readBase64(file); if (!urls.current.has(id)) return;
-      const res = await api.uploadAttachment({ name: file.name, mime: file.type, data_base64 });
-      if (urls.current.has(id)) setChips(p => p.map(c => (c.id === id ? { ...c, path: res.path, name: res.name } : c)));
-    } catch { if (urls.current.has(id)) { remove(id); onError(ko ? '이미지 업로드 실패. 다시 첨부해 주세요.' : 'Image upload failed. Attach again.'); } }
+      const res = await api.uploadAttachmentFile(file);
+      if (!activeIds.current.has(id)) return;
+      const nextMime = res.mime || mime, nextName = res.name || file.name || 'file';
+      setChips(p => p.map(c => (c.id === id ? { ...c, attachmentId: res.id, path: res.path, name: nextName, mime: nextMime, size: res.size ?? c.size, kind: res.kind ?? inferAttachmentKind(nextMime, nextName) } : c)));
+    } catch (err) {
+      if (activeIds.current.has(id)) { remove(id); onError(uploadAttachmentError(err, ko)); }
+    }
   }
-  const attachments = useMemo(() => chips.flatMap((c): AttachmentRef[] => (c.path ? [{ path: c.path, mime: c.mime }] : [])), [chips]);
-  const label = ko ? '이미지 첨부' : 'Attach image';
+  const attachments = useMemo(
+    () => chips.flatMap((c): AttachmentRef[] => (c.path ? [{ path: c.path, mime: c.mime, ...(c.attachmentId ? { id: c.attachmentId } : {}), name: c.name, size: c.size, kind: c.kind }] : [])),
+    [chips],
+  );
+  const label = ko ? '이미지·비디오·오디오·파일 첨부' : 'Attach image, video, audio, or file';
   return {
-    pending: chips.some(c => !c.path), hasImages: chips.length > 0, attachments, clearSent,
+    pending: chips.some(c => !c.path), hasImages: chips.length > 0, hasAttachments: chips.length > 0, attachments, clearSent,
     events: {
-      onPaste: (e: React.ClipboardEvent) => { const imgs = Array.from(e.clipboardData.items).filter(it => it.kind === 'file' && it.type.startsWith('image/')); if (!imgs.length) return; e.preventDefault(); for (const it of imgs) { const f = it.getAsFile(); if (f) void upload(f); } },
+      onPaste: (e: React.ClipboardEvent) => {
+        const files = Array.from(e.clipboardData.items).filter(it => it.kind === 'file');
+        if (!files.length) return;
+        e.preventDefault();
+        for (const it of files) { const f = it.getAsFile(); if (f) void upload(f); }
+      },
       onDragOver: (e: React.DragEvent) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); },
       onDrop: (e: React.DragEvent) => { if (!e.dataTransfer.files.length) return; e.preventDefault(); Array.from(e.dataTransfer.files).forEach(f => void upload(f)); },
     },
     button: <><button type="button" title={label} aria-label={label} onClick={() => input.current?.click()} className={TOOL_CLS}><Paperclip size={15}/></button>
-      <input hidden ref={input} type="file" multiple accept="image/*" onChange={e => { Array.from(e.currentTarget.files ?? []).forEach(f => void upload(f)); e.currentTarget.value = ''; }}/></>,
-    previews: chips.length > 0 && <ul className="mb-2 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">{chips.map(c => <li key={c.id} aria-busy={!c.path} className="flex max-w-52 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-1 text-xs">
-      {privacy ? <ImageIcon size={14}/> : <img src={c.preview} alt="" className="size-7 rounded-[4px] object-cover"/>}
-      <span className="truncate">{privacy ? (ko ? '이미지' : 'Image') : c.name}</span>
-      {!c.path && <span role="status" aria-label={ko ? '업로드 중' : 'Uploading'}>…</span>}
-      <button type="button" aria-label={ko ? '첨부 제거' : 'Remove attachment'} onClick={() => remove(c.id)} className="rounded p-1 hover:bg-[var(--surface-hover)]"><X size={12}/></button>
-    </li>)}</ul>,
+      <input hidden ref={input} type="file" multiple onChange={e => { Array.from(e.currentTarget.files ?? []).forEach(f => void upload(f)); e.currentTarget.value = ''; }}/></>,
+    previews: chips.length > 0 && <ul className="mb-2 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">{chips.map(c => {
+      const sizeText = formatAttachmentSize(c.size);
+      const displayName = privacy ? attachmentKindLabel(c.kind, ko) : c.name;
+      return <li key={c.id} aria-busy={!c.path} title={privacy ? displayName : `${c.name}${sizeText ? ` · ${sizeText}` : ''}`} className="flex max-w-60 items-center gap-1.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-1 text-xs">
+        {chipIcon(c, privacy)}
+        <span className="min-w-0 flex-1">
+          <span className="block truncate leading-tight">{displayName}</span>
+          {sizeText && <span className="block font-mono-num text-[10px] leading-tight text-[var(--ink-muted)]">{sizeText}</span>}
+        </span>
+        {!c.path && <span role="status" aria-label={ko ? '업로드 중' : 'Uploading'}>…</span>}
+        <button type="button" aria-label={ko ? '첨부 제거' : 'Remove attachment'} onClick={() => remove(c.id)} className="shrink-0 rounded p-1 hover:bg-[var(--surface-hover)]"><X size={12}/></button>
+      </li>;
+    })}</ul>,
   };
 }

@@ -38,7 +38,11 @@ internal object ComposerRules {
     // Tap-to-send deliberately ignores IME composition: the last Hangul syllable
     // (and Gboard's current word) stays in composition until a space is typed,
     // and the text field already holds it, so it is safe to send as shown.
-    fun canSubmit(text: String): Boolean = text.isNotBlank()
+    fun canSubmit(
+        text: String,
+        hasReadyAttachments: Boolean = false,
+        hasUploading: Boolean = false,
+    ): Boolean = !hasUploading && (text.isNotBlank() || hasReadyAttachments)
 
     // A hardware Enter during composition belongs to the IME (it commits the
     // syllable), so that path keeps the composing guard.

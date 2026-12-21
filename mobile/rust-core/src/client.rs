@@ -100,6 +100,9 @@ const GONE_NXDOMAINS: u32 = 3;
 const MAX_CACHED_TUNNELS: usize = 8;
 const MAX_COMMAND_BYTES: usize = 61_440;
 const MAX_WS_BATCH: usize = 32;
+const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_ATTACHMENT_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 55 * 1024 * 1024;
 const COMMAND_TOO_LARGE: &str = "That message is too large to send. Shorten it and try again.";
 const INVALID_COMMAND: (&str, &str) = ("invalid_command", "Invalid WebSocket command");
 const DEVICE_OFFLINE: (&str, &str) = ("device_offline", "Device is offline");
@@ -1198,6 +1201,208 @@ pub fn toggle_remote_notifications(ep: &str, b: &str, enabled: bool) -> String {
     RemoteRequest::Action { route: "notifications", body: json!(RemoteToggleNotificationsReq { enabled }) }.execute(ep, b, 15)
 }
 
+fn is_valid_attachment_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 180
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+fn percent_encode_attachment_name(name: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = name.trim();
+    let src = if trimmed.is_empty() { "attachment" } else { trimmed };
+    let mut out = String::with_capacity(src.len());
+    for b in src.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn sanitize_attachment_mime(mime: &str) -> String {
+    let base = mime.trim();
+    if !base.is_empty()
+        && base.len() <= 256
+        && base.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && HeaderValue::from_str(base).is_ok()
+    {
+        base.to_owned()
+    } else {
+        "application/octet-stream".to_owned()
+    }
+}
+
+fn infer_attachment_kind(mime: &str, name: &str) -> &'static str {
+    let norm = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if norm.starts_with("image/") { return "image"; }
+    if norm.starts_with("video/") { return "video"; }
+    if norm.starts_with("audio/") { return "audio"; }
+    if norm == "application/pdf" { return "pdf"; }
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" | "bmp" | "svg" => "image",
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "3gp" | "m4v" => "video",
+        "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" | "opus" | "amr" => "audio",
+        "pdf" => "pdf",
+        _ => "file",
+    }
+}
+
+pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_name: &str, mime: &str) -> String {
+    json_result(run_blocking(async {
+        let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
+        let path = std::path::Path::new(file_path);
+        let meta = std::fs::metadata(path).map_err(|_| "file_not_found".to_owned())?;
+        if !meta.is_file() { return Err("invalid_file".into()); }
+        let file_len = meta.len();
+        if file_len == 0 { return Err("empty_file".into()); }
+        if file_len > MAX_ATTACHMENT_UPLOAD_BYTES { return Err("attachment_too_large".into()); }
+        let bytes = std::fs::read(path).map_err(|_| "file_read_failed".to_owned())?;
+        if bytes.is_empty() { return Err("empty_file".into()); }
+        if bytes.len() as u64 > MAX_ATTACHMENT_UPLOAD_BYTES { return Err("attachment_too_large".into()); }
+        let actual_size = bytes.len() as u64;
+
+        let clean_name = file_name.trim().strip_prefix('/').unwrap_or(file_name.trim());
+        let display_name = if clean_name.is_empty() {
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment")
+        } else {
+            clean_name
+        };
+        let encoded_name = percent_encode_attachment_name(display_name);
+        let clean_mime = sanitize_attachment_mime(mime);
+        let content_type = HeaderValue::from_str(&clean_mime).map_err(|_| "invalid_mime".to_owned())?;
+        let name_header = HeaderValue::from_str(&encoded_name).map_err(|_| "invalid_name".to_owned())?;
+        let mime_header = content_type.clone();
+
+        let url = format!("{}/api/remote/attachments", urls.http_base);
+        let http = Http::new(Tunnel::of(&urls.http_base), ATTACHMENT_TIMEOUT)?;
+        let mut ip = http.tunnel.as_ref().and_then(Tunnel::cached_ip);
+        if ip.is_none() && let Some(t) = &http.tunnel && let DohOutcome::Resolved(r) = refresh_tunnel_pin(t, None).await {
+            ip = Some(r);
+        }
+        let client = match http.tunnel.as_ref().zip(ip) {
+            Some((tunnel, pin_ip)) => Arc::new(pinned_http_client(&tunnel.host, tunnel.pinned(pin_ip)).map_err(|e| http_transport_err(&e))?),
+            None => http.plain.clone(),
+        };
+        let req = client
+            .post(&url)
+            .header(AUTHORIZATION, auth)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .header("x-attachment-name", name_header)
+            .header("x-attachment-mime", mime_header)
+            .timeout(http.limit)
+            .body(bytes);
+        let resp_res = send_http(req, ip).await;
+        if let Some((tunnel, pin_ip)) = http.tunnel.as_ref().zip(ip) {
+            tunnel.observe_response(pin_ip, resp_res.as_ref().ok().map(reqwest::Response::status));
+        }
+        let resp = resp_res.map_err(|e| http_transport_err(&e))?;
+        let status = resp.status();
+        match status.as_u16() {
+            200..300 => {}
+            401 => return Err("auth_revoked".into()),
+            403 => return Err(if forbidden_revoked(resp).await { "auth_revoked" } else { "write access required" }.into()),
+            413 => return Err("attachment_too_large".into()),
+            s => {
+                let err_body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                if let Some(msg) = err_body["error"].as_str().or_else(|| err_body["message"].as_str()) {
+                    return Err(msg.into());
+                }
+                return Err(format!("http_{s}"));
+            }
+        }
+        let body: Value = resp.json().await.map_err(|_| "invalid_response".to_owned())?;
+        let id = body["id"].as_str().filter(|s| is_valid_attachment_id(s)).ok_or_else(|| "invalid_response".to_owned())?;
+        let out_name = body["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(display_name);
+        let out_mime = body["mime"].as_str().filter(|s| !s.is_empty()).unwrap_or(&clean_mime);
+        let out_size = body["size"].as_u64().unwrap_or(actual_size);
+        let out_kind = body["kind"].as_str().filter(|s| !s.is_empty()).unwrap_or_else(|| infer_attachment_kind(out_mime, out_name));
+        Ok(json!({
+            "ok": true,
+            "id": id,
+            "name": out_name,
+            "mime": out_mime,
+            "size": out_size,
+            "kind": out_kind,
+        }))
+    }))
+}
+
+pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, dest_path: &str) -> String {
+    json_result(run_blocking(async {
+        let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
+        if !is_valid_attachment_id(attachment_id) { return Err("invalid_attachment_id".into()); }
+        let dest_trimmed = dest_path.trim();
+        if dest_trimmed.is_empty() { return Err("invalid_destination".into()); }
+        let dest = std::path::Path::new(dest_trimmed);
+        let mut url = Url::parse(&urls.http_base).map_err(|_| "Invalid endpoint URL")?;
+        url.path_segments_mut()
+            .map_err(|_| "Invalid endpoint URL")?
+            .pop_if_empty()
+            .extend(["api", "remote", "attachments", attachment_id]);
+
+        let mut resp = Http::new(Tunnel::of(&urls.http_base), ATTACHMENT_TIMEOUT)?
+            .get(url.as_str(), &auth)
+            .await
+            .map_err(|e| http_transport_err(&e))?;
+        match resp.status().as_u16() {
+            200..300 => {}
+            401 => return Err("auth_revoked".into()),
+            403 => return Err(if forbidden_revoked(resp).await { "auth_revoked" } else { "http_403" }.into()),
+            404 | 410 => return Err("attachment_not_found".into()),
+            413 => return Err("attachment_too_large".into()),
+            s => return Err(format!("http_{s}")),
+        }
+        if resp.content_length().is_some_and(|n| n > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
+            return Err("attachment_too_large".into());
+        }
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|_| "file_write_failed".to_owned())?;
+        let base_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("attachment");
+        let tmp_path = parent.join(format!(".{base_name}.tmp-{}-{}", std::process::id(), rand::random::<u64>()));
+        let mut file = std::fs::File::create(&tmp_path).map_err(|_| "file_write_failed".to_owned())?;
+        let mut total: u64 = 0;
+        let write_res: Result<(), String> = async {
+            use std::io::Write;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        total = total.saturating_add(chunk.len() as u64);
+                        if total > MAX_ATTACHMENT_DOWNLOAD_BYTES {
+                            return Err("attachment_too_large".into());
+                        }
+                        file.write_all(&chunk).map_err(|_| "file_write_failed".to_owned())?;
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(http_transport_err(&e).into()),
+                }
+            }
+            file.flush().map_err(|_| "file_write_failed".to_owned())?;
+            Ok(())
+        }.await;
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if std::fs::rename(&tmp_path, dest).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("file_write_failed".into());
+        }
+        Ok(json!({ "ok": true, "path": dest_trimmed, "size": total }))
+    }))
+}
+
 // Keep the loopback integration tests runnable in sandboxes that deny bind(2).
 // Only PermissionDenied selects duplex streams. On normal hosts use real TCP and reqwest.
 #[cfg(test)]
@@ -2184,5 +2389,94 @@ mod tests {
         let srv = tokio::spawn(async move { while let Ok(s) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); drop(s); } });
         assert!(pair_with_retries(&Http::new(None, PAIR_ATTEMPT_TIMEOUT).unwrap(), &format!("http://{addr}"), "abc123", "Phone", None, &[Duration::from_millis(10); 2]).await.err().as_deref() == Some("Could not reach pairing endpoint") && hits.load(Ordering::SeqCst) == 3);
         srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attachment_validation_upload_and_download() {
+        assert!(is_valid_attachment_id("att_123-abc.png"));
+        assert!(is_valid_attachment_id(&"a".repeat(180)));
+        for bad in ["", ".hidden", "../evil", "a/b", "a\\b", "a b", "한글", &"a".repeat(181)] {
+            assert!(!is_valid_attachment_id(bad), "expected invalid id: {bad}");
+        }
+        assert_eq!(percent_encode_attachment_name("hello world.png"), "hello%20world.png");
+        assert_eq!(percent_encode_attachment_name("메모.m4a"), "%EB%A9%94%EB%AA%A8.m4a");
+        assert_eq!(percent_encode_attachment_name("   "), "attachment");
+
+        let dir = std::env::temp_dir().join(format!("nocap-att-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_empty = dir.join("empty.bin");
+        std::fs::write(&src_empty, b"").unwrap();
+        let empty_res: Value = serde_json::from_str(&upload_remote_attachment("http://127.0.0.1:9", "tok", src_empty.to_str().unwrap(), "empty.bin", "application/octet-stream")).unwrap();
+        assert_eq!(empty_res["ok"], false);
+        assert_eq!(empty_res["error"], "empty_file");
+
+        let src_file = dir.join("sample.bin");
+        let payload = b"hello-attachment-bytes";
+        std::fs::write(&src_file, payload).unwrap();
+
+        let (mut upload_srv, mut upload_reqs) = (Listener::bind().await, mpsc::unbounded_channel::<(String, Vec<u8>)>());
+        let upload_base = format!("http://{}", upload_srv.addr());
+        let tx = upload_reqs.0.clone();
+        let up_task = tokio::spawn(async move {
+            let mut s = upload_srv.accept().await.unwrap();
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") { assert_ne!(s.read_line(&mut head).await.unwrap(), 0); }
+            let len: usize = head.lines().find_map(|l| {
+                let (n, v) = l.split_once(':')?;
+                n.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().unwrap())
+            }).unwrap();
+            let mut body = vec![0u8; len];
+            s.read_exact(&mut body).await.unwrap();
+            let _ = tx.send((head, body));
+            let resp = json!({"id": "att_01.png", "name": "사진.png", "mime": "image/png", "size": len, "kind": "image"});
+            let _ = s.write_all(http_reply("200 OK", &resp).as_bytes()).await;
+            let _ = s.shutdown().await;
+        });
+
+        let up_json: Value = serde_json::from_str(&upload_remote_attachment(&upload_base, "device-tok", src_file.to_str().unwrap(), "사진.png", "image/png")).unwrap();
+        up_task.await.unwrap();
+        assert_eq!(up_json["ok"], true);
+        assert_eq!(up_json["id"], "att_01.png");
+        assert_eq!(up_json["kind"], "image");
+        assert!(up_json.get("path").is_none());
+        let (head, body) = upload_reqs.1.recv().await.unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.starts_with("post /api/remote/attachments "));
+        assert!(lower.contains("authorization: bearer device-tok\r\n"));
+        assert!(lower.contains("content-type: image/png\r\n"));
+        assert!(lower.contains("x-attachment-mime: image/png\r\n"));
+        assert!(lower.contains("x-attachment-name: %ec%82%ac%ec%a7%84.png\r\n"));
+        assert_eq!(body, payload);
+
+        let dest_bad = dir.join("bad.bin");
+        let bad_dl: Value = serde_json::from_str(&download_remote_attachment(&upload_base, "device-tok", "../secret", dest_bad.to_str().unwrap())).unwrap();
+        assert_eq!(bad_dl["ok"], false);
+        assert_eq!(bad_dl["error"], "invalid_attachment_id");
+
+        let mut dl_srv = Listener::bind().await;
+        let dl_base = format!("http://{}", dl_srv.addr());
+        let dl_task = tokio::spawn(async move {
+            let mut s = dl_srv.accept().await.unwrap();
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") { assert_ne!(s.read_line(&mut head).await.unwrap(), 0); }
+            assert!(head.starts_with("GET /api/remote/attachments/att_01.png "));
+            let hdr = format!("HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len());
+            let _ = s.write_all(hdr.as_bytes()).await;
+            let _ = s.write_all(payload).await;
+            let _ = s.shutdown().await;
+        });
+        let dest = dir.join("nested").join("att_01.png");
+        let dl_json: Value = serde_json::from_str(&download_remote_attachment(&dl_base, "device-tok", "att_01.png", dest.to_str().unwrap())).unwrap();
+        dl_task.await.unwrap();
+        assert_eq!(dl_json["ok"], true);
+        assert_eq!(dl_json["size"], payload.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        let (nf_base, _) = canned(http_reply("404 Not Found", &json!({}))).await;
+        let nf_json: Value = serde_json::from_str(&download_remote_attachment(&nf_base, "device-tok", "att_missing", dir.join("miss.bin").to_str().unwrap())).unwrap();
+        assert_eq!(nf_json["ok"], false);
+        assert_eq!(nf_json["error"], "attachment_not_found");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

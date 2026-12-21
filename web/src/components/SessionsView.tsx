@@ -17,8 +17,8 @@ import { CloseButton, ModalShell, useEscape } from './modalShared';
 import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { itemDiff, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
-import { ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
+import ChatItemRenderer, { itemDiff, parseAttachments, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
+import { ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, inferAttachmentKind, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
 import { ClaudeProfilePill, countChats, detectWorktree, OrcaHerdrSidebar, providerOrder, stripMarkdownPreview, toRows, type ChatRow } from './studio/SessionTree';
@@ -888,7 +888,13 @@ export default function SessionsView({
     const lid = liveIdOf(key); if (!lid) return [];
     const snap = stream.snapshotsById[lid] ?? await api.getHarnessThread(lid);
     const tl = snap.items.some(it => it.id.startsWith('hist:')) ? { prior: [], items: snap.items } : reconcileHistory(priorMessagesByThreadId[lid] ?? [], snap.items, boundaryByThreadId.get(lid));
-    return [...tl.prior, ...tl.items.flatMap((it): SessionMessage[] => (it.kind === 'message' && (it.role === 'user' || it.role === 'assistant') && it.text ? [{ role: it.role, text: it.text, timestamp: it.timestamp, model: null }] : []))];
+    return [...tl.prior, ...tl.items.flatMap((it): SessionMessage[] => {
+      if (it.kind !== 'message' || (it.role !== 'user' && it.role !== 'assistant')) return [];
+      const atts = parseAttachments(it.metadata);
+      if (!it.text && !atts.length) return [];
+      const text = [it.text, ...atts.map(a => `[Attached ${a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)}: ${a.path ?? a.name ?? a.id ?? 'file'}]`)].filter(Boolean).join('\n');
+      return [{ role: it.role, text, timestamp: it.timestamp, model: null }];
+    })];
   }
   async function runLocal(pane: PaneId, key: string, name: LocalCommand, argument = '') {
     if (name === 'diff') { if (privacyRef.current) throw new Notice(L(ko, 'Turn off privacy mode to view the diff.', 'Diff를 보려면 프라이버시 모드를 꺼 주세요.')); setFocusedPane(pane); setSideKey(null); setDiffOpen(!(diffOpen && focus === pane)); return; }
@@ -1626,7 +1632,7 @@ const StudioComposer = memo(function StudioComposer({
   const creditControls = workspace.creditControlsFor(settings), provider = settings.provider, nativeApi = usesNativeApi(settings), brand = providerStyle[provider];
   const guard = useComposerGuard(), field = useRef<HTMLTextAreaElement>(null), sendingRef = useRef(false), queuedInline = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || draft.includes('[Attached image:')), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
+  const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || /\[Attached (?:image|video|audio|document|file):/.test(draft)), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
   const images = useComposerImages(ko, privacy, onError);

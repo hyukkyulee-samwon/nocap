@@ -2477,6 +2477,19 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24)); input.stringValue = defaultText ?? ""
         presentAlert(in: webView.window, message: prompt, cancel: true, accessory: input) { completionHandler($0 == .alertFirstButtonReturn ? input.stringValue : nil) }
     }
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame && NocapEndpoint.isLocalOrigin(frame.securityOrigin) else { completionHandler(nil); return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+        if let w = webView.window, w.isVisible {
+            panel.beginSheetModal(for: w) { completionHandler($0 == .OK ? panel.urls : nil) }
+        } else {
+            completionHandler(panel.runModal() == .OK ? panel.urls : nil)
+        }
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
@@ -3779,6 +3792,7 @@ private func testNativeShell() throws {
     let done = ExportDestination(fileURL); try upd.write(to: done.tempURL); try done.publish()
     let replaced = try Data(contentsOf: fileURL)
     precondition(replaced == upd && !fm.fileExists(atPath: done.tempURL.path))
+    precondition(WebNavigationDelegate().responds(to: #selector(WKUIDelegate.webView(_:runOpenPanelWith:initiatedByFrame:completionHandler:))))
 
     let arDashJSON = #"{"recommendations":[],"accounts":[],"keep_awake_for_banked_redeem":true,"auto_redeem_status":{"armed_count":2,"keep_awake_active":true,"next_account_label":"alice@example.com","next_provider":"claude","next_trigger_at":"2026-12-10T10:30:00Z"}}"#
     let arDash = try JSONDecoder().decode(TRDashboard.self, from: Data(arDashJSON.utf8))
