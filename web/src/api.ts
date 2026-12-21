@@ -77,6 +77,25 @@ const post = (b?: unknown) => send('POST', b);
 const patch = (b: unknown) => send('PATCH', b);
 const del = (b?: unknown) => send('DELETE', b);
 
+/** URL to view / stream / download an uploaded attachment (`GET /api/harness/attachments/{id}`, Range-capable). */
+export const attachmentUrl = (id: string) => '/api/harness/attachments/' + enc(id);
+
+/** Streams the raw file body (no base64 bloat) to `POST /api/harness/attachments`; mirrors `request()`'s HttpError convention. */
+async function uploadAttachmentFile(file: File): Promise<AttachmentUploadResponse> {
+  const mime = file.type || 'application/octet-stream';
+  const res = await fetch('/api/harness/attachments', {
+    method: 'POST',
+    headers: { 'Content-Type': mime, 'X-Attachment-Name': enc(file.name || 'file'), 'X-Attachment-Mime': mime },
+    body: file,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const b = await res.json(); if (b?.error) msg = b.error; } catch { /* ignore */ }
+    throw new HttpError(res.status, msg);
+  }
+  return (await res.json()) as AttachmentUploadResponse;
+}
+
 export interface RelayPreviewRequest {
   source_thread_id?: string;
   source_provider?: ProviderKind;
@@ -94,6 +113,8 @@ export const api = {
   getHarnessCommands: (provider: ProviderKind, cwd?: string) => request<SlashCommandInfo[]>(`/api/harness/commands?${new URLSearchParams(cwd ? { provider, cwd } : { provider })}`),
   getHarnessFiles: (cwd: string, q: string) => request<WorkspaceFileEntry[]>(`/api/harness/files?${new URLSearchParams({ cwd, q })}`),
   uploadAttachment: (body: { name: string; mime: string; data_base64: string }) => request<AttachmentUploadResponse>('/api/harness/attachments', post(body)),
+  uploadAttachmentFile,
+  attachmentUrl,
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body)),
   getHarnessThread: (id: string) => request<ThreadSnapshot>(tp(id)),

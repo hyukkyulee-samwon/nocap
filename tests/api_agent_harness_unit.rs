@@ -2247,7 +2247,13 @@ fn native_continuation_keeps_recent_messages_within_the_utf8_byte_budget() {
 async fn gemini_rejects_gif_attachments_before_contacting_the_provider() {
     let mut f = Fixture::new();
     let uploads = std::env::temp_dir().join("nocap-attachments");
-    fs::create_dir_all(&uploads).unwrap();
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match fs::DirBuilder::new().mode(0o700).create(&uploads) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
+            _ => {}
+        }
+    }
     let gif = uploads.join(format!("{}.gif", Uuid::new_v4()));
     fs::write(&gif, b"GIF89a").unwrap();
     let attachment = AttachmentRef {

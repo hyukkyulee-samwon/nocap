@@ -525,6 +525,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         onQueuePrompt = { text, clear -> studio.queueSessionPrompt(text, clear) },
                                         voice = voice, imeVisible = imeVisible,
                                         voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = queueDraft,
+                                        loadAttachment = studio::ensureAttachmentCached,
                                     ) {
                                         // Same place as in a live chat: right above the input.
                                         AnimatedVisibility(!imeVisible || quotaFailure) {
@@ -536,7 +537,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         } else if (thread != null) {
                             key(thread.threadId) {
                                 ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
-                                    externalActivity = externalMacActivity, showWorkingFooter = false, live = live)
+                                    externalActivity = externalMacActivity, showWorkingFooter = false, live = live,
+                                    loadAttachment = studio::ensureAttachmentCached)
                             }
                             UnavailableBanner(capability)
                             if (showRecoveryCard && recoveryState != null) {
@@ -568,8 +570,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     settingsEdited = true
                                     return true
                                 }
-                                fun sendTurn(prompt: String, turnSettings: ProviderSettings?): Boolean {
-                                    val queued = studio.sendTurn(thread.threadId, prompt, turnSettings)
+                                fun sendTurn(prompt: String, turnSettings: ProviderSettings?, attachments: List<AttachmentRef> = emptyList()): Boolean {
+                                    val queued = studio.sendTurn(thread.threadId, prompt, turnSettings, attachments)
                                     if (queued) settingsEdited = false
                                     return queued
                                 }
@@ -580,7 +582,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     onSteerQueued = {}, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
-                                            is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings, ::sendTurn)
+                                            is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings) { p, s -> sendTurn(p, s) }
                                             ChatCommand.Fork -> studio.forkThread(thread)
                                             ChatCommand.Diff -> {
                                                 showDiff = true
@@ -1773,6 +1775,7 @@ private fun ColumnScope.SessionPreview(
     onQueuePrompt: (String, () -> Unit) -> Unit,
     voice: VoiceController, imeVisible: Boolean,
     voicePaused: Boolean, voiceAutoSend: Boolean, queueDraftState: MutableState<String>,
+    loadAttachment: suspend (String) -> java.io.File? = { null },
     sessionBar: @Composable () -> Unit,
 ) {
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
@@ -1829,7 +1832,8 @@ private fun ColumnScope.SessionPreview(
     when {
         snapshot != null || (transcript == null && error == null) -> {
             ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking,
-                externalActivity = previewActivity, showWorkingFooter = false, live = live)
+                externalActivity = previewActivity, showWorkingFooter = false, live = live,
+                loadAttachment = loadAttachment)
         }
         else -> Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {

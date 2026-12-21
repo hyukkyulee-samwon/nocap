@@ -53,6 +53,8 @@ pub trait RemoteBridge: Send + Sync + 'static {
         self.send_turn(device, thread_id, prompt, settings, command_id)
     }
     fn upload_attachment(&self, _device: AuthenticatedDevice, _upload: AttachmentUpload) -> BridgeFuture<'_, Result<AttachmentUploadResponse, String>> { ready!(Err("attachments_unsupported".into())) }
+    fn upload_attachment_raw(&self, _device: AuthenticatedDevice, _upload: RawAttachmentUpload) -> BridgeFuture<'_, Result<AttachmentUploadResponse, String>> { ready!(Err("attachments_unsupported".into())) }
+    fn get_attachment(&self, _device: AuthenticatedDevice, _id: String, _headers: HeaderMap) -> BridgeFuture<'_, Response> { ready!(error(StatusCode::NOT_FOUND, "attachment_not_found")) }
     fn steer_turn(&self, device: AuthenticatedDevice, thread_id: String, expected_turn_id: String, prompt: String, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn interrupt_turn(&self, device: AuthenticatedDevice, thread_id: String, turn_id: Option<String>, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn resolve_approval(&self, device: AuthenticatedDevice, approval_id: String, resolution: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>>;
@@ -91,12 +93,15 @@ pub trait RemoteBridge: Send + Sync + 'static {
 
 const WS_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const BODY_LIMIT: usize = 512 * 1024;
-/// Base64 of a 10 MiB attachment plus JSON framing; only the upload route accepts it.
-const ATTACHMENT_BODY_LIMIT: usize = (10usize << 20).div_ceil(3) * 4 + 8192;
+/// Base64 of a 50 MiB attachment plus JSON framing; only the upload route accepts it.
+const ATTACHMENT_BODY_LIMIT: usize = (50usize << 20).div_ceil(3) * 4 + 16_384;
 
 #[allow(dead_code)]
 #[derive(Deserialize)]
 pub struct AttachmentUpload { pub name: String, pub mime: String, pub data_base64: String }
+
+#[allow(dead_code)]
+pub struct RawAttachmentUpload { pub name: String, pub mime: String, pub bytes: Vec<u8> }
 
 #[derive(Clone)]
 struct GatewayState { auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, pairing: Arc<RateLimiter> }
@@ -139,6 +144,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
+        .route("/api/remote/attachments/{id}", get(get_attachment))
         .route("/api/remote/bots", get(remote_list_bots))
         .route("/api/remote/bots/needs-you", get(remote_list_bot_needs_you))
         .route("/api/remote/bots/{id}/runs", get(remote_list_bot_runs))
@@ -391,6 +397,7 @@ async fn snapshot(State(s): S, Path(id): Path<String>) -> Response {
 const ATTACHMENT_ERRORS: &[&str] = &[
     "attachments_unsupported", "slash_attachments_unsupported", "attachment_not_found", "attachment_not_allowed", "too_many_attachments",
     "unsupported_image_type", "attachment_content_mismatch", "attachment_too_large", "invalid_base64", "empty_attachment",
+    "attachment_write_failed", "gif_unsupported_for_gemini",
 ];
 
 fn command_failed(reason: &str) -> Response {
@@ -449,7 +456,36 @@ async fn create_thread(State(s): S, Extension(d): Device, Payload(p): Payload<Cr
 
 /// Upload ids are bare file names inside the private attachment directory; anything path-like is refused.
 fn valid_attachment_id(id: &str) -> bool {
-    (1..=160).contains(&id.len()) && !id.starts_with('.') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    (1..=180).contains(&id.len())
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 async fn send_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Turn>) -> Response {
@@ -543,17 +579,57 @@ async fn remote_respond_bot_needs_you(
 ) -> Response {
     bot_bridge_response(s.bridge.remote_bot_respond_needs_you(d, item_id, p.action_id, p.note).await)
 }
-async fn upload_attachment(State(s): S, Extension(d): Device, Payload(p): Payload<AttachmentUpload>) -> Response {
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
+        .unwrap_or(false)
+}
+
+async fn upload_attachment(State(s): S, Extension(d): Device, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     use StatusCode as C;
-    match s.bridge.upload_attachment(d, p).await {
-        Ok(f) => json(json!({"id": f.path.rsplit('/').next().unwrap_or_default(), "name": f.name, "size": f.size})),
+    let res = if is_json_content_type(&headers) {
+        let Ok(p) = serde_json::from_slice::<AttachmentUpload>(&body) else {
+            return error(C::BAD_REQUEST, "invalid request body");
+        };
+        s.bridge.upload_attachment(d, p).await
+    } else {
+        let name = headers
+            .get("x-attachment-name")
+            .and_then(|v| v.to_str().ok())
+            .map(percent_decode_utf8)
+            .unwrap_or_default();
+        let mime = headers
+            .get("x-attachment-mime")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()))
+            .unwrap_or("")
+            .to_owned();
+        s.bridge.upload_attachment_raw(d, RawAttachmentUpload { name, mime, bytes: body.to_vec() }).await
+    };
+    match res {
+        Ok(f) => {
+            let id = f.id.unwrap_or_else(|| f.path.rsplit('/').next().unwrap_or_default().to_owned());
+            let mut obj = serde_json::json!({"id": id, "name": f.name, "size": f.size});
+            if let Some(m) = f.mime { obj["mime"] = serde_json::json!(m); }
+            if let Some(k) = f.kind { obj["kind"] = serde_json::json!(k); }
+            json(obj)
+        }
         Err(e) => match ATTACHMENT_ERRORS.iter().find(|c| **c == e) {
             Some(&c @ ("unsupported_image_type" | "attachment_content_mismatch")) => error(C::UNSUPPORTED_MEDIA_TYPE, c),
             Some(&c @ "attachment_too_large") => error(C::PAYLOAD_TOO_LARGE, c),
+            Some(&c @ "attachment_write_failed") => error(C::INTERNAL_SERVER_ERROR, c),
             Some(&c) => error(C::BAD_REQUEST, c),
             None => error(C::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
         },
     }
+}
+
+async fn get_attachment(State(s): S, Extension(d): Device, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    if !valid_attachment_id(&id) { return error(StatusCode::BAD_REQUEST, "attachment_not_allowed"); }
+    s.bridge.get_attachment(d, id, headers).await
 }
 async fn steer_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Steer>) -> Response {
     ack(s.bridge.steer_turn(d, id, p.expected_turn_id, p.prompt, p.command_id).await)

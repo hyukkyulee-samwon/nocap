@@ -228,6 +228,7 @@ impl AntigravityManager {
             sessions.insert(p.generation.clone(), AcpSession {
                 sid: sid.into(),
                 supports_images: init["agentCapabilities"]["promptCapabilities"]["image"] == true,
+                supports_audio: init["agentCapabilities"]["promptCapabilities"]["audio"] == true,
                 prompt: None,
                 queued_steer: None,
                 options: reply["configOptions"].clone(),
@@ -254,8 +255,11 @@ impl AntigravityManager {
 
     pub(super) fn disconnected(&self, p: &Pipe) { lock(&self.acp).remove(&p.generation); }
     pub(super) fn is_acp(&self, p: &Pipe) -> bool { lock(&self.acp).contains_key(&p.generation) }
-    pub(super) fn acp_supports_images(&self, p: &Pipe) -> bool {
-        lock(&self.acp).get(&p.generation).is_some_and(|s| s.supports_images)
+    pub(super) fn acp_capabilities(&self, p: &Pipe) -> (bool, bool) {
+        lock(&self.acp)
+            .get(&p.generation)
+            .map(|s| (s.supports_images, s.supports_audio))
+            .unwrap_or((false, false))
     }
 
     async fn set_acp_option(&self, p: &Pipe, sid: &str, key: &str, value: &str) -> Result<Value> {
@@ -375,6 +379,7 @@ pub(super) struct StreamTurn {
 struct AcpSession {
     sid: String,
     supports_images: bool,
+    supports_audio: bool,
     prompt: Option<(u64, String)>,
     queued_steer: Option<String>,
     options: Value,
@@ -387,6 +392,9 @@ impl AcpSession {
 
     fn prompt_blocks(&mut self, p: &Pipe, turn: &str, blocks: Vec<Value>) -> Result<oneshot::Receiver<Result<()>>> {
         if !self.supports_images && blocks.iter().any(|b| b["type"] == "image") {
+            return Err("attachments_unsupported".into());
+        }
+        if !self.supports_audio && blocks.iter().any(|b| b["type"] == "audio") {
             return Err("attachments_unsupported".into());
         }
         let id = p.next.fetch_add(1, Ordering::Relaxed);
@@ -1375,11 +1383,12 @@ mod tests {
     async fn acp_prompt_sends_image_and_text_when_images_are_supported() {
         for supports_images in [false, true] {
             let f = FakeAgy::new(format!("{}{}{}",
-                recv_reply(1, json!({"agentCapabilities":{"promptCapabilities":{"image":supports_images}}})),
+                recv_reply(1, json!({"agentCapabilities":{"promptCapabilities":{"image":supports_images,"audio":supports_images}}})),
                 recv_reply(2, json!({"sessionId":"vision"})), recv_reply(3, json!({"stopReason":"end_turn"}))));
             std::fs::create_dir_all(f.home.join(".gemini/antigravity")).unwrap();
             let id = f.m.create_thread(Provider::Antigravity, None, None, None, None, "new").await.unwrap().thread_id;
             let pipe = f.m.pipe(&id).unwrap();
+            assert_eq!(f.m.inner.antigravity.acp_capabilities(&pipe), (supports_images, supports_images));
             let blocks = vec![json!({"type":"image","mimeType":"image/png","data":"AAAA"}), json!({"type":"text","text":"Describe this image"})];
             if supports_images { f.m.publish_event(&id, Some("vision-turn"), Payload::TurnStarted { turn_id: "vision-turn".into(), model: None }); }
             let sent = f.m.inner.antigravity.send_acp_turn_blocks(&pipe, "vision-turn", blocks.clone()).await;
@@ -1388,8 +1397,24 @@ mod tests {
                 f.wait_idle(&id).await;
                 assert_eq!(f.wire()[2], json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"vision","prompt":blocks}}));
             } else {
+                // Direct raw image blocks are still guarded; acp_attachment_blocks falls back to text notes.
                 assert_eq!(sent.unwrap_err(), "attachments_unsupported");
-                assert!(lock(&f.m.inner.antigravity.acp)[&pipe.generation].prompt.is_none());
+                let note_path = std::env::temp_dir().join(uid());
+                std::fs::write(&note_path, b"\x89PNG\r\n\x1a\n").unwrap();
+                let att = [Attachment {
+                    id: "a.png".into(),
+                    path: note_path.to_string_lossy().into_owned(),
+                    name: "a.png".into(),
+                    mime: "image/png",
+                    size: 8,
+                    kind: AttachmentKind::Image,
+                }];
+                let fallback = acp_attachment_blocks("Describe", &att, supports_images, supports_images).unwrap();
+                f.m.publish_event(&id, Some("fallback-turn"), Payload::TurnStarted { turn_id: "fallback-turn".into(), model: None });
+                f.m.inner.antigravity.send_acp_turn_blocks(&pipe, "fallback-turn", fallback.clone()).await.unwrap();
+                f.wait_idle(&id).await;
+                assert_eq!(f.wire()[2], json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"vision","prompt":fallback}}));
+                let _ = std::fs::remove_file(note_path);
             }
             f.m.shutdown().await;
         }

@@ -350,12 +350,16 @@ export interface SlashCommandInfo {
   name: string; description: string; source: 'builtin' | 'skill' | 'project' | 'user' | 'synced';
   trigger: '/' | '$'; argument_hint?: string; aliases?: string[]; execution?: 'local' | 'rpc' | 'passthrough' | 'side';
 }
-export interface AttachmentRef { path: string; mime?: string; }
+export type AttachmentKind = 'image' | 'audio' | 'video' | 'document' | 'file';
+/** Reference sent with a turn (`send_turn.attachments`). Backwards-compatible with the image-only shape. */
+export interface AttachmentRef { path: string; mime?: string; id?: string; name?: string; size?: number; kind?: AttachmentKind; }
+/** Shape of `ChatItem.metadata.attachments[]` — shared contract across backend, macOS, Android and web. */
+export interface ChatAttachmentMeta { id?: string; path?: string; name?: string; mime?: string; size?: number; kind?: AttachmentKind; }
 export interface SideExchange { question: string; response: string; }
 export interface SideQuestionResponse { response: string; synthetic?: boolean; fallback_notice?: string; }
 export interface ThreadCommandResponse { ok: boolean; kind: string; thread?: HarnessThreadSummary; text?: string; }
 export interface WorkspaceFileEntry { path: string; is_dir: boolean; }
-export interface AttachmentUploadResponse { path: string; name: string; size: number; }
+export interface AttachmentUploadResponse { id?: string; path: string; name: string; mime?: string; size: number; kind?: AttachmentKind; }
 export interface ApiCreditRouteInfo { turn_id: string; account_id: string; account_label: string; failovers: number; }
 export interface HarnessThreadSummary {
   thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; status: ThreadRunStatus;

@@ -177,25 +177,49 @@ fn message(provider: Provider, user: bool, text: &str) -> Value {
     if openai { json!({"role": role, "content": text}) } else { json!({"role": role, "parts": [{"text": text}]}) }
 }
 
-fn user_message(provider: Provider, prompt: &str, images: &[Image]) -> Result<Value> {
-    if images.is_empty() { return Ok(message(provider, true, prompt)); }
+const API_AGENT_INLINE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+fn user_message(provider: Provider, prompt: &str, attachments: &[Attachment]) -> Result<Value> {
+    if attachments.is_empty() { return Ok(message(provider, true, prompt)); }
     use base64::{Engine, engine::general_purpose::STANDARD};
     let (openai, scope) = (provider == Provider::Codex, PrivateScope::collect());
-    let (mut parts, mut bytes) = (Vec::with_capacity(images.len() + 1), Vec::new());
-    for image in images {
-        if !openai && image.mime == "image/gif" { return Err("gif_unsupported_for_gemini".into()); }
-        bytes.clear();
-        anchored::read_with(Path::new(&image.path), &scope)?.take(MAX_ATTACHMENT_BYTES + 1).read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
-        let data = STANDARD.encode(&bytes);
-        parts.push(if openai {
-            json!({"type": "input_image", "image_url": format!("data:{};base64,{data}", image.mime)})
+    let (mut parts, mut notes, mut bytes) = (Vec::with_capacity(attachments.len() + 1), Vec::new(), Vec::new());
+    for att in attachments {
+        let inline_gemini = !openai
+            && att.size <= API_AGENT_INLINE_MAX_BYTES
+            && ((att.mime.starts_with("image/") && att.mime != "image/gif")
+                || att.mime.starts_with("audio/")
+                || att.mime.starts_with("video/")
+                || att.mime == "application/pdf"
+                || att.mime.starts_with("text/"));
+        let inline_openai_image = openai && att.is_raster_image() && att.size <= API_AGENT_INLINE_MAX_BYTES;
+        let inline_openai_pdf = openai && att.mime == "application/pdf" && att.size <= API_AGENT_INLINE_MAX_BYTES;
+
+        if inline_gemini || inline_openai_image || inline_openai_pdf {
+            bytes.clear();
+            anchored::read_with(Path::new(&att.path), &scope)?
+                .take(API_AGENT_INLINE_MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(err)?;
+            if bytes.len() as u64 > API_AGENT_INLINE_MAX_BYTES {
+                notes.push(att.text_note());
+                continue;
+            }
+            let data = STANDARD.encode(&bytes);
+            if inline_openai_image {
+                parts.push(json!({"type": "input_image", "image_url": format!("data:{};base64,{data}", att.mime)}));
+            } else if inline_openai_pdf {
+                parts.push(json!({"type": "input_file", "filename": att.name, "file_data": format!("data:application/pdf;base64,{data}")}));
+            } else {
+                parts.push(json!({"inlineData": {"mimeType": att.mime, "data": data}}));
+            }
         } else {
-            json!({"inlineData": {"mimeType": image.mime, "data": data}})
-        });
+            notes.push(att.text_note());
+        }
     }
-    if !prompt.is_empty() {
-        parts.push(if openai { json!({"type": "input_text", "text": prompt}) } else { json!({"text": prompt}) });
+    let combined = with_attachment_notes(prompt, &notes);
+    if !combined.is_empty() || parts.is_empty() {
+        parts.push(if openai { json!({"type": "input_text", "text": combined}) } else { json!({"text": combined}) });
     }
     Ok(if openai { json!({"role": "user", "content": parts}) } else { json!({"role": "user", "parts": parts}) })
 }
@@ -234,7 +258,7 @@ struct Turn {
 }
 
 impl HarnessManager {
-    pub(super) async fn start_native_turn(&self, thread: HarnessThreadSummary, prompt: &str, images: &[Image]) -> Result<String> {
+    pub(super) async fn start_native_turn(&self, thread: HarnessThreadSummary, prompt: &str, images: &[Attachment]) -> Result<String> {
         let (cwd, provider, prompt_owned, images_owned) = (thread.cwd.clone(), thread.provider, prompt.to_owned(), images.to_vec());
         let (root, input) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Value)> {
             Ok((workspace(cwd.as_deref())?, user_message(provider, &prompt_owned, &images_owned)?))
@@ -246,7 +270,7 @@ impl HarnessManager {
 
     #[allow(dead_code)]
     pub(crate) fn start_native_turn_with_approval_timeout(
-        &self, thread: HarnessThreadSummary, prompt: &str, images: &[Image], approval_timeout: Duration,
+        &self, thread: HarnessThreadSummary, prompt: &str, images: &[Attachment], approval_timeout: Duration,
     ) -> Result<String> {
         let root = workspace(thread.cwd.as_deref())?;
         let input = user_message(thread.provider, prompt, images)?;
@@ -254,7 +278,7 @@ impl HarnessManager {
     }
 
     fn launch_native_turn(
-        &self, thread: HarnessThreadSummary, root: PathBuf, input: Value, prompt: &str, images: &[Image], approval_timeout: Duration,
+        &self, thread: HarnessThreadSummary, root: PathBuf, input: Value, prompt: &str, images: &[Attachment], approval_timeout: Duration,
     ) -> Result<String> {
         let generation = self.generation(&thread.thread_id)?;
         let turn = Turn { manager: self.clone(), thread, generation, id: uid(), root, approval_timeout };
@@ -286,7 +310,7 @@ impl HarnessManager {
         let meta = if images.is_empty() {
             Value::Null
         } else {
-            json!({"attachments": images.iter().map(|i| json!({"path": i.path, "mime": i.mime})).collect::<Vec<_>>()})
+            attachment_metadata_json(images, false)
         };
         let mut user = item(uid(), Some(&turn.id), ChatItemKind::Message, Value::Null);
         (user.role, user.text, user.metadata) = (ChatRole::User, prompt.into(), meta);

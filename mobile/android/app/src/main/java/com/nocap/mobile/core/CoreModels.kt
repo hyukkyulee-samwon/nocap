@@ -3,7 +3,12 @@ package com.nocap.mobile.core
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import java.util.Locale
 
 val WireJson = Json {
     ignoreUnknownKeys = true
@@ -281,6 +286,79 @@ data class PlanStep(
     val step: String,
     val status: String,
 )
+
+@Serializable
+data class ChatAttachment(
+    val id: String,
+    val name: String,
+    val mime: String,
+    val size: Long,
+    val kind: String,
+)
+
+object AttachmentRules {
+    const val MAX_UPLOAD_BYTES: Long = 50L * 1024L * 1024L
+    const val MAX_DOWNLOAD_BYTES: Long = 55L * 1024L * 1024L
+    const val MAX_ID_LENGTH: Int = 180
+
+    fun validId(id: String): Boolean =
+        id.isNotEmpty() &&
+            id.length <= MAX_ID_LENGTH &&
+            !id.startsWith('.') &&
+            id.all { ch ->
+                (ch in 'a'..'z') || (ch in 'A'..'Z') || (ch in '0'..'9') || ch == '.' || ch == '_' || ch == '-'
+            }
+
+    fun inferKind(mime: String, name: String = ""): String {
+        val norm = mime.substringBefore(';').trim().lowercase(Locale.US)
+        when {
+            norm.startsWith("image/") -> return "image"
+            norm.startsWith("video/") -> return "video"
+            norm.startsWith("audio/") -> return "audio"
+            norm == "application/pdf" -> return "pdf"
+        }
+        val ext = name.substringAfterLast('.', "").trim().lowercase(Locale.US)
+        return when (ext) {
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "svg" -> "image"
+            "mp4", "mov", "webm", "mkv", "avi", "3gp", "m4v" -> "video"
+            "mp3", "m4a", "aac", "wav", "ogg", "flac", "opus", "amr" -> "audio"
+            "pdf" -> "pdf"
+            else -> "file"
+        }
+    }
+
+    fun formatBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe < 1024L -> "$safe B"
+            safe < 1024L * 1024L -> {
+                val kb = safe / 1024.0
+                if (kb >= 100.0) String.format(Locale.US, "%.0f KB", kb)
+                else String.format(Locale.US, "%.1f KB", kb)
+            }
+            safe < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    fun parseAttachments(metadata: JsonElement?): List<ChatAttachment> {
+        val array = (metadata as? JsonObject)?.get("attachments") as? JsonArray ?: return emptyList()
+        val out = ArrayList<ChatAttachment>(array.size)
+        for (element in array) {
+            val obj = element as? JsonObject ?: continue
+            val id = (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim() ?: continue
+            if (!validId(id)) continue
+            val name = (obj["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank) ?: id
+            val mime = (obj["mime"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
+                ?: "application/octet-stream"
+            val size = ((obj["size"] as? JsonPrimitive)?.longOrNull ?: 0L).coerceAtLeast(0L)
+            val rawKind = (obj["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase(Locale.US)
+            val kind = rawKind?.takeIf { it.isNotEmpty() } ?: inferKind(mime, name)
+            out.add(ChatAttachment(id = id, name = name, mime = mime, size = size, kind = kind))
+        }
+        return out
+    }
+}
 
 @Serializable
 data class ChatItem(

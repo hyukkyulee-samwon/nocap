@@ -1,11 +1,25 @@
 package com.nocap.mobile.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.net.Uri
+import android.widget.MediaController
+import android.widget.Toast
+import android.widget.VideoView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -17,9 +31,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
@@ -32,7 +55,12 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
@@ -49,10 +77,18 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 
@@ -96,6 +132,7 @@ internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     externalWorking: Boolean = false, externalActivity: String? = null,
     showWorkingFooter: Boolean = true, live: Boolean = true,
+    loadAttachment: suspend (String) -> File? = { null },
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
@@ -190,13 +227,16 @@ internal fun ChatCanvas(
                     val expanded = steps.size > 1 && id in expandedGroups
                     item(key = "row:$id") {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
-                            expanded = expanded, isWorking = stepWorking, replyActions = replyActions) {
+                            expanded = expanded, isWorking = stepWorking, replyActions = replyActions,
+                            loadAttachment = loadAttachment) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
                     }
                     if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
-                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) { ChatItemBody(step, skin, stepWorking, replyActions) }
+                        Column(Modifier.fillMaxWidth().padding(start = 12.dp)) {
+                            ChatItemBody(step, skin, stepWorking, replyActions, loadAttachment)
+                        }
                     }
                 }
                 if (fallbackPlan.isNotEmpty()) {
@@ -345,11 +385,13 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
 @Composable
 private fun ChatRow(
     steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
-    isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit, onToggle: () -> Unit,
+    isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit,
+    loadAttachment: suspend (String) -> File?, onToggle: () -> Unit,
 ) {
     val item = steps.first()
     if (item.isFromUser) {
-        UserMessage(item.text, skin)
+        val attachments = remember(item.metadata) { AttachmentRules.parseAttachments(item.metadata) }
+        UserMessage(item.text, attachments, skin, loadAttachment)
         return
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -358,7 +400,8 @@ private fun ChatRow(
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions) else StepGroup(steps, skin, expanded, isWorking, onToggle)
+        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions, loadAttachment)
+        else StepGroup(steps, skin, expanded, isWorking, onToggle)
     }
 }
 
@@ -394,12 +437,22 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
 }
 
 @Composable
-private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit) {
+private fun ChatItemBody(
+    item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
+    replyActions: @Composable (ChatItem) -> Unit,
+    loadAttachment: suspend (String) -> File?,
+) {
     when (item.kind) {
         "message" -> {
             if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
                 style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-            MarkdownText(item.text, style = skin.prose, skin = skin)
+            val attachments = remember(item.metadata) { AttachmentRules.parseAttachments(item.metadata) }
+            if (attachments.isNotEmpty()) {
+                AttachmentGallery(attachments, skin, loadAttachment)
+            }
+            if (item.text.isNotBlank() || attachments.isEmpty()) {
+                MarkdownText(item.text, style = skin.prose, skin = skin)
+            }
             replyActions(item)
         }
         "reasoning" -> ReasoningStep(item, skin, isWorking)
@@ -425,18 +478,579 @@ private fun ChatItemBody(item: ChatItem, skin: ProviderChatSkin, isWorking: Bool
 
 /** What the user typed, shown verbatim: a glob or a snake_case name is not emphasis. */
 @Composable
-private fun UserMessage(text: String, skin: ProviderChatSkin) {
+private fun UserMessage(
+    text: String,
+    attachments: List<ChatAttachment>,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
     Box(Modifier.fillMaxWidth(), contentAlignment = if (skin.userAlignEnd) Alignment.CenterEnd else Alignment.CenterStart) {
         // A fixed inset on the far side keeps the reader's turns visibly their own on a narrow phone.
         Surface(Modifier.padding(start = if (skin.userAlignEnd) 48.dp else 0.dp, end = if (skin.userAlignEnd) 0.dp else 48.dp)
             .widthIn(max = skin.userMaxWidth), shape = skin.userShape, color = skin.userBubble, contentColor = skin.userInk,
             border = skin.userBubbleBorder?.let { BorderStroke(1.dp, it) }) {
-            Row(Modifier.padding(start = if (skin.userPrompt) 13.dp else 15.dp, end = 15.dp, top = 10.dp, bottom = 11.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Sits on the first line of text, however many lines follow.
-                if (skin.userPrompt) PromptChevron(skin.accent, Modifier.padding(top = 5.dp))
-                SelectionContainer { Text(text, style = skin.prose) }
+            Column(
+                Modifier.padding(start = if (skin.userPrompt) 13.dp else 15.dp, end = 15.dp, top = 10.dp, bottom = 11.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (attachments.isNotEmpty()) {
+                    AttachmentGallery(attachments, skin, loadAttachment)
+                }
+                if (text.isNotBlank() || attachments.isEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // Sits on the first line of text, however many lines follow.
+                        if (skin.userPrompt) PromptChevron(skin.accent, Modifier.padding(top = 5.dp))
+                        SelectionContainer { Text(text, style = skin.prose) }
+                    }
+                }
             }
+        }
+    }
+}
+
+internal fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    val largest = maxOf(bounds.outWidth, bounds.outHeight)
+    while (largest / sample > maxDimPx) {
+        sample *= 2
+    }
+    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+}.getOrNull()
+
+internal fun extractVideoThumbnail(file: File): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(file.absolutePath)
+        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+    } catch (_: Exception) {
+        null
+    } finally {
+        runCatching { retriever.release() }
+    }
+}
+
+private fun formatDurationMs(ms: Int): String {
+    val totalSec = (ms.coerceAtLeast(0)) / 1000
+    val min = totalSec / 60
+    val sec = totalSec % 60
+    return String.format(Locale.US, "%d:%02d", min, sec)
+}
+
+private fun attachmentContentUri(context: Context, file: File): Uri =
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+
+private fun openAttachmentExternally(context: Context, file: File, mime: String) {
+    try {
+        val uri = attachmentContentUri(context, file)
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, mime.ifBlank { "*/*" })
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, context.getString(R.string.attachment_no_app), Toast.LENGTH_SHORT).show()
+    } catch (_: Exception) {
+        Toast.makeText(context, context.getString(R.string.attachment_open_failed), Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun shareAttachmentFile(context: Context, file: File, mime: String, name: String) {
+    try {
+        val uri = attachmentContentUri(context, file)
+        val intent = Intent(Intent.ACTION_SEND)
+            .setType(mime.ifBlank { "*/*" })
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .putExtra(Intent.EXTRA_TITLE, name)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        context.startActivity(Intent.createChooser(intent, name))
+    } catch (_: Exception) {
+        Toast.makeText(context, context.getString(R.string.attachment_open_failed), Toast.LENGTH_SHORT).show()
+    }
+}
+
+@Composable
+private fun AttachmentGallery(
+    attachments: List<ChatAttachment>,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (att in attachments) {
+            when (att.kind) {
+                "image" -> ImageAttachmentView(att, skin, loadAttachment)
+                "video" -> VideoAttachmentView(att, skin, loadAttachment)
+                "audio" -> AudioAttachmentView(att, skin, loadAttachment)
+                else -> FileAttachmentCard(att, skin, loadAttachment)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageAttachmentView(
+    att: ChatAttachment,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
+    val context = LocalContext.current
+    var showLightbox by rememberSaveable(att.id) { mutableStateOf(false) }
+    val state by produceState<Pair<File?, Bitmap?>?>(initialValue = null, att.id) {
+        val file = loadAttachment(att.id)
+        val bmp = if (file != null) withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, 720) } else null
+        value = file to bmp
+    }
+    val file = state?.first
+    val thumb = state?.second
+    val shape = RoundedCornerShape(10.dp)
+    if (thumb != null) {
+        Box(
+            Modifier
+                .clip(shape)
+                .border(1.dp, skin.cardBorder, shape)
+                .clickable { showLightbox = true },
+        ) {
+            Image(
+                bitmap = thumb.asImageBitmap(),
+                contentDescription = att.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .widthIn(min = 120.dp, max = 260.dp)
+                    .heightIn(min = 90.dp, max = 220.dp),
+            )
+        }
+    } else if (state == null) {
+        Surface(
+            modifier = Modifier.size(width = 180.dp, height = 110.dp),
+            shape = shape,
+            color = skin.chip,
+            border = BorderStroke(1.dp, skin.chipBorder),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = skin.accentInk)
+            }
+        }
+    } else {
+        FileAttachmentCard(att, skin, loadAttachment)
+    }
+
+    if (showLightbox && file != null) {
+        val fullBmp by produceState<Bitmap?>(initialValue = thumb, file.absolutePath) {
+            value = withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, 2048) } ?: thumb
+        }
+        var scale by remember { mutableFloatStateOf(1f) }
+        var offset by remember { mutableStateOf(Offset.Zero) }
+        Dialog(
+            onDismissRequest = { showLightbox = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.96f))) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                                scale = nextScale
+                                offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (fullBmp != null) {
+                        Image(
+                            bitmap = fullBmp!!.asImageBitmap(),
+                            contentDescription = att.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = scale,
+                                    scaleY = scale,
+                                    translationX = offset.x,
+                                    translationY = offset.y,
+                                ),
+                        )
+                    } else {
+                        Text(stringResource(R.string.attachment_load_failed), color = Color.White)
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { showLightbox = false }) {
+                        Icon(Icons.Default.Close, stringResource(R.string.close), tint = Color.White)
+                    }
+                    Text(
+                        att.name,
+                        Modifier.weight(1f),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(onClick = { shareAttachmentFile(context, file, att.mime, att.name) }) {
+                        Icon(Icons.Default.Share, stringResource(R.string.attachment_share), tint = Color.White)
+                    }
+                    IconButton(onClick = { openAttachmentExternally(context, file, att.mime) }) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.attachment_open_external), tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoAttachmentView(
+    att: ChatAttachment,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showPlayer by rememberSaveable(att.id) { mutableStateOf(false) }
+    var activeFile by remember(att.id) { mutableStateOf<File?>(null) }
+    var loading by remember(att.id) { mutableStateOf(false) }
+    val preview by produceState<Pair<File?, Bitmap?>?>(initialValue = null, att.id) {
+        val file = loadAttachment(att.id)
+        val frame = if (file != null) withContext(Dispatchers.IO) { extractVideoThumbnail(file) } else null
+        value = file to frame
+    }
+    val file = activeFile ?: preview?.first
+    val frame = preview?.second
+    val shape = RoundedCornerShape(10.dp)
+
+    Surface(
+        onClick = {
+            if (file != null) {
+                activeFile = file
+                showPlayer = true
+            } else if (!loading) {
+                loading = true
+                scope.launch {
+                    val loaded = loadAttachment(att.id)
+                    loading = false
+                    if (loaded != null) {
+                        activeFile = loaded
+                        showPlayer = true
+                    } else {
+                        Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        },
+        shape = shape,
+        color = skin.chip,
+        border = BorderStroke(1.dp, skin.chipBorder),
+        modifier = Modifier.widthIn(min = 180.dp, max = 260.dp),
+    ) {
+        Column {
+            Box(
+                Modifier.fillMaxWidth().height(136.dp).background(Color.Black.copy(alpha = 0.85f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (frame != null) {
+                    Image(
+                        bitmap = frame.asImageBitmap(),
+                        contentDescription = att.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Icon(Icons.Default.Videocam, null, Modifier.size(36.dp), tint = Color.White.copy(alpha = 0.65f))
+                }
+                if (loading || preview == null) {
+                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp, color = Color.White)
+                } else {
+                    Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.62f)) {
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            stringResource(R.string.attachment_play),
+                            Modifier.padding(10.dp).size(26.dp),
+                            tint = Color.White,
+                        )
+                    }
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Default.Videocam, null, Modifier.size(16.dp), tint = skin.accentInk)
+                Text(
+                    att.name,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = skin.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    AttachmentRules.formatBytes(att.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = skin.inkMuted,
+                )
+            }
+        }
+    }
+
+    if (showPlayer && file != null) {
+        Dialog(
+            onDismissRequest = { showPlayer = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Column(Modifier.fillMaxSize().background(Color.Black)) {
+                Row(
+                    Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.85f)).padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = { showPlayer = false }) {
+                        Icon(Icons.Default.Close, stringResource(R.string.close), tint = Color.White)
+                    }
+                    Text(
+                        att.name,
+                        Modifier.weight(1f),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    TextButton(onClick = { openAttachmentExternally(context, file, att.mime) }) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp), tint = Color.White)
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.attachment_open_external), color = Color.White, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxWidth(),
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(file))
+                                setOnPreparedListener { start() }
+                            }
+                        },
+                        onRelease = { view ->
+                            runCatching { view.stopPlayback() }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioAttachmentView(
+    att: ChatAttachment,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var cachedFile by remember(att.id) { mutableStateOf<File?>(null) }
+    var loading by remember(att.id) { mutableStateOf(false) }
+    var playing by remember(att.id) { mutableStateOf(false) }
+    var durationMs by remember(att.id) { mutableIntStateOf(0) }
+    var positionMs by remember(att.id) { mutableIntStateOf(0) }
+    var player by remember(att.id) { mutableStateOf<MediaPlayer?>(null) }
+
+    DisposableEffect(att.id) {
+        onDispose {
+            runCatching { player?.stop() }
+            runCatching { player?.release() }
+            player = null
+        }
+    }
+
+    LaunchedEffect(playing, player) {
+        while (playing && player != null) {
+            positionMs = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)
+            delay(200)
+        }
+    }
+
+    fun startOrToggle() {
+        val current = player
+        if (current != null) {
+            if (current.isPlaying) {
+                current.pause()
+                playing = false
+            } else {
+                current.start()
+                playing = true
+            }
+            return
+        }
+        if (loading) return
+        loading = true
+        scope.launch {
+            val file = cachedFile ?: loadAttachment(att.id)
+            if (file == null) {
+                loading = false
+                Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            cachedFile = file
+            val created = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaPlayer().apply {
+                        setDataSource(file.absolutePath)
+                        prepare()
+                    }
+                }.getOrNull()
+            }
+            loading = false
+            if (created == null) {
+                Toast.makeText(context, context.getString(R.string.attachment_open_failed), Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            created.setOnCompletionListener {
+                playing = false
+                positionMs = 0
+                runCatching { it.seekTo(0) }
+            }
+            durationMs = created.duration.coerceAtLeast(0)
+            positionMs = 0
+            player = created
+            created.start()
+            playing = true
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = skin.chip,
+        border = BorderStroke(1.dp, skin.chipBorder),
+        modifier = Modifier.widthIn(min = 210.dp, max = 280.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            IconButton(
+                onClick = ::startOrToggle,
+                modifier = Modifier.size(36.dp),
+            ) {
+                when {
+                    loading -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = skin.accentInk)
+                    playing -> Icon(Icons.Default.Pause, stringResource(R.string.attachment_pause), tint = skin.accentInk)
+                    else -> Icon(Icons.Default.PlayArrow, stringResource(R.string.attachment_play), tint = skin.accentInk)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Default.AudioFile, null, Modifier.size(13.dp), tint = skin.inkMuted)
+                    Text(
+                        att.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = skin.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val progress = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
+                    color = skin.accentInk,
+                    trackColor = skin.chipBorder,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        if (durationMs > 0) "${formatDurationMs(positionMs)} / ${formatDurationMs(durationMs)}"
+                        else AttachmentRules.formatBytes(att.size),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = skin.inkMuted,
+                    )
+                    if (durationMs > 0) {
+                        Text(
+                            AttachmentRules.formatBytes(att.size),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = skin.inkMuted,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileAttachmentCard(
+    att: ChatAttachment,
+    skin: ProviderChatSkin,
+    loadAttachment: suspend (String) -> File?,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var loading by remember(att.id) { mutableStateOf(false) }
+    Surface(
+        onClick = {
+            if (loading) return@Surface
+            loading = true
+            scope.launch {
+                val file = loadAttachment(att.id)
+                loading = false
+                if (file != null) {
+                    openAttachmentExternally(context, file, att.mime)
+                } else {
+                    Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
+                }
+            }
+        },
+        shape = RoundedCornerShape(10.dp),
+        color = skin.chip,
+        border = BorderStroke(1.dp, skin.chipBorder),
+        modifier = Modifier.widthIn(min = 180.dp, max = 280.dp),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = skin.accentInk)
+            } else {
+                Icon(
+                    if (att.kind == "pdf") Icons.Default.PictureAsPdf else Icons.Default.InsertDriveFile,
+                    null,
+                    Modifier.size(22.dp),
+                    tint = skin.accentInk,
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    att.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = skin.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    AttachmentRules.formatBytes(att.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = skin.inkMuted,
+                )
+            }
+            Icon(
+                Icons.AutoMirrored.Filled.OpenInNew,
+                stringResource(R.string.attachment_open_external),
+                Modifier.size(16.dp),
+                tint = skin.inkMuted,
+            )
         }
     }
 }

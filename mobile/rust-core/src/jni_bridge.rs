@@ -124,6 +124,8 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativeTriggerBotRun", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeTriggerBotRun),
             m!("nativeToggleBot", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeToggleBot),
             m!("nativeRespondNeedsYou", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeRespondNeedsYou),
+            m!("nativeUploadAttachment", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeUploadAttachment),
+            m!("nativeDownloadAttachment", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDownloadAttachment),
         ];
         if env.register_native_methods("com/nocap/mobile/core/NativeCore", &methods).is_err() { return JNI_ERR; }
         let ((tx, rx), (ready, attached)) = (sync_channel(1), sync_channel(1));
@@ -192,6 +194,8 @@ jni_json_strs!(
     Java_com_nocap_mobile_core_NativeCore_nativeDryRunBot(ep, b, id) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::dry_run_remote_bot,
     Java_com_nocap_mobile_core_NativeCore_nativeTriggerBotRun(ep, b, id) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::trigger_remote_bot_run,
     Java_com_nocap_mobile_core_NativeCore_nativeRespondNeedsYou(ep, b, item, action, note) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::respond_remote_needs_you,
+    Java_com_nocap_mobile_core_NativeCore_nativeUploadAttachment(ep, b, file_path, file_name, mime) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::upload_remote_attachment,
+    Java_com_nocap_mobile_core_NativeCore_nativeDownloadAttachment(ep, b, attachment_id, dest_path) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::download_remote_attachment,
 );
 
 #[unsafe(no_mangle)]

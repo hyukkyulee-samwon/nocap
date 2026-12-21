@@ -7,6 +7,12 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonClassDiscriminator
 
 @Serializable
+data class AttachmentRef(
+    val path: String,
+    val mime: String? = null,
+)
+
+@Serializable
 @JsonClassDiscriminator("op")
 sealed interface WsClientMsg {
     @Serializable @SerialName("create_thread")
@@ -33,6 +39,7 @@ sealed interface WsClientMsg {
         @SerialName("thread_id") val threadId: String,
         val prompt: String,
         val settings: ProviderSettings? = null,
+        val attachments: List<AttachmentRef> = emptyList(),
     ) : WsClientMsg
 
     @Serializable @SerialName("steer_turn")

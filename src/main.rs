@@ -1001,6 +1001,7 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
             post(chat_api::desktop_harness::attachments)
                 .layer(axum::extract::DefaultBodyLimit::max(chat_api::desktop_harness::REQUEST_LIMIT)),
         )
+        .route("/harness/attachments/{id}", get(chat_api::desktop_harness::get_attachment))
         .route("/harness/threads", get(chat_api::get_harness_threads).post(chat_api::post_harness_thread))
         .route("/harness/threads/{id}", get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread))
         .route("/harness/git-status", get(chat_api::get_harness_git_status))

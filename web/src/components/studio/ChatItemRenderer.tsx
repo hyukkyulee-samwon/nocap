@@ -1,8 +1,11 @@
 import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, FileText, Globe, ListChecks, Pencil, Search, Terminal, TriangleAlert, Wrench, type LucideIcon } from 'lucide-react';
-import type { ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
+import { createPortal } from 'react-dom';
+import { AudioLines, Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, Download, FileText, Film, Globe, Image as ImageIcon, ListChecks, Paperclip, Pencil, Search, Terminal, TriangleAlert, Wrench, X, type LucideIcon } from 'lucide-react';
+import { attachmentUrl } from '../../api';
+import type { AttachmentKind, ChatAttachmentMeta, ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
+import { attachmentKindLabel, formatAttachmentSize, inferAttachmentKind } from './ComposerExtras';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
 import { TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
 
@@ -78,32 +81,169 @@ const AssistantRow = memo(function AssistantRow({ provider, lead, streaming, cla
   </div>;
 });
 
-export const ChatMessage = memo(function ChatMessage({ role, text, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, bare }: {
+const ATTACHMENT_KINDS = new Set<AttachmentKind>(['image', 'audio', 'video', 'document', 'file']);
+
+export function parseAttachments(metadata?: JsonValue): ChatAttachmentMeta[] {
+  const raw = rec(metadata)?.attachments;
+  if (!Array.isArray(raw)) return [];
+  const out: ChatAttachmentMeta[] = [];
+  for (const entry of raw) {
+    const o = rec(entry);
+    if (!o) continue;
+    const id = str(o.id), path = str(o.path), name = str(o.name), mime = str(o.mime), size = amount(o.size);
+    if (!id && !path && !name) continue;
+    const rawKind = str(o.kind) as AttachmentKind | undefined;
+    const kind = rawKind && ATTACHMENT_KINDS.has(rawKind) ? rawKind : inferAttachmentKind(mime, name ?? path);
+    out.push({ id, path, name, mime, size, kind });
+  }
+  return out;
+}
+
+const attachmentIcon = (kind: AttachmentKind): LucideIcon =>
+  kind === 'image' ? ImageIcon : kind === 'video' ? Film : kind === 'audio' ? AudioLines : kind === 'document' ? FileText : Paperclip;
+
+function attachmentDisplayName(a: ChatAttachmentMeta, ko: boolean) {
+  return a.name || a.path?.split(/[/\\]/).filter(Boolean).pop() || attachmentKindLabel(a.kind ?? 'file', ko);
+}
+
+function ImageLightbox({ src, name, ko, onClose }: { src: string; name: string; ko: boolean; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return createPortal(
+    <div role="dialog" aria-modal="true" aria-label={name} onClick={onClose}
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 p-4 backdrop-blur-sm">
+      <div className="flex w-full max-w-5xl items-center justify-between gap-2 text-white" onClick={e => e.stopPropagation()}>
+        <span className="min-w-0 truncate text-xs font-medium text-white/90">{name}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <a href={src} download={name} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/15 px-2.5 text-xs font-medium text-white transition-colors hover:bg-white/25">
+            <Download size={13} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}
+          </a>
+          <button type="button" onClick={onClose} aria-label={L(ko, 'Close preview', '미리보기 닫기')}
+            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md bg-white/15 text-white transition-colors hover:bg-white/25">
+            <X size={16} aria-hidden="true"/>
+          </button>
+        </div>
+      </div>
+      <img src={src} alt={name} onClick={e => e.stopPropagation()}
+        className="max-h-[82vh] max-w-[92vw] rounded-lg object-contain shadow-2xl"/>
+    </div>,
+    document.body,
+  );
+}
+
+const downloadBtnCls = 'inline-flex h-7 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
+
+export const MessageAttachments = memo(function MessageAttachments({ attachments, ko, redacted, alignEnd }: {
+  attachments: ChatAttachmentMeta[]; ko: boolean; redacted?: boolean; alignEnd?: boolean;
+}) {
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  if (!attachments.length) return null;
+  const wrap = 'flex min-w-0 flex-wrap gap-2 ' + (alignEnd ? 'justify-end' : 'justify-start');
+  if (redacted) {
+    return <ul className={wrap}>{attachments.map((a, idx) => {
+      const kind = a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path), Icon = attachmentIcon(kind);
+      const sizeText = formatAttachmentSize(a.size), label = attachmentKindLabel(kind, ko);
+      return <li key={a.id ?? a.path ?? idx} className="inline-flex items-center gap-1.5 rounded-[7px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+        <Icon size={13} aria-hidden="true" className="shrink-0"/>
+        <span>{label}</span>
+        {sizeText && <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">· {sizeText}</span>}
+      </li>;
+    })}</ul>;
+  }
+  return <>
+    <div className={wrap}>{attachments.map((a, idx) => {
+      const kind = a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path);
+      const Icon = attachmentIcon(kind), name = attachmentDisplayName(a, ko), sizeText = formatAttachmentSize(a.size);
+      const url = a.id ? attachmentUrl(a.id) : undefined, key = a.id ?? a.path ?? `${kind}-${idx}`;
+      if (kind === 'image' && url) {
+        return <figure key={key} className="group/att relative max-w-[260px] overflow-hidden rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]">
+          <button type="button" onClick={() => setLightbox({ src: url, name })} title={L(ko, 'Click to expand', '클릭하여 확대')}
+            className="block cursor-zoom-in focus-visible:outline focus-visible:outline-1">
+            <img src={url} alt={name} loading="lazy" className="max-h-56 max-w-[260px] object-cover"/>
+          </button>
+          <figcaption className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-[var(--ink-secondary)]">
+            <span className="min-w-0 flex-1 truncate">{name}</span>
+            {sizeText && <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{sizeText}</span>}
+            <a href={url} download={name} aria-label={L(ko, `Download ${name}`, `${name} 다운로드`)} title={L(ko, 'Download', '다운로드')}
+              className="shrink-0 rounded p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]">
+              <Download size={12} aria-hidden="true"/>
+            </a>
+          </figcaption>
+        </figure>;
+      }
+      if (kind === 'video' && url) {
+        return <div key={key} className={card + ' w-full max-w-md overflow-hidden'}>
+          <video src={url} controls playsInline preload="metadata" className="max-h-80 w-full bg-black/90"/>
+          <div className="flex items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+            <Film size={13} aria-hidden="true" className="shrink-0"/>
+            <span className="min-w-0 flex-1 truncate" title={name}>{name}</span>
+            {sizeText && <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{sizeText}</span>}
+            <a href={url} download={name} className={downloadBtnCls}><Download size={12} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}</a>
+          </div>
+        </div>;
+      }
+      if (kind === 'audio' && url) {
+        return <div key={key} className={card + ' w-full max-w-sm space-y-1.5 px-2.5 py-2'}>
+          <div className="flex items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
+            <AudioLines size={13} aria-hidden="true" className="shrink-0"/>
+            <span className="min-w-0 flex-1 truncate" title={name}>{name}</span>
+            {sizeText && <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{sizeText}</span>}
+            <a href={url} download={name} aria-label={L(ko, `Download ${name}`, `${name} 다운로드`)} className={downloadBtnCls}>
+              <Download size={12} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}
+            </a>
+          </div>
+          <audio src={url} controls preload="metadata" className="h-8 w-full"/>
+        </div>;
+      }
+      return <div key={key} className={card + ' flex max-w-sm items-center gap-2.5 px-3 py-2 text-xs'}>
+        <Icon size={16} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>
+        <div className="min-w-0 flex-1">
+          <p className="truncate font-medium text-[var(--ink)]" title={name}>{name}</p>
+          {(sizeText || a.mime) && <p className="truncate font-mono-num text-[10.5px] text-[var(--ink-muted)]">{[sizeText, a.mime].filter(Boolean).join(' · ')}</p>}
+        </div>
+        {url && <a href={url} download={name} className={downloadBtnCls}><Download size={12} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}</a>}
+      </div>;
+    })}</div>
+    {lightbox && <ImageLightbox src={lightbox.src} name={lightbox.name} ko={ko} onClose={() => setLightbox(null)}/>}
+  </>;
+});
+
+export const ChatMessage = memo(function ChatMessage({ role, text, attachments, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, bare }: {
   messageId?: string; archived?: boolean; incomplete?: boolean; completed?: boolean; role: ChatItem['role']; text: string;
-  provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean; lead?: boolean; streaming?: boolean; bare?: boolean;
+  attachments?: ChatAttachmentMeta[]; provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean; lead?: boolean; streaming?: boolean; bare?: boolean;
 }) {
   const [full, setFull] = useState(false), user = role === 'user', limit = user ? 4000 : 16000, clipped = !full && text.length > limit;
   const shown = clipped ? text.slice(0, limit) + (user ? '\n…' : '\n\n…') : text, time = timestamp ? formatShortDate(timestamp, ko ? 'ko' : 'en') : '';
+  const hasAttachments = !!attachments?.length, hasText = !!text.trim();
   const quiet = 'opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none';
   const footer = <footer className="flex min-h-4 flex-wrap items-center gap-1 text-[11px] text-[var(--ink-muted)]">
     {clipped && !redacted && <button type="button" onClick={() => setFull(true)} className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:underline">
       {L(ko, `Show all (${text.length.toLocaleString()} chars)`, `전체 보기 (${text.length.toLocaleString()}자)`)}
     </button>}
     {time && <span className={'font-mono-num px-1 ' + quiet}>{time}</span>}
-    {!redacted && !incomplete && !!text.trim() && <div className={'inline-flex items-center gap-0.5 ' + quiet}>
+    {!redacted && !incomplete && hasText && <div className={'inline-flex items-center gap-0.5 ' + quiet}>
       <CopyButton text={text} ko={ko}/>
     </div>}
   </footer>;
   if (user) {
-    return <article className="group flex flex-col items-end gap-1">
-      <div className="max-w-[80%] min-w-0 rounded-[10px] border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 whitespace-pre-wrap break-words text-[14.5px] leading-[1.6] text-[var(--chat-user-ink)]">
+    const showBubble = hasText || !hasAttachments;
+    return <article className="group flex flex-col items-end gap-1.5">
+      {hasAttachments && <div className="flex max-w-[80%] min-w-0 justify-end">
+        <MessageAttachments attachments={attachments} ko={ko} redacted={redacted} alignEnd/>
+      </div>}
+      {showBubble && <div className="max-w-[80%] min-w-0 rounded-[10px] border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 whitespace-pre-wrap break-words text-[14.5px] leading-[1.6] text-[var(--chat-user-ink)]">
         {redacted ? L(ko, '[Prompt hidden in privacy mode]', '[프라이버시 모드에서 프롬프트를 숨겼습니다]') : shown}
-      </div>{footer}
+      </div>}
+      {footer}
     </article>;
   }
-  const reply = <article className="group min-w-0 space-y-1">
+  const reply = <article className="group min-w-0 space-y-1.5">
     {role !== 'assistant' && <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--ink-muted)]">{role}</p>}
-    <div className="chat-prose text-[15px] leading-[1.72]">{redacted ? <p className="text-[var(--ink-secondary)]">{L(ko, '[Response hidden in privacy mode]', '[프라이버시 모드에서 응답을 숨겼습니다]')}</p> : <LazyMarkdownContent text={shown}/>}</div>
+    {(hasText || !hasAttachments) && <div className="chat-prose text-[15px] leading-[1.72]">{redacted ? <p className="text-[var(--ink-secondary)]">{L(ko, '[Response hidden in privacy mode]', '[프라이버시 모드에서 응답을 숨겼습니다]')}</p> : <LazyMarkdownContent text={shown}/>}</div>}
+    {hasAttachments && <MessageAttachments attachments={attachments} ko={ko} redacted={redacted}/>}
     {footer}
   </article>;
   return bare ? reply : <AssistantRow provider={provider} lead={lead} streaming={streaming} className={lead ? '' : '-mt-1.5'}>{reply}</AssistantRow>;
@@ -146,6 +286,7 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
     const it = items[i];
     if (it.kind !== 'message' || (endOfReplay < 0 && Date.parse(it.timestamp) > cutoff)) continue;
     const text = it.text.trim();
+    if (!text && parseAttachments(it.metadata).length) continue;
     for (let j = end - 1; j >= 0; j--) if (prior[j].role === it.role && prior[j].text.trim() === text) { matched.set(j, it.id); end = j; break; }
   }
   let count = prior.length;
@@ -339,11 +480,11 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
   </Step>;
 });
 
-const Block = memo(function Block({ item, provider, ko, bare, lead, live, streaming, activeTurnId, children }: {
-  item: ChatItem; provider: ProviderKind; ko: boolean; bare?: boolean; lead?: boolean; live?: boolean; streaming: boolean; activeTurnId?: string; children?: ReactNode;
+const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, live, streaming, activeTurnId, children }: {
+  item: ChatItem; provider: ProviderKind; ko: boolean; redacted?: boolean; bare?: boolean; lead?: boolean; live?: boolean; streaming: boolean; activeTurnId?: string; children?: ReactNode;
 }) {
   const { kind, text, title } = item;
-  if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} timestamp={item.timestamp} provider={provider} ko={ko} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
+  if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} attachments={parseAttachments(item.metadata)} timestamp={item.timestamp} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
   if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
   if (kind === 'error') return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]"><strong><TriangleAlert size={14} className="mr-2 inline"/>{title || L(ko, 'Error', '오류')}</strong><p className="whitespace-pre-wrap break-words">{text}</p></section>;
@@ -426,13 +567,13 @@ function sameDescendants(id: string, a: Map<string, ChatItem[]>, b: Map<string, 
   return true;
 }
 
-const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live, streaming, gap, activeTurnId }: {
-  run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; lead: boolean; live: boolean; streaming: boolean; gap: string; activeTurnId?: string;
+const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, redacted, lead, live, streaming, gap, activeTurnId }: {
+  run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; redacted?: boolean; lead: boolean; live: boolean; streaming: boolean; gap: string; activeTurnId?: string;
 }) {
   const stepStreaming = (it: ChatItem) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
   const renderItem = (it: ChatItem, bare: boolean, iLead?: boolean, iLive?: boolean): ReactNode => {
     const nested = childrenMap.get(it.id);
-    return <ItemAnchor key={it.id} id={it.id}><Block item={it} provider={provider} ko={ko} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block></ItemAnchor>;
+    return <ItemAnchor key={it.id} id={it.id}><Block item={it} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block></ItemAnchor>;
   };
   const renderRun = (items: ChatItem[], bare: boolean, rLead?: boolean, rLive?: boolean): ReactNode => {
     if (items.length === 1) return renderItem(items[0], bare, rLead, rLive);
@@ -444,12 +585,12 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, lead, live
   };
   const block = renderRun(run, false, lead, live);
   return <div className={gap}>{run[0].kind === 'message' || isCompactBoundary(run[0]) ? block : <AssistantRow provider={provider} lead={lead} streaming={live}>{block}</AssistantRow>}</div>;
-}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
+}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
-export default memo(function ChatItemRenderer({ items, provider, ko, streaming, activeTurnId, selection }: {
+export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection }: {
   selection?: TapeSelection;
-  items: ChatItem[]; provider: ProviderKind; ko: boolean; streaming?: boolean; activeTurnId?: string;
+  items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
   const [limit, setLimit] = useState(WINDOW_STEP);
   const { rows, children, focus, parentIds } = useMemo(() => {
@@ -487,7 +628,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, streaming, 
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
     {visible.map((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
-      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
+      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
         gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>;
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}

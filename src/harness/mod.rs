@@ -61,7 +61,7 @@ const CONTINUE_PROMPT: &str = "이전 대화에 이어서 계속 진행해 주�
 const LONG_TURN: Duration = Duration::from_secs(20);
 const NOTIFY_APPROVAL_MIN: Duration = Duration::from_secs(10);
 const ATTACHMENT_DIR: &str = "nocap-attachments";
-const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 const PERSIST_VERSION: u32 = 1;
 const PERSIST_MAX_THREADS: usize = 64;
@@ -517,23 +517,158 @@ fn loosens(old: &ProviderSettings, new: &ProviderSettings) -> bool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Image {
-    path: String,
-    mime: &'static str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+    File,
 }
 
-fn image_mime(path: &Path) -> Option<&'static str> {
-    Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
+impl AttachmentKind {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Document => "document",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Attachment {
+    pub(super) id: String,
+    pub(super) path: String,
+    pub(super) name: String,
+    pub(super) mime: &'static str,
+    pub(super) size: u64,
+    pub(super) kind: AttachmentKind,
+}
+
+impl Attachment {
+    pub(super) fn is_raster_image(&self) -> bool {
+        matches!(self.mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+    }
+
+    pub(super) fn text_note(&self) -> String {
+        format!(
+            "[Attached {}: {} ({}, {}, {} bytes)]",
+            self.kind.as_str(), self.path, self.name, self.mime, self.size
+        )
+    }
+}
+
+fn strip_uuid_prefix(id: &str) -> String {
+    let bytes = id.as_bytes();
+    if bytes.len() > 37 && bytes[36] == b'-' && Uuid::parse_str(&id[..36]).is_ok() {
+        id[37..].to_owned()
+    } else {
+        id.to_owned()
+    }
+}
+
+pub(super) fn attachment_metadata_json(attachments: &[Attachment], remote: bool) -> Value {
+    json!({
+        "attachments": attachments.iter().map(|a| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(a.id));
+            if !remote {
+                obj.insert("path".into(), json!(a.path));
+            }
+            obj.insert("name".into(), json!(a.name));
+            obj.insert("mime".into(), json!(a.mime));
+            obj.insert("size".into(), json!(a.size));
+            obj.insert("kind".into(), json!(a.kind.as_str()));
+            Value::Object(obj)
+        }).collect::<Vec<_>>()
+    })
+}
+
+pub(super) fn with_attachment_notes(text: &str, notes: &[String]) -> String {
+    if notes.is_empty() {
+        return text.to_owned();
+    }
+    let prefix = notes.join("\n");
+    if text.is_empty() {
+        prefix
+    } else {
+        format!("{prefix}\n{text}")
+    }
+}
+
+fn valid_attachment_id(id: &str) -> bool {
+    (1..=180).contains(&id.len())
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn attachment_mime_and_kind(path: &Path) -> Option<(&'static str, AttachmentKind)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        // Images
+        "png" => ("image/png", AttachmentKind::Image),
+        "jpg" | "jpeg" => ("image/jpeg", AttachmentKind::Image),
+        "webp" => ("image/webp", AttachmentKind::Image),
+        "gif" => ("image/gif", AttachmentKind::Image),
+        "heic" => ("image/heic", AttachmentKind::Image),
+        "heif" => ("image/heif", AttachmentKind::Image),
+        "avif" => ("image/avif", AttachmentKind::Image),
+        "bmp" => ("image/bmp", AttachmentKind::Image),
+        "tif" | "tiff" => ("image/tiff", AttachmentKind::Image),
+        // Audio
+        "m4a" => ("audio/mp4", AttachmentKind::Audio),
+        "mp3" => ("audio/mpeg", AttachmentKind::Audio),
+        "wav" => ("audio/wav", AttachmentKind::Audio),
+        "ogg" | "oga" => ("audio/ogg", AttachmentKind::Audio),
+        "opus" => ("audio/opus", AttachmentKind::Audio),
+        "weba" => ("audio/webm", AttachmentKind::Audio),
+        "aac" => ("audio/aac", AttachmentKind::Audio),
+        "flac" => ("audio/flac", AttachmentKind::Audio),
+        "amr" => ("audio/amr", AttachmentKind::Audio),
+        // Video
+        "mp4" | "m4v" => ("video/mp4", AttachmentKind::Video),
+        "mov" => ("video/quicktime", AttachmentKind::Video),
+        "webm" => ("video/webm", AttachmentKind::Video),
+        "mkv" => ("video/x-matroska", AttachmentKind::Video),
+        "3gp" => ("video/3gpp", AttachmentKind::Video),
+        "avi" => ("video/x-msvideo", AttachmentKind::Video),
+        // Documents
+        "pdf" => ("application/pdf", AttachmentKind::Document),
+        "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", AttachmentKind::Document),
+        "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", AttachmentKind::Document),
+        "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", AttachmentKind::Document),
+        "doc" => ("application/msword", AttachmentKind::Document),
+        "xls" => ("application/vnd.ms-excel", AttachmentKind::Document),
+        "ppt" => ("application/vnd.ms-powerpoint", AttachmentKind::Document),
+        // Text / Code
+        "txt" | "log" => ("text/plain", AttachmentKind::File),
+        "md" => ("text/markdown", AttachmentKind::File),
+        "csv" => ("text/csv", AttachmentKind::File),
+        "tsv" => ("text/tab-separated-values", AttachmentKind::File),
+        "json" => ("application/json", AttachmentKind::File),
+        "xml" => ("application/xml", AttachmentKind::File),
+        "yaml" | "yml" => ("application/yaml", AttachmentKind::File),
+        "py" => ("text/x-python", AttachmentKind::File),
+        "js" | "jsx" => ("text/javascript", AttachmentKind::File),
+        "ts" | "tsx" => ("application/typescript", AttachmentKind::File),
+        "css" => ("text/css", AttachmentKind::File),
+        "html" | "htm" => ("text/html", AttachmentKind::File),
+        "sql" => ("application/sql", AttachmentKind::File),
+        "sh" => ("application/x-sh", AttachmentKind::File),
+        "rs" | "swift" | "kt" | "java" | "go" | "c" | "cpp" | "h" | "toml" | "ini" => ("text/plain", AttachmentKind::File),
+        // Archives
+        "zip" => ("application/zip", AttachmentKind::File),
+        "gz" => ("application/gzip", AttachmentKind::File),
+        "tar" => ("application/x-tar", AttachmentKind::File),
+        "7z" => ("application/x-7z-compressed", AttachmentKind::File),
         _ => return None,
     })
 }
 
-fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Image>> {
+fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Attachment>> {
     if attachments.is_empty() { return Ok(Vec::new()); }
     if attachments.len() > MAX_ATTACHMENTS { return Err("too_many_attachments".into()); }
     let root = std::env::temp_dir().join(ATTACHMENT_DIR).canonicalize().map_err(|_| "attachment_not_found")?;
@@ -545,9 +680,19 @@ fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Image>> {
         if !meta.is_file() || path == root || !path.starts_with(&root) {
             return Err("attachment_not_allowed".into());
         }
-        let mime = image_mime(&path).ok_or("unsupported_image_type")?;
-        if meta.len() > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
-        Ok(Image { path: path.into_os_string().into_string().map_err(|_| "attachment_not_allowed")?, mime })
+        let (mime, kind) = attachment_mime_and_kind(&path).ok_or("unsupported_image_type")?;
+        let size = meta.len();
+        if size > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
+        let id = path.file_name().and_then(|n| n.to_str()).ok_or("attachment_not_allowed")?.to_owned();
+        let name = strip_uuid_prefix(&id);
+        Ok(Attachment {
+            id,
+            path: path.into_os_string().into_string().map_err(|_| "attachment_not_allowed")?,
+            name,
+            mime,
+            size,
+            kind,
+        })
     }).collect()
 }
 
@@ -954,6 +1099,7 @@ struct ThreadRuntime {
     generation: String,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
+    pending_codex_attachments: Option<(String, Vec<Attachment>)>,
     agy_stream: antigravity::StreamTurn,
     last_activity: Instant,
     preamble: Option<String>,
@@ -1083,10 +1229,35 @@ fn mask_account_label(thread: &mut HarnessThreadSummary) {
         route.account_label = mobile_alerts::public_text(&route.account_label);
     }
 }
-fn mask_event_account_label(event: &mut HarnessEvent) {
-    if let Payload::ThreadUpdated { thread } = &mut event.payload {
-        mask_account_label(thread);
+fn item_has_attachment_paths(item: &ChatItem) -> bool {
+    item.metadata
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|entry| entry.get("path").is_some()))
+}
+fn sanitize_remote_item_metadata(item: &mut ChatItem) {
+    if let Some(arr) = item.metadata.get_mut("attachments").and_then(Value::as_array_mut) {
+        for entry in arr {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.remove("path");
+            }
+        }
     }
+}
+fn sanitize_remote_snapshot(snap: &mut ThreadSnapshot) {
+    for item in &mut snap.items {
+        sanitize_remote_item_metadata(item);
+    }
+}
+fn sanitize_remote_event(event: &mut HarnessEvent) {
+    match &mut event.payload {
+        Payload::ThreadUpdated { thread } => mask_account_label(thread),
+        Payload::ItemUpserted { item } => sanitize_remote_item_metadata(item),
+        _ => {}
+    }
+}
+fn mask_event_account_label(event: &mut HarnessEvent) {
+    sanitize_remote_event(event);
 }
 
 #[derive(serde::Deserialize)]
@@ -1296,6 +1467,7 @@ impl HarnessManager {
                 generation: uid(),
                 last_started: None,
                 codex_applied,
+                pending_codex_attachments: None,
                 agy_stream: Default::default(),
                 last_activity: Instant::now(),
                 preamble,
@@ -1627,6 +1799,9 @@ impl HarnessManager {
         self.threads().get(id).filter(|t| self.visible(t)).map(|t| {
             let mut snap = t.state.snapshot.clone();
             snap.thread = self.project_summary(snap.thread);
+            if self.is_remote() {
+                sanitize_remote_snapshot(&mut snap);
+            }
             snap
         })
     }
@@ -1758,11 +1933,20 @@ impl HarnessManager {
                 Payload::TextDelta { item_id, .. } | Payload::CommandOutputDelta { item_id, .. } | Payload::ReasoningDelta { item_id, .. } => Some(item_id),
                 _ => None,
             }.cloned();
-            if let Payload::ItemUpserted { item } = &mut payload
-                && item.role == ChatRole::User
-                && let Some(rest) = r.sent_preamble.as_deref().and_then(|sent| item.text.strip_prefix(sent))
-            {
-                item.text = rest.to_owned();
+            if let Payload::ItemUpserted { item } = &mut payload && item.role == ChatRole::User {
+                if let Some(rest) = r.sent_preamble.as_deref().and_then(|sent| item.text.strip_prefix(sent)) {
+                    item.text = rest.to_owned();
+                }
+                if let Some((ref att_turn, ref atts)) = r.pending_codex_attachments
+                    && (turn == Some(att_turn.as_str()) || item.turn_id.as_deref() == Some(att_turn.as_str()))
+                {
+                    let meta = attachment_metadata_json(atts, false);
+                    if let Some(obj) = item.metadata.as_object_mut() {
+                        obj.insert("attachments".into(), meta["attachments"].clone());
+                    } else {
+                        item.metadata = meta;
+                    }
+                }
             }
             match &payload {
                 Payload::TurnStarted { turn_id, .. } => {
@@ -1772,6 +1956,9 @@ impl HarnessManager {
                     r.turn_clock = Some((turn_id.clone(), Instant::now()));
                 }
                 Payload::TurnCompleted { turn_id, status, .. } => {
+                    if r.pending_codex_attachments.as_ref().is_some_and(|(t, _)| t == turn_id) {
+                        r.pending_codex_attachments = None;
+                    }
                     let thread = &r.state.snapshot.thread;
                     if let Some((_, started)) = r.turn_clock.take_if(|(run, _)| run == turn_id)
                         && status == "completed" && started.elapsed() >= LONG_TURN
@@ -1825,7 +2012,8 @@ impl HarnessManager {
         if let Some(event) = event {
             if ws_tx.is_some() || remote_ws_tx.is_some() {
                 let unshared = matches!(&event.payload, Payload::ThreadUpdated { thread } if !thread.remote_shared);
-                let needs_mask = matches!(&event.payload, Payload::ThreadUpdated { thread } if thread.api_credit_route.is_some());
+                let needs_mask = matches!(&event.payload, Payload::ThreadUpdated { thread } if thread.api_credit_route.is_some())
+                    || matches!(&event.payload, Payload::ItemUpserted { item } if item_has_attachment_paths(item));
                 let local_frame = (ws_tx.is_some() || (remote_ws_tx.is_some() && !needs_mask))
                     .then(|| serde_json::to_string(&WsEventFrame { op: "event", event: &event }).ok().map(Utf8Bytes::from))
                     .flatten();
@@ -1912,6 +2100,7 @@ impl HarnessManager {
             generation,
             last_started: None,
             codex_applied,
+            pending_codex_attachments: None,
             agy_stream: Default::default(),
             last_activity: Instant::now(),
             preamble: None,
@@ -2365,13 +2554,6 @@ impl HarnessManager {
             self.try_handle_inline_slash(id, &thread, prompt, true, false).await?;
         }
         let images = validate_attachments(attachments)?;
-        if !images.is_empty() && thread.provider == Provider::Antigravity {
-            let acp_ready = match self.pipe(id) {
-                Ok(p) => self.inner.antigravity.acp_supports_images(&p),
-                Err(_) => AntigravityManager::uses_acp(self.inner.workspace_home.as_deref(), self.native_id(id).as_deref()),
-            };
-            if !acp_ready { return Err("attachments_unsupported".into()); }
-        }
         let requested = settings.is_some();
         let mut next = settings.unwrap_or_else(|| thread.settings.clone());
         self.pin_remote_defaults(&mut next);
@@ -2398,6 +2580,7 @@ impl HarnessManager {
                 Ok(turn) => {
                     if let Some(t) = self.threads_mut().get_mut(id) {
                         t.codex_applied = Some(settings.clone());
+                        t.pending_codex_attachments = (!images.is_empty()).then(|| (turn.clone(), images.clone()));
                         if used_preamble { t.preamble = None; }
                     }
                     Ok(turn)
@@ -2430,14 +2613,24 @@ impl HarnessManager {
                 let (s, imgs) = (said.clone(), images.clone());
                 OutgoingTurn::Json(tokio::task::spawn_blocking(move || claude_user(&s, &imgs)).await.map_err(|_| "attachment_not_found")??)
             }
-            Provider::Antigravity if self.inner.antigravity.acp_supports_images(&pipe) => {
-                let (s, imgs) = (said.clone(), images.clone());
-                OutgoingTurn::AcpBlocks(tokio::task::spawn_blocking(move || acp_image_blocks(&s, &imgs)).await.map_err(|_| "attachment_not_found")??)
+            Provider::Antigravity if self.inner.antigravity.is_acp(&pipe) => {
+                let (supports_images, supports_audio) = self.inner.antigravity.acp_capabilities(&pipe);
+                if images.is_empty() {
+                    OutgoingTurn::AcpBlocks(acp_attachment_blocks(&said, &[], supports_images, supports_audio)?)
+                } else {
+                    let (s, imgs) = (said.clone(), images.clone());
+                    OutgoingTurn::AcpBlocks(
+                        tokio::task::spawn_blocking(move || acp_attachment_blocks(&s, &imgs, supports_images, supports_audio))
+                            .await
+                            .map_err(|_| "attachment_not_found")??,
+                    )
+                }
             }
-            Provider::Antigravity if images.is_empty() && self.inner.antigravity.is_acp(&pipe) => {
-                OutgoingTurn::AcpBlocks(acp_image_blocks(&said, &[])?)
+            Provider::Antigravity if !images.is_empty() => {
+                let notes: Vec<String> = images.iter().map(Attachment::text_note).collect();
+                let content = with_attachment_notes(&said, &notes);
+                OutgoingTurn::Json(json!({"event":"user","message":{"content":content}}))
             }
-            Provider::Antigravity if !images.is_empty() => return Err("attachments_unsupported".into()),
             _ => OutgoingTurn::Json(json!({"event":"user","message":{"content":said}})),
         };
         let turn = uid();
@@ -2446,7 +2639,7 @@ impl HarnessManager {
         user.role = ChatRole::User;
         user.text = prompt.into();
         if !images.is_empty() {
-            user.metadata = json!({"attachments": images.iter().map(|i| json!({"path":i.path,"mime":i.mime})).collect::<Vec<_>>()});
+            user.metadata = attachment_metadata_json(&images, false);
         }
         self.publish_event(id, Some(&turn), Payload::ItemUpserted { item: user });
         let sent = match msg {
@@ -3120,30 +3313,60 @@ impl HarnessManager {
     }
 }
 
-fn encoded_image(image: &Image) -> Result<String> {
+const CLAUDE_MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const CLAUDE_MAX_PDF_BYTES: u64 = 20 * 1024 * 1024;
+const ACP_MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+const ACP_MAX_AUDIO_BYTES: u64 = 15 * 1024 * 1024;
+
+fn encoded_attachment(att: &Attachment, max_bytes: u64) -> Result<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let bytes = std::fs::read(&image.path).map_err(|_| "attachment_not_found")?;
-    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
+    let bytes = std::fs::read(&att.path).map_err(|_| "attachment_not_found")?;
+    if bytes.len() as u64 > max_bytes { return Err("attachment_too_large".into()); }
     Ok(STANDARD.encode(bytes))
 }
 
-pub(super) fn acp_image_blocks(text: &str, images: &[Image]) -> Result<Vec<Value>> {
-    let mut content = Vec::with_capacity(images.len() + 1);
-    for img in images {
-        content.push(json!({"type":"image","data":encoded_image(img)?,"mimeType":img.mime}));
+pub(super) fn acp_attachment_blocks(
+    text: &str,
+    attachments: &[Attachment],
+    supports_images: bool,
+    supports_audio: bool,
+) -> Result<Vec<Value>> {
+    let mut content = Vec::with_capacity(attachments.len() + 1);
+    let mut notes = Vec::new();
+    for att in attachments {
+        if att.is_raster_image() && supports_images && att.size <= ACP_MAX_IMAGE_BYTES {
+            content.push(json!({"type":"image","data":encoded_attachment(att, ACP_MAX_IMAGE_BYTES)?,"mimeType":att.mime}));
+        } else if att.kind == AttachmentKind::Audio && supports_audio && att.size <= ACP_MAX_AUDIO_BYTES {
+            content.push(json!({"type":"audio","data":encoded_attachment(att, ACP_MAX_AUDIO_BYTES)?,"mimeType":att.mime}));
+        } else {
+            notes.push(att.text_note());
+        }
     }
-    if !text.is_empty() || images.is_empty() {
-        content.push(json!({"type":"text","text":text}));
+    let combined = with_attachment_notes(text, &notes);
+    if !combined.is_empty() || content.is_empty() {
+        content.push(json!({"type":"text","text":combined}));
     }
     Ok(content)
 }
 
-fn claude_user(text: &str, images: &[Image]) -> Result<Value> {
-    let mut content = Vec::with_capacity(images.len() + 1);
-    for img in images {
-        content.push(json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":encoded_image(img)?}}));
+#[cfg(test)]
+pub(super) fn acp_image_blocks(text: &str, images: &[Attachment]) -> Result<Vec<Value>> {
+    acp_attachment_blocks(text, images, true, false)
+}
+
+fn claude_user(text: &str, attachments: &[Attachment]) -> Result<Value> {
+    let mut content = Vec::with_capacity(attachments.len() + 1);
+    let mut notes = Vec::new();
+    for att in attachments {
+        if att.is_raster_image() && att.size <= CLAUDE_MAX_IMAGE_BYTES {
+            content.push(json!({"type":"image","source":{"type":"base64","media_type":att.mime,"data":encoded_attachment(att, CLAUDE_MAX_IMAGE_BYTES)?}}));
+        } else if att.mime == "application/pdf" && att.size <= CLAUDE_MAX_PDF_BYTES {
+            content.push(json!({"type":"document","source":{"type":"base64","media_type":"application/pdf","data":encoded_attachment(att, CLAUDE_MAX_PDF_BYTES)?}}));
+        } else {
+            notes.push(att.text_note());
+        }
     }
-    content.push(json!({"type":"text","text":text}));
+    content.push(json!({"type":"text","text":with_attachment_notes(text, &notes)}));
     Ok(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null}))
 }
 
@@ -3187,13 +3410,98 @@ mod tests {
     fn acp_prompt_orders_images_and_omits_empty_captions() {
         let path = std::env::temp_dir().join(uid());
         std::fs::write(&path, [0, 1, 255]).unwrap();
-        let images = [Image { path: path.to_str().unwrap().into(), mime: "image/png" }];
+        let images = [Attachment {
+            id: "a.png".into(),
+            path: path.to_str().unwrap().into(),
+            name: "a.png".into(),
+            mime: "image/png",
+            size: 3,
+            kind: AttachmentKind::Image,
+        }];
         let block = json!({"type":"image","data":"AAH/","mimeType":"image/png"});
         assert_eq!(acp_image_blocks("", &images).unwrap(), [block.clone()]);
         assert_eq!(acp_image_blocks("caption", &images).unwrap(), [block, json!({"type":"text","text":"caption"})]);
         assert_eq!(acp_image_blocks("", &[]).unwrap(), [json!({"type":"text","text":""})]);
+        // Fallback text note when agent doesn't advertise image capability
+        let fallback = acp_attachment_blocks("caption", &images, false, false).unwrap();
+        assert_eq!(fallback, [json!({"type":"text","text":format!("{}\ncaption", images[0].text_note())})]);
         std::fs::remove_file(path).unwrap();
         assert_eq!(acp_image_blocks("", &images).unwrap_err(), "attachment_not_found");
+    }
+
+    #[test]
+    fn validate_attachments_supports_all_kinds_and_remote_strips_paths() {
+        let dir = std::env::temp_dir().join(ATTACHMENT_DIR);
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let id_prefix = uid();
+        let files = [
+            (format!("{id_prefix}-photo.png"), "image/png", AttachmentKind::Image, b"\x89PNG\r\n\x1a\n".as_slice()),
+            (format!("{id_prefix}-memo.m4a"), "audio/mp4", AttachmentKind::Audio, b"\0\0\0\x18ftypM4A ".as_slice()),
+            (format!("{id_prefix}-clip.mp4"), "video/mp4", AttachmentKind::Video, b"\0\0\0\x18ftypmp42".as_slice()),
+            (format!("{id_prefix}-spec.pdf"), "application/pdf", AttachmentKind::Document, b"%PDF-1.7\n".as_slice()),
+            (format!("{id_prefix}-main.rs"), "text/plain", AttachmentKind::File, b"fn main() {}\n".as_slice()),
+        ];
+        let mut refs = Vec::new();
+        for (fname, _, _, bytes) in &files {
+            let p = dir.join(fname);
+            std::fs::write(&p, bytes).unwrap();
+            refs.push(AttachmentRef { path: p.to_string_lossy().into_owned(), mime: None });
+        }
+        let validated = validate_attachments(&refs).unwrap();
+        assert_eq!(validated.len(), files.len());
+        for (att, (fname, mime, kind, bytes)) in validated.iter().zip(&files) {
+            assert_eq!(&att.id, fname);
+            assert_eq!(att.mime, *mime);
+            assert_eq!(att.kind, *kind);
+            assert_eq!(att.size, bytes.len() as u64);
+            assert!(att.name.ends_with(fname.rsplit_once('.').unwrap().1));
+        }
+
+        let local_meta = attachment_metadata_json(&validated, false);
+        assert!(local_meta["attachments"][0].get("path").is_some());
+        let remote_meta = attachment_metadata_json(&validated, true);
+        assert!(remote_meta["attachments"][0].get("path").is_none());
+        assert_eq!(remote_meta["attachments"][0]["id"], validated[0].id);
+
+        // Sanitize remote snapshot strips path from existing items
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let tid = "att-remote-test".to_owned();
+        let mut s = HarnessManager::new_summary(
+            tid.clone(), None, Provider::Claude, "Att".into(), None,
+            ProviderSettings::default_for(Provider::Claude), None, true,
+        );
+        s.remote_shared = true;
+        m.insert(s, uid()).unwrap();
+        m.threads_mut().get_mut(&tid).unwrap().ready = true;
+        let mut remote_rx = m.remote_only().subscribe_thread(&tid).unwrap();
+        let mut u = item("u1".into(), None, ChatItemKind::Message, local_meta);
+        u.role = ChatRole::User;
+        m.publish_event(&tid, None, Payload::ItemUpserted { item: u });
+        assert!(m.get_snapshot(&tid).unwrap().items[0].metadata["attachments"][0].get("path").is_some());
+        assert!(m.remote_only().get_snapshot(&tid).unwrap().items[0].metadata["attachments"][0].get("path").is_none());
+        let ReplayResult::Events(replayed) = m.remote_only().replay_since(&tid, None, 0) else { panic!("expected replay") };
+        if let Payload::ItemUpserted { item } = &replayed[0].payload {
+            assert!(item.metadata["attachments"][0].get("path").is_none());
+            assert_eq!(item.metadata["attachments"][0]["id"], validated[0].id);
+        } else {
+            panic!("expected ItemUpserted");
+        }
+        let live_ev = remote_rx.try_recv().unwrap();
+        if let Payload::ItemUpserted { item } = &live_ev.payload {
+            assert!(item.metadata["attachments"][0].get("path").is_none());
+        } else {
+            panic!("expected ItemUpserted");
+        }
+
+        for (fname, _, _, _) in &files {
+            let _ = std::fs::remove_file(dir.join(fname));
+        }
     }
 
     #[tokio::test]

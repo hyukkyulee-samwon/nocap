@@ -274,10 +274,17 @@ pub(super) async fn mentioned_skills(p: &Pipe, cwd: Option<&str>, prompt: &str) 
     if !prompt.split('$').skip(1).any(|r| r.starts_with(char::is_alphanumeric)) { return Vec::new(); }
     call(p, "skills/list", skills_params(cwd)).await.map(|r| named_skills(prompt, &r)).unwrap_or_default()
 }
-pub(super) fn input(prompt: &str, images: &[Image], skills: &[(String, String)]) -> Value {
-    let mut out = Vec::with_capacity(images.len() + skills.len() + 1);
-    out.extend(images.iter().map(|i| json!({"type":"localImage","path":i.path})));
-    out.push(json!({"type":"text","text":prompt}));
+pub(super) fn input(prompt: &str, attachments: &[Attachment], skills: &[(String, String)]) -> Value {
+    let mut out = Vec::with_capacity(attachments.len() + skills.len() + 1);
+    let mut notes = Vec::new();
+    for a in attachments {
+        if a.is_raster_image() {
+            out.push(json!({"type":"localImage","path":a.path}));
+        } else {
+            notes.push(a.text_note());
+        }
+    }
+    out.push(json!({"type":"text","text":with_attachment_notes(prompt, &notes)}));
     out.extend(skills.iter().map(|(n, p)| json!({"type":"skill","name":n,"path":p})));
     Value::Array(out)
 }
@@ -941,9 +948,25 @@ done
     #[test]
     fn turn_input_carries_images_text_and_named_skills() {
         assert_eq!(input("hi", &[], &[]), json!([{"type":"text","text":"hi"}]));
-        let images = [Image { path: "/tmp/nocap-attachments/a.png".into(), mime: "image/png" }];
+        let images = [Attachment {
+            id: "a.png".into(),
+            path: "/tmp/nocap-attachments/a.png".into(),
+            name: "a.png".into(),
+            mime: "image/png",
+            size: 10,
+            kind: AttachmentKind::Image,
+        }];
         let skills = [("deploy".to_string(), "/s/deploy/SKILL.md".to_string())];
         assert_eq!(input("ship $deploy", &images, &skills), json!([{"type":"localImage","path":"/tmp/nocap-attachments/a.png"},{"type":"text","text":"ship $deploy"},{"type":"skill","name":"deploy","path":"/s/deploy/SKILL.md"}]));
+        let audio = [Attachment {
+            id: "m.m4a".into(),
+            path: "/tmp/nocap-attachments/m.m4a".into(),
+            name: "m.m4a".into(),
+            mime: "audio/mp4",
+            size: 42,
+            kind: AttachmentKind::Audio,
+        }];
+        assert_eq!(input("transcribe", &audio, &[]), json!([{"type":"text","text":format!("{}\ntranscribe", audio[0].text_note())}]));
         let listed = json!({"data":[
             {"cwd":"/w","skills":[{"name":"deploy","path":"/s/deploy/SKILL.md","enabled":true},{"name":"deploy-prod","path":"/s/deploy-prod/SKILL.md"},{"name":"plugin:lint","path":"/p/lint/SKILL.md"},{"name":"off","path":"/s/off/SKILL.md","enabled":false},{"name":"no-path"}]},
             {"cwd":"/other","skills":[{"name":"deploy","path":"/other/deploy/SKILL.md"}]}]});

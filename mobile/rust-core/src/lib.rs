@@ -9,9 +9,10 @@ pub use bots::{
     respond_remote_needs_you, toggle_remote_bot, trigger_remote_bot_run,
 };
 pub use client::{
-    MobileCoreEngine, NormalizedEndpoints, activate_remote_account, fetch_remote_quotas,
-    fetch_session_transcript, pair_device, refresh_remote_quotas, search_remote_sessions,
-    start_remote_5h, toggle_remote_notifications, validate_endpoint_url,
+    MobileCoreEngine, NormalizedEndpoints, activate_remote_account, download_remote_attachment,
+    fetch_remote_quotas, fetch_session_transcript, pair_device, refresh_remote_quotas,
+    search_remote_sessions, start_remote_5h, toggle_remote_notifications, upload_remote_attachment,
+    validate_endpoint_url,
 };
 pub use state::{
     ConnectionStatus, MobileStateStore, MobileUiState, RecentWorkspace, RemoteBootstrap,

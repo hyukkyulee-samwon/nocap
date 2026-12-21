@@ -735,9 +735,11 @@ impl RemoteBridge for AppRemoteBridge {
     ) -> Bf<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let root = desktop_harness::attachments_dir();
-            let refs: Vec<AttachmentRef> = ids.into_iter().map(|id| AttachmentRef {
-                path: root.join(id).to_string_lossy().into_owned(), mime: None,
-            }).collect();
+            let mut refs = Vec::with_capacity(ids.len());
+            for id in ids {
+                if !desktop_harness::valid_attachment_id(&id) { return Err("attachment_not_allowed".into()); }
+                refs.push(AttachmentRef { path: root.join(id).to_string_lossy().into_owned(), mime: None });
+            }
             Ok(Some(self.acting_for(&dev).send_turn_with_attachments(&tid, &prompt, s, &refs, &cmd).await?.turn_id))
         })
     }
@@ -745,6 +747,20 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || desktop_harness::store_remote_upload(upload))
                 .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))
+        })
+    }
+    fn upload_attachment_raw(&self, _dev: AuthenticatedDevice, upload: remote::router::RawAttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || desktop_harness::store_remote_upload_raw(upload))
+                .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))
+        })
+    }
+    fn get_attachment(&self, _dev: AuthenticatedDevice, id: String, headers: HeaderMap) -> Bf<'_, Response> {
+        Box::pin(async move {
+            let dir = desktop_harness::attachments_dir();
+            tokio::task::spawn_blocking(move || desktop_harness::serve_attachment_file(&dir, &id, &headers))
+                .await
+                .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed"))
         })
     }
     fn steer_turn(&self, dev: AuthenticatedDevice, tid: String, exp: String, prompt: String, cmd: String) -> Bf<'_, Result<(), String>> {
@@ -1207,37 +1223,346 @@ pub async fn post_harness_thread_recovery_dismiss(State(state): App, Path(id): P
 pub mod desktop_harness {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use std::{fs, io::{self, Write}};
+    use std::{fs, io::{self, Read, Seek, SeekFrom, Write}};
 
-    const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-    const MAX_ENCODED_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-    pub const REQUEST_LIMIT: usize = MAX_ENCODED_BYTES + 4096;
+    pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+    const MAX_ENCODED_BYTES: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+    pub const REQUEST_LIMIT: usize = MAX_ENCODED_BYTES + 16_384;
     const ATTACHMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
     const SWEEP_INTERVAL_SECS: u64 = 15 * 60;
+    const ATTACHMENT_CSP: &str = "default-src 'none'; media-src 'self'; img-src 'self'; sandbox";
 
-    pub(super) fn attachments_dir() -> PathBuf { std::env::temp_dir().join("nocap-attachments") }
+    pub(crate) fn attachments_dir() -> PathBuf { std::env::temp_dir().join("nocap-attachments") }
 
-    fn mime_ext(mime: &str) -> Option<(&'static str, &'static str)> {
-        let base = mime.split(';').next().unwrap_or("").trim();
-        Some(match base.to_ascii_lowercase().as_str() {
-            "image/png" => ("image/png", "png"),
-            "image/jpeg" => ("image/jpeg", "jpg"),
-            "image/webp" => ("image/webp", "webp"),
-            "image/gif" => ("image/gif", "gif"),
-            "application/pdf" => ("application/pdf", "pdf"),
-            "text/plain" => ("text/plain", "txt"),
+    /// Upload ids are bare file names inside the private attachment directory; anything path-like is refused.
+    pub(crate) fn valid_attachment_id(id: &str) -> bool {
+        (1..=180).contains(&id.len())
+            && !id.starts_with('.')
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }
+
+    /// Pure-Rust percent-decoding for `X-Attachment-Name` UTF-8 headers.
+    pub(crate) fn percent_decode_utf8(input: &str) -> String {
+        fn hex_val(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    fn ext_of(name: &str) -> Option<String> {
+        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+        let (_, ext) = base.rsplit_once('.')?;
+        let lower = ext.trim().to_ascii_lowercase();
+        (!lower.is_empty()).then_some(lower)
+    }
+
+    pub(crate) fn mime_and_kind_for_ext(ext: &str) -> Option<(&'static str, &'static str)> {
+        Some(match ext.to_ascii_lowercase().as_str() {
+            // Images
+            "png" => ("image/png", "image"),
+            "jpg" | "jpeg" => ("image/jpeg", "image"),
+            "webp" => ("image/webp", "image"),
+            "gif" => ("image/gif", "image"),
+            "heic" => ("image/heic", "image"),
+            "heif" => ("image/heif", "image"),
+            "avif" => ("image/avif", "image"),
+            "bmp" => ("image/bmp", "image"),
+            "tif" | "tiff" => ("image/tiff", "image"),
+            // Audio
+            "m4a" => ("audio/mp4", "audio"),
+            "mp3" => ("audio/mpeg", "audio"),
+            "wav" => ("audio/wav", "audio"),
+            "ogg" | "oga" => ("audio/ogg", "audio"),
+            "opus" => ("audio/opus", "audio"),
+            "weba" => ("audio/webm", "audio"),
+            "aac" => ("audio/aac", "audio"),
+            "flac" => ("audio/flac", "audio"),
+            "amr" => ("audio/amr", "audio"),
+            // Video
+            "mp4" | "m4v" => ("video/mp4", "video"),
+            "mov" => ("video/quicktime", "video"),
+            "webm" => ("video/webm", "video"),
+            "mkv" => ("video/x-matroska", "video"),
+            "3gp" => ("video/3gpp", "video"),
+            "avi" => ("video/x-msvideo", "video"),
+            // Documents
+            "pdf" => ("application/pdf", "document"),
+            "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document"),
+            "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "document"),
+            "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "document"),
+            "doc" => ("application/msword", "document"),
+            "xls" => ("application/vnd.ms-excel", "document"),
+            "ppt" => ("application/vnd.ms-powerpoint", "document"),
+            // Text / Code
+            "txt" | "log" => ("text/plain", "file"),
+            "md" => ("text/markdown", "file"),
+            "csv" => ("text/csv", "file"),
+            "tsv" => ("text/tab-separated-values", "file"),
+            "json" => ("application/json", "file"),
+            "xml" => ("application/xml", "file"),
+            "yaml" | "yml" => ("application/yaml", "file"),
+            "py" => ("text/x-python", "file"),
+            "js" | "jsx" => ("text/javascript", "file"),
+            "ts" | "tsx" => ("application/typescript", "file"),
+            "css" => ("text/css", "file"),
+            "html" | "htm" => ("text/html", "file"),
+            "sql" => ("application/sql", "file"),
+            "sh" => ("application/x-sh", "file"),
+            "rs" | "swift" | "kt" | "java" | "go" | "c" | "cpp" | "h" | "toml" | "ini" => ("text/plain", "file"),
+            // Archives
+            "zip" => ("application/zip", "file"),
+            "gz" => ("application/gzip", "file"),
+            "tar" => ("application/x-tar", "file"),
+            "7z" => ("application/x-7z-compressed", "file"),
+            _ => return None,
+        })
+    }
+
+    fn source_ext_spec(ext: &str) -> Option<(&'static str, &'static str, &'static str)> {
+        Some(match ext {
+            "rs" => ("text/plain", "rs", "file"),
+            "swift" => ("text/plain", "swift", "file"),
+            "kt" => ("text/plain", "kt", "file"),
+            "java" => ("text/plain", "java", "file"),
+            "go" => ("text/plain", "go", "file"),
+            "c" => ("text/plain", "c", "file"),
+            "cpp" => ("text/plain", "cpp", "file"),
+            "h" => ("text/plain", "h", "file"),
+            "tsx" => ("text/plain", "tsx", "file"),
+            "jsx" => ("text/plain", "jsx", "file"),
+            "toml" => ("text/plain", "toml", "file"),
+            "ini" => ("text/plain", "ini", "file"),
+            "log" => ("text/plain", "log", "file"),
+            "yml" => ("application/yaml", "yml", "file"),
+            "md" => ("text/markdown", "md", "file"),
+            "csv" => ("text/csv", "csv", "file"),
+            "tsv" => ("text/tab-separated-values", "tsv", "file"),
+            "json" => ("application/json", "json", "file"),
+            "xml" => ("application/xml", "xml", "file"),
+            "yaml" => ("application/yaml", "yaml", "file"),
+            "py" => ("text/x-python", "py", "file"),
+            "js" => ("text/javascript", "js", "file"),
+            "ts" => ("application/typescript", "ts", "file"),
+            "css" => ("text/css", "css", "file"),
+            "sql" => ("application/sql", "sql", "file"),
+            "sh" => ("application/x-sh", "sh", "file"),
+            "html" => ("text/html", "html", "file"),
+            "htm" => ("text/html", "htm", "file"),
+            "txt" => ("text/plain", "txt", "file"),
+            _ => return None,
+        })
+    }
+
+    fn spec_from_ext(ext: &str) -> Option<(&'static str, &'static str, &'static str)> {
+        if let Some(s) = source_ext_spec(ext) {
+            return Some(s);
+        }
+        Some(match ext {
+            "png" => ("image/png", "png", "image"),
+            "jpg" | "jpeg" => ("image/jpeg", "jpg", "image"),
+            "webp" => ("image/webp", "webp", "image"),
+            "gif" => ("image/gif", "gif", "image"),
+            "heic" => ("image/heic", "heic", "image"),
+            "heif" => ("image/heif", "heif", "image"),
+            "avif" => ("image/avif", "avif", "image"),
+            "bmp" => ("image/bmp", "bmp", "image"),
+            "tif" | "tiff" => ("image/tiff", "tiff", "image"),
+            "m4a" => ("audio/mp4", "m4a", "audio"),
+            "mp3" => ("audio/mpeg", "mp3", "audio"),
+            "wav" => ("audio/wav", "wav", "audio"),
+            "ogg" | "oga" => ("audio/ogg", "ogg", "audio"),
+            "opus" => ("audio/opus", "opus", "audio"),
+            "weba" => ("audio/webm", "weba", "audio"),
+            "aac" => ("audio/aac", "aac", "audio"),
+            "flac" => ("audio/flac", "flac", "audio"),
+            "amr" => ("audio/amr", "amr", "audio"),
+            "mp4" | "m4v" => ("video/mp4", "mp4", "video"),
+            "mov" => ("video/quicktime", "mov", "video"),
+            "webm" => ("video/webm", "webm", "video"),
+            "mkv" => ("video/x-matroska", "mkv", "video"),
+            "3gp" => ("video/3gpp", "3gp", "video"),
+            "avi" => ("video/x-msvideo", "avi", "video"),
+            "pdf" => ("application/pdf", "pdf", "document"),
+            "docx" => ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx", "document"),
+            "xlsx" => ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", "document"),
+            "pptx" => ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx", "document"),
+            "doc" => ("application/msword", "doc", "document"),
+            "xls" => ("application/vnd.ms-excel", "xls", "document"),
+            "ppt" => ("application/vnd.ms-powerpoint", "ppt", "document"),
+            "zip" => ("application/zip", "zip", "file"),
+            "gz" => ("application/gzip", "gz", "file"),
+            "tar" => ("application/x-tar", "tar", "file"),
+            "7z" => ("application/x-7z-compressed", "7z", "file"),
+            _ => return None,
+        })
+    }
+
+    fn infer_from_magic(bytes: &[u8]) -> Option<(&'static str, &'static str, &'static str)> {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(("image/png", "png", "image")); }
+        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some(("image/jpeg", "jpg", "image")); }
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" { return Some(("image/webp", "webp", "image")); }
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some(("image/gif", "gif", "image")); }
+        if bytes.starts_with(b"BM") { return Some(("image/bmp", "bmp", "image")); }
+        if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") { return Some(("image/tiff", "tiff", "image")); }
+        if bytes.starts_with(b"%PDF-") { return Some(("application/pdf", "pdf", "document")); }
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" { return Some(("audio/wav", "wav", "audio")); }
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"AVI " { return Some(("video/x-msvideo", "avi", "video")); }
+        if bytes.starts_with(b"OggS") { return Some(("audio/ogg", "ogg", "audio")); }
+        if bytes.starts_with(b"fLaC") { return Some(("audio/flac", "flac", "audio")); }
+        if bytes.starts_with(b"#!AMR") { return Some(("audio/amr", "amr", "audio")); }
+        if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) { return Some(("video/webm", "webm", "video")); }
+        if bytes.starts_with(&[0x1F, 0x8B]) { return Some(("application/gzip", "gz", "file")); }
+        if bytes.starts_with(b"7z\xBC\xAF\x27\x1C") { return Some(("application/x-7z-compressed", "7z", "file")); }
+        if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") { return Some(("application/zip", "zip", "file")); }
+        if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" { return Some(("video/mp4", "mp4", "video")); }
+        if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() { return Some(("text/plain", "txt", "file")); }
+        None
+    }
+
+    fn resolve_mime_and_ext(mime: &str, name: &str, bytes: &[u8]) -> Option<(&'static str, &'static str, &'static str)> {
+        let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base == "image/svg+xml" {
+            return None;
+        }
+        let ext = ext_of(name);
+        if matches!(base.as_str(), "" | "application/octet-stream") {
+            if let Some(ref e) = ext && let Some(spec) = spec_from_ext(e) {
+                return Some(spec);
+            }
+            return infer_from_magic(bytes);
+        }
+        if base == "text/plain" {
+            if let Some(ref e) = ext && let Some(spec) = source_ext_spec(e) {
+                return Some(spec);
+            }
+            return Some(("text/plain", "txt", "file"));
+        }
+        Some(match base.as_str() {
+            // Images
+            "image/png" => ("image/png", "png", "image"),
+            "image/jpeg" | "image/jpg" => ("image/jpeg", "jpg", "image"),
+            "image/webp" => ("image/webp", "webp", "image"),
+            "image/gif" => ("image/gif", "gif", "image"),
+            "image/heic" => ("image/heic", "heic", "image"),
+            "image/heif" => ("image/heif", "heif", "image"),
+            "image/avif" => ("image/avif", "avif", "image"),
+            "image/bmp" => ("image/bmp", "bmp", "image"),
+            "image/tiff" => ("image/tiff", "tiff", "image"),
+            // Audio
+            "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ("audio/mp4", "m4a", "audio"),
+            "audio/mpeg" | "audio/mp3" => ("audio/mpeg", "mp3", "audio"),
+            "audio/wav" | "audio/x-wav" | "audio/wave" => ("audio/wav", "wav", "audio"),
+            "audio/ogg" => ("audio/ogg", "ogg", "audio"),
+            "audio/opus" => ("audio/opus", "opus", "audio"),
+            "audio/webm" => ("audio/webm", "weba", "audio"),
+            "audio/aac" => ("audio/aac", "aac", "audio"),
+            "audio/flac" => ("audio/flac", "flac", "audio"),
+            "audio/3gpp" => ("audio/3gpp", "3gp", "audio"),
+            "audio/amr" => ("audio/amr", "amr", "audio"),
+            // Video
+            "video/mp4" => ("video/mp4", "mp4", "video"),
+            "video/quicktime" => ("video/quicktime", "mov", "video"),
+            "video/webm" => ("video/webm", "webm", "video"),
+            "video/x-matroska" | "video/matroska" => ("video/x-matroska", "mkv", "video"),
+            "video/3gpp" => ("video/3gpp", "3gp", "video"),
+            "video/x-msvideo" | "video/avi" => ("video/x-msvideo", "avi", "video"),
+            // Documents
+            "application/pdf" => ("application/pdf", "pdf", "document"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx", "document",
+            ),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", "document",
+            ),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" => (
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx", "document",
+            ),
+            "application/msword" => ("application/msword", "doc", "document"),
+            "application/vnd.ms-excel" => ("application/vnd.ms-excel", "xls", "document"),
+            "application/vnd.ms-powerpoint" => ("application/vnd.ms-powerpoint", "ppt", "document"),
+            // Text / Code
+            "text/markdown" => ("text/markdown", "md", "file"),
+            "text/csv" => ("text/csv", "csv", "file"),
+            "text/tab-separated-values" => ("text/tab-separated-values", "tsv", "file"),
+            "application/json" => ("application/json", "json", "file"),
+            "application/xml" | "text/xml" => ("application/xml", "xml", "file"),
+            "application/yaml" | "text/yaml" => ("application/yaml", "yaml", "file"),
+            "text/x-python" => ("text/x-python", "py", "file"),
+            "text/javascript" | "application/javascript" => ("text/javascript", "js", "file"),
+            "application/typescript" => ("application/typescript", "ts", "file"),
+            "text/css" => ("text/css", "css", "file"),
+            "text/html" => ("text/html", "html", "file"),
+            "application/sql" => ("application/sql", "sql", "file"),
+            "application/x-sh" => ("application/x-sh", "sh", "file"),
+            // Archives
+            "application/zip" => ("application/zip", "zip", "file"),
+            "application/gzip" | "application/x-gzip" => ("application/gzip", "gz", "file"),
+            "application/x-tar" => ("application/x-tar", "tar", "file"),
+            "application/x-7z-compressed" => ("application/x-7z-compressed", "7z", "file"),
             _ => return None,
         })
     }
 
     fn matches_magic_bytes(canonical_mime: &str, bytes: &[u8]) -> bool {
         match canonical_mime {
+            // Images
             "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
             "image/webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
             "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            "image/bmp" => bytes.starts_with(b"BM"),
+            "image/tiff" => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+            "image/heic" | "image/heif" | "image/avif" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+            // Audio / Video
+            "audio/mp4" | "video/mp4" | "audio/3gpp" | "video/3gpp" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+            "video/quicktime" => bytes.len() >= 8 && matches!(&bytes[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free"),
+            "audio/wav" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+            "video/x-msvideo" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"AVI ",
+            "audio/ogg" | "audio/opus" => bytes.starts_with(b"OggS"),
+            "audio/flac" => bytes.starts_with(b"fLaC"),
+            "audio/webm" | "video/webm" | "video/x-matroska" => bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+            "audio/mpeg" => bytes.starts_with(b"ID3") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0),
+            "audio/aac" => bytes.starts_with(b"ID3") || (bytes.len() >= 12 && &bytes[4..8] == b"ftyp") || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF0) == 0xF0),
+            "audio/amr" => bytes.starts_with(b"#!AMR"),
+            // Documents
             "application/pdf" => bytes.starts_with(b"%PDF-"),
-            "text/plain" => !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/zip" => bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06"),
+            "application/msword"
+            | "application/vnd.ms-excel"
+            | "application/vnd.ms-powerpoint" => bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]),
+            // Archives
+            "application/gzip" => bytes.starts_with(&[0x1F, 0x8B]),
+            "application/x-7z-compressed" => bytes.starts_with(b"7z\xBC\xAF\x27\x1C"),
+            "application/x-tar" => (bytes.len() >= 262 && &bytes[257..262] == b"ustar") || !bytes.is_empty(),
+            // Text / Code
+            m if m.starts_with("text/")
+                || matches!(m, "application/json" | "application/xml" | "application/yaml" | "application/typescript" | "application/sql" | "application/x-sh") =>
+            {
+                !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+            }
             _ => false,
         }
     }
@@ -1293,26 +1618,40 @@ pub mod desktop_harness {
     #[derive(Deserialize)]
     pub struct Upload { name: String, mime: String, data_base64: String }
 
-    fn filename(name: &str, ext: &str) -> String {
+    fn filename(name: &str, ext: &str, kind: &str) -> String {
         let base = name.rsplit(['/', '\\']).next().unwrap_or("");
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
         let safe: String = stem.chars().take(100)
             .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         let stem = safe.trim_matches(['.', '_', '-']);
-        format!("{}.{ext}", if stem.is_empty() { "image" } else { stem })
+        let fallback = if kind == "image" { "image" } else { "file" };
+        format!("{}.{ext}", if stem.is_empty() { fallback } else { stem })
     }
 
-    fn save_private(dir: &FsPath, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    fn save_private(dir: &FsPath, name: &str, bytes: &[u8]) -> io::Result<(PathBuf, String)> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        unsafe extern "C" { fn geteuid() -> u32; }
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        let directory = dir.symlink_metadata()?;
+        let mut directory = dir.symlink_metadata()?;
+        if !directory.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe attachment directory"));
+        }
+        if directory.mode() & 0o077 != 0 {
+            let euid = unsafe { geteuid() };
+            if directory.uid() != euid {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "foreign attachment directory"));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            directory = dir.symlink_metadata()?;
+        }
         if !directory.is_dir() || directory.mode() & 0o077 != 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "unsafe attachment directory"));
         }
-        let path = dir.join(format!("{}-{name}", Uuid::new_v4()));
+        let id = format!("{}-{name}", Uuid::new_v4());
+        let path = dir.join(&id);
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
         let write = (|| {
             if file.metadata()?.uid() != directory.uid() {
@@ -1321,37 +1660,263 @@ pub mod desktop_harness {
             file.write_all(bytes)
         })();
         if let Err(e) = write { let _ = fs::remove_file(&path); return Err(e); }
-        Ok(path)
+        Ok((path, id))
+    }
+
+    fn store_upload_bytes(dir: &FsPath, name: &str, mime: &str, bytes: &[u8]) -> Result<AttachmentUploadResponse, (StatusCode, &'static str)> {
+        let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large");
+        if bytes.len() > MAX_ATTACHMENT_BYTES { return Err(too_large); }
+        if bytes.is_empty() { return Err((StatusCode::BAD_REQUEST, "empty_attachment")); }
+        let (canonical_mime, ext, kind) = resolve_mime_and_ext(mime, name, bytes)
+            .ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"))?;
+        if !matches_magic_bytes(canonical_mime, bytes) {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"));
+        }
+        let safe_name = filename(name, ext, kind);
+        let (path, id) = save_private(dir, &safe_name, bytes)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"))?;
+        Ok(AttachmentUploadResponse {
+            path: path.to_string_lossy().into_owned(),
+            name: safe_name,
+            size: bytes.len() as u64,
+            id: Some(id),
+            mime: Some(canonical_mime.to_owned()),
+            kind: Some(kind.to_owned()),
+        })
     }
 
     fn store_upload(dir: &FsPath, upload: Upload) -> Result<AttachmentUploadResponse, (StatusCode, &'static str)> {
-        let (canonical_mime, ext) = mime_ext(&upload.mime).ok_or((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"))?;
         let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large");
+        // Reject explicitly unsupported types like image/svg+xml before base64 decoding.
+        let base_mime = upload.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if base_mime == "image/svg+xml" {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"));
+        }
         if upload.data_base64.len() > MAX_ENCODED_BYTES { return Err(too_large); }
         let bytes = STANDARD.decode(upload.data_base64).map_err(|_| (StatusCode::BAD_REQUEST, "invalid_base64"))?;
-        if bytes.len() > MAX_IMAGE_BYTES { return Err(too_large); }
-        if bytes.is_empty() { return Err((StatusCode::BAD_REQUEST, "empty_attachment")); }
-        if !matches_magic_bytes(canonical_mime, &bytes) {
-            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"));
-        }
-        let name = filename(&upload.name, ext);
-        let path = save_private(dir, &name, &bytes).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"))?;
-        Ok(AttachmentUploadResponse { path: path.to_string_lossy().into_owned(), name, size: bytes.len() as u64 })
+        store_upload_bytes(dir, &upload.name, &upload.mime, &bytes)
     }
 
     pub(super) fn store_remote_upload(upload: remote::router::AttachmentUpload) -> Result<AttachmentUploadResponse, String> {
         let dir = attachments_dir();
         maybe_sweep_attachments(&dir);
-        store_upload(&dir, Upload { name: upload.name, mime: upload.mime, data_base64: upload.data_base64 }).map_err(|(_, code)| code.to_owned())
+        store_upload(&dir, Upload { name: upload.name, mime: upload.mime, data_base64: upload.data_base64 })
+            .map_err(|(_, code)| code.to_owned())
     }
 
-    pub async fn attachments(Json(upload): Json<Upload>) -> Response {
+    pub(super) fn store_remote_upload_raw(upload: remote::router::RawAttachmentUpload) -> Result<AttachmentUploadResponse, String> {
         let dir = attachments_dir();
-        match tokio::task::spawn_blocking(move || { maybe_sweep_attachments(&dir); store_upload(&dir, upload) }).await {
-            Ok(Ok(file)) => Json(file).into_response(),
-            Ok(Err((status, code))) => err_json(status, code),
-            Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
+        maybe_sweep_attachments(&dir);
+        store_upload_bytes(&dir, &upload.name, &upload.mime, &upload.bytes)
+            .map_err(|(_, code)| code.to_owned())
+    }
+
+    fn is_json_content_type(headers: &HeaderMap) -> bool {
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
+            .unwrap_or(false)
+    }
+
+    pub async fn attachments(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+        let dir = attachments_dir();
+        if is_json_content_type(&headers) {
+            let Ok(upload) = serde_json::from_slice::<Upload>(&body) else {
+                return err_json(StatusCode::BAD_REQUEST, "invalid request body");
+            };
+            match tokio::task::spawn_blocking(move || { maybe_sweep_attachments(&dir); store_upload(&dir, upload) }).await {
+                Ok(Ok(file)) => Json(file).into_response(),
+                Ok(Err((status, code))) => err_json(status, code),
+                Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
+            }
+        } else {
+            let name = headers
+                .get("x-attachment-name")
+                .and_then(|v| v.to_str().ok())
+                .map(percent_decode_utf8)
+                .unwrap_or_default();
+            let mime = headers
+                .get("x-attachment-mime")
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()))
+                .unwrap_or("")
+                .to_owned();
+            match tokio::task::spawn_blocking(move || { maybe_sweep_attachments(&dir); store_upload_bytes(&dir, &name, &mime, &body) }).await {
+                Ok(Ok(file)) => Json(file).into_response(),
+                Ok(Err((status, code))) => err_json(status, code),
+                Err(_) => err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"),
+            }
         }
+    }
+
+    fn strip_uuid_prefix(id: &str) -> &str {
+        let bytes = id.as_bytes();
+        if bytes.len() > 37 && bytes[36] == b'-' && Uuid::parse_str(&id[..36]).is_ok() {
+            &id[37..]
+        } else {
+            id
+        }
+    }
+
+    fn sanitize_disposition_name(name: &str) -> String {
+        let clean: String = name
+            .chars()
+            .filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | ';'))
+            .take(120)
+            .collect();
+        if clean.is_empty() { "file".into() } else { clean }
+    }
+
+    fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+        let spec = raw.trim().strip_prefix("bytes=")?;
+        if spec.contains(',') || total == 0 {
+            return None;
+        }
+        let (start_s, end_s) = spec.split_once('-')?;
+        let (start_s, end_s) = (start_s.trim(), end_s.trim());
+        if start_s.is_empty() {
+            let suffix: u64 = end_s.parse().ok()?;
+            if suffix == 0 { return None; }
+            let start = total.saturating_sub(suffix);
+            Some((start, total - 1))
+        } else {
+            let start: u64 = start_s.parse().ok()?;
+            if start >= total { return None; }
+            let end = if end_s.is_empty() {
+                total - 1
+            } else {
+                let e: u64 = end_s.parse().ok()?;
+                if e < start { return None; }
+                e.min(total - 1)
+            };
+            Some((start, end))
+        }
+    }
+
+    fn apply_security_headers(headers: &mut HeaderMap) {
+        headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+        headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store"));
+        headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(ATTACHMENT_CSP));
+    }
+
+    pub(crate) fn serve_attachment_file(dir: &FsPath, id: &str, req_headers: &HeaderMap) -> Response {
+        use std::os::unix::fs::MetadataExt;
+        if !valid_attachment_id(id) {
+            return err_json(StatusCode::BAD_REQUEST, "attachment_not_allowed");
+        }
+        let Ok(dir_meta) = dir.symlink_metadata() else {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        };
+        if !dir_meta.is_dir() || dir_meta.mode() & 0o077 != 0 {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        }
+        let Ok(dir_canon) = dir.canonicalize() else {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        };
+        let target = dir.join(id);
+        let Ok(meta) = target.symlink_metadata() else {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        };
+        if !meta.is_file() || meta.uid() != dir_meta.uid() {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        }
+        let Ok(canon) = target.canonicalize() else {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        };
+        if canon == dir_canon || !canon.starts_with(&dir_canon) {
+            return err_json(StatusCode::BAD_REQUEST, "attachment_not_allowed");
+        }
+        let Ok(mut file) = fs::File::open(&canon) else {
+            return err_json(StatusCode::NOT_FOUND, "attachment_not_found");
+        };
+        let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if total > MAX_ATTACHMENT_BYTES as u64 {
+            return err_json(StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large");
+        }
+
+        let ext = ext_of(id).unwrap_or_default();
+        let (detected_mime, _kind) = mime_and_kind_for_ext(&ext).unwrap_or(("application/octet-stream", "file"));
+        let force_download = matches!(
+            detected_mime,
+            "text/html" | "application/xhtml+xml" | "image/svg+xml" | "text/javascript" | "application/javascript"
+        ) || matches!(ext.as_str(), "html" | "htm" | "svg" | "js" | "xml");
+
+        let is_inline_safe = !force_download
+            && (matches!(
+                detected_mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "image/bmp" | "image/avif"
+                | "application/pdf" | "text/plain"
+            ) || detected_mime.starts_with("audio/") || detected_mime.starts_with("video/"));
+
+        let content_type = if force_download { "application/octet-stream" } else { detected_mime };
+        let disp_name = sanitize_disposition_name(strip_uuid_prefix(id));
+        let disposition = if is_inline_safe {
+            format!("inline; filename=\"{disp_name}\"")
+        } else {
+            format!("attachment; filename=\"{disp_name}\"")
+        };
+
+        let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let (status, start, end) = if let Some(raw_range) = range_hdr {
+            match parse_byte_range(raw_range, total) {
+                Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+                None => {
+                    let mut resp = Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    let h = resp.headers_mut();
+                    h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+                    if let Ok(v) = header::HeaderValue::from_str(&format!("bytes */{total}")) {
+                        h.insert(header::CONTENT_RANGE, v);
+                    }
+                    apply_security_headers(h);
+                    return resp;
+                }
+            }
+        } else {
+            (StatusCode::OK, 0, total.saturating_sub(1))
+        };
+
+        let to_read = if total == 0 { 0 } else { (end - start + 1) as usize };
+        let mut buf = vec![0u8; to_read];
+        if to_read > 0 {
+            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed");
+            }
+        }
+
+        let mut resp = Response::builder()
+            .status(status)
+            .body(axum::body::Body::from(buf))
+            .unwrap();
+        let h = resp.headers_mut();
+        h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+        if let Ok(v) = header::HeaderValue::from_str(content_type) {
+            h.insert(header::CONTENT_TYPE, v);
+        }
+        if let Ok(v) = header::HeaderValue::from_str(&disposition) {
+            h.insert(header::CONTENT_DISPOSITION, v);
+        }
+        if let Ok(v) = header::HeaderValue::from_str(&to_read.to_string()) {
+            h.insert(header::CONTENT_LENGTH, v);
+        }
+        if status == StatusCode::PARTIAL_CONTENT
+            && let Ok(v) = header::HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
+        {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+        apply_security_headers(h);
+        resp
+    }
+
+    pub async fn get_attachment(Path(id): Path<String>, headers: HeaderMap) -> Response {
+        let dir = attachments_dir();
+        tokio::task::spawn_blocking(move || serve_attachment_file(&dir, &id, &headers))
+            .await
+            .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed"))
     }
 
     #[cfg(test)]
@@ -1369,6 +1934,11 @@ pub mod desktop_harness {
         const GIF_BYTES: &[u8] = b"GIF89afixture";
         const PDF_BYTES: &[u8] = b"%PDF-1.7\nfixture";
         const TXT_BYTES: &[u8] = b"hello utf-8 \xF0\x9F\x94\xA5";
+        const MP4_BYTES: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0fixture";
+        const MP3_BYTES: &[u8] = b"ID3\x03\0\0\0\0\0\0fixture";
+        const WAV_BYTES: &[u8] = b"RIFF\x24\0\0\0WAVEfmt fixture";
+        const ZIP_BYTES: &[u8] = b"PK\x03\x04fixture";
+        const HTML_BYTES: &[u8] = b"<!doctype html><script>alert(1)</script>";
 
         #[test]
         fn images_have_unique_private_paths_and_mime_extensions() {
@@ -1381,6 +1951,7 @@ pub mod desktop_harness {
                 let (first, second) = (write(), write());
                 assert_ne!(first.path, second.path);
                 assert_eq!((first.name, first.size), (format!("my_screen.{ext}"), raw.len() as u64));
+                assert!(first.id.as_deref().is_some_and(valid_attachment_id));
                 let path = FsPath::new(&first.path);
                 assert_eq!((path.parent(), fs::metadata(path).unwrap().mode() & 0o777, fs::read(path).unwrap()),
                     (Some(dir.as_path()), 0o600, raw.to_vec()));
@@ -1393,6 +1964,76 @@ pub mod desktop_harness {
         }
 
         #[test]
+        fn raw_binary_upload_supports_universal_media_code_and_archives() {
+            let dir = std::env::temp_dir().join(format!("nocap-upload-raw-{}", Uuid::new_v4()));
+            let cases = [
+                ("clip.mp4", "video/mp4", MP4_BYTES, "video/mp4", "mp4", "video"),
+                ("voice.m4a", "audio/x-m4a", MP4_BYTES, "audio/mp4", "m4a", "audio"),
+                ("song.mp3", "audio/mp3", MP3_BYTES, "audio/mpeg", "mp3", "audio"),
+                ("memo.wav", "audio/x-wav", WAV_BYTES, "audio/wav", "wav", "audio"),
+                ("archive.zip", "application/zip", ZIP_BYTES, "application/zip", "zip", "file"),
+                ("report.docx", "application/octet-stream", ZIP_BYTES, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx", "document"),
+                ("main.rs", "application/octet-stream", b"fn main() {}\n", "text/plain", "rs", "file"),
+                ("notes.md", "text/plain", b"# Title\n", "text/markdown", "md", "file"),
+                ("data.json", "application/json", b"{\"ok\":true}", "application/json", "json", "file"),
+            ];
+            for (name, mime, bytes, exp_mime, exp_ext, exp_kind) in cases {
+                let res = store_upload_bytes(&dir, name, mime, bytes).unwrap();
+                assert_eq!(res.mime.as_deref(), Some(exp_mime), "{name}");
+                assert_eq!(res.kind.as_deref(), Some(exp_kind), "{name}");
+                assert!(res.name.ends_with(&format!(".{exp_ext}")), "{name} -> {}", res.name);
+                assert!(res.id.as_deref().is_some_and(valid_attachment_id));
+            }
+            assert_eq!(percent_decode_utf8("%EC%82%AC%EC%A7%84%201.png"), "사진 1.png");
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn serve_attachment_supports_range_206_416_and_xss_headers() {
+            use axum::body::to_bytes;
+            let dir = std::env::temp_dir().join(format!("nocap-serve-test-{}", Uuid::new_v4()));
+            let mp4 = store_upload_bytes(&dir, "clip.mp4", "video/mp4", MP4_BYTES).unwrap();
+            let mp4_id = mp4.id.unwrap();
+
+            // Full 200 OK
+            let full = serve_attachment_file(&dir, &mp4_id, &HeaderMap::new());
+            assert_eq!(full.status(), StatusCode::OK);
+            assert_eq!(full.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+            assert_eq!(full.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+            assert_eq!(full.headers().get(header::CACHE_CONTROL).unwrap(), "private, no-store");
+            assert_eq!(full.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(), ATTACHMENT_CSP);
+            assert!(full.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap().starts_with("inline;"));
+            assert_eq!(to_bytes(full.into_body(), 1024).await.unwrap().as_ref(), MP4_BYTES);
+
+            // 206 Partial Content
+            let mut rh = HeaderMap::new();
+            rh.insert(header::RANGE, header::HeaderValue::from_static("bytes=4-7"));
+            let partial = serve_attachment_file(&dir, &mp4_id, &rh);
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(partial.headers().get(header::CONTENT_RANGE).unwrap(), &format!("bytes 4-7/{}", MP4_BYTES.len()));
+            assert_eq!(partial.headers().get(header::CONTENT_LENGTH).unwrap(), "4");
+            assert_eq!(to_bytes(partial.into_body(), 1024).await.unwrap().as_ref(), b"ftyp");
+
+            // 416 Range Not Satisfiable
+            let mut bad_rh = HeaderMap::new();
+            bad_rh.insert(header::RANGE, header::HeaderValue::from_static("bytes=999-1000"));
+            let oob = serve_attachment_file(&dir, &mp4_id, &bad_rh);
+            assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+            assert_eq!(oob.headers().get(header::CONTENT_RANGE).unwrap(), &format!("bytes */{}", MP4_BYTES.len()));
+
+            // XSS-capable HTML forced to attachment + application/octet-stream
+            let html = store_upload_bytes(&dir, "evil.html", "text/html", HTML_BYTES).unwrap();
+            let html_resp = serve_attachment_file(&dir, html.id.as_deref().unwrap(), &HeaderMap::new());
+            assert_eq!(html_resp.status(), StatusCode::OK);
+            assert_eq!(html_resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+            assert!(html_resp.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap().starts_with("attachment;"));
+
+            // Traversal rejected
+            assert_eq!(serve_attachment_file(&dir, "../evil.html", &HeaderMap::new()).status(), StatusCode::BAD_REQUEST);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
         fn validates_encoded_decoded_size_and_magic_bytes_before_writing() {
             let dir = std::env::temp_dir().join(format!("nocap-upload-test-{}", Uuid::new_v4()));
             for (mime, data, status, code) in [
@@ -1400,7 +2041,7 @@ pub mod desktop_harness {
                 ("image/png", "%%%".into(), StatusCode::BAD_REQUEST, "invalid_base64"),
                 ("image/png", String::new(), StatusCode::BAD_REQUEST, "empty_attachment"),
                 ("image/png", "A".repeat(MAX_ENCODED_BYTES + 1), StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large"),
-                ("image/png", STANDARD.encode(vec![0; MAX_IMAGE_BYTES + 1]), StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large"),
+                ("image/png", STANDARD.encode(vec![0; MAX_ATTACHMENT_BYTES + 1]), StatusCode::PAYLOAD_TOO_LARGE, "attachment_too_large"),
                 ("image/png", STANDARD.encode(b"not a png"), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
                 ("image/jpeg", STANDARD.encode(PNG_BYTES), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
                 ("image/webp", STANDARD.encode(b"RIFF1234AVI "), StatusCode::UNSUPPORTED_MEDIA_TYPE, "attachment_content_mismatch"),
@@ -1412,13 +2053,30 @@ pub mod desktop_harness {
                 assert_eq!(store_upload(&dir, upload(mime, data)).unwrap_err(), (status, code), "{mime}/{code}");
                 assert!(!dir.exists());
             }
-            let mut max_png = vec![0u8; MAX_IMAGE_BYTES];
+            let mut max_png = vec![0u8; MAX_ATTACHMENT_BYTES];
             max_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-            assert_eq!(store_upload(&dir, upload("image/png", STANDARD.encode(&max_png))).unwrap().size, MAX_IMAGE_BYTES as u64);
+            assert_eq!(store_upload_bytes(&dir, "big.png", "image/png", &max_png).unwrap().size, MAX_ATTACHMENT_BYTES as u64);
             // TTL sweep removes expired regular files and spares fresh ones.
             assert_eq!(sweep_expired_attachments(&dir, Duration::from_secs(60)), 0);
             assert_eq!(sweep_expired_attachments(&dir, Duration::ZERO), 1);
             assert!(fs::read_dir(&dir).unwrap().next().is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn save_private_tightens_owned_0755_dir_and_rejects_symlinks() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("nocap-upload-mode-{}", Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o755);
+            let stored = store_upload_bytes(&dir, "ok.png", "image/png", PNG_BYTES).unwrap();
+            assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&stored.path).unwrap().mode() & 0o777, 0o600);
+            let alias = dir.with_extension("link");
+            symlink(&dir, &alias).unwrap();
+            assert!(store_upload_bytes(&alias, "bad.png", "image/png", PNG_BYTES).is_err());
+            fs::remove_file(alias).unwrap();
             fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -2220,7 +2878,42 @@ mod tests {
             .header("authorization", format!("Bearer {}", phone.bearer_token))
             .header("content-type", "application/json")
             .body(Body::from(r#"{"name":"a.png","mime":"image/png","data_base64":"AAAA"}"#)).unwrap();
-        assert_eq!(dispatch(router, upload).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(dispatch(router.clone(), upload).await.status(), StatusCode::BAD_REQUEST);
+
+        // Raw binary upload on remote route hits bridge upload_attachment_raw (returns 400 attachments_unsupported on NoBridge).
+        let raw_upload = Request::post("/api/remote/attachments")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header("content-type", "application/octet-stream")
+            .header("x-attachment-name", "%EC%82%AC%EC%A7%84.png")
+            .header("x-attachment-mime", "image/png")
+            .body(Body::from(b"\x89PNG\r\n\x1a\nfixture".to_vec())).unwrap();
+        assert_eq!(dispatch(router.clone(), raw_upload).await.status(), StatusCode::BAD_REQUEST);
+
+        // GET /api/remote/attachments/{id}: requires auth, rejects Origin, rejects traversal IDs.
+        let unauth = Request::get("/api/remote/attachments/fixture.png").body(Body::empty()).unwrap();
+        assert_eq!(dispatch(router.clone(), unauth).await.status(), StatusCode::UNAUTHORIZED);
+        let bad_origin = Request::get("/api/remote/attachments/fixture.png")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header("origin", "https://evil.example")
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(router.clone(), bad_origin).await.status(), StatusCode::FORBIDDEN);
+        let trav = Request::get("/api/remote/attachments/..secret.png")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(router.clone(), trav).await.status(), StatusCode::BAD_REQUEST);
+        // Read-only device can hit GET /api/remote/attachments/{id} (404 missing, not 403).
+        let ro_auth = remote::RemoteAuthStore::new();
+        let ro_phone = ro_auth.redeem_invite(&ro_auth.create_invite("https://fixture.invalid", 60, false, false).code, "RO").unwrap();
+        let ro_router = remote::build_remote_router(ro_auth, Arc::new(NoBridge));
+        let ro_get = Request::get("/api/remote/attachments/123e4567-e89b-12d3-a456-426614174000-photo.png")
+            .header("authorization", format!("Bearer {}", ro_phone.bearer_token))
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(ro_router, ro_get).await.status(), StatusCode::NOT_FOUND);
+
+        let missing = Request::get("/api/remote/attachments/123e4567-e89b-12d3-a456-426614174000-photo.png")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(router, missing).await.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
