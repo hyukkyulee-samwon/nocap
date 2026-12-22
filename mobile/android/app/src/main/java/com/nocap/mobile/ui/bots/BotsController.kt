@@ -1,7 +1,10 @@
 package com.nocap.mobile.ui.bots
 
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.NocapViewModel
 import com.nocap.mobile.ui.SessionUi
@@ -615,11 +618,13 @@ fun rememberBotsController(
             )
         }
     }
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val started = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
     SideEffect {
         controller.syncEnvironment(permissions, credentials)
     }
-    LaunchedEffect(online, credentials?.deviceId, state.alertHead?.seq) {
-        if (online && credentials != null) {
+    LaunchedEffect(online, started, credentials?.deviceId, state.alertHead?.seq) {
+        if (online && started && credentials != null) {
             controller.refresh(force = true)
         }
     }

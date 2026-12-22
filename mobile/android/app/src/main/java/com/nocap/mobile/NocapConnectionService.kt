@@ -72,13 +72,17 @@ class NocapConnectionService : Service() {
         }
     }
 
-    private val networkWatcher = DefaultNetworkWatcher {
-        (application as NocapApplication).coreRuntime.onNetworkChanged()
+    private val networkWatcher = DefaultNetworkWatcher { available, networkId ->
+        (application as NocapApplication).coreRuntime.onNetworkChanged(available, networkId)
     }
 
     override fun onCreate() {
         super.onCreate()
         networkWatcher.start(this)
+        (application as NocapApplication).coreRuntime.syncNetworkAvailability(
+            networkWatcher.isAvailable,
+            networkWatcher.activeNetworkId,
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -103,6 +107,7 @@ class NocapConnectionService : Service() {
         }
         if (intent?.action == MobileAlertNotifier.ACTION_STOP_SERVICE) {
             notifier.disableBackgroundKeepAlive()
+            runtime.onKeepAliveChanged(false)
             app.onStopBackgroundRequested?.invoke()
         }
         if (stopPending || !notifier.settings.backgroundKeepAlive || runtime.manualDisconnect) {

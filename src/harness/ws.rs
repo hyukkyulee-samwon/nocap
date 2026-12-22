@@ -8,9 +8,38 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-const PING_INTERVAL: Duration = Duration::from_secs(30);
-const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const PING_INTERVAL: Duration = Duration::from_secs(240);
+const PONG_TIMEOUT: Duration = Duration::from_secs(360);
+const HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const PROXY_PING_INTERVAL: Duration = Duration::from_secs(65);
+const PROXY_HEARTBEAT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+const PROXY_PONG_TIMEOUT: Duration = Duration::from_secs(180);
 const SLEEP_WALL_MIN_MONO: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsHeartbeat {
+    pub ping_interval: Duration,
+    pub check_interval: Duration,
+    pub pong_timeout: Duration,
+}
+
+impl WsHeartbeat {
+    pub const fn direct() -> Self {
+        Self {
+            ping_interval: PING_INTERVAL,
+            check_interval: HEARTBEAT_CHECK_INTERVAL,
+            pong_timeout: PONG_TIMEOUT,
+        }
+    }
+
+    pub const fn cloudflare_proxy() -> Self {
+        Self {
+            ping_interval: PROXY_PING_INTERVAL,
+            check_interval: PROXY_HEARTBEAT_CHECK_INTERVAL,
+            pong_timeout: PROXY_PONG_TIMEOUT,
+        }
+    }
+}
 const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
@@ -28,12 +57,12 @@ struct LastHeard {
 impl LastHeard {
     fn now() -> Self { Self { monotonic: Instant::now(), wall: SystemTime::now() } }
 
-    fn expired(&self) -> bool {
+    fn expired(&self, pong_timeout: Duration) -> bool {
         // On macOS the monotonic clock can pause while the machine sleeps.
         // Require a minimal monotonic window so a sudden forward NTP step while
         // awake lets the next ping/pong succeed instead of dropping every socket.
         let mono = self.monotonic.elapsed();
-        mono >= PONG_TIMEOUT || (mono >= SLEEP_WALL_MIN_MONO && self.wall.elapsed().is_ok_and(|age| age >= PONG_TIMEOUT))
+        mono >= pong_timeout || (mono >= SLEEP_WALL_MIN_MONO && self.wall.elapsed().is_ok_and(|age| age >= pong_timeout))
     }
 }
 
@@ -122,6 +151,18 @@ pub async fn serve_ws_with_shutdown(
     device: Option<WsDevice>,
     watcher: Option<SessionWatcher>,
     shutdown: Option<watch::Receiver<bool>>,
+) {
+    serve_ws_with_heartbeat(socket, manager, cook_order, device, watcher, shutdown, WsHeartbeat::direct()).await;
+}
+
+pub async fn serve_ws_with_heartbeat(
+    socket: WebSocket,
+    manager: HarnessManager,
+    cook_order: impl Future<Output = Vec<CookOrderProjection>> + Send,
+    device: Option<WsDevice>,
+    watcher: Option<SessionWatcher>,
+    shutdown: Option<watch::Receiver<bool>>,
+    heartbeat: WsHeartbeat,
 ) {
     let (device_id, mut revocations, scope) = match device {
         Some(d) => (Some(d.id), Some(d.revocations), Some(d.scope)),
@@ -289,7 +330,7 @@ pub async fn serve_ws_with_shutdown(
     };
 
     let write = async {
-        let mut ping = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        let mut ping = tokio::time::interval_at(Instant::now() + heartbeat.check_interval, heartbeat.check_interval);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let outgoing = tokio::select! {
@@ -300,7 +341,12 @@ pub async fn serve_ws_with_shutdown(
             };
             let frame = match outgoing {
                 None => {
-                    if lock(&heard).expired() { break; }
+                    let elapsed = {
+                        let h = lock(&heard);
+                        if h.expired(heartbeat.pong_timeout) { break; }
+                        h.monotonic.elapsed()
+                    };
+                    if elapsed < heartbeat.ping_interval { continue; }
                     Message::Ping(Default::default())
                 }
                 Some(Outgoing::Wire { thread_id, frame }) => {
@@ -543,17 +589,20 @@ mod mobile_alert_tests {
     #[test]
     fn heartbeat_counts_mac_sleep_and_handles_backward_clock_changes() {
         let mut heard = LastHeard::now();
-        assert!(!heard.expired());
+        assert!(!heard.expired(PONG_TIMEOUT));
         // Sudden forward NTP clock jump while awake (mono < 10s) must not drop healthy sockets.
         heard.wall -= PONG_TIMEOUT;
-        assert!(!heard.expired());
+        assert!(!heard.expired(PONG_TIMEOUT));
         // Once monotonic age crosses SLEEP_WALL_MIN_MONO, wall-clock sleep timeout expires promptly.
         heard.monotonic -= SLEEP_WALL_MIN_MONO;
-        assert!(heard.expired());
+        assert!(heard.expired(PONG_TIMEOUT));
         heard.wall = SystemTime::now() + PONG_TIMEOUT;
-        assert!(!heard.expired());
+        assert!(!heard.expired(PONG_TIMEOUT));
         heard.monotonic -= PONG_TIMEOUT;
-        assert!(heard.expired());
+        assert!(heard.expired(PONG_TIMEOUT));
+
+        let proxy = WsHeartbeat::cloudflare_proxy();
+        assert!(proxy.ping_interval + proxy.check_interval < Duration::from_secs(100));
     }
 
     #[tokio::test]

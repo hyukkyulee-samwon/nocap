@@ -8,6 +8,7 @@ import com.nocap.mobile.ui.AlertPrefsState
 import com.nocap.mobile.ui.MobileAlertRules
 import com.nocap.mobile.ui.MobileAlertSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,6 +127,68 @@ class MobileAlertRulesTest {
         ).second)
     }
 
+    @Test fun defaultAlertSettingsUseBatterySaverMode() {
+        assertEquals(false, MobileAlertSettings().backgroundKeepAlive)
+    }
+
+    @Test fun backgroundDispositionRespectsForegroundKeepAliveManualAndDeviceState() {
+        assertEquals(
+            BackgroundDisposition.KeepAlive,
+            resolveBackgroundDisposition(foreground = true, keepAlive = false, manualDisconnect = false, hasDevice = true),
+        )
+        assertEquals(
+            BackgroundDisposition.KeepAlive,
+            resolveBackgroundDisposition(foreground = false, keepAlive = true, manualDisconnect = false, hasDevice = true),
+        )
+        assertEquals(
+            BackgroundDisposition.ScheduleSleep,
+            resolveBackgroundDisposition(foreground = false, keepAlive = false, manualDisconnect = false, hasDevice = true),
+        )
+        assertEquals(
+            BackgroundDisposition.AlreadyManualDisconnect,
+            resolveBackgroundDisposition(foreground = false, keepAlive = false, manualDisconnect = true, hasDevice = true),
+        )
+        assertEquals(
+            BackgroundDisposition.NoDevice,
+            resolveBackgroundDisposition(foreground = false, keepAlive = false, manualDisconnect = false, hasDevice = false),
+        )
+    }
+
+    @Test fun deferConnectInBackgroundOnlyWhenKeepAliveIsOff() {
+        assertEquals(false, shouldDeferConnectInBackground(foreground = true, keepAlive = false))
+        assertEquals(false, shouldDeferConnectInBackground(foreground = true, keepAlive = true))
+        assertEquals(false, shouldDeferConnectInBackground(foreground = false, keepAlive = true))
+        assertEquals(true, shouldDeferConnectInBackground(foreground = false, keepAlive = false))
+    }
+
+    @Test fun terminalStatusesArePreservedAndNeverScheduledForBackgroundSleep() {
+        assertEquals(true, isTerminalConnectionStatus("auth_revoked"))
+        assertEquals(true, isTerminalConnectionStatus("update_required"))
+        assertEquals(true, isTerminalConnectionStatus("repair_required"))
+        assertEquals(false, isTerminalConnectionStatus("connected"))
+        assertEquals(false, isTerminalConnectionStatus("disconnected"))
+        assertEquals(
+            BackgroundDisposition.TerminalStatus,
+            resolveBackgroundDisposition(
+                foreground = false,
+                keepAlive = false,
+                manualDisconnect = false,
+                hasDevice = true,
+                terminalStatus = true,
+            ),
+        )
+        assertEquals(
+            BackgroundDisposition.TerminalStatus,
+            resolveBackgroundDisposition(
+                foreground = false,
+                keepAlive = true,
+                manualDisconnect = false,
+                hasDevice = true,
+                terminalStatus = true,
+            ),
+        )
+    }
+
     @Test fun remembersLast64IdsAtEnrollmentAndLast128AfterCatchUp() {
         val history = (1..70).map { alert(it) }
         val (seed, initial) = MobileAlertRules.evaluate(AlertPrefsState(), null, history, settings, now, null)
@@ -135,5 +198,18 @@ class MobileAlertRulesTest {
         val (state, posted) = MobileAlertRules.evaluate(seed, null, next, settings, now, null)
         assertEquals(next, posted)
         assertEquals(next.takeLast(128).map { it.id }, state.seenIds)
+    }
+
+    @Test fun suppressesDuplicateCallbacksDuringUnparkDialWindow() {
+        assertTrue(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "connecting", 101L, 101L))
+        assertTrue(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "disconnected", 101L, 101L))
+        assertTrue(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "connecting", null, 101L))
+        assertTrue(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "connecting", 101L, null))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "connecting", 101L, 202L))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "disconnected", 101L, 202L))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "connected", 101L, 101L))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "reconnecting", 101L, 101L))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(2_100L, 2_100L, "connecting", 101L, 101L))
+        assertFalse(shouldSuppressNetworkCallbackAfterUnpark(2_500L, 2_100L, "disconnected", 101L, 101L))
     }
 }

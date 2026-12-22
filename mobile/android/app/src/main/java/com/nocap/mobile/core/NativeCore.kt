@@ -20,6 +20,10 @@ object NativeCore {
     @JvmStatic external fun nativeDestroy(handle: Long)
     // Wakes the reconnect loop after a Wi-Fi/cellular change or a return to foreground.
     @JvmStatic external fun nativeNetworkChanged(handle: Long)
+    // Switches between foreground responsiveness and low-power background mode.
+    @JvmStatic external fun nativeSetPowerMode(handle: Long, background: Boolean)
+    // Pauses reconnect retries when the device has no active network.
+    @JvmStatic external fun nativeSetNetworkAvailable(handle: Long, available: Boolean)
     // Clears the sticky last_error mirrored into the UI state.
     @JvmStatic external fun nativeDismissError(handle: Long)
     // Fetches a read-only transcript preview for an archived Mac session.

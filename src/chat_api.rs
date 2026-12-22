@@ -853,12 +853,27 @@ impl RemoteBridge for AppRemoteBridge {
         self.handle_ws_with_shutdown(socket, dev, revoke_rx, None)
     }
     fn handle_ws_with_shutdown(&self, socket: WebSocket, dev: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, shutdown: Option<tokio::sync::watch::Receiver<bool>>) -> Bf<'_, ()> {
+        self.handle_ws_with_proxy(socket, dev, revoke_rx, shutdown, remote::router::ProxiedBy::Direct)
+    }
+    fn handle_ws_with_proxy(
+        &self,
+        socket: WebSocket,
+        dev: AuthenticatedDevice,
+        revoke_rx: broadcast::Receiver<String>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        proxied: remote::router::ProxiedBy,
+    ) -> Bf<'_, ()> {
         Box::pin(async move {
             let (auth, id) = (self.auth.clone(), dev.device_id.clone());
             let scope = move || auth.device(&id).map(|d| harness::RemoteScope { write: d.allow_write, approvals: d.allow_approvals });
-            harness::ws::serve_ws_with_shutdown(socket, self.harness.clone(), self.cook_order(),
+            let heartbeat = if proxied == remote::router::ProxiedBy::Cloudflare {
+                harness::ws::WsHeartbeat::cloudflare_proxy()
+            } else {
+                harness::ws::WsHeartbeat::direct()
+            };
+            harness::ws::serve_ws_with_heartbeat(socket, self.harness.clone(), self.cook_order(),
                 Some(harness::ws::WsDevice { id: dev.device_id, revocations: revoke_rx, scope: Box::new(scope) }),
-                Some(native_session_watcher()), shutdown).await;
+                Some(native_session_watcher()), shutdown, heartbeat).await;
         })
     }
 }

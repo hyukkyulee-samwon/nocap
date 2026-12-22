@@ -8,10 +8,12 @@ import android.os.Handler
 import android.os.Looper
 
 /** Both the activity and foreground service observe the default network on the main thread. */
-internal class DefaultNetworkWatcher(private val changed: () -> Unit) : ConnectivityManager.NetworkCallback() {
+internal class DefaultNetworkWatcher(private val changed: (Boolean, Long?) -> Unit) : ConnectivityManager.NetworkCallback() {
     private var manager: ConnectivityManager? = null
     private var current: Network? = null
     private var validated = false
+    val isAvailable: Boolean get() = manager == null || current != null
+    val activeNetworkId: Long? get() = current?.networkHandle
 
     fun start(context: Context) {
         if (manager != null) return
@@ -44,7 +46,7 @@ internal class DefaultNetworkWatcher(private val changed: () -> Unit) : Connecti
         if (manager == null || network == current) return
         current = network
         validated = false
-        changed()
+        changed(true, network.networkHandle)
     }
 
     override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -53,13 +55,13 @@ internal class DefaultNetworkWatcher(private val changed: () -> Unit) : Connecti
         val recovered = now && !validated
         validated = now
         // A captive portal can clear without an onAvailable event.
-        if (recovered) changed()
+        if (recovered) changed(true, network.networkHandle)
     }
 
     override fun onLost(network: Network) {
         if (network != current) return
         current = null
         validated = false
-        changed()
+        changed(false, null)
     }
 }

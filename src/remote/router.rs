@@ -89,6 +89,16 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn handle_ws_with_shutdown(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, _shutdown: Option<watch::Receiver<bool>>) -> BridgeFuture<'_, ()> {
         self.handle_ws(socket, device, revoke_rx)
     }
+    fn handle_ws_with_proxy(
+        &self,
+        socket: WebSocket,
+        device: AuthenticatedDevice,
+        revoke_rx: broadcast::Receiver<String>,
+        shutdown: Option<watch::Receiver<bool>>,
+        _proxied: ProxiedBy,
+    ) -> BridgeFuture<'_, ()> {
+        self.handle_ws_with_shutdown(socket, device, revoke_rx, shutdown)
+    }
 }
 
 const WS_CLOSE_GRACE: Duration = Duration::from_millis(250);
@@ -653,15 +663,22 @@ async fn revoked(auth: &RemoteAuthStore, device_id: &str, mut rx: broadcast::Rec
     }
 }
 
-async fn chat(State(s): S, Extension(device): Device, shutdown: Option<Extension<watch::Receiver<bool>>>, ws: WebSocketUpgrade) -> Response {
+async fn chat(
+    State(s): S,
+    Extension(device): Device,
+    shutdown: Option<Extension<watch::Receiver<bool>>>,
+    proxied: Option<Extension<ProxiedBy>>,
+    ws: WebSocketUpgrade,
+) -> Response {
     let guard = s.auth.subscribe_revocations();
     let bridge_rx = guard.resubscribe();
     if !s.auth.is_active(&device.device_id) { return unauthorized(); }
     let device_id = device.device_id.clone();
+    let proxied = proxied.map_or(ProxiedBy::Direct, |p| p.0);
     ws.max_message_size(BODY_LIMIT).max_frame_size(BODY_LIMIT).on_upgrade(move |socket| async move {
         let _ws_guard = s.auth.track_ws_connection(&device_id);
         let shutdown = shutdown.map(|s| s.0);
-        let bridge = s.bridge.handle_ws_with_shutdown(socket, device, bridge_rx, shutdown.clone());
+        let bridge = s.bridge.handle_ws_with_proxy(socket, device, bridge_rx, shutdown.clone(), proxied);
         tokio::pin!(bridge);
         tokio::select! {
             biased;

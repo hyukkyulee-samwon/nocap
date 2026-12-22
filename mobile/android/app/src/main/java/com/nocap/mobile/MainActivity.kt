@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val networkWatcher = DefaultNetworkWatcher { studio.onNetworkChanged() }
+    private val networkWatcher = DefaultNetworkWatcher { available, networkId -> studio.onNetworkChanged(available, networkId) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,9 +89,14 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         // Returning to the foreground: the socket may have died while the app was in the background.
         studio.refreshNotificationPermission()
-        studio.setForeground(true)
-        studio.onNetworkChanged()
         networkWatcher.start(this)
+        val available = networkWatcher.isAvailable
+        val networkId = networkWatcher.activeNetworkId
+        studio.syncNetworkAvailability(available, networkId)
+        val reconnected = studio.setForeground(true)
+        if (!reconnected && available && studio.state.value.connection.status != "connecting") {
+            studio.onNetworkChanged(true, networkId)
+        }
     }
 
     override fun onStop() {

@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -74,6 +75,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -93,6 +95,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.repeatOnLifecycle
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.bots.*
@@ -2016,11 +2019,14 @@ private fun Notice(text: String, color: Color) {
 
 @Composable
 private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): Long {
-    val now by produceState(System.currentTimeMillis(), connection, lastSyncedAt) {
-        while (true) {
-            value = System.currentTimeMillis()
-            if (connection.status !in setOf("connected", "reconnecting")) break
-            delay(if (connection.status == "reconnecting") 1_000L else 15_000L)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val now by produceState(System.currentTimeMillis(), connection, lastSyncedAt, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                if (connection.status !in setOf("connected", "reconnecting")) break
+                delay(if (connection.status == "reconnecting") 1_000L else 15_000L)
+            }
         }
     }
     return now
@@ -2156,6 +2162,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
     val status = state.connection.status
     val korean = LocalConfiguration.current.locales[0].language == "ko"
     val paired by studio.deviceState.collectAsStateWithLifecycle()
+    val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
     val configured = (paired?.allEndpoints().orEmpty() + state.advertisedEndpoints.mapNotNull(PairingUriParser::validEndpointOrNull)).distinct()
     val endpoint = PairingUriParser.validEndpointOrNull(state.endpoint) ?: configured.firstOrNull()
     val allEndpoints = (listOfNotNull(endpoint) + configured).distinct()
@@ -2194,7 +2201,39 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
                 "error" -> state.connection.message?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
             }
             if (needsRepair) Text(stringResource(R.string.repair_banner_title), color = amber(), style = MaterialTheme.typography.bodyMedium)
-            BatteryOptimizationButton()
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(quotasUi.backgroundKeepAlive, role = Role.Switch) { enabled ->
+                        studio.updateMobileAlertPrefs(quotasUi.notifySessionDone, quotasUi.notifyQuotaReset, enabled)
+                    }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (korean) "백그라운드 실시간 알림" else "Background live alerts",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (quotasUi.backgroundKeepAlive) {
+                            if (korean) "켜짐 · 화면이 꺼져도 저전력 모드로 알림을 받습니다"
+                            else "On · Stays connected in low-power mode for alerts while locked"
+                        } else {
+                            if (korean) "꺼짐 (배터리 절약) · 앱을 열 때만 Mac에 연결합니다"
+                            else "Off (battery saver) · Connects to Mac only while the app is open"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(quotasUi.backgroundKeepAlive, onCheckedChange = null)
+            }
+            if (quotasUi.backgroundKeepAlive) {
+                BatteryOptimizationButton()
+            }
             when (status) {
                 "auth_revoked" -> Button(enabled = !session.busy, modifier = Modifier.fillMaxWidth(), onClick = {
                     onClose()

@@ -306,7 +306,6 @@ internal fun SettingsRibbon(
                     else -> skin?.accentInk ?: Provider.Claude.accent()
                 })
         }
-        BatteryOptimizationButton()
     }
 
     if (compact) {
