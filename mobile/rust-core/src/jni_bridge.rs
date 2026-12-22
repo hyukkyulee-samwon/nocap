@@ -110,6 +110,8 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativeConnect", "(JLjava/lang/String;Ljava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeConnect),
             m!("nativeDisconnect", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDisconnect),
             m!("nativeNetworkChanged", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged),
+            m!("nativeSetPowerMode", "(JZ)V", Java_com_nocap_mobile_core_NativeCore_nativeSetPowerMode),
+            m!("nativeSetNetworkAvailable", "(JZ)V", Java_com_nocap_mobile_core_NativeCore_nativeSetNetworkAvailable),
             m!("nativeDismissError", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDismissError),
             m!("nativePair", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativePair),
             m!("nativeSendCommand", "(JLjava/lang/String;)Z", Java_com_nocap_mobile_core_NativeCore_nativeSendCommand),
@@ -173,6 +175,16 @@ jni_handle_void!(
     Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged => network_changed,
     Java_com_nocap_mobile_core_NativeCore_nativeDismissError => dismiss_error,
 );
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSetPowerMode(_env: JNIEnv, _c: JClass, handle: jlong, background: jboolean) {
+    with_handle(handle, (), |e| if let Some(e) = e { e.set_background(background != 0); });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSetNetworkAvailable(_env: JNIEnv, _c: JClass, handle: jlong, available: jboolean) {
+    with_handle(handle, (), |e| if let Some(e) = e { e.set_network_available(available != 0); });
+}
 
 macro_rules! jni_json_strs {
     ($($f:ident ($($a:ident),+) [$fb:literal] => $target:path),* $(,)?) => { $(

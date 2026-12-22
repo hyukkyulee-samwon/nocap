@@ -33,7 +33,7 @@ data class AlertPrefsState(
 data class MobileAlertSettings(
     val notifySessionDone: Boolean = true,
     val notifyQuotaReset: Boolean = true,
-    val backgroundKeepAlive: Boolean = true,
+    val backgroundKeepAlive: Boolean = false,
 )
 
 object MobileAlertRules {
@@ -108,6 +108,7 @@ class MobileAlertNotifier(context: Context) {
         private const val CONNECTION_ALERTS = "nocap_connection_alerts"
         private const val REPAIR_ID = 2
         private const val KEEP_ALIVE = "backgroundKeepAlive"
+        private const val BATTERY_MIGRATED_V2 = "batteryModeMigratedV2"
         private const val PENDING_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     }
 
@@ -115,11 +116,20 @@ class MobileAlertNotifier(context: Context) {
     private val prefs = this.context.getSharedPreferences("nocap_mobile_alerts", Context.MODE_PRIVATE)
     private var repairAlertLatched = false
 
+    init {
+        if (!prefs.getBoolean(BATTERY_MIGRATED_V2, false)) {
+            prefs.edit()
+                .putBoolean(KEEP_ALIVE, false)
+                .putBoolean(BATTERY_MIGRATED_V2, true)
+                .apply()
+        }
+    }
+
     var settings: MobileAlertSettings
         get() = MobileAlertSettings(
             notifySessionDone = prefs.getBoolean("notifySessionDone", true),
             notifyQuotaReset = prefs.getBoolean("notifyQuotaReset", true),
-            backgroundKeepAlive = prefs.getBoolean(KEEP_ALIVE, true),
+            backgroundKeepAlive = prefs.getBoolean(KEEP_ALIVE, false),
         )
         set(value) {
             prefs.edit()

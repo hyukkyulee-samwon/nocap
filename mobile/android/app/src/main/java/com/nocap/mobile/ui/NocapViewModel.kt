@@ -776,13 +776,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * so it reconnects now instead of waiting out a backoff sleep. Bursts (a
      * lost/available pair during a Wi-Fi to cellular handoff) collapse into one.
      */
-    fun onNetworkChanged() {
+    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null) {
+        runtime.syncNetworkAvailability(available, networkId)
+    }
+
+    fun onNetworkChanged(available: Boolean = true, networkId: Long? = null) {
         val current = session.value
         if (!current.paired) {
-            if (current.ready && !current.busy && vaultLoadFailed) restorePairing()
+            runtime.syncNetworkAvailability(available, networkId)
+            if (available && current.ready && !current.busy && vaultLoadFailed) restorePairing()
             return
         }
-        runtime.onNetworkChanged()
+        runtime.onNetworkChanged(available, networkId)
     }
 
     private fun signal(call: (Long) -> Unit) = runtime.signal(call)
@@ -1096,10 +1101,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         saved.remove<String>(KEY_SELECTED)
     }
 
-    fun setForeground(visible: Boolean) {
+    fun setForeground(visible: Boolean): Boolean {
         foreground = visible
+        val reconnected = runtime.setAppForeground(visible)
         syncActiveForegroundThread()
-        if (visible) syncBackgroundService()
+        if (visible) {
+            if (sessionState.value.desiredWatch != null && transcriptJob?.isActive != true) {
+                applyDesiredWatch(retry = true)
+            }
+        } else {
+            transcriptJob?.cancel()
+            transcriptJob = null
+        }
         if (visible && state.value.connection.status == "connected") {
             trackUnread(state.value, state.value)
             if (lastQuotasFetchedAtMs == 0L) scheduleQuotasAutoRefresh()
@@ -1108,6 +1121,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             quotasAutoRefreshJob?.cancel()
             lastQuotasFetchedAtMs = 0L
         }
+        return reconnected
     }
 
     private fun syncActiveForegroundThread(ui: MobileUiState = state.value) {
@@ -2470,7 +2484,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 backgroundKeepAlive = keepAlive,
             )
         }
-        syncBackgroundService()
+        runtime.onKeepAliveChanged(keepAlive)
     }
 
     fun refreshNotificationPermission() {

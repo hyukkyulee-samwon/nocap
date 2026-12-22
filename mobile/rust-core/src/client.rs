@@ -80,11 +80,15 @@ type BootstrapFetch = Pin<Box<dyn Future<Output = Polled> + Send>>;
 type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const PING_INTERVAL: Duration = Duration::from_secs(20);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const PING_INTERVAL: Duration = Duration::from_secs(45);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(105);
+const BG_TUNNEL_PING_INTERVAL: Duration = Duration::from_secs(75);
+const BG_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(210);
+const BG_DIRECT_PING_INTERVAL: Duration = Duration::from_secs(210);
+const BG_DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(450);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(4);
-const BOOTSTRAP_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+const BOOTSTRAP_INTERVAL: Duration = Duration::from_secs(6);
+const BOOTSTRAP_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const GAP_REPAIR_DELAY: Duration = Duration::from_millis(500);
 const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const DOH_URL: &str = "https://cloudflare-dns.com/dns-query";
@@ -115,15 +119,15 @@ static TUNNEL_PINS: LazyLock<Mutex<HashMap<String, (Ipv4Addr, Instant)>>> = Lazy
 
 fn shared_runtime() -> Result<&'static Runtime, String> {
     SHARED_RT.get_or_init(|| {
-        Builder::new_multi_thread().worker_threads(2).thread_name("nocap-mobile-net").enable_all().build()
+        Builder::new_multi_thread().worker_threads(1).thread_name("nocap-mobile-net").enable_all().build()
             .map_err(|_| "Could not start mobile networking runtime".into())
     }).as_ref().map_err(Clone::clone)
 }
 
 fn build_http_client(pin: Option<(&str, SocketAddr)>) -> reqwest::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder().use_rustls_tls().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5)).pool_idle_timeout(Duration::from_secs(15))
-        .tcp_keepalive(Duration::from_secs(15)).pool_max_idle_per_host(8);
+        .connect_timeout(Duration::from_secs(5)).pool_idle_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(8);
     if let Some((host, addr)) = pin { b = b.resolve(host, addr); }
     b.build()
 }
@@ -241,8 +245,17 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
     Ok(Frame::Msg(msg))
 }
 
+fn ping_and_idle(background: bool, is_tunnel: bool) -> (Duration, Duration) {
+    match (background, is_tunnel) {
+        (false, _) => (PING_INTERVAL, IDLE_TIMEOUT),
+        (true, true) => (BG_TUNNEL_PING_INTERVAL, BG_TUNNEL_IDLE_TIMEOUT),
+        (true, false) => (BG_DIRECT_PING_INTERVAL, BG_DIRECT_IDLE_TIMEOUT),
+    }
+}
 fn unix_millis() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
-fn slept_through(last_seen: SystemTime, now: SystemTime) -> bool { now.duration_since(last_seen).is_ok_and(|g| g > IDLE_TIMEOUT) }
+fn slept_through_with(last_seen: SystemTime, now: SystemTime, idle_timeout: Duration) -> bool { now.duration_since(last_seen).is_ok_and(|g| g > idle_timeout) }
+#[cfg(test)]
+fn slept_through(last_seen: SystemTime, now: SystemTime) -> bool { slept_through_with(last_seen, now, IDLE_TIMEOUT) }
 fn poll_rest(changed: bool, busy: bool) -> Duration { if changed || busy { BOOTSTRAP_INTERVAL } else { BOOTSTRAP_IDLE_INTERVAL } }
 
 fn bearer_header(bearer_token: &str) -> Result<HeaderValue, String> {
@@ -439,10 +452,10 @@ impl Route {
 struct Sweep { failed: usize, gone: usize, tls_failed: bool }
 
 impl Sweep {
-    fn retry(&mut self, route: &mut Route, reason: DisconnectReason, policy: &mut BackoffPolicy) -> Option<u64> {
+    fn retry(&mut self, route: &mut Route, reason: DisconnectReason, policy: &mut BackoffPolicy, background: bool) -> Option<u64> {
         if reason == DisconnectReason::ServerClose {
             *self = Self::default();
-            return Some(policy.next_delay_ms());
+            return Some(policy.next_delay_for_mode(reason, background));
         }
         if !should_retry(reason) && reason != DisconnectReason::EndpointGone { return None; }
         let count = route.candidates.len();
@@ -454,7 +467,7 @@ impl Sweep {
         if self.failed < count { return Some(0); }
 
         // Back off once per failed sweep. An individual dead tunnel cannot end a pairing.
-        let delay = policy.next_delay_for(if self.tls_failed { DisconnectReason::TlsError } else { DisconnectReason::TransientNetwork });
+        let delay = policy.next_delay_for_mode(if self.tls_failed { DisconnectReason::TlsError } else { DisconnectReason::TransientNetwork }, background);
         *self = Self::default();
         Some(delay)
     }
@@ -485,12 +498,27 @@ impl Outage {
     }
 }
 
-struct SessionLiveness { idle_deadline: Instant, wake_probe: Option<(u64, Instant)> }
+struct SessionLiveness { idle_timeout: Duration, idle_deadline: Instant, wake_probe: Option<(u64, Instant)> }
 impl SessionLiveness {
     fn deadline(&self) -> Instant { self.wake_probe.map_or(self.idle_deadline, |(_, by)| by) }
     fn received(&mut self, frame: &Frame, now: Instant) -> bool {
-        self.idle_deadline = now + IDLE_TIMEOUT;
+        self.idle_deadline = now + self.idle_timeout;
         self.wake_probe.take_if(|(id, _)| !matches!(frame, Frame::Msg(WsServerMsg::Pong { ts }) if ts != id)).is_some()
+    }
+    fn transition_idle_timeout(
+        &mut self,
+        new_idle: Duration,
+        last_seen: &mut SystemTime,
+        wall_now: SystemTime,
+        mono_now: Instant,
+    ) -> bool {
+        if slept_through_with(*last_seen, wall_now, self.idle_timeout) {
+            return true;
+        }
+        *last_seen = wall_now;
+        self.idle_timeout = new_idle;
+        self.idle_deadline = mono_now + new_idle;
+        false
     }
 }
 
@@ -498,6 +526,14 @@ async fn in_flight(fetch: &mut Option<BootstrapFetch>) -> Polled {
     match fetch {
         Some(running) => { let r = running.await; *fetch = None; r }
         None => pending().await,
+    }
+}
+
+fn bootstrap_retry_delay(background: bool, retries: u32) -> Duration {
+    if background {
+        Duration::from_secs((15u64 << retries.min(5)).min(300))
+    } else {
+        Duration::from_secs((BOOTSTRAP_INTERVAL.as_secs() << retries.min(4)).min(BOOTSTRAP_IDLE_INTERVAL.as_secs()))
     }
 }
 
@@ -512,6 +548,31 @@ impl Control {
     fn running(&self) -> bool { self.cancel.is_some() && self.task.as_ref().is_some_and(|t| !t.is_finished()) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PowerMode {
+    background: bool,
+    network_available: bool,
+    network_epoch: u64,
+}
+
+impl Default for PowerMode {
+    fn default() -> Self {
+        Self { background: false, network_available: true, network_epoch: 0 }
+    }
+}
+
+async fn wait_network_lost(mode_rx: &mut watch::Receiver<PowerMode>, dial_epoch: u64) {
+    loop {
+        let m = *mode_rx.borrow_and_update();
+        if !m.network_available || m.network_epoch != dial_epoch {
+            return;
+        }
+        if mode_rx.changed().await.is_err() {
+            pending::<()>().await;
+        }
+    }
+}
+
 struct Shared {
     generation: AtomicU64,
     control: Mutex<Control>,
@@ -519,9 +580,11 @@ struct Shared {
     on_change: OnChange,
     reset_backoff: AtomicBool,
     wake_reconnect: Notify,
+    power_tx: watch::Sender<PowerMode>,
 }
 
 impl Shared {
+    fn power_mode(&self) -> PowerMode { *self.power_tx.borrow() }
     fn control(&self) -> MutexGuard<'_, Control> { self.control.lock().unwrap_or_else(|e| e.into_inner()) }
     fn wake(&self) { self.reset_backoff.store(true, Ordering::Release); self.wake_reconnect.notify_one(); }
     fn take_wake(&self, policy: &mut BackoffPolicy) -> bool {
@@ -551,9 +614,78 @@ impl Shared {
         if v != before { (self.on_change)(v); }
         Ok(res)
     }
-    async fn backoff(&self, delay_ms: u64, policy: &mut BackoffPolicy) -> bool {
-        tokio::select! { _ = sleep(Duration::from_millis(delay_ms)) => {}, _ = self.wake_reconnect.notified() => {} }
+    async fn backoff(&self, delay_ms: u64, policy: &mut BackoffPolicy, mode_rx: &mut watch::Receiver<PowerMode>, dial_epoch: u64) -> bool {
+        let prev = *mode_rx.borrow_and_update();
+        if !prev.network_available {
+            return false;
+        }
+        if prev.network_epoch != dial_epoch {
+            policy.reset();
+            return true;
+        }
+        tokio::select! {
+            _ = sleep(Duration::from_millis(delay_ms)) => {},
+            _ = self.wake_reconnect.notified() => {},
+            res = mode_rx.changed() => {
+                if res.is_ok() {
+                    let next = *mode_rx.borrow_and_update();
+                    if !next.network_available {
+                        return false;
+                    }
+                    if (!prev.network_available && next.network_available)
+                        || (next.network_available && next.network_epoch != dial_epoch)
+                        || (prev.background && !next.background)
+                    {
+                        policy.reset();
+                        return true;
+                    }
+                }
+            }
+        }
         self.take_wake(policy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_network_interruption(
+        &self,
+        generation: u64,
+        mode: PowerMode,
+        dial_epoch: u64,
+        reason: DisconnectReason,
+        policy: &mut BackoffPolicy,
+        outages: &mut Vec<Outage>,
+        sweep: &mut Sweep,
+    ) -> bool {
+        if !should_retry(reason) {
+            return false;
+        }
+        if !mode.network_available {
+            let _ = self.current(generation, |c| {
+                (c.outbound, c.selection) = (None, None);
+                self.state.set_connection(ConnectionStatus::Disconnected);
+            });
+            return true;
+        }
+        if mode.network_epoch != dial_epoch {
+            reset_http_clients();
+            policy.reset();
+            outages.clear();
+            *sweep = Sweep::default();
+            let _ = self.take_wake(policy);
+            let _ = self.wake_reconnect.notified().now_or_never();
+            let _ = self.current(generation, |c| {
+                (c.outbound, c.selection) = (None, None);
+                if let Some(route) = &c.route {
+                    self.state.set_connection_details(
+                        ConnectionStatus::Connecting,
+                        Some(&route.active().http_base),
+                        None,
+                    );
+                }
+            });
+            return true;
+        }
+        false
     }
     async fn send_raw_within(&self, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, json: String, limit: Duration) -> Result<(), DisconnectReason> {
         tokio::select! {
@@ -574,9 +706,14 @@ impl Shared {
         Ok(())
     }
 
-    async fn session(&self, generation: u64, route: &DialTarget, policy: &mut BackoffPolicy, outage: &mut Outage, bootstrap: &BootstrapSource) -> Result<(), DisconnectReason> {
+    async fn session(&self, generation: u64, route: &DialTarget, policy: &mut BackoffPolicy, outage: &mut Outage, bootstrap: &BootstrapSource, dial_epoch: u64) -> Result<(), DisconnectReason> {
         outage.answered = false;
         let mut unauthorized = false;
+        let mut mode_rx = self.power_tx.subscribe();
+        let cur = *mode_rx.borrow_and_update();
+        if !cur.network_available || cur.network_epoch != dial_epoch {
+            return Err(DisconnectReason::TransientNetwork);
+        }
         let socket = loop {
             let mut req = route.urls.ws_url.as_str().into_client_request().map_err(classify_error)?;
             req.headers_mut().insert(AUTHORIZATION, route.auth.clone());
@@ -601,14 +738,16 @@ impl Shared {
                         return Err(DisconnectReason::TransientNetwork);
                     }
                 },
+                _ = wait_network_lost(&mut mode_rx, dial_epoch) => return Err(DisconnectReason::TransientNetwork),
                 _ = self.wake_reconnect.notified() => return Err(DisconnectReason::TransientNetwork),
             }
         };
         *outage = Outage { answered: true, ..Default::default() };
+        let is_tunnel = route.tunnel.is_some();
         match socket {
-            Socket::Tcp(s) => self.exchange(generation, s, policy, bootstrap).await,
+            Socket::Tcp(s) => self.exchange(generation, s, policy, bootstrap, is_tunnel, dial_epoch).await,
             #[cfg(test)]
-            Socket::Memory(s) => self.exchange(generation, s, policy, bootstrap).await,
+            Socket::Memory(s) => self.exchange(generation, s, policy, bootstrap, is_tunnel, dial_epoch).await,
         }
     }
 
@@ -636,8 +775,12 @@ impl Shared {
         false
     }
 
-    async fn follow_selection(&self, generation: u64, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, subscribed: &mut Option<String>) -> Result<(), DisconnectReason> {
-        let targets = self.current(generation, |_| self.state.subscriptions_for_reconnect())?;
+    async fn follow_selection(&self, generation: u64, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, subscribed: &mut Option<String>, background: bool) -> Result<(), DisconnectReason> {
+        let targets = if background {
+            Vec::new()
+        } else {
+            self.current(generation, |_| self.state.subscriptions_for_reconnect())?
+        };
         let next = targets.first().map(|t| t.thread_id.clone());
         if next != *subscribed {
             if let Some(id) = subscribed.take() { self.send(sock, WsClientMsg::Unsubscribe { thread_ids: vec![id] }).await?; }
@@ -652,8 +795,13 @@ impl Shared {
         generation: u64,
         sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
         watched: &mut Option<(Provider, String, u64)>,
+        background: bool,
     ) -> Result<(), DisconnectReason> {
-        let next = self.current(generation, |_| self.state.watch_subscription())?;
+        let next = if background {
+            None
+        } else {
+            self.current(generation, |_| self.state.watch_subscription())?
+        };
         if next != *watched {
             if let Some((provider, session_id, _)) = watched.take() {
                 self.send(sock, WsClientMsg::UnwatchSession { provider, session_id }).await?;
@@ -666,7 +814,12 @@ impl Shared {
         Ok(())
     }
 
-    async fn exchange(&self, generation: u64, mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, policy: &mut BackoffPolicy, bootstrap: &BootstrapSource) -> Result<(), DisconnectReason> {
+    async fn exchange(&self, generation: u64, mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, policy: &mut BackoffPolicy, bootstrap: &BootstrapSource, is_tunnel: bool, dial_epoch: u64) -> Result<(), DisconnectReason> {
+        let mut mode_rx = self.power_tx.subscribe();
+        let cur = *mode_rx.borrow_and_update();
+        if !cur.network_available || cur.network_epoch != dial_epoch {
+            return Err(DisconnectReason::TransientNetwork);
+        }
         let greeting = timeout(HANDSHAKE_TIMEOUT, async {
             loop {
                 match decode(sock.next().await)? {
@@ -678,8 +831,13 @@ impl Shared {
         });
         let hello = tokio::select! {
             res = greeting => res.map_err(|_| DisconnectReason::TransientNetwork)??,
+            _ = wait_network_lost(&mut mode_rx, dial_epoch) => return Err(DisconnectReason::TransientNetwork),
             _ = self.wake_reconnect.notified() => return Err(DisconnectReason::TransientNetwork),
         };
+        let mut mode = *mode_rx.borrow_and_update();
+        if !mode.network_available || mode.network_epoch != dial_epoch {
+            return Err(DisconnectReason::TransientNetwork);
+        }
         let ((out, mut commands), (selection, mut selected)) = (mpsc::channel(128), watch::channel(()));
         let targets = self.current(generation, |c| {
             (c.outbound, c.selection) = (Some(out), Some(selection));
@@ -687,20 +845,26 @@ impl Shared {
             self.state.subscriptions_for_reconnect()
         })?;
         policy.reset();
-        let mut subscribed = targets.first().map(|t| t.thread_id.clone());
+        let mut subscribed = if mode.background { None } else { targets.first().map(|t| t.thread_id.clone()) };
         let mut watched = None;
-        self.subscribe(&mut sock, targets).await?;
-        self.follow_watch(generation, &mut sock, &mut watched).await?;
-        let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        if !mode.background {
+            self.subscribe(&mut sock, targets).await?;
+        }
+        self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
+        let (ping_iv, idle_timeout) = ping_and_idle(mode.background, is_tunnel);
+        let mut ping = interval_at(Instant::now() + ping_iv, ping_iv);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut next_poll, mut repoll, mut fetch) = (Instant::now(), false, None::<BootstrapFetch>);
+        let mut bootstrapped = false;
+        let mut bg_bootstrap_pending = true;
+        let mut bootstrap_retries: u32 = 0;
         let mut unauthorized = false;
         let mut gap_repair_deadline: Option<Instant> = None;
-        let mut liveness = SessionLiveness { idle_deadline: Instant::now() + IDLE_TIMEOUT, wake_probe: None };
+        let mut liveness = SessionLiveness { idle_timeout, idle_deadline: Instant::now() + idle_timeout, wake_probe: None };
         let (mut probe_id, mut last_seen) = (0u64, SystemTime::now());
         loop {
             let now = SystemTime::now();
-            if slept_through(last_seen, now) { self.reset_backoff.store(true, Ordering::Release); return Err(DisconnectReason::TransientNetwork); }
+            if slept_through_with(last_seen, now, liveness.idle_timeout) { self.reset_backoff.store(true, Ordering::Release); return Err(DisconnectReason::TransientNetwork); }
             last_seen = now;
             tokio::select! {
                 first = sock.next() => {
@@ -745,61 +909,123 @@ impl Shared {
                     } else {
                         gap_repair_deadline = None;
                     }
-                    if ack_seen { next_poll = Instant::now(); repoll = fetch.is_some(); }
+                    if ack_seen { next_poll = Instant::now(); repoll = fetch.is_some(); bg_bootstrap_pending = true; }
                     if let Some(err) = trailing_err { return Err(err); }
-                    self.subscribe(&mut sock, targets).await?;
+                    if !mode.background {
+                        self.subscribe(&mut sock, targets).await?;
+                    }
                     if epoch_changed {
                         fetch = None;
+                        repoll = false;
+                        bootstrapped = false;
                         unauthorized = false;
                         next_poll = Instant::now();
+                        bg_bootstrap_pending = true;
+                        bootstrap_retries = 0;
                         subscribed = None;
                         watched = None;
-                        self.follow_watch(generation, &mut sock, &mut watched).await?;
+                        self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
                     }
-                    if deselects { self.follow_selection(generation, &mut sock, &mut subscribed).await?; }
+                    if deselects { self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?; }
                 }
                 _ = async { sleep_until(gap_repair_deadline.unwrap()).await }, if gap_repair_deadline.is_some() => {
                     gap_repair_deadline = None;
-                    let targets = self.current(generation, |_| self.state.resync_gap_buffered())?;
-                    self.subscribe(&mut sock, targets).await?;
+                    if !mode.background {
+                        let targets = self.current(generation, |_| self.state.resync_gap_buffered())?;
+                        self.subscribe(&mut sock, targets).await?;
+                    }
                 }
                 cmd = commands.recv() => self.send_raw_within(&mut sock, cmd.ok_or(DisconnectReason::ManualDisconnect)?, WRITE_TIMEOUT).await?,
                 changed = selected.changed() => {
                     changed.map_err(|_| DisconnectReason::ManualDisconnect)?;
-                    self.follow_selection(generation, &mut sock, &mut subscribed).await?;
-                    self.follow_watch(generation, &mut sock, &mut watched).await?;
+                    self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
+                    self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
+                }
+                changed = mode_rx.changed() => {
+                    if changed.is_err() { continue; }
+                    let next_mode = *mode_rx.borrow_and_update();
+                    if !next_mode.network_available || next_mode.network_epoch != dial_epoch {
+                        return Err(DisconnectReason::TransientNetwork);
+                    }
+                    if next_mode.background != mode.background {
+                        let (new_ping, new_idle) = ping_and_idle(next_mode.background, is_tunnel);
+                        let wall_now = SystemTime::now();
+                        let mono_now = Instant::now();
+                        if liveness.transition_idle_timeout(new_idle, &mut last_seen, wall_now, mono_now) {
+                            self.reset_backoff.store(true, Ordering::Release);
+                            return Err(DisconnectReason::TransientNetwork);
+                        }
+                        mode = next_mode;
+                        ping = interval_at(mono_now + new_ping, new_ping);
+                        ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                        if mode.background {
+                            bg_bootstrap_pending = !bootstrapped || fetch.is_some() || repoll || unauthorized || bootstrap_retries > 0;
+                        } else {
+                            next_poll = Instant::now();
+                            repoll = false;
+                            bootstrap_retries = 0;
+                        }
+                        self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
+                        self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
+                    } else {
+                        mode = next_mode;
+                    }
                 }
                 _ = ping.tick() => self.send(&mut sock, WsClientMsg::Ping { ts: unix_millis() }).await?,
-                _ = sleep_until(next_poll), if fetch.is_none() => { fetch = Some(bootstrap()); repoll = false; }
+                _ = sleep_until(next_poll), if fetch.is_none() && (!mode.background || bg_bootstrap_pending) => {
+                    fetch = Some(bootstrap());
+                    repoll = false;
+                }
                 polled = in_flight(&mut fetch) => {
                     if matches!(polled, Err(PollError::Unauthorized)) {
                         if unauthorized { return Err(DisconnectReason::AuthRevoked); }
                         unauthorized = true;
+                        bg_bootstrap_pending = true;
                         next_poll = Instant::now();
                         continue;
                     }
                     unauthorized = false;
-                    let changed = match polled {
+                    let (changed, retry_delay) = match polled {
                         Ok(b) => {
+                            bootstrapped = true;
+                            bg_bootstrap_pending = repoll;
+                            bootstrap_retries = 0;
                             let (c, stale_targets) = self.current(generation, |control| {
                                 let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(b);
                                 if let Some(route) = &mut control.route { route.merge(endpoints); }
-                                let stale = self.state.stale_selected_resync();
+                                let stale = if mode.background { Vec::new() } else { self.state.stale_selected_resync() };
                                 (c, stale)
                             })?;
-                            self.subscribe(&mut sock, stale_targets).await?;
-                            self.follow_selection(generation, &mut sock, &mut subscribed).await?;
-                            self.follow_watch(generation, &mut sock, &mut watched).await?;
-                            c
+                            if !mode.background {
+                                self.subscribe(&mut sock, stale_targets).await?;
+                            }
+                            self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
+                            self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
+                            (c, None)
                         }
-                        Err(_) => false,
+                        Err(_) if !mode.background || bg_bootstrap_pending => {
+                            let d = bootstrap_retry_delay(mode.background, bootstrap_retries);
+                            bootstrap_retries = bootstrap_retries.saturating_add(1);
+                            (false, Some(d))
+                        }
+                        Err(_) => (false, None),
                     };
-                    next_poll = Instant::now() + if repoll { Duration::ZERO } else { poll_rest(changed, self.state.busy()) };
+                    next_poll = Instant::now() + if repoll {
+                        Duration::ZERO
+                    } else if let Some(delay) = retry_delay {
+                        delay
+                    } else {
+                        poll_rest(changed, self.state.busy())
+                    };
                 }
                 _ = self.wake_reconnect.notified() => {
                     fetch = None;
+                    repoll = false;
+                    bootstrapped = false;
                     unauthorized = false;
                     next_poll = Instant::now();
+                    bg_bootstrap_pending = true;
+                    bootstrap_retries = 0;
                     if liveness.wake_probe.is_some() { continue; }
                     probe_id += 1;
                     self.send_within(&mut sock, WsClientMsg::Ping { ts: probe_id }, WAKE_PROBE_TIMEOUT).await?;
@@ -814,9 +1040,33 @@ impl Shared {
     async fn reconnect(&self, generation: u64) {
         self.reset_backoff.store(false, Ordering::Release);
         let _ = self.wake_reconnect.notified().now_or_never();
+        let mut mode_rx = self.power_tx.subscribe();
         let (mut policy, mut sweep) = (BackoffPolicy::default(), Sweep::default());
         let mut outages = Vec::new();
         loop {
+            if !mode_rx.borrow_and_update().network_available {
+                let _ = self.current(generation, |_| {
+                    self.state.set_connection(ConnectionStatus::Disconnected);
+                });
+                while !mode_rx.borrow_and_update().network_available {
+                    if mode_rx.changed().await.is_err() { return; }
+                }
+                reset_http_clients();
+                policy.reset();
+                outages.clear();
+                sweep = Sweep::default();
+                let _ = self.take_wake(&mut policy);
+                let _ = self.wake_reconnect.notified().now_or_never();
+                let _ = self.current(generation, |c| {
+                    if let Some(route) = &c.route {
+                        self.state.set_connection_details(
+                            ConnectionStatus::Connecting,
+                            Some(&route.active().http_base),
+                            None,
+                        );
+                    }
+                });
+            }
             // Bootstrap may have appended candidates during the previous exchange.
             let Ok(Some((target, idx, count))) = self.current(generation, |c| {
                 c.route.as_ref().map(|r| (r.target(), r.active_idx, r.candidates.len()))
@@ -824,18 +1074,34 @@ impl Shared {
             outages.resize_with(count, Outage::default);
             let outage = &mut outages[idx];
             let bootstrap = remote_bootstrap(&target.urls.http_base, target.auth.clone(), target.tunnel.clone());
-            let Err(mut reason) = self.session(generation, &target, &mut policy, outage, &*bootstrap).await else { return };
+            let dial_epoch = mode_rx.borrow_and_update().network_epoch;
+            let Err(mut reason) = self.session(generation, &target, &mut policy, outage, &*bootstrap, dial_epoch).await else { return };
+            let answered = outage.answered;
+            let cur_mode = *mode_rx.borrow_and_update();
+            if self.handle_network_interruption(generation, cur_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
+                continue;
+            }
             // Don't wait for a DNS probe before trying an untested fallback.
             let repinned = if reason == DisconnectReason::TransientNetwork
-                && (count == 1 || policy.attempt() > 0 || outage.answered)
+                && (count == 1 || policy.attempt() > 0 || answered)
                 && !self.reset_backoff.load(Ordering::Acquire)
+                && self.power_mode().network_available
                 && let Some(t) = &target.tunnel
                 && let Ok(doh) = Http::new(Some(t.clone()), DOH_TIMEOUT)
             {
-                self.diagnose(t, &doh, &target.urls.http_base, outage, &mut reason).await
+                let outage = &mut outages[idx];
+                tokio::select! {
+                    r = self.diagnose(t, &doh, &target.urls.http_base, outage, &mut reason) => r,
+                    _ = wait_network_lost(&mut mode_rx, dial_epoch) => false,
+                }
             } else {
                 false
             };
+            let post_diag_mode = *mode_rx.borrow_and_update();
+            if self.handle_network_interruption(generation, post_diag_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
+                continue;
+            }
+            let background = self.power_mode().background;
             let delay = self.current(generation, |c| {
                 let route = c.route.as_mut()?;
                 let had_live_session = c.outbound.is_some();
@@ -856,7 +1122,7 @@ impl Shared {
                     }
                     Some(0)
                 } else {
-                    sweep.retry(route, reason, &mut policy)
+                    sweep.retry(route, reason, &mut policy, background)
                 };
                 if let Some(retry_in_ms) = delay {
                     let status = ConnectionStatus::Reconnecting { attempt: policy.attempt(), retry_in_ms };
@@ -874,7 +1140,8 @@ impl Shared {
                 delay
             });
             let Ok(Some(ms)) = delay else { return };
-            if ms > 0 && self.backoff(ms, &mut policy).await {
+            if ms > 0 && self.backoff(ms, &mut policy, &mut mode_rx, dial_epoch).await {
+                reset_http_clients();
                 outages.clear();
                 sweep = Sweep::default();
             }
@@ -887,10 +1154,34 @@ pub struct MobileCoreEngine { shared: Arc<Shared> }
 impl MobileCoreEngine {
     pub fn new(on_change: OnChange) -> Result<Self, String> {
         let _ = shared_runtime()?;
+        let (power_tx, _) = watch::channel(PowerMode::default());
         Ok(Self { shared: Arc::new(Shared {
             generation: AtomicU64::new(0), control: Mutex::default(), state: MobileStateStore::default(),
-            on_change, reset_backoff: AtomicBool::new(false), wake_reconnect: Notify::new(),
+            on_change, reset_backoff: AtomicBool::new(false), wake_reconnect: Notify::new(), power_tx,
         }) })
+    }
+
+    pub fn set_background(&self, background: bool) {
+        self.shared.power_tx.send_if_modified(|mode| {
+            if mode.background == background {
+                return false;
+            }
+            mode.background = background;
+            true
+        });
+    }
+
+    pub fn set_network_available(&self, available: bool) {
+        self.shared.power_tx.send_if_modified(|mode| {
+            if mode.network_available == available {
+                return false;
+            }
+            mode.network_available = available;
+            if !available {
+                mode.network_epoch = mode.network_epoch.wrapping_add(1);
+            }
+            true
+        });
     }
 
     pub fn connect(&self, endpoint: &str, bearer_token: &str) -> Result<(), String> {
@@ -904,6 +1195,13 @@ impl MobileCoreEngine {
             }) => {
                 if let Some(current) = control.route.as_mut() {
                     current.merge(route.candidates);
+                }
+                if !self.shared.power_mode().network_available {
+                    self.shared.state.set_connection(ConnectionStatus::Disconnected);
+                    let v = self.shared.state.version();
+                    drop(control);
+                    (self.shared.on_change)(v);
+                    return Ok(());
                 }
                 drop(control);
                 self.network_changed();
@@ -1504,11 +1802,12 @@ mod tests {
         let (a, b) = duplex(buf);
         let (client, peer) = (WebSocketStream::from_raw_socket(a, Role::Client, None).await, WebSocketStream::from_raw_socket(b, Role::Server, None).await);
         let shared = e.shared.clone();
-        (peer, tokio::spawn(async move { shared.exchange(0, client, &mut BackoffPolicy::seeded(2), &*bs).await }))
+        let dial_epoch = shared.power_mode().network_epoch;
+        (peer, tokio::spawn(async move { shared.exchange(0, client, &mut BackoffPolicy::seeded(2), &*bs, false, dial_epoch).await }))
     }
     async fn link(e: &MobileCoreEngine, bs: Box<BootstrapSource>) -> (WebSocketStream<DuplexStream>, Session) { link_buffering(8192, e, bs).await }
     async fn eventually(e: &MobileCoreEngine, done: impl Fn(&Value) -> bool) -> Value {
-        timeout(Duration::from_secs(5), async { loop { let s = ui(e); if done(&s) { return s; } sleep(Duration::from_millis(10)).await; } }).await.expect("timeout")
+        timeout(Duration::from_secs(8), async { loop { let s = ui(e); if done(&s) { return s; } sleep(Duration::from_millis(10)).await; } }).await.expect("timeout")
     }
     async fn incoming(peer: &mut WebSocketStream<DuplexStream>) -> WsClientMsg {
         serde_json::from_slice(&timeout(Duration::from_secs(2), peer.next()).await.unwrap().unwrap().unwrap().into_data()).unwrap()
@@ -1594,17 +1893,17 @@ mod tests {
         }
         let mut sweep = Sweep::default();
         let mut policy = BackoffPolicy::seeded(4);
-        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy), Some(0));
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy, false), Some(0));
         assert_eq!((route.active_idx, policy.attempt()), (1, 0));
-        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy), Some(30_000));
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::TlsError, &mut policy, false), Some(30_000));
         assert_eq!((route.active_idx, policy.attempt()), (0, 1));
         for attempt in 2..=4 {
-            assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), Some(0));
-            assert!(sweep.retry(&mut route, DisconnectReason::TransientNetwork, &mut policy).is_some());
+            assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy, false), Some(0));
+            assert!(sweep.retry(&mut route, DisconnectReason::TransientNetwork, &mut policy, false).is_some());
             assert_eq!((route.active_idx, policy.attempt()), (0, attempt));
         }
-        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), Some(0));
-        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy), None);
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy, false), Some(0));
+        assert_eq!(sweep.retry(&mut route, DisconnectReason::EndpointGone, &mut policy, false), None);
     }
 
     #[tokio::test]
@@ -1860,13 +2159,17 @@ mod tests {
         drop(cache);
 
         let now = Instant::now();
-        let mut live = SessionLiveness { idle_deadline: now + Duration::from_millis(100), wake_probe: Some((2, now + WAKE_PROBE_TIMEOUT)) };
+        let mut live = SessionLiveness { idle_timeout: IDLE_TIMEOUT, idle_deadline: now + Duration::from_millis(100), wake_probe: Some((2, now + WAKE_PROBE_TIMEOUT)) };
         let inc = now + Duration::from_secs(1);
         assert!(live.deadline() == now + WAKE_PROBE_TIMEOUT && !live.received(&Frame::Msg(WsServerMsg::Pong { ts: 1 }), inc));
         for f in [Frame::Msg(WsServerMsg::Pong { ts: 2 }), Frame::Msg(hello(vec![])), Frame::Skip] {
             live.wake_probe = Some((2, now + WAKE_PROBE_TIMEOUT));
             assert!(live.received(&f, inc) && live.deadline() == inc + IDLE_TIMEOUT);
         }
+        assert_eq!(ping_and_idle(false, false), (Duration::from_secs(45), Duration::from_secs(105)));
+        assert_eq!(ping_and_idle(false, true), (Duration::from_secs(45), Duration::from_secs(105)));
+        assert_eq!(ping_and_idle(true, true), (Duration::from_secs(75), Duration::from_secs(210)));
+        assert_eq!(ping_and_idle(true, false), (Duration::from_secs(210), Duration::from_secs(450)));
         let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert!(!slept_through(t0, t0) && !slept_through(t0, t0 + IDLE_TIMEOUT) && !slept_through(t0, t0 - Duration::from_secs(8 * 3600)));
         assert!(slept_through(t0, t0 + IDLE_TIMEOUT + Duration::from_secs(1)) && slept_through(t0, t0 + Duration::from_secs(8 * 3600)));
@@ -2115,7 +2418,9 @@ mod tests {
         for _ in 0..6 { policy.next_delay_ms(); }
         assert!(engine.shared.take_wake(&mut policy) && policy.attempt() == 0);
         for _ in 0..6 { policy.next_delay_ms(); }
-        timeout(Duration::from_secs(2), async { tokio::join!(engine.shared.backoff(30_000, &mut policy), async { sleep(Duration::from_millis(50)).await; engine.shared.wake(); }) }).await.unwrap();
+        let mut mode_rx = engine.shared.power_tx.subscribe();
+        let dial_epoch = mode_rx.borrow().network_epoch;
+        timeout(Duration::from_secs(2), async { tokio::join!(engine.shared.backoff(30_000, &mut policy, &mut mode_rx, dial_epoch), async { sleep(Duration::from_millis(50)).await; engine.shared.wake(); }) }).await.unwrap();
         assert!(policy.attempt() == 0 && !flagged());
 
         let engine = engine_viewing("t");
@@ -2320,7 +2625,8 @@ mod tests {
         let shared = engine.shared.clone();
         let task = tokio::spawn(async move {
             let mut bo = BackoffPolicy::seeded(2); bo.next_delay_ms();
-            let res = shared.exchange(0, client, &mut bo, &*no_bootstrap()).await;
+            let dial_epoch = shared.power_mode().network_epoch;
+            let res = shared.exchange(0, client, &mut bo, &*no_bootstrap(), false, dial_epoch).await;
             assert_eq!(bo.attempt(), 0); res
         });
         assert!(engine.send_command_json(r#"{"op":"ping","ts":1}"#).is_err());
@@ -2478,5 +2784,396 @@ mod tests {
         assert_eq!(nf_json["error"], "attachment_not_found");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn background_mode_unsubscribes_and_stops_bootstrap_polling() {
+        let engine = engine_viewing("t1");
+        let polls = Arc::new(AtomicU64::new(0));
+        let p = polls.clone();
+        let bs: Box<BootstrapSource> = Box::new(move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(serde_json::from_value(json!({
+                    "capabilities": [], "cook_order": [], "threads": [snapshot("t1").thread]
+                })).unwrap())
+            })
+        });
+        let expected_sub = WsClientMsg::Subscribe { targets: vec![SubscribeTarget { thread_id: "t1".into(), epoch: Some("a".into()), after_seq: 0 }] };
+        let (mut peer, task) = link(&engine, bs).await;
+        push(&mut peer, hello(vec![snapshot("t1").thread])).await;
+        assert_eq!(incoming(&mut peer).await, expected_sub);
+        timeout(Duration::from_secs(2), async {
+            while polls.load(Ordering::SeqCst) < 1 { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+
+        // Enter background: unsubscribes active thread and stops periodic HTTP bootstrap polls.
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["t1".into()] });
+        let count_bg = polls.load(Ordering::SeqCst);
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), count_bg);
+
+        // Return to foreground: re-subscribes and triggers bootstrap refresh immediately.
+        engine.set_background(false);
+        assert_eq!(incoming(&mut peer).await, expected_sub);
+        timeout(Duration::from_secs(2), async {
+            while polls.load(Ordering::SeqCst) <= count_bg { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+
+        engine.disconnect();
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Err(DisconnectReason::ManualDisconnect));
+    }
+
+    #[tokio::test]
+    async fn offline_network_parks_reconnect_loop_with_zero_dials() {
+        let mut listener = Listener::bind().await;
+        let addr = listener.addr();
+        let dials = Arc::new(AtomicU64::new(0));
+        let d = dials.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                d.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    while ws.next().await.is_some() {}
+                }
+            }
+        });
+
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.set_network_available(false);
+        engine.connect(&format!("http://{addr}"), "fixture-token").unwrap();
+        let s = eventually(&engine, |u| u["connection"]["status"] == "disconnected").await;
+        assert_eq!(s["connection"]["status"], "disconnected");
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 0);
+
+        engine.set_network_available(true);
+        let connected = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(connected["connection"]["status"], "connected");
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        engine.disconnect();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn network_loss_exits_live_exchange_immediately() {
+        let engine = engine_viewing("t1");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![snapshot("t1").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        assert_eq!(ui(&engine)["connection"]["status"], "connected");
+
+        engine.set_network_available(false);
+        assert_eq!(timeout(Duration::from_secs(1), task).await.unwrap().unwrap(), Err(DisconnectReason::TransientNetwork));
+    }
+
+    #[tokio::test]
+    async fn network_loss_during_hello_exits_immediately() {
+        let engine = engine_viewing("t1");
+        let (_peer, task) = link(&engine, no_bootstrap()).await;
+        sleep(Duration::from_millis(30)).await;
+        engine.set_network_available(false);
+        assert_eq!(timeout(Duration::from_secs(1), task).await.unwrap().unwrap(), Err(DisconnectReason::TransientNetwork));
+    }
+
+    #[tokio::test]
+    async fn background_bootstrap_confirms_401_and_retries_after_unavailable() {
+        // First 401 in background must trigger the confirming second request and revoke.
+        let engine = engine_viewing("t1");
+        engine.set_background(true);
+        let calls = Arc::new(AtomicU64::new(0));
+        let c = calls.clone();
+        let src_401: Box<BootstrapSource> = Box::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(PollError::Unauthorized) })
+        });
+        let (mut peer, task) = link(&engine, src_401).await;
+        push(&mut peer, hello(vec![snapshot("t1").thread])).await;
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Err(DisconnectReason::AuthRevoked));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Unavailable must not clear bg_bootstrap_pending; returning to foreground/wake retries immediately.
+        let engine = engine_viewing("t2");
+        engine.set_background(true);
+        let attempts = Arc::new(AtomicU64::new(0));
+        let a = attempts.clone();
+        let src_flaky: Box<BootstrapSource> = Box::new(move || {
+            let n = a.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Err(PollError::Unavailable)
+                } else {
+                    Ok(serde_json::from_value(json!({
+                        "capabilities": [], "cook_order": [], "threads": [snapshot("t2").thread]
+                    })).unwrap())
+                }
+            })
+        });
+        let (mut peer, task) = link(&engine, src_flaky).await;
+        push(&mut peer, hello(vec![snapshot("t2").thread])).await;
+        timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::SeqCst) < 1 { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        // Enter foreground -> clears retry backoff and succeeds; returning to background must not start extra poll.
+        engine.set_background(false);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["t2".into()] });
+        let settled = attempts.load(Ordering::SeqCst);
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), settled);
+        engine.disconnect();
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Err(DisconnectReason::ManualDisconnect));
+    }
+
+    #[test]
+    fn bootstrap_retry_delay_backs_off_in_foreground_and_background() {
+        let fg: Vec<Duration> = (0..=5).map(|r| bootstrap_retry_delay(false, r)).collect();
+        assert_eq!(fg, [6, 12, 24, 48, 60, 60].map(Duration::from_secs));
+        let bg: Vec<Duration> = (0..=5).map(|r| bootstrap_retry_delay(true, r)).collect();
+        assert_eq!(bg, [15, 30, 60, 120, 240, 300].map(Duration::from_secs));
+    }
+
+    #[test]
+    fn mode_transition_checks_old_timeout_and_resets_last_seen() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mono_now = Instant::now();
+
+        // BG direct (450s) -> FG (105s) after 180s idle must NOT be treated as sleep.
+        let mut last_seen = t0;
+        let mut liveness = SessionLiveness {
+            idle_timeout: BG_DIRECT_IDLE_TIMEOUT,
+            idle_deadline: mono_now + BG_DIRECT_IDLE_TIMEOUT,
+            wake_probe: None,
+        };
+        let wall_now = t0 + Duration::from_secs(180);
+        assert!(!liveness.transition_idle_timeout(IDLE_TIMEOUT, &mut last_seen, wall_now, mono_now));
+        assert_eq!(last_seen, wall_now);
+        assert_eq!(liveness.idle_timeout, IDLE_TIMEOUT);
+        assert_eq!(liveness.idle_deadline, mono_now + IDLE_TIMEOUT);
+        assert!(!slept_through_with(last_seen, wall_now + Duration::from_secs(1), liveness.idle_timeout));
+
+        // Exceeding the old BG timeout on BG -> FG transition must report sleep.
+        let mut last_seen_bg = t0;
+        let mut liveness_bg = SessionLiveness {
+            idle_timeout: BG_DIRECT_IDLE_TIMEOUT,
+            idle_deadline: mono_now + BG_DIRECT_IDLE_TIMEOUT,
+            wake_probe: None,
+        };
+        assert!(liveness_bg.transition_idle_timeout(
+            IDLE_TIMEOUT,
+            &mut last_seen_bg,
+            t0 + BG_DIRECT_IDLE_TIMEOUT + Duration::from_secs(1),
+            mono_now,
+        ));
+
+        // Exceeding the old FG timeout on FG -> BG transition must report sleep.
+        let mut last_seen_fg = t0;
+        let mut liveness_fg = SessionLiveness {
+            idle_timeout: IDLE_TIMEOUT,
+            idle_deadline: mono_now + IDLE_TIMEOUT,
+            wake_probe: None,
+        };
+        assert!(liveness_fg.transition_idle_timeout(
+            BG_DIRECT_IDLE_TIMEOUT,
+            &mut last_seen_fg,
+            t0 + IDLE_TIMEOUT + Duration::from_secs(1),
+            mono_now,
+        ));
+    }
+
+    #[tokio::test]
+    async fn foreground_failed_bootstrap_still_retries_after_entering_background() {
+        let engine = engine_viewing("t3");
+        let attempts = Arc::new(AtomicU64::new(0));
+        let a = attempts.clone();
+        let src_flaky: Box<BootstrapSource> = Box::new(move || {
+            let n = a.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if n == 0 {
+                    Err(PollError::Unavailable)
+                } else {
+                    Ok(serde_json::from_value(json!({
+                        "capabilities": [], "cook_order": [], "threads": [snapshot("t3").thread]
+                    })).unwrap())
+                }
+            })
+        });
+        let (mut peer, task) = link(&engine, src_flaky).await;
+        push(&mut peer, hello(vec![snapshot("t3").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+
+        timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::SeqCst) < 1 { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["t3".into()] });
+
+        timeout(Duration::from_secs(9), async {
+            while attempts.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(25)).await; }
+        }).await.unwrap();
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        engine.disconnect();
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Err(DisconnectReason::ManualDisconnect));
+    }
+
+    #[tokio::test]
+    async fn unpark_publishes_connecting_and_duplicate_available_keeps_primary_candidate() {
+        let mut primary = Listener::bind().await;
+        let primary_addr = primary.addr();
+        let primary_url = format!("http://{primary_addr}");
+        let primary_dials = Arc::new(AtomicU64::new(0));
+        let pd = primary_dials.clone();
+        let primary_srv = tokio::spawn(async move {
+            while let Ok(stream) = primary.accept().await {
+                let pd = pd.clone();
+                tokio::spawn(async move {
+                    sleep(Duration::from_millis(350)).await;
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        pd.fetch_add(1, Ordering::SeqCst);
+                        let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                        while ws.next().await.is_some() {}
+                    }
+                });
+            }
+        });
+
+        let mut fallback = Listener::bind().await;
+        let fallback_addr = fallback.addr();
+        let fallback_url = format!("http://{fallback_addr}");
+        let fallback_dials = Arc::new(AtomicU64::new(0));
+        let fd = fallback_dials.clone();
+        let fallback_srv = tokio::spawn(async move {
+            while let Ok(stream) = fallback.accept().await {
+                fd.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    while ws.next().await.is_some() {}
+                }
+            }
+        });
+
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.set_network_available(false);
+        engine.connect(&format!("{primary_url}\n{fallback_url}"), "fixture-token").unwrap();
+        let parked = eventually(&engine, |u| u["connection"]["status"] == "disconnected").await;
+        assert_eq!(parked["connection"]["status"], "disconnected");
+        sleep(Duration::from_millis(120)).await;
+        assert_eq!(primary_dials.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_dials.load(Ordering::SeqCst), 0);
+
+        engine.set_network_available(true);
+        let connecting = eventually(&engine, |u| u["connection"]["status"] == "connecting").await;
+        assert_eq!(connecting["connection"]["status"], "connecting");
+        assert_eq!(connecting["endpoint"], primary_url);
+
+        // Duplicate availability signals during handshake must not cancel the dial or advance active_idx.
+        sleep(Duration::from_millis(60)).await;
+        engine.set_network_available(true);
+        sleep(Duration::from_millis(60)).await;
+        engine.set_network_available(true);
+
+        let connected = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(connected["endpoint"], primary_url);
+        assert_eq!(primary_dials.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_dials.load(Ordering::SeqCst), 0);
+        engine.disconnect();
+        primary_srv.abort();
+        fallback_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rapid_offline_online_bounce_restarts_live_session_without_shifting_candidate() {
+        let mut primary = Listener::bind().await;
+        let primary_addr = primary.addr();
+        let primary_url = format!("http://{primary_addr}");
+        let primary_dials = Arc::new(AtomicU64::new(0));
+        let pd = primary_dials.clone();
+        let primary_srv = tokio::spawn(async move {
+            while let Ok(stream) = primary.accept().await {
+                let pd = pd.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        pd.fetch_add(1, Ordering::SeqCst);
+                        let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                        while ws.next().await.is_some() {}
+                    }
+                });
+            }
+        });
+
+        let mut fallback = Listener::bind().await;
+        let fallback_addr = fallback.addr();
+        let fallback_url = format!("http://{fallback_addr}");
+        let fallback_dials = Arc::new(AtomicU64::new(0));
+        let fd = fallback_dials.clone();
+        let fallback_srv = tokio::spawn(async move {
+            while let Ok(stream) = fallback.accept().await {
+                fd.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    while ws.next().await.is_some() {}
+                }
+            }
+        });
+
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.connect(&format!("{primary_url}\n{fallback_url}"), "fixture-token").unwrap();
+        let first = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(first["endpoint"], primary_url);
+        assert_eq!(primary_dials.load(Ordering::SeqCst), 1);
+
+        // Synchronous offline -> online bounce must still restart the live session on primary.
+        engine.set_network_available(false);
+        engine.set_network_available(true);
+
+        timeout(Duration::from_secs(3), async {
+            while primary_dials.load(Ordering::SeqCst) < 2 { sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let second = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(second["endpoint"], primary_url);
+        assert_eq!(primary_dials.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_dials.load(Ordering::SeqCst), 0);
+        engine.disconnect();
+        primary_srv.abort();
+        fallback_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn backoff_exits_immediately_on_prior_network_bounce_or_offline() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let mut mode_rx = engine.shared.power_tx.subscribe();
+        let dial_epoch = mode_rx.borrow().network_epoch;
+        let mut policy = BackoffPolicy::seeded(1);
+        for _ in 0..4 { policy.next_delay_ms(); }
+        assert!(policy.attempt() > 0);
+
+        // Bounce completes before backoff() starts: must return true immediately and reset policy.
+        engine.set_network_available(false);
+        engine.set_network_available(true);
+        let woke = timeout(
+            Duration::from_millis(500),
+            engine.shared.backoff(30_000, &mut policy, &mut mode_rx, dial_epoch),
+        ).await.unwrap();
+        assert!(woke);
+        assert_eq!(policy.attempt(), 0);
+
+        // Going offline before backoff() starts: must return false immediately so reconnect() parks.
+        engine.set_network_available(false);
+        let woke_offline = timeout(
+            Duration::from_millis(500),
+            engine.shared.backoff(30_000, &mut policy, &mut mode_rx, dial_epoch),
+        ).await.unwrap();
+        assert!(!woke_offline);
     }
 }

@@ -40,6 +40,20 @@ impl BackoffPolicy {
             self.next_delay_ms()
         }
     }
+    pub(crate) fn next_delay_for_mode(&mut self, reason: DisconnectReason, background: bool) -> u64 {
+        if !background {
+            return self.next_delay_for(reason);
+        }
+        if reason == DisconnectReason::TlsError {
+            let delay = (60_000_u64 << self.attempt.min(4)).min(900_000);
+            self.attempt = self.attempt.saturating_add(1);
+            delay
+        } else {
+            let ceiling = (5_000_u64 << self.attempt.min(8)).min(900_000);
+            self.attempt = self.attempt.saturating_add(1);
+            self.rng.gen_range((ceiling / 2)..=ceiling)
+        }
+    }
     pub fn next_delay_ms(&mut self) -> u64 {
         let ceiling = (1000_u64 << self.attempt.min(5)).min(30_000);
         self.attempt = self.attempt.saturating_add(1);
@@ -60,5 +74,28 @@ mod tests {
         policy.reset();
         assert_eq!(policy.next_delay_for(DisconnectReason::TlsError), 30_000);
         assert_eq!(DisconnectReason::EndpointGone.terminal_status(), ConnectionStatus::RepairRequired { message: "endpoint_gone".into() });
+    }
+
+    #[test]
+    fn background_backoff_scales_to_fifteen_minutes_and_resets() {
+        let mut policy = BackoffPolicy::seeded(7);
+        for expected in [60_000, 120_000, 240_000, 480_000, 900_000, 900_000] {
+            assert_eq!(policy.next_delay_for_mode(DisconnectReason::TlsError, true), expected);
+        }
+        policy.reset();
+        assert_eq!(policy.next_delay_for_mode(DisconnectReason::TlsError, true), 60_000);
+
+        policy.reset();
+        let mut last = 0;
+        for step in 0..10u32 {
+            let ceiling = (5_000_u64 << step.min(8)).min(900_000);
+            let delay = policy.next_delay_for_mode(DisconnectReason::TransientNetwork, true);
+            assert!(delay >= ceiling / 2 && delay <= ceiling, "step {step}: {delay} not in {}..={ceiling}", ceiling / 2);
+            last = delay;
+        }
+        assert!(last >= 450_000 && last <= 900_000);
+        policy.reset();
+        let after_reset = policy.next_delay_for_mode(DisconnectReason::TransientNetwork, true);
+        assert!(after_reset >= 2_500 && after_reset <= 5_000);
     }
 }

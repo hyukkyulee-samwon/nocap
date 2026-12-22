@@ -2,6 +2,7 @@ package com.nocap.mobile
 
 import android.app.Application
 import android.app.KeyguardManager
+import android.os.SystemClock
 import com.nocap.mobile.core.ConnectionStatus
 import com.nocap.mobile.core.KeystoreVault
 import com.nocap.mobile.core.MobileUiState
@@ -26,6 +27,48 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal val VAULT_DELAYED_RETRY_BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
+internal const val BACKGROUND_SLEEP_GRACE_MS = 15_000L
+internal const val NETWORK_UNPARK_SUPPRESS_MS = 2_000L
+
+internal fun shouldSuppressNetworkCallbackAfterUnpark(
+    nowMs: Long,
+    suppressUntilMs: Long,
+    status: String,
+    suppressedNetworkId: Long?,
+    incomingNetworkId: Long?,
+): Boolean {
+    if (nowMs >= suppressUntilMs) return false
+    if (status != "connecting" && status != "disconnected") return false
+    return incomingNetworkId == null || suppressedNetworkId == null || incomingNetworkId == suppressedNetworkId
+}
+
+internal enum class BackgroundDisposition {
+    KeepAlive,
+    ScheduleSleep,
+    AlreadyManualDisconnect,
+    NoDevice,
+    TerminalStatus,
+}
+
+internal fun isTerminalConnectionStatus(status: String): Boolean =
+    status == "auth_revoked" || status == "update_required" || status == "repair_required"
+
+internal fun resolveBackgroundDisposition(
+    foreground: Boolean,
+    keepAlive: Boolean,
+    manualDisconnect: Boolean,
+    hasDevice: Boolean,
+    terminalStatus: Boolean = false,
+): BackgroundDisposition {
+    if (terminalStatus) return BackgroundDisposition.TerminalStatus
+    if (foreground || keepAlive) return BackgroundDisposition.KeepAlive
+    if (manualDisconnect) return BackgroundDisposition.AlreadyManualDisconnect
+    if (!hasDevice) return BackgroundDisposition.NoDevice
+    return BackgroundDisposition.ScheduleSleep
+}
+
+internal fun shouldDeferConnectInBackground(foreground: Boolean, keepAlive: Boolean): Boolean =
+    !foreground && !keepAlive
 
 internal enum class VaultRestoreDisposition {
     Connect,
@@ -78,6 +121,13 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private var nativeSignals = true
     private var networkSignal: Job? = null
     private var restoring: Job? = null
+    private var backgroundSleepJob: Job? = null
+    private var appForeground: Boolean = false
+    private var backgroundSuspended: Boolean = false
+    private var lastNetworkAvailable: Boolean = true
+    private var lastNetworkId: Long? = null
+    private var suppressNetworkWakeUntilMs: Long = 0L
+    private var suppressedNetworkId: Long? = null
     private var vaultUnavailable: Boolean = false
     private var submittedEndpoints = emptySet<String>()
     private var activeForegroundThreadKey: String? = null
@@ -134,8 +184,8 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                         recentAlerts = next.recentAlerts,
                         activeVisibleThreadKey = visibleThread,
                     )
-                    val keepService = next.connection.status != "auth_revoked" &&
-                        next.connection.status != "update_required" && !manualDisconnect
+                    val keepService = !isTerminalConnectionStatus(next.connection.status) &&
+                        !manualDisconnect && !backgroundSuspended
                     NocapConnectionService.syncServiceState(app, keepService, app.alertNotifier.settings)
                 }
             }
@@ -162,52 +212,176 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         activeForegroundThreadKey = epochAndThreadId
     }
 
-    fun connect(record: PairingRecord) {
+    fun setAppForeground(visible: Boolean): Boolean {
+        appForeground = visible
+        signal { NativeCore.nativeSetPowerMode(it, !visible) }
+        if (visible) {
+            backgroundSleepJob?.cancel()
+            backgroundSleepJob = null
+            val terminal = isTerminalConnectionStatus(mutableState.value.connection.status)
+            var reconnected = false
+            if (backgroundSuspended) {
+                backgroundSuspended = false
+                if (!manualDisconnect && !terminal) {
+                    reconnected = true
+                    device?.let { connect(it, forceReconnect = true) } ?: ensureConnectedFromVaultIfNeeded()
+                }
+            }
+            val paired = device != null && !manualDisconnect && !terminal
+            NocapConnectionService.syncServiceState(app, paired, app.alertNotifier.settings, fromForeground = true)
+            return reconnected
+        }
+        when (resolveBackgroundDisposition(
+            foreground = false,
+            keepAlive = app.alertNotifier.settings.backgroundKeepAlive,
+            manualDisconnect = manualDisconnect,
+            hasDevice = device != null,
+            terminalStatus = isTerminalConnectionStatus(mutableState.value.connection.status),
+        )) {
+            BackgroundDisposition.KeepAlive -> {
+                val paired = device != null && !manualDisconnect &&
+                    !isTerminalConnectionStatus(mutableState.value.connection.status)
+                NocapConnectionService.syncServiceState(app, paired, app.alertNotifier.settings)
+            }
+            BackgroundDisposition.ScheduleSleep -> {
+                NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+                if (!backgroundSuspended && backgroundSleepJob?.isActive != true) {
+                    backgroundSleepJob = scope.launch {
+                        delay(BACKGROUND_SLEEP_GRACE_MS)
+                        suspendForBackground()
+                    }
+                }
+            }
+            BackgroundDisposition.AlreadyManualDisconnect,
+            BackgroundDisposition.NoDevice,
+            BackgroundDisposition.TerminalStatus -> {
+                NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+            }
+        }
+        return false
+    }
+
+    private fun suspendForBackground() {
+        if (appForeground || app.alertNotifier.settings.backgroundKeepAlive || manualDisconnect ||
+            isTerminalConnectionStatus(mutableState.value.connection.status)
+        ) return
+        backgroundSuspended = true
+        restoring?.cancel()
+        restoring = null
+        networkSignal?.cancel()
+        networkSignal = null
+        suppressNetworkWakeUntilMs = 0L
+        suppressedNetworkId = null
+        if (handle != 0L) NativeCore.nativeDisconnect(handle)
+        if (mutableState.value.connection.status != "disconnected") {
+            publish(mutableState.value.copy(connection = ConnectionStatus(status = "disconnected")))
+        }
+        NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+    }
+
+    fun onKeepAliveChanged(enabled: Boolean) {
+        val terminal = isTerminalConnectionStatus(mutableState.value.connection.status)
+        if (enabled) {
+            backgroundSleepJob?.cancel()
+            backgroundSleepJob = null
+            if (backgroundSuspended && !manualDisconnect && !terminal) {
+                backgroundSuspended = false
+                device?.let { connect(it, forceReconnect = true) } ?: ensureConnectedFromVaultIfNeeded()
+            }
+        } else {
+            if (!appForeground) {
+                backgroundSleepJob?.cancel()
+                backgroundSleepJob = null
+                suspendForBackground()
+            }
+        }
+        val paired = device != null && !manualDisconnect && !backgroundSuspended && !terminal
+        NocapConnectionService.syncServiceState(app, paired, app.alertNotifier.settings, fromForeground = appForeground)
+    }
+
+    fun connect(record: PairingRecord, forceReconnect: Boolean = false) {
+        backgroundSleepJob?.cancel()
+        backgroundSleepJob = null
         restoring?.cancel()
         restoring = null
         vaultUnavailable = false
+        val candidates = record.allEndpoints()
+        check(candidates.isNotEmpty())
+        if (shouldDeferConnectInBackground(appForeground, app.alertNotifier.settings.backgroundKeepAlive)) {
+            device = record
+            manualDisconnect = false
+            backgroundSuspended = true
+            if (handle != 0L) NativeCore.nativeDisconnect(handle)
+            if (mutableState.value.connection.status != "disconnected" || mutableState.value.endpoint != candidates.first()) {
+                publish(mutableState.value.copy(
+                    endpoint = candidates.first(), advertisedEndpoints = emptyList(),
+                    connection = ConnectionStatus(status = "disconnected"),
+                ))
+            }
+            NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
+            return
+        }
+        backgroundSuspended = false
         val target = ensureHandle()
         check(target != 0L)
-        val alreadySameAndLive = !manualDisconnect && device == record &&
+        signal { NativeCore.nativeSetPowerMode(it, !appForeground) }
+        signal { NativeCore.nativeSetNetworkAvailable(it, lastNetworkAvailable) }
+        val alreadySameAndLive = !forceReconnect && !manualDisconnect && device == record &&
             mutableState.value.connection.status in setOf("connected", "connecting", "reconnecting")
         device = record
         manualDisconnect = false
         if (alreadySameAndLive) {
             notifyNetworkChanged()
         } else {
-            val candidates = record.allEndpoints()
-            check(candidates.isNotEmpty())
             submittedEndpoints = candidates.toSet()
+            suppressNetworkWakeUntilMs = if (lastNetworkAvailable) {
+                SystemClock.elapsedRealtime() + NETWORK_UNPARK_SUPPRESS_MS
+            } else {
+                0L
+            }
+            suppressedNetworkId = if (lastNetworkAvailable) lastNetworkId else null
             NativeCore.nativeConnect(target, candidates.joinToString("\n"), record.bearerToken)
             publish(mutableState.value.copy(
                 endpoint = candidates.first(), advertisedEndpoints = emptyList(),
-                connection = ConnectionStatus(status = "connecting"),
+                connection = ConnectionStatus(status = if (lastNetworkAvailable) "connecting" else "disconnected"),
             ))
         }
         NocapConnectionService.syncServiceState(app, true, app.alertNotifier.settings)
     }
 
     fun disconnect() {
+        backgroundSleepJob?.cancel()
+        backgroundSleepJob = null
+        backgroundSuspended = false
         manualDisconnect = true
         restoring?.cancel()
         restoring = null
+        suppressNetworkWakeUntilMs = 0L
+        suppressedNetworkId = null
         vaultUnavailable = false
         if (handle != 0L) NativeCore.nativeDisconnect(handle)
         NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
     }
 
     fun retireHandle() {
+        backgroundSleepJob?.cancel()
+        backgroundSleepJob = null
+        backgroundSuspended = false
         restoring?.cancel()
         restoring = null
         vaultUnavailable = false
         submittedEndpoints = emptySet()
         networkSignal?.cancel()
         networkSignal = null
+        suppressNetworkWakeUntilMs = 0L
+        suppressedNetworkId = null
         val old = handle
         handle = 0L
         if (old != 0L) NativeCore.nativeDestroy(old)
         device = null
         manualDisconnect = false
+        lastNetworkAvailable = true
+        lastNetworkId = null
         activeForegroundThreadKey = null
         publish(MobileUiState())
         NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
@@ -232,17 +406,90 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         return networkRecovery(status, manualDisconnect, untested)
     }
 
-    fun onNetworkChanged() {
+    private fun noteUnparkedDial(networkId: Long?) {
+        networkSignal?.cancel()
+        networkSignal = null
+        suppressNetworkWakeUntilMs = SystemClock.elapsedRealtime() + NETWORK_UNPARK_SUPPRESS_MS
+        suppressedNetworkId = networkId
+        if (mutableState.value.connection.status in setOf("disconnected", "connected", "reconnecting")) {
+            publish(mutableState.value.copy(connection = ConnectionStatus(status = "connecting")))
+        }
+    }
+
+    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null) {
+        val wasAvailable = lastNetworkAvailable
+        lastNetworkAvailable = available
+        lastNetworkId = if (available) networkId ?: lastNetworkId else null
+        signal { NativeCore.nativeSetNetworkAvailable(it, available) }
+        if (!available) {
+            networkSignal?.cancel()
+            networkSignal = null
+            suppressNetworkWakeUntilMs = 0L
+            suppressedNetworkId = null
+        } else if (!wasAvailable && !backgroundSuspended && !manualDisconnect && device != null) {
+            val status = mutableState.value.connection.status
+            if (!isTerminalConnectionStatus(status) && status != "error") {
+                noteUnparkedDial(lastNetworkId)
+            }
+        }
+    }
+
+    fun onNetworkChanged(available: Boolean = true, networkId: Long? = null) {
+        val wasAvailable = lastNetworkAvailable
+        lastNetworkAvailable = available
+        lastNetworkId = if (available) networkId ?: lastNetworkId else null
+        signal { NativeCore.nativeSetNetworkAvailable(it, available) }
+        if (!available) {
+            networkSignal?.cancel()
+            networkSignal = null
+            suppressNetworkWakeUntilMs = 0L
+            suppressedNetworkId = null
+            return
+        }
+        if (backgroundSuspended || manualDisconnect) return
         val paired = device
         if (paired == null) {
-            if (!manualDisconnect && vaultUnavailable) {
+            if (vaultUnavailable) {
                 ensureConnectedFromVaultIfNeeded()
             }
             return
         }
-        if (networkSignal?.isActive == true || recovery(paired) == NetworkRecovery.Ignore) return
+        val initialRecovery = recovery(paired)
+        if (!wasAvailable) {
+            // Rust core just unparked via nativeSetNetworkAvailable(true) and dials on its own.
+            // Only restart when the native loop had stopped (error or untested repair_required).
+            val status = mutableState.value.connection.status
+            if (initialRecovery == NetworkRecovery.Restart && status != "disconnected") {
+                connect(paired)
+            } else if (!isTerminalConnectionStatus(status) && status != "error") {
+                noteUnparkedDial(lastNetworkId)
+            }
+            return
+        }
+        if (shouldSuppressNetworkCallbackAfterUnpark(
+                SystemClock.elapsedRealtime(),
+                suppressNetworkWakeUntilMs,
+                mutableState.value.connection.status,
+                suppressedNetworkId,
+                networkId,
+            )
+        ) return
+        if (networkId != null && suppressedNetworkId != null && networkId != suppressedNetworkId) {
+            suppressNetworkWakeUntilMs = 0L
+            suppressedNetworkId = null
+        }
+        if (networkSignal?.isActive == true || initialRecovery == NetworkRecovery.Ignore) return
         networkSignal = scope.launch {
             delay(250)
+            if (backgroundSuspended || manualDisconnect) return@launch
+            if (shouldSuppressNetworkCallbackAfterUnpark(
+                    SystemClock.elapsedRealtime(),
+                    suppressNetworkWakeUntilMs,
+                    mutableState.value.connection.status,
+                    suppressedNetworkId,
+                    networkId,
+                )
+            ) return@launch
             val current = device ?: return@launch
             if (!current.samePairing(paired)) return@launch
             when (recovery(current)) {
