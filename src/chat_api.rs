@@ -2844,9 +2844,29 @@ mod tests {
         where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
         let reply = dispatch(&mut service, req).await;
         assert_eq!(reply.status(), StatusCode::OK);
+        let etag = reply.headers().get(header::ETAG).expect("bootstrap must emit ETag").to_str().unwrap().to_owned();
         let data = to_bytes(reply.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(body["endpoints"], serde_json::json!(["https://fixture.trycloudflare.com", "http://100.64.1.2:4748"]));
+
+        // Matching If-None-Match returns 304 Not Modified with empty body.
+        let req_304 = Request::get("/api/remote/bootstrap")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Body::empty()).unwrap();
+        let reply_304 = dispatch(&mut service, req_304).await;
+        assert_eq!(reply_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(reply_304.headers().get(header::ETAG).unwrap().to_str().unwrap(), etag);
+        assert!(to_bytes(reply_304.into_body(), 4096).await.unwrap().is_empty());
+
+        // Accept-Encoding: gzip compresses JSON responses.
+        let req_gz = Request::get("/api/remote/bootstrap")
+            .header("authorization", format!("Bearer {}", phone.bearer_token))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty()).unwrap();
+        let reply_gz = dispatch(&mut service, req_gz).await;
+        assert_eq!(reply_gz.status(), StatusCode::OK);
+        assert_eq!(reply_gz.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()), Some("gzip"));
     }
 
     #[tokio::test]

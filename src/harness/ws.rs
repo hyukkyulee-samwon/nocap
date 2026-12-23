@@ -43,6 +43,8 @@ impl WsHeartbeat {
 const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
+const REMOTE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
+const REMOTE_WATCH_ACTIVE_RECHECK_TICKS: u32 = 3;
 const WATCH_MISS_TOLERANCE: u32 = 3;
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
@@ -92,6 +94,7 @@ pub struct WsDevice {
     pub scope: Box<dyn Fn() -> Option<RemoteScope> + Send + Sync>,
 }
 
+#[derive(Debug)]
 enum Outgoing {
     Msg(WsServerMsg),
     Watch { generation: u64, resume_id: Option<String>, msg: WsServerMsg },
@@ -100,9 +103,16 @@ enum Outgoing {
 
 fn watch_frame_visible(view: &HarnessManager, current: u64, generation: u64, resume_id: Option<&str>, msg: &WsServerMsg) -> bool {
     if generation != current { return false; }
-    if view.is_remote() && let WsServerMsg::SessionSnapshot { transcript } = msg {
-        return view.may_resume(transcript.provider, &transcript.id)
-            && resume_id.is_none_or(|id| id == transcript.id || view.may_resume(transcript.provider, id));
+    if view.is_remote() {
+        let target = match msg {
+            WsServerMsg::SessionSnapshot { transcript } => Some((transcript.provider, transcript.id.as_str())),
+            WsServerMsg::SessionDelta { delta } => Some((delta.provider, delta.id.as_str())),
+            _ => None,
+        };
+        if let Some((provider, id)) = target {
+            return view.may_resume(provider, id)
+                && resume_id.is_none_or(|rid| rid == id || view.may_resume(provider, rid));
+        }
     }
     true
 }
@@ -267,7 +277,7 @@ pub async fn serve_ws_with_heartbeat(
                         handle.abort();
                     }
                 }
-                Ok(WsClientMsg::WatchSession { provider, session_id }) => {
+                Ok(WsClientMsg::WatchSession { provider, session_id, supports_delta }) => {
                     let generation = watch_generation.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some((_, _, handle)) = session_watch.take() { handle.abort(); }
                     if session_id.is_empty() || session_id.len() > MAX_THREAD_ID {
@@ -280,6 +290,7 @@ pub async fn serve_ws_with_heartbeat(
                             provider,
                             session_id.clone(),
                             generation,
+                            supports_delta,
                         ));
                         session_watch = Some((provider, session_id, handle));
                     } else {
@@ -459,13 +470,19 @@ async fn watch_session(
     provider: Provider,
     session_id: String,
     generation: u64,
+    supports_delta: bool,
 ) {
     let mut last_stamp = None;
-    let mut last_fp = None;
+    let mut last_sent: Option<RemoteSessionTranscript> = None;
     let mut last_was_active = false;
     let mut ticks_since_refresh = 0u32;
     let mut misses = 0;
-    let mut tick = tokio::time::interval(WATCH_POLL_INTERVAL);
+    let (poll_interval, recheck_ticks) = if view.is_remote() {
+        (REMOTE_WATCH_POLL_INTERVAL, REMOTE_WATCH_ACTIVE_RECHECK_TICKS)
+    } else {
+        (WATCH_POLL_INTERVAL, WATCH_ACTIVE_RECHECK_TICKS)
+    };
+    let mut tick = tokio::time::interval(poll_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
@@ -474,8 +491,8 @@ async fn watch_session(
         let sid = session_id.clone();
         let Ok(stamp) = tokio::task::spawn_blocking(move || stamp_fn(provider, &sid)).await else { return };
         let changed = stamp != last_stamp;
-        let refresh_due = last_was_active && ticks_since_refresh >= WATCH_ACTIVE_RECHECK_TICKS;
-        if last_fp.is_some() && misses == 0 && !changed && !refresh_due { continue; }
+        let refresh_due = last_was_active && ticks_since_refresh >= recheck_ticks;
+        if last_sent.is_some() && misses == 0 && !changed && !refresh_due { continue; }
         ticks_since_refresh = 0;
         let load = watcher.load.clone();
         let v = view.clone();
@@ -491,12 +508,19 @@ async fn watch_session(
         misses = 0;
         last_stamp = stamp;
         last_was_active = transcript.status == "active";
-        let fp = (transcript.revision, transcript.status.clone(), transcript.turn_completed, transcript.live_activity.clone(), transcript.items.len());
-        if changed || last_fp.as_ref() != Some(&fp) {
-            last_fp = Some(fp);
-            let msg = WsServerMsg::SessionSnapshot { transcript };
-            if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
+        if last_sent.as_ref() == Some(&transcript) {
+            continue;
         }
+        let msg = if supports_delta
+            && let Some(prev) = last_sent.as_ref()
+            && let Some(delta) = prev.diff_to(&transcript)
+        {
+            WsServerMsg::SessionDelta { delta }
+        } else {
+            WsServerMsg::SessionSnapshot { transcript: transcript.clone() }
+        };
+        last_sent = Some(transcript);
+        if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
     }
 }
 
@@ -717,7 +741,7 @@ mod mobile_alert_tests {
             }),
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12));
+        let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12, false));
         for revision in [1, 2] {
             let frame = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
             assert!(matches!(frame, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::SessionSnapshot { transcript }, .. }) if transcript.revision == revision));
@@ -761,7 +785,7 @@ mod mobile_alert_tests {
         };
         let provider = Provider::Antigravity;
         for id in ["conv-1", "conv-2"] {
-            send(&mut socket, WsClientMsg::WatchSession { provider, session_id: id.into() }).await;
+            send(&mut socket, WsClientMsg::WatchSession { provider, session_id: id.into(), supports_delta: false }).await;
             assert!(matches!(next(&mut socket).await, WsServerMsg::SessionSnapshot { transcript }
                 if transcript.id == id && transcript.revision == 1 && !transcript.turn_completed));
         }
@@ -812,5 +836,84 @@ mod mobile_alert_tests {
             },
         ).await;
         assert!(matches!(ok_id_reply, WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "thread_not_found"));
+    }
+
+    #[tokio::test]
+    async fn watch_session_sends_delta_when_opted_in_and_skips_identical_transcripts() {
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        let stamp_ver = Arc::new(AtomicU64::new(1));
+        let step = Arc::new(AtomicU64::new(0));
+        let sv = stamp_ver.clone();
+        let st = step.clone();
+        let item = |id: &str, text: &str| ChatItem {
+            id: id.into(), turn_id: None, role: ChatRole::Assistant, kind: ChatItemKind::Message,
+            text: text.into(), title: None, status: None, tool_name: None, command: None, cwd: None,
+            diff: None, parent_tool_use_id: None, plan_steps: vec![], metadata: serde_json::Value::Null,
+            timestamp: "2026-12-23T00:00:00Z".into(),
+        };
+        let mk_tr = move |provider: Provider, id: &str, rev: u64, count: usize| WatchedTranscript {
+            resume_id: Some(id.into()),
+            transcript: RemoteSessionTranscript {
+                id: id.into(), provider, title: "Delta test".into(), cwd: None, project: None,
+                cli_resumable: true, status: "active".into(), turn_completed: false, active_run: true,
+                live_activity: Some("Working".into()), updated_at: Some("2026-12-23T00:00:00Z".into()),
+                revision: rev, latest_plan: vec![],
+                items: (0..count).map(|i| item(&format!("m{i}"), &format!("body {i}"))).collect(),
+            },
+        };
+        let watcher = SessionWatcher {
+            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, sv.load(Ordering::SeqCst)))),
+            load: Arc::new(move |_, p, id, _| {
+                let s = st.load(Ordering::SeqCst);
+                let (rev, count) = match s {
+                    0 => (1, 2),
+                    1 => (1, 2), // Bumped stamp, identical transcript -> must be skipped!
+                    _ => (2, 3), // Appended 1 item -> must emit SessionDelta!
+                };
+                Some(mk_tr(p, id, rev, count))
+            }),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let watch = tokio::spawn(watch_session(manager.clone(), tx, watcher, Provider::Claude, "sess-delta".into(), 9, true));
+
+        let first = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
+        let Some(Outgoing::Watch { generation: 9, msg: WsServerMsg::SessionSnapshot { transcript: base }, .. }) = first else {
+            panic!("expected initial SessionSnapshot, got {first:?}");
+        };
+        assert_eq!((base.revision, base.items.len()), (1, 2));
+
+        // Bump file stamp without changing transcript content: must NOT retransmit.
+        step.store(1, Ordering::SeqCst);
+        stamp_ver.store(2, Ordering::SeqCst);
+        let skipped = timeout(Duration::from_millis(650), rx.recv()).await;
+        assert!(skipped.is_err(), "identical transcript must not be resent: {skipped:?}");
+
+        // Append one item: must send compact SessionDelta reconstructing exact transcript.
+        step.store(2, Ordering::SeqCst);
+        stamp_ver.store(3, Ordering::SeqCst);
+        let second = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
+        let Some(Outgoing::Watch { generation: 9, msg: WsServerMsg::SessionDelta { delta }, .. }) = second else {
+            panic!("expected SessionDelta, got {second:?}");
+        };
+        assert_eq!((delta.base_revision, delta.base_item_count, delta.drop_prefix, delta.keep_len, delta.items.len()), (1, 2, 0, 2, 1));
+        let rebuilt = base.apply_delta(&delta).unwrap();
+        assert_eq!((rebuilt.revision, rebuilt.items.len()), (2, 3));
+        assert_eq!(rebuilt.items[2].id, "m2");
+
+        // Remote visibility guard must also enforce may_resume on SessionDelta.
+        let private_chat: HarnessThreadSummary = serde_json::from_value(json!({
+            "thread_id": "priv-delta", "native_resume_id": "sess-delta", "epoch": "epoch",
+            "provider": "claude", "title": "private", "status": "idle",
+            "settings": ProviderSettings::default_for(Provider::Claude),
+            "pending_approval_count": 0, "last_seq": 0, "updated_at": "now", "remote_shared": false
+        })).unwrap();
+        manager.insert(private_chat, "fixture".into()).unwrap();
+        let remote_view = manager.remote_only();
+        assert!(!watch_frame_visible(&remote_view, 9, 9, Some("sess-delta"), &WsServerMsg::SessionDelta { delta: delta.clone() }));
+        manager.threads_mut().get_mut("priv-delta").unwrap().ready = true;
+        manager.modify_summary("priv-delta", |t| t.remote_shared = true);
+        assert!(watch_frame_visible(&remote_view, 9, 9, Some("sess-delta"), &WsServerMsg::SessionDelta { delta }));
+
+        watch.abort();
     }
 }

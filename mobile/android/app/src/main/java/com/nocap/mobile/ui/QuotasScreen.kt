@@ -2678,9 +2678,7 @@ private fun AlertSettingsDialog(
                         tr("꺼짐 (배터리 절약 · 권장) · 앱을 닫으면 15초 후 연결을 종료합니다", "Off (battery saver · recommended) · Disconnects 15s after leaving the app")
                     },
                 ) { prefs(ui.notifySessionDone, ui.notifyQuotaReset, it) }
-                if (ui.backgroundKeepAlive) {
-                    BatteryOptimizationButton()
-                }
+                BatteryOptimizationButton(backgroundKeepAlive = ui.backgroundKeepAlive)
                 HorizontalDivider(color = colors.outlineVariant)
                 SettingSwitchRow(
                     tr("Mac 데스크톱 팝업 알림", "Mac desktop popups"),

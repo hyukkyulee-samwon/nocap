@@ -37,30 +37,56 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import kotlin.math.roundToInt
 
+internal enum class BatterySettingAction { None, RecommendUnrestricted, RecommendOptimized }
+
+internal fun resolveBatterySettingAction(
+    backgroundKeepAlive: Boolean,
+    ignoringBatteryOptimizations: Boolean,
+): BatterySettingAction = when {
+    backgroundKeepAlive && !ignoringBatteryOptimizations -> BatterySettingAction.RecommendUnrestricted
+    !backgroundKeepAlive && ignoringBatteryOptimizations -> BatterySettingAction.RecommendOptimized
+    else -> BatterySettingAction.None
+}
+
 @Composable
-internal fun BatteryOptimizationButton() {
+internal fun BatteryOptimizationButton(backgroundKeepAlive: Boolean) {
     val context = LocalContext.current
-    var restricted by remember(context) { mutableStateOf(false) }
+    var ignoring by remember(context) { mutableStateOf<Boolean?>(null) }
     LifecycleResumeEffect(context) {
-        restricted = runCatching {
-            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == false
-        }.getOrDefault(false)
+        ignoring = runCatching {
+            context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName)
+        }.getOrNull()
         onPauseOrDispose {}
     }
-    if (!restricted) return
+    val knownIgnoring = ignoring ?: return
+    val action = resolveBatterySettingAction(backgroundKeepAlive, knownIgnoring)
+    if (action == BatterySettingAction.None) return
     val korean = LocalConfiguration.current.locales[0].language == "ko"
     AssistChip(
         onClick = {
-            runCatching {
-                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            }.recoverCatching {
-                // Some OEMs only expose battery controls in the per-app settings.
-                context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", context.packageName, null)))
+            val primary = if (action == BatterySettingAction.RecommendOptimized) {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            } else {
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
             }
+            val fallback = if (action == BatterySettingAction.RecommendOptimized) {
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+            }
+            runCatching { context.startActivity(primary) }
+                .recoverCatching { context.startActivity(fallback) }
         },
         leadingIcon = { Icon(Icons.Outlined.Bolt, null, Modifier.size(16.dp)) },
-        label = { Text(if (korean) "백그라운드 절전 해제" else "Unrestricted battery") },
+        label = {
+            Text(
+                if (action == BatterySettingAction.RecommendOptimized) {
+                    if (korean) "안드로이드 배터리 '최적화'로 되돌리기" else "Restore Android battery to Optimized"
+                } else {
+                    if (korean) "백그라운드 절전 해제" else "Unrestricted battery"
+                }
+            )
+        },
     )
 }
 
