@@ -204,6 +204,7 @@ struct Inner {
     discovered: HashSet<String>,
     watch_target: Option<(Provider, String)>,
     watch_version: u64,
+    needs_watch_resync: bool,
     accepted_sessions: HashMap<(String, String), AcceptedSessionStatus>,
     threads_dirty: bool,
     cwds_dirty: bool,
@@ -372,6 +373,7 @@ impl Inner {
             if let Some(alias) = alias { self.remember_session(alias, &accepted); }
         }
         self.remember_session(key, &accepted);
+        self.needs_watch_resync = false;
         self.ui.watched_session_ended = false;
         self.ui.watched_session = Some(tr);
         changed
@@ -444,6 +446,7 @@ impl MobileStateStore {
                 if inner.ui.epoch.as_ref().is_some_and(|old| *old != epoch) {
                     inner.ui.watched_session = None;
                     inner.ui.watched_session_ended = false;
+                    inner.needs_watch_resync = false;
                     inner.accepted_sessions.clear();
                     for row in &mut inner.ui.recent_sessions { row.revision = 0; }
                     inner.ordered.clear();
@@ -486,6 +489,20 @@ impl MobileStateStore {
             }
             WsServerMsg::SessionSnapshot { transcript } => {
                 if !inner.accept_transcript(transcript) { return Vec::new(); }
+            }
+            WsServerMsg::SessionDelta { delta } => {
+                if !inner.watch_target.as_ref().is_some_and(|(p, id)| *p == delta.provider && id == &delta.id) {
+                    return Vec::new();
+                }
+                if inner.ui.watched_session.as_ref().is_some_and(|cur| delta.revision < cur.revision) {
+                    return Vec::new();
+                }
+                if let Some(reconstructed) = inner.ui.watched_session.as_ref().and_then(|cur| cur.apply_delta(&delta)) {
+                    if !inner.accept_transcript(reconstructed) { return Vec::new(); }
+                } else {
+                    inner.needs_watch_resync = true;
+                    return Vec::new();
+                }
             }
             WsServerMsg::Event { event } => {
                 if inner.awaiting_snapshot.contains(&event.thread_id) { return Vec::new(); }
@@ -605,6 +622,7 @@ impl MobileStateStore {
                 inner.ui.watched_session = None;
             }
             inner.ui.watched_session_ended = false;
+            inner.needs_watch_resync = false;
             inner.watch_target = target;
             inner.bump();
             inner.watch_version = inner.ui.version;
@@ -613,8 +631,13 @@ impl MobileStateStore {
 
     pub(crate) fn end_session_watch(&self) {
         let mut inner = self.lock();
+        inner.needs_watch_resync = false;
         inner.ui.watched_session_ended = true;
         inner.bump();
+    }
+
+    pub(crate) fn take_watch_resync(&self) -> bool {
+        std::mem::take(&mut self.lock().needs_watch_resync)
     }
 
     pub fn watched_target(&self) -> Option<(Provider, String)> {
@@ -1237,5 +1260,63 @@ mod tests {
         let stale = store.stale_selected_resync();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].thread_id, "t1");
+    }
+
+    #[test]
+    fn session_delta_applies_rolling_updates_ignores_stale_and_requests_resync_on_mismatch() {
+        use chat_protocol::{ChatItem, ChatRole};
+        let store = MobileStateStore::default();
+        store.watch_session(Some((Provider::Claude, "sess-1".into())));
+        let mk_item = |id: &str, text: &str| ChatItem {
+            id: id.into(), turn_id: None, role: ChatRole::Assistant, kind: ChatItemKind::Message,
+            text: text.into(), title: None, status: None, tool_name: None, command: None, cwd: None,
+            diff: None, parent_tool_use_id: None, plan_steps: vec![], metadata: Value::Null,
+            timestamp: "2026-12-23T00:00:00Z".into(),
+        };
+        let mk_tr = |rev: u64, items: Vec<ChatItem>| RemoteSessionTranscript {
+            id: "sess-1".into(), provider: Provider::Claude, title: "Watch".into(),
+            cwd: None, project: None, cli_resumable: true, status: "active".into(),
+            turn_completed: false, active_run: true, live_activity: None,
+            updated_at: Some("2026-12-23T00:00:00Z".into()), revision: rev,
+            latest_plan: vec![], items,
+        };
+
+        // Missing baseline triggers resync.
+        let orphan_base = mk_tr(1, vec![mk_item("a", "1")]);
+        let orphan_next = mk_tr(2, vec![mk_item("a", "1"), mk_item("b", "2")]);
+        let orphan_delta = orphan_base.diff_to(&orphan_next).unwrap();
+        store.apply_server_msg(WsServerMsg::SessionDelta { delta: orphan_delta.clone() });
+        assert!(store.take_watch_resync());
+        assert!(!store.take_watch_resync());
+
+        // Seed snapshot, then apply rolling delta.
+        let items0 = vec![mk_item("a", "1"), mk_item("b", "2"), mk_item("c", "3")];
+        let s0 = mk_tr(1, items0.clone());
+        store.apply_server_msg(WsServerMsg::SessionSnapshot { transcript: s0.clone() });
+        let s1 = mk_tr(2, vec![items0[1].clone(), items0[2].clone(), mk_item("d", "4")]);
+        let d1 = s0.diff_to(&s1).unwrap();
+        store.apply_server_msg(WsServerMsg::SessionDelta { delta: d1 });
+        let ui = view(&store);
+        assert_eq!(ui["watched_session"]["revision"], 2);
+        assert_eq!(ui["watched_session"]["items"].as_array().unwrap().len(), 3);
+        assert_eq!(ui["watched_session"]["items"][0]["id"], "b");
+        assert_eq!(ui["watched_session"]["items"][2]["id"], "d");
+        assert!(!store.take_watch_resync());
+
+        // Stale delta (rev < 2) and unwatched session delta are ignored without resync.
+        let mut stale = orphan_delta;
+        stale.revision = 1;
+        store.apply_server_msg(WsServerMsg::SessionDelta { delta: stale });
+        assert!(!store.take_watch_resync());
+        let mut wrong_id = s1.diff_to(&mk_tr(3, vec![items0[2].clone(), mk_item("d", "4")])).unwrap();
+        wrong_id.id = "other".into();
+        store.apply_server_msg(WsServerMsg::SessionDelta { delta: wrong_id });
+        assert!(!store.take_watch_resync());
+
+        // Mismatched base_revision requests resync.
+        let mut bad_base = s0.diff_to(&mk_tr(3, vec![items0[1].clone(), mk_item("e", "5")])).unwrap();
+        bad_base.base_revision = 99;
+        store.apply_server_msg(WsServerMsg::SessionDelta { delta: bad_base });
+        assert!(store.take_watch_resync());
     }
 }

@@ -5,8 +5,10 @@ import com.nocap.mobile.core.MobileAlert
 import com.nocap.mobile.core.MobileAlertCategory
 import com.nocap.mobile.core.MobileAlertTarget
 import com.nocap.mobile.ui.AlertPrefsState
+import com.nocap.mobile.ui.BatterySettingAction
 import com.nocap.mobile.ui.MobileAlertRules
 import com.nocap.mobile.ui.MobileAlertSettings
+import com.nocap.mobile.ui.resolveBatterySettingAction
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -211,5 +213,12 @@ class MobileAlertRulesTest {
         assertFalse(shouldSuppressNetworkCallbackAfterUnpark(100L, 2_100L, "reconnecting", 101L, 101L))
         assertFalse(shouldSuppressNetworkCallbackAfterUnpark(2_100L, 2_100L, "connecting", 101L, 101L))
         assertFalse(shouldSuppressNetworkCallbackAfterUnpark(2_500L, 2_100L, "disconnected", 101L, 101L))
+    }
+
+    @Test fun resolvesBatterySettingActionForAllCombinations() {
+        assertEquals(BatterySettingAction.None, resolveBatterySettingAction(backgroundKeepAlive = false, ignoringBatteryOptimizations = false))
+        assertEquals(BatterySettingAction.RecommendOptimized, resolveBatterySettingAction(backgroundKeepAlive = false, ignoringBatteryOptimizations = true))
+        assertEquals(BatterySettingAction.RecommendUnrestricted, resolveBatterySettingAction(backgroundKeepAlive = true, ignoringBatteryOptimizations = false))
+        assertEquals(BatterySettingAction.None, resolveBatterySettingAction(backgroundKeepAlive = true, ignoringBatteryOptimizations = true))
     }
 }

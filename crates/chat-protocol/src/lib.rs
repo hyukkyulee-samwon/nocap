@@ -319,6 +319,24 @@ wire! {
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub latest_plan: Vec<PlanStep>,
         #[serde(default)] pub items: Vec<ChatItem>,
     }
+    /// Incremental update to a watched Mac session transcript (`WsServerMsg::SessionDelta`).
+    /// Client keeps `existing.items[drop_prefix .. drop_prefix + keep_len]` and appends `items`.
+    pub struct RemoteSessionDelta {
+        pub id: String, pub provider: HarnessProvider, pub title: String,
+        #[serde(default)] pub cwd: Option<String>, #[serde(default)] pub project: Option<String>,
+        #[serde(default = "default_true")] pub cli_resumable: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")] pub status: String,
+        #[serde(default, skip_serializing_if = "is_false")] pub turn_completed: bool,
+        #[serde(default, skip_serializing_if = "is_false")] pub active_run: bool,
+        pub live_activity: Option<String>, pub updated_at: Option<String>,
+        #[serde(default)] pub revision: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub latest_plan: Vec<PlanStep>,
+        #[serde(default)] pub base_revision: u64,
+        #[serde(default)] pub base_item_count: usize,
+        #[serde(default)] pub drop_prefix: usize,
+        #[serde(default)] pub keep_len: usize,
+        #[serde(default)] pub items: Vec<ChatItem>,
+    }
     #[derive(Eq)]
     pub struct RemoteSessionSearchQuery {
         pub q: String,
@@ -357,7 +375,12 @@ wire! {
 pub enum WsClientMsg {
     Subscribe { targets: Vec<SubscribeTarget> },
     Unsubscribe { thread_ids: Vec<String> },
-    WatchSession { provider: Provider, session_id: String },
+    WatchSession {
+        provider: Provider,
+        session_id: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        supports_delta: bool,
+    },
     UnwatchSession { provider: Provider, session_id: String },
     CreateThread {
         command_id: String, provider: Provider,
@@ -399,6 +422,7 @@ pub enum WsServerMsg {
     },
     CookOrderUpdated { cook_order: Vec<CookOrderProjection> },
     SessionSnapshot { transcript: RemoteSessionTranscript },
+    SessionDelta { delta: RemoteSessionDelta },
     MobileAlert { alert: MobileAlert },
     Pong { ts: u64 },
     Error { #[serde(default, skip_serializing_if = "Option::is_none")] thread_id: Option<String>, code: String, message: String },
@@ -646,6 +670,88 @@ pub enum ApplyOutcome {
 pub struct OrderedThreadState {
     pub snapshot: ThreadSnapshot,
     gap_buffer: BTreeMap<u64, HarnessEvent>,
+}
+
+impl RemoteSessionTranscript {
+    /// Computes an incremental delta from `self` to `next`, returning `None` when no prefix
+    /// (with optional rolling-window front eviction) can be reused.
+    pub fn diff_to(&self, next: &RemoteSessionTranscript) -> Option<RemoteSessionDelta> {
+        if self.id != next.id || self.provider != next.provider {
+            return None;
+        }
+        let k0 = self.items.iter().zip(&next.items).take_while(|(a, b)| a == b).count();
+        let (mut best_drop, mut best_keep) = (0usize, k0);
+        if k0 < next.items.len() && !next.items.is_empty() {
+            let first = &next.items[0];
+            for d in 1..self.items.len() {
+                if &self.items[d] != first {
+                    continue;
+                }
+                let kd = self.items[d..].iter().zip(&next.items).take_while(|(a, b)| a == b).count();
+                if kd > best_keep {
+                    best_drop = d;
+                    best_keep = kd;
+                }
+            }
+        }
+        if best_keep == 0 {
+            return None;
+        }
+        Some(RemoteSessionDelta {
+            id: next.id.clone(),
+            provider: next.provider,
+            title: next.title.clone(),
+            cwd: next.cwd.clone(),
+            project: next.project.clone(),
+            cli_resumable: next.cli_resumable,
+            status: next.status.clone(),
+            turn_completed: next.turn_completed,
+            active_run: next.active_run,
+            live_activity: next.live_activity.clone(),
+            updated_at: next.updated_at.clone(),
+            revision: next.revision,
+            latest_plan: next.latest_plan.clone(),
+            base_revision: self.revision,
+            base_item_count: self.items.len(),
+            drop_prefix: best_drop,
+            keep_len: best_keep,
+            items: next.items[best_keep..].to_vec(),
+        })
+    }
+
+    /// Applies `delta` onto `self`, verifying exact base revision, item count, and slice bounds.
+    pub fn apply_delta(&self, delta: &RemoteSessionDelta) -> Option<RemoteSessionTranscript> {
+        if self.id != delta.id
+            || self.provider != delta.provider
+            || self.revision != delta.base_revision
+            || self.items.len() != delta.base_item_count
+        {
+            return None;
+        }
+        let end = delta.drop_prefix.checked_add(delta.keep_len)?;
+        if end > self.items.len() {
+            return None;
+        }
+        let mut items = Vec::with_capacity(delta.keep_len + delta.items.len());
+        items.extend_from_slice(&self.items[delta.drop_prefix..end]);
+        items.extend(delta.items.iter().cloned());
+        Some(RemoteSessionTranscript {
+            id: delta.id.clone(),
+            provider: delta.provider,
+            title: delta.title.clone(),
+            cwd: delta.cwd.clone(),
+            project: delta.project.clone(),
+            cli_resumable: delta.cli_resumable,
+            status: delta.status.clone(),
+            turn_completed: delta.turn_completed,
+            active_run: delta.active_run,
+            live_activity: delta.live_activity.clone(),
+            updated_at: delta.updated_at.clone(),
+            revision: delta.revision,
+            latest_plan: delta.latest_plan.clone(),
+            items,
+        })
+    }
 }
 
 impl OrderedThreadState {
@@ -1136,5 +1242,99 @@ mod tests {
             prop_assert_eq!(reordered.snapshot.items.len(), 1);
             prop_assert_eq!(&reordered.snapshot.items[0].text, &canonical.snapshot.items[0].text);
         }
+    }
+
+    fn transcript_item(id: &str, text: &str) -> ChatItem {
+        ChatItem {
+            id: id.into(),
+            turn_id: None,
+            role: ChatRole::Assistant,
+            kind: ChatItemKind::Message,
+            text: text.into(),
+            title: None,
+            status: None,
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id: None,
+            plan_steps: Vec::new(),
+            metadata: serde_json::Value::Null,
+            timestamp: "2026-12-23T00:00:00Z".into(),
+        }
+    }
+
+    fn sample_transcript(rev: u64, status: &str, items: Vec<ChatItem>) -> RemoteSessionTranscript {
+        RemoteSessionTranscript {
+            id: "sess-1".into(),
+            provider: Provider::Claude,
+            title: "Session".into(),
+            cwd: None,
+            project: None,
+            cli_resumable: true,
+            status: status.into(),
+            turn_completed: status != "active",
+            active_run: status == "active",
+            live_activity: None,
+            updated_at: Some("2026-12-23T00:00:00Z".into()),
+            revision: rev,
+            latest_plan: Vec::new(),
+            items,
+        }
+    }
+
+    #[test]
+    fn session_delta_round_trips_append_metadata_and_rolling_eviction() {
+        let base_items: Vec<ChatItem> = (0..4).map(|i| transcript_item(&format!("i{i}"), &format!("m{i}"))).collect();
+        let base = sample_transcript(10, "active", base_items.clone());
+
+        // Append / tail streaming.
+        let mut appended_items = base_items.clone();
+        appended_items.push(transcript_item("i4", "m4"));
+        let appended = sample_transcript(11, "active", appended_items);
+        let d_append = base.diff_to(&appended).unwrap();
+        assert_eq!((d_append.drop_prefix, d_append.keep_len, d_append.items.len()), (0, 4, 1));
+        assert_eq!(base.apply_delta(&d_append).unwrap(), appended);
+
+        // Metadata-only update (zero items retransmitted).
+        let meta = sample_transcript(12, "recent", base_items.clone());
+        let d_meta = base.diff_to(&meta).unwrap();
+        assert_eq!((d_meta.drop_prefix, d_meta.keep_len, d_meta.items.len()), (0, 4, 0));
+        assert_eq!(base.apply_delta(&d_meta).unwrap(), meta);
+
+        // Rolling-window front eviction (drop 2 from front, append 2 at tail).
+        let rolled_items = vec![
+            base_items[2].clone(),
+            base_items[3].clone(),
+            transcript_item("i4", "m4"),
+            transcript_item("i5", "m5"),
+        ];
+        let rolled = sample_transcript(13, "active", rolled_items);
+        let d_roll = base.diff_to(&rolled).unwrap();
+        assert_eq!((d_roll.drop_prefix, d_roll.keep_len, d_roll.items.len()), (2, 2, 2));
+        assert_eq!(base.apply_delta(&d_roll).unwrap(), rolled);
+
+        // Base mismatch and out-of-bounds return None.
+        let wrong_rev = sample_transcript(99, "active", base_items.clone());
+        assert!(wrong_rev.apply_delta(&d_append).is_none());
+        let wrong_count = sample_transcript(10, "active", base_items[..2].to_vec());
+        assert!(wrong_count.apply_delta(&d_append).is_none());
+        let mut oob = d_append.clone();
+        oob.drop_prefix = 3;
+        oob.keep_len = 5;
+        assert!(base.apply_delta(&oob).is_none());
+
+        // Disjoint transcript returns None so caller falls back to full snapshot.
+        let disjoint = sample_transcript(14, "active", vec![transcript_item("x0", "other")]);
+        assert!(base.diff_to(&disjoint).is_none());
+
+        // Backward-compatible WatchSession deserialization without supports_delta.
+        let legacy: WsClientMsg = from_value(json!({
+            "op": "watch_session",
+            "provider": "claude",
+            "session_id": "sess-1"
+        })).unwrap();
+        assert_eq!(legacy, WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "sess-1".into(), supports_delta: false });
+        assert!(to_value(&legacy).unwrap().get("supports_delta").is_none());
     }
 }

@@ -144,7 +144,7 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/approvals/{id}", post(resolve_approval))
         .route("/api/remote/bots/needs-you/{item_id}/respond", post(remote_respond_bot_needs_you))
         .route_layer(middleware::from_fn(require_approvals));
-    let protected = Router::new()
+    let compressed_json = Router::new()
         .route("/api/remote/health", get(|| async { Json(json!({"ok": true})) }))
         .route("/api/remote/quotas", get(quotas))
         .route("/api/remote/bootstrap", get(bootstrap))
@@ -154,13 +154,16 @@ pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>)
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
-        .route("/api/remote/attachments/{id}", get(get_attachment))
         .route("/api/remote/bots", get(remote_list_bots))
         .route("/api/remote/bots/needs-you", get(remote_list_bot_needs_you))
         .route("/api/remote/bots/{id}/runs", get(remote_list_bot_runs))
         .route("/api/remote/bots/{id}/dry-run", get(remote_dry_run_bot).post(remote_dry_run_bot))
-        .route("/ws/chat", get(chat))
         .merge(writes).merge(approvals)
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true));
+    let protected = Router::new()
+        .merge(compressed_json)
+        .route("/api/remote/attachments/{id}", get(get_attachment))
+        .route("/ws/chat", get(chat))
         .route_layer(middleware::from_fn(reject_origin))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
     let pairing = Router::new()
@@ -298,7 +301,35 @@ async fn shared_threads(s: &GatewayState) -> Vec<HarnessThreadSummary> {
     threads
 }
 
-async fn bootstrap(State(s): S, Extension(device): Device) -> Json<Value> {
+fn if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
+    fn strip_weak(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/").unwrap_or(t)
+    }
+    let current = strip_weak(current_etag);
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|val| {
+        val.to_str().ok().is_some_and(|raw| {
+            raw.split(',').map(str::trim).any(|cand| cand == "*" || strip_weak(cand) == current)
+        })
+    })
+}
+
+fn bootstrap_etag(payload: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let mut normalized = payload.clone();
+    // Probe timestamps advance every 30s even when nothing changed; exclude them so idle 60s polls hit 304.
+    if let Some(caps) = normalized.get_mut("capabilities").and_then(Value::as_array_mut) {
+        for cap in caps {
+            if let Some(obj) = cap.as_object_mut() {
+                obj.remove("observed_at");
+            }
+        }
+    }
+    let stable = serde_json::to_vec(&normalized).unwrap_or_else(|_| b"{}".to_vec());
+    format!("W/\"{:x}\"", Sha256::digest(&stable))
+}
+
+async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -> Response {
     let alerts = async { (s.bridge.alert_head().await, s.bridge.recent_alerts().await) };
     let (capabilities, cook_order, threads, recent_sessions, recent_cwds, (mut alert_head, mut recent_alerts), endpoints) = tokio::join!(
         s.bridge.capabilities(), s.bridge.cook_order(), shared_threads(&s),
@@ -311,12 +342,25 @@ async fn bootstrap(State(s): S, Extension(device): Device) -> Json<Value> {
         _ => true,
     });
     if let Some(last) = recent_alerts.last() { alert_head.seq = alert_head.seq.max(last.seq); }
-    Json(json!({
+    let payload = json!({
         "capabilities": capabilities, "cook_order": cook_order, "threads": threads,
         "recent_sessions": recent_sessions, "recent_cwds": recent_cwds,
         "alert_head": alert_head, "recent_alerts": recent_alerts, "endpoints": endpoints,
         "device": { "device_id": device.device_id, "allow_write": device.allow_write, "allow_approvals": device.allow_approvals },
-    }))
+    });
+    let etag = bootstrap_etag(&payload);
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let Ok(etag_val) = HeaderValue::from_str(&etag) else {
+        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    };
+    if if_none_match(&headers, &etag) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag_val)]).into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::ETAG, etag_val)],
+        body,
+    ).into_response()
 }
 
 fn quota_response<T: Serialize>(result: Result<T, String>) -> Response {
@@ -691,4 +735,38 @@ async fn chat(
         let _ = tokio::time::timeout(WS_CLOSE_GRACE, &mut bridge).await;
         drop(shutdown);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_etag_ignores_observed_at_and_matches_weak_or_strong_headers() {
+        let p1 = json!({
+            "capabilities": [{ "provider": "claude", "available": true, "observed_at": "2026-12-23T01:00:00Z" }],
+            "threads": []
+        });
+        let p2 = json!({
+            "capabilities": [{ "provider": "claude", "available": true, "observed_at": "2026-12-23T01:01:00Z" }],
+            "threads": []
+        });
+        let p3 = json!({
+            "capabilities": [{ "provider": "claude", "available": false, "observed_at": "2026-12-23T01:01:00Z" }],
+            "threads": []
+        });
+        let e1 = bootstrap_etag(&p1);
+        let e2 = bootstrap_etag(&p2);
+        let e3 = bootstrap_etag(&p3);
+        assert_eq!(e1, e2);
+        assert_ne!(e1, e3);
+
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&e1).unwrap());
+        assert!(if_none_match(&h, &e2));
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(e1.strip_prefix("W/").unwrap()).unwrap());
+        assert!(if_none_match(&h, &e2));
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match(&h, &e3));
+    }
 }

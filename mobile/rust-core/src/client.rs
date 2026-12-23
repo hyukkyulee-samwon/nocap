@@ -75,7 +75,9 @@ pub(crate) fn normalize_endpoints<'a>(lines: impl IntoIterator<Item = &'a str>) 
 type OnChange = Arc<dyn Fn(u64) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollError { Unauthorized, Unavailable }
-type Polled = Result<RemoteBootstrap, PollError>;
+#[derive(Debug)]
+enum BootstrapOutcome { Updated(RemoteBootstrap), Unchanged }
+type Polled = Result<BootstrapOutcome, PollError>;
 type BootstrapFetch = Pin<Box<dyn Future<Output = Polled> + Send>>;
 type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
 
@@ -224,7 +226,7 @@ fn unreadable(data: &[u8]) -> Result<Frame, DisconnectReason> {
             }))
         }
         Some("event") => Ok(value["event"]["thread_id"].as_str().map_or(Frame::Skip, |id| Frame::UnreadableEvent(id.into()))),
-        Some("session_snapshot") => Ok(Frame::UnreadableSessionSnapshot),
+        Some("session_snapshot") | Some("session_delta") => Ok(Frame::UnreadableSessionSnapshot),
         _ => Ok(Frame::Skip),
     }
 }
@@ -375,15 +377,34 @@ impl Http {
 
 fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) -> Box<BootstrapSource> {
     let url = format!("{http_base}/api/remote/bootstrap");
+    let cached_etag: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     Box::new(move || {
-        let (tunnel, url, auth) = (tunnel.clone(), url.clone(), auth.clone());
+        let (tunnel, url, auth, cached_etag) = (tunnel.clone(), url.clone(), auth.clone(), cached_etag.clone());
         Box::pin(async move {
             // A WebSocket may survive a network change. Pick up the current pool on every poll.
             let http = Http::new(tunnel, HANDSHAKE_TIMEOUT).map_err(|_| PollError::Unavailable)?;
-            let resp = http.get(&url, &auth).await.map_err(|_| PollError::Unavailable)?;
+            let sent_etag = cached_etag.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let resp = http.send(|c| {
+                let mut req = c.get(&url).header(AUTHORIZATION, &auth);
+                if let Some(etag) = sent_etag.as_deref() {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+                req
+            }).await.map_err(|_| PollError::Unavailable)?;
             match resp.status().as_u16() {
                 401 => Err(PollError::Unauthorized),
-                200..300 => resp.json().await.map_err(|_| PollError::Unavailable),
+                304 if sent_etag.is_some() => Ok(BootstrapOutcome::Unchanged),
+                200..300 => {
+                    let next_etag = resp.headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let parsed: RemoteBootstrap = resp.json().await.map_err(|_| PollError::Unavailable)?;
+                    if let Some(etag) = next_etag {
+                        *cached_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
+                    }
+                    Ok(BootstrapOutcome::Updated(parsed))
+                }
                 _ => Err(PollError::Unavailable),
             }
         })
@@ -808,7 +829,7 @@ impl Shared {
             }
             if let Some((provider, session_id, version)) = next {
                 *watched = Some((provider, session_id.clone(), version));
-                self.send(sock, WsClientMsg::WatchSession { provider, session_id }).await?;
+                self.send(sock, WsClientMsg::WatchSession { provider, session_id, supports_delta: true }).await?;
             }
         }
         Ok(())
@@ -859,6 +880,7 @@ impl Shared {
         let mut bg_bootstrap_pending = true;
         let mut bootstrap_retries: u32 = 0;
         let mut unauthorized = false;
+        let mut watch_resyncs: u32 = 0;
         let mut gap_repair_deadline: Option<Instant> = None;
         let mut liveness = SessionLiveness { idle_timeout, idle_deadline: Instant::now() + idle_timeout, wake_probe: None };
         let (mut probe_id, mut last_seen) = (0u64, SystemTime::now());
@@ -891,6 +913,7 @@ impl Shared {
                                     let prev_epoch = matches!(msg, WsServerMsg::Hello { .. }).then(|| self.state.current_epoch());
                                     if matches!(&msg, WsServerMsg::Hello { .. }) || matches!(&msg, WsServerMsg::Error { code, .. } if code == "thread_not_found") { deselects = true; }
                                     if matches!(msg, WsServerMsg::CommandAck { .. }) { ack_seen = true; }
+                                    if matches!(msg, WsServerMsg::SessionSnapshot { .. }) { watch_resyncs = 0; }
                                     targets.extend(self.state.apply_server_msg(msg));
                                     if let Some(prev) = prev_epoch && prev != self.state.current_epoch() { epoch_changed = true; }
                                 }
@@ -923,6 +946,11 @@ impl Shared {
                         bg_bootstrap_pending = true;
                         bootstrap_retries = 0;
                         subscribed = None;
+                        watched = None;
+                        watch_resyncs = 0;
+                        self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
+                    } else if self.state.take_watch_resync() && !mode.background && watch_resyncs < 2 {
+                        watch_resyncs = watch_resyncs.saturating_add(1);
                         watched = None;
                         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
                     }
@@ -986,7 +1014,13 @@ impl Shared {
                     }
                     unauthorized = false;
                     let (changed, retry_delay) = match polled {
-                        Ok(b) => {
+                        Ok(BootstrapOutcome::Unchanged) => {
+                            bootstrapped = true;
+                            bg_bootstrap_pending = repoll;
+                            bootstrap_retries = 0;
+                            (false, None)
+                        }
+                        Ok(BootstrapOutcome::Updated(b)) => {
                             bootstrapped = true;
                             bg_bootstrap_pending = repoll;
                             bootstrap_retries = 0;
@@ -2077,7 +2111,7 @@ mod tests {
             let n = polls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 if n.is_multiple_of(2) { return Err(PollError::Unauthorized); }
-                Ok(serde_json::from_value(json!({"device":{"allow_write": n == 1}, "threads":[snapshot("t").thread]})).unwrap())
+                Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({"device":{"allow_write": n == 1}, "threads":[snapshot("t").thread]})).unwrap()))
             })
         });
         let (mut peer, task) = link(&engine, source).await;
@@ -2290,7 +2324,7 @@ mod tests {
         engine.watch_session("claude", "s");
         let (mut peer, task) = link(&engine, no_bootstrap()).await;
         push(&mut peer, hello(vec![])).await;
-        let watch = WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "s".into() };
+        let watch = WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "s".into(), supports_delta: true };
         assert_eq!(incoming(&mut peer).await, watch);
         let active = json!({"op": "session_snapshot", "transcript": {
             "provider": "claude", "id": "s", "title": "Fixture", "status": "active", "revision": 1
@@ -2329,7 +2363,7 @@ mod tests {
         let source: Box<BootstrapSource> = Box::new(move || {
             let (tx, rx) = oneshot::channel();
             requests.send(tx).unwrap();
-            Box::pin(async { rx.await.map_err(|_| PollError::Unavailable) })
+            Box::pin(async { rx.await.map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) })
         });
         let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![])).await;
@@ -2355,7 +2389,7 @@ mod tests {
         let (response, gate) = watch::channel(None::<RemoteBootstrap>);
         let source: Box<BootstrapSource> = Box::new(move || {
             let mut g = gate.clone();
-            Box::pin(async move { g.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()).ok_or(PollError::Unavailable) })
+            Box::pin(async move { g.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()).map(BootstrapOutcome::Updated).ok_or(PollError::Unavailable) })
         });
         let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
@@ -2373,7 +2407,7 @@ mod tests {
         let engine = engine_viewing("t");
         let polls = Arc::new(AtomicU64::new(0));
         let c = polls.clone();
-        let src: Box<BootstrapSource> = Box::new(move || { c.fetch_add(1, Ordering::SeqCst); Box::pin(async { serde_json::from_value(json!({"threads": [snapshot("t").thread]})).map_err(|_| PollError::Unavailable) }) });
+        let src: Box<BootstrapSource> = Box::new(move || { c.fetch_add(1, Ordering::SeqCst); Box::pin(async { serde_json::from_value(json!({"threads": [snapshot("t").thread]})).map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) }) });
         let (mut peer, task) = link(&engine, src).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
         assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
@@ -2794,9 +2828,9 @@ mod tests {
         let bs: Box<BootstrapSource> = Box::new(move || {
             p.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(serde_json::from_value(json!({
+                Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
                     "capabilities": [], "cook_order": [], "threads": [snapshot("t1").thread]
-                })).unwrap())
+                })).unwrap()))
             })
         });
         let expected_sub = WsClientMsg::Subscribe { targets: vec![SubscribeTarget { thread_id: "t1".into(), epoch: Some("a".into()), after_seq: 0 }] };
@@ -2905,9 +2939,9 @@ mod tests {
                 if n == 0 {
                     Err(PollError::Unavailable)
                 } else {
-                    Ok(serde_json::from_value(json!({
+                    Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
                         "capabilities": [], "cook_order": [], "threads": [snapshot("t2").thread]
-                    })).unwrap())
+                    })).unwrap()))
                 }
             })
         });
@@ -2999,9 +3033,9 @@ mod tests {
                 if n == 0 {
                     Err(PollError::Unavailable)
                 } else {
-                    Ok(serde_json::from_value(json!({
+                    Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
                         "capabilities": [], "cook_order": [], "threads": [snapshot("t3").thread]
-                    })).unwrap())
+                    })).unwrap()))
                 }
             })
         });
@@ -3175,5 +3209,67 @@ mod tests {
             engine.shared.backoff(30_000, &mut policy, &mut mode_rx, dial_epoch),
         ).await.unwrap();
         assert!(!woke_offline);
+    }
+
+    #[tokio::test]
+    async fn remote_bootstrap_sends_if_none_match_and_handles_304_not_modified() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_if_none_match = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen = seen_if_none_match.clone();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let inm = req.lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("if-none-match:").map(|_| l.split_once(':').unwrap().1.trim().to_owned()));
+                seen.lock().unwrap().push(inm);
+                let reply = if i == 0 {
+                    let body = json!({"threads": []}).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: W/\"abc123\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 304 Not Modified\r\netag: W/\"abc123\"\r\nconnection: close\r\n\r\n".into()
+                };
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let bs = remote_bootstrap(&format!("http://{addr}"), bearer_header("fixture-token").unwrap(), None);
+        assert!(matches!(bs().await, Ok(BootstrapOutcome::Updated(_))));
+        assert!(matches!(bs().await, Ok(BootstrapOutcome::Unchanged)));
+        srv.await.unwrap();
+        assert_eq!(*seen_if_none_match.lock().unwrap(), vec![None, Some("W/\"abc123\"".into())]);
+    }
+
+    #[tokio::test]
+    async fn session_delta_base_mismatch_triggers_rewatch_for_fresh_snapshot() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.watch_session("claude", "s");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![])).await;
+        let watch = WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "s".into(), supports_delta: true };
+        assert_eq!(incoming(&mut peer).await, watch);
+
+        // Delta arrives with no baseline -> core must re-send WatchSession to get a full snapshot.
+        push_raw(&mut peer, json!({
+            "op": "session_delta",
+            "delta": {
+                "provider": "claude", "id": "s", "title": "Fixture", "status": "active",
+                "revision": 2, "base_revision": 1, "base_item_count": 1, "drop_prefix": 0, "keep_len": 1, "items": []
+            }
+        })).await;
+        assert_eq!(incoming(&mut peer).await, watch);
+        push_raw(&mut peer, json!({
+            "op": "session_snapshot",
+            "transcript": { "provider": "claude", "id": "s", "title": "Fixture", "status": "active", "revision": 2, "items": [] }
+        })).await;
+        eventually(&engine, |u| u["watched_session"]["revision"] == 2).await;
+        task.abort();
     }
 }

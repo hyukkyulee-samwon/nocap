@@ -2231,9 +2231,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
                 }
                 Switch(quotasUi.backgroundKeepAlive, onCheckedChange = null)
             }
-            if (quotasUi.backgroundKeepAlive) {
-                BatteryOptimizationButton()
-            }
+            BatteryOptimizationButton(backgroundKeepAlive = quotasUi.backgroundKeepAlive)
             when (status) {
                 "auth_revoked" -> Button(enabled = !session.busy, modifier = Modifier.fillMaxWidth(), onClick = {
                     onClose()
