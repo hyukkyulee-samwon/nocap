@@ -151,7 +151,8 @@ internal object ComposerRules {
         text: String, provider: Provider, entries: List<SlashCommandInfo> = emptyList(), advertised: List<String> = emptyList(),
     ): List<SlashSuggestion> = matching(text, provider, catalog(provider, entries, advertised))
 
-    private fun matching(text: String, provider: Provider, commands: List<SlashSuggestion>): List<SlashSuggestion> {
+    /** [suggestions] over a [catalog] already built, so narrowing the palette does not rebuild it on every key. */
+    fun matching(text: String, provider: Provider, commands: List<SlashSuggestion>): List<SlashSuggestion> {
         val prefix = text.firstOrNull() ?: return emptyList()
         if (prefix != '/' && !(prefix == '$' && provider == Provider.Codex)) return emptyList()
         if (text.any(Char::isWhitespace)) return emptyList()

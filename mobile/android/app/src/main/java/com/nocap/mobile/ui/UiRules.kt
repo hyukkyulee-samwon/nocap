@@ -160,10 +160,11 @@ internal object TapeRules {
                 "plan" -> TapeStep.Plan
                 "file_change", "diff" -> TapeStep.Edit
                 "command", "tool_call", "subagent" -> {
-                    val tool = ToolCallRules.toolName(item)
-                    val command = ToolCallRules.details(item).command
-                    activity(tool) ?: activity(command ?: item.title)
-                        ?: if (command != null || item.kind == "command") TapeStep.Run else TapeStep.Tool
+                    activity(ToolCallRules.toolName(item)) ?: run {
+                        val command = ToolCallRules.commandText(item)
+                        activity(command ?: item.title)
+                            ?: if (command != null || item.kind == "command") TapeStep.Run else TapeStep.Tool
+                    }
                 }
                 else -> continue
             }
@@ -459,6 +460,13 @@ internal object ToolCallRules {
         return (root?.get("tool_info") as? JsonObject).field("toolSummary") ?: root.field("toolSummary")
     }
 
+    /** The command in [details], without assembling the call's output. */
+    fun commandText(item: ChatItem): String? {
+        item.command?.takeIf(String::isNotBlank)?.let { return it }
+        val args = input(item.metadata)
+        return args.field("CommandLine", "command", "cmd") ?: args.commandArrayText()
+    }
+
     /** Preserve the full operands and output for inspection, independently of the one-line preview. */
     fun details(item: ChatItem): ToolDetails {
         val root = item.metadata as? JsonObject
@@ -601,7 +609,7 @@ internal object ToolCallRules {
 internal object IdentityMask {
     private val email = Regex("""[\p{L}\p{N}_+%.'!-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*""")
 
-    fun mask(label: String): String = email.replace(label) { match ->
+    fun mask(label: String): String = if ('@' !in label) label else email.replace(label) { match ->
         val local = match.value.substringBefore('@')
         val domain = match.value.substringAfter('@')
         val suffix = domain.lastIndexOf('.').takeIf { it >= 0 }?.let(domain::substring).orEmpty()
@@ -651,6 +659,7 @@ internal object DiffRules {
     }
 
     private val gitHeader = Regex("^diff --git a/(.+) b/(.+)$")
+    private val hunkHeader = Regex("^@@ -\\d+(?:,(\\d+))? \\+\\d+(?:,(\\d+))? @@")
 
     private fun path(line: String): String? = line.drop(4).substringBefore('\t').trim()
         .removePrefix("a/").removePrefix("b/").takeIf { it.isNotEmpty() && it != "/dev/null" && it != "dev/null" }
@@ -673,7 +682,7 @@ internal object DiffRules {
             val inHunk = oldLeft > 0 || newLeft > 0
             kinds += when {
                 line.startsWith("@@") -> {
-                    val counts = Regex("^@@ -\\d+(?:,(\\d+))? \\+\\d+(?:,(\\d+))? @@").find(line)
+                    val counts = hunkHeader.find(line)
                     oldLeft = counts?.groupValues?.get(1)?.toIntOrNull() ?: if (counts != null) 1 else 0
                     newLeft = counts?.groupValues?.get(2)?.toIntOrNull() ?: if (counts != null) 1 else 0
                     sawHunk = true
@@ -787,7 +796,8 @@ internal object SearchQueryRules {
 /** Text and time helpers shared by the inbox and the project list. */
 internal object GroupingText {
     /** macOS hands out decomposed Hangul in paths; composed, "프로젝트" equals itself wherever it came from. */
-    fun nfc(text: String): String = Normalizer.normalize(text, Normalizer.Form.NFC)
+    fun nfc(text: String): String =
+        if (text.all { it < '\u0080' }) text else Normalizer.normalize(text, Normalizer.Form.NFC)
 
     fun fold(text: String): String = SearchQueryRules.normalized(text).lowercase()
 
@@ -823,6 +833,13 @@ internal object GroupingText {
     }
 }
 
+/** Parses each timestamp once for the length of one sort. */
+private class ParsedTimes {
+    private val parsed = HashMap<String, Long>()
+    fun millis(timestamp: String?): Long =
+        if (timestamp == null) 0L else parsed.getOrPut(timestamp) { GroupingText.millis(timestamp) }
+}
+
 internal fun freshestMacTranscript(
     watched: RemoteSessionTranscript?, http: RemoteSessionTranscript?, watchEnded: Boolean,
 ): RemoteSessionTranscript? = when {
@@ -849,7 +866,11 @@ internal fun resolveMacActivity(row: RemoteRecentSession?, transcript: RemoteSes
 
 internal object InboxRules {
     private val busy = setOf("running", "in_progress", "inProgress", "stopping", "starting", "initializing")
+    private val settled = setOf("idle", "error")
     private val worktree = Regex("/(?:\\.nocap-worktrees|\\.claude/worktrees)/([^/]+)")
+
+    private fun findWorktree(cwd: String): MatchResult? =
+        if ("/.nocap-worktrees/" in cwd || "/.claude/worktrees/" in cwd) worktree.find(cwd) else null
 
     /**
      * Where a thread stands. A pending approval outranks a running turn, since
@@ -863,7 +884,7 @@ internal object InboxRules {
         macActiveThreadIds: Set<String> = emptySet(),
     ): AgentInboxStatus = when {
         thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
-        thread.status in busy || (thread.activeTurnId != null && thread.status !in setOf("idle", "error")) ||
+        thread.status in busy || (thread.activeTurnId != null && thread.status !in settled) ||
             (thread.status == "idle" && thread.threadId in macActiveThreadIds) -> AgentInboxStatus.Working
         thread.threadId in unreadDoneIds -> AgentInboxStatus.DoneUnread
         else -> AgentInboxStatus.Idle
@@ -903,18 +924,19 @@ internal object InboxRules {
         searchRankByThreadId: Map<String, Int> = emptyMap(),
     ): InboxSections {
         val needle = GroupingText.fold(query)
+        val times = ParsedTimes()
         val byStatus = threads.asSequence()
             .filter { providerFilter == null || it.provider == providerFilter }
             .filter {
-                it.threadId in extraMatchedThreadIds ||
+                needle.isEmpty() || it.threadId in extraMatchedThreadIds ||
                     GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label)
             }
             .sortedWith(
                 if (needle.isNotEmpty() && searchRankByThreadId.isNotEmpty()) {
                     compareBy<HarnessThreadSummary> { searchRankByThreadId[it.threadId] ?: Int.MAX_VALUE }
-                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                        .thenByDescending { times.millis(it.updatedAt) }
                 } else {
-                    compareByDescending { GroupingText.millis(it.updatedAt) }
+                    compareByDescending { times.millis(it.updatedAt) }
                 }
             )
             .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds) }
@@ -928,12 +950,12 @@ internal object InboxRules {
 
     /** The `<slug>` of a worktree under `/.nocap-worktrees/` or `/.claude/worktrees/`, or null for an ordinary folder. */
     fun worktreeBadge(cwd: String?): String? =
-        cwd?.let { worktree.find(it) }?.groupValues?.get(1)?.let(GroupingText::nfc)?.takeIf { it.isNotBlank() }
+        cwd?.let(::findWorktree)?.groupValues?.get(1)?.let(GroupingText::nfc)?.takeIf { it.isNotBlank() }
 
     /** The repository a worktree was cut from; any other folder is its own root. */
     fun projectRoot(cwd: String): String {
         val path = cwd
-        val cut = worktree.find(path)?.range?.first ?: return path.trimEnd('/').ifEmpty { path }
+        val cut = findWorktree(path)?.range?.first ?: return path.trimEnd('/').ifEmpty { path }
         return path.substring(0, cut).trimEnd('/').ifEmpty { "/" }
     }
 
@@ -1062,6 +1084,8 @@ internal object ProjectGroupRules {
             group.liveThreads.firstOrNull()?.let(::threadRank) ?: Int.MAX_VALUE,
             group.recentSessions.firstOrNull()?.let(::sessionRank) ?: Int.MAX_VALUE,
         )
+        val times = ParsedTimes()
+        val newestByKey = HashMap<String, Long>()
         return buckets.entries.mapNotNull { (key, group) ->
             // A query that names the project keeps all of it; otherwise only the chats that match.
             val whole = GroupingText.matches(needle, group.name)
@@ -1079,7 +1103,7 @@ internal object ProjectGroupRules {
                 .sortedWith(
                     compareBy<HarnessThreadSummary> { threadRank(it) }
                         .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
-                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                        .thenByDescending { times.millis(it.updatedAt) }
                 )
             val sessions = group.recents
                 .filter {
@@ -1089,10 +1113,15 @@ internal object ProjectGroupRules {
                 .sortedWith(
                     compareBy<RemoteRecentSession> { sessionRank(it) }
                         .thenByDescending { it.isActive }
-                        .thenByDescending { GroupingText.millis(it.updatedAt) }
+                        .thenByDescending { times.millis(it.updatedAt) }
                 )
             if (!whole && liveThreads.isEmpty() && sessions.isEmpty()) return@mapNotNull null
-            val groupMacActive = macActive.filterKeys { id -> liveThreads.any { it.threadId == id } }
+            newestByKey[key] = maxOf(
+                liveThreads.maxOfOrNull { times.millis(it.updatedAt) } ?: 0L,
+                sessions.maxOfOrNull { times.millis(it.updatedAt) } ?: 0L,
+            )
+            val liveIds = liveThreads.mapTo(HashSet()) { it.threadId }
+            val groupMacActive = macActive.filterKeys { it in liveIds }
             val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
             val needsYouThreads = threadStates.filter { it.second == AgentInboxStatus.NeedsYou }.map { it.first }
             val workingThreads = threadStates.filter { it.second == AgentInboxStatus.Working }.map { it.first }
@@ -1132,10 +1161,7 @@ internal object ProjectGroupRules {
         }.sortedWith(
             compareBy<ProjectGroup> { minRank(it) }
                 .thenBy { it.status }
-                .thenByDescending { group ->
-                    maxOf(group.liveThreads.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0,
-                        group.recentSessions.maxOfOrNull { GroupingText.millis(it.updatedAt) } ?: 0)
-                }
+                .thenByDescending { newestByKey[it.key] ?: 0L }
                 .thenBy { it.name.lowercase() }
         )
     }

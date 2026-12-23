@@ -118,6 +118,11 @@ fn cached_profile_within(account: &AccountRecord, ttl_secs: i64, now: DateTime<U
     (e.matches(account) && e.is_fresh_within(ttl_secs, now)).then(|| e.profile.clone())
 }
 
+fn has_cached_profile_within(account: &AccountRecord, ttl_secs: i64, now: DateTime<Utc>) -> bool {
+    runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).profiles.get(&account.id)
+        .is_some_and(|e| e.matches(account) && e.is_fresh_within(ttl_secs, now))
+}
+
 fn store_cached_profile(account: &AccountRecord, profile: &Value, now: DateTime<Utc>) {
     let mut m = runtime_maps().lock().unwrap_or_else(|e| e.into_inner());
     if m.profiles.len() > 64 { m.profiles.retain(|_, e| e.is_fresh_within(PROFILE_CACHE_TTL_SECS, now)); }
@@ -150,12 +155,17 @@ fn should_fetch_profile_during_sync(account: &AccountRecord, has_fresh_cache: bo
 
 async fn pace_usage_request() {
     if cfg!(test) { return; }
-    let mut next = USAGE_PACE_NEXT.lock().await;
-    if let Some(until) = *next {
-        let now = tokio::time::Instant::now();
-        if now < until { tokio::time::sleep(until - now).await; }
+    loop {
+        let until = {
+            let mut next = USAGE_PACE_NEXT.lock().await;
+            let now = tokio::time::Instant::now();
+            match *next {
+                Some(until) if now < until => until,
+                _ => { *next = Some(now + USAGE_PACE_INTERVAL); return; }
+            }
+        };
+        tokio::time::sleep_until(until).await;
     }
-    *next = Some(tokio::time::Instant::now() + USAGE_PACE_INTERVAL);
 }
 
 async fn bump_usage_pace_after_429() {
@@ -459,21 +469,21 @@ fn keychain_identity_overrides() -> &'static StdMutex<HashMap<PathBuf, KeychainI
     MAP.get_or_init(Default::default)
 }
 
-fn local_config_snapshot(path: &Path) -> (ActiveLocalIdentity, Option<Value>) {
-    CONFIG_CACHE.get_or_load(path, |p| {
-        #[derive(Deserialize)]
-        struct Config { #[serde(rename = "oauthAccount")] oauth_account: Option<Value> }
-        let oauth = fs::read(p).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).and_then(|c| c.oauth_account);
-        let id = ActiveLocalIdentity {
-            org_uuid: str_at(oauth.as_ref(), "/organizationUuid").map(str::to_owned),
-            email: str_at(oauth.as_ref(), "/emailAddress").map(str::to_owned),
-            account_uuid: str_at(oauth.as_ref(), "/accountUuid").map(str::to_owned),
-        };
-        (id, oauth)
-    })
+fn load_local_config(path: &Path) -> (ActiveLocalIdentity, Option<Value>) {
+    #[derive(Deserialize)]
+    struct Config { #[serde(rename = "oauthAccount")] oauth_account: Option<Value> }
+    let oauth = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).and_then(|c| c.oauth_account);
+    let id = ActiveLocalIdentity {
+        org_uuid: str_at(oauth.as_ref(), "/organizationUuid").map(str::to_owned),
+        email: str_at(oauth.as_ref(), "/emailAddress").map(str::to_owned),
+        account_uuid: str_at(oauth.as_ref(), "/accountUuid").map(str::to_owned),
+    };
+    (id, oauth)
 }
 
-fn local_identity_at(path: &Path) -> ActiveLocalIdentity { local_config_snapshot(path).0 }
+fn local_config_snapshot(path: &Path) -> (ActiveLocalIdentity, Option<Value>) { CONFIG_CACHE.get_or_load(path, load_local_config) }
+
+fn local_identity_at(path: &Path) -> ActiveLocalIdentity { CONFIG_CACHE.with(path, load_local_config, |(id, _)| id.clone()) }
 
 fn keychain_explicit_identity(payload: Option<&Value>) -> Option<ActiveLocalIdentity> {
     let oauth = payload.map(|p| p.get("claudeAiOauth").unwrap_or(p))?;
@@ -503,6 +513,8 @@ fn record_keychain_identity_observation(
 }
 
 fn effective_local_identity_at(path: &Path) -> ActiveLocalIdentity {
+    let overridden = keychain_identity_overrides().lock().unwrap_or_else(|e| e.into_inner()).contains_key(path);
+    if !overridden { return local_identity_at(path); }
     let (config_id, raw_oauth) = local_config_snapshot(path);
     let mut map = keychain_identity_overrides().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get(path) {
@@ -1096,7 +1108,7 @@ pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: 
     }
 
     let (pnow, pttl) = (Utc::now(), profile_ttl_for_sync_mode(mode));
-    if should_fetch_profile_during_sync(account, cached_profile_within(account, pttl, pnow).is_some(), is_profile_backed_off(&account.id, pnow))
+    if should_fetch_profile_during_sync(account, has_cached_profile_within(account, pttl, pnow), is_profile_backed_off(&account.id, pnow))
         && let Some(prof) = fetch_profile_for_account_with_ttl(client, account, pttl).await
     {
         if let Some(email) = str_at(Some(&prof), "/account/email").or_else(|| str_at(Some(&prof), "/account/email_address")) {

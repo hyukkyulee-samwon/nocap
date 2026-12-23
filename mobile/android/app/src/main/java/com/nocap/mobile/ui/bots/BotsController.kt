@@ -130,6 +130,14 @@ internal fun touchBoundedRunsCache(
     return putBoundedRunsCache(current, botId, existing)
 }
 
+/** Keeps the previous instances of unchanged rows, so a poll that changed nothing recomposes no card. */
+private fun <T : Any> reuseUnchanged(previous: List<T>?, next: List<T>, id: (T) -> String): List<T> {
+    if (previous.isNullOrEmpty()) return next
+    if (previous == next) return previous
+    val previousById = previous.associateBy(id)
+    return next.map { row -> previousById[id(row)]?.takeIf { it == row } ?: row }
+}
+
 class BotsController(
     private val scope: CoroutineScope,
     private val transport: BotsTransport = NativeBotsTransport,
@@ -189,6 +197,7 @@ class BotsController(
 
     fun syncEnvironment(newPermissions: BotPermissions, newCredentials: BotsCredentials?) {
         val prevCreds = credentials
+        if (newPermissions == permissions && newCredentials == prevCreds) return
         val pairingChanged = prevCreds?.deviceId != newCredentials?.deviceId ||
             prevCreds?.bearerToken != newCredentials?.bearerToken
         permissions = newPermissions
@@ -225,7 +234,7 @@ class BotsController(
         if (!permissions.canFetchBots) return
         val stale = System.currentTimeMillis() - lastFetchedAtMs > staleAfterMs
         if (mutableUi.value.snapshot == null || stale) {
-            refresh(force = true)
+            refresh(force = false)
         }
     }
 
@@ -281,14 +290,19 @@ class BotsController(
         }
         fetchJob = scope.launch {
             val reply = decodeCall(RemoteBotsReply(error = "invalid_response")) {
-                WireJson.decodeFromString<RemoteBotsReply>(
+                val decoded = WireJson.decodeFromString<RemoteBotsReply>(
                     transport.fetchBots(creds.endpointCandidates, creds.bearerToken)
                 )
+                decoded.copy(snapshot = decoded.snapshot?.sanitized())
             }
             if (gen != generation) return@launch
             if (reply.ok && reply.snapshot != null) {
                 lastFetchedAtMs = System.currentTimeMillis()
-                val sanitized = reply.snapshot.sanitized()
+                val previous = mutableUi.value.snapshot
+                val sanitized = reply.snapshot.copy(
+                    bots = reuseUnchanged(previous?.bots, reply.snapshot.bots) { it.id },
+                    needsYou = reuseUnchanged(previous?.needsYou, reply.snapshot.needsYou) { it.id },
+                )
                 mutableUi.update { cur ->
                     val autoTab = if (cur.snapshot == null && sanitized.effectivePendingNeedsYouCount > 0 && sanitized.bots.isEmpty()) {
                         BotsSubTab.NeedsYou
@@ -324,13 +338,14 @@ class BotsController(
         mutableUi.update { it.copy(loadingRunsBotIds = it.loadingRunsBotIds + botId, error = null) }
         scope.launch {
             val reply = decodeCall(RemoteBotRunsReply(error = "invalid_response")) {
-                WireJson.decodeFromString<RemoteBotRunsReply>(
+                val decoded = WireJson.decodeFromString<RemoteBotRunsReply>(
                     transport.fetchBotRuns(creds.endpointCandidates, creds.bearerToken, botId, clamped)
                 )
+                decoded.copy(runs = decoded.runs.map(RemoteBotRunSummary::sanitized))
             }
             if (gen != generation) return@launch
             if (reply.ok) {
-                val cleanRuns = reply.runs.map(RemoteBotRunSummary::sanitized)
+                val cleanRuns = reuseUnchanged(mutableUi.value.runsByBotId[botId], reply.runs) { it.id }
                 mutableUi.update {
                     it.copy(
                         loadingRunsBotIds = it.loadingRunsBotIds - botId,

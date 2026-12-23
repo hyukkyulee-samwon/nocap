@@ -349,13 +349,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val workspaces = remember(state.recentCwds, state.threads, state.recentSessions) {
         WorkspaceRules.merge(state.recentCwds, state.threads, state.recentSessions)
     }
-    val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    val quotasState = studio.quotasUi.collectAsStateWithLifecycle()
+    val quotasPrivacy by remember(quotasState) { derivedStateOf { quotasState.value.privacy } }
     val recoveryState = thread?.let { current ->
         studio.recoveryStateFor(
             thread = current,
             allowWrite = effectiveAllowWrite,
             online = online,
-            privacy = quotasUi.privacy,
+            privacy = quotasPrivacy,
         )
     }
     val showRecoveryCard = RecoveryRules.shouldDisplayCard(thread, recoveryState)
@@ -390,8 +391,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         } else MaterialTheme(colorScheme = chatColors) {
             val voice = key(thread?.threadId, preview?.rowKey) { rememberVoiceController() }
             val lastSyncedAt = studio.lastSyncedAt
-            val now = runtimeClock(state.connection, lastSyncedAt)
-            val live = RuntimeRules.status(state.connection, lastSyncedAt, now, false, false) == RuntimeStatus.Idle
+            // Read only where the time is shown, so a tick does not recompose the whole chat.
+            val clock = runtimeClock(state.connection, lastSyncedAt)
+            val now by clock
+            val live by remember(state.connection, lastSyncedAt, clock) {
+                derivedStateOf {
+                    RuntimeRules.status(state.connection, lastSyncedAt, clock.value, false, false) == RuntimeStatus.Idle
+                }
+            }
             val voicePaused = sideSheetVisible || approvalSheetVisible || switcher || relay != null || showDiff
             LaunchedEffect(voice, voicePaused) {
                 if (voicePaused) {
@@ -732,8 +739,14 @@ internal class SessionGroups(
     val hitsBySession = LinkedHashMap<String, RemoteSessionSearchHit>()
     val rankByThread = LinkedHashMap<String, Int>()
     val rankBySession = LinkedHashMap<String, Int>()
+    private val liveIds = HashMap<Provider, MutableSet<String>>()
 
     init {
+        for (thread in threads) {
+            val ids = liveIds.getOrPut(thread.provider) { HashSet() }
+            ids.add(thread.threadId)
+            thread.nativeResumeId?.let { ids.add(it) }
+        }
         searchHits.forEachIndexed { index, hit ->
             fun matchThread(id: String) {
                 hitsByThread.putIfAbsent(id, hit)
@@ -761,20 +774,25 @@ internal class SessionGroups(
     )
     val archived: List<RemoteRecentSession> = mergedRecents.filter {
         (!knownProvidersOnly || it.providerKind != null) &&
-            (providerFilter == null || it.providerKind == providerFilter) && threads.liveThreadFor(it) == null &&
-            (it.rowKey in hitsBySession || GroupingText.matches(
+            (providerFilter == null || it.providerKind == providerFilter) && !isLive(it) &&
+            (needle.isEmpty() || it.rowKey in hitsBySession || GroupingText.matches(
                 needle, it.title, it.providerKind?.label ?: it.provider, DrawerRules.projectLabel(it), it.preview, it.liveActivity,
             ))
     }.let { rows ->
         if (needle.isEmpty() || rankBySession.isEmpty()) rows
-        else rows.sortedWith(
-            compareBy<RemoteRecentSession> { rankBySession[it.rowKey] ?: Int.MAX_VALUE }
-                .thenByDescending { GroupingText.millis(it.updatedAt) }
-        )
+        else rows.map { Triple(rankBySession[it.rowKey] ?: Int.MAX_VALUE, GroupingText.millis(it.updatedAt), it) }
+            .sortedWith(compareBy<Triple<Int, Long, RemoteRecentSession>> { it.first }.thenByDescending { it.second })
+            .map { it.third }
     }
     val active = archived.filter { it.isActive }
     val recent = archived.filterNot { it.isActive }
     val isEmpty: Boolean get() = live.isEmpty && archived.isEmpty()
+
+    /** Same answer as [liveThreadFor] on every thread, without rescanning them for each row. */
+    private fun isLive(row: RemoteRecentSession): Boolean {
+        val ids = liveIds[row.providerKind ?: return false] ?: return false
+        return (row.resumeId.isNotBlank() && row.resumeId in ids) || (row.id.isNotBlank() && row.id in ids)
+    }
 }
 
 @Composable
@@ -897,7 +915,8 @@ private fun HomeScreen(
     allowWrite: Boolean, canWrite: Boolean, problem: String?, onConnection: () -> Unit,
     onNewChat: (String?) -> Unit, onApprove: (String) -> Unit,
 ) {
-    val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    val quotasState = studio.quotasUi.collectAsStateWithLifecycle()
+    val quotasPrivacy by remember(quotasState) { derivedStateOf { quotasState.value.privacy } }
     val botsUi by botsController.ui.collectAsStateWithLifecycle()
     val searchUi by studio.sessionSearchUi.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -954,7 +973,29 @@ private fun HomeScreen(
             searchRankBySessionKey = matches.rankBySession,
         )
     }
-    val activeProjectsCount = allGroups.count { it.status == AgentInboxStatus.NeedsYou || it.status == AgentInboxStatus.Working }
+    val activeProjectsCount = remember(allGroups) {
+        allGroups.count { it.status == AgentInboxStatus.NeedsYou || it.status == AgentInboxStatus.Working }
+    }
+    val hasWorkingProject = remember(allGroups) { allGroups.any { it.workingCount > 0 } }
+    val matchedByProvider = remember(allMatches) {
+        val live = allMatches.live
+        val counts = HashMap<Provider?, Int>()
+        for (rows in listOf(live.needsYou, live.working, live.doneUnread, live.idleLive)) {
+            for (row in rows) counts[row.provider] = (counts[row.provider] ?: 0) + 1
+        }
+        for (row in allMatches.archived) {
+            val kind = row.providerKind
+            counts[kind] = (counts[kind] ?: 0) + 1
+        }
+        counts
+    }
+    val rankedRecent: List<Pair<Int, Any>> = remember(matches, needle.isEmpty()) {
+        if (needle.isEmpty() || (matches.rankByThread.isEmpty() && matches.rankBySession.isEmpty())) emptyList()
+        else buildList<Triple<Int, Long, Any>> {
+            for (t in matches.live.idleLive) add(Triple(matches.rankByThread[t.threadId] ?: Int.MAX_VALUE, GroupingText.millis(t.updatedAt), t))
+            for (s in matches.recent) add(Triple(matches.rankBySession[s.rowKey] ?: Int.MAX_VALUE, GroupingText.millis(s.updatedAt), s))
+        }.sortedWith(compareBy<Triple<Int, Long, Any>> { it.first }.thenByDescending { it.second }).map { it.first to it.third }
+    }
     val refused = studio.createAck?.takeUnless { it.ok }
     val readOnly = { Toast.makeText(context, R.string.read_only_hint, Toast.LENGTH_SHORT).show() }
     val openRecent: (RemoteRecentSession) -> Unit = { row ->
@@ -966,8 +1007,9 @@ private fun HomeScreen(
     }
     val liveChatRow: @Composable (HarnessThreadSummary, ProjectGroup?, Modifier) -> Unit = { row, group, modifier ->
         val macTwin = group?.macActiveByThreadId?.get(row.threadId)
-        ChatRow(row.provider, row.title, if (group == null) projectName(row.cwd) else null, row.updatedAt, modifier,
-            worktree = InboxRules.worktreeBadge(row.cwd), openIdle = true,
+        val project = remember(row.cwd) { projectName(row.cwd) }
+        ChatRow(row.provider, row.title, if (group == null) project else null, row.updatedAt, modifier,
+            worktree = remember(row.cwd) { InboxRules.worktreeBadge(row.cwd) }, openIdle = true,
             status = if (group == null) AgentInboxStatus.Idle else InboxRules.statusOf(row, unread, group.macActiveByThreadId.keys),
             macTwin = macTwin, tape = studio.tapeFor(row), macLive = row.status == "idle" && macTwin != null,
             searchHit = searchHitsByThread[row.threadId], searchQuery = home.query,
@@ -981,7 +1023,7 @@ private fun HomeScreen(
             Text("nocap", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp)
             Spacer(Modifier.weight(1f))
             state.cookOrder.minByOrNull { it.rank }?.let { first ->
-                CookChip(first, home.tab == 2, quotasUi.privacy) { home.tab = if (home.tab == 2) 0 else 2 }
+                CookChip(first, home.tab == 2, quotasPrivacy) { home.tab = if (home.tab == 2) 0 else 2 }
             }
             // Always open ConnectionDialog so Unpair/Reconnect stay reachable; RepairBanner below offers 1-tap QR rescan.
             ConnectionChip(state.connection, needsRepair, onConnection)
@@ -995,7 +1037,7 @@ private fun HomeScreen(
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             SegmentedTabs(home.tab, attention.live.needsYou.size + attention.live.working.size + attention.active.size + attention.live.doneUnread.size,
                 urgent = attention.live.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
-                hasWorking = allGroups.any { it.workingCount > 0 },
+                hasWorking = hasWorkingProject,
                 pendingNeedsYouCount = botsUi.pendingNeedsYouCount, activeBotRuns = botsUi.activeRunCount,
                 dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
             if (home.tab < 2) {
@@ -1009,13 +1051,9 @@ private fun HomeScreen(
         if (home.tab < 2) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val matchedLive = allMatches.live
-                val matchedRecent = allMatches.archived
-                val live = matchedLive.needsYou + matchedLive.working + matchedLive.doneUnread + matchedLive.idleLive
-                FilterPill(stringResource(R.string.filter_all), live.size + matchedRecent.size, filter == null, null) { home.filter = null }
+                FilterPill(stringResource(R.string.filter_all), matchedByProvider.values.sum(), filter == null, null) { home.filter = null }
                 for (provider in Provider.entries) {
-                    val count = live.count { it.provider == provider } + matchedRecent.count { it.providerKind == provider }
-                    FilterPill(provider.shortLabel(), count, filter == provider, provider) {
+                    FilterPill(provider.shortLabel(), matchedByProvider[provider] ?: 0, filter == provider, provider) {
                         home.filter = provider.name.takeUnless { filter == provider }
                     }
                 }
@@ -1077,19 +1115,6 @@ private fun HomeScreen(
                         item(key = "header:recent") { SectionHeader(R.string.inbox_recent, sections.idleLive.size + idleRecents.size, null, dark) }
                     }
                     if (needle.isNotEmpty() && (matches.rankByThread.isNotEmpty() || matches.rankBySession.isNotEmpty())) {
-                        val rankedRecent: List<Pair<Int, Any>> = buildList {
-                            for (t in sections.idleLive) add((matches.rankByThread[t.threadId] ?: Int.MAX_VALUE) to t)
-                            for (s in idleRecents) add((matches.rankBySession[s.rowKey] ?: Int.MAX_VALUE) to s)
-                        }.sortedWith(
-                            compareBy<Pair<Int, Any>> { it.first }
-                                .thenByDescending { (_, item) ->
-                                    when (item) {
-                                        is HarnessThreadSummary -> GroupingText.millis(item.updatedAt)
-                                        is RemoteRecentSession -> GroupingText.millis(item.updatedAt)
-                                        else -> 0L
-                                    }
-                                }
-                        )
                         items(rankedRecent, key = { (_, item) ->
                             when (item) {
                                 is HarnessThreadSummary -> "live:" + item.threadId
@@ -1141,7 +1166,7 @@ private fun HomeScreen(
                     }
                 }
                 2 -> QuotasScreen(
-                    ui = quotasUi,
+                    ui = quotasState.value,
                     online = online,
                     canWrite = online && allowWrite,
                     listState = quotasList,
@@ -1160,7 +1185,7 @@ private fun HomeScreen(
                     studio = studio,
                     state = state,
                     session = session,
-                    privacy = quotasUi.privacy,
+                    privacy = quotasPrivacy,
                     controller = botsController,
                     listState = botsList,
                     modifier = Modifier.fillMaxSize(),
@@ -1490,7 +1515,7 @@ private fun AgentCard(
                         else -> statusBadgeLabel(status)
                     }, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StatusColors.ink(status, dark), maxLines = 1)
                     val time = if (macLive) macTwin?.updatedAt ?: thread.updatedAt else thread.updatedAt
-                    val meta = listOfNotNull(projectName(thread.cwd), relativeTime(time))
+                    val meta = listOfNotNull(remember(thread.cwd) { projectName(thread.cwd) }, relativeTime(time))
                         .joinToString(" · ")
                     if (meta.isNotEmpty()) Text("· $meta", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1500,7 +1525,7 @@ private fun AgentCard(
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 PunchedTape(tape, urgent, macTwin?.liveActivity)
-                InboxRules.worktreeBadge(thread.cwd)?.let { WorktreeBadge(it) }
+                remember(thread.cwd) { InboxRules.worktreeBadge(thread.cwd) }?.let { WorktreeBadge(it) }
                 if (searchHit != null) SearchMatchExcerpt(searchHit, searchQuery)
             }
             // One tap opens the chat with its approval sheet already up.
@@ -1614,7 +1639,7 @@ private fun RecentChatRow(
     // A transcript opens without a command, so only a resume waits for the one in flight.
     ChatRow(row.providerKind, row.title, DrawerRules.projectLabel(row).takeIf { showProject }, row.updatedAt, modifier,
         snippet = remember(row.preview) { row.preview?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() },
-        desktopOnly = !row.cliResumable, worktree = InboxRules.worktreeBadge(row.cwd),
+        desktopOnly = !row.cliResumable, worktree = remember(row.cwd) { InboxRules.worktreeBadge(row.cwd) },
         status = if (row.isActive) AgentInboxStatus.Working else AgentInboxStatus.Idle,
         macLive = row.isActive, liveStep = row.liveActivity, tape = studio.tapeFor(row), archivedIdle = !row.isActive,
         enabled = row.providerKind != null && (!allowWrite || !row.cliResumable || !studio.commandPending), opening = target && studio.opening,
@@ -2018,9 +2043,9 @@ private fun Notice(text: String, color: Color) {
 }
 
 @Composable
-private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): Long {
+private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): State<Long> {
     val lifecycleOwner = LocalLifecycleOwner.current
-    val now by produceState(System.currentTimeMillis(), connection, lastSyncedAt, lifecycleOwner) {
+    return produceState(System.currentTimeMillis(), connection, lastSyncedAt, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 value = System.currentTimeMillis()
@@ -2029,7 +2054,6 @@ private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): Lon
             }
         }
     }
-    return now
 }
 
 /**
@@ -2150,7 +2174,9 @@ private fun RuntimeMetadata(usage: TurnTokenUsage?, cwd: String?, tone: Color) {
 /** How long ago [timestamp] was, against [now]; under a minute reads "Just now" rather than "0 minutes ago". */
 @Composable
 private fun relativeTime(timestamp: String?, now: Long = System.currentTimeMillis()): String? {
-    val then = timestamp?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() } ?: return null
+    val then = remember(timestamp) {
+        timestamp?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() }
+    } ?: return null
     // A Mac clock slightly ahead of the phone also lands here, rather than reading "in 0 minutes".
     if (now - then < 60_000L) return stringResource(R.string.just_now)
     return DateUtils.getRelativeTimeSpanString(then, now, DateUtils.MINUTE_IN_MILLIS,

@@ -7,7 +7,7 @@ use reqwest::{Client, StatusCode, header};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Mutex as StdMutex, OnceLock},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration as StdDuration, Instant},
 };
 
@@ -22,7 +22,7 @@ const OFFICIAL_SOURCES: &[&str] = &["codex-reset.com", "geminireset.app", "claud
 struct CachedJson {
     etag: Option<String>,
     last_modified: Option<String>,
-    body: Value,
+    body: Arc<Value>,
     fetched_at: Instant,
 }
 
@@ -31,12 +31,12 @@ fn json_cache() -> &'static StdMutex<HashMap<String, CachedJson>> {
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-async fn fetch_json_cached(client: &Client, url: &str, ua: &str, timeout_secs: u64, ttl: StdDuration) -> Result<Value, String> {
+async fn fetch_json_cached(client: &Client, url: &str, ua: &str, timeout_secs: u64, ttl: StdDuration) -> Result<Arc<Value>, String> {
     let validators = {
         let g = json_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = g.get(url) {
             if c.fetched_at.elapsed() < ttl {
-                return Ok(c.body.clone());
+                return Ok(Arc::clone(&c.body));
             }
             Some((c.etag.clone(), c.last_modified.clone()))
         } else {
@@ -53,7 +53,7 @@ async fn fetch_json_cached(client: &Client, url: &str, ua: &str, timeout_secs: u
         let mut g = json_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = g.get_mut(url) {
             c.fetched_at = Instant::now();
-            return Ok(c.body.clone());
+            return Ok(Arc::clone(&c.body));
         }
     }
     if !resp.status().is_success() {
@@ -61,9 +61,9 @@ async fn fetch_json_cached(client: &Client, url: &str, ua: &str, timeout_secs: u
     }
     let hdr = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (etag, last_modified) = (hdr(header::ETAG), hdr(header::LAST_MODIFIED));
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let val = Arc::new(resp.json::<Value>().await.map_err(|e| e.to_string())?);
     json_cache().lock().unwrap_or_else(|e| e.into_inner())
-        .insert(url.to_owned(), CachedJson { etag, last_modified, body: val.clone(), fetched_at: Instant::now() });
+        .insert(url.to_owned(), CachedJson { etag, last_modified, body: Arc::clone(&val), fetched_at: Instant::now() });
     Ok(val)
 }
 

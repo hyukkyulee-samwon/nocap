@@ -72,7 +72,7 @@ pub fn format_local_reset_ko_en(dt: DateTime<Utc>, ko: bool) -> String {
     let d = hours_until(at, now) / 24.0;
     (0.0..=35.0).contains(&d).then_some(d)
 }
-#[inline] fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+#[inline] pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     n.is_empty() || haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
@@ -964,7 +964,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
 
     let n = store.accounts.len();
     let (mut public_accounts, mut recommendations, mut raw_scores, mut timeline) =
-        (Vec::with_capacity(n), Vec::with_capacity(n), HashMap::<String, f64>::with_capacity(n), Vec::with_capacity(n * 3));
+        (Vec::with_capacity(n), Vec::with_capacity(n), HashMap::<&str, f64>::with_capacity(n), Vec::with_capacity(n * 3));
 
     // Build API credit summaries once up front and reuse their `exhausted` flags per account.
     let api_credit_summaries: Vec<ApiCreditAccountSummary> = crate::api_credits::build_credit_pool(store, now).into_iter().map(|p| ApiCreditAccountSummary {
@@ -1008,7 +1008,8 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let subscription_ended = sub_end_at.is_some_and(|at| at <= now);
         let (survival_policy, _) = notes.for_provider(acc.provider);
 
-        let mut banked: Vec<BankedResetCredit> = acc.api_banked_resets.iter().chain(&acc.manual_banked_resets).cloned()
+        let mut banked: Vec<BankedResetCredit> = acc.api_banked_resets.iter().chain(&acc.manual_banked_resets)
+            .filter(|b| b.expires_at.is_none_or(|e| e > now)).cloned()
             .map(|mut b| {
                 let cutoff = sub_end_at.filter(|end| acc.provider == ProviderKind::Claude && b.expires_at.is_none_or(|exp| exp > *end));
                 b.survival_policy = Some(survival_policy.into());
@@ -1016,7 +1017,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
                 b.cutoff_by_subscription = Some(cutoff.is_some());
                 b
             })
-            .filter(|b| b.expires_at.is_none_or(|e| e > now) && effective_banked_expiry(b).is_none_or(|e| e > now))
+            .filter(|b| effective_banked_expiry(b).is_none_or(|e| e > now))
             .collect();
         banked.sort_by_key(effective_banked_expiry);
 
@@ -1115,7 +1116,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
                 }
             }
         }
-        raw_scores.insert(acc.id.clone(), raw_score);
+        raw_scores.insert(acc.id.as_str(), raw_score);
         let score = raw_score.clamp(0.0, 100.0);
         let rounded_score = round1(score);
         let urgency = if score >= 65.0 { "critical" } else if score >= 40.0 { "high" } else if score >= 20.0 { "medium" } else { "low" };

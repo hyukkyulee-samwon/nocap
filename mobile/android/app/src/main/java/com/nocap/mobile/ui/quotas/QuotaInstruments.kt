@@ -273,10 +273,14 @@ internal object VerticalQuotaFormatting {
             }
             return head.take(8)
         }
-        val words = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val words = trimmed.split(whitespace).filter { it.isNotBlank() }
         val base = words.firstOrNull { it.length >= 2 } ?: trimmed
         return base.take(8)
     }
+
+    private val whitespace = Regex("\\s+")
+    private val tierPrice = Regex("\\s*\\$\\d+.*$")
+    private val windowNoise = Regex("(?i)\\b(weekly|quota|limit|window|models?)\\b")
 
     fun compactTier(tierLabel: String): String {
         val clean = tierLabel.trim()
@@ -287,7 +291,7 @@ internal object VerticalQuotaFormatting {
             .replace("Antigravity ", "", ignoreCase = true)
             .replace("Google ", "", ignoreCase = true)
             .replace("AI ", "", ignoreCase = true)
-            .replace(Regex("\\s*\\$\\d+.*$"), "")
+            .replace(tierPrice, "")
             .trim()
             .take(8)
     }
@@ -334,8 +338,8 @@ internal object VerticalQuotaFormatting {
             has7d -> "7D"
             has5h -> "5H"
             else -> raw
-                .replace(Regex("(?i)\\b(weekly|quota|limit|window|models?)\\b"), "")
-                .replace(Regex("\\s+"), " ")
+                .replace(windowNoise, "")
+                .replace(whitespace, " ")
                 .trim()
                 .ifBlank { window.id }
                 .take(9)
@@ -430,6 +434,8 @@ internal fun VerticalLedMeter(
         val fillTop = h * (1f - fill)
         val floorTop = h * (1f - reserve)
         val pinY = target?.let { h * (1f - it) }
+        val outline = Stroke(stroke)
+        val unlitOutline = tokens.mutedInk.copy(alpha = 0.28f)
 
         repeat(count) { idx ->
             val segBottom = h - idx * (segH + gap)
@@ -463,10 +469,10 @@ internal fun VerticalLedMeter(
             }
 
             drawRect(
-                color = if (fillTop < segBottom) activeFill else tokens.mutedInk.copy(alpha = 0.28f),
+                color = if (fillTop < segBottom) activeFill else unlitOutline,
                 topLeft = Offset(left + stroke / 2f, segTop + stroke / 2f),
                 size = Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
-                style = Stroke(stroke),
+                style = outline,
             )
         }
 
@@ -628,6 +634,7 @@ internal fun VerticalRoiMeter(
         val segH = (h - (count - 1) * gap) / count
         val fillTop = h * (1f - fillFrac)
         val breakEvenY = h * (1f - breakEvenFrac)
+        val outline = Stroke(stroke)
 
         repeat(count) { idx ->
             val segBottom = h - idx * (segH + gap)
@@ -645,14 +652,14 @@ internal fun VerticalRoiMeter(
                     segColor,
                     Offset(stroke / 2f, segTop + stroke / 2f),
                     Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
-                    style = Stroke(stroke),
+                    style = outline,
                 )
             } else {
                 drawRect(
                     emptyOutline,
                     Offset(stroke / 2f, segTop + stroke / 2f),
                     Size((w - stroke).coerceAtLeast(1f), (actualH - stroke).coerceAtLeast(1f)),
-                    style = Stroke(stroke),
+                    style = outline,
                 )
             }
         }

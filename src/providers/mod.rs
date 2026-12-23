@@ -149,21 +149,23 @@ pub(crate) struct FileStatCache<V>(StdMutex<Vec<(PathBuf, FileStatKey, V)>>);
 
 impl<V: Clone> FileStatCache<V> {
     pub(crate) const fn new() -> Self { Self(StdMutex::new(Vec::new())) }
-    pub(crate) fn get_or_load(&self, path: &Path, load: impl FnOnce(&Path) -> V) -> V {
+    pub(crate) fn get_or_load(&self, path: &Path, load: impl FnOnce(&Path) -> V) -> V { self.with(path, load, V::clone) }
+    /// Projects the cached value by reference; `project` runs under the cache lock and must not re-enter this cache.
+    pub(crate) fn with<R>(&self, path: &Path, load: impl FnOnce(&Path) -> V, project: impl FnOnce(&V) -> R) -> R {
         let stat = stable_file_stat(path);
-        if let Some(key) = stat
-            && let Some((_, _, v)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, k, _)| p == path && *k == key)
-        {
-            return v.clone();
+        if let Some(key) = stat {
+            let g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, v)) = g.iter().find(|(p, k, _)| p == path && *k == key) { return project(v); }
         }
         let val = load(path);
+        let out = project(&val);
         if let Some(key) = stat {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             g.retain(|(p, _, _)| p != path);
             if g.len() >= 16 { g.remove(0); }
-            g.push((path.to_path_buf(), key, val.clone()));
+            g.push((path.to_path_buf(), key, val));
         }
-        val
+        out
     }
     pub(crate) fn invalidate(&self, path: &Path) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
@@ -559,7 +561,7 @@ pub async fn discover_local_accounts(client: &Client, include_keychain: bool) ->
 
 pub fn is_5h_session_window(w: &QuotaWindow) -> bool { crate::models::is_primary_5h_window(w) }
 pub fn is_5h_window_idle(w: &QuotaWindow, now: DateTime<Utc>) -> bool {
-    is_5h_session_window(w) && w.remaining_percent.is_some_and(|r| r >= 99.0) && w.resets_at.is_none_or(|r| r <= now)
+    w.remaining_percent.is_some_and(|r| r >= 99.0) && w.resets_at.is_none_or(|r| r <= now) && is_5h_session_window(w)
 }
 
 fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
@@ -568,10 +570,9 @@ fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
 }
 
 pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<(String, String)> {
-    if !account.enabled || account.is_weekly_only() { return Vec::new(); }
-    let agg_empty = account.provider != ProviderKind::Antigravity
-        && account.windows.iter().find(|w| crate::models::is_aggregate_weekly_window(w))
-            .and_then(|w| w.remaining_percent).is_some_and(|r| r <= 1.0);
+    if !account.enabled || !account.windows.iter().any(|w| is_5h_window_idle(w, now)) || account.is_weekly_only() { return Vec::new(); }
+    let agg_empty = || account.windows.iter().find(|w| crate::models::is_aggregate_weekly_window(w))
+        .and_then(|w| w.remaining_percent).is_some_and(|r| r <= 1.0);
     account.windows.iter()
         .filter(|w| !(account.credentials.is_some() && w.id == "manual-session") && is_5h_window_idle(w, now))
         .filter(|w| {
@@ -579,7 +580,7 @@ pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<
                 let tags: &[&str] = if has_tag(w, &["3p", "claude"]) { &["3p", "claude"] } else { &["gemini"] };
                 !account.windows.iter().find(|o| o.window_seconds.is_some_and(|s| s >= 86_400) && has_tag(o, tags))
                     .and_then(|o| o.remaining_percent).is_some_and(|r| r <= 1.0)
-            } else { !agg_empty }
+            } else { !agg_empty() }
         })
         .map(|w| (w.id.clone(), w.label.clone()))
         .collect()

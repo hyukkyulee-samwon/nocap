@@ -15,7 +15,7 @@ import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../..
 import { providerAccent } from '../../utils';
 import { BOTS_TEXT, botsTr, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
-import { ModalShell, Notice, useEscape } from '../modalShared';
+import { ModalShell, Notice, useEscape, useLatest } from '../modalShared';
 import { BotCard } from './BotCard';
 import { BotEditorModal, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
@@ -48,6 +48,19 @@ export interface BotsViewProps {
 }
 
 type ProviderFilter = 'all' | 'auto' | ProviderKind;
+
+/** Keeps previous object identities for unchanged polled rows so memoized cards skip rendering. */
+function reuseUnchanged<T>(prev: T[], next: T[], idOf: (item: T) => string): T[] {
+  const prevById = new Map(prev.map(item => [idOf(item), item] as const));
+  let changed = prev.length !== next.length;
+  const merged = next.map((item, i) => {
+    const old = prevById.get(idOf(item));
+    const kept = old !== undefined && JSON.stringify(old) === JSON.stringify(item) ? old : item;
+    if (kept !== prev[i]) changed = true;
+    return kept;
+  });
+  return changed ? merged : prev;
+}
 
 export function BotsView({
   active = true,
@@ -112,11 +125,11 @@ export function BotsView({
           botsApi.listNeedsYou(needsYouFilter),
         ]);
         if (seq !== fleetReqSeqRef.current) return;
-        setBots(fleetRes.bots);
+        setBots(prev => reuseUnchanged(prev, fleetRes.bots, b => b.spec.id));
         setActiveRunCount(fleetRes.active_run_count);
         const pending = nyRes.pending_count ?? fleetRes.pending_needs_you_count;
         setPendingNeedsYouCount(pending);
-        setNeedsYouItems(nyRes.items);
+        setNeedsYouItems(prev => reuseUnchanged(prev, nyRes.items, n => n.id));
         setLoadError(null);
         countsCbRef.current?.({
           activeRuns: fleetRes.active_run_count,
@@ -146,10 +159,11 @@ export function BotsView({
   }, []);
 
   // Poll fleet while active & visible (faster 4s cadence while runs are in flight)
+  const hasActiveRuns = activeRunCount > 0;
   useEffect(() => {
     if (!active) return;
     void loadFleet(true);
-    const ms = activeRunCount > 0 ? 4_000 : 15_000;
+    const ms = hasActiveRuns ? 4_000 : 15_000;
     const tick = () => {
       if (document.visibilityState !== 'hidden') void loadFleet(true);
     };
@@ -159,7 +173,7 @@ export function BotsView({
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [active, activeRunCount, loadFleet]);
+  }, [active, hasActiveRuns, loadFleet]);
 
   // Handle incoming deep-link navigation (`window.__nocapOpenBots` / notifications)
   useEffect(() => {
@@ -188,13 +202,31 @@ export function BotsView({
   );
 
   const botIndexById = useMemo(() => new Map(bots.map((b, i) => [b.spec.id, i])), [bots]);
+  const botIndexByIdRef = useLatest(botIndexById);
+  const needsYouItemsRef = useLatest(needsYouItems);
 
   const botDisplayLabel = useCallback(
     (bot: BotView, fallbackIdx = 0) => {
-      const found = botIndexById.get(bot.spec.id);
+      const found = botIndexByIdRef.current.get(bot.spec.id);
       return maskBotName(bot.spec.name, found ?? fallbackIdx, presentationMode);
     },
-    [botIndexById, presentationMode],
+    [botIndexByIdRef, presentationMode],
+  );
+
+  const handleRefresh = useCallback(() => void loadFleet(false), [loadFleet]);
+  const handleOpenRuns = useCallback((bot: BotView) => setRunsTargetId(bot.spec.id), []);
+  const handleEdit = useCallback((bot: BotView) => setEditorSeed({ mode: 'edit', bot }), []);
+  const handleRequestDelete = useCallback(
+    (bot: BotView) => setDeleteTarget({ bot, index: botIndexByIdRef.current.get(bot.spec.id) ?? 0 }),
+    [botIndexByIdRef],
+  );
+  const handleOpenNeedsYou = useCallback(
+    (botId: string) => {
+      const first = needsYouItemsRef.current.find(n => n.bot_id === botId && n.status === 'pending');
+      setHighlightNeedsYouId(first?.id ?? null);
+      setTab('needs_you');
+    },
+    [needsYouItemsRef],
   );
 
   const handleDryRun = useCallback(
@@ -584,9 +616,9 @@ export function BotsView({
           busyKeys={needsYouBusyKeys}
           botIndexById={botIndexById}
           onFilterChange={setNeedsYouFilter}
-          onRefresh={() => void loadFleet(false)}
+          onRefresh={handleRefresh}
           onRespond={handleRespondNeedsYou}
-          onOpenBotRuns={botId => setRunsTargetId(botId)}
+          onOpenBotRuns={setRunsTargetId}
         />
       ) : (
         <section className="space-y-3">
@@ -674,17 +706,13 @@ export function BotsView({
                     protectedCapacity={protectedCapacity}
                     dryRunResult={dryRunMap[b.spec.id] ?? null}
                     busyAction={cardBusy[b.spec.id] ?? null}
-                    onDryRun={bot => void handleDryRun(bot)}
-                    onRunNow={bot => void handleRunNow(bot)}
-                    onOpenRuns={bot => setRunsTargetId(bot.spec.id)}
-                    onEdit={bot => setEditorSeed({ mode: 'edit', bot })}
-                    onToggleEnabled={bot => void handleToggleEnabled(bot)}
-                    onDelete={bot => setDeleteTarget({ bot, index: fleetIdx })}
-                    onOpenNeedsYou={botId => {
-                      const first = needsYouItems.find(n => n.bot_id === botId && n.status === 'pending');
-                      setHighlightNeedsYouId(first?.id ?? null);
-                      setTab('needs_you');
-                    }}
+                    onDryRun={handleDryRun}
+                    onRunNow={handleRunNow}
+                    onOpenRuns={handleOpenRuns}
+                    onEdit={handleEdit}
+                    onToggleEnabled={handleToggleEnabled}
+                    onDelete={handleRequestDelete}
+                    onOpenNeedsYou={handleOpenNeedsYou}
                   />
                 );
               })}

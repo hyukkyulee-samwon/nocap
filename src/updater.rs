@@ -27,7 +27,7 @@ fn no_redirect_http() -> &'static Client {
     })
 }
 
-struct CachedGithub { etag: Option<String>, last_modified: Option<String>, body: Value }
+struct CachedGithub { etag: Option<String>, last_modified: Option<String>, body: Arc<Value> }
 
 fn github_cache() -> &'static StdMutex<HashMap<String, CachedGithub>> {
     static CACHE: OnceLock<StdMutex<HashMap<String, CachedGithub>>> = OnceLock::new();
@@ -36,7 +36,7 @@ fn github_cache() -> &'static StdMutex<HashMap<String, CachedGithub>> {
 
 /// Conditional GET against GitHub REST API (`If-None-Match` / `If-Modified-Since`; 304 is free of rate-limit quota).
 /// Err `(rate_limited, message)`.
-async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u64) -> Result<Value, (bool, String)> {
+async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u64) -> Result<Arc<Value>, (bool, String)> {
     let validators = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url).map(|c| (c.etag.clone(), c.last_modified.clone()));
     let mut req = client.get(url).header(header::USER_AGENT, ua).header(header::ACCEPT, "application/vnd.github+json").timeout(Duration::from_secs(secs));
     if let Some((et, lm)) = validators {
@@ -47,7 +47,7 @@ async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u6
     let status = resp.status();
     if status == StatusCode::NOT_MODIFIED {
         if let Some(c) = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-            return Ok(c.body.clone());
+            return Ok(Arc::clone(&c.body));
         }
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
@@ -58,9 +58,9 @@ async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u6
     }
     let hdr = |name| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (etag, last_modified) = (hdr(header::ETAG), hdr(header::LAST_MODIFIED));
-    let val: Value = resp.json().await.map_err(|e| (false, format!("Update check failed: {e}")))?;
+    let val = Arc::new(resp.json::<Value>().await.map_err(|e| (false, format!("Update check failed: {e}")))?);
     github_cache().lock().unwrap_or_else(|e| e.into_inner())
-        .insert(url.to_owned(), CachedGithub { etag, last_modified, body: val.clone() });
+        .insert(url.to_owned(), CachedGithub { etag, last_modified, body: Arc::clone(&val) });
     Ok(val)
 }
 

@@ -478,10 +478,10 @@ impl Turn {
             }
             if !parts.is_empty() { history.push(json!({"role": "user", "parts": parts})); }
             // Commit only complete call/result batches, so cancellation leaves replayable input.
+            let mut committed = if finished { std::mem::take(history) } else { history.clone() };
             self.update(|r| {
                 r.native_history.last_account_id.clone_from(&history_owner);
-                let dst = r.native_history.conversation(self.thread.provider);
-                if finished { *dst = std::mem::take(history); } else { dst.clone_from(history); }
+                std::mem::swap(r.native_history.conversation(self.thread.provider), &mut committed);
                 None
             });
             if finished { return Ok(()); }
@@ -837,6 +837,7 @@ fn search(root: &Path, path: PathBuf, query: &str, glob: Option<&str>, scope: &P
         file.take(bytes_left.min(2 * 1024 * 1024)).read_to_end(&mut buf).map_err(err)?;
         bytes_left -= buf.len() as u64;
         let Ok(text) = std::str::from_utf8(&buf) else { continue };
+        if !text.contains(query) { continue; }
         for (n, line) in text.lines().enumerate().filter(|(_, l)| l.contains(query)) {
             matches.push(json!({"path": relative, "line": n + 1, "text": clip(line, 400)}));
             if matches.len() == 80 { break; }
@@ -1514,7 +1515,7 @@ impl Turn {
                 let child = child_slot.insert(spawned);
                 let group = group_slot.insert(ProcessGroup::new(pid, #[cfg(target_os = "macos")] &temp_slot.as_ref().unwrap().0));
                 let (mut stdout, mut stderr) = (child.stdout.take().ok_or("missing stdout")?, child.stderr.take().ok_or("missing stderr")?);
-                let (mut out, mut err_buf, mut out_open, mut err_open) = ([0; 4096], [0; 4096], true, true);
+                let (mut out, mut err_buf, mut out_open, mut err_open) = (vec![0u8; OUTPUT_BYTES], vec![0u8; OUTPUT_BYTES], true, true);
                 let (mut out_utf8, mut err_utf8) = (Utf8Stream::default(), Utf8Stream::default());
                 while out_open || err_open {
                     let room = OUTPUT_BYTES.saturating_sub(i.text.len());

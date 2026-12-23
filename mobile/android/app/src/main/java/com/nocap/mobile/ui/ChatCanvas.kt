@@ -135,14 +135,15 @@ internal fun ChatCanvas(
     loadAttachment: suspend (String) -> File? = { null },
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
+    val rowMemory = remember { RowMemory() }
     val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
         val pending = snapshot?.pendingApprovals.orEmpty()
-        ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
+        rowMemory.settle(ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
             if (item.kind == "command" && pending.any { request ->
                     request.itemId == item.id || (request.itemId == null && request.command != null &&
                         request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
                 }) item.copy(status = "pending") else item
-        })
+        }))
     }
     val latestTurnId = remember(snapshot?.items) { snapshot?.items?.lastOrNull { it.turnId != null }?.turnId }
     val activeTurnId = if (externalWorking) latestTurnId else snapshot?.thread?.activeTurnId
@@ -157,13 +158,10 @@ internal fun ChatCanvas(
             group.any { it.kind == "plan" && it.planSteps.isNotEmpty() && it.turnId == planTurnId }
         } }.orEmpty()
     }
-    val replyActions: @Composable (ChatItem) -> Unit = { item ->
-        val streaming = isWorking && item.status.isNullOrBlank() && item.turnId == activeTurnId &&
-            (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping"))
-        if (!streaming && VoiceText.isCompletedReply(item)) {
-            ReplyActions(item, skin)
-        }
-    }
+    val streamingReply = StreamingReply(
+        active = isWorking && (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping")),
+        turnId = activeTurnId,
+    )
     val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking, showWorkingFooter) {
         if (isWorking && showWorkingFooter) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else null
     }
@@ -225,17 +223,18 @@ internal fun ChatCanvas(
                     // groupSteps only combines items from the same turn.
                     val stepWorking = isWorking && (activeTurnId == null || first.turnId == null || first.turnId == activeTurnId)
                     val expanded = steps.size > 1 && id in expandedGroups
-                    item(key = "row:$id") {
+                    val rowType = if (first.isFromUser) "user" else if (steps.size > 1) "steps" else first.kind
+                    item(key = "row:$id", contentType = rowType) {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
-                            expanded = expanded, isWorking = stepWorking, replyActions = replyActions,
+                            expanded = expanded, isWorking = stepWorking, streamingReply = streamingReply,
                             loadAttachment = loadAttachment) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
                     }
-                    if (expanded) items(steps, key = { "step:${it.id}" }) { step ->
+                    if (expanded) items(steps, key = { "step:${it.id}" }, contentType = { "step:${it.kind}" }) { step ->
                         Column(Modifier.fillMaxWidth().padding(start = 12.dp)) {
-                            ChatItemBody(step, skin, stepWorking, replyActions, loadAttachment)
+                            ChatItemBody(step, skin, stepWorking, streamingReply, loadAttachment)
                         }
                     }
                 }
@@ -277,6 +276,23 @@ internal fun ChatCanvas(
 }
 
 private val ChatItem.isFromUser get() = kind == "message" && role == "user"
+
+/** Hands back the same list instance for every row that did not change, so Compose skips it while another row streams. */
+private class RowMemory {
+    private var rows: Map<String, List<ChatItem>> = emptyMap()
+
+    fun settle(next: List<List<ChatItem>>): List<List<ChatItem>> {
+        // Copied, because a row is a view that would otherwise keep its whole transcript alive.
+        val settled = next.map { row -> rows[row.first().id]?.takeIf { it == row } ?: row.toList() }
+        rows = settled.associateBy { it.first().id }
+        return settled
+    }
+}
+
+/** The turn whose reply is still being written, if [active]. */
+private data class StreamingReply(val active: Boolean, val turnId: String?) {
+    fun covers(item: ChatItem) = active && item.status.isNullOrBlank() && item.turnId == turnId
+}
 
 @Composable
 private fun LiveWorkingFooterCard(
@@ -385,7 +401,7 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
 @Composable
 private fun ChatRow(
     steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
-    isWorking: Boolean, replyActions: @Composable (ChatItem) -> Unit,
+    isWorking: Boolean, streamingReply: StreamingReply,
     loadAttachment: suspend (String) -> File?, onToggle: () -> Unit,
 ) {
     val item = steps.first()
@@ -400,7 +416,7 @@ private fun ChatRow(
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin, isWorking, replyActions, loadAttachment)
+        if (steps.size == 1) ChatItemBody(item, skin, isWorking, streamingReply, loadAttachment)
         else StepGroup(steps, skin, expanded, isWorking, onToggle)
     }
 }
@@ -439,7 +455,7 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
 @Composable
 private fun ChatItemBody(
     item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
-    replyActions: @Composable (ChatItem) -> Unit,
+    streamingReply: StreamingReply,
     loadAttachment: suspend (String) -> File?,
 ) {
     when (item.kind) {
@@ -453,7 +469,7 @@ private fun ChatItemBody(
             if (item.text.isNotBlank() || attachments.isEmpty()) {
                 MarkdownText(item.text, style = skin.prose, skin = skin)
             }
-            replyActions(item)
+            if (!streamingReply.covers(item) && VoiceText.isCompletedReply(item)) ReplyActions(item, skin)
         }
         "reasoning" -> ReasoningStep(item, skin, isWorking)
         "tool_call", "subagent" -> ToolStep(item, skin, isWorking)
@@ -665,12 +681,12 @@ private fun ImageAttachmentView(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .graphicsLayer(
-                                    scaleX = scale,
-                                    scaleY = scale,
-                                    translationX = offset.x,
-                                    translationY = offset.y,
-                                ),
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = offset.x
+                                    translationY = offset.y
+                                },
                         )
                     } else {
                         Text(stringResource(R.string.attachment_load_failed), color = Color.White)

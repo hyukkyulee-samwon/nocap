@@ -439,12 +439,24 @@ fn normalize_bot_summary(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-fn cap_mobile_text_field(map: &mut Map<String, Value>, key: &str, max_bytes: usize) {
-    let Some(raw) = map.get(key).and_then(Value::as_str) else {
-        return;
-    };
+/// Clones `obj`, truncating `text_keys` as they are copied so oversized logs are never duplicated.
+fn clone_with_capped_text(obj: &Map<String, Value>, text_keys: &[&str]) -> Map<String, Value> {
+    obj.iter()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::String(text) if text_keys.contains(&key.as_str()) => {
+                    Value::String(cap_mobile_text(text, MAX_MOBILE_RUN_TEXT_BYTES))
+                }
+                other => other.clone(),
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+fn cap_mobile_text(raw: &str, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
-        return;
+        return raw.to_owned();
     }
     const SUFFIX: &str = "\n… [truncated]";
     let capped = if max_bytes <= SUFFIX.len() {
@@ -465,7 +477,7 @@ fn cap_mobile_text_field(map: &mut Map<String, Value>, key: &str, max_bytes: usi
         s
     };
     debug_assert!(capped.len() <= max_bytes);
-    map.insert(key.to_owned(), Value::String(capped));
+    capped
 }
 
 fn normalize_run_summary(raw: &Value) -> Option<Value> {
@@ -474,7 +486,7 @@ fn normalize_run_summary(raw: &Value) -> Option<Value> {
     if id.is_empty() {
         return None;
     }
-    let mut out = obj.clone();
+    let mut out = clone_with_capped_text(obj, &["output_redacted", "diff_redacted"]);
     // Never pass raw Mac filesystem paths across JNI; keep only worktree basename if present.
     if let Some(wt_raw) = out.remove("worktree_path")
         && let Some(wt_str) = wt_raw.as_str()
@@ -488,8 +500,6 @@ fn normalize_run_summary(raw: &Value) -> Option<Value> {
     {
         out.entry("project".to_owned()).or_insert_with(|| json!(folder));
     }
-    cap_mobile_text_field(&mut out, "output_redacted", MAX_MOBILE_RUN_TEXT_BYTES);
-    cap_mobile_text_field(&mut out, "diff_redacted", MAX_MOBILE_RUN_TEXT_BYTES);
     Some(Value::Object(out))
 }
 
@@ -532,7 +542,7 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     if id.is_empty() {
         return None;
     }
-    let mut out = obj.clone();
+    let mut out = clone_with_capped_text(obj, &["diff_preview"]);
     let project = out
         .remove("project")
         .and_then(|v| v.as_str().and_then(project_folder_basename))
@@ -545,7 +555,6 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     if let Some(p) = project {
         out.insert("project".into(), json!(p));
     }
-    cap_mobile_text_field(&mut out, "diff_preview", MAX_MOBILE_RUN_TEXT_BYTES);
     Some(Value::Object(out))
 }
 

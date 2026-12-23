@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
@@ -67,6 +67,38 @@ function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string
   return <img src={src} alt={alt} title={title} referrerPolicy="no-referrer" />;
 }
 
+const MIN_CHUNK = 1000;
+const BLOCK_START = /^(?:\p{L}|#{1,6} )/u;
+
+// Splits only where an unindented block after a blank line must begin a new top-level block,
+// so finished chunks keep their parsed output while the tail streams.
+function splitBlocks(text: string): string[] {
+  if (text.length <= MIN_CHUNK || text.includes(']:') || text.includes('\r')) return [text];
+  const chunks: string[] = [];
+  let start = 0, blank = false, fence = '';
+  for (let pos = 0; pos < text.length;) {
+    const nl = text.indexOf('\n', pos), end = nl < 0 ? text.length : nl, line = text.slice(pos, end);
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line)?.[1];
+      if (close && close[0] === fence[0] && close.length >= fence.length) fence = '';
+      blank = false;
+    } else {
+      if (/^ {0,3}<|^ {1,3}(?:`{3}|~{3})/.test(line)) break;
+      const open = /^(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line);
+      if (open) fence = open[1] ?? open[2];
+      else if (blank && pos - start >= MIN_CHUNK && BLOCK_START.test(line)) { chunks.push(text.slice(start, pos)); start = pos; }
+      blank = /^[ \t]*$/.test(line);
+    }
+    pos = end + 1;
+  }
+  chunks.push(text.slice(start));
+  return chunks;
+}
+
+const MarkdownChunk = memo(function MarkdownChunk({ text, components }: { text: string; components: Components }) {
+  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</ReactMarkdown>;
+});
+
 export default memo(function MarkdownContent({ text, compact = false, ko }: Props) {
   const documentKo = useSyncExternalStore(subscribeLang, documentIsKorean);
   const korean = ko ?? documentKo;
@@ -87,10 +119,11 @@ export default memo(function MarkdownContent({ text, compact = false, ko }: Prop
       </div>
     ),
   }), [korean]);
+  const chunks = useMemo(() => splitBlocks(text), [text]);
 
   return (
     <div className={compact ? 'md-prose md-prose-compact' : 'md-prose'}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</ReactMarkdown>
+      {chunks.map((chunk, i) => <Fragment key={i}>{i > 0 && '\n'}<MarkdownChunk text={chunk} components={components} /></Fragment>)}
     </div>
   );
 });

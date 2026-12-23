@@ -349,7 +349,7 @@ internal fun InterruptedRecoveryCard(
                         ) {
                             if (workspace.gitStatusShort.isNotEmpty()) {
                                 Text(
-                                    text = workspace.gitStatusShort.joinToString("\n"),
+                                    text = remember(workspace.gitStatusShort) { workspace.gitStatusShort.joinToString("\n") },
                                     fontFamily = FontFamily.Monospace,
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 16.sp),
                                     color = tokens.ink,

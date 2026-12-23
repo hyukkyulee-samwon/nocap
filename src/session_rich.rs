@@ -1,7 +1,9 @@
 use crate::sessions::{clean_content_piece, extract_content_text, short_activity_path, unquote_json_str};
 use chat_protocol::{ChatItem, ChatItemKind, ChatRole, PlanStep};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 
 pub(crate) const NATIVE_RICH_ITEMS_CAP: usize = 300;
 pub(crate) const NATIVE_MESSAGE_MAX_CHARS: usize = 64_000;
@@ -9,19 +11,40 @@ pub(crate) const NATIVE_TOOL_OUTPUT_MAX_CHARS: usize = 4_000;
 pub(crate) const NATIVE_DIFF_MAX_CHARS: usize = 12_000;
 pub(crate) const NATIVE_REASONING_MAX_CHARS: usize = 16_000;
 
+/// Longest possible UTF-8 encoding of a diff that still fits `NATIVE_DIFF_MAX_CHARS`;
+/// anything longer is guaranteed to be clipped, so building more of it is wasted work.
+const NATIVE_DIFF_MAX_BYTES: usize = NATIVE_DIFF_MAX_CHARS * 4;
+
+fn clip_end(text: &str, max_chars: usize) -> Option<usize> {
+    if text.len() <= max_chars {
+        return None;
+    }
+    text.char_indices().nth(max_chars).map(|(end, _)| end)
+}
+
 fn clip_chars(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) {
-        Some((end, _)) => format!("{}…", &text[..end]),
+    match clip_end(text, max_chars) {
+        Some(end) => format!("{}…", &text[..end]),
         None => text.to_owned(),
+    }
+}
+
+fn clip_string(text: String, max_chars: usize) -> String {
+    match clip_end(&text, max_chars) {
+        Some(end) => format!("{}…", &text[..end]),
+        None => text,
     }
 }
 
 fn is_active_status(status: Option<&str>) -> bool {
     let Some(raw) = status else { return false };
-    matches!(
-        raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str(),
-        "inprogress" | "running" | "active"
-    )
+    let raw = raw.trim();
+    ["inprogress", "running", "active"].iter().any(|target| {
+        raw.bytes()
+            .filter(|b| !matches!(b, b'-' | b'_' | b' '))
+            .map(|b| b.to_ascii_lowercase())
+            .eq(target.bytes())
+    })
 }
 
 fn normalize_plan_status(raw: Option<&str>) -> String {
@@ -64,16 +87,16 @@ pub(crate) fn finalize_items_for_state(
     }
 }
 
-fn parse_maybe_json_value(v: &Value) -> Value {
+fn parse_maybe_json_value(v: &Value) -> Cow<'_, Value> {
     if let Some(raw) = v.as_str() {
         let t = raw.trim();
         if (t.starts_with('[') || t.starts_with('{') || t.starts_with('"'))
             && let Ok(parsed) = serde_json::from_str::<Value>(t)
         {
-            return parsed;
+            return Cow::Owned(parsed);
         }
     }
-    v.clone()
+    Cow::Borrowed(v)
 }
 
 fn ag_arg_str(args: &Value, key: &str) -> Option<String> {
@@ -111,61 +134,70 @@ fn compact_params(obj: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
-fn build_hunk(old: &str, new: &str) -> Vec<String> {
-    fn split_lines(s: &str) -> Vec<&str> {
-        if s.is_empty() { Vec::new() } else { s.strip_suffix('\n').unwrap_or(s).split('\n').collect() }
+fn append_hunk(out: &mut String, old: &str, new: &str) {
+    fn body(s: &str) -> Option<&str> {
+        (!s.is_empty()).then(|| s.strip_suffix('\n').unwrap_or(s))
     }
-    let removed = split_lines(old);
-    let added = split_lines(new);
-    if removed.is_empty() && added.is_empty() {
-        return Vec::new();
+    fn line_count(body: Option<&str>) -> usize {
+        body.map_or(0, |b| b.bytes().filter(|&c| c == b'\n').count() + 1)
     }
-    let from = if removed.is_empty() { 0 } else { 1 };
-    let mut out = Vec::with_capacity(1 + removed.len() + added.len());
-    out.push(format!("@@ -{from},{} +1,{} @@", removed.len(), added.len()));
-    for line in removed {
-        out.push(format!("-{line}"));
+    let removed = body(old);
+    let added = body(new);
+    if removed.is_none() && added.is_none() {
+        return;
     }
-    for line in added {
-        out.push(format!("+{line}"));
+    let from = if removed.is_none() { 0 } else { 1 };
+    let _ = write!(out, "\n@@ -{from},{} +1,{} @@", line_count(removed), line_count(added));
+    for (prefix, body) in [('-', removed), ('+', added)] {
+        let Some(body) = body else { continue };
+        for line in body.split('\n') {
+            if out.len() > NATIVE_DIFF_MAX_BYTES {
+                return;
+            }
+            out.push('\n');
+            out.push(prefix);
+            out.push_str(line);
+        }
     }
-    out
 }
 
-fn build_unified_diff(path: &str, hunks: &[Vec<String>]) -> Option<String> {
-    if path.trim().is_empty() || hunks.iter().all(Vec::is_empty) {
+fn build_unified_diff<S: AsRef<str>>(path: &str, edits: impl IntoIterator<Item = (S, S)>) -> Option<String> {
+    if path.trim().is_empty() {
         return None;
     }
-    let mut lines = vec![format!("--- {path}"), format!("+++ {path}")];
-    for h in hunks {
-        lines.extend(h.iter().cloned());
+    let mut out = format!("--- {path}\n+++ {path}");
+    let header_len = out.len();
+    for (old, new) in edits {
+        append_hunk(&mut out, old.as_ref(), new.as_ref());
     }
-    let joined = lines.join("\n");
-    Some(clip_chars(&joined, NATIVE_DIFF_MAX_CHARS))
+    (out.len() > header_len).then(|| clip_string(out, NATIVE_DIFF_MAX_CHARS))
 }
 
 fn build_claude_structured_patch(result: &Value) -> Option<String> {
     let path = result.get("filePath").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
     let hunks = result.get("structuredPatch").and_then(Value::as_array)?;
-    let mut out = vec![format!("--- {path}"), format!("+++ {path}")];
-    for h in hunks {
+    let mut out = format!("--- {path}\n+++ {path}");
+    let header_len = out.len();
+    'hunks: for h in hunks {
         let Some(lines) = h.get("lines").and_then(Value::as_array) else { continue };
         let os = h.get("oldStart").and_then(Value::as_u64).unwrap_or(1);
         let ol = h.get("oldLines").and_then(Value::as_u64).unwrap_or(0);
         let ns = h.get("newStart").and_then(Value::as_u64).unwrap_or(1);
         let nl = h.get("newLines").and_then(Value::as_u64).unwrap_or(0);
-        out.push(format!("@@ -{os},{ol} +{ns},{nl} @@"));
-        for l in lines {
-            if let Some(s) = l.as_str() {
-                out.push(s.to_owned());
+        let _ = write!(out, "\n@@ -{os},{ol} +{ns},{nl} @@");
+        for s in lines.iter().filter_map(Value::as_str) {
+            if out.len() > NATIVE_DIFF_MAX_BYTES {
+                break 'hunks;
             }
+            out.push('\n');
+            out.push_str(s);
         }
     }
-    (out.len() > 2).then(|| clip_chars(&out.join("\n"), NATIVE_DIFF_MAX_CHARS))
+    (out.len() > header_len).then(|| clip_string(out, NATIVE_DIFF_MAX_CHARS))
 }
 
 fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
-    let mut out = Vec::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut files = Vec::new();
     let mut saw_header = false;
     for line in raw.lines() {
@@ -176,8 +208,8 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
             let p = p.trim();
             if !p.is_empty() {
                 files.push(p.to_owned());
-                out.push(format!("--- {p}"));
-                out.push(format!("+++ {p}"));
+                out.push(format!("--- {p}").into());
+                out.push(format!("+++ {p}").into());
                 saw_header = true;
             }
             continue;
@@ -186,8 +218,8 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
             let p = p.trim();
             if !p.is_empty() {
                 files.push(p.to_owned());
-                out.push("--- /dev/null".to_owned());
-                out.push(format!("+++ {p}"));
+                out.push("--- /dev/null".into());
+                out.push(format!("+++ {p}").into());
                 saw_header = true;
             }
             continue;
@@ -196,8 +228,8 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
             let p = p.trim();
             if !p.is_empty() {
                 files.push(p.to_owned());
-                out.push(format!("--- {p}"));
-                out.push("+++ /dev/null".to_owned());
+                out.push(format!("--- {p}").into());
+                out.push("+++ /dev/null".into());
                 saw_header = true;
             }
             continue;
@@ -206,7 +238,7 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
             let p = p.trim();
             if !p.is_empty() {
                 if let Some(last) = out.last_mut().filter(|l| l.starts_with("+++ ")) {
-                    *last = format!("+++ {p}");
+                    *last = format!("+++ {p}").into();
                 }
                 files.push(p.to_owned());
             }
@@ -214,17 +246,17 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
         }
         if line.starts_with("@@") {
             if line.trim() == "@@" || !line.contains("@@ -") {
-                out.push("@@ -1,1 +1,1 @@".to_owned());
+                out.push("@@ -1,1 +1,1 @@".into());
             } else {
-                out.push(line.to_owned());
+                out.push(line.into());
             }
             continue;
         }
         if saw_header || line.starts_with('+') || line.starts_with('-') || line.starts_with(' ') {
-            out.push(line.to_owned());
+            out.push(line.into());
         }
     }
-    let diff = (!out.is_empty()).then(|| clip_chars(&out.join("\n"), NATIVE_DIFF_MAX_CHARS));
+    let diff = (!out.is_empty()).then(|| clip_string(out.join("\n"), NATIVE_DIFF_MAX_CHARS));
     (diff, files)
 }
 
@@ -282,22 +314,56 @@ fn value_to_output_text(val: &Value) -> Option<String> {
     }
 }
 
-fn codex_output_failed(val: &Value) -> bool {
+/// Returns whether a Codex tool call failed together with its display text, decoding wrapped JSON output once.
+fn codex_output_outcome(val: &Value) -> (bool, Option<String>) {
     let exit_failed = |obj: &Value| obj.pointer("/metadata/exit_code")
         .and_then(Value::as_i64).is_some_and(|code| code != 0);
-    let Some(raw) = val.as_str() else { return exit_failed(val) };
+    let Some(raw) = val.as_str() else { return (exit_failed(val), value_to_output_text(val)) };
     let text = raw.trim();
     if text.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(text) {
-        return exit_failed(&obj);
+        let shown = obj.get("output").and_then(Value::as_str).map_or(text, str::trim);
+        return (exit_failed(&obj), (!shown.is_empty()).then(|| shown.to_owned()));
     }
-    text.lines().take(3).any(|line| {
+    let failed = text.lines().take(3).any(|line| {
         let line = line.trim().to_ascii_lowercase();
         line.strip_prefix("process exited with code ")
             .or_else(|| line.strip_prefix("command exited with code "))
             .and_then(|rest| rest.split_whitespace().next())
             .and_then(|code| code.parse::<i64>().ok())
             .is_some_and(|code| code != 0)
-    })
+    });
+    (failed, (!text.is_empty()).then(|| text.to_owned()))
+}
+
+/// Recognizes, from the canonical rollout prefix alone, rows that `observe_codex_line` never renders
+/// (token counts, exec events, compacted history, ...). Any other layout falls back to a full parse.
+fn codex_line_is_unrendered(line: &str) -> bool {
+    let Some((kind, rest)) = line
+        .strip_prefix("{\"timestamp\":\"")
+        .and_then(|rest| rest.split_once('"'))
+        .and_then(|(_, rest)| rest.strip_prefix(",\"type\":\""))
+        .and_then(|rest| rest.split_once('"'))
+    else {
+        return false;
+    };
+    if !matches!(kind, "event_msg" | "response_item") {
+        return true;
+    }
+    let Some((ptype, _)) = rest
+        .strip_prefix(",\"payload\":{\"type\":\"")
+        .and_then(|rest| rest.split_once('"'))
+    else {
+        return false;
+    };
+    !matches!(
+        (kind, ptype),
+        ("event_msg", "user_message" | "agent_message" | "agent_reasoning" | "task_complete" | "turn_aborted")
+            | (
+                "response_item",
+                "message" | "reasoning" | "function_call" | "custom_tool_call" | "local_shell_call"
+                    | "web_search_call" | "function_call_output" | "custom_tool_call_output"
+            )
+    )
 }
 
 fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
@@ -407,7 +473,7 @@ impl RichItemAcc {
             turn_id,
             role: ChatRole::User,
             kind: ChatItemKind::Message,
-            text: clip_chars(&text, NATIVE_MESSAGE_MAX_CHARS),
+            text: clip_string(text, NATIVE_MESSAGE_MAX_CHARS),
             title: None,
             status: None,
             tool_name: None,
@@ -433,7 +499,7 @@ impl RichItemAcc {
             turn_id,
             role: ChatRole::Assistant,
             kind: ChatItemKind::Message,
-            text: clip_chars(&text, NATIVE_MESSAGE_MAX_CHARS),
+            text: clip_string(text, NATIVE_MESSAGE_MAX_CHARS),
             title: None,
             status: Some("completed".into()),
             tool_name: None,
@@ -608,20 +674,18 @@ impl RichItemAcc {
                                 let diff = path.as_deref().and_then(|p| {
                                     if name == "multi_replace_file_content" {
                                         let chunks = args.get("ReplacementChunks").map(parse_maybe_json_value);
-                                        let hunks: Vec<Vec<String>> = chunks
-                                            .as_ref()
+                                        let edits = chunks
+                                            .as_deref()
                                             .and_then(Value::as_array)
-                                            .map(|arr| {
-                                                arr.iter()
-                                                    .map(|c| {
-                                                        let old = ag_arg_str(c, "TargetContent").unwrap_or_default();
-                                                        let new = ag_arg_str(c, "ReplacementContent").unwrap_or_default();
-                                                        build_hunk(&old, &new)
-                                                    })
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default();
-                                        build_unified_diff(p, &hunks)
+                                            .into_iter()
+                                            .flatten()
+                                            .map(|c| {
+                                                (
+                                                    ag_arg_str(c, "TargetContent").unwrap_or_default(),
+                                                    ag_arg_str(c, "ReplacementContent").unwrap_or_default(),
+                                                )
+                                            });
+                                        build_unified_diff(p, edits)
                                     } else {
                                         let old = ag_arg_str(args, "Target")
                                             .or_else(|| ag_arg_str(args, "TargetContent"))
@@ -631,7 +695,7 @@ impl RichItemAcc {
                                             .or_else(|| ag_arg_str(args, "Content"))
                                             .or_else(|| ag_arg_str(args, "CodeContent"))
                                             .unwrap_or_default();
-                                        build_unified_diff(p, &[build_hunk(&old, &new)])
+                                        build_unified_diff(p, [(old, new)])
                                     }
                                 });
                                 let params = compact_params(args, AG_PARAM_KEYS);
@@ -732,10 +796,6 @@ impl RichItemAcc {
                     "RUNNING" | "PENDING" => "in_progress",
                     _ => "completed",
                 };
-                let output = obj
-                    .get("content")
-                    .and_then(value_to_output_text)
-                    .or_else(|| obj.get("tool_result").and_then(value_to_output_text));
                 let call = if status == "in_progress" {
                     self.pending_ag_calls.front().cloned()
                 } else {
@@ -745,11 +805,16 @@ impl RichItemAcc {
                     && let Some(item) = self.find_item_mut(&item_id)
                 {
                     item.status = Some(status.to_owned());
-                    if let Some(out) = output {
+                    // Keep unified diff clean without cluttering with boilerplate "Edited file" text.
+                    let diff_only = item.kind == ChatItemKind::FileChange && item.diff.is_some() && status != "failed";
+                    if !diff_only
+                        && let Some(out) = obj
+                            .get("content")
+                            .and_then(value_to_output_text)
+                            .or_else(|| obj.get("tool_result").and_then(value_to_output_text))
+                    {
                         let clipped = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
-                        if item.kind == ChatItemKind::FileChange && item.diff.is_some() && status != "failed" {
-                            // Keep unified diff clean without cluttering with boilerplate "Edited file" text.
-                        } else if item.kind == ChatItemKind::Subagent && !item.text.is_empty() {
+                        if item.kind == ChatItemKind::Subagent && !item.text.is_empty() {
                             item.text = clip_chars(&format!("{}\n\n---\n{clipped}", item.text), NATIVE_TOOL_OUTPUT_MAX_CHARS);
                         } else {
                             item.text = clipped;
@@ -833,10 +898,6 @@ impl RichItemAcc {
                     }
                     let Some(tuid) = block.get("tool_use_id").and_then(Value::as_str) else { continue };
                     let is_err = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                    let output = block
-                        .get("content")
-                        .and_then(value_to_output_text)
-                        .or_else(|| tool_use_result.and_then(value_to_output_text));
                     if let Some(item_id) = self.tool_id_map.get(tuid).cloned()
                         && let Some(item) = self.find_item_mut(&item_id)
                     {
@@ -846,8 +907,11 @@ impl RichItemAcc {
                         {
                             item.diff = Some(patch);
                         }
-                        if let Some(out) = output
-                            && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || is_err)
+                        if (item.kind != ChatItemKind::FileChange || item.diff.is_none() || is_err)
+                            && let Some(out) = block
+                                .get("content")
+                                .and_then(value_to_output_text)
+                                .or_else(|| tool_use_result.and_then(value_to_output_text))
                         {
                             item.text = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
                         }
@@ -949,16 +1013,16 @@ impl RichItemAcc {
                                 .or_else(|| input.get("notebook_path"))
                                 .and_then(Value::as_str);
                             let diff = fp.and_then(|p| {
-                                let hunks: Vec<Vec<String>> = if let Some(edits) = input.get("edits").and_then(Value::as_array) {
-                                    edits
-                                        .iter()
-                                        .map(|e| {
-                                            build_hunk(
+                                if let Some(edits) = input.get("edits").and_then(Value::as_array) {
+                                    build_unified_diff(
+                                        p,
+                                        edits.iter().map(|e| {
+                                            (
                                                 e.get("old_string").and_then(Value::as_str).unwrap_or(""),
                                                 e.get("new_string").and_then(Value::as_str).unwrap_or(""),
                                             )
-                                        })
-                                        .collect()
+                                        }),
+                                    )
                                 } else {
                                     let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
                                     let new = input
@@ -967,9 +1031,8 @@ impl RichItemAcc {
                                         .or_else(|| input.get("new_source"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    vec![build_hunk(old, new)]
-                                };
-                                build_unified_diff(p, &hunks)
+                                    build_unified_diff(p, [(old, new)])
+                                }
                             });
                             let changes = fp.map(|p| vec![json!({ "path": p })]).unwrap_or_default();
                             ChatItem {
@@ -1046,6 +1109,9 @@ impl RichItemAcc {
     }
 
     pub(crate) fn observe_codex_line(&mut self, line: &str) {
+        if codex_line_is_unrendered(line) {
+            return;
+        }
         let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let Some(p) = obj.get("payload") else { return };
@@ -1302,11 +1368,10 @@ impl RichItemAcc {
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 let Some(cid) = p.get("call_id").and_then(Value::as_str) else { return };
                 let out_val = p.get("output").unwrap_or(&Value::Null);
-                let failed = codex_output_failed(out_val);
-                let output = value_to_output_text(out_val);
                 if let Some(item_id) = self.tool_id_map.get(cid).cloned()
                     && let Some(item) = self.find_item_mut(&item_id)
                 {
+                    let (failed, output) = codex_output_outcome(out_val);
                     item.status = Some(if failed { "failed" } else { "completed" }.into());
                     if let Some(out) = output
                         && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || failed)

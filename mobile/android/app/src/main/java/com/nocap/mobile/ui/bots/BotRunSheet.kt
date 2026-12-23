@@ -564,11 +564,14 @@ private fun RunHistoryContent(
             }
         } else {
             items(runs, key = { "run:${it.id}" }) { run ->
+                val startedText = remember(run.startedAt, now, strings.korean) {
+                    formatRelativeTimestamp(run.startedAt, now, strings.korean)
+                }
                 BotRunRecordCard(
                     run = run,
                     strings = strings,
                     privacy = privacy,
-                    now = now,
+                    startedText = startedText,
                 )
             }
         }
@@ -609,7 +612,7 @@ private fun BotRunRecordCard(
     run: RemoteBotRunSummary,
     strings: BotsStrings,
     privacy: Boolean,
-    now: Instant,
+    startedText: String,
 ) {
     val tokens = LocalInstrumentTokens.current
     val colors = MaterialTheme.colorScheme
@@ -647,8 +650,8 @@ private fun BotRunRecordCard(
             ToneBadge(text = strings.triggerLabel(run.triggerKind), ink = tokens.mutedInk)
             Spacer(Modifier.weight(1f))
             Text(
-                formatRelativeTimestamp(run.startedAt, now, strings.korean),
-                style = MaterialTheme.typography.labelSmall.telemetry(),
+                startedText,
+                style =MaterialTheme.typography.labelSmall.telemetry(),
                 color = tokens.mutedInk,
             )
             Icon(

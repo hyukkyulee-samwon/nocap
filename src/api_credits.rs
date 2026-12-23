@@ -894,10 +894,14 @@ impl ApiCreditsManager {
     ) -> Result<NativeStreamReply, String> {
         if !request.payload.is_object() { return Err("Native stream payload must be a JSON object".into()); }
         let provider = request.provider;
-        let (candidates, vaults) = {
+        let (candidates, cycles) = {
             let snap = store.snapshot_arc().await;
             let sel = (request.selector != "auto").then_some(request.selector);
-            (select_candidates_preferred_first(&snap, provider, sel, Utc::now()), snap.api_credit_vaults.clone())
+            let candidates = select_candidates_preferred_first(&snap, provider, sel, Utc::now());
+            let cycles: HashMap<String, String> = candidates.iter()
+                .filter_map(|c| Some((c.account_id.clone(), snap.api_credit_vaults.get(&c.account_id)?.cycle_key.clone()?)))
+                .collect();
+            (candidates, cycles)
         };
         let candidates = self.available_candidates(candidates, false).await.map_err(|(_, m)| m)?;
         let mut last_error = format!("No eligible {} API credit account", provider.display_name());
@@ -932,7 +936,7 @@ impl ApiCreditsManager {
             }
             let mut events = NativeEvents { response, chunk: Bytes::new(), decoder: SseEventDecoder::default() };
             let mut reply = NativeStreamReply::new(candidate.account_id.clone(), candidate.display_label.clone(), model, failovers);
-            let prev_cycle = vaults.get(&candidate.account_id).and_then(|m| m.cycle_key.clone());
+            let prev_cycle = cycles.get(&candidate.account_id).cloned();
             let mut spend = NativeStreamSpendGuard::new(self, store, &reply, &candidate, prev_cycle, started, status, est_in);
             match consume_native_events(provider, &mut events, &mut reply, &delta_tx, &mut spend).await {
                 Ok(()) => {
@@ -1733,12 +1737,13 @@ impl ApiUsage {
 
 fn drain_complete_lines(buf: &mut Vec<u8>, chunk: &[u8], mut on_line: impl FnMut(&str)) {
     if buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF_BYTES { buf.clear(); }
+    // Buffered leftovers never contain a newline, so only the new bytes need scanning.
+    let (mut start, mut scan) = (0, buf.len());
     buf.extend_from_slice(chunk);
-    let mut start = 0;
-    while let Some(rel) = buf[start..].iter().position(|&b| b == b'\n') {
-        let end = start + rel + 1;
+    while let Some(rel) = buf[scan..].iter().position(|&b| b == b'\n') {
+        let end = scan + rel + 1;
         if let Ok(s) = std::str::from_utf8(&buf[start..end]) { on_line(s); }
-        start = end;
+        (start, scan) = (end, end);
     }
     if start == buf.len() { buf.clear(); } else if start > 0 { buf.drain(..start); }
 }
@@ -2179,8 +2184,12 @@ pub(crate) fn account_credit_limits(acc: &AccountRecord, store: &PersistedStore,
 }
 
 pub fn build_credit_pool(store: &PersistedStore, now: DateTime<Utc>) -> Vec<ApiCreditPoolAccount> {
+    credit_pool_where(store, now, |_| true)
+}
+
+fn credit_pool_where(store: &PersistedStore, now: DateTime<Utc>, keep: impl Fn(&AccountRecord) -> bool) -> Vec<ApiCreditPoolAccount> {
     let (tz, today) = (cached_host_iana_tz(), now.with_timezone(&Local).date_naive());
-    let mut list: Vec<ApiCreditPoolAccount> = store.accounts.iter().filter(|a| a.enabled).filter_map(|acc| {
+    let mut list: Vec<ApiCreditPoolAccount> = store.accounts.iter().filter(|a| a.enabled && keep(a)).filter_map(|acc| {
         let ctx = resolve_api_perk_context(acc, store, today, tz);
         let meta = store.api_credit_vaults.get(&acc.id);
         let has_key = meta.is_some_and(|m| m.has_key);
@@ -2259,10 +2268,9 @@ impl ApiCreditPoolAccount {
 
 pub fn select_candidates(store: &PersistedStore, provider_filter: Option<ProviderKind>, explicit_account_id: Option<&str>, now: DateTime<Utc>) -> Vec<CreditCandidate> {
     let explicit = explicit_account_id.filter(|id| *id != "auto");
-    build_credit_pool(store, now).into_iter()
-        .filter(|a| provider_filter.is_none_or(|p| a.provider == p))
+    credit_pool_where(store, now, |a| provider_filter.is_none_or(|p| a.provider == p) && explicit.is_none_or(|id| a.id == id)).into_iter()
         .filter(|a| match explicit {
-            Some(id) => a.account_id == id && a.has_key && !a.exhausted && !a.over_allowance,
+            Some(_) => a.has_key && !a.exhausted && !a.over_allowance,
             None => a.auto_eligible(),
         })
         .map(ApiCreditPoolAccount::into_candidate).collect()
@@ -2270,8 +2278,7 @@ pub fn select_candidates(store: &PersistedStore, provider_filter: Option<Provide
 
 pub fn select_candidates_preferred_first(store: &PersistedStore, provider: ProviderKind, preferred_account_id: Option<&str>, now: DateTime<Utc>) -> Vec<CreditCandidate> {
     let preferred = preferred_account_id.filter(|id| *id != "auto");
-    let mut eligible: Vec<_> = build_credit_pool(store, now).into_iter()
-        .filter(|a| a.provider == provider)
+    let mut eligible: Vec<_> = credit_pool_where(store, now, |a| a.provider == provider).into_iter()
         .filter(|a| a.auto_eligible() || (Some(a.account_id.as_str()) == preferred && a.monthly_allowance_usd == 0.0 && a.has_key && !a.exhausted && !a.over_allowance))
         .collect();
     let first = preferred.filter(|id| eligible.iter().any(|a| a.account_id == *id))

@@ -9,6 +9,7 @@ import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.NativeCore
 import com.nocap.mobile.core.PairingRecord
 import com.nocap.mobile.core.WireJson
+import com.nocap.mobile.core.reusing
 import com.nocap.mobile.ui.MobileAlertNotifier
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
@@ -148,9 +149,10 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         scope.launch {
             for (id in wakes) {
                 if (id != handle || id == 0L) continue
+                val shared = mutableState.value
                 val next = try {
                     withContext(Dispatchers.Default) {
-                        WireJson.decodeFromString<MobileUiState>(NativeCore.nativeDrainState(id))
+                        WireJson.decodeFromString<MobileUiState>(NativeCore.nativeDrainState(id)).reusing(shared)
                     }
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -175,15 +177,17 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                 }
                 publish(next)
                 if (paired != null) {
-                    val keyguardLocked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
-                    val visibleThread = if (keyguardLocked) null else activeForegroundThreadKey
-                    app.alertNotifier.drain(
-                        endpoint = paired.pairedEndpoint,
-                        deviceId = paired.deviceId,
-                        alertHead = next.alertHead,
-                        recentAlerts = next.recentAlerts,
-                        activeVisibleThreadKey = visibleThread,
-                    )
+                    if (!app.alertNotifier.isDrained(paired.pairedEndpoint, paired.deviceId, next.alertHead, next.recentAlerts)) {
+                        val keyguardLocked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+                        val visibleThread = if (keyguardLocked) null else activeForegroundThreadKey
+                        app.alertNotifier.drain(
+                            endpoint = paired.pairedEndpoint,
+                            deviceId = paired.deviceId,
+                            alertHead = next.alertHead,
+                            recentAlerts = next.recentAlerts,
+                            activeVisibleThreadKey = visibleThread,
+                        )
+                    }
                     val keepService = !isTerminalConnectionStatus(next.connection.status) &&
                         !manualDisconnect && !backgroundSuspended
                     NocapConnectionService.syncServiceState(app, keepService, app.alertNotifier.settings)

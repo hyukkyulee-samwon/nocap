@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -45,7 +45,7 @@ function statusChipTone(status: NeedsYouStatus): Tone {
   }
 }
 
-export function UnifiedDiffView({
+export const UnifiedDiffView = memo(function UnifiedDiffView({
   diff,
   maxLines = 180,
   lang = 'en',
@@ -87,7 +87,7 @@ export function UnifiedDiffView({
       )}
     </div>
   );
-}
+});
 
 function actionButtonClass(action: NeedsYouAction): { className: string; tone?: 'danger' } {
   if (action.style === 'primary') {
@@ -109,7 +109,7 @@ function actionButtonClass(action: NeedsYouAction): { className: string; tone?: 
   };
 }
 
-export function NeedsYouInbox({
+export const NeedsYouInbox = memo(function NeedsYouInbox({
   items,
   filter,
   loading,
@@ -357,4 +357,4 @@ export function NeedsYouInbox({
       )}
     </section>
   );
-}
+});

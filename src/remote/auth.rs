@@ -326,12 +326,16 @@ impl RemoteAuthStore {
 
     pub fn revoke_device(&self, device_id: &str) -> bool {
         let _io = self.0.persist_lock.lock().unwrap();
+        let snapshot = {
+            let mut r = self.0.records.write().unwrap();
+            if r.devices.remove(device_id).is_some() { let _ = self.0.revocations.send(device_id.to_owned()); }
+            else if !r.unflushed_revocations.contains(device_id) { return false; }
+            self.0.path.as_deref().map(|path| (path, serialize_devices(&r.devices)))
+        };
+        let persisted = snapshot.is_none_or(|(path, bytes)| bytes.and_then(|b| write_atomic_0600(path, &b)).is_ok());
         let mut r = self.0.records.write().unwrap();
-        if r.devices.remove(device_id).is_some() { let _ = self.0.revocations.send(device_id.to_owned()); }
-        else if !r.unflushed_revocations.contains(device_id) { return false; }
-        if self.persist(&r.devices).is_err() { r.unflushed_revocations.insert(device_id.to_owned()); return false; }
-        r.unflushed_revocations.clear();
-        true
+        if persisted { r.unflushed_revocations.clear(); } else { r.unflushed_revocations.insert(device_id.to_owned()); }
+        persisted
     }
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<String> { self.0.revocations.subscribe() }

@@ -138,6 +138,7 @@ struct AppState {
     telegram_last_error: RwLock<Option<String>>,
     telegram_pairing: Mutex<bool>,
     telegram_pairing_nonce: RwLock<Option<(String, DateTime<Utc>)>>,
+    telegram_wake: tokio::sync::Notify,
     web_dist: Option<PathBuf>,
     read_cache: ReadCache,
 }
@@ -187,9 +188,10 @@ fn ok_or_err<T: serde::Serialize, E: serde::Serialize>(res: Result<T, E>, fail: 
 fn bool_status_resp(res: Result<bool, String>) -> Resp {
     match res { Ok(true) => StatusCode::OK.into_response(), Ok(false) => StatusCode::NOT_FOUND.into_response(), Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e) }
 }
-async fn with_dashboard(state: &AppState, lang: &str, mut body: serde_json::Value) -> Resp {
-    body["dashboard"] = serde_json::json!(build_dashboard_full(state, lang).await);
-    Json(body).into_response()
+#[derive(serde::Serialize)]
+struct WithDashboard { #[serde(flatten)] body: serde_json::Value, dashboard: DashboardOut }
+async fn with_dashboard(state: &AppState, lang: &str, body: serde_json::Value) -> Resp {
+    Json(WithDashboard { body, dashboard: build_dashboard_full(state, lang).await }).into_response()
 }
 async fn with_api_status(state: &AppState, lang: &str, mut body: serde_json::Value) -> Resp {
     state.read_cache.invalidate_prefix("api-credits");
@@ -619,6 +621,7 @@ async fn run_server() {
         last_full_refresh: Mutex::new((tokio::time::Instant::now(), Utc::now())),
         failover_not_before: Mutex::default(), failover_suggested: Mutex::default(), active_proxy_requests: Arc::default(), telegram_last_error: RwLock::new(None),
         telegram_pairing: Mutex::new(false), telegram_pairing_nonce: RwLock::new(None),
+        telegram_wake: tokio::sync::Notify::new(),
         web_dist: web_dist.clone(), read_cache: ReadCache::default(),
     });
     let _ = bot_host.state.set(Arc::downgrade(&state));
@@ -741,10 +744,12 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
-            let manifest = vault::load_manifest_at(&vault::default_vault_dir());
-            let interval_mins = manifest.sync_interval_mins.clamp(5, 1440) as i64;
-            let due = manifest.auto_sync
-                && manifest.last_sync_at.is_none_or(|last| (Utc::now() - last).num_minutes() >= interval_mins);
+            let due = tokio::task::spawn_blocking(|| {
+                let manifest = vault::load_manifest_at(&vault::default_vault_dir());
+                let interval_mins = manifest.sync_interval_mins.clamp(5, 1440) as i64;
+                manifest.auto_sync
+                    && manifest.last_sync_at.is_none_or(|last| (Utc::now() - last).num_minutes() >= interval_mins)
+            }).await.unwrap_or(false);
             if due {
                 match tokio::task::spawn_blocking(|| vault::sync_vault(false)).await {
                     Ok(Ok(res)) if res.new_sessions > 0 || res.updated_sessions > 0 => {
@@ -856,9 +861,13 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
         if let Ok(o) = tokio::task::spawn_blocking(local_isolation::enforce_claude_local_only_lockdown).await && !o.errors.is_empty() {
             tracing::warn!("Claude local-only lockdown warnings: {}", o.errors.join("; "));
         }
-        st.set_news(news::fetch_news(&st.http).await).await;
-        if let Err(e) = discover_accounts(&st, false, true).await { tracing::warn!("Local account discovery failed: {e}"); }
-        refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto).await;
+        tokio::join!(
+            async { st.set_news(news::fetch_news(&st.http).await).await; },
+            async {
+                if let Err(e) = discover_accounts(&st, false, true).await { tracing::warn!("Local account discovery failed: {e}"); }
+                refresh_all_accounts_with_mode(&st, providers::SyncMode::Auto).await;
+            },
+        );
         let _ = st.api_credits.sync_all_admin_costs(&st.store).await;
         run_post_sync_passes(&st, false).await;
         run_auto_redeem_banked_pass(&st).await;
@@ -1095,8 +1104,12 @@ fn local_origins() -> &'static [String] {
 fn allowed_local_origins() -> Vec<HeaderValue> { local_origins().iter().filter_map(|s| HeaderValue::from_str(s).ok()).collect() }
 fn is_allowed_origin(origin: &str) -> bool { let t = origin.trim(); local_origins().iter().any(|o| o == t) }
 fn is_allowed_host(host: &str) -> bool {
-    let (h, p) = (host.trim().to_ascii_lowercase(), server_port());
-    h == format!("127.0.0.1:{p}") || h == format!("localhost:{p}") || h == format!("[::1]:{p}")
+    static HOSTS: OnceLock<[String; 3]> = OnceLock::new();
+    let h = host.trim();
+    HOSTS.get_or_init(|| {
+        let p = server_port();
+        [format!("127.0.0.1:{p}"), format!("localhost:{p}"), format!("[::1]:{p}")]
+    }).iter().any(|allowed| h.eq_ignore_ascii_case(allowed))
 }
 
 fn check_local_headers(headers: &HeaderMap) -> Result<(), &'static str> {
@@ -1246,7 +1259,20 @@ async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, m
 async fn refresh_all_accounts(state: &AppState) { refresh_all_accounts_with_mode(state, providers::SyncMode::Manual).await; }
 async fn refresh_all_accounts_with_mode(state: &AppState, mode: providers::SyncMode) {
     if let Ok(_g) = state.antigravity_switch_lock.try_lock() { providers::antigravity::refresh_active_local_email_cache().await; }
-    for id in state.store.enabled_account_ids().await { let _ = sync_account_serialized_with_mode(state, &id, mode).await; }
+    let ids = state.store.enabled_account_ids().await;
+    tokio::join!(
+        refresh_provider_accounts(state, &ids, ProviderKind::Codex, mode),
+        refresh_provider_accounts(state, &ids, ProviderKind::Claude, mode),
+        refresh_provider_accounts(state, &ids, ProviderKind::Antigravity, mode),
+    );
+}
+/// Accounts of one provider stay strictly sequential; only distinct providers sync concurrently.
+async fn refresh_provider_accounts(state: &AppState, ids: &[String], provider: ProviderKind, mode: providers::SyncMode) {
+    for id in ids {
+        if state.store.account_by_id(id).await.is_some_and(|a| a.provider == provider) {
+            let _ = sync_account_serialized_with_mode(state, id, mode).await;
+        }
+    }
 }
 fn provider_auto_start_enabled(cfg: &AutoStart5hSettings, p: ProviderKind) -> bool {
     match p { ProviderKind::Claude => cfg.claude, ProviderKind::Antigravity => cfg.antigravity, ProviderKind::Codex => cfg.codex }
@@ -2528,33 +2554,38 @@ async fn post_recap_save_images(Json(req): Json<SaveRecapImagesReq>) -> Resp {
     if req.images.is_empty() || req.images.len() > 20 {
         return err(StatusCode::BAD_REQUEST, "저장할 이미지 개수가 올바르지 않습니다 (1~20장)");
     }
-    let default_folder = format!("nocap-recap-{}", chrono::Local::now().format("%Y-%m-%d"));
-    let folder_name = req.folder.as_deref().and_then(|f| sanitize_single_segment(f, false)).unwrap_or(default_folder);
-    let downloads = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_else(|| PathBuf::from("/tmp"));
-    let target_dir = downloads.join(&folder_name);
-    if let Err(e) = std::fs::create_dir_all(&target_dir) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {e}"));
-    }
-    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    let mut saved_files = Vec::with_capacity(req.images.len());
-    for (idx, item) in req.images.iter().enumerate() {
-        let filename = sanitize_single_segment(&item.name, true).unwrap_or_else(|| format!("nocap-recap-{:02}.png", idx + 1));
-        let Some(b64) = item.data_url.strip_prefix("data:image/png;base64,") else {
-            return err(StatusCode::BAD_REQUEST, "PNG 데이터 형식이 아닙니다");
-        };
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-            return err(StatusCode::BAD_REQUEST, "PNG base64 디코딩 실패");
-        };
-        if bytes.len() < 8 || bytes.len() > 12 * 1024 * 1024 || &bytes[..8] != PNG_MAGIC {
-            return err(StatusCode::BAD_REQUEST, "유효하지 않은 PNG 이미지입니다");
+    let reveal = req.reveal;
+    let saved = tokio::task::spawn_blocking(move || -> Result<(String, PathBuf, Vec<String>), (StatusCode, String)> {
+        let default_folder = format!("nocap-recap-{}", chrono::Local::now().format("%Y-%m-%d"));
+        let folder_name = req.folder.as_deref().and_then(|f| sanitize_single_segment(f, false)).unwrap_or(default_folder);
+        let downloads = dirs::download_dir().or_else(|| dirs::home_dir().map(|h| h.join("Downloads"))).unwrap_or_else(|| PathBuf::from("/tmp"));
+        let target_dir = downloads.join(&folder_name);
+        std::fs::create_dir_all(&target_dir).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("폴더 생성 실패: {e}")))?;
+        const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        let mut saved_files = Vec::with_capacity(req.images.len());
+        for (idx, item) in req.images.iter().enumerate() {
+            let filename = sanitize_single_segment(&item.name, true).unwrap_or_else(|| format!("nocap-recap-{:02}.png", idx + 1));
+            let Some(b64) = item.data_url.strip_prefix("data:image/png;base64,") else {
+                return Err((StatusCode::BAD_REQUEST, "PNG 데이터 형식이 아닙니다".to_owned()));
+            };
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                return Err((StatusCode::BAD_REQUEST, "PNG base64 디코딩 실패".to_owned()));
+            };
+            if bytes.len() < 8 || bytes.len() > 12 * 1024 * 1024 || &bytes[..8] != PNG_MAGIC {
+                return Err((StatusCode::BAD_REQUEST, "유효하지 않은 PNG 이미지입니다".to_owned()));
+            }
+            std::fs::write(target_dir.join(&filename), &bytes)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {e}")))?;
+            saved_files.push(filename);
         }
-        let dest = target_dir.join(&filename);
-        if let Err(e) = std::fs::write(&dest, &bytes) {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {e}"));
-        }
-        saved_files.push(filename);
-    }
-    if req.reveal {
+        Ok((folder_name, target_dir, saved_files))
+    }).await;
+    let (folder_name, target_dir, saved_files) = match saved {
+        Ok(Ok(v)) => v,
+        Ok(Err((status, msg))) => return err(status, msg),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("이미지 저장 실패: {e}")),
+    };
+    if reveal {
         #[cfg(target_os = "macos")]
         { let _ = tokio::process::Command::new("/usr/bin/open").arg(&target_dir).status().await; }
     }
@@ -3808,10 +3839,13 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
         let is_pairing = *state.telegram_pairing.lock().await;
         let Some(token) = cfg.bot_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
             last_token = None; offset = 0; drained = false;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(60), state.telegram_wake.notified()).await;
             continue;
         };
-        if !cfg.enabled && !is_pairing { tokio::time::sleep(Duration::from_secs(3)).await; continue; }
+        if !cfg.enabled && !is_pairing {
+            let _ = tokio::time::timeout(Duration::from_secs(60), state.telegram_wake.notified()).await;
+            continue;
+        }
         if last_token.as_deref() != Some(token.as_str()) { last_token = Some(token.clone()); offset = 0; drained = false; }
         if !drained && cfg.chat_id.is_some() && !is_pairing {
             drained = true;
@@ -4090,6 +4124,7 @@ async fn post_telegram_pair(State(state): State<Arc<AppState>>, Json(req): Json<
     } else { *state.telegram_pairing_nonce.write().await = None; None };
     *state.telegram_pairing.lock().await = need_pairing;
     *state.telegram_last_error.write().await = None;
+    state.telegram_wake.notify_one();
     Json(telegram::build_public_status(&cfg, need_pairing, nonce.as_deref(), None)).into_response()
 }
 
@@ -4107,7 +4142,7 @@ async fn patch_telegram_settings(State(state): State<Arc<AppState>>, Json(req): 
         if cfg.chat_label.is_none() { cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid))); }
         clear_telegram_pairing(&state).await;
     }
-    match state.store.update_telegram(cfg).await { Ok(saved) => telegram_status_json(&state, &saved).await, Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e) }
+    match state.store.update_telegram(cfg).await { Ok(saved) => { state.telegram_wake.notify_one(); telegram_status_json(&state, &saved).await } Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e) }
 }
 
 async fn post_telegram_test(State(state): State<Arc<AppState>>) -> Resp {

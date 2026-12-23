@@ -160,7 +160,7 @@ pub fn perks_message_blocks(report: &str) -> Vec<String> {
 
 pub fn truncate_html_safe(html: &str) -> String {
     let Some((cut, _)) = html.char_indices().nth(3950) else { return html.to_owned() };
-    if html.chars().count() <= 4000 {
+    if html[cut..].chars().nth(50).is_none() {
         return html.to_owned();
     }
     let mut slice = &html[..cut];
@@ -384,8 +384,11 @@ pub async fn get_updates(client: &Client, token: &str, offset: i64, timeout_secs
     if !resp.status().is_success() {
         return Err(format!("Telegram getUpdates HTTP {}", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(sanitize_err)?;
-    Ok(val.get("result").and_then(Value::as_array).cloned().unwrap_or_default())
+    let mut val: Value = resp.json().await.map_err(sanitize_err)?;
+    Ok(match val.get_mut("result").map(Value::take) {
+        Some(Value::Array(updates)) => updates,
+        _ => Vec::new(),
+    })
 }
 
 #[cfg(test)]

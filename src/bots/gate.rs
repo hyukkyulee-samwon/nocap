@@ -68,7 +68,13 @@ pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
         })
         .collect();
 
-    let candidates: Vec<GateCandidateEval> = evaluated.iter().map(|(c, _)| c.clone()).collect();
+    let winner = evaluated
+        .iter()
+        .filter(|(c, _)| c.admitted)
+        .max_by(|a, b| compare_admitted_candidates(a, b))
+        .map(|(best, _)| (best.provider, best.account_id.clone(), best.label.clone()));
+
+    let candidates: Vec<GateCandidateEval> = evaluated.into_iter().map(|(c, _)| c).collect();
 
     if let Some(reason) = bot_level_denial {
         return GateDecision::deny(reason, candidates, ctx.now);
@@ -78,19 +84,8 @@ pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
         return GateDecision::deny(GateDenyReason::NoMatchingAccounts, candidates, ctx.now);
     }
 
-    let winner = evaluated
-        .iter()
-        .filter(|(c, _)| c.admitted)
-        .max_by(|a, b| compare_admitted_candidates(a, b));
-
-    if let Some((best, _)) = winner {
-        return GateDecision::allow(
-            best.provider,
-            best.account_id.clone(),
-            best.label.clone(),
-            candidates,
-            ctx.now,
-        );
+    if let Some((provider, account_id, label)) = winner {
+        return GateDecision::allow(provider, account_id, label, candidates, ctx.now);
     }
 
     let primary_reason = candidates

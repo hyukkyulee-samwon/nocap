@@ -55,24 +55,34 @@ impl Session5hMode {
     }
 }
 
-pub fn is_scoped_secondary_window(w: &QuotaWindow) -> bool {
-    let (id, l) = (w.id.to_ascii_lowercase(), w.label.to_ascii_lowercase());
-    ["spark", "fable", "sonnet", "opus", "cowork"].iter().any(|k| id.contains(k) || l.contains(k))
-        || id.contains("overage_included") || id.contains("oauth_apps") || l.contains("oauth apps")
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-pub fn is_primary_5h_window(w: &QuotaWindow) -> bool {
-    !is_scoped_secondary_window(w) && (w.id.eq_ignore_ascii_case("five_hour")
-        || w.window_seconds.is_some_and(|s| s <= 21_600)
-        || { let l = w.label.to_ascii_lowercase(); l.contains("5h") || l.contains("session") })
+pub fn is_scoped_secondary_window(w: &QuotaWindow) -> bool {
+    let (id, l) = (w.id.as_str(), w.label.as_str());
+    ["spark", "fable", "sonnet", "opus", "cowork"].iter().any(|k| contains_ignore_ascii_case(id, k) || contains_ignore_ascii_case(l, k))
+        || contains_ignore_ascii_case(id, "overage_included") || contains_ignore_ascii_case(id, "oauth_apps") || contains_ignore_ascii_case(l, "oauth apps")
 }
+
+fn has_5h_shape(w: &QuotaWindow) -> bool {
+    w.id.eq_ignore_ascii_case("five_hour")
+        || w.window_seconds.is_some_and(|s| s <= 21_600)
+        || contains_ignore_ascii_case(&w.label, "5h") || contains_ignore_ascii_case(&w.label, "session")
+}
+
+fn has_weekly_shape(w: &QuotaWindow) -> bool {
+    w.id.eq_ignore_ascii_case("seven_day")
+        || w.window_seconds.is_some_and(|s| s >= 86_400)
+        || contains_ignore_ascii_case(&w.label, "weekly") || contains_ignore_ascii_case(&w.label, "7d")
+}
+
+pub fn is_primary_5h_window(w: &QuotaWindow) -> bool { has_5h_shape(w) && !is_scoped_secondary_window(w) }
 
 pub fn is_provider_5h_window(w: &QuotaWindow) -> bool { is_primary_5h_window(w) && w.id != "manual-session" }
 
 pub fn is_aggregate_weekly_window(w: &QuotaWindow) -> bool {
-    !is_scoped_secondary_window(w) && !is_primary_5h_window(w) && (w.id.eq_ignore_ascii_case("seven_day")
-        || w.window_seconds.is_some_and(|s| s >= 86_400)
-        || { let l = w.label.to_ascii_lowercase(); l.contains("weekly") || l.contains("7d") })
+    has_weekly_shape(w) && !has_5h_shape(w) && !is_scoped_secondary_window(w)
 }
 
 pub fn claude_plan_is_explicit_ultra(plan: Option<&str>, billing_plan: Option<&str>) -> bool {

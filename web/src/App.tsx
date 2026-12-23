@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
 import { api, type RelayPreviewRequest } from './api';
 import type { BotsNavigation } from './components/bots/botsTypes';
@@ -23,9 +23,9 @@ import type { SettingsTab } from './components/SetupGuideModal';
 const NewsPanel = lazy(() => import('./components/NewsPanel').then(m => ({ default: m.NewsPanel })));
 const RelayHandoffModal = lazy(() => import('./components/studio/RelayHandoffModal'));
 const RemotePairingModal = lazy(() => import('./components/studio/RemotePairingModal'));
-const SessionsView = lazy(() => import('./components/SessionsView'));
-const ApiStudioView = lazy(() => import('./components/ApiStudioView'));
-const BotsView = lazy(() => import('./components/bots/BotsView'));
+const SessionsView = lazy(() => import('./components/SessionsView').then(m => ({ default: memo(m.default) })));
+const ApiStudioView = lazy(() => import('./components/ApiStudioView').then(m => ({ default: memo(m.default) })));
+const BotsView = lazy(() => import('./components/bots/BotsView').then(m => ({ default: memo(m.default) })));
 const SetupGuideModal = lazy(() => import('./components/SetupGuideModal'));
 const EditAccountModal = lazy(() => import('./components/EditAccountModal'));
 const AddAccountModal = lazy(() => import('./components/AddAccountModal'));
@@ -89,8 +89,20 @@ declare global {
   }
 }
 
+/** Structural equality for parsed JSON; exits on the first difference and allocates no strings. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJson(v, b[i]));
+  }
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every(k => Object.hasOwn(right, k) && sameJson(left[k], right[k]));
+}
+
 function reuseIfUnchanged<T>(prev: T, next: T): T {
-  return prev === next || JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+  return sameJson(prev, next) ? prev : next;
 }
 
 const DASH_KEYS = [
@@ -131,8 +143,9 @@ const boolStr = (b: boolean) => (b ? '1' : '0');
 const EMPTY_ACCOUNTS: PublicAccount[] = [];
 const EMPTY_RECS: DashboardResponse['recommendations'] = [];
 const EMPTY_STATUS: DashboardResponse['service_status'] = [];
+const EMPTY_PROMOS: DashboardResponse['promo_events'] = [];
 
-function PaceMarkerPopover({ lang }: { lang: Lang }) {
+const PaceMarkerPopover = memo(function PaceMarkerPopover({ lang }: { lang: Lang }) {
   const t = tr(lang);
   return (
     <div className="group relative inline-flex">
@@ -162,9 +175,9 @@ function PaceMarkerPopover({ lang }: { lang: Lang }) {
       </div>
     </div>
   );
-}
+});
 
-const alias = (index: number) => 'AGENT ' + String(index + 1).padStart(2, '0');
+const alias =(index: number) => 'AGENT ' + String(index + 1).padStart(2, '0');
 
 // Project display-only data before passing it to dashboard panels, including tooltips.
 function demoDashboard(data: DashboardResponse, lang: Lang): DashboardResponse {
@@ -225,7 +238,7 @@ function bodyMentionsAccount(body: string, account?: string | null): boolean {
   return masked.length > 0 && body.includes(masked);
 }
 
-function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
+const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
   data: DashboardResponse | null; lang: Lang; privacy: boolean; presentationMode: boolean; onOpenHistory: () => void;
 }) {
   const t = tr(lang);
@@ -360,9 +373,9 @@ function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
       </div>
     </div>
   );
-}
+});
 
-interface ConfirmState { title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
+interface ConfirmState{ title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
 
 export default function App() {
   const [recapOpen, setRecapOpen] = useState(false);
@@ -442,7 +455,9 @@ export default function App() {
   });
   const privacyRef = useRef(privacy);
   const accountsRef = useRef(data?.accounts);
+  const relayThreadsRef = useRef(relayThreads);
   useLayoutEffect(() => { privacyRef.current = privacy; accountsRef.current = data?.accounts; }, [privacy, data?.accounts]);
+  useLayoutEffect(() => { relayThreadsRef.current = relayThreads; }, [relayThreads]);
 
   const txt = TEXT[lang];
   const t = tr(lang);
@@ -450,6 +465,12 @@ export default function App() {
   const onSessionsNavigated = useCallback((req: SessionsNavigation) => setSessionsNavigation(cur => (cur === req ? null : cur)), []);
   const selectAccount = useCallback((id: string) => { const a = accountsRef.current?.find(x => x.id === id); if (a) setEditing(a); }, []);
   const openAddAccount = useCallback(() => setAddOpen(true), []);
+  const openRecap = useCallback(() => setRecapOpen(true), []);
+  const openVault = useCallback(() => setVaultOpen(true), []);
+  const openPairing = useCallback(() => setPairingOpen(true), []);
+  const openNotifHistory = useCallback(() => setNotifHistoryOpen(true), []);
+  const openSessionsView = useCallback(() => setView('sessions'), [setView]);
+  const clearPreview = useCallback(() => setPreviewOffsetMins(0), []);
   const jumpToAnalytics = useCallback(() => document.getElementById('nocap-analytics-anchor')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), []);
   const openSettings = useCallback((tab?: SettingsTab, checkUpdate = false) => {
     setCmdkOpen(false);
@@ -512,7 +533,7 @@ export default function App() {
     let alive = true;
     const refresh = () => {
       if (document.hidden) return;
-      void api.getHarnessThreads().then(threads => { if (alive) setRelayThreads(threads); }).catch(() => {});
+      void api.getHarnessThreads().then(threads => { if (alive) setRelayThreads(prev => reuseIfUnchanged(prev, threads)); }).catch(() => {});
     };
     refresh();
     const id = window.setInterval(refresh, 15000);
@@ -521,18 +542,18 @@ export default function App() {
   }, [view]);
 
   const onOpenRelay = useCallback((source: RelayPreviewRequest) => setRelaySource(source), []);
-  const openAdvisorRelay = (source?: ProviderKind | RelayPreviewRequest) => {
+  const openAdvisorRelay = useCallback((source?: ProviderKind | RelayPreviewRequest) => {
     if (typeof source === 'object' && (source.source_thread_id || source.source_session_id)) {
       onOpenRelay(source);
       return;
     }
     const provider = typeof source === 'string' ? source : source?.source_provider;
-    const candidates = relayThreads.filter(t => !provider || t.provider === provider);
+    const candidates = relayThreadsRef.current.filter(t => !provider || t.provider === provider);
     const thread = candidates.find(t => t.status === 'error') ?? candidates.find(t => t.status === 'running') ?? candidates[0];
     if (thread) onOpenRelay({ source_thread_id: thread.thread_id, source_provider: thread.provider,
       target_provider: typeof source === 'object' ? source.target_provider : undefined });
     else setView('sessions');
-  };
+  }, [onOpenRelay, setView]);
   const protectedCapacity = useMemo(() => displayData?.protected_capacity ?? [], [displayData?.protected_capacity]);
   const saveProtectedCapacity = useCallback(async (next: ProtectedCapacityPolicy[] | ProtectedCapacityPolicy) => {
     if (presentationMode) return;
@@ -549,7 +570,7 @@ export default function App() {
   }, [lang, loadDashboard, presentationMode, protectedCapacity, safeErrorMessage, showToast]);
   // Optional channel controls also work with the pre-bridge panel signatures.
   const mixerExtras: Record<string, unknown> = {
-    previewOffsetMins, onClearPreview: () => setPreviewOffsetMins(0),
+    previewOffsetMins, onClearPreview: clearPreview,
     protectedCapacity, onUpdateProtectedCapacity: saveProtectedCapacity, presentationMode,
     activeRunningCount: relayThreads.filter(t => t.status === 'running' || t.status === 'stopping').length,
     pendingApprovalsCount: relayThreads.reduce((n, t) => n + t.pending_approval_count, 0),
@@ -1235,9 +1256,19 @@ export default function App() {
       onLaunchApiSession: acc => void handleLaunchApiSession(acc), onSetupApiKey: handleOpenApiKeySetup,
     };
   });
-  const cardActions = useMemo<AccountCardActions>(() => new Proxy({} as AccountCardActions, {
-    get: (_, prop: keyof AccountCardActions) => (...args: unknown[]) => (latestCardHandlers.current[prop] as (...a: unknown[]) => unknown)(...args),
-  }), []);
+  const cardActions = useMemo<AccountCardActions>(() => {
+    const stable = new Map<keyof AccountCardActions, (...args: unknown[]) => unknown>();
+    return new Proxy({} as AccountCardActions, {
+      get: (_, prop: keyof AccountCardActions) => {
+        let handler = stable.get(prop);
+        if (!handler) {
+          handler = (...args: unknown[]) => (latestCardHandlers.current[prop] as (...a: unknown[]) => unknown)(...args);
+          stable.set(prop, handler);
+        }
+        return handler;
+      },
+    });
+  }, []);
 
   const rankByAccountId = useMemo(() => new Map((data?.recommendations ?? []).map((r, i) => [r.account_id, i + 1])), [data?.recommendations]);
   const filteredAccounts = useMemo(() => {
@@ -1567,7 +1598,7 @@ export default function App() {
             </button>
           </div>
         </div>
-        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={() => setNotifHistoryOpen(true)} />
+        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} />
       </header>
 
       {toast && !presentationMode && (
@@ -1596,7 +1627,7 @@ export default function App() {
           <LazySlot lang={lang} fallback={loadFallback}>
             <ApiStudioView
               active={view === 'api'} lang={lang} privacy={privacy} browsers={installedBrowsers}
-              onToast={showToast} onDashboardUpdated={applyDashboard} onOpenSessions={() => setView('sessions')}
+              onToast={showToast} onDashboardUpdated={applyDashboard} onOpenSessions={openSessionsView}
               apiCreditPins={apiCreditPins} apiPinBusyId={apiPinBusyId} apiCreditRevision={apiCreditRevision}
               onApiPinChange={handleApiPinChange} apiKeySetupTarget={apiKeySetupTarget} onApiKeySetupConsumed={handleApiKeySetupConsumed}
             />
@@ -1615,7 +1646,7 @@ export default function App() {
             onActivateCodex={handleActivateProvider} onActivateClaude={handleActivateProvider}
             onActivateAntigravity={handleActivateProvider} navigation={sessionsNavigation}
             onNavigated={onSessionsNavigated} privacyRef={privacyRef}
-            onOpenPairing={() => setPairingOpen(true)} onToast={showToast}
+            onOpenPairing={openPairing} onToast={showToast}
           />
         </LazySlot>
       ) : view === 'bots' ? (
@@ -1761,7 +1792,7 @@ export default function App() {
                   {displayAnalytics && (
                     <div id="nocap-analytics-anchor" className="scroll-mt-16">
                       <LazySlot lang={lang}>
-                        <AnalyticsPanel analytics={displayAnalytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onOpenRecap={() => setRecapOpen(true)} onOpenVault={() => setVaultOpen(true)} onToast={showToast} lang={lang} privacy={privacy} />
+                        <AnalyticsPanel analytics={displayAnalytics} range={analyticsRange} onChangeRange={handleChangeAnalyticsRange} onOpenRecap={openRecap} onOpenVault={openVault} onToast={showToast} lang={lang} privacy={privacy} />
                       </LazySlot>
                     </div>
                   )}
@@ -1770,7 +1801,7 @@ export default function App() {
                 <aside className="space-y-4 lg:col-span-4">
                   <LazySlot lang={lang}>
                     <NewsPanel
-                      news={data.news} promos={presentationMode ? [] : data.promo_events} lang={lang} refreshing={refreshingNews}
+                      news={data.news} promos={presentationMode ? EMPTY_PROMOS : data.promo_events} lang={lang} refreshing={refreshingNews}
                       onRefreshNews={handleRefreshNews} onAddPromo={handleAddPromo} onDeletePromo={handleDeletePromo}
                     />
                   </LazySlot>

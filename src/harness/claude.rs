@@ -532,13 +532,14 @@ impl Stream {
             "user" => {
                 for b in array(&v["message"]["content"]).filter(|b| b["type"] == "tool_result") {
                     let Some(tool) = b["tool_use_id"].as_str() else { continue };
+                    let (output, result, detail) = (tool_result_text(&b["content"]), b.clone(), v["tool_use_result"].clone());
                     m.publish(id, turn, |r| {
                         let mut i = r.state.snapshot.items.iter().rev().find(|i| i.id == tool).cloned()
                             .unwrap_or_else(|| item(tool.into(), turn, ChatItemKind::ToolCall, json!({})));
                         i.status = Some(if b["is_error"] == true { "failed" } else { "completed" }.into());
-                        if let Some(output) = tool_result_text(&b["content"]) { i.text = output; }
-                        i.metadata["tool_result"] = b.clone();
-                        i.metadata["tool_use_result"] = v["tool_use_result"].clone();
+                        if let Some(output) = output { i.text = output; }
+                        i.metadata["tool_result"] = result;
+                        i.metadata["tool_use_result"] = detail;
                         Some(Payload::ItemUpserted { item: i })
                     });
                 }
@@ -621,7 +622,7 @@ impl Stream {
             if empty_artifact(&i) { continue; }
             i.status = Some("completed".into());
             let mut meta = if single { header.take().unwrap() } else { header.as_ref().unwrap().clone() };
-            meta["block"] = b.clone();
+            meta["block"] = std::mem::take(&mut i.metadata);
             i.metadata = meta;
             m.publish_event(id, turn, Payload::ItemUpserted { item: i });
         }

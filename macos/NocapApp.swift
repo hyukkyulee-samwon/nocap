@@ -166,11 +166,33 @@ struct InterruptedThread: Identifiable, Equatable {
 
 struct TRWindow: Decodable {
     let id: String?; let label: String; let remaining_percent: Double?; let window_seconds: UInt64?; let resets_at: String?
+    // Classified once while decoding off the main thread; status item and popover renders read these repeatedly.
+    let isSevenDayWindow, isScopedSecondaryWindow, isPrimary5hWindow, hasWeeklyCadence: Bool
     private static let scoped = ["spark", "fable", "overage_included", "sonnet", "opus", "oauth apps", "oauth_apps", "cowork"]
-    var isScopedSecondaryWindow: Bool { let k = id?.lowercased() ?? "", n = label.lowercased(); return k.hasPrefix("claude-limit-") || Self.scoped.contains { k.contains($0) || n.contains($0) } }
-    var isPrimary5hWindow: Bool { !isScopedSecondaryWindow && (id?.lowercased() == "five_hour" || (window_seconds.map { $0 <= 21_600 } ?? false) || label.lowercased().contains("5h") || label.lowercased().contains("session")) }
+    private enum CodingKeys: String, CodingKey { case id, label, remaining_percent, window_seconds, resets_at }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawID = try c.decodeIfPresent(String.self, forKey: .id)
+        let rawLabel = try c.decode(String.self, forKey: .label)
+        let seconds = try c.decodeIfPresent(UInt64.self, forKey: .window_seconds)
+        id = rawID
+        label = rawLabel
+        remaining_percent = try c.decodeIfPresent(Double.self, forKey: .remaining_percent)
+        window_seconds = seconds
+        resets_at = try c.decodeIfPresent(String.self, forKey: .resets_at)
+
+        let k = rawID?.lowercased() ?? "", n = rawLabel.lowercased()
+        let sevenDay = k == "seven_day"
+        let scopedSecondary = k.hasPrefix("claude-limit-") || Self.scoped.contains { k.contains($0) || n.contains($0) }
+        isSevenDayWindow = sevenDay
+        isScopedSecondaryWindow = scopedSecondary
+        isPrimary5hWindow = !scopedSecondary
+            && (k == "five_hour" || (seconds.map { $0 <= 21_600 } ?? false) || n.contains("5h") || n.contains("session"))
+        hasWeeklyCadence = sevenDay || (seconds.map { $0 >= 86_400 } ?? false) || n.contains("weekly") || n.contains("7d")
+    }
+
     var isProvider5hWindow: Bool { isPrimary5hWindow && id != "manual-session" }
-    var hasWeeklyCadence: Bool { id?.lowercased() == "seven_day" || (window_seconds.map { $0 >= 86_400 } ?? false) || label.lowercased().contains("weekly") || label.lowercased().contains("7d") }
     var isAggregateWeeklyWindow: Bool { !isScopedSecondaryWindow && !isPrimary5hWindow && hasWeeklyCadence }
 }
 
@@ -179,7 +201,7 @@ struct TRAccount: Decodable, Identifiable {
     let enabled: Bool; let is_active_local, has_credentials: Bool?; let earliest_banked_expiry_hours: Double?
     let billing: TRBillingInfo?; let token_estimate: TRTokenEstimate; let windows: [TRWindow]; let banked_resets: [TRBanked]
 
-    var aggregateWeeklyWindow: TRWindow? { windows.first { $0.id?.lowercased() == "seven_day" && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow) }
+    var aggregateWeeklyWindow: TRWindow? { windows.first { $0.isSevenDayWindow && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow) }
     var isWeeklyOnly: Bool {
         if let mode = session_5h_mode { return mode == "weekly_only" }
         if windows.contains(where: \.isProvider5hWindow) { return false }
@@ -229,6 +251,12 @@ private struct NocapHealth: Decodable {
 
 enum NocapEndpoint {
     static let base = URL(string: "http://127.0.0.1:4747/")!, port = 4747
+    // Local polls are never served from URLCache, so avoid persisting every response to its on-disk store.
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
     private static let pathAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
     static func api(_ path: String) -> URL { URL(string: "http://127.0.0.1:4747/api/\(path)") ?? base }
     static func pathSegment(_ v: String) -> String? { v.addingPercentEncoding(withAllowedCharacters: pathAllowed) }
@@ -270,7 +298,16 @@ private let emailMaskRegex = try! NSRegularExpression(pattern: #"([\w.!#$%&'*+/=
 
 extension Double { func clamped(to r: ClosedRange<Double>) -> Double { min(max(self, r.lowerBound), r.upperBound) } }
 
-func parseISO8601Date(_ raw: String?) -> Date? { raw.flatMap { isoFractionalFmt.date(from: $0) ?? isoStandardFmt.date(from: $0) } }
+private let isoDateCache: NSCache<NSString, NSDate> = { let c = NSCache<NSString, NSDate>(); c.countLimit = 512; return c }()
+
+func parseISO8601Date(_ raw: String?) -> Date? {
+    guard let raw else { return nil }
+    let key = raw as NSString
+    if let hit = isoDateCache.object(forKey: key) { return hit as Date }
+    guard let date = isoFractionalFmt.date(from: raw) ?? isoStandardFmt.date(from: raw) else { return nil }
+    isoDateCache.setObject(date as NSDate, forKey: key)
+    return date
+}
 
 private func nativeDisplayText(_ text: String, maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> String {
     guard maskEmails, text.contains("@") else { return text }
@@ -660,7 +697,7 @@ final class RadarStore: ObservableObject {
                                          onOutcome: @escaping (ConditionalFetchCache.Outcome<T>) -> Void) {
         var req = URLRequest(url: NocapEndpoint.api(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         cache.applyHeaders(for: key, to: &req)
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             let out = self.cache.process(T.self, key: key, data: data, response: resp, error: err)
             DispatchQueue.main.async { onOutcome(out) }
@@ -670,7 +707,7 @@ final class RadarStore: ObservableObject {
     private func sendJSON(_ path: String, method: String = "POST", body: [String: Any]? = nil, timeout: TimeInterval = 10,
                           done: ((Data?, HTTPURLResponse?, Error?) -> Void)? = nil) {
         guard let req = NocapEndpoint.jsonRequest(path, method: method, body: body, timeout: timeout) else { return }
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        NocapEndpoint.session.dataTask(with: req) { data, resp, err in
             DispatchQueue.main.async { done?(data, resp as? HTTPURLResponse, err) }
         }.resume()
     }
@@ -785,7 +822,7 @@ final class RadarStore: ObservableObject {
     fileprivate func clearActiveBotRunsForDaemonDown(notifyStatus: Bool = true) {
         cache.invalidate("bots")
         let changed = activeBotRunCount != 0
-        activeBotRunCount = 0
+        if changed { activeBotRunCount = 0 }
         if changed && notifyStatus { onStatusChange?() }
         publishKeepAwake()
     }
@@ -852,10 +889,11 @@ final class RadarStore: ObservableObject {
             needsYouFailures += 1
             if needsYouFailures >= failureLimit {
                 cache.invalidate("needs_you")
-                let changed = !needsYouItems.isEmpty || needsYouCount != 0
-                needsYouItems = []
-                needsYouCount = 0
-                if changed { onStatusChange?() }
+                if !needsYouItems.isEmpty || needsYouCount != 0 {
+                    needsYouItems = []
+                    needsYouCount = 0
+                    onStatusChange?()
+                }
             }
         }
     }
@@ -902,7 +940,7 @@ final class RadarStore: ObservableObject {
         }
         // Refresh Tailscale CertDomains before picking the route so turning on HTTPS takes effect immediately.
         let req = URLRequest(url: NocapEndpoint.api("remote/status?refresh=1"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
             let fresh = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } == true
                 ? data.flatMap { try? JSONDecoder().decode(TRRemoteStatus.self, from: $0) }
                 : nil
@@ -1048,7 +1086,7 @@ final class RadarStore: ObservableObject {
         req.httpMethod = forceBackend ? "POST" : "GET"
         if !forceBackend { cache.applyHeaders(for: "dashboard", to: &req) }
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, err in
             guard let self else { return }
             let out = self.cache.process(TRDashboard.self, key: "dashboard", data: data, response: resp, error: err)
             DispatchQueue.main.async {
@@ -1075,9 +1113,10 @@ final class RadarStore: ObservableObject {
                             self.keepAwakeForBankedRedeem = false; self.hasArmedBankedRedeem = false; self.publishKeepAwake()
                         }
                         if let nsErr = err as NSError? {
-                            self.errorText = error?.localizedDescription ?? nsErr.localizedDescription
+                            let message = error?.localizedDescription ?? nsErr.localizedDescription
+                            if self.errorText != message { self.errorText = message }
                             if !forceBackend || nsErr.code != NSURLErrorTimedOut { self.onConnectionLost?() }
-                        } else { self.errorText = "Parse error" }
+                        } else if self.errorText != "Parse error" { self.errorText = "Parse error" }
                         self.onStatusChange?()
                     }
                 } else {
@@ -1105,6 +1144,11 @@ private struct MenuBarGauge: Equatable {
     let hasApprovals: Bool
     let hasInterrupted: Bool
     var levels: [Int] { percentages.map { litSegments($0, count: 5) } }
+
+    func looksDifferent(from other: MenuBarGauge?) -> Bool {
+        guard let other else { return true }
+        return hasApprovals != other.hasApprovals || hasInterrupted != other.hasInterrupted || levels != other.levels
+    }
 
     init(dashboard: TRDashboard?, hasApprovals: Bool, hasInterrupted: Bool = false) {
         self.hasApprovals = hasApprovals
@@ -1887,7 +1931,8 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
             timeoutWorkItem = t; DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: t)
         }
         if let url = URL(string: targetURLString) { wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)) }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.3, repeats: true) { [weak self] _ in self?.inspectCurrentPageIfReady() }
+        let poll = Timer.scheduledTimer(withTimeInterval: 1.3, repeats: true) { [weak self] _ in self?.inspectCurrentPageIfReady() }
+        poll.tolerance = 0.25; pollTimer = poll
     }
 
     private func shouldAbortSilent(to url: URL) -> Bool {
@@ -1913,7 +1958,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
     private func submitParse(pathSuffix: String, payload: [String: Any], timeout: TimeInterval = 4.0, handle: @escaping ([String: Any]) -> Void) {
         guard let enc = NocapEndpoint.pathSegment(accountId), let req = NocapEndpoint.jsonRequest("accounts/\(enc)/\(pathSuffix)", body: payload, timeout: timeout) else { inFlightParse = false; return }
         inFlightParse = true
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        let task = NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
             DispatchQueue.main.async {
                 guard let self, !self.isCompleted else { return }
                 self.parseTask = nil; self.inFlightParse = false
@@ -2639,7 +2684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let gateways: Set<NWEndpoint>
     }
 
-    private var statusItem: NSStatusItem!, popover: NSPopover!, lastGauge: MenuBarGauge?
+    private var statusItem: NSStatusItem!, popover: NSPopover!, lastGauge: MenuBarGauge?, lastStatusSummary: String?
     private var mainWindow: NSWindow?, webView: WKWebView?
     private let webDelegate = WebNavigationDelegate(), store = RadarStore()
     private let backendQueue = DispatchQueue(label: "local.nocap.backend"), backendStateLock = NSLock()
@@ -2773,7 +2818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func postRemoteEnsure() {
         guard let req = NocapEndpoint.jsonRequest("remote/ensure", body: [:], timeout: 30) else { return }
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] _, _, _ in
             DispatchQueue.main.async {
                 guard let self, !self.shouldAbortBackendWork() else { return }
                 self.store.fetchRemoteStatus()
@@ -2896,7 +2941,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let denied = settings.authorizationStatus == .denied
                 || (settings.authorizationStatus == .authorized && settings.alertStyle == .none)
-            DispatchQueue.main.async { self?.store.notificationAuthDenied = denied }
+            DispatchQueue.main.async {
+                guard let self, self.store.notificationAuthDenied != denied else { return }
+                self.store.notificationAuthDenied = denied
+            }
         }
     }
 
@@ -2909,7 +2957,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         isDrainingNotifications = true
         let req = URLRequest(url: NocapEndpoint.api("notifications/drain"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
             guard (resp as? HTTPURLResponse)?.statusCode == 200, let data, data.count > 2, data != Self.emptyJSONArray,
                   let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data), !items.isEmpty else {
                 DispatchQueue.main.async { self?.isDrainingNotifications = false }
@@ -2988,7 +3036,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] _, _, _ in
             DispatchQueue.main.async { self?.store.refresh(forceBackend: false) }
         }.resume()
     }
@@ -3134,7 +3182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if let rid = (userInfo["resume_id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? (userInfo["session_id"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) { payload["resume_id"] = rid }
         if let cwd = userInfo["cwd"] as? String, !cwd.isEmpty { payload["cwd"] = cwd }
         guard let req = NocapEndpoint.jsonRequest("sessions/open", body: payload, timeout: 10) else { completion(); return }
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
             let ok = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
             let json = ok ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
             let pid: pid_t? = (json?["ok"] as? Bool) == true ? (json?["target_pid"] as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? pid_t(exactly: $0) : nil } : nil
@@ -3158,7 +3206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func syncAccessibilityStatus() {
-        if let req = NocapEndpoint.jsonRequest("setup/app-ax", body: ["trusted": AXIsProcessTrusted()]) { URLSession.shared.dataTask(with: req).resume() }
+        if let req = NocapEndpoint.jsonRequest("setup/app-ax", body: ["trusted": AXIsProcessTrusted()]) { NocapEndpoint.session.dataTask(with: req).resume() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -3242,17 +3290,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let botsRunning = store.activeBotRunCount
         let needsYou = store.needsYouCount
         let gauge = MenuBarGauge(dashboard: dashboard, hasApprovals: approvals > 0 || needsYou > 0, hasInterrupted: interrupted > 0)
-        if gauge != lastGauge {
+        if gauge.looksDifferent(from: lastGauge) {
             button.image = gauge.image()
             lastGauge = gauge
         }
         if button.title != title { button.title = title }
-        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        let imagePosition: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        if button.imagePosition != imagePosition { button.imagePosition = imagePosition }
         let channels = dashboard == nil ? "Waiting for dashboard" : gauge.summary
         let summary = statusBarSummary(channels: channels, approvals: approvals, interrupted: interrupted,
                                        botsRunning: botsRunning, needsYou: needsYou)
-        button.toolTip = summary
-        button.setAccessibilityLabel(summary)
+        if summary != lastStatusSummary {
+            lastStatusSummary = summary
+            button.toolTip = summary
+            button.setAccessibilityLabel(summary)
+        }
     }
 
     @objc private func togglePopover() {
@@ -3346,7 +3398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func syncGet(_ url: URL, timeout: TimeInterval) -> (status: Int, data: Data?, refused: Bool) {
         let lock = NSLock(), sem = DispatchSemaphore(value: 0)
         var status = 0, outData: Data?, refused = false
-        let task = URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)) { data, resp, err in
+        let task = NocapEndpoint.session.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)) { data, resp, err in
             lock.lock()
             if let http = resp as? HTTPURLResponse { status = NocapEndpoint.matches(http.url, requested: url) ? http.statusCode : -1 }
             outData = data

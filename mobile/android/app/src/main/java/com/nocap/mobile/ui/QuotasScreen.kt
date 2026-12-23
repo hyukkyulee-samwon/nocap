@@ -77,6 +77,7 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -152,11 +153,28 @@ object QuotasFormatting {
 
     fun instant(iso: String?, zone: ZoneId = ZoneId.systemDefault()): Instant? {
         if (iso.isNullOrBlank()) return null
+        if (iso.length != 10) return offsetInstant(iso)
         return try {
-            if (iso.length == 10) LocalDate.parse(iso).atStartOfDay(zone).toInstant() else OffsetDateTime.parse(iso).toInstant()
+            LocalDate.parse(iso).atStartOfDay(zone).toInstant()
         } catch (_: DateTimeException) {
             null
         }
+    }
+
+    // An offset timestamp names the same instant in every zone. Instant.MIN marks an unreadable one.
+    private val offsetInstants = ConcurrentHashMap<String, Instant>()
+
+    private fun offsetInstant(iso: String): Instant? {
+        val cached = offsetInstants[iso]
+        if (cached != null) return cached.takeIf { it != Instant.MIN }
+        val parsed = try {
+            OffsetDateTime.parse(iso).toInstant()
+        } catch (_: DateTimeException) {
+            null
+        }
+        if (offsetInstants.size >= 512) offsetInstants.clear()
+        offsetInstants[iso] = parsed ?: Instant.MIN
+        return parsed
     }
 
     fun calendarDays(now: Instant, deadline: Instant, zone: ZoneId): Long =
@@ -310,13 +328,20 @@ private fun valueSummary(dollars: Double?, tokens: ULong?) = listOfNotNull(
     tokens?.let(::tok),
 ).joinToString(" · ").ifEmpty { "—" }
 
+private val localFormatters = ConcurrentHashMap<Pair<String, Locale>, DateTimeFormatter>()
+
+private fun localFormatter(pattern: String): DateTimeFormatter {
+    val locale = Locale.getDefault()
+    return localFormatters.getOrPut(pattern to locale) { DateTimeFormatter.ofPattern(pattern, locale) }
+}
+
 /** Human-friendly Korean/English deadline formatting — zero raw GMT+09:00 strings! */
 internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
     val zone = ZoneId.systemDefault()
     val instant = QuotasFormatting.instant(iso, zone) ?: return "—"
     if (iso?.length == 10) {
         val pattern = if (Locale.getDefault().language == "ko") "M월 d일 (E)" else "MMM d (EEE)"
-        return DateTimeFormatter.ofPattern(pattern, Locale.getDefault()).withZone(zone).format(instant)
+        return localFormatter(pattern).withZone(zone).format(instant)
     }
     val days = QuotasFormatting.calendarDays(now, instant, zone)
     val ko = Locale.getDefault().language == "ko"
@@ -326,7 +351,7 @@ internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
         days in 2L..6L -> if (ko) "E a h:mm" else "EEE h:mm a"
         else -> if (ko) "M/d(E) a h:mm" else "MMM d (EEE) h:mm a"
     }
-    return DateTimeFormatter.ofPattern(pattern, Locale.getDefault()).withZone(zone).format(instant)
+    return localFormatter(pattern).withZone(zone).format(instant)
 }
 
 private fun humanBucketDate(key: String, granularity: String): String {
@@ -335,7 +360,7 @@ private fun humanBucketDate(key: String, granularity: String): String {
         val date = LocalDate.parse(key)
         val today = LocalDate.now()
         val ko = Locale.getDefault().language == "ko"
-        val base = DateTimeFormatter.ofPattern(if (ko) "M/d (E)" else "MMM d (EEE)", Locale.getDefault()).format(date)
+        val base = localFormatter(if (ko) "M/d (E)" else "MMM d (EEE)").format(date)
         if (date == today) "$base · " + tr("오늘", "Today") else base
     } catch (_: Exception) {
         key
@@ -870,7 +895,7 @@ private fun OverviewPage(
         }
         issue?.let { account to it }
     }
-    val channels = remember(ui, order, roster, byId, legacyActive, sharedSlotLetters, now) {
+    val channels = remember(ui.quotas, ui.privacy, order, roster, byId, legacyActive, sharedSlotLetters, now) {
         buildStableQuotaChannels(ui, order, roster, byId, legacyActive, now, sharedSlotLetters)
     }
     var selectedChannelId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1659,16 +1684,18 @@ private fun DeadlinesPage(
         selectedId = item.event.id
         selectedLaneKey = if (item.guide) "guides" else "acc_${item.event.accountId}"
     }
-    val guides = events.filter { it.guide }
-    val lanes = events.filterNot { it.guide }.groupBy { it.event.accountId }
-    val sorted = if (byDate) {
-        lanes.entries.sortedBy { it.value.first().time }
-    } else {
-        lanes.entries.sortedWith(
-            compareByDescending<Map.Entry<String?, List<Deadline>>> { accounts[it.key]?.burnScore ?: 0.0 }
-                .thenByDescending { accounts[it.key]?.tokenEstimate?.burnPlan?.pressureUsdPerDay ?: 0.0 }
-                .thenBy { it.value.first().time }
-        )
+    val guides = remember(events) { events.filter { it.guide } }
+    val sorted = remember(events, accounts, byDate) {
+        val lanes = events.filterNot { it.guide }.groupBy { it.event.accountId }
+        if (byDate) {
+            lanes.entries.sortedBy { it.value.first().time }
+        } else {
+            lanes.entries.sortedWith(
+                compareByDescending<Map.Entry<String?, List<Deadline>>> { accounts[it.key]?.burnScore ?: 0.0 }
+                    .thenByDescending { accounts[it.key]?.tokenEstimate?.burnPlan?.pressureUsdPerDay ?: 0.0 }
+                    .thenBy { it.value.first().time }
+            )
+        }
     }
 
     LazyColumn(

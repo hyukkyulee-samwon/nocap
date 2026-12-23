@@ -128,12 +128,19 @@ function WindowMeter({ label, meter, value, provider, now, at, reserved, lang }:
   );
 }
 
-function mixerRows(props: AdvisorHeroProps, policies: ProtectedCapacityPolicy[], now: number, at: number) {
-  const aliases = channelAliases(props.accounts);
-  const ranked = new Map(props.recommendations.map((rec, index) => [rec.account_id, { rec, index }]));
-  return props.accounts.map(account => {
+// Everything here is independent of the clock and the preview playhead.
+function mixerBase(accounts: PublicAccount[], recommendations: BurnRecommendation[], privacy: boolean, presentationMode?: boolean) {
+  const aliases = presentationMode ? channelAliases(accounts) : undefined;
+  const ranked = new Map(recommendations.map((rec, index) => [rec.account_id, { rec, index }]));
+  return accounts.map(account => {
     const { rec, index = Infinity } = ranked.get(account.id) ?? {};
-    const quota = accountQuota(account, rec);
+    const name = aliases ? aliases.get(account.id)! : maskIdentity(account.label, privacy);
+    return { account, rec, index, quota: accountQuota(account, rec), name };
+  });
+}
+
+function mixerRows(base: ReturnType<typeof mixerBase>, policies: ProtectedCapacityPolicy[], now: number, at: number) {
+  return base.map(({ account, rec, index, quota, name }) => {
     const projection = projectQuota(quota, now, at);
     const { available, closed } = projection;
     const policy = policies.find(p => p.provider === account.provider);
@@ -141,7 +148,6 @@ function mixerRows(props: AdvisorHeroProps, policies: ProtectedCapacityPolicy[],
     const reserveBase = projection.week ?? projection.five;
     const eligible = reserveBase == null ? null : Math.max(0, reserveBase - reserved);
     const restored = recovered(quota.week, now, at) || recovered(quota.five, now, at);
-    const name = props.presentationMode ? aliases.get(account.id)! : maskIdentity(account.label, props.privacy);
     const usable = account.enabled && !closed && (available == null ? reserved === 0 : available > 1 && (eligible == null || eligible > 0));
     return { account, rec, index, quota, ...projection, name, eligible,
       candidate: usable && (!!rec || (restored && available != null)) };
@@ -302,7 +308,9 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   };
 
   // Live routing keeps advisor order. Re-rank future capacity only after a window changes.
-  const rows = mixerRows(props, policies, now, at);
+  const base = useMemo(() => mixerBase(accounts, recommendations, props.privacy, props.presentationMode),
+    [accounts, recommendations, props.privacy, props.presentationMode]);
+  const rows = useMemo(() => mixerRows(base, policies, now, at), [base, policies, now, at]);
   const changed = offset > 0 && rows.some(row => recovered(row.quota.week, now, at) || recovered(row.quota.five, now, at));
   const candidates = rows.filter(row => row.candidate).sort((a, b) =>
     (changed && (b.eligible ?? 0) - (a.eligible ?? 0)) || a.index - b.index || b.account.burn_score - a.account.burn_score);

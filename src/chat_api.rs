@@ -30,8 +30,10 @@ pub(crate) fn provider_kind(provider: Provider) -> models::ProviderKind {
     match provider { Provider::Codex => models::ProviderKind::Codex, Provider::Claude => models::ProviderKind::Claude, Provider::Antigravity => models::ProviderKind::Antigravity }
 }
 fn provider_idx(p: Provider) -> usize { match p { Provider::Codex => 0, Provider::Claude => 1, Provider::Antigravity => 2 } }
-fn clip(text: &str, max_chars: usize) -> String {
-    match text.char_indices().nth(max_chars) { Some((end, _)) => format!("{}…", &text[..end]), None => text.to_owned() }
+fn clip(text: String, max_chars: usize) -> String {
+    if text.len() <= max_chars { return text; }
+    let cut = text.char_indices().nth(max_chars).map(|(end, _)| end);
+    match cut { Some(end) => format!("{}…", &text[..end]), None => text }
 }
 /// Collapse whitespace and clip to `max_chars` in one bounded pass (avoids O(N) preview copies).
 fn clip_collapsed(text: &str, max_chars: usize) -> Option<String> {
@@ -59,7 +61,7 @@ fn ok_reply() -> RemoteActionReply { RemoteActionReply { ok: true, message: None
 
 /// Projects strictly non-secret Cook Order quota summaries for desktop WS & paired mobile clients.
 pub async fn project_cook_order(state: &AppState) -> Vec<CookOrderProjection> {
-    let snapshot = state.store.snapshot().await;
+    let snapshot = state.store.snapshot_arc().await;
     let news = state.news.read().await.clone();
     let Ok(dash) = tokio::task::spawn_blocking(move || crate::advisor::build_dashboard(&snapshot, news, "en")).await else {
         return Vec::new();
@@ -95,8 +97,9 @@ impl RecentCache {
     async fn get(&self, list: impl FnOnce() -> Vec<crate::sessions::SessionSummary> + Send + 'static) -> Arc<Vec<RemoteRecentSession>> {
         let mut cached = self.0.lock().await;
         if let Some((at, sessions)) = cached.as_ref() && at.elapsed() < RECENT_SESSIONS_TTL { return sessions.clone(); }
-        let listed = tokio::task::spawn_blocking(list).await.unwrap_or_default();
-        let sessions = Arc::new(listed.into_iter().filter_map(project_recent_session).collect::<Vec<_>>());
+        let sessions = tokio::task::spawn_blocking(move || {
+            Arc::new(list().into_iter().filter_map(project_recent_session).collect::<Vec<_>>())
+        }).await.unwrap_or_default();
         *cached = Some((Instant::now(), sessions.clone()));
         sessions
     }
@@ -114,9 +117,12 @@ impl AppRemoteBridge {
         Ok(RemoteActionReply { ok: true, message: None, quotas: Some(self.quotas(RemoteQuotasQuery { lang, range }).await?) })
     }
     fn acting_for(&self, dev: &AuthenticatedDevice) -> harness::HarnessManager { self.harness.with_remote_scope(dev.allow_write, dev.allow_approvals) }
+    async fn recent_candidates(&self) -> Arc<Vec<RemoteRecentSession>> {
+        self.recent.get(|| crate::sessions::list_unified_sessions_with_options(RECENT_CANDIDATES, false)).await
+    }
     async fn visible_recent_sessions(&self) -> Vec<RemoteRecentSession> {
-        let sessions = self.recent.get(|| crate::sessions::list_unified_sessions_with_options(RECENT_CANDIDATES, false)).await;
-        balanced_recent_sessions(&sessions, |p, id| self.harness.may_resume(p, id))
+        let sessions = self.recent_candidates().await;
+        balanced_recent_sessions(&sessions, |p, id| self.harness.may_resume(p, id)).into_iter().cloned().collect()
     }
 }
 
@@ -134,27 +140,34 @@ fn project_recent_session_with_opts(s: crate::sessions::SessionSummary, allow_ba
         id: s.id, provider, title: s.title, cwd: s.cwd, project: s.project, model: s.model,
         updated_at: Some(s.updated_at.to_rfc3339()), resume_id, cli_resumable: s.cli_resumable,
         message_count: u32::try_from(s.message_count).unwrap_or(u32::MAX), preview,
-        status: s.status, turn_completed: s.turn_completed, live_activity: s.live_activity.map(|t| clip(&t, 96)),
+        status: s.status, turn_completed: s.turn_completed, live_activity: s.live_activity.map(|t| clip(t, 96)),
         revision: s.revision,
     })
 }
 
-fn balanced_recent_sessions(sessions: &[RemoteRecentSession], may_resume: impl Fn(Provider, &str) -> bool) -> Vec<RemoteRecentSession> {
-    let visible: Vec<_> = sessions.iter().filter(|s| may_resume(s.provider, &s.resume_id)).collect();
+/// Stops checking visibility once no further session could take a reserved or spare slot.
+fn balanced_recent_sessions(sessions: &[RemoteRecentSession], may_resume: impl Fn(Provider, &str) -> bool) -> Vec<&RemoteRecentSession> {
+    let mut visible = Vec::with_capacity(sessions.len().min(RECENT_SESSIONS * 3));
     let mut counts = [0usize; 3];
-    for s in &visible { counts[provider_idx(s.provider)] += 1; }
+    for s in sessions {
+        let idx = provider_idx(s.provider);
+        if counts[idx] >= RECENT_SESSIONS || !may_resume(s.provider, &s.resume_id) { continue; }
+        counts[idx] += 1;
+        visible.push(s);
+        if counts.iter().all(|&c| c >= RECENT_SESSIONS / 3) { break; }
+    }
     for c in &mut counts { *c = (*c).min(RECENT_SESSIONS / 3); }
     let mut spare = RECENT_SESSIONS - counts.iter().sum::<usize>();
     let mut out = Vec::with_capacity(visible.len().min(RECENT_SESSIONS));
     for s in visible {
         let reserved = &mut counts[provider_idx(s.provider)];
         let slots = if *reserved > 0 { reserved } else { &mut spare };
-        if *slots > 0 { *slots -= 1; out.push(s.clone()); }
+        if *slots > 0 { *slots -= 1; out.push(s); }
     }
     out
 }
 
-fn project_recent_cwds(sessions: &[RemoteRecentSession]) -> Vec<RecentWorkspace> {
+fn project_recent_cwds<'a>(sessions: impl IntoIterator<Item = &'a RemoteRecentSession>) -> Vec<RecentWorkspace> {
     let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
     let mut seen = HashSet::with_capacity(RECENT_WORKSPACES);
     let mut out = Vec::with_capacity(RECENT_WORKSPACES);
@@ -180,39 +193,13 @@ pub async fn search_unified_live_and_recent(
     search_with_disk(harness, q, remote_only, include_background, crate::sessions::search_unified_sessions).await
 }
 
-async fn search_with_disk(
+fn search_live_threads(
     harness: &harness::HarnessManager,
-    q: RemoteSessionSearchQuery,
-    remote_only: bool,
-    include_background: bool,
-    search_disk: impl FnOnce(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
-) -> RemoteSessionSearchReply {
-    let query: String = crate::sessions::compose_hangul(q.q.trim()).chars().take(200).collect();
-    if query.is_empty() {
-        return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
-    }
-    let limit = q.limit.unwrap_or(30).clamp(1, 50);
-    let provider_filter = q.provider;
-    let allow_bg = !remote_only && include_background;
-    // may_resume and snapshot visibility depend on the manager's scope.
-    let harness = if remote_only { harness.remote_only() } else { harness.clone() };
-
-    // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway)
-    let threads: Vec<HarnessThreadSummary> = harness.list_threads().into_iter()
-        .filter(|t| !remote_only || t.remote_shared)
-        .filter(|t| provider_filter.is_none_or(|p| t.provider == p))
-        .collect();
-
-    let mut live_by_twin = HashMap::new();
-    for t in &threads {
-        live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
-        if let Some(rid) = t.native_resume_id.as_deref() {
-            live_by_twin.entry((t.provider, rid)).or_insert(t);
-        }
-    }
-
-    let mut thread_hits: HashMap<String, (u32, RemoteSessionSearchHit)> = HashMap::new();
-    for t in &threads {
+    query: &str,
+    threads: &[HarnessThreadSummary],
+) -> HashMap<String, (u32, RemoteSessionSearchHit)> {
+    let mut thread_hits = HashMap::new();
+    for t in threads {
         let mut user_prompts = Vec::new();
         let mut assistant_chunks = Vec::new();
         if let Some(snap) = harness.get_snapshot(&t.thread_id) {
@@ -227,7 +214,7 @@ async fn search_with_disk(
         }
         let proj = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name().and_then(|n| n.to_str())).map(crate::sessions::compose_hangul);
         if let Some(m) = crate::sessions::match_search_corpus(
-            &query,
+            query,
             &t.title,
             proj.as_deref(),
             t.cwd.as_deref(),
@@ -250,6 +237,41 @@ async fn search_with_disk(
             }));
         }
     }
+    thread_hits
+}
+
+async fn search_with_disk(
+    harness: &harness::HarnessManager,
+    q: RemoteSessionSearchQuery,
+    remote_only: bool,
+    include_background: bool,
+    search_disk: impl FnOnce(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
+) -> RemoteSessionSearchReply {
+    let query: String = crate::sessions::compose_hangul(q.q.trim()).chars().take(200).collect();
+    if query.is_empty() {
+        return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
+    }
+    let limit = q.limit.unwrap_or(30).clamp(1, 50);
+    let provider_filter = q.provider;
+    let allow_bg = !remote_only && include_background;
+    // may_resume and snapshot visibility depend on the manager's scope.
+    let harness = if remote_only { harness.remote_only() } else { harness.clone() };
+
+    // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway)
+    let threads: Arc<Vec<HarnessThreadSummary>> = Arc::new(harness.list_threads().into_iter()
+        .filter(|t| !remote_only || t.remote_shared)
+        .filter(|t| provider_filter.is_none_or(|p| t.provider == p))
+        .collect());
+    let (live_harness, live_query, live_threads) = (harness.clone(), query.clone(), Arc::clone(&threads));
+    let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads));
+
+    let mut live_by_twin = HashMap::new();
+    for t in threads.iter() {
+        live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
+        if let Some(rid) = t.native_resume_id.as_deref() {
+            live_by_twin.entry((t.provider, rid)).or_insert(t);
+        }
+    }
 
     // 2. Apply visibility before the per-provider cutoff. Recheck it at merge time
     // because the sharing state can change while the disk scan is in flight.
@@ -265,6 +287,7 @@ async fn search_with_disk(
             }),
         })
     }).await.unwrap_or_default();
+    let mut thread_hits = live_scan.await.unwrap_or_default();
 
     let mut session_hits: Vec<(u32, RemoteSessionSearchHit)> = Vec::new();
     let mut seen_sessions: HashSet<(Provider, String)> = HashSet::new();
@@ -348,9 +371,7 @@ pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_res
                 ChatItemKind::FileChange | ChatItemKind::Diff => 12_000,
                 _ => TRANSCRIPT_TOOL_CHARS,
             };
-            if it.text.chars().count() > max_chars {
-                it.text = clip(&it.text, max_chars);
-            }
+            it.text = clip(it.text, max_chars);
             if it.timestamp.trim().is_empty() {
                 it.timestamp = fallback_time.clone();
             }
@@ -361,7 +382,7 @@ pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_res
         detail.messages.into_iter().enumerate().skip(skipped).filter(|(_, m)| !m.text.trim().is_empty()).map(|(i, m)| ChatItem {
             id: format!("{}-{i}", summary.id), turn_id: None,
             role: if m.role == "user" { ChatRole::User } else { ChatRole::Assistant },
-            kind: ChatItemKind::Message, text: clip(&m.text, TRANSCRIPT_MESSAGE_CHARS),
+            kind: ChatItemKind::Message, text: clip(m.text, TRANSCRIPT_MESSAGE_CHARS),
             title: None, status: None, tool_name: None, command: None, cwd: None, diff: None,
             parent_tool_use_id: None, plan_steps: Vec::new(), metadata: serde_json::Value::Null,
             timestamp: m.timestamp.unwrap_or_else(|| fallback_time.clone()),
@@ -370,7 +391,7 @@ pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_res
     Ok(RemoteSessionTranscript {
         id: summary.id, provider, title: summary.title, cwd: summary.cwd, project: summary.project,
         cli_resumable: summary.cli_resumable, status: summary.status, turn_completed: summary.turn_completed,
-        active_run: detail.active_run, live_activity: summary.live_activity.map(|s| clip(&s, 96)), updated_at: Some(fallback_time),
+        active_run: detail.active_run, live_activity: summary.live_activity.map(|s| clip(s, 96)), updated_at: Some(fallback_time),
         revision: detail.revision, latest_plan: detail.latest_plan, items,
     })
 }
@@ -613,7 +634,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             use crate::analytics::AnalyticsRange;
             let state = self.state.upgrade().ok_or("unavailable")?;
-            let (snapshot, news) = (state.store.snapshot().await, state.news.read().await.clone());
+            let (snapshot, news) = (state.store.snapshot_arc().await, state.news.read().await.clone());
             let lang = if query.lang.as_deref() == Some("ko") { "ko" } else { "en" };
             let range = AnalyticsRange::from_str_lossy(query.range.as_deref());
             let attempts = state.auto_redeem_state.lock().await.clone();
@@ -670,7 +691,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("unavailable")?;
             let _guard = state.notification_settings_lock.lock().await;
-            let mut settings = state.store.snapshot().await.notifications;
+            let mut settings = state.store.snapshot_arc().await.notifications.clone();
             settings.enabled = req.enabled;
             state.store.update_notifications(settings).await.map_err(|_| "unavailable")?;
             Ok(ok_reply())
@@ -685,16 +706,19 @@ impl RemoteBridge for AppRemoteBridge {
     }
     fn recent_cwds(&self) -> Bf<'_, Vec<RecentWorkspace>> {
         Box::pin(async move {
-            let s = self.visible_recent_sessions().await;
-            tokio::task::spawn_blocking(move || project_recent_cwds(&s)).await.unwrap_or_default()
+            let (sessions, harness) = (self.recent_candidates().await, self.harness.clone());
+            tokio::task::spawn_blocking(move || {
+                project_recent_cwds(balanced_recent_sessions(&sessions, |p, id| harness.may_resume(p, id)))
+            }).await.unwrap_or_default()
         })
     }
     fn session_transcript<'a>(&'a self, p: Provider, id: &'a str) -> Bf<'a, Result<RemoteSessionTranscript, String>> {
         Box::pin(async move {
-            let (kind, id) = (provider_kind(p), id.to_owned());
-            let detail = tokio::task::spawn_blocking(move || crate::sessions::get_session_detail(kind, &id))
-                .await.ok().flatten().ok_or("not_found")?;
-            project_transcript(detail, |p, id| self.harness.may_resume(p, id))
+            let (kind, id, harness) = (provider_kind(p), id.to_owned(), self.harness.clone());
+            tokio::task::spawn_blocking(move || {
+                crate::sessions::get_session_detail(kind, &id).ok_or_else(|| "not_found".to_owned())
+                    .and_then(|detail| project_transcript(detail, |p, id| harness.may_resume(p, id)))
+            }).await.unwrap_or_else(|_| Err("not_found".into()))
         })
     }
     fn queue_session_prompt(&self, dev: AuthenticatedDevice, p: Provider, id: String, prompt: String) -> Bf<'_, Result<String, String>> {
@@ -1148,7 +1172,7 @@ pub async fn get_harness_capabilities(State(state): App) -> impl IntoResponse { 
 pub async fn get_harness_threads(State(state): App) -> impl IntoResponse { Json(state.harness.list_threads()) }
 
 async fn relay_dashboard(state: &AppState) -> Result<models::DashboardResponse, String> {
-    let snapshot = state.store.snapshot().await;
+    let snapshot = state.store.snapshot_arc().await;
     let news = state.news.read().await.clone();
     tokio::task::spawn_blocking(move || crate::advisor::build_dashboard(&snapshot, news, "en"))
         .await.map_err(|_| "unavailable".into())
@@ -2407,7 +2431,7 @@ mod tests {
     }
     fn project_recent_sessions(sessions: Vec<SessionSummary>, may_resume: impl Fn(Provider, &str) -> bool) -> Vec<RemoteRecentSession> {
         let candidates: Vec<_> = sessions.into_iter().filter_map(project_recent_session).collect();
-        balanced_recent_sessions(&candidates, may_resume)
+        balanced_recent_sessions(&candidates, may_resume).into_iter().cloned().collect()
     }
 
     fn search_thread(id: &str, shared: bool, prompt: &str) -> ThreadSnapshot {

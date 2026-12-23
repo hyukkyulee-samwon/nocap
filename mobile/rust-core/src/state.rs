@@ -262,6 +262,20 @@ impl RemoteRecentSession {
     }
 }
 
+/// Collapses whitespace and keeps the first `limit` characters without scanning the rest.
+fn preview_text(text: &str, limit: usize) -> String {
+    let (mut out, mut left) = (String::new(), limit);
+    for word in text.split_whitespace() {
+        let separator = if out.is_empty() { "" } else { " " };
+        for c in separator.chars().chain(word.chars()) {
+            if left == 0 { return out; }
+            out.push(c);
+            left -= 1;
+        }
+    }
+    out
+}
+
 fn update_summary_in(
     ui: &mut MobileUiState, discovered: &mut HashSet<String>,
     threads_dirty: &mut bool, cwds_dirty: &mut bool, summary: &HarnessThreadSummary,
@@ -272,6 +286,9 @@ fn update_summary_in(
             *threads_dirty = true;
         }
         if old.cwd != summary.cwd || old.updated_at != summary.updated_at { *cwds_dirty = true; }
+        // Streaming events only advance these two fields, so reuse their storage before cloning the row.
+        old.last_seq = summary.last_seq;
+        if old.updated_at != summary.updated_at { old.updated_at.clone_from(&summary.updated_at); }
         if *old != *summary { *old = summary.clone(); }
     } else {
         discovered.insert(summary.thread_id.clone());
@@ -334,25 +351,39 @@ impl Inner {
         for key in row.keys() { self.remember_session(key, &accepted); }
     }
 
-    fn accept_transcript(&mut self, tr: RemoteSessionTranscript) -> bool {
-        if !self.watch_target.as_ref().is_some_and(|(p, id)| *p == tr.provider && id == &tr.id) {
-            return false;
+    /// Returns the accepted-session key when a watched frame is neither foreign nor stale.
+    fn admitted_session_key(&self, provider: Provider, id: &str, revision: u64, updated_at: Option<&str>) -> Option<(String, String)> {
+        if !self.watch_target.as_ref().is_some_and(|(p, watched)| *p == provider && watched.as_str() == id) {
+            return None;
         }
-        let key = (tr.provider.as_str().to_owned(), tr.id.clone());
+        let key = (provider.as_str().to_owned(), id.to_owned());
+        let row = self.ui.recent_sessions.iter().find(|row| {
+            row.provider.eq_ignore_ascii_case(&key.0) && (row.id == key.1 || row.resume_id == key.1)
+        });
+        let prior = self.accepted_sessions.get(&key);
+        let floor = prior.map_or(0, |s| s.highest_revision).max(row.map_or(0, |r| r.revision));
+        if revision < floor { return None; }
+        if let Some(prior) = prior
+            && prior.revision == 0 && revision == prior.highest_revision
+            && let (Some(previous), Some(incoming)) = (prior.updated_at.as_deref(), updated_at)
+            && Timestamp::of(previous) > Timestamp::of(incoming)
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    fn accept_transcript(&mut self, tr: RemoteSessionTranscript) -> bool {
+        let Some(key) = self.admitted_session_key(tr.provider, &tr.id, tr.revision, tr.updated_at.as_deref()) else { return false };
+        let changed = self.ui.watched_session_ended || self.ui.watched_session.as_ref() != Some(&tr);
+        self.install_transcript(key, tr, changed)
+    }
+
+    fn install_transcript(&mut self, key: (String, String), tr: RemoteSessionTranscript, mut changed: bool) -> bool {
         let row = self.ui.recent_sessions.iter_mut().find(|row| {
             row.provider.eq_ignore_ascii_case(&key.0) && (row.id == tr.id || row.resume_id == tr.id)
         });
         let prior = self.accepted_sessions.get(&key);
-        let floor = prior.map_or(0, |s| s.highest_revision).max(row.as_ref().map_or(0, |r| r.revision));
-        if tr.revision < floor { return false; }
-        if let Some(prior) = prior
-            && prior.revision == 0 && tr.revision == prior.highest_revision
-            && let (Some(previous), Some(incoming)) = (&prior.updated_at, &tr.updated_at)
-            && Timestamp::of(previous) > Timestamp::of(incoming)
-        {
-            return false;
-        }
-
         let accepted = AcceptedSessionStatus {
             revision: tr.revision, highest_revision: tr.revision, status: tr.status.clone(),
             turn_completed: tr.turn_completed, live_activity: tr.live_activity.clone(),
@@ -360,12 +391,11 @@ impl Inner {
                 .or_else(|| prior?.updated_at.clone()),
             last_watched: self.ui.version + 1,
         };
-        let mut changed = self.ui.watched_session_ended || self.ui.watched_session.as_ref() != Some(&tr);
         if let Some(row) = row {
             let before = row.clone();
             accepted.apply_to(row);
             if let Some(msg) = tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty()) {
-                row.preview = Some(msg.text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect());
+                row.preview = Some(preview_text(&msg.text, 160));
             }
             changed |= *row != before;
             self.cwds_dirty |= row.updated_at != before.updated_at;
@@ -497,12 +527,16 @@ impl MobileStateStore {
                 if inner.ui.watched_session.as_ref().is_some_and(|cur| delta.revision < cur.revision) {
                     return Vec::new();
                 }
-                if let Some(reconstructed) = inner.ui.watched_session.as_ref().and_then(|cur| cur.apply_delta(&delta)) {
-                    if !inner.accept_transcript(reconstructed) { return Vec::new(); }
-                } else {
+                if !inner.ui.watched_session.as_ref().is_some_and(|cur| cur.accepts_delta(&delta)) {
                     inner.needs_watch_resync = true;
                     return Vec::new();
                 }
+                let Some(key) = inner.admitted_session_key(delta.provider, &delta.id, delta.revision, delta.updated_at.as_deref()) else {
+                    return Vec::new();
+                };
+                let Some(mut transcript) = inner.ui.watched_session.take() else { return Vec::new() };
+                let changed = transcript.apply_delta_in_place(delta).unwrap_or(false) || inner.ui.watched_session_ended;
+                if !inner.install_transcript(key, transcript, changed) { return Vec::new(); }
             }
             WsServerMsg::Event { event } => {
                 if inner.awaiting_snapshot.contains(&event.thread_id) { return Vec::new(); }
@@ -1201,6 +1235,16 @@ mod tests {
         store.apply_server_msg(completed("resume", 2));
         store.set_connection(ConnectionStatus::AuthRevoked);
         assert!(store.lock().accepted_sessions.is_empty());
+    }
+
+    #[test]
+    fn preview_text_matches_collapse_then_truncate() {
+        for text in ["", "  \n ", "one", " 안녕  하세요\n🚀\tnocap ", "a b c d e f g", "abcdefgh ij"] {
+            for limit in 0..12 {
+                let expected: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(limit).collect();
+                assert_eq!(preview_text(text, limit), expected);
+            }
+        }
     }
 
     #[test]

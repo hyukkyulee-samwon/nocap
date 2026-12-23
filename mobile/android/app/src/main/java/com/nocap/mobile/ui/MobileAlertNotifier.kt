@@ -160,6 +160,19 @@ class MobileAlertNotifier(context: Context) {
         )
     }
 
+    private data class DrainedAlerts(val key: String, val alertHead: AlertCursor?, val recentAlerts: List<MobileAlert>)
+
+    private var drained: DrainedAlerts? = null
+
+    private fun cursorKey(endpoint: String, deviceId: String) = "cursor/${endpoint.length}:$endpoint$deviceId"
+
+    /** True when [drain] already committed exactly these alerts, so running it again could not post or save anything. */
+    internal fun isDrained(
+        endpoint: String, deviceId: String, alertHead: AlertCursor?, recentAlerts: List<MobileAlert>,
+    ): Boolean = synchronized(prefs) {
+        drained == DrainedAlerts(cursorKey(endpoint, deviceId), alertHead, recentAlerts)
+    }
+
     /** Drain one paired device's snapshot, including when the OS permission or a category is muted. */
     fun drain(
         endpoint: String,
@@ -168,7 +181,7 @@ class MobileAlertNotifier(context: Context) {
         recentAlerts: List<MobileAlert>,
         activeVisibleThreadKey: String?,
     ) {
-        val key = "cursor/${endpoint.length}:$endpoint$deviceId"
+        val key = cursorKey(endpoint, deviceId)
         synchronized(prefs) {
             val stored = prefs.getString(key, null)
             val prev = try {
@@ -181,6 +194,7 @@ class MobileAlertNotifier(context: Context) {
             )
             if (next != prev) prefs.edit().putString(key, WireJson.encodeToString(next)).apply()
             alerts.forEach(::post)
+            drained = DrainedAlerts(key, alertHead, recentAlerts)
         }
     }
 

@@ -372,7 +372,7 @@ fn parse_claude_manual_input(raw_input: &str) -> Result<(String, Option<String>)
 }
 
 async fn preserve_existing_user_fields(account: &mut AccountRecord, has_explicit_label: bool, store: &Store) {
-    let snap = store.snapshot().await;
+    let snap = store.snapshot_arc().await;
     let Some(ex) = snap.accounts.iter().find(|a| a.id == account.id) else { return };
     if !has_explicit_label && !ex.label.trim().is_empty() { account.label = ex.label.clone(); }
     account.billing = ex.billing.clone();

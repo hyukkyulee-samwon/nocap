@@ -364,9 +364,12 @@ internal fun Composer(
         typedPrefix -> value.text
         else -> "/"
     }
-    val suggestions = remember(filter, provider, capability?.slashCommandEntries, capability?.slashCommands) {
-        ComposerRules.suggestions(filter, provider, capability?.slashCommandEntries.orEmpty(), capability?.slashCommands.orEmpty())
-    }
+    val suggestions = if (palette) {
+        val catalog = remember(provider, capability?.slashCommandEntries, capability?.slashCommands) {
+            ComposerRules.catalog(provider, capability?.slashCommandEntries.orEmpty(), capability?.slashCommands.orEmpty())
+        }
+        remember(filter, provider, catalog) { ComposerRules.matching(filter, provider, catalog) }
+    } else emptyList()
     // The '/' and '$' buttons: each opens the palette on its own trigger, and closes it when it is already showing that list.
     fun togglePalette(trigger: String) {
         val open = palette && filter.startsWith(trigger)
@@ -426,7 +429,7 @@ internal fun Composer(
                 if (voice.isListening) {
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        VoiceWaveform(rmsDb = voice.rmsDb, color = skin.accent)
+                        LiveVoiceWaveform(voice, skin.accent)
                         val languageLabel = stringResource(R.string.voice_lang_switch)
                         Surface(onClick = voice::cycleLanguage, modifier = Modifier.semantics { contentDescription = languageLabel },
                             shape = CircleShape, color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
@@ -897,7 +900,7 @@ private fun AttachmentPreviewStrip(
 @Composable
 private fun settingsBadge(settings: ProviderSettings, capability: ProviderCapabilities?, runningModel: String?): String {
     val models = capability?.models.orEmpty()
-    val names = models.associate { it.id to it.displayName }
+    val names = remember(models) { models.associate { it.id to it.displayName } }
     val running = runningModel?.takeIf { it.isNotBlank() }
     // An inherited thread can be running a different model from the catalog default.
     val option = when {
@@ -921,6 +924,12 @@ internal fun normalizeRmsDb(rmsDb: Float): Float {
     val maxDb = 10f
     val fraction = (rmsDb.coerceIn(QUIET_RMS_DB, maxDb) - QUIET_RMS_DB) / (maxDb - QUIET_RMS_DB)
     return minLevel + (1f - minLevel) * fraction
+}
+
+/** Reads the microphone level in a scope of its own, so each new level redraws the bars and not the whole composer. */
+@Composable
+private fun LiveVoiceWaveform(voice: VoiceController, color: Color) {
+    VoiceWaveform(rmsDb = voice.rmsDb, color = color)
 }
 
 @Composable

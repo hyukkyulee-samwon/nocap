@@ -221,6 +221,15 @@ fn for_each_lossy_line(bytes: &[u8], skip_first: bool, skip_last: bool, mut on_l
     }
 }
 
+/// Text between each pair of adjacent quotes. A span equals `x` exactly when the line contains `"x"`,
+/// so several quoted needles can be tested in one pass.
+fn quoted_spans(line: &str) -> impl Iterator<Item = &str> {
+    let mut spans = line.split('"');
+    spans.next();
+    spans.next_back();
+    spans
+}
+
 fn slice_turn_tail(buf: &[u8], full_len: u64) -> String {
     let mut slice = &buf[buf.len().saturating_sub(TURN_TAIL_BYTES)..];
     if full_len > TURN_TAIL_BYTES as u64 {
@@ -571,7 +580,9 @@ impl ClaudeWork {
 fn parse_claude_work(tail: &str, mtime: DateTime<Utc>) -> ClaudeWork {
     let mut work = ClaudeWork::default();
     for line in tail.lines() {
-        if !line.contains("toolUseResult") && !line.contains("<task-notification>") { continue; }
+        let launches = line.contains("toolUseResult")
+            && quoted_spans(line).any(|s| matches!(s, "isAsync" | "async_launched" | "backgroundTaskId" | "backgroundOutputPath"));
+        if !launches && !line.contains("<task-notification>") { continue; }
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
         if val_str(&obj, "type") == Some("assistant") || obj.pointer("/message/role").and_then(Value::as_str) == Some("assistant") { continue; }
         let ts = event_time(&obj, mtime);
@@ -888,8 +899,11 @@ fn strip_user_request_tags(raw: &str) -> String {
     s.trim().to_owned()
 }
 
-pub(crate) fn compose_hangul(s: &str) -> String {
-    if s.is_ascii() { return s.to_owned(); }
+pub(crate) fn compose_hangul(s: &str) -> String { compose_hangul_cow(s).into_owned() }
+
+fn compose_hangul_cow(s: &str) -> Cow<'_, str> {
+    // Only conjoining jamo (U+1100..=U+11FF) can compose, and they all start with byte 0xE1 in UTF-8.
+    if !s.as_bytes().contains(&0xE1) { return Cow::Borrowed(s); }
     const S_BASE: u32 = 0xAC00;
     const L_BASE: u32 = 0x1100;
     const V_BASE: u32 = 0x1161;
@@ -908,7 +922,7 @@ pub(crate) fn compose_hangul(s: &str) -> String {
         });
         match composed.and_then(char::from_u32) { Some(syl) => { out.pop(); out.push(syl); } None => out.push(ch) }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn project_basename(cwd: Option<&str>) -> Option<String> { project_basename_in(cwd, dirs::home_dir().as_deref()) }
@@ -1066,7 +1080,7 @@ impl SearchCorpusAcc {
 
     fn push(&mut self, is_user: bool, raw: &str) {
         let max_chars = if is_user { self.user_char_cap } else { self.assistant_char_cap };
-        let (snippet, clipped) = clean_snippet_with_clip(&compose_hangul(raw), max_chars);
+        let (snippet, clipped) = clean_snippet_with_clip(&compose_hangul_cow(raw), max_chars);
         if snippet.is_empty() { return; }
         if is_user {
             self.user_evicted |= clipped;
@@ -1149,7 +1163,7 @@ impl MessageAcc {
                 let tail = match &mut self.store { MessageStore::None => None, MessageStore::Capped(q, _) => q.back_mut(), #[cfg(test)] MessageStore::All(v) => v.last_mut() };
                 if let Some(last) = tail { last.text.push_str("\n\n"); last.text.push_str(&text); }
                 if let Some(last_chunk) = self.corpus.assistant_tail.back_mut() {
-                    let merged = format!("{last_chunk} {}", compose_hangul(&text));
+                    let merged = format!("{last_chunk} {}", compose_hangul_cow(&text));
                     let (snippet, clipped) = clean_snippet_with_clip(&merged, self.corpus.assistant_char_cap);
                     self.corpus.assistant_evicted |= clipped;
                     *last_chunk = snippet;
@@ -1269,9 +1283,12 @@ fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
     if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
         *used = now; return Arc::clone(entry);
     }
-    if entries.len() >= SESSION_CACHE_CAP && !entries.contains_key(&file.path)
-        && let Some(oldest) = entries.iter().min_by_key(|(_, (u, _))| *u).map(|(p, _)| p.clone())
-    { entries.remove(&oldest); }
+    if entries.len() >= SESSION_CACHE_CAP && !entries.contains_key(&file.path) {
+        // Evict a small batch so a scan past the cap does not search the whole map on every insert.
+        let mut ages: Vec<Instant> = entries.values().map(|(used, _)| *used).collect();
+        let cutoff = *ages.select_nth_unstable(SESSION_CACHE_CAP / 64).1;
+        entries.retain(|_, (used, _)| *used > cutoff);
+    }
     let entry = Arc::new(CacheEntry { version: file.version, codex_head: OnceLock::new(), summary: OnceLock::new(), full_search: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
     entries.insert(file.path.clone(), (now, Arc::clone(&entry)));
     entry
@@ -1293,9 +1310,11 @@ fn path_hints() -> &'static Mutex<HashMap<(ProviderKind, String), PathBuf>> {
 }
 
 fn remember_path_hint(provider: ProviderKind, id: &str, path: &Path) {
+    let key = (provider, id.to_owned());
     if let Ok(mut g) = path_hints().lock() {
-        if g.len() >= SESSION_CACHE_CAP { g.clear(); }
-        g.insert((provider, id.to_owned()), path.to_owned());
+        if g.get(&key).is_some_and(|known| known.as_path() == path) { return; }
+        if g.len() >= SESSION_CACHE_CAP && !g.contains_key(&key) { g.clear(); }
+        g.insert(key, path.to_owned());
     }
 }
 
@@ -1478,13 +1497,15 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_ta
         path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 3 * 1024 * 1024, want_tail,
         |l| {
             if want_rich {
-                l.contains("\"session_meta\"") || l.contains("\"response_item\"") || l.contains("\"event_msg\"") || l.contains("\"turn_context\"")
+                quoted_spans(l).any(|s| matches!(s, "session_meta" | "response_item" | "event_msg" | "turn_context"))
             } else {
-                l.contains("\"session_meta\"")
-                    || (l.contains("\"response_item\"") && (l.contains("\"user\"") || l.contains("\"assistant\"")))
-                    || l.contains("\"user_message\"")
-                    || l.contains("\"agent_message\"")
-                    || l.contains("\"turn_context\"")
+                let (mut item, mut role) = (false, false);
+                quoted_spans(l).any(|s| match s {
+                    "session_meta" | "user_message" | "agent_message" | "turn_context" => true,
+                    "response_item" => { item = true; role }
+                    "user" | "assistant" => { role = true; item }
+                    _ => false,
+                })
             }
         },
         |line| {
@@ -1647,13 +1668,14 @@ fn load_claude_session_statuses() -> Arc<HashMap<String, String>> {
     if let Ok(g) = lock.lock() && g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return Arc::clone(&g.1); }
     let mut statuses: HashMap<String, String> = HashMap::new();
     if let Some(home) = dirs::home_dir() {
-        let rows: Vec<_> = read_claude_runtime_rows(&home).into_iter().filter_map(|r| Some((r.pid?, r.session_id, r.status?))).collect();
+        // Only live statuses affect a session, so idle CLIs never need a process listing.
+        let rows: Vec<_> = read_claude_runtime_rows(&home).into_iter()
+            .filter_map(|r| Some((r.pid?, r.session_id, r.status?)))
+            .filter(|(_, _, status)| is_claude_runtime_status_live(status)).collect();
         if !rows.is_empty() {
             let alive = read_alive_pids();
             for (pid, sid, status) in rows {
-                if alive.contains(&pid) && statuses.get(&sid).is_none_or(|p| !is_claude_runtime_status_live(p) && is_claude_runtime_status_live(&status)) {
-                    statuses.insert(sid, status);
-                }
+                if alive.contains(&pid) { statuses.entry(sid).or_insert(status); }
             }
         }
     }
@@ -1678,9 +1700,17 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_t
     let turn_tail = scan_transcript(
         path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 3 * 1024 * 1024, want_tail,
         |l| {
-            l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\"") || l.contains("\"type\": \"user\"") || l.contains("\"type\": \"assistant\"")
-                || l.contains("\"entrypoint\"") || l.contains("\"turnOrigin\"") || l.contains("\"promptSource\"") || l.contains("\"isSidechain\"")
-                || (want_rich && l.contains("\"compact_boundary\""))
+            let (mut key, mut sep) = ("", "");
+            quoted_spans(l).any(|s| {
+                let hit = match s {
+                    "entrypoint" | "turnOrigin" | "promptSource" | "isSidechain" => true,
+                    "user" | "assistant" => key == "type" && matches!(sep, ":" | ": "),
+                    "compact_boundary" => want_rich,
+                    _ => false,
+                };
+                (key, sep) = (sep, s);
+                hit
+            })
         },
         |line| {
             if let Some(r) = rich.as_mut() { r.observe_claude_line(line); }
@@ -2046,11 +2076,11 @@ fn parse_antigravity_file(id: &str, path: &Path, mtime: SystemTime, mode: ParseM
     let turn_tail = scan_transcript(
         path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 2 * 1024 * 1024, want_tail,
         |l| {
-            if want_rich {
-                l.contains("\"USER_INPUT\"") || l.contains("\"PLANNER_RESPONSE\"") || l.contains("\"GENERIC\"") || l.contains("\"ERROR_MESSAGE\"")
-            } else {
-                l.contains("\"USER_INPUT\"") || l.contains("\"PLANNER_RESPONSE\"")
-            }
+            quoted_spans(l).any(|s| match s {
+                "USER_INPUT" | "PLANNER_RESPONSE" => true,
+                "GENERIC" | "ERROR_MESSAGE" => want_rich,
+                _ => false,
+            })
         },
         |line| {
             if let Some(r) = rich.as_mut() { r.observe_antigravity_line(line); }
@@ -2262,7 +2292,9 @@ fn list_sessions_in(home: &Path, limit: usize, include_background: bool, indexes
         || scan_with_workers(ProviderKind::Claude, collect_claude_files(home, cap), true),
         || collect_antigravity_files(home, per).into_iter().filter_map(|(id, f)| f.summary(ProviderKind::Antigravity, &id, indexes, &tracker, now)).collect::<Vec<_>>(),
     );
-    let mut all = [codex, claude, ag].concat();
+    let mut all = codex;
+    all.extend(claude);
+    all.extend(ag);
     sort_live_then_recent(&mut all);
     all.truncate(limit);
     all
@@ -2301,10 +2333,26 @@ fn list_foreground_sessions_in(home: &Path, limit: usize, indexes: &SessionIndex
 }
 
 fn normalize_search_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_space = true;
+    let mut out = String::new();
+    normalize_search_text_into(raw, &mut out);
+    out
+}
+
+fn normalize_search_text_into(raw: &str, out: &mut String) {
+    out.clear();
+    out.reserve(raw.len());
+    // Cached prompts are already collapsed, so their ASCII prefix can be copied and lowercased in bulk.
+    let mut prev = b' ';
+    let clean = raw.bytes().take_while(|&b| {
+        let keep = (b.is_ascii() && b > b' ') || (b == b' ' && prev != b' ');
+        if keep { prev = b; }
+        keep
+    }).count();
+    out.push_str(&raw[..clean]);
+    out.make_ascii_lowercase();
+    let mut prev_space = prev == b' ';
     let mut has_jamo = false;
-    for ch in raw.chars() {
+    for ch in raw[clean..].chars() {
         if ch.is_whitespace() {
             if !prev_space {
                 out.push(' ');
@@ -2322,11 +2370,11 @@ fn normalize_search_text(raw: &str) -> String {
     }
     if out.ends_with(' ') { out.pop(); }
     // Cached prompts are already composed. Only decomposed input needs a second pass.
-    if has_jamo { compose_hangul(&out) } else { out }
+    if has_jamo { *out = compose_hangul(out); }
 }
 
 fn collapse_composed_display(raw: &str) -> String {
-    let composed = compose_hangul(raw);
+    let composed = compose_hangul_cow(raw);
     let mut out = String::with_capacity(composed.len());
     let mut prev_space = true;
     for ch in composed.chars() {
@@ -2381,9 +2429,9 @@ impl<'a> SearchQuery<'a> {
         Some(Self { phrase: normalized, compact, all_terms: (1 << terms.len()) - 1, terms })
     }
 
-    fn match_text(&self, raw: &str) -> TextMatch {
+    fn match_text(&self, raw: &str, norm: &mut String) -> TextMatch {
         if raw.is_empty() { return TextMatch::default(); }
-        let mut norm = normalize_search_text(raw);
+        normalize_search_text_into(raw, norm);
         if norm.contains(self.phrase) {
             return TextMatch { phrase: PhraseMatch::Exact, terms: self.all_terms };
         }
@@ -2404,10 +2452,10 @@ impl<'a> SearchQuery<'a> {
         TextMatch { phrase: PhraseMatch::None, terms }
     }
 
-    fn match_messages<'m>(&self, messages: &'m [String]) -> MessageMatches<'m> {
+    fn match_messages<'m>(&self, messages: &'m [String], norm: &mut String) -> MessageMatches<'m> {
         let mut result = MessageMatches::default();
         for message in messages.iter().rev() {
-            let m = self.match_text(message);
+            let m = self.match_text(message, norm);
             if m.terms == 0 { continue; }
             result.covered |= m.terms;
             result.hits = result.hits.saturating_add(1);
@@ -2422,8 +2470,9 @@ impl<'a> SearchQuery<'a> {
         &self, title: &str, project: Option<&str>, cwd: Option<&str>,
         user_prompts: &[String], assistant_chunks: &[String],
     ) -> Option<SearchHitMatch> {
-        let users = self.match_messages(user_prompts);
-        let assistants = self.match_messages(assistant_chunks);
+        let mut norm = String::new();
+        let users = self.match_messages(user_prompts, &mut norm);
+        let assistants = self.match_messages(assistant_chunks, &mut norm);
         let total_hits = users.hits.saturating_add(assistants.hits).max(1);
         let bonus = total_hits.min(10);
         let hit = |score, match_role, m: TextMatch, raw: &str| Some(SearchHitMatch {
@@ -2440,7 +2489,7 @@ impl<'a> SearchQuery<'a> {
             };
             return hit(score + bonus, "user", m, raw);
         }
-        let title_match = self.match_text(title);
+        let title_match = self.match_text(title, &mut norm);
         if title_match.terms == self.all_terms {
             let score = match title_match.phrase {
                 PhraseMatch::Exact => 85, PhraseMatch::Compact => 82, PhraseMatch::None => 78,
@@ -2456,8 +2505,8 @@ impl<'a> SearchQuery<'a> {
 
         let project = project.or_else(|| cwd.and_then(|c| Path::new(c).file_name()?.to_str())).unwrap_or("");
         let cwd = cwd.unwrap_or("");
-        let project_match = self.match_text(project);
-        let cwd_match = self.match_text(cwd);
+        let project_match = self.match_text(project, &mut norm);
+        let cwd_match = self.match_text(cwd, &mut norm);
         let covered_all = users.covered | assistants.covered | title_match.terms | project_match.terms | cwd_match.terms;
         if covered_all != self.all_terms { return None; }
         if let Some((m, raw)) = users.best { return hit(58 + bonus, "user", m, raw); }
@@ -2469,13 +2518,18 @@ impl<'a> SearchQuery<'a> {
         hit(score, "project", m, raw)
     }
 
-    fn match_session(&self, summary: SessionSummary, corpus: &SearchCorpus) -> Option<SessionSearchHit> {
-        let m = self.match_corpus(&summary.title, summary.project.as_deref(), summary.cwd.as_deref(),
-            &corpus.user_prompts, &corpus.assistant_chunks)?;
-        Some(SessionSearchHit {
+    fn match_session(&self, summary: &SessionSummary, corpus: &SearchCorpus) -> Option<SearchHitMatch> {
+        self.match_corpus(&summary.title, summary.project.as_deref(), summary.cwd.as_deref(),
+            &corpus.user_prompts, &corpus.assistant_chunks)
+    }
+}
+
+impl SessionSearchHit {
+    fn new(summary: SessionSummary, m: SearchHitMatch) -> Self {
+        Self {
             summary, score: m.score, match_role: m.match_role.into(),
             match_snippet: m.match_snippet, match_count: m.match_count,
-        })
+        }
     }
 }
 
@@ -2589,16 +2643,17 @@ impl SessionSearch<'_> {
                 continue;
             };
             let Some(visible) = self.visible_summary(&file, facts, turn) else { continue };
-            let mut hit = self.query.match_session(visible.clone(), &facts.search);
+            let mut matched = self.query.match_session(&visible, &facts.search);
             // Cache enrichment must be monotonic: opening detail/full_search must never lose a prompt
             // that was present in the sampled summary corpus.
             if loaded.is_some()
                 && let Some((sum_facts, _)) = summary
-                && let Some(sum_hit) = self.query.match_session(visible, &sum_facts.search)
-                && hit.as_ref().is_none_or(|cur| sum_hit.score > cur.score)
+                && let Some(sum_match) = self.query.match_session(&visible, &sum_facts.search)
+                && matched.as_ref().is_none_or(|cur| sum_match.score > cur.score)
             {
-                hit = Some(sum_hit);
+                matched = Some(sum_match);
             }
+            let hit = matched.map(|m| SessionSearchHit::new(visible, m));
             let strong_user_hit = hit.as_ref().is_some_and(|m| m.match_role == "user" && m.score >= 120);
             if can_scan && !strong_user_hit && (truncated || facts.search.user_evicted) {
                 user_scans.push((id, file, entry, hit));
@@ -2615,10 +2670,10 @@ impl SessionSearch<'_> {
                 && let Some((facts, turn)) = file.cached_summary(&entry, provider, &id, ParseMessages::SearchFull)
             {
                 let Some(summary) = self.visible_summary(&file, facts, turn) else { continue };
-                if let Some(deep) = self.query.match_session(summary, &facts.search)
+                if let Some(deep) = self.query.match_session(&summary, &facts.search)
                     && hit.as_ref().is_none_or(|old| deep.score > old.score)
                 {
-                    hit = Some(deep);
+                    hit = Some(SessionSearchHit::new(summary, deep));
                 }
             }
             hits.extend(hit);
@@ -2687,14 +2742,33 @@ fn is_valid_session_id(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Walks in the same order as `collect_jsonl_recursive`, but only stats the file named `id`.
+fn find_jsonl_recursive(dir: &Path, depth: usize, id: &str) -> Option<TranscriptFile> {
+    if depth == 0 { return None; }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let wanted = path.extension().is_some_and(|e| e == "jsonl") && file_stem_str(&path) == id;
+        let (is_dir, meta) = match entry.file_type() {
+            Ok(ft) if !ft.is_symlink() => {
+                if ft.is_dir() { (true, None) }
+                else if ft.is_file() && wanted { (false, entry.metadata().ok()) }
+                else { continue }
+            }
+            _ => match fs::metadata(&path) { Ok(m) => (m.is_dir(), Some(m)), Err(_) => continue },
+        };
+        if is_dir {
+            if depth > 1 && let Some(found) = find_jsonl_recursive(&path, depth - 1, id) { return Some(found); }
+        } else if wanted && let Some(version) = meta.and_then(|m| FileVersion::from_metadata(m).ok()) {
+            return Some(TranscriptFile { path, version });
+        }
+    }
+    None
+}
+
 fn find_jsonl_by_id(provider: ProviderKind, root: PathBuf, depth: usize, id: &str, accept: impl Fn(&TranscriptFile) -> bool) -> Option<TranscriptFile> {
     let file = lookup_path_hint(provider, id)
         .filter(|f| file_stem_str(&f.path) == id && accept(f))
-        .or_else(|| {
-            let mut files = Vec::new();
-            collect_jsonl_recursive(&root, depth, &mut files);
-            files.into_iter().find(|f| file_stem_str(&f.path) == id).filter(|f| accept(f))
-        })?;
+        .or_else(|| find_jsonl_recursive(&root, depth, id).filter(|f| accept(f)))?;
     remember_path_hint(provider, id, &file.path);
     Some(file)
 }
@@ -2718,7 +2792,8 @@ pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<crate::ha
             find_jsonl_by_id(provider, home.join(".claude/projects"), 2, id, |_| true)?
         }
     };
-    let (active_run, _) = TrackerSnapshot::capture().for_session(provider, id);
+    let key = tracker_key(provider, id);
+    let active_run = with_tracker(|t| t.running.get(&key).copied()).flatten().unwrap_or(false);
     Some(file.watch_stamp(active_run))
 }
 

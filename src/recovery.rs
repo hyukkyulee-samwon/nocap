@@ -246,14 +246,15 @@ async fn inspect_git_workspace(
         }
     }
 
-    let git_branch = git_cmd(cwd, ceiling_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"], false, 512)
-        .await
+    let (branch, revision) = tokio::join!(
+        git_cmd(cwd, ceiling_dir, &["symbolic-ref", "--quiet", "--short", "HEAD"], false, 512),
+        git_cmd(cwd, ceiling_dir, &["rev-parse", "--short=12", "HEAD"], false, 64),
+    );
+    let git_branch = branch
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s != "HEAD")
         .map(|s| scrub_bytes(&s, 256));
-
-    let git_revision = git_cmd(cwd, ceiling_dir, &["rev-parse", "--short=12", "HEAD"], false, 64)
-        .await
+    let git_revision = revision
         .map(|s| s.trim().to_owned())
         .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
@@ -326,7 +327,9 @@ pub async fn build_recovery_context(
         .rev()
         .find_map(|i| i.turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
 
-    let workspace = match thread.cwd.as_deref().and_then(|cwd| harness.relay_workspace(cwd)) {
+    let workspace_cwd = thread.cwd.as_deref().and_then(|cwd| harness.relay_workspace(cwd));
+    drop(snap);
+    let workspace = match workspace_cwd {
         Some(cwd) => inspect_git_workspace(&cwd, harness.workspace_home()).await,
         None => None,
     };
@@ -417,7 +420,7 @@ pub async fn recover_thread(
     let gate = thread_recovery_gate(manager_id, thread_id);
     let _serial = gate.lock().await;
 
-    let snap = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?;
+    harness.ensure_visible(thread_id)?;
     let receipt_key = (manager_id, thread_id.to_owned(), command_id.to_owned());
     {
         let now = Instant::now();
@@ -432,10 +435,11 @@ pub async fn recover_thread(
         }
     }
 
-    if snap.thread.active_turn_id.is_some() {
+    let thread = harness.get_snapshot(thread_id).ok_or_else(|| "thread_not_found".to_owned())?.thread;
+    if thread.active_turn_id.is_some() {
         return Err("turn_active".into());
     }
-    if interrupted_reason_for(&snap.thread).is_none() {
+    if interrupted_reason_for(&thread).is_none() {
         return Err("not_interrupted".into());
     }
 

@@ -196,20 +196,22 @@ internal fun SettingsRibbon(
     fun modelFor(id: String?) = if (id == null) inheritedModel ?: models.find { it.isDefault } else models.find { it.id == id }
     val model = modelFor(settings.model)
     fun claudeEfforts(option: ModelOption?) = option?.supportedEfforts ?: listOf("low", "medium", "high", "xhigh", "max")
-    val names = models.associate { it.id to it.displayName }
+    val names = remember(models) { models.associate { it.id to it.displayName } }
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
 
     val defaultLabel = stringResource(R.string.option_default)
     val defaultModel = Choice(null, defaultLabel, modelFor(null)?.displayName)
     // The Mac lists a Claude alias and its full id side by side; one row stands for both.
-    val modelChoices = when (settings) {
-        // Hardcoded aliases only stand in until the Mac advertises its live catalog.
-        is ProviderSettings.Claude -> {
-            val fallback = if (models.isEmpty()) listOf("fable", "opus", "sonnet") else emptyList<String>()
-            SettingsRules.dedupeModels(models.map { it.id } + fallback, settings.model, names)
-        }
-        else -> models.map { it.id }.distinct()
-    }.map { id -> Choice(id, SettingsRules.modelName(id, names), models.find { it.id == id }?.description) }
+    val modelChoices = remember(settings, models) {
+        when (settings) {
+            // Hardcoded aliases only stand in until the Mac advertises its live catalog.
+            is ProviderSettings.Claude -> {
+                val fallback = if (models.isEmpty()) listOf("fable", "opus", "sonnet") else emptyList<String>()
+                SettingsRules.dedupeModels(models.map { it.id } + fallback, settings.model, names)
+            }
+            else -> models.map { it.id }.distinct()
+        }.map { id -> Choice(id, SettingsRules.modelName(id, names), models.find { it.id == id }?.description) }
+    }
     val efforts = when (settings) {
         is ProviderSettings.Codex -> model?.supportedEfforts.orEmpty()
         is ProviderSettings.Claude -> claudeEfforts(model)

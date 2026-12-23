@@ -7,8 +7,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use chat_protocol::{
-    PROTOCOL_VERSION, Provider, RemoteActivateAccountReq, RemoteRefreshQuotasReq, RemoteStart5hReq,
-    RemoteToggleNotificationsReq, SubscribeTarget, WsClientMsg, WsServerMsg,
+    HarnessEvent, PROTOCOL_VERSION, Provider, RemoteActivateAccountReq, RemoteRefreshQuotasReq,
+    RemoteSessionDelta, RemoteSessionTranscript, RemoteStart5hReq, RemoteToggleNotificationsReq,
+    SubscribeTarget, ThreadSnapshot, WsClientMsg, WsServerMsg,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,31 @@ fn classify_error(error: WsError) -> DisconnectReason {
 #[derive(Debug, PartialEq)]
 enum Frame { Msg(WsServerMsg), UnreadableEvent(String), UnreadableSessionSnapshot, Skip }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HotOp { Event, Snapshot, SessionSnapshot, SessionDelta }
+
+/// High-volume and transcript-sized frames, decoded without the intermediate tree that
+/// `WsServerMsg`'s internal tag requires. Other ops fail on `op` and use the general path.
+#[derive(Deserialize)]
+struct HotFrame {
+    op: HotOp,
+    event: Option<HarnessEvent>,
+    snapshot: Option<ThreadSnapshot>,
+    transcript: Option<RemoteSessionTranscript>,
+    delta: Option<RemoteSessionDelta>,
+}
+
+fn decode_msg(data: &[u8]) -> Option<WsServerMsg> {
+    let hot = serde_json::from_slice::<HotFrame>(data).ok().and_then(|f| match f.op {
+        HotOp::Event => f.event.map(|event| WsServerMsg::Event { event }),
+        HotOp::Snapshot => f.snapshot.map(|snapshot| WsServerMsg::Snapshot { snapshot }),
+        HotOp::SessionSnapshot => f.transcript.map(|transcript| WsServerMsg::SessionSnapshot { transcript }),
+        HotOp::SessionDelta => f.delta.map(|delta| WsServerMsg::SessionDelta { delta }),
+    });
+    hot.or_else(|| serde_json::from_slice(data).ok())
+}
+
 fn unreadable(data: &[u8]) -> Result<Frame, DisconnectReason> {
     let Ok(value) = serde_json::from_slice::<Value>(data) else { return Ok(Frame::Skip) };
     match value["op"].as_str() {
@@ -240,7 +266,7 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
         Message::Close(_) => return Err(DisconnectReason::ServerClose),
         _ => return Ok(Frame::Skip),
     };
-    let Ok(msg) = serde_json::from_slice::<WsServerMsg>(data) else { return unreadable(data); };
+    let Some(msg) = decode_msg(data) else { return unreadable(data); };
     if let WsServerMsg::Hello { v, .. } = &msg && *v != PROTOCOL_VERSION {
         return Err(DisconnectReason::UpdateRequired);
     }
@@ -2219,6 +2245,34 @@ mod tests {
         assert_eq!(decode(frame(future)), Err(DisconnectReason::UpdateRequired));
         assert_eq!(decode(frame(json!({"op": "later"}))), Ok(Frame::Skip));
         assert!(matches!(decode(frame(serde_json::to_value(hello(vec![])).unwrap())), Ok(Frame::Msg(WsServerMsg::Hello { .. }))));
+    }
+
+    #[test]
+    fn direct_frame_decoding_matches_the_tagged_enum() {
+        let event = json!({"v": 1, "epoch": "a", "seq": 1, "thread_id": "t", "provider": "codex", "timestamp": "",
+            "payload": {"kind": "text_delta", "item_id": "m", "delta": "안녕 \"🚀\"\n"}});
+        let session = json!({"id": "s", "provider": "claude", "title": "Fixture", "revision": 3});
+        for value in [
+            json!({"op": "event", "event": event}),
+            json!({"op": "event", "event": event, "later": [1, null]}),
+            json!({"op": "snapshot", "snapshot": snapshot("t")}),
+            json!({"op": "session_snapshot", "transcript": session}),
+            json!({"op": "session_delta", "delta": session}),
+            json!({"op": "pong", "ts": 7}),
+        ] {
+            let text = value.to_string();
+            let expected = serde_json::from_str::<WsServerMsg>(&text).unwrap();
+            assert_eq!(decode(Some(Ok(Message::text(text)))), Ok(Frame::Msg(expected)));
+        }
+        let mut unknown = event;
+        unknown["payload"] = json!({"kind": "future_kind"});
+        for (value, frame) in [
+            (json!({"op": "event", "event": unknown}), Frame::UnreadableEvent("t".into())),
+            (json!({"op": "event"}), Frame::Skip),
+            (json!({"op": "session_delta", "delta": null}), Frame::UnreadableSessionSnapshot),
+        ] {
+            assert_eq!(decode(Some(Ok(Message::text(value.to_string())))), Ok(frame));
+        }
     }
 
     #[test]

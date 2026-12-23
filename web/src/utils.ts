@@ -2,18 +2,32 @@ import { useSyncExternalStore } from 'react';
 import type { ProviderKind, PublicAccount, QuotaWindow, Session5hMode } from './types';
 import type { Lang } from './i18n';
 
+type WindowKind = 'scoped' | 'session' | 'weekly' | 'other';
+/** Quota windows are immutable API rows, so each one is classified once. */
+const windowKinds = new WeakMap<QuotaWindow, WindowKind>();
+function windowKind(w: QuotaWindow): WindowKind {
+  let kind = windowKinds.get(w);
+  if (!kind) {
+    const id = w.id.toLowerCase();
+    kind = /spark|fable|overage_included|sonnet|opus|oauth[ _]apps|cowork/i.test(`${w.id} ${w.label}`) ? 'scoped'
+      : id === 'five_hour' || (w.window_seconds !== null && w.window_seconds <= 21600) || /5h|session/i.test(w.label) ? 'session'
+      : id === 'seven_day' || (w.window_seconds !== null && w.window_seconds >= 86400) || /weekly|7d/i.test(w.label) ? 'weekly'
+      : 'other';
+    windowKinds.set(w, kind);
+  }
+  return kind;
+}
+
 export function isScopedSecondaryWindow(w: QuotaWindow): boolean {
-  return /spark|fable|overage_included|sonnet|opus|oauth[ _]apps|cowork/i.test(`${w.id} ${w.label}`);
+  return windowKind(w) === 'scoped';
 }
 
 export function is5hSessionWindow(w: QuotaWindow): boolean {
-  return !isScopedSecondaryWindow(w) && (w.id.toLowerCase() === 'five_hour' ||
-    (w.window_seconds !== null && w.window_seconds <= 21600) || /5h|session/i.test(w.label));
+  return windowKind(w) === 'session';
 }
 
 export function isAggregateWeeklyWindow(w: QuotaWindow): boolean {
-  return !isScopedSecondaryWindow(w) && !is5hSessionWindow(w) && (w.id.toLowerCase() === 'seven_day' ||
-    (w.window_seconds !== null && w.window_seconds >= 86400) || /weekly|7d/i.test(w.label));
+  return windowKind(w) === 'weekly';
 }
 
 export function isWeeklyOnlyManualPlan(provider: ProviderKind, plan: string): boolean {
@@ -130,10 +144,11 @@ export function formatTokens(tokens: number | null | undefined): string {
   return `${tokens}`;
 }
 
+const usdFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 export function formatMoney(amount: number, currency: string | null | undefined): string {
   return currency === 'KRW' || currency === '₩'
     ? `₩${Math.round(amount).toLocaleString('ko-KR')}`
-    : `$${amount.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    : `$${usdFormat.format(amount)}`;
 }
 
 /** The one place provider accent colours live; components derive tints via `--accent`. */

@@ -684,6 +684,10 @@ impl RemoteSessionTranscript {
         if k0 < next.items.len() && !next.items.is_empty() {
             let first = &next.items[0];
             for d in 1..self.items.len() {
+                // No later offset can match more than the items that remain.
+                if self.items.len() - d <= best_keep {
+                    break;
+                }
                 if &self.items[d] != first {
                     continue;
                 }
@@ -719,8 +723,8 @@ impl RemoteSessionTranscript {
         })
     }
 
-    /// Applies `delta` onto `self`, verifying exact base revision, item count, and slice bounds.
-    pub fn apply_delta(&self, delta: &RemoteSessionDelta) -> Option<RemoteSessionTranscript> {
+    /// The slice of `self.items` that `delta` retains, or `None` when it targets another baseline.
+    fn delta_keep_range(&self, delta: &RemoteSessionDelta) -> Option<std::ops::Range<usize>> {
         if self.id != delta.id
             || self.provider != delta.provider
             || self.revision != delta.base_revision
@@ -729,11 +733,54 @@ impl RemoteSessionTranscript {
             return None;
         }
         let end = delta.drop_prefix.checked_add(delta.keep_len)?;
-        if end > self.items.len() {
-            return None;
-        }
+        (end <= self.items.len()).then_some(delta.drop_prefix..end)
+    }
+
+    /// Whether `delta` can be applied onto `self`.
+    pub fn accepts_delta(&self, delta: &RemoteSessionDelta) -> bool {
+        self.delta_keep_range(delta).is_some()
+    }
+
+    /// Applies `delta` without cloning retained items. Returns whether the transcript changed, or
+    /// `None` (leaving `self` untouched) when `delta` targets another baseline.
+    pub fn apply_delta_in_place(&mut self, delta: RemoteSessionDelta) -> Option<bool> {
+        let keep = self.delta_keep_range(&delta)?;
+        let unchanged = self.revision == delta.revision
+            && self.title == delta.title
+            && self.cwd == delta.cwd
+            && self.project == delta.project
+            && self.cli_resumable == delta.cli_resumable
+            && self.status == delta.status
+            && self.turn_completed == delta.turn_completed
+            && self.active_run == delta.active_run
+            && self.live_activity == delta.live_activity
+            && self.updated_at == delta.updated_at
+            && self.latest_plan == delta.latest_plan
+            && keep.len() + delta.items.len() == self.items.len()
+            && self.items[keep.clone()] == self.items[..keep.len()]
+            && self.items[keep.len()..] == delta.items[..];
+        self.items.truncate(keep.end);
+        self.items.drain(..keep.start);
+        self.items.extend(delta.items);
+        self.title = delta.title;
+        self.cwd = delta.cwd;
+        self.project = delta.project;
+        self.cli_resumable = delta.cli_resumable;
+        self.status = delta.status;
+        self.turn_completed = delta.turn_completed;
+        self.active_run = delta.active_run;
+        self.live_activity = delta.live_activity;
+        self.updated_at = delta.updated_at;
+        self.revision = delta.revision;
+        self.latest_plan = delta.latest_plan;
+        Some(!unchanged)
+    }
+
+    /// Applies `delta` onto `self`, verifying exact base revision, item count, and slice bounds.
+    pub fn apply_delta(&self, delta: &RemoteSessionDelta) -> Option<RemoteSessionTranscript> {
+        let keep = self.delta_keep_range(delta)?;
         let mut items = Vec::with_capacity(delta.keep_len + delta.items.len());
-        items.extend_from_slice(&self.items[delta.drop_prefix..end]);
+        items.extend_from_slice(&self.items[keep]);
         items.extend(delta.items.iter().cloned());
         Some(RemoteSessionTranscript {
             id: delta.id.clone(),
@@ -1280,6 +1327,35 @@ mod tests {
             revision: rev,
             latest_plan: Vec::new(),
             items,
+        }
+    }
+
+    #[test]
+    fn in_place_delta_matches_the_cloning_path_and_reports_changes() {
+        let items: Vec<ChatItem> = (0..4).map(|i| transcript_item(&format!("i{i}"), &format!("m{i}"))).collect();
+        let base = sample_transcript(10, "active", items.clone());
+        let mut rolled = items[2..].to_vec();
+        rolled.push(transcript_item("i4", "m4"));
+        let mut streamed = items.clone();
+        streamed[3].text.push_str(" more");
+        for (next, changed) in [
+            (sample_transcript(11, "active", rolled.clone()), true),
+            (sample_transcript(10, "active", rolled), true),
+            (sample_transcript(11, "active", streamed), true),
+            (sample_transcript(11, "recent", items[..2].to_vec()), true),
+            (sample_transcript(11, "active", items.clone()), true),
+            (sample_transcript(10, "active", items), false),
+        ] {
+            let delta = base.diff_to(&next).unwrap();
+            assert!(base.accepts_delta(&delta));
+            assert_eq!(base.apply_delta(&delta).unwrap(), next);
+            let mut stale = delta.clone();
+            stale.base_revision = 99;
+            let mut current = base.clone();
+            assert_eq!(current.apply_delta_in_place(stale), None);
+            assert_eq!(current, base);
+            assert_eq!(current.apply_delta_in_place(delta), Some(changed));
+            assert_eq!(current, next);
         }
     }
 

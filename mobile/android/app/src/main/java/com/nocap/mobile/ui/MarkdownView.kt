@@ -1,5 +1,6 @@
 package com.nocap.mobile.ui
 
+import android.util.LruCache
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -131,6 +132,11 @@ private fun inlineStyles(skin: ProviderChatSkin?): InlineStyles {
 private fun rememberInline(nodes: List<MdInline>, styles: InlineStyles): AnnotatedString =
     remember(nodes, styles) { buildAnnotatedString { appendInline(nodes, styles) } }
 
+/** Parsed messages that scrolled out of view, by text and bounded by total length, so scrolling back does not parse them again. */
+private val offscreenReaders = object : LruCache<String, Markdown.Growing>(400_000) {
+    override fun sizeOf(key: String, value: Markdown.Growing): Int = key.length
+}
+
 /**
  * Renders agent output. The whole message is one selection so text can be copied
  * across blocks. Inline code, quotes, links and code blocks take their colours
@@ -141,7 +147,10 @@ internal fun MarkdownText(
     text: String, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.bodyLarge,
     skin: ProviderChatSkin? = LocalChatSkin.current,
 ) {
-    val blocks = remember(text) { Markdown.parse(text) }
+    val reader = remember { offscreenReaders.remove(text) ?: Markdown.Growing() }
+    val blocks = remember(text) { reader.parse(text) }
+    val shown by rememberUpdatedState(text)
+    DisposableEffect(reader) { onDispose { offscreenReaders.put(shown, reader) } }
     val styles = inlineStyles(skin)
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(if (skin == null) 8.dp else 10.dp)) {
