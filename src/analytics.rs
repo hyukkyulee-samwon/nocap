@@ -92,21 +92,21 @@ pub struct UsageAnalytics {
 
 // Persistent daily history archive (history.json)
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 struct DailyProviderArchive {
     local_tokens: u64, local_api_usd: f64, sessions: usize,
     fast_tokens: u64, fast_api_usd: f64, monthly_sub_usd_snapshot: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DailyModelArchive {
     provider: ProviderKind, model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] speed_tier: Option<String>,
     tokens: u64, api_usd: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DailyProjectArchive { provider: ProviderKind, project: String, tokens: u64, api_usd: f64, sessions: usize }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,19 +168,18 @@ fn merge_daily_scan_into_history(
         for (&prov, fp) in &fresh.providers {
             let ex = entry.providers.entry(prov).or_default();
             if better(fp.local_tokens, ex.local_tokens, fp.sessions, ex.sessions, fp.local_api_usd, ex.local_api_usd) {
-                let kept_sub = ex.monthly_sub_usd_snapshot;
-                *ex = fp.clone();
-                if ex.monthly_sub_usd_snapshot.is_none() { ex.monthly_sub_usd_snapshot = kept_sub; }
-                changed = true;
+                let mut next = fp.clone();
+                if next.monthly_sub_usd_snapshot.is_none() { next.monthly_sub_usd_snapshot = ex.monthly_sub_usd_snapshot; }
+                if *ex != next { *ex = next; changed = true; }
             }
         }
         for (k, fm) in &fresh.models {
-            if entry.models.get(k).is_none_or(|ex| better(fm.tokens, ex.tokens, 0, 0, fm.api_usd, ex.api_usd)) {
+            if entry.models.get(k).is_none_or(|ex| ex != fm && better(fm.tokens, ex.tokens, 0, 0, fm.api_usd, ex.api_usd)) {
                 entry.models.insert(k.clone(), fm.clone()); changed = true;
             }
         }
         for (k, fp) in &fresh.projects {
-            if entry.projects.get(k).is_none_or(|ex| force_overwrite || is_today || fp.tokens > ex.tokens || fp.sessions > ex.sessions) {
+            if entry.projects.get(k).is_none_or(|ex| ex != fp && (force_overwrite || is_today || fp.tokens > ex.tokens || fp.sessions > ex.sessions)) {
                 entry.projects.insert(k.clone(), fp.clone()); changed = true;
             }
         }
@@ -324,6 +323,7 @@ impl FileStamp {
         #[cfg(unix)] use std::os::unix::fs::MetadataExt;
         Some(Self { modified: m.modified().ok()?, len: m.len(), #[cfg(unix)] dev: m.dev(), #[cfg(unix)] ino: m.ino() })
     }
+    fn of(path: &Path) -> Option<Self> { fs::metadata(path).ok().and_then(Self::from_metadata) }
     fn same_inode(&self, o: &Self) -> bool {
         #[cfg(unix)] { self.dev == o.dev && self.ino == o.ino }
         #[cfg(not(unix))] { let _ = o; true }
@@ -378,6 +378,10 @@ impl DailyRun {
         if let Some(t) = c.timestamp { self.earliest = Some(self.earliest.map_or(t, |p| p.min(t))); self.latest = self.latest.max(Some(t)); }
         else { self.undated = true; }
         self.tokens = self.tokens.saturating_add(c.tokens); self.usd += c.usd; self.charges.push(c);
+    }
+    fn first_in_window(&self, cutoff: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        if self.earliest >= cutoff { return self.earliest; }
+        self.charges.iter().filter_map(|c| c.timestamp).filter(|&t| Some(t) >= cutoff).min()
     }
     fn add_matching(&self, days: &mut BTreeMap<String, DailyArchive>, day: &str, provider: ProviderKind, cutoff: Option<DateTime<Utc>>) {
         if self.earliest.is_none_or(|t| Some(t) >= cutoff) && self.superseded.is_empty() {
@@ -561,7 +565,11 @@ impl ParserState {
 }
 
 struct CachedTranscript { stamp: Option<FileStamp>, offset: u64, ended_with_nl: bool, state: ParserState, rollup: Arc<CachedFileRollup> }
-struct CachedAggregate { data_gen: u64, selection_hash: u64, lookback: Option<i64>, time_key: i64, days: Arc<BTreeMap<String, DailyArchive>> }
+/// Reusable while the sliding cutoff has not passed `first_expiry`, the oldest charge still inside the window.
+struct CachedAggregate {
+    data_gen: u64, selection_hash: u64, lookback: Option<i64>, today: NaiveDate,
+    cutoff: Option<DateTime<Utc>>, first_expiry: Option<DateTime<Utc>>, days: Arc<BTreeMap<String, DailyArchive>>,
+}
 
 #[derive(Default)]
 struct TranscriptCache {
@@ -651,17 +659,23 @@ impl TranscriptCache {
             }
         }
         for entry in previous.into_values() { self.forget(entry); }
-        let (selection_hash, time_key) = (sel_hasher.finish(), if lookback.is_some() { now.timestamp() } else { now.date_naive().num_days_from_ce() as i64 });
-        if let Some(agg) = &self.last_agg && agg.data_gen == self.data_gen && agg.selection_hash == selection_hash && agg.lookback == lookback && agg.time_key == time_key {
+        let (selection_hash, today, cutoff) = (sel_hasher.finish(), now.date_naive(), lookback.map(|d| now - Duration::days(d)));
+        if let Some(agg) = &self.last_agg && agg.data_gen == self.data_gen && agg.selection_hash == selection_hash && agg.lookback == lookback
+            && agg.today == today && agg.cutoff <= cutoff && agg.first_expiry.is_none_or(|t| cutoff <= Some(t))
+        {
             return Arc::clone(&agg.days);
         }
-        let days = Arc::new(self.aggregate(&selected, now, lookback));
-        self.last_agg = Some(CachedAggregate { data_gen: self.data_gen, selection_hash, lookback, time_key, days: Arc::clone(&days) });
+        let (days, first_expiry) = self.aggregate(&selected, today, cutoff);
+        let days = Arc::new(days);
+        self.last_agg = Some(CachedAggregate { data_gen: self.data_gen, selection_hash, lookback, today, cutoff, first_expiry, days: Arc::clone(&days) });
         days
     }
 
-    fn aggregate(&self, selected: &[(ProviderKind, Arc<CachedFileRollup>)], now: DateTime<Utc>, lookback: Option<i64>) -> BTreeMap<String, DailyArchive> {
-        let (cutoff, today) = (lookback.map(|d| now - Duration::days(d)), ymd_str(now.date_naive()));
+    fn aggregate(
+        &self, selected: &[(ProviderKind, Arc<CachedFileRollup>)], today: NaiveDate, cutoff: Option<DateTime<Utc>>,
+    ) -> (BTreeMap<String, DailyArchive>, Option<DateTime<Utc>>) {
+        let today = ymd_str(today);
+        let mut first_expiry: Option<DateTime<Utc>> = None;
         let (mut days, mut revisions, mut sessions, mut anonymous) =
             (BTreeMap::<String, DailyArchive>::new(), HashMap::<&str, (&DailyRun, &Charge)>::new(), Vec::new(), Vec::new());
         for (provider, file) in selected {
@@ -669,6 +683,7 @@ impl TranscriptCache {
             let mut primary_day = None;
             for run in &file.runs {
                 if !run.undated && run.latest < cutoff { continue; }
+                if cutoff.is_some() && let Some(t) = run.first_in_window(cutoff) { first_expiry = Some(first_expiry.map_or(t, |p| p.min(t))); }
                 let day = if run.key.day.is_empty() { &today } else { &run.key.day };
                 if primary_day.is_none() || file.session_day.as_ref() == Some(day) { primary_day = Some(day); }
                 if *provider == ProviderKind::Claude && run.charges[0].message.is_none() { anonymous.push((day, run)); }
@@ -689,14 +704,19 @@ impl TranscriptCache {
                 sessions.push((*provider, day, file.session_project.as_deref()));
             }
         }
-        for (run, c) in revisions.into_values() { run.add_totals(&mut days, &run.key.day, ProviderKind::Claude, c.tokens, c.usd); }
+        let mut run_totals = HashMap::<*const DailyRun, (&DailyRun, u64, f64)>::new();
+        for (run, c) in revisions.into_values() {
+            let e = run_totals.entry(std::ptr::from_ref(run)).or_insert((run, 0, 0.0));
+            e.1 = e.1.saturating_add(c.tokens); e.2 += c.usd;
+        }
+        for (run, tokens, usd) in run_totals.into_values() { run.add_totals(&mut days, &run.key.day, ProviderKind::Claude, tokens, usd); }
         for (day, run) in anonymous { run.add_matching(&mut days, day, ProviderKind::Claude, cutoff); }
         for (provider, day, project) in sessions {
             let entry = days.entry(day.clone()).or_default();
             entry.providers.entry(provider).or_default().sessions += 1;
             if let Some(project) = project && let Some(p) = entry.projects.get_mut(&project_archive_key(provider, project)) { p.sessions += 1; }
         }
-        days
+        (days, first_expiry)
     }
 }
 
@@ -755,7 +775,9 @@ fn merge_account_history(history: &mut PersistedAnalyticsHistory, store: &Persis
     let mut changed = false;
     for (id, ledger) in &store.usage_ledger {
         for delta in ledger.daily_deltas.iter().filter(|d| is_valid_delta(d, &today_key)) {
-            if recorded_prices.is_none() && history.days.get(&delta.date).and_then(|d| d.accounts.get(id)).is_none_or(|e| e.monthly_sub_usd_snapshot.is_none()) {
+            let archived = history.days.get(&delta.date).and_then(|d| d.accounts.get(id));
+            if archived.is_some_and(|e| e.monthly_sub_usd_snapshot.is_some() && e.used_pct_delta.is_some_and(|p| delta.used_pct_delta <= p)) { continue; }
+            if recorded_prices.is_none() && archived.is_none_or(|e| e.monthly_sub_usd_snapshot.is_none()) {
                 let mut map: HashMap<String, BTreeMap<String, f64>> = HashMap::new();
                 for (day, arch) in &history.days {
                     for (aid, acc) in &arch.accounts {
@@ -803,7 +825,7 @@ fn history_needs_merge(
         }))
 }
 
-struct CachedHistory { scanned_at: Instant, history: Arc<PersistedAnalyticsHistory>, rev: u64, needs_write: bool, allow_persist: bool }
+struct CachedHistory { scanned_at: Instant, history: Arc<PersistedAnalyticsHistory>, rev: u64, needs_write: bool, allow_persist: bool, disk: Option<FileStamp> }
 
 fn ensure_fresh_history(
     store: &PersistedStore, accounts: &[AccountAnalyticsInput], provider_subs: &HashMap<ProviderKind, f64>, now: DateTime<Utc>,
@@ -818,13 +840,19 @@ fn ensure_fresh_history(
         return (Arc::clone(&c.history), c.rev);
     }
     let path = history_archive_path();
-    let (scanned_at, mut history, mut rev, scanned, backfill, retry_write, allow_persist) = match cache.take() {
-        Some(c) if c.scanned_at.elapsed().as_secs() < 45 => (c.scanned_at, c.history, c.rev, Arc::default(), false, c.needs_write, c.allow_persist),
-        Some(c) if c.needs_write => (Instant::now(), c.history, c.rev, scan_local_logs_by_day(now, Some(35)), false, true, c.allow_persist),
+    let (scanned_at, mut history, mut rev, scanned, backfill, retry_write, allow_persist, mut disk) = match cache.take() {
+        Some(c) if c.scanned_at.elapsed().as_secs() < 45 => (c.scanned_at, c.history, c.rev, Arc::default(), false, c.needs_write, c.allow_persist, c.disk),
+        Some(c) if c.needs_write => (Instant::now(), c.history, c.rev, scan_local_logs_by_day(now, Some(35)), false, true, c.allow_persist, c.disk),
+        Some(c) if c.disk.is_some() && c.disk == FileStamp::of(&path) => {
+            let backfill = c.history.days.is_empty();
+            let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
+            (Instant::now(), c.history, c.rev, scan, backfill, false, c.allow_persist, c.disk)
+        }
         other => {
+            let stamp = FileStamp::of(&path);
             let (h, backfill, allow_persist) = load_history_archive(&path);
             let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
-            (Instant::now(), Arc::new(h), other.map_or(0u64, |c| c.rev).wrapping_add(1), scan, backfill, false, allow_persist)
+            (Instant::now(), Arc::new(h), other.map_or(0u64, |c| c.rev).wrapping_add(1), scan, backfill, false, allow_persist, stamp.filter(|_| allow_persist))
         }
     };
     let h_mut = Arc::make_mut(&mut history);
@@ -835,8 +863,9 @@ fn ensure_fresh_history(
     if allow_persist && (changed || retry_write) {
         h_mut.updated_at = now;
         if let Err(e) = write_json_atomic_0600(&path, h_mut) { tracing::warn!("Failed to persist history.json: {e}"); needs_write = true; }
+        else { disk = FileStamp::of(&path); }
     }
-    *cache = Some(CachedHistory { scanned_at, history: Arc::clone(&history), rev, needs_write, allow_persist });
+    *cache = Some(CachedHistory { scanned_at, history: Arc::clone(&history), rev, needs_write, allow_persist, disk });
     (history, rev)
 }
 

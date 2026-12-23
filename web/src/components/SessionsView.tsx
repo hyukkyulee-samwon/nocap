@@ -1315,6 +1315,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const tapeItems = useMemo(() => richItems.length || !detail ? richItems : archiveItems(detail), [richItems, detail]);
   const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
+  const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_provider: provider, source_session_id: sessionId });
   const limited = sendLimited || quotaError(detail?.last_run_error) || latestQuotaError(tapeItems);
   const sessionMd = () => formatMd(preferLive ? liveTranscript.title : summary.title, summary.provider_name, messages, privacy,
@@ -1334,7 +1335,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       {!settings.api_credit_account_id && <ToolBtn label={provider === 'antigravity' ? L(ko, 'Open Antigravity app', 'Antigravity 앱 열기') : L(ko, `Open in ${summary.provider_name}`, `${summary.provider_name}에서 열기`)} disabled={launching} onClick={() => void handleOpenApp()}><ArrowUpRight size={15}/></ToolBtn>}
     </PaneHeader>
     <PunchedTapeStrip items={tapeItems} status={detailIsLive ? 'running' : detail?.last_run_error ? 'error' : 'idle'}
-      presentationMode={privacy} onSelectItem={id => workspace.selectEvent(paneKey, id)}/>
+      presentationMode={privacy} onSelectItem={selectItem}/>
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="py-6 pb-10">
       {loadingDetail && !detail && !liveTranscript ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading conversation...', '대화 불러오는 중...')}</div>
         : loadError && !detail && !liveTranscript ? <div role="alert" className="py-24 text-center text-xs text-[var(--danger-ink)]"><p>{L(ko, 'Could not load this conversation.', '대화를 불러올 수 없습니다.')}</p><button type="button" className={paneTool} onClick={() => void loadDetail(true)}>{L(ko, 'Retry', '다시 시도')}</button></div>
@@ -1454,6 +1455,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   }
   const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
+  const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_thread_id: threadId, source_provider: thread?.provider });
   const limited = sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
     /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? '');
@@ -1476,7 +1478,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       </>}
     </PaneHeader>
     <PunchedTapeStrip items={timeline.items} approvals={pendingApprovals} status={thread?.status ?? 'idle'}
-      presentationMode={privacy} onSelectItem={id => workspace.selectEvent(paneKey, id)}/>
+      presentationMode={privacy} onSelectItem={selectItem}/>
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} contentRef={content} className="space-y-5 py-6">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={thread.provider} ko={ko}/>}

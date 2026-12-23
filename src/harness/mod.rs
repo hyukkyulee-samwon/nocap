@@ -1087,7 +1087,7 @@ struct ThreadRuntime {
     ready: bool,
     closing: bool,
     state: OrderedThreadState,
-    history: VecDeque<HarnessEvent>,
+    history: VecDeque<Arc<HarnessEvent>>,
     events: broadcast::Sender<HarnessEvent>,
     remote_events: OnceLock<broadcast::Sender<HarnessEvent>>,
     ws_events: OnceLock<broadcast::Sender<WireEvent>>,
@@ -1121,7 +1121,15 @@ struct Persistence {
     path: PathBuf,
     dirty: AtomicBool,
     scheduled: AtomicBool,
-    write_lock: Mutex<()>,
+    /// Held for a whole collect + write, so it also serializes writers.
+    encoded: Mutex<HashMap<String, EncodedThread>>,
+}
+
+/// A thread's on-disk JSON, reusable until its `(epoch, seq)` moves.
+struct EncodedThread {
+    epoch: String,
+    seq: u64,
+    json: Vec<u8>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1145,11 +1153,18 @@ fn cap_bytes(s: &mut String, max: usize) {
     }
 }
 
-fn prepare_snapshot_for_disk(mut snap: ThreadSnapshot) -> ThreadSnapshot {
-    if snap.items.len() > PERSIST_MAX_ITEMS {
-        let drop_n = snap.items.len() - PERSIST_MAX_ITEMS;
-        snap.items.drain(..drop_n);
-    }
+fn snapshot_for_disk(live: &ThreadSnapshot) -> ThreadSnapshot {
+    let mut snap = ThreadSnapshot {
+        thread: live.thread.clone(),
+        items: live.items[live.items.len().saturating_sub(PERSIST_MAX_ITEMS)..].to_vec(),
+        pending_approvals: live.pending_approvals.clone(),
+        latest_diff: live.latest_diff.clone(),
+        latest_plan: live.latest_plan.clone(),
+        token_usage: live.token_usage.clone(),
+        rate_limit: live.rate_limit.clone(),
+        epoch: live.epoch.clone(),
+        seq: live.seq,
+    };
     for item in &mut snap.items {
         cap_bytes(&mut item.text, PERSIST_MAX_TEXT_BYTES);
         if let Some(d) = &mut item.diff { cap_bytes(d, PERSIST_MAX_TEXT_BYTES); }
@@ -1193,11 +1208,6 @@ fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
     let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) else { return Vec::new() };
     file.threads.into_iter().take(PERSIST_MAX_THREADS).collect()
-}
-
-fn write_persisted_threads(path: &Path, file: &PersistedThreadsFile) -> Result<()> {
-    let bytes = serde_json::to_vec(file).map_err(|e| format!("persist_encode: {e}"))?;
-    write_private_file(path, &bytes)
 }
 
 /// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
@@ -1421,7 +1431,7 @@ impl HarnessManager {
             path: path.clone(),
             dirty: AtomicBool::new(false),
             scheduled: AtomicBool::new(false),
-            write_lock: Mutex::new(()),
+            encoded: Mutex::default(),
         });
         self.inner.claude.configure_cache_path(path.with_file_name("claude-models-cache.json"));
         *lock(&self.inner.capability_cache) = None;
@@ -1478,22 +1488,40 @@ impl HarnessManager {
         }
     }
 
-    fn collect_persisted_file(&self) -> PersistedThreadsFile {
-        let mut snaps: Vec<ThreadSnapshot> = self.threads().values()
+    /// Ids to persist, newest first, plus copies of only those snapshots `encoded` does not already hold.
+    fn collect_persisted(&self, encoded: &HashMap<String, EncodedThread>) -> (Vec<String>, Vec<ThreadSnapshot>) {
+        let threads = self.threads();
+        let mut snaps: Vec<&ThreadSnapshot> = threads.values()
             .filter(|r| r.ready && !r.closing)
-            .map(|r| r.state.snapshot.clone())
+            .map(|r| &r.state.snapshot)
             .collect();
         snaps.sort_by(|a, b| b.thread.updated_at.cmp(&a.thread.updated_at));
         snaps.truncate(PERSIST_MAX_THREADS);
-        let threads = snaps.into_iter().map(prepare_snapshot_for_disk).collect();
-        PersistedThreadsFile { version: PERSIST_VERSION, threads }
+        let order = snaps.iter().map(|s| s.thread.thread_id.clone()).collect();
+        let changed = snaps.iter()
+            .filter(|s| encoded.get(&s.thread.thread_id).is_none_or(|e| e.seq != s.seq || e.epoch != s.epoch))
+            .map(|s| snapshot_for_disk(s))
+            .collect();
+        (order, changed)
     }
 
     fn persist_blocking(&self) -> Result<()> {
         let Some(p) = self.inner.persistence.get() else { return Ok(()) };
-        let _guard = lock(&p.write_lock);
-        let file = self.collect_persisted_file();
-        write_persisted_threads(&p.path, &file)
+        let mut encoded = lock(&p.encoded);
+        let (order, changed) = self.collect_persisted(&encoded);
+        for snap in changed {
+            let json = serde_json::to_vec(&snap).map_err(|e| format!("persist_encode: {e}"))?;
+            encoded.insert(snap.thread.thread_id, EncodedThread { epoch: snap.epoch, seq: snap.seq, json });
+        }
+        encoded.retain(|id, _| order.contains(id));
+        let mut bytes = format!("{{\"version\":{PERSIST_VERSION},\"threads\":[").into_bytes();
+        bytes.reserve(encoded.values().map(|e| e.json.len() + 1).sum::<usize>() + 2);
+        for (i, thread) in order.iter().filter_map(|id| encoded.get(id)).enumerate() {
+            if i > 0 { bytes.push(b','); }
+            bytes.extend_from_slice(&thread.json);
+        }
+        bytes.extend_from_slice(b"]}");
+        write_private_file(&p.path, &bytes)
     }
 
     #[allow(dead_code)]
@@ -1899,18 +1927,30 @@ impl HarnessManager {
         })
     }
 
+    #[allow(dead_code)]
     pub fn replay_since(&self, id: &str, epoch: Option<&str>, after_seq: u64) -> ReplayResult {
-        let threads = self.threads();
-        let Some(r) = threads.get(id).filter(|r| self.visible(r)) else { return ReplayResult::NotFound };
-        let earliest = r.history.front().map_or(r.state.last_seq().saturating_add(1), |e| e.seq);
-        if epoch.is_some_and(|ep| ep != r.state.snapshot.epoch)
-            || after_seq.saturating_add(1) < earliest
-            || after_seq > r.state.last_seq()
-        {
-            return ReplayResult::HistoryExpired { epoch: r.state.snapshot.epoch.clone(), earliest_seq: earliest };
-        }
+        self.replay(id, epoch, after_seq, true)
+    }
+
+    /// `collect: false` only checks that the cursor is still replayable and returns no events.
+    fn replay(&self, id: &str, epoch: Option<&str>, after_seq: u64, collect: bool) -> ReplayResult {
+        let shared: Vec<Arc<HarnessEvent>> = {
+            let threads = self.threads();
+            let Some(r) = threads.get(id).filter(|r| self.visible(r)) else { return ReplayResult::NotFound };
+            let earliest = r.history.front().map_or(r.state.last_seq().saturating_add(1), |e| e.seq);
+            if epoch.is_some_and(|ep| ep != r.state.snapshot.epoch)
+                || after_seq.saturating_add(1) < earliest
+                || after_seq > r.state.last_seq()
+            {
+                return ReplayResult::HistoryExpired { epoch: r.state.snapshot.epoch.clone(), earliest_seq: earliest };
+            }
+            if !collect { return ReplayResult::Events(Vec::new()); }
+            let start = r.history.partition_point(|e| e.seq <= after_seq);
+            r.history.range(start..).cloned().collect()
+        };
         ReplayResult::Events(
-            r.history.iter().filter(|e| e.seq > after_seq).cloned().map(|mut ev| {
+            shared.into_iter().map(|event| {
+                let mut ev = Arc::unwrap_or_clone(event);
                 if self.is_remote() { mask_event_account_label(&mut ev); }
                 ev
             }).collect(),
@@ -1978,7 +2018,7 @@ impl HarnessManager {
                 }
                 _ => {}
             }
-            let event = HarnessEvent {
+            let event = Arc::new(HarnessEvent {
                 v: PROTOCOL_VERSION,
                 epoch: r.state.snapshot.epoch.clone(),
                 seq: r.state.last_seq() + 1,
@@ -1988,67 +2028,50 @@ impl HarnessManager {
                 item_id,
                 timestamp: now(),
                 payload,
-            };
+            });
             if !r.closing {
                 self.mobile_alerts().publish_thread_event(&r.state.snapshot.thread, &mut r.alerted_turns, &event.payload);
             }
-            r.state.apply_event(event.clone());
+            r.state.apply_event(HarnessEvent::clone(&event));
             r.last_activity = Instant::now();
             let should_persist = r.ready && !r.closing;
             if r.history.len() == HISTORY { r.history.pop_front(); }
+            r.history.push_back(event.clone());
             let local_tx = (r.events.receiver_count() > 0).then(|| r.events.clone());
             let remote_tx = r.remote_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let ws_tx = r.ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let remote_ws_tx = r.remote_ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
-            let need_event = local_tx.is_some() || remote_tx.is_some() || ws_tx.is_some() || remote_ws_tx.is_some();
-            if need_event {
-                r.history.push_back(event.clone());
-                (local_tx, remote_tx, ws_tx, remote_ws_tx, r.epoch_arc.clone(), r.thread_id_arc.clone(), Some(event), should_persist)
-            } else {
-                r.history.push_back(event);
-                (None, None, None, None, r.epoch_arc.clone(), r.thread_id_arc.clone(), None, should_persist)
-            }
+            (local_tx, remote_tx, ws_tx, remote_ws_tx, r.epoch_arc.clone(), r.thread_id_arc.clone(), event, should_persist)
         };
-        if let Some(event) = event {
-            if ws_tx.is_some() || remote_ws_tx.is_some() {
-                let unshared = matches!(&event.payload, Payload::ThreadUpdated { thread } if !thread.remote_shared);
-                let needs_mask = matches!(&event.payload, Payload::ThreadUpdated { thread } if thread.api_credit_route.is_some())
-                    || matches!(&event.payload, Payload::ItemUpserted { item } if item_has_attachment_paths(item));
-                let local_frame = (ws_tx.is_some() || (remote_ws_tx.is_some() && !needs_mask))
-                    .then(|| serde_json::to_string(&WsEventFrame { op: "event", event: &event }).ok().map(Utf8Bytes::from))
-                    .flatten();
-                if let (Some(tx), Some(frame)) = (ws_tx, local_frame.as_ref()) {
-                    let _ = tx.send(WireEvent { seq: event.seq, epoch: epoch_arc.clone(), thread_id: tid_arc.clone(), unshared, frame: frame.clone() });
-                }
-                if let Some(tx) = remote_ws_tx {
-                    let frame = if needs_mask {
-                        let mut masked = event.clone();
-                        mask_event_account_label(&mut masked);
-                        serde_json::to_string(&WsEventFrame { op: "event", event: &masked }).ok().map(Utf8Bytes::from)
-                    } else {
-                        local_frame
-                    };
-                    if let Some(frame) = frame {
-                        let _ = tx.send(WireEvent { seq: event.seq, epoch: epoch_arc, thread_id: tid_arc, unshared, frame });
-                    }
-                }
+        if ws_tx.is_some() || remote_ws_tx.is_some() {
+            let unshared = matches!(&event.payload, Payload::ThreadUpdated { thread } if !thread.remote_shared);
+            let needs_mask = matches!(&event.payload, Payload::ThreadUpdated { thread } if thread.api_credit_route.is_some())
+                || matches!(&event.payload, Payload::ItemUpserted { item } if item_has_attachment_paths(item));
+            let local_frame = (ws_tx.is_some() || (remote_ws_tx.is_some() && !needs_mask))
+                .then(|| serde_json::to_string(&WsEventFrame { op: "event", event: &event }).ok().map(Utf8Bytes::from))
+                .flatten();
+            if let (Some(tx), Some(frame)) = (ws_tx, local_frame.as_ref()) {
+                let _ = tx.send(WireEvent { seq: event.seq, epoch: epoch_arc.clone(), thread_id: tid_arc.clone(), unshared, frame: frame.clone() });
             }
-            match (remote_tx, local_tx) {
-                (Some(rtx), Some(ltx)) => {
-                    let mut re = event.clone();
-                    mask_event_account_label(&mut re);
-                    let _ = rtx.send(re);
-                    let _ = ltx.send(event);
+            if let Some(tx) = remote_ws_tx {
+                let frame = if needs_mask {
+                    let mut masked = HarnessEvent::clone(&event);
+                    mask_event_account_label(&mut masked);
+                    serde_json::to_string(&WsEventFrame { op: "event", event: &masked }).ok().map(Utf8Bytes::from)
+                } else {
+                    local_frame
+                };
+                if let Some(frame) = frame {
+                    let _ = tx.send(WireEvent { seq: event.seq, epoch: epoch_arc, thread_id: tid_arc, unshared, frame });
                 }
-                (Some(rtx), None) => {
-                    let mut re = event;
-                    mask_event_account_label(&mut re);
-                    let _ = rtx.send(re);
-                }
-                (None, Some(ltx)) => { let _ = ltx.send(event); }
-                (None, None) => {}
             }
         }
+        if let Some(tx) = remote_tx {
+            let mut masked = HarnessEvent::clone(&event);
+            mask_event_account_label(&mut masked);
+            let _ = tx.send(masked);
+        }
+        if let Some(tx) = local_tx { let _ = tx.send(HarnessEvent::clone(&event)); }
         drop(_order);
         if should_persist {
             self.schedule_persist();
@@ -2117,11 +2140,12 @@ impl HarnessManager {
     where
         F: Future<Output = Result<Receipt>> + Send + 'static,
     {
+        let fingerprint = args.to_string();
         let rx = {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r)).ok_or("thread_not_found")?;
             if !r.ready { return Err("thread_initializing".into()); }
-            let (rx, tx) = r.commands.reserve(cmd, args.to_string())?;
+            let (rx, tx) = r.commands.reserve(cmd, fingerprint)?;
             if let Some(tx) = tx {
                 let (m, tid, epoch) = (self.clone(), id.to_owned(), r.state.snapshot.epoch.clone());
                 if r.job_tx().try_send(Box::pin(async move {
@@ -2674,7 +2698,9 @@ impl HarnessManager {
     }
 
     fn format_status_markdown(&self, id: &str, thread: &HarnessThreadSummary, usage_only: bool) -> String {
-        let snap = self.get_snapshot(id);
+        let (token_usage, rate_limit) = self.threads().get(id).filter(|t| self.visible(t))
+            .map(|t| (t.state.snapshot.token_usage.clone(), t.state.snapshot.rate_limit.clone()))
+            .unwrap_or_default();
         let pname = Self::provider_label(thread.provider);
         let mut lines = vec![format!("## {pname} {}", if usage_only { "Usage" } else { "Status" }), String::new()];
         if !usage_only {
@@ -2698,7 +2724,7 @@ impl HarnessManager {
             if let Some(cwd) = &thread.cwd { lines.push(format!("- **Workspace**: `{cwd}`")); }
             lines.push(format!("- **Session ID**: `{}`", thread.native_resume_id.as_deref().unwrap_or(&thread.thread_id)));
         }
-        if let Some(u) = snap.as_ref().and_then(|s| s.token_usage.as_ref()) {
+        if let Some(u) = &token_usage {
             let pct = u.model_context_window.filter(|&w| w > 0)
                 .map(|w| format!(" ({}% of {})", ((u.total_tokens * 100) / w).min(100), w)).unwrap_or_default();
             lines.push(format!("- **Tokens**: total `{}` (in `{}`, out `{}`, cached `{}`){pct}",
@@ -2707,7 +2733,7 @@ impl HarnessManager {
         } else if usage_only {
             lines.push("- No token usage recorded in this session yet.".into());
         }
-        if let Some(rl) = snap.as_ref().and_then(|s| s.rate_limit.as_ref()) {
+        if let Some(rl) = &rate_limit {
             let mut parts = Vec::new();
             if let Some(l) = &rl.window_label { parts.push(l.clone()); }
             if let Some(u) = rl.utilization { parts.push(format!("{:.0}% used", (u * 100.0).min(100.0))); }

@@ -257,32 +257,38 @@ fn filter_sensitive_diff_blocks(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
     }
-    let lines: Vec<&str> = raw.lines().collect();
+    let mut lines = raw.lines().peekable();
+    let mut prev: Option<&str> = None;
     let mut out = String::new();
     let mut skip_file = false;
-    for (idx, &line) in lines.iter().enumerate() {
+    let mut has_text = false;
+    while let Some(line) = lines.next() {
+        let next = lines.peek().copied();
         if let Some(rest) = line.strip_prefix("diff --git ") {
             skip_file = diff_git_header_is_sensitive(rest);
-        } else if line.starts_with("--- ")
-            && lines.get(idx + 1).is_some_and(|next| next.starts_with("+++ "))
+        } else if let Some(old_p) = line.strip_prefix("--- ")
+            && let Some(new_p) = next.and_then(|n| n.strip_prefix("+++ "))
         {
-            let old_p = strip_diff_prefix(&line[4..]);
-            let new_p = strip_diff_prefix(&lines[idx + 1][4..]);
-            skip_file = is_sensitive_path(old_p) || is_sensitive_path(new_p);
-        } else if line.starts_with("+++ ")
-            && (idx == 0 || !lines[idx - 1].starts_with("--- "))
-            && (idx == 0 || lines.get(idx + 1).is_some_and(|next| next.starts_with("@@ ")))
+            skip_file = is_sensitive_path(strip_diff_prefix(old_p)) || is_sensitive_path(strip_diff_prefix(new_p));
+        } else if let Some(new_p) = line.strip_prefix("+++ ")
+            && prev.is_none_or(|p| !p.starts_with("--- ") && next.is_some_and(|n| n.starts_with("@@ ")))
         {
-            skip_file = is_sensitive_path(strip_diff_prefix(&line[4..]));
+            skip_file = is_sensitive_path(strip_diff_prefix(new_p));
         }
+        prev = Some(line);
         if !skip_file {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(line);
+            has_text |= !line.trim().is_empty();
+            // The preview samples only this prefix, so the rest of a large patch is never shown.
+            if has_text && out.len() > DIFF_BYTES + REDACTION_LOOKAHEAD {
+                break;
+            }
         }
     }
-    (!out.trim().is_empty()).then_some(out)
+    has_text.then_some(out)
 }
 
 fn diff_has_file_headers(raw: &str) -> bool {
@@ -554,10 +560,10 @@ fn targets(
     source: Provider,
     requested: Option<Provider>,
 ) -> (Provider, Vec<Provider>, String) {
-    let mut candidates = match source {
-        Provider::Codex => vec![Provider::Claude, Provider::Antigravity],
-        Provider::Claude => vec![Provider::Antigravity, Provider::Codex],
-        Provider::Antigravity => vec![Provider::Codex, Provider::Claude],
+    let candidates = match source {
+        Provider::Codex => [Provider::Claude, Provider::Antigravity],
+        Provider::Claude => [Provider::Antigravity, Provider::Codex],
+        Provider::Antigravity => [Provider::Codex, Provider::Claude],
     };
     let rank = |p: Provider| {
         let query = crate::routing::RoutingQuery { provider: Some(provider_kind(p)), ..Default::default() };
@@ -575,19 +581,21 @@ fn targets(
                 .unwrap_or((2u8, usize::MAX))
         }
     };
-    candidates.sort_by_key(|&p| rank(p));
+    let mut ranked = candidates.map(|p| (rank(p), p));
+    ranked.sort_by_key(|&(key, _)| key);
+    let ((best_tier, _), best) = ranked[0];
     let selected = requested.filter(|&p| p != source);
-    let target = selected.unwrap_or(candidates[0]);
+    let target = selected.unwrap_or(best);
     let reason = if selected.is_some() {
         "Selected for this handoff."
-    } else if rank(target).0 == 0 {
+    } else if best_tier == 0 {
         "Highest-ranked ready alternative in Cook Order."
-    } else if rank(target).0 == 1 {
+    } else if best_tier == 1 {
         "Ranked alternative requires an action (e.g. Banked Reset) before launching."
     } else {
         "No ranked alternative is available. Check quota before continuing."
     };
-    (target, candidates, reason.into())
+    (target, ranked.map(|(_, p)| p).to_vec(), reason.into())
 }
 
 // Bound the input before formatting large provider messages, leaving room for
@@ -881,10 +889,7 @@ pub async fn execute_relay_handoff(
     // Re-verify live visibility if remote so unshared sources still fail closed.
     if harness.is_remote() {
         if let Some(tid) = preview.source_thread_id.as_deref() {
-            let still_shared = harness.get_snapshot(tid).is_some_and(|s| s.thread.remote_shared);
-            if !still_shared {
-                return Err("thread_not_found".into());
-            }
+            harness.ensure_visible(tid)?;
         } else if let Some(sid) = preview.source_session_id.as_deref() {
             if !harness.may_resume(preview.source_provider, sid) {
                 return Err("thread_not_found".into());

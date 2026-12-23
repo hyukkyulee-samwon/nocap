@@ -21,8 +21,8 @@ static CODEX_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn local_auth_path() -> Option<PathBuf> { Some(dirs::home_dir()?.join(".codex/auth.json")) }
 
-fn read_local_auth_json() -> Option<Value> {
-    AUTH_JSON_CACHE.get_or_load(&local_auth_path()?, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok())
+fn with_local_auth_json<R>(project: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
+    AUTH_JSON_CACHE.with(&local_auth_path()?, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok(), |v| project(v.as_ref()?))
 }
 
 fn account_id_from_tokens(tokens: &Value, claims: Option<&Value>) -> Option<String> {
@@ -34,22 +34,20 @@ fn account_id_from_tokens(tokens: &Value, claims: Option<&Value>) -> Option<Stri
 }
 
 pub fn read_active_local_account_id() -> Option<String> {
-    account_id_from_tokens(read_local_auth_json()?.get("tokens")?, None)
+    with_local_auth_json(|v| account_id_from_tokens(v.get("tokens")?, None))
 }
 
 pub fn read_local_auth_credentials() -> Option<AccountCredentials> {
-    let v = read_local_auth_json()?;
-    let tokens = v.get("tokens")?;
-    let access_token = str_at(Some(tokens), "/access_token")?.to_owned();
-    let id_token = str_at(Some(tokens), "/id_token").map(str::to_owned);
-    let claims = id_token.as_deref().and_then(decode_jwt_claims);
-    Some(AccountCredentials {
-        access_token: Some(access_token),
-        refresh_token: str_at(Some(tokens), "/refresh_token").map(str::to_owned),
-        id_token,
-        external_account_id: account_id_from_tokens(tokens, claims.as_ref()),
-        expires_at: None,
-        project_id: None,
+    with_local_auth_json(|v| {
+        let tokens = v.get("tokens")?;
+        Some(AccountCredentials {
+            access_token: Some(str_at(Some(tokens), "/access_token")?.to_owned()),
+            refresh_token: str_at(Some(tokens), "/refresh_token").map(str::to_owned),
+            id_token: str_at(Some(tokens), "/id_token").map(str::to_owned),
+            external_account_id: account_id_from_tokens(tokens, None),
+            expires_at: None,
+            project_id: None,
+        })
     })
 }
 
@@ -215,12 +213,12 @@ pub async fn consume_reset_credit_with_request_id(
 }
 
 pub fn discover_local() -> Option<AccountRecord> {
-    let v = read_local_auth_json()?;
-    let tokens = v.get("tokens")?;
-    let access_token = str_at(Some(tokens), "/access_token")?.to_owned();
-    let claims = str_at(Some(tokens), "/id_token").and_then(decode_jwt_claims);
-    let account_id = account_id_from_tokens(tokens, claims.as_ref())?;
-    let email = str_at(claims.as_ref(), "/email").map(str::to_owned);
+    let (access_token, account_id, email) = with_local_auth_json(|v| {
+        let tokens = v.get("tokens")?;
+        let access_token = str_at(Some(tokens), "/access_token")?.to_owned();
+        let claims = str_at(Some(tokens), "/id_token").and_then(decode_jwt_claims);
+        Some((access_token, account_id_from_tokens(tokens, claims.as_ref())?, str_at(claims.as_ref(), "/email").map(str::to_owned)))
+    })?;
     let label = email.clone().unwrap_or_else(|| "Codex 로컬 계정".into());
     Some(new_account(format!("codex-local-{account_id}"), ProviderKind::Codex, AccountSource::LocalAuto, label, email, Some(AccountCredentials {
         access_token: Some(access_token), refresh_token: None, id_token: None,

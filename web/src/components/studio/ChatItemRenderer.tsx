@@ -271,6 +271,7 @@ export const Transcript = memo(function Transcript({ messages, provider, ko, red
 
 export interface HistoryBoundary { firstNewTurn?: string; initialPrompt?: string; capturedAt?: string; }
 
+const trimmedPrior = new WeakMap<SessionMessage[], string[]>();
 export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], boundary?: HistoryBoundary) {
   if (!prior.length || !items.length) return { prior, items };
   const cutoff = boundary?.capturedAt ? Date.parse(boundary.capturedAt) : Infinity;
@@ -281,13 +282,15 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
       if (it.kind === 'message' && it.role === 'user' && it.text.trim() === boundary.initialPrompt && Date.parse(it.timestamp) <= cutoff) { endOfReplay = i; break; }
     }
   }
+  let priorTexts = trimmedPrior.get(prior);
+  if (!priorTexts) trimmedPrior.set(prior, priorTexts = prior.map(m => m.text.trim()));
   const matched = new Map<number, string>();
   for (let i = (endOfReplay < 0 ? items.length : endOfReplay) - 1, end = prior.length; i >= 0 && end; i--) {
     const it = items[i];
     if (it.kind !== 'message' || (endOfReplay < 0 && Date.parse(it.timestamp) > cutoff)) continue;
     const text = it.text.trim();
     if (!text && parseAttachments(it.metadata).length) continue;
-    for (let j = end - 1; j >= 0; j--) if (prior[j].role === it.role && prior[j].text.trim() === text) { matched.set(j, it.id); end = j; break; }
+    for (let j = end - 1; j >= 0; j--) if (priorTexts[j] === text && prior[j].role === it.role) { matched.set(j, it.id); end = j; break; }
   }
   let count = prior.length;
   while (matched.has(count - 1)) count--;
@@ -315,7 +318,13 @@ function claudePatch(item: ChatItem) {
   }
   return lines.length > 2 ? lines.join('\n') : '';
 }
-export const itemDiff = (item: ChatItem) => (item.kind === 'file_change' || item.kind === 'diff' ? item.diff ?? item.text : item.kind === 'tool_call' ? item.diff || claudePatch(item) : '');
+const patchCache = new WeakMap<ChatItem, string>();
+function cachedPatch(item: ChatItem) {
+  let patch = patchCache.get(item);
+  if (patch === undefined) patchCache.set(item, patch = claudePatch(item));
+  return patch;
+}
+export const itemDiff = (item: ChatItem) => (item.kind === 'file_change' || item.kind === 'diff' ? item.diff ?? item.text : item.kind === 'tool_call' ? item.diff || cachedPatch(item) : '');
 
 const toolIcons: Record<string, LucideIcon> = {};
 for (const [icon, names] of [

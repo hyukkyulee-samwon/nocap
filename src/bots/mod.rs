@@ -14,6 +14,7 @@ pub use scheduler::spawn_scheduler;
 
 use chrono::{DateTime, Utc};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
@@ -192,7 +193,7 @@ impl BotManager {
 
         let pending_by_bot = count_pending_needs_you_by_bot(&bots_file.needs_you);
         for spec in &bots_file.bots {
-            let pending_for_bot = pending_by_bot.get(&spec.id).copied().unwrap_or(0);
+            let pending_for_bot = pending_by_bot.get(spec.id.as_str()).copied().unwrap_or(0);
             let rt = bots_file.runtime.entry(spec.id.clone()).or_default();
             if rt.active_run_id.take().is_some() || rt.status == BotStatus::Running {
                 rt.status = idle_or_needs_you_status(spec.enabled, pending_for_bot);
@@ -295,7 +296,7 @@ impl BotManager {
                 .cloned()
                 .unwrap_or_default();
             rt.reset_daily_if_needed(&spec.schedule.timezone, now);
-            let pending_cnt = pending_by_bot.get(&spec.id).copied().unwrap_or(0);
+            let pending_cnt = pending_by_bot.get(spec.id.as_str()).copied().unwrap_or(0);
             bots.push(rt.to_view(spec.clone(), pending_cnt));
         }
         BotsListResponse {
@@ -366,7 +367,7 @@ impl BotManager {
 
     pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> Result<BotView, BotError> {
         let _persist_guard = self.inner.persist_lock.lock().await;
-        let (spec, rt, pending_cnt, staged) = {
+        let (idx, prev) = {
             let guard = self.inner.state.lock().await;
             let idx = guard
                 .bots_file
@@ -374,8 +375,9 @@ impl BotManager {
                 .iter()
                 .position(|b| b.id == id)
                 .ok_or(BotError::NotFound)?;
-
-            let prev = &guard.bots_file.bots[idx];
+            (idx, guard.bots_file.bots[idx].clone())
+        };
+        let (spec, rt, pending_cnt, staged) = {
             let was_enabled = prev.enabled;
             let schedule_patched = req.schedule.is_some();
 
@@ -438,6 +440,7 @@ impl BotManager {
             let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
             let tz_changed = spec.schedule.timezone != prev.schedule.timezone;
 
+            let guard = self.inner.state.lock().await;
             let pending_cnt = count_pending_for_bot(&guard.bots_file.needs_you, &spec.id);
             let mut rt = guard
                 .bots_file
@@ -1316,19 +1319,12 @@ impl BotManager {
         let _persist_guard = self.inner.persist_lock.lock().await;
         let staged = {
             let guard = self.inner.state.lock().await;
-            let Some(spec) = guard
-                .bots_file
-                .bots
-                .iter()
-                .find(|b| b.id == bot_id)
-                .cloned()
-            else {
+            let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == bot_id) else {
                 return;
             };
-            let mut staged = guard.bots_file.clone();
-            staged.schema_version = BOTS_SCHEMA_VERSION;
-            let pending_cnt = count_pending_for_bot(&staged.needs_you, bot_id);
-            let rt = staged.runtime.entry(bot_id.to_owned()).or_default();
+            let current = guard.bots_file.runtime.get(bot_id);
+            let pending_cnt = count_pending_for_bot(&guard.bots_file.needs_you, bot_id);
+            let mut rt = current.cloned().unwrap_or_default();
             rt.reset_daily_if_needed(&spec.schedule.timezone, now);
             rt.last_gate_denial = gate_decision.deny_reason;
             if rt.active_run_id.is_none() {
@@ -1340,6 +1336,12 @@ impl BotManager {
                     BotStatus::BlockedByGate
                 };
             }
+            if current.is_some_and(|cur| runtime_eq(cur, &rt)) {
+                return;
+            }
+            let mut staged = guard.bots_file.clone();
+            staged.schema_version = BOTS_SCHEMA_VERSION;
+            staged.runtime.insert(bot_id.to_owned(), rt);
             staged
         };
         if let Ok(staged) = persist_bots_atomic(&self.inner.bots_path, staged).await {
@@ -1546,6 +1548,36 @@ impl BotManager {
         out
     }
 
+    /// Plans every bot at `now` under a single state lock, cloning only bots that need work this
+    /// tick. Each entry carries its runtime (with `backoff_until` clamped), the planned action, and
+    /// whether the clamp changed `backoff_until`.
+    pub(crate) async fn plan_scheduler_tick_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<(BotSpec, BotRuntimeState, scheduler::DueAction, bool)> {
+        let guard = self.inner.state.lock().await;
+        let default_rt = BotRuntimeState::default();
+        let mut planned = Vec::new();
+        for spec in &guard.bots_file.bots {
+            let current = guard
+                .bots_file
+                .runtime
+                .get(&spec.id)
+                .unwrap_or(&default_rt);
+            let clamped_backoff = scheduler::clamp_backoff_until(current.backoff_until, now);
+            let backoff_clamped = clamped_backoff != current.backoff_until;
+            let mut rt = Cow::Borrowed(current);
+            if backoff_clamped {
+                rt.to_mut().backoff_until = clamped_backoff;
+            }
+            let action = scheduler::plan_due_action(spec, &rt, now);
+            if backoff_clamped || action != scheduler::DueAction::NotDue {
+                planned.push((spec.clone(), rt.into_owned(), action, backoff_clamped));
+            }
+        }
+        planned
+    }
+
     #[allow(dead_code)]
     pub async fn apply_scheduler_runtime(
         &self,
@@ -1691,23 +1723,24 @@ async fn finalize_bot_run(
                 .cloned();
 
             let runs_to_persist = if current_spec.is_some() {
-                let mut staged_runs = guard.runs_file.clone();
-                staged_runs.schema_version = BOTS_SCHEMA_VERSION;
-                staged_runs.runs.insert(0, record.clone());
-                enforce_run_retention(&mut staged_runs.runs);
-                guard.runs_file = staged_runs.clone();
-                Some(staged_runs)
+                let runs_file = &mut guard.runs_file;
+                runs_file.schema_version = BOTS_SCHEMA_VERSION;
+                runs_file.runs.insert(0, record.clone());
+                enforce_run_retention(&mut runs_file.runs);
+                Some(runs_file.clone())
             } else {
                 None
             };
 
             let bots_to_persist = if let Some(spec) = current_spec {
-                let mut staged_bots = guard.bots_file.clone();
-                staged_bots.schema_version = BOTS_SCHEMA_VERSION;
+                // Always commit finalized runtime state in memory before disk I/O so a transient
+                // fsync error can never wedge `rt.active_run_id` in `BotStatus::Running`.
+                let bots_file = &mut guard.bots_file;
+                bots_file.schema_version = BOTS_SCHEMA_VERSION;
 
                 if let Some(ref ny_item) = prepared_needs_you {
-                    staged_bots.needs_you.insert(0, ny_item.clone());
-                    for (wt, exp) in prune_needs_you_history(&mut staged_bots.needs_you, &resolving_ids) {
+                    bots_file.needs_you.insert(0, ny_item.clone());
+                    for (wt, exp) in prune_needs_you_history(&mut bots_file.needs_you, &resolving_ids) {
                         push_unique_worktree(&mut evicted_worktrees, Some(wt.as_str()), exp.as_deref());
                     }
                     if spec.notify_on_needs_you {
@@ -1717,8 +1750,8 @@ async fn finalize_bot_run(
                     notify_success = true;
                 }
 
-                let pending_cnt = count_pending_for_bot(&staged_bots.needs_you, &spec.id);
-                let rt = staged_bots.runtime.entry(spec.id.clone()).or_default();
+                let pending_cnt = count_pending_for_bot(&bots_file.needs_you, &spec.id);
+                let rt = bots_file.runtime.entry(spec.id.clone()).or_default();
                 rt.reset_daily_if_needed(&spec.schedule.timezone, finish_now);
                 rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, finish_now);
                 if rt.active_run_id.as_deref() == Some(run_id) {
@@ -1775,12 +1808,9 @@ async fn finalize_bot_run(
                         .flatten();
                 }
 
-                // Always commit finalized runtime state in memory before disk I/O so a transient
-                // fsync error can never wedge `rt.active_run_id` in `BotStatus::Running`.
-                guard.bots_file = staged_bots.clone();
-                inner.refresh_pending_counter(&guard.bots_file.needs_you);
+                inner.refresh_pending_counter(&bots_file.needs_you);
                 inner.bump_generation();
-                Some(staged_bots)
+                Some(bots_file.clone())
             } else {
                 None
             };
@@ -2154,10 +2184,10 @@ fn count_pending_for_bot(items: &[NeedsYouItem], bot_id: &str) -> usize {
         .count()
 }
 
-fn count_pending_needs_you_by_bot(items: &[NeedsYouItem]) -> HashMap<String, usize> {
+fn count_pending_needs_you_by_bot(items: &[NeedsYouItem]) -> HashMap<&str, usize> {
     let mut counts = HashMap::new();
     for item in items.iter().filter(|i| i.status == NeedsYouStatus::Pending) {
-        *counts.entry(item.bot_id.clone()).or_insert(0) += 1;
+        *counts.entry(item.bot_id.as_str()).or_insert(0) += 1;
     }
     counts
 }

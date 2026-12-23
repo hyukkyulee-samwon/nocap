@@ -8,8 +8,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use chat_protocol::*;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::{SerializeMap, Serializer}};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{future::{Future, pending}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::{broadcast, watch};
 
@@ -314,19 +315,52 @@ fn if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
     })
 }
 
-fn bootstrap_etag(payload: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let mut normalized = payload.clone();
-    // Probe timestamps advance every 30s even when nothing changed; exclude them so idle 60s polls hit 304.
-    if let Some(caps) = normalized.get_mut("capabilities").and_then(Value::as_array_mut) {
-        for cap in caps {
-            if let Some(obj) = cap.as_object_mut() {
-                obj.remove("observed_at");
+struct EtagPayload<'a>(&'a Value);
+struct EtagCapabilities<'a>(&'a [Value]);
+struct EtagCapability<'a>(&'a Value);
+
+impl Serialize for EtagPayload<'_> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
+        let mut map = serializer.serialize_map(Some(obj.len()))?;
+        for (key, value) in obj {
+            match value {
+                Value::Array(caps) if key.as_str() == "capabilities" => map.serialize_entry(key, &EtagCapabilities(caps))?,
+                _ => map.serialize_entry(key, value)?,
             }
         }
+        map.end()
     }
-    let stable = serde_json::to_vec(&normalized).unwrap_or_else(|_| b"{}".to_vec());
-    format!("W/\"{:x}\"", Sha256::digest(&stable))
+}
+
+impl Serialize for EtagCapabilities<'_> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        serializer.collect_seq(self.0.iter().map(EtagCapability))
+    }
+}
+
+impl Serialize for EtagCapability<'_> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
+        // Probe timestamps advance every 30s even when nothing changed; exclude them so idle 60s polls hit 304.
+        serializer.collect_map(obj.iter().filter(|(key, _)| key.as_str() != "observed_at"))
+    }
+}
+
+struct HashWriter(Sha256);
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn bootstrap_etag(payload: &Value) -> String {
+    let mut writer = HashWriter(Sha256::new());
+    let _ = serde_json::to_writer(&mut writer, &EtagPayload(payload));
+    format!("W/\"{:x}\"", writer.0.finalize())
 }
 
 async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -> Response {
@@ -349,9 +383,9 @@ async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -
         "device": { "device_id": device.device_id, "allow_write": device.allow_write, "allow_approvals": device.allow_approvals },
     });
     let etag = bootstrap_etag(&payload);
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    let body = || serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
     let Ok(etag_val) = HeaderValue::from_str(&etag) else {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body()).into_response();
     };
     if if_none_match(&headers, &etag) {
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag_val)]).into_response();
@@ -359,7 +393,7 @@ async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::ETAG, etag_val)],
-        body,
+        body(),
     ).into_response()
 }
 
@@ -661,7 +695,7 @@ async fn upload_attachment(State(s): S, Extension(d): Device, headers: HeaderMap
             .or_else(|| headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()))
             .unwrap_or("")
             .to_owned();
-        s.bridge.upload_attachment_raw(d, RawAttachmentUpload { name, mime, bytes: body.to_vec() }).await
+        s.bridge.upload_attachment_raw(d, RawAttachmentUpload { name, mime, bytes: Vec::from(body) }).await
     };
     match res {
         Ok(f) => {

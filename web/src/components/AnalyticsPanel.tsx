@@ -77,7 +77,7 @@ function MetricBarRow({ provider, title, badge, amount, pct, detail, monoTitle }
   );
 }
 
-function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boolean; privacy: boolean }) {
+const AccountRow = memo(function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boolean; privacy: boolean }) {
   const { util, barPct, label, tone } = efficiency(acc, ko);
   const dot = providerMeta(acc.provider).dotColor;
   const tierChip = acc.tier_label.includes('$') ? acc.tier_label : `${acc.tier_label} · ${usd(acc.monthly_subscription_usd)}`;
@@ -116,9 +116,9 @@ function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boole
       )}
     </article>
   );
-}
+});
 
-function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
+const ServiceRow = memo(function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
   const { util, barPct, label, tone } = efficiency(row, ko);
   const dot = providerMeta(row.provider).dotColor;
   const localTokens = row.local_tokens ?? Math.max(0, row.tokens - row.remote_tokens);
@@ -144,7 +144,7 @@ function ServiceRow({ row, ko }: { row: ProviderSpendRow; ko: boolean }) {
       <p className="mt-1 text-[11px] text-[var(--ink-muted)]">{apiRef(row.api_usd, row.roi_multiplier, ko)}</p>
     </article>
   );
-}
+});
 
 export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, onOpenRecap, onOpenVault, onToast, lang, privacy }: Props) {
   const t = tr(lang);

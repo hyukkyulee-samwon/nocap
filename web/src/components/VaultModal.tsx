@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -22,6 +22,7 @@ import type {
   VaultSearchResponse,
   VaultSessionRecord,
   VaultStatusResponse,
+  VaultTurn,
 } from '../types';
 
 interface Props {
@@ -62,6 +63,54 @@ function formatShortTime(iso: string | null | undefined, ko: boolean): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+
+const SessionTurns = memo(function SessionTurns({ turns, provider, ko }: { turns: VaultTurn[]; provider: string; ko: boolean }) {
+  return (
+    <div className="space-y-2.5">
+      {turns.map((turn, idx) => {
+        const isUser = turn.role === 'user';
+        return (
+          <div
+            key={`${turn.ts}-${idx}`}
+            className="rounded-[7px] border px-3.5 py-3 text-xs leading-relaxed"
+            style={{
+              backgroundColor: isUser ? 'var(--surface-subtle)' : 'var(--surface)',
+              borderColor: 'var(--border)',
+            }}
+          >
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="rounded px-1.5 py-0.5 font-bold"
+                  style={
+                    isUser
+                      ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }
+                      : { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
+                  }
+                >
+                  {isUser ? (ko ? '나' : 'You') : turn.model || providerLabel(provider)}
+                </span>
+                {turn.tools && turn.tools.length > 0 && (
+                  <span style={{ color: 'var(--ink-muted)' }}>
+                    {ko ? '도구: ' : 'Tools: '}
+                    {turn.tools.slice(0, 6).join(', ')}
+                    {turn.tools.length > 6 ? ` +${turn.tools.length - 6}` : ''}
+                  </span>
+                )}
+              </div>
+              <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
+                {formatShortTime(turn.ts, ko)}
+              </span>
+            </div>
+            <pre className="whitespace-pre-wrap break-words font-sans text-[12px] leading-relaxed">
+              {turn.text}
+            </pre>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   const ko = lang === 'ko';
@@ -376,49 +425,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                 </div>
               </div>
 
-              <div className="space-y-2.5">
-                {selectedSession.turns.map((turn, idx) => {
-                  const isUser = turn.role === 'user';
-                  return (
-                    <div
-                      key={`${turn.ts}-${idx}`}
-                      className="rounded-[7px] border px-3.5 py-3 text-xs leading-relaxed"
-                      style={{
-                        backgroundColor: isUser ? 'var(--surface-subtle)' : 'var(--surface)',
-                        borderColor: 'var(--border)',
-                      }}
-                    >
-                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className="rounded px-1.5 py-0.5 font-bold"
-                            style={
-                              isUser
-                                ? { backgroundColor: 'var(--btn-primary-bg)', color: 'var(--btn-primary-ink)' }
-                                : { backgroundColor: 'var(--ok-bg)', color: 'var(--ok-ink)' }
-                            }
-                          >
-                            {isUser ? (ko ? '나' : 'You') : turn.model || providerLabel(selectedSession.provider)}
-                          </span>
-                          {turn.tools && turn.tools.length > 0 && (
-                            <span style={{ color: 'var(--ink-muted)' }}>
-                              {ko ? '도구: ' : 'Tools: '}
-                              {turn.tools.slice(0, 6).join(', ')}
-                              {turn.tools.length > 6 ? ` +${turn.tools.length - 6}` : ''}
-                            </span>
-                          )}
-                        </div>
-                        <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}>
-                          {formatShortTime(turn.ts, ko)}
-                        </span>
-                      </div>
-                      <pre className="whitespace-pre-wrap break-words font-sans text-[12px] leading-relaxed">
-                        {turn.text}
-                      </pre>
-                    </div>
-                  );
-                })}
-              </div>
+              <SessionTurns turns={selectedSession.turns} provider={selectedSession.provider} ko={ko} />
             </div>
           ) : status ? (
             <>

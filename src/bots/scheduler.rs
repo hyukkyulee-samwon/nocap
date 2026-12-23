@@ -358,9 +358,14 @@ pub fn next_cron_after(
             continue;
         }
 
-        // 2. Day check (DOM & DOW): jump to 00:00 of next day if today does not match.
+        // 2. Day check (DOM & DOW): jump to 00:00 of the next matching day this month, or the 1st
+        // of next month, so timezone offsets are resolved once per jump rather than per day.
         if !cron.day_matches(local_dt.date()) {
-            let next_local = local_dt.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
+            let mut next_date = local_dt.date().succ_opt()?;
+            while next_date.month() == month && !cron.day_matches(next_date) {
+                next_date = next_date.succ_opt()?;
+            }
+            let next_local = next_date.and_hms_opt(0, 0, 0)?;
             current_utc = advance_utc_monotonic(current_utc, offset, next_local, tz)?;
             continue;
         }
@@ -724,13 +729,8 @@ pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
     let in_wake_grace = mgr.note_scheduler_tick(now);
     let _ = mgr.expire_needs_you(now).await;
 
-    let snapshot = mgr.snapshot_for_scheduler_at(now).await;
-    for (bot, mut rt) in snapshot {
-        let clamped_backoff = clamp_backoff_until(rt.backoff_until, now);
-        let backoff_clamped = clamped_backoff != rt.backoff_until;
-        rt.backoff_until = clamped_backoff;
-
-        match plan_due_action(&bot, &rt, now) {
+    for (bot, mut rt, action, backoff_clamped) in mgr.plan_scheduler_tick_at(now).await {
+        match action {
             DueAction::NotDue => {
                 if backoff_clamped
                     && let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await

@@ -176,10 +176,11 @@ impl NotificationHistoryInner {
 
 pub struct NotificationHistoryStore {
     path: Option<PathBuf>,
-    inner: StdMutex<NotificationHistoryInner>,
+    inner: Arc<StdMutex<NotificationHistoryInner>>,
     revision: AtomicU64,
     load_failed: Arc<AtomicBool>,
     persist_gate: Arc<StdMutex<u64>>,
+    record_queued: Arc<AtomicBool>,
 }
 
 impl NotificationHistoryStore {
@@ -236,10 +237,11 @@ impl NotificationHistoryStore {
         }
         Self {
             path: Some(path),
-            inner: StdMutex::new(NotificationHistoryInner { items, write_seq: 0 }),
+            inner: Arc::new(StdMutex::new(NotificationHistoryInner { items, write_seq: 0 })),
             revision: AtomicU64::new(0),
             load_failed: Arc::new(AtomicBool::new(load_failed)),
             persist_gate: Arc::new(StdMutex::new(0)),
+            record_queued: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -247,10 +249,11 @@ impl NotificationHistoryStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            inner: StdMutex::new(NotificationHistoryInner::default()),
+            inner: Arc::new(StdMutex::new(NotificationHistoryInner::default())),
             revision: AtomicU64::new(0),
             load_failed: Arc::new(AtomicBool::new(false)),
             persist_gate: Arc::new(StdMutex::new(0)),
+            record_queued: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -259,19 +262,36 @@ impl NotificationHistoryStore {
     }
 
     pub fn record(&self, item: NotificationHistoryItem) {
-        let snapshot = {
+        {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.items.push_front(item);
             guard.items.truncate(NOTIFICATION_HISTORY_LIMIT);
             self.revision.fetch_add(1, Ordering::Release);
-            guard.next_snapshot(self.path.is_some())
-        };
-        let (Some(path), Some((seq, items))) = (self.path.clone(), snapshot) else {
+            if self.path.is_some() {
+                guard.write_seq = guard.write_seq.saturating_add(1);
+            }
+        }
+        let Some(path) = self.path.clone() else {
             return;
         };
+        // A queued job snapshots the latest state when it runs, so bursts share one write.
+        if self.record_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let queued = Arc::clone(&self.record_queued);
         let gate = Arc::clone(&self.persist_gate);
         let load_failed = Arc::clone(&self.load_failed);
         let write_job = move || {
+            queued.swap(false, Ordering::AcqRel);
+            let persisted = *gate.lock().unwrap_or_else(|e| e.into_inner());
+            let (seq, items) = {
+                let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.write_seq <= persisted {
+                    return;
+                }
+                (guard.write_seq, guard.items.iter().cloned().collect())
+            };
             if let Err(e) = persist_history_snapshot(&path, seq, &gate, &load_failed, items) {
                 tracing::warn!("Failed to persist notification_history.json: {e}");
             }
@@ -522,7 +542,7 @@ fn persist_history_snapshot(
     items: Vec<NotificationHistoryItem>,
 ) -> Result<(), String> {
     let mut latest = gate.lock().unwrap_or_else(|e| e.into_inner());
-    if seq < *latest {
+    if seq <= *latest {
         return Ok(());
     }
     if load_failed.load(Ordering::Acquire) {

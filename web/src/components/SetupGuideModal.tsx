@@ -268,6 +268,7 @@ export default function SetupGuideModal({
   useEffect(() => { if (waitingForRestart) restartMetaRef.current = { attempts: 0, sawDisconnect: false }; }, [waitingForRestart]);
 
   usePoll(Boolean(open && telegram?.pairing), 2000, async (cancelled) => {
+    if (document.hidden) return;
     try {
       const next = await api.getTelegramStatus();
       if (cancelled()) return;

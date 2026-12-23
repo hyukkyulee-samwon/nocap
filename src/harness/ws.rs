@@ -49,6 +49,8 @@ const WATCH_MISS_TOLERANCE: u32 = 3;
 const MAX_SUBSCRIPTIONS: usize = 64;
 const MAX_THREAD_ID: usize = 128;
 const MAX_COMMANDS: usize = 32;
+const MAX_UNFLUSHED_FRAMES: usize = 64;
+const MAX_UNFLUSHED_BYTES: usize = 32 * 1024;
 const CLOSE_AUTH_REVOKED: u16 = 4401;
 
 struct LastHeard {
@@ -343,12 +345,19 @@ pub async fn serve_ws_with_heartbeat(
     let write = async {
         let mut ping = tokio::time::interval_at(Instant::now() + heartbeat.check_interval, heartbeat.check_interval);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut unflushed = 0usize;
+        let mut unflushed_bytes = 0usize;
         loop {
-            let outgoing = tokio::select! {
+            if unflushed > 0 && (unflushed >= MAX_UNFLUSHED_FRAMES || unflushed_bytes >= MAX_UNFLUSHED_BYTES || (control_rx.is_empty() && rx.is_empty())) {
+                if !matches!(timeout(RPC_TIMEOUT, sink.flush()).await, Ok(Ok(()))) { break; }
+                unflushed = 0;
+                unflushed_bytes = 0;
+            }
+            let (is_ctrl, outgoing) = tokio::select! {
                 biased;
-                _ = ping.tick() => None,
-                Some(ctrl) = control_rx.recv() => Some(Outgoing::Msg(ctrl)),
-                Some(ev) = rx.recv() => Some(ev),
+                _ = ping.tick() => (true, None),
+                Some(ctrl) = control_rx.recv() => (true, Some(Outgoing::Msg(ctrl))),
+                Some(ev) = rx.recv() => (false, Some(ev)),
             };
             let frame = match outgoing {
                 None => {
@@ -392,7 +401,19 @@ pub async fn serve_ws_with_heartbeat(
                     Message::Text(data.into())
                 }
             };
-            if !matches!(timeout(RPC_TIMEOUT, sink.send(frame)).await, Ok(Ok(()))) { break; }
+            let frame_len = match &frame {
+                Message::Text(t) => t.len(),
+                Message::Binary(b) => b.len(),
+                _ => 0,
+            };
+            if !matches!(timeout(RPC_TIMEOUT, sink.feed(frame)).await, Ok(Ok(()))) { break; }
+            unflushed += 1;
+            unflushed_bytes += frame_len;
+            if is_ctrl {
+                if !matches!(timeout(RPC_TIMEOUT, sink.flush()).await, Ok(Ok(()))) { break; }
+                unflushed = 0;
+                unflushed_bytes = 0;
+            }
         }
     };
 
@@ -425,9 +446,10 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
     let mut cursor = target.after_seq;
     let mut epoch = target.epoch;
     'sub: loop {
-        match m.replay_since(&id, epoch.as_deref(), cursor) {
+        let resuming = epoch.is_some() || cursor > 0;
+        match m.replay(&id, epoch.as_deref(), cursor, resuming) {
             ReplayResult::NotFound => break,
-            ReplayResult::Events(events) if epoch.is_some() || cursor > 0 => {
+            ReplayResult::Events(events) if resuming => {
                 for event in events {
                     epoch = Some(event.epoch.clone());
                     cursor = event.seq;
@@ -451,7 +473,7 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
                 Ok(ref ev) if m.is_remote() && (m.ensure_visible(&id).is_err() || ev.unshared) => break 'sub,
                 Ok(ev) if ev.seq <= cursor => continue,
                 Ok(ev) if ev.seq == cursor + 1 => {
-                    epoch = Some(ev.epoch.to_string());
+                    if epoch.as_deref() != Some(&*ev.epoch) { epoch = Some(ev.epoch.to_string()); }
                     cursor = ev.seq;
                     if tx.send(Outgoing::Wire { thread_id: ev.thread_id, frame: ev.frame }).await.is_err() { return; }
                 }

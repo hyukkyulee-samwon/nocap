@@ -77,12 +77,71 @@ internal object Markdown {
 
     fun inline(text: String): List<MdInline> = Inline(text).parse(0, text.length, 0)
 
+    /**
+     * Reads a text that grows, as a streaming reply does, without reading its settled start again.
+     * The result always equals [Markdown.parse]; blocks that more text can no longer change keep
+     * their instance from one call to the next.
+     */
+    class Growing {
+        private var source = ""
+        private var result: List<MdBlock> = emptyList()
+        // The blocks before [settledEnd], a character offset into [source] where another block starts.
+        private var settled: List<MdBlock> = emptyList()
+        private var settledEnd = 0
+
+        fun parse(text: String): List<MdBlock> {
+            if (text == source) return result
+            if ('\r' in text) {
+                settled = emptyList()
+                settledEnd = 0
+                result = Markdown.parse(text)
+            } else {
+                if (!text.regionMatches(0, source, 0, settledEnd)) {
+                    settled = emptyList()
+                    settledEnd = 0
+                }
+                val lines = text.substring(settledEnd).split('\n')
+                val starts = ArrayList<Int>()
+                val tail = blocks(lines, 0, starts)
+                result = settled + tail
+                // Only the last line can still change, and a block looks at most one line past the start
+                // of the block after it (a table's delimiter row).
+                val open = starts.indexOfLast { it + 2 < lines.size }
+                if (open > 0) {
+                    settled = settled + tail.subList(0, open)
+                    for (index in 0 until starts[open]) settledEnd += lines[index].length + 1
+                }
+            }
+            source = text
+            return result
+        }
+    }
+
     // ---- blocks ---------------------------------------------------------
+
+    // The first character that is not indentation. Each pattern below needs a particular one, which
+    // rules out nearly every line of prose without running a regex.
+    private fun firstMark(line: String): Char = line.firstOrNull { it != ' ' && it != '\t' } ?: ' '
+
+    private fun headingOf(line: String): MatchResult? = if (firstMark(line) == '#') heading.matchEntire(line) else null
+
+    private fun isRule(line: String): Boolean = when (firstMark(line)) {
+        '*', '-', '_' -> rule.matches(line)
+        else -> false
+    }
+
+    private fun listItemOf(line: String): MatchResult? {
+        val mark = firstMark(line)
+        // Android's \d also matches digits outside the BMP, which begin with a surrogate.
+        return if (mark == '-' || mark == '*' || mark == '+' || mark.isDigit() || mark.isSurrogate()) listItem.matchEntire(line) else null
+    }
 
     private fun indentOf(prefix: String) = prefix.fold(0) { width, c -> width + if (c == '\t') 4 else 1 }
 
-    private fun openingFence(line: String): MatchResult? =
-        fence.matchEntire(line)?.takeUnless { it.groupValues[2][0] == '`' && '`' in it.groupValues[3] }
+    private fun openingFence(line: String): MatchResult? = when (firstMark(line)) {
+        '`', '~' -> fence.matchEntire(line)?.takeUnless { it.groupValues[2][0] == '`' && '`' in it.groupValues[3] }
+        else -> null
+    }
 
     private fun isQuote(line: String) = line.trimStart().startsWith(">")
 
@@ -114,8 +173,8 @@ internal object Markdown {
     /** True when [lines] at [i] begins something other than paragraph text. */
     private fun startsBlock(lines: List<String>, i: Int, interrupting: Boolean): Boolean {
         val line = lines[i]
-        if (heading.matches(line) || rule.matches(line) || openingFence(line) != null || isQuote(line)) return true
-        val item = listItem.matchEntire(line)
+        if (headingOf(line) != null || isRule(line) || openingFence(line) != null || isQuote(line)) return true
+        val item = listItemOf(line)
         if (item != null) {
             // Mid-paragraph, "2024. was a good year" is prose; only "1." opens a list.
             val number = item.groupValues[3]
@@ -124,12 +183,14 @@ internal object Markdown {
         return startsTable(lines, i)
     }
 
-    private fun blocks(lines: List<String>, nesting: Int): List<MdBlock> {
+    /** [starts], when given, receives the index of the line each block begins on. */
+    private fun blocks(lines: List<String>, nesting: Int, starts: MutableList<Int>? = null): List<MdBlock> {
         val out = mutableListOf<MdBlock>()
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
             if (line.isBlank()) { i++; continue }
+            starts?.add(i)
 
             val opening = openingFence(line)
             if (opening != null) {
@@ -152,14 +213,14 @@ internal object Markdown {
                 continue
             }
 
-            val title = heading.matchEntire(line)
+            val title = headingOf(line)
             if (title != null) {
                 out += MdBlock.Heading(title.groupValues[1].length, inline(title.groupValues[2].trim()))
                 i++
                 continue
             }
 
-            if (rule.matches(line)) {
+            if (isRule(line)) {
                 out += MdBlock.Rule
                 i++
                 continue
@@ -196,12 +257,12 @@ internal object Markdown {
                 continue
             }
 
-            if (listItem.matches(line)) {
+            if (listItemOf(line) != null) {
                 val items = mutableListOf<Pending>()
                 val indents = ArrayDeque<Int>()
                 while (i < lines.size) {
                     val current = lines[i]
-                    val match = listItem.matchEntire(current)?.takeUnless { rule.matches(current) }
+                    val match = listItemOf(current)?.takeUnless { isRule(current) }
                     if (match != null) {
                         val indent = indentOf(match.groupValues[1])
                         while (indents.isNotEmpty() && indent < indents.last()) indents.removeLast()
@@ -218,7 +279,7 @@ internal object Markdown {
                         // A blank line keeps the list going only when another item follows.
                         var next = i
                         while (next < lines.size && lines[next].isBlank()) next++
-                        if (next < lines.size && listItem.matches(lines[next]) && !rule.matches(lines[next])) i = next
+                        if (next < lines.size && listItemOf(lines[next]) != null && !isRule(lines[next])) i = next
                         else break
                     } else if (!startsBlock(lines, i, interrupting = true)) {
                         // Wrapped or lazily continued text belongs to the item above.
@@ -419,15 +480,17 @@ internal object Markdown {
                         }
                     }
                     c == '<' -> {
-                        val tag = lineBreakTag.find(s.substring(i, minOf(end, i + 8)))
-                        val close = s.indexOf('>', i + 1).takeIf { it in (i + 1) until end } ?: -1
+                        val tag = if (s.startsWith("<br", i, ignoreCase = true)) lineBreakTag.find(s.substring(i, minOf(end, i + 8))) else null
+                        // Without a scheme there is no autolink, so a stray "<" does not scan the rest of the text for a ">".
+                        val close = if (URL_SCHEMES.any { s.startsWith(it, i + 1, ignoreCase = true) })
+                            s.indexOf('>', i + 1).takeIf { it in (i + 1) until end } ?: -1 else -1
                         val address = if (close > 0) s.substring(i + 1, close) else ""
                         when {
                             tag != null -> {
                                 plain.append('\n')
                                 i += tag.value.length
                             }
-                            address.none { it.isWhitespace() } && URL_SCHEMES.any { address.startsWith(it, ignoreCase = true) } -> {
+                            address.isNotEmpty() && address.none { it.isWhitespace() } -> {
                                 flush()
                                 out += MdInline.Link(listOf(MdInline.Text(address)), address)
                                 i = close + 1

@@ -360,7 +360,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun recordSessionTape(transcript: RemoteSessionTranscript) {
         val key = "${transcript.provider.wireName}:${transcript.id}"
-        sessionTapes[key] = TapeRules.steps(transcript.items)
+        val steps = TapeRules.steps(transcript.items)
+        if (sessionTapes[key] != steps) sessionTapes[key] = steps
         lastSyncedAt = System.currentTimeMillis()
     }
 
@@ -530,7 +531,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         }
                     }
                     next.activeSnapshot?.takeIf { it != prior.activeSnapshot }?.let {
-                        tapes[it.thread.threadId] = TapeRules.steps(it.items, it.thread.activeTurnId)
+                        val steps = TapeRules.steps(it.items, it.thread.activeTurnId)
+                        if (tapes[it.thread.threadId] != steps) tapes[it.thread.threadId] = steps
                         if (!it.thread.isInterrupted) {
                             recoveryJobs.remove(it.thread.threadId)?.cancel()
                             recoveryStates.remove(it.thread.threadId)

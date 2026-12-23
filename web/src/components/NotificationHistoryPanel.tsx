@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -62,10 +62,25 @@ function maskNotificationText(text: string, privacy: boolean, accountLabels: str
     .replace(/\/(?:Users|home)\/[^\s"')]+/g, '~/•••');
 }
 
+const clockFormat = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', hour12: false });
+
 function formatClock(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  return clockFormat.format(d);
+}
+
+/** Keeps previous object identities for unchanged polled rows so memoized rows skip rendering. */
+function reuseUnchangedItems(prev: NotificationHistoryItem[], next: NotificationHistoryItem[]): NotificationHistoryItem[] {
+  const prevById = new Map(prev.map((item) => [item.id, item] as const));
+  let changed = prev.length !== next.length;
+  const merged = next.map((item, i) => {
+    const old = prevById.get(item.id);
+    const kept = old !== undefined && JSON.stringify(old) === JSON.stringify(item) ? old : item;
+    if (kept !== prev[i]) changed = true;
+    return kept;
+  });
+  return changed ? merged : prev;
 }
 
 function dayGroupKey(iso: string): string {
@@ -102,6 +117,194 @@ function actionHint(item: NotificationHistoryItem, ko: boolean): string | null {
   if (item.action === 'open_update') return ko ? '업데이트 확인' : 'Check update';
   return null;
 }
+
+interface NotificationRowProps {
+  item: NotificationHistoryItem;
+  title: string;
+  body: string;
+  relativeTime: string;
+  ko: boolean;
+  selectMode: boolean;
+  isSelected: boolean;
+  isDeleting: boolean;
+  onToggleSelect: (id: string) => void;
+  onMarkRead: (item: NotificationHistoryItem) => Promise<void>;
+  onAction: (item: NotificationHistoryItem) => void;
+  onDelete: (item: NotificationHistoryItem) => void;
+}
+
+const NotificationRow = memo(function NotificationRow({
+  item, title, body, relativeTime, ko, selectMode, isSelected, isDeleting,
+  onToggleSelect, onMarkRead, onAction, onDelete,
+}: NotificationRowProps) {
+  const t = tr(ko);
+  const hint = actionHint(item, ko);
+  const CatIcon =
+    item.category === 'session'
+      ? Terminal
+      : item.category === 'system'
+        ? ShieldAlert
+        : Flame;
+  const catColor =
+    item.category === 'session'
+      ? 'var(--info-ink, var(--provider-antigravity, #2563eb))'
+      : item.category === 'system'
+        ? 'var(--warn-ink)'
+        : 'var(--ok-ink)';
+  const activate = () => {
+    if (selectMode) {
+      onToggleSelect(item.id);
+      return;
+    }
+    void onMarkRead(item);
+    if (hint) onAction(item);
+  };
+
+  return (
+    <div
+      className="group relative flex items-start gap-2.5 rounded-[7px] border p-2.5 transition-colors"
+      style={{
+        backgroundColor: isSelected
+          ? 'var(--surface-hover)'
+          : item.read
+            ? 'var(--surface)'
+            : 'var(--surface-subtle)',
+        borderColor: isSelected
+          ? 'var(--ink)'
+          : item.read
+            ? 'var(--border)'
+            : 'var(--border-strong)',
+        opacity: isDeleting ? 0.45 : 1,
+      }}
+    >
+      {selectMode ? (
+        <button
+          type="button"
+          onClick={() => onToggleSelect(item.id)}
+          aria-label={isSelected ? t('선택 해제', 'Unselect') : t('선택', 'Select')}
+          className="mt-0.5 shrink-0 cursor-pointer"
+          style={{ color: isSelected ? 'var(--ink)' : 'var(--ink-muted)' }}
+        >
+          {isSelected ? (
+            <CheckSquare className="h-4 w-4" />
+          ) : (
+            <Square className="h-4 w-4" />
+          )}
+        </button>
+      ) : (
+        <div className="relative mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px]"
+          style={{
+            backgroundColor: 'var(--surface)',
+            border: '1px solid var(--border)',
+            color: catColor,
+          }}
+        >
+          <CatIcon className="h-3.5 w-3.5" />
+          {!item.read && (
+            <span
+              role="status"
+              aria-label={t('읽지 않음', 'Unread')}
+              className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface)]"
+              style={{ backgroundColor: 'var(--signal)' }}
+            />
+          )}
+        </div>
+      )}
+
+      <div
+        role="button"
+        tabIndex={0}
+        className="min-w-0 flex-1 cursor-pointer rounded-md focus-visible:outline-2"
+        onClick={activate}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          activate();
+        }}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <p
+            className="text-[12px] leading-snug break-words"
+            style={{
+              fontWeight: item.read ? 600 : 700,
+              color: 'var(--ink)',
+            }}
+          >
+            {title}
+          </p>
+        </div>
+
+        {body && (
+          <p
+            className="mt-1 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed"
+            style={{ color: 'var(--ink-secondary)' }}
+          >
+            {body}
+          </p>
+        )}
+
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]" style={{ color: 'var(--ink-muted)' }}>
+          <span className="font-mono-num">
+            {formatClock(item.created_at)}
+          </span>
+          <span>·</span>
+          <span>{relativeTime}</span>
+
+          {!selectMode && !item.read && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void onMarkRead(item);
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium transition hover:opacity-80 cursor-pointer"
+              style={{ color: 'var(--ok-ink)' }}
+            >
+              <Check className="h-2.5 w-2.5" />
+              <span>{t('읽음', 'Read')}</span>
+            </button>
+          )}
+
+          {!selectMode && hint && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void onMarkRead(item);
+                onAction(item);
+              }}
+              className="te-key ml-auto inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 font-semibold cursor-pointer"
+            >
+              <span>{hint}</span>
+              <ArrowUpRight className="h-2.5 w-2.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!selectMode && (
+        <button
+          type="button"
+          disabled={isDeleting}
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete(item);
+          }}
+          title={t('이 알림 삭제', 'Delete notification')}
+          aria-label={t('이 알림 삭제', 'Delete notification')}
+          className="shrink-0 rounded-md p-1 opacity-60 transition hover:bg-[var(--danger-bg)] hover:text-[var(--danger-ink)] hover:opacity-100 cursor-pointer disabled:opacity-30"
+          style={{ color: 'var(--ink-muted)' }}
+        >
+          {isDeleting ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Trash2 className="h-3.5 w-3.5" />
+          )}
+        </button>
+      )}
+    </div>
+  );
+});
 
 export default function NotificationHistoryPanel({
   open,
@@ -198,7 +401,7 @@ export default function NotificationHistoryPanel({
       const res = await api.getNotificationHistory('all', 500, ctrl.signal);
       if (!mountedRef.current || seq !== loadSeqRef.current || mutationsInFlightRef.current > 0) return;
       hasLoadedRef.current = true;
-      setItems(res.items);
+      setItems((prev) => reuseUnchangedItems(prev, res.items));
       setTotal(res.total);
       setCategoryCounts(res.category_counts);
       setError(null);
@@ -228,19 +431,24 @@ export default function NotificationHistoryPanel({
     return () => window.clearInterval(timer);
   }, [open, loadHistory]);
 
+  const visibleItems = useMemo<NotificationHistoryItem[]>(() => (presentationMode ? items.map(item => ({
+    ...item, title: item.category.toUpperCase(), body: '',
+  })) : items), [items, presentationMode]);
+
+  const maskedText = useMemo(() => new Map(visibleItems.map((item) => [item, {
+    title: maskNotificationText(item.title, privacy, accountLabels),
+    body: maskNotificationText(item.body, privacy, accountLabels),
+  }] as const)), [visibleItems, privacy, accountLabels]);
+
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const visible = presentationMode ? items.map(item => ({
-      ...item, title: item.category.toUpperCase(), body: '',
-    })) : items;
-    return visible.filter((item) => {
+    return visibleItems.filter((item) => {
       if (category !== 'all' && item.category !== category) return false;
       if (!q) return true;
-      const title = maskNotificationText(item.title, privacy, accountLabels).toLowerCase();
-      const body = maskNotificationText(item.body, privacy, accountLabels).toLowerCase();
-      return title.includes(q) || body.includes(q);
+      const text = maskedText.get(item);
+      return text !== undefined && (text.title.toLowerCase().includes(q) || text.body.toLowerCase().includes(q));
     });
-  }, [items, category, query, privacy, presentationMode, accountLabels]);
+  }, [visibleItems, maskedText, category, query]);
 
   // Keep selections scoped to currently visible filtered items so hidden alerts are never deleted accidentally.
   useEffect(() => {
@@ -257,6 +465,7 @@ export default function NotificationHistoryPanel({
     });
   }, [filteredItems, selectedIds.size]);
 
+  const todayKey = dayGroupKey(new Date().toISOString());
   const grouped = useMemo(() => {
     const groups: { key: string; label: string; items: NotificationHistoryItem[] }[] = [];
     const byKey = new Map<string, NotificationHistoryItem[]>();
@@ -271,7 +480,7 @@ export default function NotificationHistoryPanel({
       bucket.push(item);
     }
     return groups;
-  }, [filteredItems, lang]);
+  }, [filteredItems, lang, todayKey]);
 
   const beginMutation = useCallback(() => {
     mutationsInFlightRef.current += 1;
@@ -428,14 +637,19 @@ export default function NotificationHistoryPanel({
     }
   };
 
-  const toggleSelectItem = (id: string) => {
+  const toggleSelectItem = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+
+  const onActionRef = useLatest(onAction);
+  const runRowAction = useCallback((item: NotificationHistoryItem) => onActionRef.current(item), [onActionRef]);
+  const handleDeleteOneRef = useLatest(handleDeleteOne);
+  const deleteRow = useCallback((item: NotificationHistoryItem) => void handleDeleteOneRef.current(item), [handleDeleteOneRef]);
 
   const allVisibleSelected =
     filteredItems.length > 0 && filteredItems.every((it) => selectedIds.has(it.id));
@@ -884,184 +1098,23 @@ export default function NotificationHistoryPanel({
                   </div>
 
                   {group.items.map((item) => {
-                    const isDeleting = deletingIds.has(item.id);
-                    const isSelected = selectedIds.has(item.id);
-                    const title = maskNotificationText(item.title, privacy, accountLabels);
-                    const body = maskNotificationText(item.body, privacy, accountLabels);
-                    const hint = actionHint(item, ko);
-                    const CatIcon =
-                      item.category === 'session'
-                        ? Terminal
-                        : item.category === 'system'
-                          ? ShieldAlert
-                          : Flame;
-                    const catColor =
-                      item.category === 'session'
-                        ? 'var(--info-ink, var(--provider-antigravity, #2563eb))'
-                        : item.category === 'system'
-                          ? 'var(--warn-ink)'
-                          : 'var(--ok-ink)';
-
+                    const text = maskedText.get(item);
                     return (
-                      <div
+                      <NotificationRow
                         key={item.id}
-                        className="group relative flex items-start gap-2.5 rounded-[7px] border p-2.5 transition-colors"
-                        style={{
-                          backgroundColor: isSelected
-                            ? 'var(--surface-hover)'
-                            : item.read
-                              ? 'var(--surface)'
-                              : 'var(--surface-subtle)',
-                          borderColor: isSelected
-                            ? 'var(--ink)'
-                            : item.read
-                              ? 'var(--border)'
-                              : 'var(--border-strong)',
-                          opacity: isDeleting ? 0.45 : 1,
-                        }}
-                      >
-                        {selectMode ? (
-                          <button
-                            type="button"
-                            onClick={() => toggleSelectItem(item.id)}
-                            aria-label={isSelected ? t('선택 해제', 'Unselect') : t('선택', 'Select')}
-                            className="mt-0.5 shrink-0 cursor-pointer"
-                            style={{ color: isSelected ? 'var(--ink)' : 'var(--ink-muted)' }}
-                          >
-                            {isSelected ? (
-                              <CheckSquare className="h-4 w-4" />
-                            ) : (
-                              <Square className="h-4 w-4" />
-                            )}
-                          </button>
-                        ) : (
-                          <div className="relative mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px]"
-                            style={{
-                              backgroundColor: 'var(--surface)',
-                              border: '1px solid var(--border)',
-                              color: catColor,
-                            }}
-                          >
-                            <CatIcon className="h-3.5 w-3.5" />
-                            {!item.read && (
-                              <span
-                                role="status"
-                                aria-label={t('읽지 않음', 'Unread')}
-                                className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface)]"
-                                style={{ backgroundColor: 'var(--signal)' }}
-                              />
-                            )}
-                          </div>
-                        )}
-
-                        <div
-                          role="button"
-                          tabIndex={0}
-                          className="min-w-0 flex-1 cursor-pointer rounded-md focus-visible:outline-2"
-                          onClick={() => {
-                            if (selectMode) {
-                              toggleSelectItem(item.id);
-                              return;
-                            }
-                            void handleMarkOneRead(item);
-                            if (hint) {
-                              onAction(item);
-                            }
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key !== 'Enter' && e.key !== ' ') return;
-                            e.preventDefault();
-                            if (selectMode) {
-                              toggleSelectItem(item.id);
-                              return;
-                            }
-                            void handleMarkOneRead(item);
-                            if (hint) {
-                              onAction(item);
-                            }
-                          }}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <p
-                              className="text-[12px] leading-snug break-words"
-                              style={{
-                                fontWeight: item.read ? 600 : 700,
-                                color: 'var(--ink)',
-                              }}
-                            >
-                              {title}
-                            </p>
-                          </div>
-
-                          {body && (
-                            <p
-                              className="mt-1 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed"
-                              style={{ color: 'var(--ink-secondary)' }}
-                            >
-                              {body}
-                            </p>
-                          )}
-
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px]" style={{ color: 'var(--ink-muted)' }}>
-                            <span className="font-mono-num">
-                              {formatClock(item.created_at)}
-                            </span>
-                            <span>·</span>
-                            <span>{formatRelativeTime(item.created_at, lang)}</span>
-
-                            {!selectMode && !item.read && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleMarkOneRead(item);
-                                }}
-                                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium transition hover:opacity-80 cursor-pointer"
-                                style={{ color: 'var(--ok-ink)' }}
-                              >
-                                <Check className="h-2.5 w-2.5" />
-                                <span>{t('읽음', 'Read')}</span>
-                              </button>
-                            )}
-
-                            {!selectMode && hint && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleMarkOneRead(item);
-                                  onAction(item);
-                                }}
-                                className="te-key ml-auto inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 font-semibold cursor-pointer"
-                              >
-                                <span>{hint}</span>
-                                <ArrowUpRight className="h-2.5 w-2.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {!selectMode && (
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteOne(item);
-                            }}
-                            title={t('이 알림 삭제', 'Delete notification')}
-                            aria-label={t('이 알림 삭제', 'Delete notification')}
-                            className="shrink-0 rounded-md p-1 opacity-60 transition hover:bg-[var(--danger-bg)] hover:text-[var(--danger-ink)] hover:opacity-100 cursor-pointer disabled:opacity-30"
-                            style={{ color: 'var(--ink-muted)' }}
-                          >
-                            {isDeleting ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Trash2 className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
-                      </div>
+                        item={item}
+                        title={text?.title ?? ''}
+                        body={text?.body ?? ''}
+                        relativeTime={formatRelativeTime(item.created_at, lang)}
+                        ko={ko}
+                        selectMode={selectMode}
+                        isSelected={selectedIds.has(item.id)}
+                        isDeleting={deletingIds.has(item.id)}
+                        onToggleSelect={toggleSelectItem}
+                        onMarkRead={handleMarkOneRead}
+                        onAction={runRowAction}
+                        onDelete={deleteRow}
+                      />
                     );
                   })}
                 </section>

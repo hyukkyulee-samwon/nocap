@@ -156,14 +156,22 @@ fun BotsScreen(
                         }
                     } else {
                         items(ui.bots, key = { "bot:${it.id}" }) { bot ->
+                            val nextRunText = remember(bot.nextRunAt, now, strings.korean) {
+                                formatRelativeTimestamp(bot.nextRunAt, now, strings.korean)
+                            }
+                            val lastRunText = remember(bot.lastOutcome, bot.lastRunAt, now, strings) {
+                                bot.lastOutcomeKind?.let(strings::outcomeLabel)
+                                    ?: formatRelativeTimestamp(bot.lastRunAt, now, strings.korean)
+                            }
                             BotInstrumentCard(
                                 bot = bot,
                                 dryRun = ui.dryRunsByBotId[bot.id],
                                 permissions = permissions,
                                 strings = strings,
                                 privacy = privacy,
-                                now = now,
-                                isTriggering = bot.id in ui.triggeringBotIds,
+                                nextRunText = nextRunText,
+                                lastRunText = lastRunText,
+                                isTriggering =bot.id in ui.triggeringBotIds,
                                 isToggling = bot.id in ui.togglingBotIds,
                                 isDryRunning = bot.id in ui.dryRunningBotIds,
                                 onDryRun = { controller.dryRunBot(bot.id, openSheet = true) },
@@ -190,12 +198,15 @@ fun BotsScreen(
                         }
                     } else {
                         items(pending, key = { "ny:${it.id}" }) { item ->
+                            val expiryText = remember(item.expiresAt, now, strings) {
+                                formatExpiryBadge(item.expiresAt, now, strings)
+                            }
                             NeedsYouDecisionCard(
                                 item = item,
                                 permissions = permissions,
                                 strings = strings,
                                 privacy = privacy,
-                                now = now,
+                                expiryText = expiryText,
                                 isResponding = item.id in ui.respondingItemIds,
                                 highlighted = item.id == ui.focusedNeedsYouId,
                                 onRespond = { actionId, note ->
@@ -210,7 +221,7 @@ fun BotsScreen(
                                     permissions = permissions,
                                     strings = strings,
                                     privacy = privacy,
-                                    now = now,
+                                    expiryText = null,
                                     isResponding = false,
                                     highlighted = false,
                                     onRespond = { _, _ -> },
@@ -447,7 +458,8 @@ private fun BotInstrumentCard(
     permissions: BotPermissions,
     strings: BotsStrings,
     privacy: Boolean,
-    now: Instant,
+    nextRunText: String,
+    lastRunText: String,
     isTriggering: Boolean,
     isToggling: Boolean,
     isDryRunning: Boolean,
@@ -535,7 +547,7 @@ private fun BotInstrumentCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = formatBotSchedule(bot, strings),
+                    text = remember(bot, strings) { formatBotSchedule(bot, strings) },
                     style = MaterialTheme.typography.labelMedium.telemetry(),
                     color = tokens.ink,
                     maxLines = 1,
@@ -556,12 +568,11 @@ private fun BotInstrumentCard(
             ) {
                 MiniReadout(
                     label = strings.nextRunLabel,
-                    value = formatRelativeTimestamp(bot.nextRunAt, now, strings.korean),
+                    value = nextRunText,
                 )
                 MiniReadout(
                     label = strings.lastRunLabel,
-                    value = bot.lastOutcomeKind?.let(strings::outcomeLabel)
-                        ?: formatRelativeTimestamp(bot.lastRunAt, now, strings.korean),
+                    value = lastRunText,
                 )
                 MiniReadout(
                     label = strings.runsTodayLabel,
@@ -638,7 +649,7 @@ private fun NeedsYouDecisionCard(
     permissions: BotPermissions,
     strings: BotsStrings,
     privacy: Boolean = false,
-    now: Instant,
+    expiryText: String?,
     isResponding: Boolean,
     highlighted: Boolean,
     onRespond: (actionId: String, note: String) -> Unit,
@@ -647,9 +658,6 @@ private fun NeedsYouDecisionCard(
     val colors = MaterialTheme.colorScheme
     var note by rememberSaveable(item.id) { mutableStateOf("") }
     val pending = item.isPending
-    val expiryText = remember(item.expiresAt, now, strings.korean) {
-        formatExpiryBadge(item.expiresAt, now, strings)
-    }
     val maskedProject = remember(item.project, privacy) {
         item.project?.takeIf { it.isNotBlank() }?.let { QuotasFormatting.maskLabel(it, privacy) }
     }
@@ -883,8 +891,10 @@ internal fun RedactedDiffBlock(diff: String, maxLines: Int = 24) {
     val tokens = LocalInstrumentTokens.current
     val addColor = StatusColors.ink(AgentInboxStatus.DoneUnread, tokens.dark)
     val delColor = MaterialTheme.colorScheme.error
-    val lines = remember(diff, maxLines) { diff.lines().take(maxLines) }
-    val truncated = remember(diff, maxLines) { diff.lines().size > maxLines }
+    val (lines, truncated) = remember(diff, maxLines) {
+        val head = diff.lineSequence().take(maxLines + 1).toList()
+        head.take(maxLines) to (head.size > maxLines)
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

@@ -584,14 +584,8 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
   const [elapsedDeci, setElapsedDeci] = useState(0);
   useEffect(() => {
     const started = performance.now();
-    let rafId = 0; let lastDeci = -1;
-    const tick = (now: number) => {
-      const next = Math.floor((now - started) / 100);
-      if (next !== lastDeci) { lastDeci = next; setElapsedDeci(next); }
-      rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
+    const timer = window.setInterval(() => setElapsedDeci(Math.floor((performance.now() - started) / 100)), 100);
+    return () => window.clearInterval(timer);
   }, [run]);
 
   return (
@@ -786,7 +780,7 @@ export default function ApiStudioView({
   apiCreditPins, apiPinBusyId, apiCreditRevision, onApiPinChange, apiKeySetupTarget, onApiKeySetupConsumed,
 }: ApiStudioViewProps) {
   const ko = lang === 'ko';
-  const t = tr(ko);
+  const t = useMemo(() => tr(ko), [ko]);
 
   const [status, setStatus] = useState<ApiCreditsStatusResponse | null>(() => cachedStatus);
   const [loading, setLoading] = useState(() => !cachedStatus);

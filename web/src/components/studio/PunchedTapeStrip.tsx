@@ -24,6 +24,23 @@ function collectFiles(item: ChatItem, files: Set<string>) {
   for (const p of paths) if (typeof p === 'string' && p && p !== '/dev/null') files.add(p);
 }
 
+const itemFacts = new WeakMap<ChatItem, { phase?: Phase; files?: Set<string> }>();
+function factsOf(item: ChatItem) {
+  let facts = itemFacts.get(item);
+  if (!facts) {
+    facts = { phase: toolPhase(item) };
+    if (facts.phase === 'EDIT') collectFiles(item, facts.files = new Set<string>());
+    itemFacts.set(item, facts);
+  }
+  return facts;
+}
+
+const TapeCell = memo(function TapeCell({ id, phase, label, active, cell, onSelect }: { id: string; phase: Phase; label: string; active: boolean; cell: string; onSelect: (id: string) => void }) {
+  return <button type="button" title={label} aria-label={label} aria-current={active ? 'step' : undefined}
+    className={cell + (active ? ' border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]' : ' border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]')}
+    onClick={() => onSelect(id)}>{phase}</button>;
+});
+
 export type TapeSelection = { id: string };
 export function TapeAnchor({ selected, children }: { selected?: TapeSelection; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -57,9 +74,9 @@ export default memo(function PunchedTapeStrip({ items, approvals = [], status, p
   const { events, fileCount } = useMemo(() => {
     const files = new Set<string>();
     const events = items.flatMap(item => {
-      const phase = toolPhase(item);
+      const { phase, files: edited } = factsOf(item);
       if (!phase) return [];
-      if (phase === 'EDIT') collectFiles(item, files);
+      edited?.forEach(f => files.add(f));
       return [{ id: item.id, phase, title: presentationMode ? undefined : item.title || item.tool_name }];
     });
     return { events, fileCount: files.size };
@@ -81,9 +98,7 @@ export default memo(function PunchedTapeStrip({ items, approvals = [], status, p
         {events.map(({ id, phase, title }, i) => {
           const active = status === 'running' && id === items.at(-1)?.id;
           const label = `${i + 1} · ${phase}` + (title ? ' · ' + title : '');
-          return <button key={id} type="button" title={label} aria-label={label} aria-current={active ? 'step' : undefined}
-            className={cell + (active ? ' border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]' : ' border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]')}
-            onClick={() => onSelectItem(id)}>{phase}</button>;
+          return <TapeCell key={id} id={id} phase={phase} label={label} active={active} cell={cell} onSelect={onSelectItem}/>;
         })}
       </div>
       <div aria-hidden="true" style={perforations} className="absolute inset-x-0 bottom-0 h-[5px]"/>

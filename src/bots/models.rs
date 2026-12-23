@@ -954,19 +954,18 @@ pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
     if raw.is_empty() || raw.eq_ignore_ascii_case("local") {
         return *now.with_timezone(&Local).offset();
     }
-    let lower = raw.to_ascii_lowercase();
-    match lower.as_str() {
-        "utc" | "gmt" | "z" | "etc/utc" | "etc/gmt" => {
-            return FixedOffset::east_opt(0).expect("zero offset valid");
-        }
-        _ => {}
+    if ["utc", "gmt", "z", "etc/utc", "etc/gmt"]
+        .iter()
+        .any(|alias| raw.eq_ignore_ascii_case(alias))
+    {
+        return FixedOffset::east_opt(0).expect("zero offset valid");
     }
 
     if let Some(offset) = parse_fixed_offset(raw) {
         return offset;
     }
 
-    if let Some(offset) = resolve_common_iana(&lower, now) {
+    if let Some(offset) = resolve_common_iana(&raw.to_ascii_lowercase(), now) {
         return offset;
     }
 

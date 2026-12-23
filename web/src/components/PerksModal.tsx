@@ -113,7 +113,7 @@ function PerksModalInner({
   onFetchPreviewPerks, onOpenApiStudio, onSaveApiKey, onDeleteApiKey,
 }: PerksModalProps & { account: PublicAccount }) {
   const ko = lang === 'ko';
-  const t = tr(ko);
+  const t = useMemo(() => tr(ko), [ko]);
   const titleId = useId();
   const saved = account.perks ?? null;
   const effectiveCode = saved ? normCountry(saved.effective_country) : normCountry(resolvedDefaultCountry);
@@ -194,12 +194,15 @@ function PerksModalInner({
   const toggleGuide = useCallback((perk: SubscriptionPerk) => setGuideOverrides((p) => ({ ...p, [perk.id]: !(p[perk.id] ?? perk.claimed) })), []);
   const toggleExpanded = useCallback((id: string) => setExpanded((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n; }), []);
 
+  const openApiStudioRef = useLatest(onOpenApiStudio);
+  const hasApiStudio = onOpenApiStudio !== undefined;
   const rowCtx = useMemo<PerkRowCtx>(() => ({
-    lang, privacy, apiVault: account.api_credit_vault, onOpenApiStudio,
+    lang, privacy, apiVault: account.api_credit_vault,
+    onOpenApiStudio: hasApiStudio ? () => openApiStudioRef.current?.() : undefined,
     onSaveApiKey: onSaveApiKey ? (key: string) => trackVault(onSaveApiKey(account.id, key)) : undefined,
     onDeleteApiKey: onDeleteApiKey ? () => trackVault(onDeleteApiKey(account.id)) : undefined,
     onToggleExpanded: toggleExpanded, onToggleGuide: toggleGuide, onToggleClaim: toggleClaim, onOpen: openPerk,
-  }), [lang, privacy, account.api_credit_vault, account.id, onOpenApiStudio, onSaveApiKey, onDeleteApiKey, trackVault, toggleExpanded, toggleGuide, toggleClaim, openPerk]);
+  }), [lang, privacy, account.api_credit_vault, account.id, hasApiStudio, openApiStudioRef, onSaveApiKey, onDeleteApiKey, trackVault, toggleExpanded, toggleGuide, toggleClaim, openPerk]);
 
   const installedBrowsers = useMemo(() => (browsers ?? []).filter((b) => b.installed), [browsers]);
 

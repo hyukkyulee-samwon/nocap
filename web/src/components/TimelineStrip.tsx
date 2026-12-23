@@ -368,9 +368,11 @@ const Legend = memo(function Legend({ lang, hasFinalCycle }: { lang: Lang; hasFi
 function EventButton({ item, inspect, lang, className, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & {
   item: Item; inspect: Inspect; lang: Lang; 'data-graph'?: string; 'data-graph-provider'?: ProviderKind;
 }) {
-  const original = item.nominal_at && pick(lang, '원래 만료 ', 'Original expiry ') + when(item.nominal_at, lang);
-  const desc = [item.provider && providerMeta(item.provider).name, item.account_label, item.title,
-    when(item.at, lang), item.day, item.value || item.detail, original, item.policy_note].filter(Boolean).join(' · ');
+  const desc = useMemo(() => {
+    const original = item.nominal_at && pick(lang, '원래 만료 ', 'Original expiry ') + when(item.nominal_at, lang);
+    return [item.provider && providerMeta(item.provider).name, item.account_label, item.title,
+      when(item.at, lang), item.day, item.value || item.detail, original, item.policy_note].filter(Boolean).join(' · ');
+  }, [item, lang]);
   const selected = useContext(SelectedEvent) === item.id;
   const select = () => inspect(item.id);
   return <button {...props} type="button" data-selected={selected} aria-pressed={selected} title={desc} aria-label={desc} onPointerEnter={select} onFocus={select} onClick={select}
@@ -803,6 +805,8 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
   const now = useNow(60_000);
   const [inspectedId, inspect] = useState<string | null>(null);
   const heading = useId();
+  const redeemStatus = useMemo(() => presentationMode && autoRedeem ? demoAutoRedeem(autoRedeem, lang) : autoRedeem,
+    [presentationMode, autoRedeem, lang]);
 
   const { items, itemById, lanes, laneById, guides, hasFinalCycle } = useMemo(
     () => buildTimeline(events, accounts, now, horizon, sortMode, lang, privacy, presentationMode),
@@ -838,7 +842,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
           </div>
         </div>
         {!short && <Legend lang={lang} hasFinalCycle={hasFinalCycle} />}
-        <AutoRedeemStatusPill status={presentationMode && autoRedeem ? demoAutoRedeem(autoRedeem, lang) : autoRedeem} lang={lang} privacy={privacy} />
+        <AutoRedeemStatusPill status={redeemStatus} lang={lang} privacy={privacy} />
       </header>
 
       {short ? (
@@ -924,8 +928,9 @@ function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
   const duration = STEPS * step;
   const lanes = useMemo(() => availabilityTape(accounts, now, step), [accounts, now, step]);
   const cursor = Math.min(STEPS, Math.round(offset / step));
-  const time = new Date(now + offset * 60_000).toLocaleTimeString(lang === 'ko' ? 'ko-KR' : 'en-GB',
-    { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const clock = useMemo(() => new Intl.DateTimeFormat(lang === 'ko' ? 'ko-KR' : 'en-GB',
+    { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }), [lang]);
+  const time = clock.format(now + offset * 60_000);
   const header = offset ? offsetLabel(offset) : 'NOW';
   const inspector = lanes.map(lane => {
     const { available, resets } = cursor === 0 ? lane.current : lane.steps[cursor - 1];

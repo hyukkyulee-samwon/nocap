@@ -49,7 +49,9 @@ internal object WorkspaceRules {
         val all = recent.map { it.copy(provider = key(it.provider)) } +
             threads.sortedByDescending { it.updatedAt }.map { RecentWorkspace(it.cwd.orEmpty(), "", key(it.provider.name)) } +
             sessions.sortedByDescending { it.updatedAt.orEmpty() }.map { RecentWorkspace(it.cwd.orEmpty(), it.project.orEmpty(), key(it.provider)) }
-        return all.filter { usable(clean(it.path)) }.distinctBy { pathKey(it.path) to it.provider }
+        // Most rows repeat a folder verbatim; dropping those first leaves few paths to normalize.
+        return all.distinctBy { it.path to it.provider }
+            .filter { usable(clean(it.path)) }.distinctBy { pathKey(it.path) to it.provider }
             .map { if (it.project.isBlank()) it.copy(project = name(it.path)) else it }
     }
 
@@ -61,6 +63,11 @@ internal object WorkspaceRules {
 
     fun matches(workspace: RecentWorkspace, query: String): Boolean {
         return GroupingText.matches(GroupingText.fold(query), workspace.project, workspace.path)
+    }
+
+    fun search(workspaces: List<RecentWorkspace>, query: String): List<RecentWorkspace> {
+        val needle = GroupingText.fold(query)
+        return workspaces.filter { GroupingText.matches(needle, it.project, it.path) }
     }
 }
 
@@ -150,13 +157,14 @@ internal fun NewThreadDialog(
                             textStyle = MaterialTheme.typography.bodyMedium,
                             placeholder = { Text(if (korean) "폴더 검색…" else "Search folders…", style = MaterialTheme.typography.bodyMedium) })
                     }
-                    val current = WorkspaceRules.pathKey(cwd)
+                    val current = remember(cwd) { WorkspaceRules.pathKey(cwd) }
                     val shown = remember(offered, query, searchable) {
-                        if (searchable && query.isNotBlank()) offered.filter { WorkspaceRules.matches(it, query) } else offered.take(VISIBLE_WORKSPACES)
+                        val rows = if (searchable && query.isNotBlank()) WorkspaceRules.search(offered, query) else offered.take(VISIBLE_WORKSPACES)
+                        rows.map { it to WorkspaceRules.pathKey(it.path) }
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (workspace in shown) {
-                            val chosen = current == WorkspaceRules.pathKey(workspace.path)
+                        for ((workspace, folderKey) in shown) {
+                            val chosen = current == folderKey
                             Surface(onClick = { cwd = if (chosen) "" else workspace.path; cwdChosen = true }, enabled = form.editable,
                                 modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium,
                                 color = tokens.surface,

@@ -26,6 +26,7 @@ pub const WORKTREES_DIR: &str = ".nocap-worktrees";
 const BRANCH_PREFIX: &str = "nocap/";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(60);
+const STATUS_PARALLELISM: usize = 4;
 const SLUG_MAX: usize = 32;
 const SUFFIX_LEN: usize = 8;
 
@@ -742,6 +743,21 @@ fn dirty_count(dir: &Path) -> Option<usize> {
 
 /// Every nocap-managed checkout of the repository containing `cwd`; `active` maps live thread cwds to thread ids.
 pub fn list_managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<ManagedWorktreeInfo>> {
+    let mut listed = managed_worktrees(cwd, active)?;
+    for batch in listed.chunks_mut(STATUS_PARALLELISM) {
+        thread::scope(|s| {
+            for w in batch {
+                s.spawn(move || {
+                    w.dirty_files = dirty_count(Path::new(&w.path)).unwrap_or(usize::MAX);
+                });
+            }
+        });
+    }
+    Ok(listed)
+}
+
+/// The listing without per-checkout `git status`; `dirty_files` stays at the unknown marker `usize::MAX`.
+fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<ManagedWorktreeInfo>> {
     let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
     let active: Vec<_> = active.iter().map(|(p, id)| (canonical(p), id)).collect();
     Ok(repo.worktrees.iter().filter(|w| w.is_nocap_managed).map(|w| {
@@ -750,7 +766,7 @@ pub fn list_managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
         ManagedWorktreeInfo {
             path: w.path.clone(),
             branch: w.branch.clone().unwrap_or_default(),
-            dirty_files: dirty_count(path).unwrap_or(usize::MAX),
+            dirty_files: usize::MAX,
             orphan: thread_id.is_none(),
             thread_id,
         }
@@ -810,7 +826,7 @@ pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
     let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
     let _ = git(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
-    Ok(list_managed_worktrees(&repo.root, active)?.into_iter()
+    Ok(managed_worktrees(&repo.root, active)?.into_iter()
         .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0) && remove_worktree(&w.path).is_ok())
         .map(|w| w.path)
         .collect())

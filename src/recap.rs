@@ -192,7 +192,7 @@ struct HumanMsgEvent {
 struct CachedRecapFile {
     provider: ProviderKind,
     is_subagent: bool,
-    session_key: String,
+    session_key: Arc<str>,
     token_events: Vec<TokenEvent>,
     tool_events: Vec<ToolEvent>,
     human_messages: Vec<HumanMsgEvent>,
@@ -605,8 +605,7 @@ fn collapse_whitespace(s: &str) -> String {
 // Text Extraction & Linguistic Classification
 // ============================================================================
 
-fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
-    let mut s = input.to_owned();
+fn strip_tag_block(s: &mut String, open_prefix: &str, close_tag: &str) {
     while let Some(start) = s.find(open_prefix) {
         if let Some(rel_end) = s[start..].find(close_tag) {
             let end = start + rel_end + close_tag.len();
@@ -616,11 +615,27 @@ fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
             break;
         }
     }
-    s
 }
 
 pub(crate) fn clean_human_text(raw: &str) -> Option<String> {
     let mut s = crate::sessions::compose_hangul(raw.trim());
+    if s.contains('<') {
+        s = strip_injected_markup(s);
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('<')
+        || trimmed.starts_with("[Request interrupted")
+        || trimmed.starts_with("# AGENTS.md instructions")
+        || trimmed.starts_with("Base directory for this skill:")
+        || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn strip_injected_markup(mut s: String) -> String {
     if let Some(start) = s.find("<USER_REQUEST>") {
         let after = &s[start + "<USER_REQUEST>".len()..];
         if let Some(end) = after.find("</USER_REQUEST>") {
@@ -656,7 +671,7 @@ pub(crate) fn clean_human_text(raw: &str) -> Option<String> {
         ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"),
         ("<message sender=", "</message>"),
     ] {
-        s = strip_tag_block(&s, open, close);
+        strip_tag_block(&mut s, open, close);
     }
     while let Some(start) = s.find("<pasted_content") {
         if let Some(gt) = s[start..].find('>') {
@@ -665,18 +680,7 @@ pub(crate) fn clean_human_text(raw: &str) -> Option<String> {
             break;
         }
     }
-    s = s.replace("</pasted_content>", "");
-    let trimmed = s.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('<')
-        || trimmed.starts_with("[Request interrupted")
-        || trimmed.starts_with("# AGENTS.md instructions")
-        || trimmed.starts_with("Base directory for this skill:")
-        || trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
-    {
-        return None;
-    }
-    Some(trimmed.to_owned())
+    s.replace("</pasted_content>", "")
 }
 
 pub(crate) fn extract_claude_user_text(content: &Value) -> Option<String> {
@@ -729,15 +733,39 @@ pub(crate) fn extract_codex_user_text(content: &Value) -> Option<String> {
     }
 }
 
-fn classify_task(text_lower: &str) -> Option<u8> {
-    let mut best: Option<(u8, usize)> = None;
-    for (idx, keywords) in TASK_KEYWORDS.iter().enumerate() {
-        let mut score = 0usize;
-        for kw in *keywords {
-            if text_lower.contains(kw) {
-                score += 1;
+/// `(category, keyword bit within the category, keyword)`
+type TaskKeywordEntry = (u8, u64, &'static str);
+
+/// Task keywords bucketed by the low byte of their first character, so a message is scanned once.
+fn task_keyword_index() -> &'static [Vec<TaskKeywordEntry>] {
+    static INDEX: OnceLock<Vec<Vec<TaskKeywordEntry>>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut buckets: Vec<Vec<TaskKeywordEntry>> = vec![Vec::new(); 256];
+        for (category, keywords) in TASK_KEYWORDS.iter().enumerate() {
+            for (bit, &keyword) in keywords.iter().enumerate() {
+                if let Some(first) = keyword.chars().next() {
+                    buckets[(first as usize) & 0xFF].push((category as u8, 1u64 << bit, keyword));
+                }
             }
         }
+        buckets
+    })
+}
+
+fn classify_task(text_lower: &str) -> Option<u8> {
+    let index = task_keyword_index();
+    let mut found = [0u64; TASK_KEYWORDS.len()];
+    for (pos, ch) in text_lower.char_indices() {
+        for &(category, bit, keyword) in &index[(ch as usize) & 0xFF] {
+            let seen = &mut found[category as usize];
+            if (*seen & bit) == 0 && text_lower[pos..].starts_with(keyword) {
+                *seen |= bit;
+            }
+        }
+    }
+    let mut best: Option<(u8, u32)> = None;
+    for (idx, seen) in found.iter().enumerate() {
+        let score = seen.count_ones();
         if score > 0 && best.is_none_or(|(_, b)| score > b) {
             best = Some((idx as u8, score));
         }
@@ -820,6 +848,8 @@ fn detect_ending(text: &str) -> Option<u8> {
 }
 
 fn extract_habit_words(text: &str) -> Vec<Arc<str>> {
+    static STOPWORD_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let stopwords = STOPWORD_SET.get_or_init(|| STOPWORDS.iter().copied().collect());
     let mut out = Vec::new();
     for raw_tok in text.split_whitespace() {
         let tok = raw_tok.trim_matches(|c: char| {
@@ -851,7 +881,7 @@ fn extract_habit_words(text: &str) -> Vec<Arc<str>> {
             continue;
         }
         let lower = tok.to_ascii_lowercase();
-        if STOPWORDS.contains(&lower.as_str()) {
+        if stopwords.contains(lower.as_str()) {
             continue;
         }
         out.push(Arc::from(if has_hangul { tok } else { lower.as_str() }));
@@ -1014,21 +1044,18 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
     let mut human_messages = Vec::new();
 
     read_transcript_lines(path, false, |line| {
-        let has_usage = line.contains("\"usage\"");
-        let has_tool_use = line.contains("\"tool_use\"");
         let is_user_line =
             line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"");
-        let is_asst_line =
-            line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"");
-
-        if !is_user_line && !is_asst_line {
-            return;
-        }
         // Skip multi-MB tool_result user lines & text-only assistant chunks without DOM parsing
         if is_user_line && (is_subagent || line.contains("\"tool_result\"")) {
             return;
         }
-        if is_asst_line && !has_usage && !has_tool_use {
+        let is_asst_line =
+            line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"");
+        if !is_user_line && !is_asst_line {
+            return;
+        }
+        if is_asst_line && !line.contains("\"usage\"") && !line.contains("\"tool_use\"") {
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -1126,7 +1153,7 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
         is_subagent = true;
     }
 
-    let session_key = format!(
+    let session_key: Arc<str> = Arc::from(format!(
         "claude:{}",
         session_id.unwrap_or_else(|| {
             path.file_stem()
@@ -1134,7 +1161,7 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
                 .unwrap_or("unknown")
                 .to_owned()
         })
-    );
+    ));
 
     Ok(CachedRecapFile {
         provider: ProviderKind::Claude,
@@ -1161,6 +1188,19 @@ pub(crate) fn codex_payload_is_headless(payload: &Value) -> bool {
             .get("thread_source")
             .and_then(Value::as_str)
             .is_some_and(is_sub)
+}
+
+/// Recognizes tool-output rows (often multi-MB, never counted) from the canonical rollout prefix alone.
+fn is_codex_tool_output_line(line: &str) -> bool {
+    line.strip_prefix("{\"timestamp\":\"")
+        .and_then(|rest| rest.split_once('"'))
+        .and_then(|(_, rest)| {
+            rest.strip_prefix(",\"type\":\"response_item\",\"payload\":{\"type\":\"")
+        })
+        .is_some_and(|rest| {
+            rest.starts_with("function_call_output\"")
+                || rest.starts_with("custom_tool_call_output\"")
+        })
 }
 
 fn parse_codex_recap_file(
@@ -1193,8 +1233,12 @@ fn parse_codex_recap_file(
     let mut last_user_text: Option<String> = None;
 
     read_transcript_lines(path, is_zst, |line| {
+        if is_codex_tool_output_line(line) {
+            return;
+        }
+        let is_response_item = line.contains("\"response_item\"");
         // Fast-path Codex tool calls (can contain huge file-write payloads) without DOM parsing
-        if line.contains("\"response_item\"")
+        if is_response_item
             && !line.contains("_output\"")
             && (line.contains("\"custom_tool_call\"")
                 || line.contains("\"function_call\"")
@@ -1210,8 +1254,8 @@ fn parse_codex_recap_file(
             return;
         }
 
-        let is_user_response = line.contains("\"response_item\"")
-            && (line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\""));
+        let is_user_response = is_response_item
+            &&(line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\""));
         if !is_user_response
             && !line.contains("\"token_count\"")
             && !line.contains("\"token_usage_record\"")
@@ -1421,7 +1465,7 @@ fn parse_codex_recap_file(
         .trim_end_matches(".zst")
         .trim_end_matches(".jsonl")
         .to_owned();
-    let session_key = format!("codex:{}", session_id.unwrap_or(raw_stem));
+    let session_key: Arc<str> = Arc::from(format!("codex:{}", session_id.unwrap_or(raw_stem)));
 
     Ok(CachedRecapFile {
         provider: ProviderKind::Codex,
@@ -1445,11 +1489,6 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
         let has_tokens = line.contains("_tokens");
         let is_user = line.contains("\"USER_INPUT\"");
         let is_generic = line.contains("\"GENERIC\"");
-        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
-
-        if !is_user && !is_generic && !is_planner && !has_tokens {
-            return;
-        }
 
         // Fast-path huge GENERIC tool-output lines (multi-GB across transcripts) without DOM parsing
         if is_generic && !is_user && !has_tokens {
@@ -1462,6 +1501,11 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
                     .unwrap_or(fallback_ts);
                 tool_events.push(ToolEvent { ts, tool_id: None });
             }
+            return;
+        }
+
+        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
+        if !is_user && !is_generic && !is_planner && !has_tokens {
             return;
         }
 
@@ -1595,7 +1639,7 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
     Ok(CachedRecapFile {
         provider: ProviderKind::Antigravity,
         is_subagent: false,
-        session_key: format!("antigravity:{conv_id}"),
+        session_key: Arc::from(format!("antigravity:{conv_id}")),
         token_events,
         tool_events,
         human_messages,
@@ -1615,7 +1659,7 @@ fn collect_matching_files(
     allow_zst: bool,
     out: &mut Vec<DiscoveredFile>,
 ) {
-    if depth == 0 || !root.exists() {
+    if depth == 0 {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -1834,7 +1878,8 @@ fn compute_local_recap_with_cache(
     let mut next_map = HashMap::with_capacity(discovered.len());
 
     {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Read without draining so a concurrent recap still hits the cache while this one parses.
+        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
         for (idx, item) in discovered.into_iter().enumerate() {
             match item.bucket {
                 SourceBucket::Claude => scanned.claude += 1,
@@ -1845,11 +1890,12 @@ fn compute_local_recap_with_cache(
             }
             scanned.total += 1;
 
-            if let Some(existing) = cache.files.remove(&item.path)
+            if let Some(existing) = cache.files.get(&item.path)
                 && existing.stamp == item.stamp
             {
-                slots[idx] = Some(Arc::clone(&existing.file));
-                next_map.insert(item.path, existing);
+                let file = Arc::clone(&existing.file);
+                slots[idx] = Some(Arc::clone(&file));
+                next_map.insert(item.path, CacheSlot { stamp: item.stamp, file });
             } else {
                 to_parse.push((idx, item));
             }
@@ -1912,10 +1958,11 @@ fn compute_local_recap_with_cache(
         }
     }
 
-    {
+    let previous = {
         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        cache.files = next_map;
-    }
+        std::mem::replace(&mut cache.files, next_map)
+    };
+    drop(previous);
 
     let parsed_files: Vec<Arc<CachedRecapFile>> = slots.into_iter().flatten().collect();
 
@@ -1944,7 +1991,7 @@ struct ProviderTotals {
     tokens: u64,
     out_tokens: u64,
     api_usd: f64,
-    sessions: HashSet<String>,
+    sessions: HashSet<Arc<str>>,
     archived_extra_sessions: u32,
     messages: u32,
     tools: u32,
@@ -1976,8 +2023,8 @@ fn merge_archived_history(
     home: &Path,
     range: RecapRange,
     now_local: DateTime<Local>,
-    scanned_day_prov: &mut HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)>,
-    scanned_day_model: &HashMap<(NaiveDate, ProviderKind, String), u64>,
+    scanned_day_prov: &mut HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)>,
+    scanned_day_model: &HashMap<(NaiveDate, ProviderKind, Arc<str>), u64>,
     by_provider: &mut HashMap<ProviderKind, ProviderTotals>,
     by_model: &mut HashMap<Arc<str>, u64>,
     any_dates: &mut BTreeSet<NaiveDate>,
@@ -2051,13 +2098,13 @@ fn merge_archived_history(
                     continue;
                 };
                 let arch_m_tok = mv.get("tokens").and_then(Value::as_u64).unwrap_or(0);
-                let model_name = clean_model_name(model_raw);
+                let model_name: Arc<str> = Arc::from(clean_model_name(model_raw));
                 let scan_m_tok = scanned_day_model
-                    .get(&(date, kind, model_name.clone()))
+                    .get(&(date, kind, Arc::clone(&model_name)))
                     .copied()
                     .unwrap_or(0);
                 if arch_m_tok > scan_m_tok {
-                    *by_model.entry(Arc::from(model_name)).or_default() += arch_m_tok - scan_m_tok;
+                    *by_model.entry(model_name).or_default() += arch_m_tok - scan_m_tok;
                 }
             }
         }
@@ -2065,7 +2112,7 @@ fn merge_archived_history(
 }
 
 fn build_provider_timeline(
-    day_prov: &HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)>,
+    day_prov: &HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)>,
 ) -> Vec<(String, u64, u64, u64)> {
     let mut min_date: Option<NaiveDate> = None;
     let mut max_date: Option<NaiveDate> = None;
@@ -2150,14 +2197,14 @@ fn aggregate_recap(
         HashMap::new();
     let mut seen_tool_ids: HashSet<Arc<str>> = HashSet::new();
     let mut seen_msg_uuids: HashSet<Arc<str>> = HashSet::new();
-    let mut seen_codex_sessions: HashSet<String> = HashSet::new();
+    let mut seen_codex_sessions: HashSet<Arc<str>> = HashSet::new();
 
     let mut by_provider: HashMap<ProviderKind, ProviderTotals> = HashMap::new();
     let mut by_model: HashMap<Arc<str>, u64> = HashMap::new();
-    let mut scanned_day_prov: HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<String>)> =
+    let mut scanned_day_prov: HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)> =
         HashMap::new();
-    let mut scanned_day_model: HashMap<(NaiveDate, ProviderKind, String), u64> = HashMap::new();
-    let mut session_msg_counts: HashMap<String, u32> = HashMap::new();
+    let mut scanned_day_model: HashMap<(NaiveDate, ProviderKind, Arc<str>), u64> = HashMap::new();
+    let mut session_msg_counts: HashMap<Arc<str>, u32> = HashMap::new();
 
     let mut msg_dates: BTreeSet<NaiveDate> = BTreeSet::new();
     let mut any_dates: BTreeSet<NaiveDate> = BTreeSet::new();
@@ -2178,7 +2225,7 @@ fn aggregate_recap(
 
     for file in files {
         // Avoid double-counting if a Codex session appears in both sessions/ and archived_sessions/
-        if file.provider == ProviderKind::Codex && !seen_codex_sessions.insert(file.session_key.clone()) {
+        if file.provider == ProviderKind::Codex && !seen_codex_sessions.insert(Arc::clone(&file.session_key)) {
             continue;
         }
 
@@ -2214,10 +2261,10 @@ fn aggregate_recap(
                 dp.0 = dp.0.saturating_add(ev.total);
                 dp.1 += ev.usd;
                 if !file.is_subagent {
-                    dp.2.insert(file.session_key.clone());
+                    dp.2.insert(Arc::clone(&file.session_key));
                 }
                 *scanned_day_model
-                    .entry((day, file.provider, ev.model.to_string()))
+                    .entry((day, file.provider, Arc::clone(&ev.model)))
                     .or_default() += ev.total;
             }
         }
@@ -2238,10 +2285,10 @@ fn aggregate_recap(
             dp.0 = dp.0.saturating_add(est.total);
             dp.1 += est.usd;
             if !file.is_subagent {
-                dp.2.insert(file.session_key.clone());
+                dp.2.insert(Arc::clone(&file.session_key));
             }
             *scanned_day_model
-                .entry((day, file.provider, est.model.to_string()))
+                .entry((day, file.provider, Arc::clone(&est.model)))
                 .or_default() += est.total;
         }
 
@@ -2279,7 +2326,7 @@ fn aggregate_recap(
                 let p = by_provider.entry(file.provider).or_default();
                 p.messages += 1;
                 *session_msg_counts
-                    .entry(file.session_key.clone())
+                    .entry(Arc::clone(&file.session_key))
                     .or_default() += 1;
 
                 hours[local.hour() as usize] += 1;
@@ -2309,21 +2356,21 @@ fn aggregate_recap(
                 }
 
                 for w in &msg.words {
-                    if guard.is_safe_public_text(w) {
-                        *word_counts.entry(Arc::clone(w)).or_default() += 1;
-                    }
+                    *word_counts.entry(Arc::clone(w)).or_default() += 1;
                 }
 
-                if let Some(cand) = &msg.short_candidate
-                    && guard.is_safe_public_text(cand)
-                {
+                if let Some(cand) = &msg.short_candidate {
                     let clen = cand.chars().count();
-                    if clen >= 1 && shortest.as_ref().is_none_or(|(best_len, _)| clen < *best_len) {
+                    if clen >= 1
+                        && shortest.as_ref().is_none_or(|(best_len, _)| clen < *best_len)
+                        && guard.is_safe_public_text(cand)
+                    {
                         shortest = Some((clen, cand.clone()));
                     }
                 }
 
                 if let Some((hits, cand)) = &msg.quote_candidate
+                    && best_quote.as_ref().is_none_or(|(best_hits, _, _)| hits >= best_hits)
                     && let Some(clean) = guard.sanitize_quote(cand)
                 {
                     let clen = clean.chars().count();
@@ -2345,7 +2392,7 @@ fn aggregate_recap(
                 .entry(file.provider)
                 .or_default()
                 .sessions
-                .insert(file.session_key.clone());
+                .insert(Arc::clone(&file.session_key));
         }
     }
 
@@ -2363,7 +2410,7 @@ fn aggregate_recap(
         dp.0 = dp.0.saturating_add(total);
         dp.1 += usd;
         *scanned_day_model
-            .entry((day, ProviderKind::Claude, model.to_string()))
+            .entry((day, ProviderKind::Claude, model))
             .or_default() += total;
     }
 
@@ -2494,13 +2541,18 @@ fn aggregate_recap(
         .map(|(i, _)| SAY_ENDINGS[i].to_owned())
         .unwrap_or_default();
 
-    let mut words: Vec<(String, u32)> = word_counts
+    // Rank first, then scrub: only words that can reach the payload need the privacy scan.
+    let mut ranked_words: Vec<(Arc<str>, u32)> = word_counts
         .into_iter()
         .filter(|(_, c)| *c >= 2)
+        .collect();
+    ranked_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let words: Vec<(String, u32)> = ranked_words
+        .into_iter()
+        .filter(|(w, _)| guard.is_safe_public_text(w))
+        .take(5)
         .map(|(w, c)| (w.to_string(), c))
         .collect();
-    words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    words.truncate(5);
 
     let year = match range {
         RecapRange::Year => Some(now_local.year()),

@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Activity, AlertCircle, AppWindow, ArrowLeftRight, ChevronDown, ChevronUp, CreditCard, ExternalLink, KeyRound,
   Loader2, LoaderCircle, MoreHorizontal, Play, RefreshCw, Settings2, Ticket, Trash2, WifiOff, Zap,
@@ -191,6 +191,15 @@ export const AccountCard = memo(function AccountCard({
   const hasAutoRedeemCredit = resets.some(br => br.canAutoRedeem);
 
   const pace = account.token_estimate.burn_pace;
+  const paceHistory = pace?.daily_history;
+  const paceItems = useMemo(() => (paceHistory ?? []).map(b => ({
+    key: b.date,
+    shortLabel: b.date.slice(5).replace('-', '/'),
+    value: b.tokens,
+    valueText: b.tokens > 0 ? formatTokens(b.tokens) : '0',
+  })), [paceHistory]);
+  const openPerks = useCallback(() => actions.onOpenPerks(account.id), [actions, account.id]);
+  const openPerkUrl = useCallback((perkId: string) => actions.onOpenPerkUrl(account.id, perkId), [actions, account.id]);
   const burnPlan = account.token_estimate.burn_plan;
   const burnPlanReason = formatBurnDeadlineReason(burnPlan?.deadline_kind, lang);
   let burnPlanDeadlineDay: string | null = null;
@@ -427,12 +436,7 @@ export const AccountCard = memo(function AccountCard({
               <MiniSpectrumMeter
                 provider={account.provider}
                 defaultTag="7D"
-                items={pace.daily_history.map(b => ({
-                  key: b.date,
-                  shortLabel: b.date.slice(5).replace('-', '/'),
-                  value: b.tokens,
-                  valueText: b.tokens > 0 ? formatTokens(b.tokens) : '0',
-                }))}
+                items={paceItems}
               />
             )}
           </div>
@@ -697,8 +701,8 @@ export const AccountCard = memo(function AccountCard({
           <div className="mt-3.5">
             <AccountPerksStrip
               account={account} lang={lang} claimingPerkId={claimingPerkId} openingPerkId={openingPerkId}
-              onOpenModal={() => actions.onOpenPerks(account.id)}
-              onOpenPerkUrl={perkId => actions.onOpenPerkUrl(account.id, perkId)}
+              onOpenModal={openPerks}
+              onOpenPerkUrl={openPerkUrl}
             />
           </div>
         )}

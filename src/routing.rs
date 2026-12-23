@@ -149,22 +149,16 @@ impl Pool<'_> {
     }
 
     fn gauges(&self) -> (Option<f64>, Option<f64>) {
-        let min_for = |session| {
-            let mut min_pct: Option<f64> = None;
-            for w in self
-                .windows
-                .iter()
-                .filter(|w| is_primary_5h_window(w) == session)
-            {
-                let p = percent(w)?;
-                min_pct = Some(match min_pct {
-                    Some(cur) => cur.min(p),
-                    None => p,
-                });
+        let mut groups = [(None::<f64>, false); 2];
+        for w in &self.windows {
+            let (min_pct, unknown) = &mut groups[usize::from(is_primary_5h_window(w))];
+            match percent(w) {
+                Some(p) => *min_pct = Some(min_pct.map_or(p, |cur| cur.min(p))),
+                None => *unknown = true,
             }
-            min_pct
-        };
-        (min_for(true), min_for(false))
+        }
+        let [weekly, session] = groups.map(|(min_pct, unknown)| min_pct.filter(|_| !unknown));
+        (session, weekly)
     }
 }
 
@@ -178,7 +172,7 @@ fn model_pool<'a>(
     let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
     let usable = windows.iter().filter(|w| {
         !(mode == Some(Session5hMode::WeeklyOnly) && is_primary_5h_window(w))
-            && !w.label.to_ascii_lowercase().contains("extra usage")
+            && !advisor::contains_ascii_icase(&w.label, "extra usage")
     });
     let make = |label, windows: Vec<_>| Pool {
         label: Some(label),
@@ -596,7 +590,8 @@ pub fn simulate_dashboard_at_offset(
     let simulated_at = now + Duration::minutes(offset_mins);
     let crossed = |at: DateTime<Utc>| now < at && at <= simulated_at;
     let ko = lang.eq_ignore_ascii_case("ko");
-    let baseline = advisor::build_dashboard_at(store, news.clone(), lang, now);
+    // Only token estimates and session modes are read from the baseline; neither depends on news.
+    let baseline = advisor::build_dashboard_at(store, NewsSnapshot::default(), lang, now);
     let mut projected = store.clone();
     let mut events = Vec::new();
     let mut resets = std::collections::HashSet::new();
@@ -669,7 +664,14 @@ pub fn simulate_dashboard_at_offset(
         })
         .collect();
 
-    let dash = advisor::build_dashboard_at(&projected, news.clone(), lang, simulated_at);
+    // Scoring reads only the first four feed items, and the simulation output carries no news.
+    let scoring_news = NewsSnapshot {
+        codex_forecast: news.codex_forecast.clone(),
+        feed_items: news.feed_items.iter().take(4).cloned().collect(),
+        upcoming_resets: news.upcoming_resets.clone(),
+        ..Default::default()
+    };
+    let dash = advisor::build_dashboard_at(&projected, scoring_news, lang, simulated_at);
     let channels = [
         ProviderKind::Codex,
         ProviderKind::Claude,

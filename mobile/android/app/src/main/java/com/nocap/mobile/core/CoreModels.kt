@@ -625,3 +625,68 @@ data class MobileUiState(
     @SerialName("recent_alerts") val recentAlerts: List<MobileAlert> = emptyList(),
     @SerialName("watched_session_ended") val watchedSessionEnded: Boolean = false,
 )
+
+private fun <T> reuse(previous: T, next: T): T = if (previous == next) previous else next
+
+private inline fun <T : Any> reuseEach(previous: List<T>, next: List<T>, key: (T) -> Any): List<T> {
+    var same = previous.size == next.size
+    var byKey: Map<Any, T>? = null
+    val merged = ArrayList<T>(next.size)
+    for (index in next.indices) {
+        val item = next[index]
+        val aligned = previous.getOrNull(index)
+        if (aligned != null && aligned == item) {
+            merged.add(aligned)
+            continue
+        }
+        same = false
+        val itemKey = key(item)
+        if (aligned != null && key(aligned) == itemKey) {
+            merged.add(item)
+            continue
+        }
+        val known = byKey ?: previous.associateBy { key(it) }.also { byKey = it }
+        val moved = known[itemKey]
+        merged.add(if (moved != null && moved == item) moved else item)
+    }
+    return if (same) previous else merged
+}
+
+private fun ThreadSnapshot.reusing(previous: ThreadSnapshot?): ThreadSnapshot {
+    if (previous == null || previous.thread.threadId != thread.threadId) return this
+    return reuse(previous, copy(
+        thread = reuse(previous.thread, thread),
+        items = reuseEach(previous.items, items) { it.id },
+        pendingApprovals = reuseEach(previous.pendingApprovals, pendingApprovals) { it.approvalId },
+        latestPlan = reuse(previous.latestPlan, latestPlan),
+        tokenUsage = reuse(previous.tokenUsage, tokenUsage),
+        rateLimit = reuse(previous.rateLimit, rateLimit),
+    ))
+}
+
+private fun RemoteSessionTranscript.reusing(previous: RemoteSessionTranscript?): RemoteSessionTranscript {
+    if (previous == null || previous.id != id || previous.provider != provider) return this
+    return reuse(previous, copy(
+        latestPlan = reuse(previous.latestPlan, latestPlan),
+        items = reuseEach(previous.items, items) { it.id },
+    ))
+}
+
+/**
+ * The same state, sharing every part equal to [previous]. Each native snapshot is decoded whole, so this
+ * lets later comparisons stop at identity and keeps unchanged rows skippable in Compose.
+ */
+internal fun MobileUiState.reusing(previous: MobileUiState): MobileUiState = copy(
+    connection = reuse(previous.connection, connection),
+    advertisedEndpoints = reuse(previous.advertisedEndpoints, advertisedEndpoints),
+    capabilities = reuseEach(previous.capabilities, capabilities) { it.provider },
+    cookOrder = reuseEach(previous.cookOrder, cookOrder) { it.accountId },
+    threads = reuseEach(previous.threads, threads) { it.threadId },
+    recentSessions = reuseEach(previous.recentSessions, recentSessions) { it.id },
+    recentCwds = reuse(previous.recentCwds, recentCwds),
+    activeSnapshot = activeSnapshot?.reusing(previous.activeSnapshot),
+    watchedSession = watchedSession?.reusing(previous.watchedSession),
+    lastCommandAck = reuse(previous.lastCommandAck, lastCommandAck),
+    alertHead = reuse(previous.alertHead, alertHead),
+    recentAlerts = reuseEach(previous.recentAlerts, recentAlerts) { it.id },
+)

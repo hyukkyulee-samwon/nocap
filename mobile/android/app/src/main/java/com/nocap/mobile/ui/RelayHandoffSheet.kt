@@ -98,7 +98,8 @@ internal fun RelayHandoffSheet(
                     style = MaterialTheme.typography.labelMedium, color = skin.inkMuted)
                 if (preview.changedFiles.isNotEmpty()) {
                     var allFiles by remember(preview) { mutableStateOf(false) }
-                    Text(preview.changedFiles.joinToString("\n"), style = MaterialTheme.typography.bodySmall,
+                    val changedFiles = remember(preview) { preview.changedFiles.joinToString("\n") }
+                    Text(changedFiles, style = MaterialTheme.typography.bodySmall,
                         maxLines = if (allFiles) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
                     if (preview.changedFiles.size > 3) TextButton(onClick = { allFiles = !allFiles }) {
                         Text(stringResource(if (allFiles) R.string.diff_fold_less else R.string.relay_all_files))

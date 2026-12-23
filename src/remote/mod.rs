@@ -442,6 +442,25 @@ async fn probe_tunnel(client: &reqwest::Client, base_url: &str) -> bool {
     client.get(url).timeout(CF_PROBE_TIMEOUT).send().await.is_ok_and(|r| is_tunnel_origin_ready(r.status()))
 }
 
+/// Reuses the TLS setup across periodic probes; idle pooling stays off so every probe opens a fresh connection.
+fn pinned_edge_client(host: &str, addr: SocketAddr) -> Option<reqwest::Client> {
+    const MAX_CLIENTS: usize = 4;
+    static CLIENTS: Mutex<Vec<(String, SocketAddr, reqwest::Client)>> = Mutex::new(Vec::new());
+    let mut clients = CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, client)) = clients.iter().find(|(h, a, _)| h == host && *a == addr) { return Some(client.clone()); }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(CF_PROBE_TIMEOUT)
+        .pool_max_idle_per_host(0)
+        .resolve(host, addr)
+        .build()
+        .ok()?;
+    if clients.len() >= MAX_CLIENTS { clients.remove(0); }
+    clients.push((host.to_owned(), addr, client.clone()));
+    Some(client)
+}
+
 async fn probe_tunnel_edge(base_client: &reqwest::Client, base_url: &str) -> EdgeProbeOutcome {
     let Ok(parsed) = url::Url::parse(base_url) else { return EdgeProbeOutcome::Failed };
     let host = parsed.host_str().map(str::to_owned);
@@ -456,12 +475,7 @@ async fn probe_tunnel_edge(base_client: &reqwest::Client, base_url: &str) -> Edg
         DohLookup::Empty => EdgeProbeOutcome::Failed,
         DohLookup::Resolved(ips) => {
             for ip in ips.into_iter().take(2) {
-                let Ok(pinned) = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(CF_PROBE_TIMEOUT)
-                    .resolve(&host, SocketAddr::new(IpAddr::V4(ip), port))
-                    .build() else { continue };
+                let Some(pinned) = pinned_edge_client(&host, SocketAddr::new(IpAddr::V4(ip), port)) else { continue };
                 if probe_tunnel(&pinned, base_url).await { return EdgeProbeOutcome::Healthy; }
             }
             EdgeProbeOutcome::Failed

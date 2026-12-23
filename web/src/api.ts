@@ -53,7 +53,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
       const data = text ? (JSON.parse(text) as T) : (undefined as T);
       const etag = isGet ? res.headers.get('etag') : null;
       if (etag) {
-        if (etagCache.size >= 64) etagCache.delete(etagCache.keys().next().value!);
+        if (!etagCache.delete(path) && etagCache.size >= 64) etagCache.delete(etagCache.keys().next().value!);
         etagCache.set(path, { etag, data });
       }
       return data;

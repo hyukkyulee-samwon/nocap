@@ -12,15 +12,16 @@ use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Instant, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 const VAULT_SCHEMA_VERSION: u32 = 1;
@@ -31,6 +32,14 @@ const MAX_TOOLS_PER_TURN: usize = 24;
 
 static VAULT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static MANIFEST_CACHE: Mutex<Option<CachedManifest>> = Mutex::new(None);
+
+/// Last parsed manifest, valid only while the file's path, mtime, and length are unchanged.
+struct CachedManifest {
+    path: PathBuf,
+    stamp: (SystemTime, u64),
+    manifest: Arc<VaultManifest>,
+}
 
 fn vault_write_lock() -> &'static Mutex<()> {
     VAULT_WRITE_LOCK.get_or_init(|| Mutex::new(()))
@@ -345,30 +354,90 @@ fn month_shard_path(vault_dir: &Path, month: &str) -> PathBuf {
 }
 
 pub fn load_manifest_at(vault_dir: &Path) -> VaultManifest {
+    Arc::unwrap_or_clone(load_manifest_shared(vault_dir))
+}
+
+fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
     let path = manifest_path(vault_dir);
+    // Stamp is taken before reading, so a concurrent rewrite can only cause a later re-read.
+    let stamp = fs::metadata(&path)
+        .and_then(|md| Ok((md.modified()?, md.len())))
+        .ok();
+    if let Some(stamp) = stamp {
+        let cache = MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref()
+            && cached.stamp == stamp
+            && cached.path == path
+        {
+            return Arc::clone(&cached.manifest);
+        }
+    }
     let Ok(raw) = fs::read_to_string(&path) else {
-        return VaultManifest::default();
+        return Arc::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let Ok(manifest) = serde_json::from_str::<VaultManifest>(&raw) else {
+        return Arc::default();
+    };
+    let manifest = Arc::new(manifest);
+    if let Some(stamp) = stamp {
+        *MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedManifest {
+            path,
+            stamp,
+            manifest: Arc::clone(&manifest),
+        });
+    }
+    manifest
 }
 
 fn save_manifest_at(vault_dir: &Path, manifest: &VaultManifest) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    atomic_write_private(&manifest_path(vault_dir), &bytes)
+    let result = atomic_write_private(&manifest_path(vault_dir), &bytes);
+    *MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    result
 }
 
 // ============================================================================
 // Pure-Rust Zstandard Monthly Shard Read / Write
 // ============================================================================
 
-fn read_month_shard(vault_dir: &Path, month: &str) -> io::Result<Vec<VaultSessionRecord>> {
+#[derive(Default)]
+struct ByteCounter(u64);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_len(record: &VaultSessionRecord) -> u64 {
+    let mut counter = ByteCounter::default();
+    match serde_json::to_writer(&mut counter, record) {
+        Ok(()) => counter.0,
+        Err(_) => 0,
+    }
+}
+
+fn for_each_shard_line(
+    vault_dir: &Path,
+    month: &str,
+    on_line: impl FnMut(&str),
+) -> io::Result<()> {
     let path = month_shard_path(vault_dir, month);
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(());
     }
+    read_transcript_lines(&path, true, on_line)
+}
+
+fn read_month_shard(vault_dir: &Path, month: &str) -> io::Result<Vec<VaultSessionRecord>> {
     let mut records = Vec::new();
-    read_transcript_lines(&path, true, |line| {
+    for_each_shard_line(vault_dir, month, |line| {
         if let Ok(rec) = serde_json::from_str::<VaultSessionRecord>(line) {
             records.push(rec);
         }
@@ -414,9 +483,24 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
-fn redact_prefix_tokens(input: &str, prefix: &str, min_tail_len: usize, hits: &mut u64) -> String {
+/// `(gate, [(prefix, min_tail_len)])`: every prefix in a group contains its gate, so one failed
+/// gate scan rules out the whole group.
+const SECRET_PREFIX_GROUPS: &[(&str, &[(&str, usize)])] = &[
+    ("sk-", &[("sk-ant-", 20), ("sk-proj-", 20), ("sk-", 24)]),
+    ("AIza", &[("AIza", 28)]),
+    ("gh", &[("ghp_", 24), ("gho_", 24), ("ghu_", 24), ("ghs_", 24)]),
+    ("github_pat_", &[("github_pat_", 24)]),
+    ("xox", &[("xoxb-", 18), ("xoxp-", 18), ("xoxa-", 18), ("xoxr-", 18)]),
+];
+
+fn redact_prefix_tokens<'a>(
+    input: Cow<'a, str>,
+    prefix: &str,
+    min_tail_len: usize,
+    hits: &mut u64,
+) -> Cow<'a, str> {
     if !input.contains(prefix) {
-        return input.to_owned();
+        return input;
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -443,14 +527,14 @@ fn redact_prefix_tokens(input: &str, prefix: &str, min_tail_len: usize, hits: &m
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn redact_pem_blocks(input: &str, hits: &mut u64) -> String {
+fn redact_pem_blocks<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains("PRIVATE KEY-----") {
-        return input.to_owned();
+        return input;
     }
-    let mut s = input.to_owned();
+    let mut s = input.into_owned();
     while let Some(start) = s.find("-----BEGIN ") {
         let Some(header_end_rel) = s[start..].find("PRIVATE KEY-----") else {
             break;
@@ -471,12 +555,12 @@ fn redact_pem_blocks(input: &str, hits: &mut u64) -> String {
             break;
         }
     }
-    s
+    Cow::Owned(s)
 }
 
-fn redact_bearer_tokens(input: &str, hits: &mut u64) -> String {
+fn redact_bearer_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains("Bearer ") {
-        return input.to_owned();
+        return input;
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -503,12 +587,12 @@ fn redact_bearer_tokens(input: &str, hits: &mut u64) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn redact_telegram_bot_tokens(input: &str, hits: &mut u64) -> String {
+fn redact_telegram_bot_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains(":AA") {
-        return input.to_owned();
+        return input;
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -541,12 +625,12 @@ fn redact_telegram_bot_tokens(input: &str, hits: &mut u64) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn redact_aws_keys(input: &str, hits: &mut u64) -> String {
+fn redact_aws_keys<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains("AKIA") {
-        return input.to_owned();
+        return input;
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -576,12 +660,12 @@ fn redact_aws_keys(input: &str, hits: &mut u64) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
-fn strip_inline_base64_data_uris(input: &str) -> String {
+fn strip_inline_base64_data_uris(input: Cow<'_, str>) -> Cow<'_, str> {
     if !input.contains(";base64,") {
-        return input.to_owned();
+        return input;
     }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len().min(4096));
@@ -616,33 +700,29 @@ fn strip_inline_base64_data_uris(input: &str) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub fn redact_secrets_in_text(raw: &str) -> (String, u64) {
+    let (cleaned, hits) = redact_secrets_cow(Cow::Borrowed(raw));
+    (cleaned.into_owned(), hits)
+}
+
+fn redact_secrets_cow(raw: Cow<'_, str>) -> (Cow<'_, str>, u64) {
     let mut hits = 0u64;
     let mut s = strip_inline_base64_data_uris(raw);
-    s = redact_pem_blocks(&s, &mut hits);
-    for (prefix, min_tail) in [
-        ("sk-ant-", 20),
-        ("sk-proj-", 20),
-        ("sk-", 24),
-        ("AIza", 28),
-        ("ghp_", 24),
-        ("gho_", 24),
-        ("ghu_", 24),
-        ("ghs_", 24),
-        ("github_pat_", 24),
-        ("xoxb-", 18),
-        ("xoxp-", 18),
-        ("xoxa-", 18),
-        ("xoxr-", 18),
-    ] {
-        s = redact_prefix_tokens(&s, prefix, min_tail, &mut hits);
+    s = redact_pem_blocks(s, &mut hits);
+    for (gate, rules) in SECRET_PREFIX_GROUPS {
+        if !s.contains(*gate) {
+            continue;
+        }
+        for (prefix, min_tail) in *rules {
+            s = redact_prefix_tokens(s, prefix, *min_tail, &mut hits);
+        }
     }
-    s = redact_aws_keys(&s, &mut hits);
-    s = redact_bearer_tokens(&s, &mut hits);
-    s = redact_telegram_bot_tokens(&s, &mut hits);
+    s = redact_aws_keys(s, &mut hits);
+    s = redact_bearer_tokens(s, &mut hits);
+    s = redact_telegram_bot_tokens(s, &mut hits);
     (s, hits)
 }
 
@@ -652,17 +732,18 @@ fn sanitize_turn_text(raw: &str, redact_secrets: bool, redactions: &mut u64) -> 
         return None;
     }
     if redact_secrets {
-        let (cleaned, hits) = redact_secrets_in_text(&s);
+        let (cleaned, hits) = redact_secrets_cow(Cow::Owned(s));
         *redactions += hits;
-        s = cleaned;
+        s = cleaned.into_owned();
     } else {
-        s = strip_inline_base64_data_uris(&s);
+        s = strip_inline_base64_data_uris(Cow::Owned(s)).into_owned();
     }
 
-    let char_count = s.chars().count();
-    if char_count > MAX_TURN_CHARS {
-        let truncated: String = s.chars().take(MAX_TURN_CHARS).collect();
-        let omitted_kb = (s.len().saturating_sub(truncated.len())) / 1024;
+    if s.len() > MAX_TURN_CHARS
+        && let Some((cut, _)) = s.char_indices().nth(MAX_TURN_CHARS)
+    {
+        let truncated = &s[..cut];
+        let omitted_kb = (s.len() - cut) / 1024;
         s = format!(
             "{}\n\n[...truncated ~{} KB oversized block for Personal AI Vault...]",
             truncated.trim_end(),
@@ -672,6 +753,8 @@ fn sanitize_turn_text(raw: &str, redact_secrets: bool, redactions: &mut u64) -> 
     let trimmed = s.trim();
     if trimmed.is_empty() {
         None
+    } else if trimmed.len() == s.len() {
+        Some(s)
     } else {
         Some(trimmed.to_owned())
     }
@@ -1471,15 +1554,6 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
 
         for ex in incoming {
             let key = ex.record.session_key.clone();
-            let clean_bytes = serde_json::to_vec(&ex.record).map(|b| b.len() as u64).unwrap_or(0);
-            let first_prompt = ex
-                .record
-                .turns
-                .iter()
-                .find(|t| t.role == "user")
-                .map(|t| preview_text(&t.text))
-                .unwrap_or_default();
-
             let should_write = match shard_map.get(&key) {
                 None => {
                     new_sessions += 1;
@@ -1501,6 +1575,14 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
             };
 
             if should_write {
+                let clean_bytes = serialized_len(&ex.record);
+                let first_prompt = ex
+                    .record
+                    .turns
+                    .iter()
+                    .find(|t| t.role == "user")
+                    .map(|t| preview_text(&t.text))
+                    .unwrap_or_default();
                 let mut source_paths = manifest
                     .sessions
                     .get(&key)
@@ -1589,7 +1671,7 @@ pub fn get_vault_status() -> VaultStatusResponse {
 }
 
 pub fn get_vault_status_at(vault_dir: &Path) -> VaultStatusResponse {
-    let manifest = load_manifest_at(vault_dir);
+    let manifest = load_manifest_shared(vault_dir);
     build_status_response(vault_dir, &manifest)
 }
 
@@ -1634,8 +1716,8 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
     let mut min_ts: Option<DateTime<Utc>> = None;
     let mut max_ts: Option<DateTime<Utc>> = None;
 
-    let mut by_provider: BTreeMap<String, VaultProviderStats> = BTreeMap::new();
-    let mut by_month: BTreeMap<String, VaultMonthShardInfo> = BTreeMap::new();
+    let mut by_provider: BTreeMap<&str, VaultProviderStats> = BTreeMap::new();
+    let mut by_month: BTreeMap<&str, VaultMonthShardInfo> = BTreeMap::new();
 
     for m in manifest.sessions.values() {
         total_user_turns += m.user_turns as u64;
@@ -1650,7 +1732,7 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
         max_ts = Some(max_ts.map_or(m.ended_at, |cur| cur.max(m.ended_at)));
 
         let p_entry = by_provider
-            .entry(m.provider.clone())
+            .entry(m.provider.as_str())
             .or_insert_with(|| VaultProviderStats {
                 provider: m.provider.clone(),
                 sessions: 0,
@@ -1670,7 +1752,7 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
         }
 
         let mo_entry = by_month
-            .entry(m.month.clone())
+            .entry(m.month.as_str())
             .or_insert_with(|| VaultMonthShardInfo {
                 month: m.month.clone(),
                 sessions: 0,
@@ -1710,9 +1792,10 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
     let mut months: Vec<VaultMonthShardInfo> = by_month.into_values().collect();
     months.sort_by(|a, b| b.month.cmp(&a.month));
 
-    let mut recent_sessions: Vec<VaultSessionMeta> = manifest.sessions.values().cloned().collect();
-    recent_sessions.sort_by(|a, b| b.ended_at.cmp(&a.ended_at));
-    recent_sessions.truncate(20);
+    let mut newest_first: Vec<&VaultSessionMeta> = manifest.sessions.values().collect();
+    newest_first.sort_by(|a, b| b.ended_at.cmp(&a.ended_at));
+    let recent_sessions: Vec<VaultSessionMeta> =
+        newest_first.into_iter().take(20).cloned().collect();
 
     VaultStatusResponse {
         vault_dir: vault_dir.to_string_lossy().into_owned(),
@@ -1748,12 +1831,20 @@ pub fn get_vault_session_at(
     vault_dir: &Path,
     session_key: &str,
 ) -> io::Result<Option<VaultSessionRecord>> {
-    let manifest = load_manifest_at(vault_dir);
+    let manifest = load_manifest_shared(vault_dir);
     let Some(meta) = manifest.sessions.get(session_key) else {
         return Ok(None);
     };
-    let records = read_month_shard(vault_dir, &meta.month)?;
-    Ok(records.into_iter().find(|r| r.session_key == session_key))
+    let quoted_key = serde_json::to_string(session_key).unwrap_or_default();
+    let mut found: Option<VaultSessionRecord> = None;
+    for_each_shard_line(vault_dir, &meta.month, |line| {
+        if found.is_none() && line.contains(&quoted_key) {
+            found = serde_json::from_str::<VaultSessionRecord>(line)
+                .ok()
+                .filter(|r| r.session_key == session_key);
+        }
+    })?;
+    Ok(found)
 }
 
 fn make_snippet(text: &str, query_lower: &str) -> String {
@@ -1785,6 +1876,57 @@ pub fn search_vault(
     search_vault_at(&default_vault_dir(), query, provider_filter, limit)
 }
 
+/// Matching sessions of one shard: total count plus the last `limit` in file order, each with its
+/// matched turn split off and the remaining turns dropped.
+type MonthMatches = (usize, VecDeque<(VaultSessionRecord, VaultTurn)>);
+
+fn search_month_shard(
+    vault_dir: &Path,
+    month: &str,
+    provider: Option<&str>,
+    limit: usize,
+    matches: &impl Fn(&str) -> bool,
+) -> io::Result<MonthMatches> {
+    let mut total = 0usize;
+    let mut newest: VecDeque<(VaultSessionRecord, VaultTurn)> = VecDeque::new();
+    for_each_shard_line(vault_dir, month, |line| {
+        let Ok(mut rec) = serde_json::from_str::<VaultSessionRecord>(line) else {
+            return;
+        };
+        if provider.is_some_and(|p| rec.provider != p) {
+            return;
+        }
+
+        // Match project name or turns (prefer user turn match if both match)
+        let mut matched_turn: Option<usize> = None;
+        for (i, turn) in rec.turns.iter().enumerate() {
+            if matches(&turn.text) {
+                matched_turn = Some(i);
+                if turn.role == "user" {
+                    break;
+                }
+            }
+        }
+        if matched_turn.is_none()
+            && !rec.turns.is_empty()
+            && rec.project.as_deref().is_some_and(|p| matches(p))
+        {
+            matched_turn = Some(0);
+        }
+
+        if let Some(i) = matched_turn {
+            total += 1;
+            let turn = rec.turns.swap_remove(i);
+            rec.turns = Vec::new();
+            if newest.len() >= limit {
+                newest.pop_front();
+            }
+            newest.push_back((rec, turn));
+        }
+    })?;
+    Ok((total, newest))
+}
+
 pub fn search_vault_at(
     vault_dir: &Path,
     query: &str,
@@ -1792,7 +1934,7 @@ pub fn search_vault_at(
     limit: usize,
 ) -> io::Result<VaultSearchResponse> {
     let started = Instant::now();
-    let manifest = load_manifest_at(vault_dir);
+    let manifest = load_manifest_shared(vault_dir);
     let trimmed = crate::sessions::compose_hangul(query.trim());
     let limit = limit.clamp(1, 100);
     if trimmed.is_empty() {
@@ -1811,74 +1953,84 @@ pub fn search_vault_at(
         .map(str::to_ascii_lowercase);
 
     // Search newest months first for instant relevance
-    let mut months: Vec<String> = manifest
+    let months: Vec<&str> = manifest
         .sessions
         .values()
-        .map(|m| m.month.clone())
+        .map(|m| m.month.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .rev()
         .collect();
-    months.sort_by(|a, b| b.cmp(a));
+    let searched_months = months.len();
+
+    // Hangul syllables, digits, and spaces have no case mappings, so such queries match directly.
+    let caseless = q_lower
+        .chars()
+        .all(|c| matches!(c, '가'..='힣' | '0'..='9' | ' '));
+    let text_matches = |text: &str| {
+        if caseless {
+            text.contains(&q_lower)
+        } else {
+            text.to_lowercase().contains(&q_lower)
+        }
+    };
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(months.len());
+    let next_idx = AtomicUsize::new(0);
+    let month_results: Mutex<Vec<(usize, MonthMatches)>> =
+        Mutex::new(Vec::with_capacity(months.len()));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(month) = months.get(i) else {
+                        break;
+                    };
+                    if let Ok(found) =
+                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches)
+                    {
+                        month_results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((i, found));
+                    }
+                }
+            });
+        }
+    });
+    let mut month_results = month_results.into_inner().unwrap_or_else(|e| e.into_inner());
+    month_results.sort_by_key(|(i, _)| *i);
 
     let mut hits = Vec::new();
     let mut total_hits = 0usize;
-    let mut searched_months = 0usize;
-
-    for month in &months {
-        searched_months += 1;
-        let Ok(records) = read_month_shard(vault_dir, month) else {
-            continue;
-        };
-        for rec in records.into_iter().rev() {
-            if let Some(ref p) = prov
-                && rec.provider != *p
-            {
-                continue;
-            }
+    for (_, (month_total, newest)) in month_results {
+        total_hits += month_total;
+        let remaining = limit - hits.len();
+        for (rec, turn) in newest.into_iter().rev().take(remaining) {
             let source_deleted = manifest
                 .sessions
                 .get(&rec.session_key)
                 .is_some_and(|m| m.source_deleted);
-
-            // Match project name or turns (prefer user turn match if both match)
-            let mut matched_turn: Option<&VaultTurn> = None;
-            for turn in &rec.turns {
-                if turn.text.to_lowercase().contains(&q_lower) {
-                    matched_turn = Some(turn);
-                    if turn.role == "user" {
-                        break;
-                    }
-                }
-            }
-            if matched_turn.is_none()
-                && rec
-                    .project
-                    .as_deref()
-                    .is_some_and(|p| p.to_lowercase().contains(&q_lower))
-            {
-                matched_turn = rec.turns.first();
-            }
-
-            if let Some(turn) = matched_turn {
-                total_hits += 1;
-                if hits.len() < limit {
-                    hits.push(VaultSearchHit {
-                        session_key: rec.session_key,
-                        provider: rec.provider,
-                        month: rec.month,
-                        started_at: rec.started_at,
-                        ended_at: rec.ended_at,
-                        project: rec.project,
-                        models: rec.models,
-                        source_deleted,
-                        role: turn.role.clone(),
-                        turn_ts: turn.ts,
-                        snippet: make_snippet(&turn.text, &q_lower),
-                        user_turns: rec.user_turns,
-                        assistant_turns: rec.assistant_turns,
-                    });
-                }
-            }
+            hits.push(VaultSearchHit {
+                session_key: rec.session_key,
+                provider: rec.provider,
+                month: rec.month,
+                started_at: rec.started_at,
+                ended_at: rec.ended_at,
+                project: rec.project,
+                models: rec.models,
+                source_deleted,
+                role: turn.role,
+                turn_ts: turn.ts,
+                snippet: make_snippet(&turn.text, &q_lower),
+                user_turns: rec.user_turns,
+                assistant_turns: rec.assistant_turns,
+            });
         }
     }
 
@@ -1907,7 +2059,7 @@ pub fn export_vault_to_dir(
     format: VaultExportFormat,
 ) -> io::Result<VaultExportResult> {
     let started = Instant::now();
-    let manifest = load_manifest_at(vault_dir);
+    let manifest = load_manifest_shared(vault_dir);
     fs::create_dir_all(out_dir)?;
 
     let out_path = out_dir.join(format.filename());
