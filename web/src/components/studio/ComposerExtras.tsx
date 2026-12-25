@@ -106,7 +106,7 @@ function tokenAt(draft: string, caret: number, provider: ProviderKind, filesAllo
   return { token, start: caret - token.length, end: caret + (draft.slice(caret).match(/^\S*/)?.[0].length ?? 0) };
 }
 
-const TOOL_CLS = 'inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] focus-visible:outline-current disabled:opacity-35';
+const TOOL_CLS = 'inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] transition-[color,background-color,translate] duration-100 ease-out motion-safe:enabled:active:translate-y-px enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--ink)] focus-visible:outline-current disabled:cursor-default disabled:opacity-35';
 const toolLabels = (ko: boolean) => ({ slash: ko ? '슬래시 명령' : 'Slash commands', skill: ko ? '스킬 ($)' : 'Skills ($)', file: ko ? '파일 언급' : 'Mention file' });
 
 export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | null>, draft: string, setDraft: (value: string) => void, provider: ProviderKind, cwd: string | null | undefined, cap: ProviderCapabilities | undefined, privacy: boolean, ko: boolean, locked: boolean) {
