@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Bot,
   Clock,
@@ -8,6 +8,7 @@ import {
   Plus,
   Presentation,
   RefreshCw,
+  Search,
   Shield,
   Undo2,
   X,
@@ -16,9 +17,9 @@ import type { Lang } from '../../i18n';
 import { HttpError } from '../../api';
 import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
 import { providerAccent } from '../../utils';
-import { BOTS_TEXT, botsTr, gateDenyLabel } from '../../botsI18n';
+import { botOutcomeLabel, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
-import { ModalShell, Notice, useEscape, useLatest } from '../modalShared';
+import { isModalOpen, ModalShell, Notice, useEscape, useLatest } from '../modalShared';
 import { BotCard } from './BotCard';
 import { BotEditorModal, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
@@ -27,6 +28,7 @@ import {
   botDeferredUntil,
   FALLBACK_BOT_TEMPLATES,
   maskBotName,
+  maskBotPath,
   type BotsNavigation,
   type BotTemplate,
   type BotView,
@@ -35,7 +37,14 @@ import {
   type NeedsYouItem,
   type UpdateBotRequest,
 } from './botsTypes';
-import { NeedsYouInbox } from './NeedsYouInbox';
+import {
+  CARD_FOCUS_RING,
+  foldSearchText,
+  isCardFocusVisible,
+  NeedsYouInbox,
+  needsYouSearchText,
+  type NeedsYouInboxHandle,
+} from './NeedsYouInbox';
 import { TemplatePickerModal } from './TemplatePickerModal';
 
 export interface BotsViewProps {
@@ -51,7 +60,29 @@ export interface BotsViewProps {
   onToast: (msg: string) => void;
 }
 
+type BotsTab = 'bots' | 'needs_you';
 type ProviderFilter = 'all' | 'auto' | ProviderKind;
+
+const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+const INTERACTIVE = `button, a, summary, [role="button"], ${EDITABLE}`;
+const LIST_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Enter', 'Escape']);
+const SEARCH_KEYCAPS = ['⌘F', '↑↓', '↵'];
+
+/** The text a bot can be found by. Whatever the masks hide stays out of it. */
+function botSearchText(bot: BotView, index: number, lang: Lang, privacy: boolean, presentationMode: boolean): string {
+  const { spec, status, last_outcome: outcome } = bot;
+  return foldSearchText([
+    maskBotName(spec.name, index, presentationMode),
+    maskBotPath(spec.cwd, privacy, presentationMode),
+    spec.model,
+    spec.provider ?? `auto ${BOTS_TEXT[lang].labelAutoProvider}`,
+    status,
+    botStatusLabel(status, lang),
+    outcome,
+    outcome && botOutcomeLabel(outcome, lang),
+    ...(privacy || presentationMode ? [] : [spec.prompt, spec.description]),
+  ]);
+}
 
 /** Keeps previous object identities for unchanged polled rows so memoized cards skip rendering. */
 function reuseUnchanged<T>(prev: T[], next: T[], idOf: (item: T) => string): T[] {
@@ -81,8 +112,14 @@ export function BotsView({
   const txt = BOTS_TEXT[lang];
   const t = botsTr(lang);
 
-  const [tab, setTab] = useState<'bots' | 'needs_you'>('bots');
+  const [tab, setTab] = useState<BotsTab>('bots');
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
+  const [query, setQuery] = useState('');
+  // The card arrow keys continue from. Only keyboard focus draws the ring (`visible`); a click just moves the position.
+  const [focusedCard, setFocusedCard] = useState<{ id: string; visible: boolean } | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const inboxRef = useRef<NeedsYouInboxHandle | null>(null);
   const [bots, setBots] = useState<BotView[]>([]);
   const [activeRunCount, setActiveRunCount] = useState(0);
   const [pendingNeedsYouCount, setPendingNeedsYouCount] = useState(0);
@@ -180,17 +217,37 @@ export function BotsView({
     };
   }, [active, hasActiveRuns, loadFleet]);
 
+  const switchTab = useCallback((next: BotsTab) => {
+    setTab(next);
+    setFocusedCard(null);
+  }, []);
+
+  /** Opens the inbox on one item. A search left over from before must not hide it. */
+  const revealNeedsYou = useCallback(
+    (id: string | null) => {
+      setQuery('');
+      setHighlightNeedsYouId(id);
+      switchTab('needs_you');
+    },
+    [switchTab],
+  );
+
   // Handle incoming deep-link navigation (`window.__nocapOpenBots` / notifications)
   useEffect(() => {
     if (!navigation) return;
-    setTab(navigation.tab);
     if (navigation.tab === 'needs_you') {
-      setHighlightNeedsYouId(navigation.targetId ?? null);
-    } else if (navigation.targetId) {
-      setRunsTargetId(navigation.targetId);
+      revealNeedsYou(navigation.targetId ?? null);
+    } else {
+      switchTab('bots');
+      if (navigation.targetId) setRunsTargetId(navigation.targetId);
     }
     onNavigated?.(navigation);
-  }, [navigation, onNavigated]);
+  }, [navigation, onNavigated, revealNeedsYou, switchTab]);
+
+  // Text typed before a mask went on can itself name what the mask hides.
+  useLayoutEffect(() => {
+    if (privacy || presentationMode) setQuery('');
+  }, [privacy, presentationMode]);
 
   // The Undo offer expires on its own, and an open editor supersedes it.
   useEffect(() => {
@@ -242,10 +299,9 @@ export function BotsView({
   const handleOpenNeedsYou = useCallback(
     (botId: string) => {
       const first = needsYouItemsRef.current.find(n => n.bot_id === botId && n.status === 'pending');
-      setHighlightNeedsYouId(first?.id ?? null);
-      setTab('needs_you');
+      revealNeedsYou(first?.id ?? null);
     },
-    [needsYouItemsRef],
+    [needsYouItemsRef, revealNeedsYou],
   );
 
   const handleDryRun = useCallback(
@@ -457,11 +513,143 @@ export function BotsView({
     return { armed, running: activeRunCount, gated, queued, needsYou: pendingNeedsYouCount };
   }, [activeRunCount, bots, pendingNeedsYouCount]);
 
+  const searchTokens = useMemo(() => foldSearchText([query]).split(/\s+/).filter(Boolean), [query]);
+  const hasActiveSearch = searchTokens.length > 0;
+
   const filteredBots = useMemo(() => {
-    if (providerFilter === 'all') return bots;
-    if (providerFilter === 'auto') return bots.filter(b => !b.spec.provider);
-    return bots.filter(b => b.spec.provider === providerFilter);
-  }, [bots, providerFilter]);
+    if (providerFilter === 'all' && !hasActiveSearch) return bots;
+    return bots.filter((b, index) => {
+      if (providerFilter !== 'all' && (b.spec.provider || 'auto') !== providerFilter) return false;
+      if (!hasActiveSearch) return true;
+      const text = botSearchText(b, index, lang, privacy, presentationMode);
+      return searchTokens.every(token => text.includes(token));
+    });
+  }, [bots, hasActiveSearch, lang, presentationMode, privacy, providerFilter, searchTokens]);
+
+  // Items of a deleted bot are numbered by their place in the full list, so filtering never renames a masked card.
+  const needsYouIndexById = useMemo(() => {
+    const index = new Map(botIndexById);
+    needsYouItems.forEach((item, i) => {
+      if (!index.has(item.bot_id)) index.set(item.bot_id, i);
+    });
+    return index;
+  }, [botIndexById, needsYouItems]);
+
+  const filteredNeedsYou = useMemo(() => {
+    if (!hasActiveSearch) return needsYouItems;
+    return needsYouItems.filter(item => {
+      const text = needsYouSearchText(item, needsYouIndexById.get(item.bot_id) ?? 0, lang, privacy, presentationMode);
+      return searchTokens.every(token => text.includes(token));
+    });
+  }, [hasActiveSearch, lang, needsYouIndexById, needsYouItems, presentationMode, privacy, searchTokens]);
+
+  const shownCount = tab === 'bots' ? filteredBots.length : filteredNeedsYou.length;
+  const totalCount = tab === 'bots' ? bots.length : needsYouItems.length;
+  const searchLabel =
+    tab === 'bots'
+      ? t('봇 이름, 작업 경로(cwd), 모델, 프롬프트, 상태 검색...', 'Search bots by name, workspace/cwd, model, prompt, or status...')
+      : t('봇 이름, 요약, 변경 파일 경로 검색...', 'Search Needs You by bot name, summary, or diff paths...');
+
+  const clearSearch = useCallback(() => {
+    setQuery('');
+    searchInputRef.current?.focus();
+  }, []);
+  const clearFilters = () => {
+    setProviderFilter('all');
+    clearSearch();
+  };
+
+  /** Moves the arrow-key position to a card. A card that already shows its ring keeps it. */
+  const focusCard = useCallback((id: string, visible = false) => {
+    setFocusedCard(cur => (cur?.id === id && (cur.visible || !visible) ? cur : { id, visible }));
+  }, []);
+
+  // Escape stays on the input: `useEscape` would register the search bar as an open modal.
+  const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Escape' || !active || isModalOpen() || e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (query) {
+      e.stopPropagation();
+      setQuery('');
+    } else {
+      searchInputRef.current?.blur();
+    }
+  };
+
+  const handleKeyRef = useLatest((e: KeyboardEvent) => {
+    if (!active || isModalOpen() || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    const input = searchInputRef.current;
+    const target = e.target instanceof Element ? e.target : null;
+    const chord = e.metaKey || e.ctrlKey;
+
+    // A Hangul layout reports the jamo as `key`, so there the physical F key decides.
+    if (chord && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'f' || (e.code === 'KeyF' && !/^[a-z]$/i.test(e.key)))) {
+      if (!input) return;
+      e.preventDefault();
+      input.focus();
+      input.select();
+      return;
+    }
+
+    if (!LIST_KEYS.has(e.key)) return;
+    const editing = Boolean(target?.closest(EDITABLE));
+    const cardAttr = tab === 'bots' ? 'data-bot-card-id' : 'data-ny-card-id';
+    const cards = Array.from(rootRef.current?.querySelectorAll<HTMLElement>(`[${cardAttr}]`) ?? []);
+    const at = focusedCard ? cards.findIndex(el => el.getAttribute(cardAttr) === focusedCard.id) : -1;
+
+    if (e.key === 'Escape') {
+      if (editing) return;
+      if (query) {
+        e.preventDefault();
+        setQuery('');
+      } else if (at >= 0) {
+        e.preventDefault();
+        setFocusedCard(null);
+        if (document.activeElement === cards[at]) cards[at].blur();
+      }
+      return;
+    }
+
+    if (loading || chord || e.altKey || e.shiftKey) return;
+    if (editing && !(target === input && e.key === 'ArrowDown')) return;
+
+    const moveTo = (index: number) => {
+      const el = cards[index];
+      if (!el) return;
+      e.preventDefault();
+      focusCard(el.getAttribute(cardAttr) ?? '', true);
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: 'nearest' });
+    };
+
+    if (e.key === 'ArrowDown') {
+      moveTo(target === input ? 0 : Math.min(at + 1, cards.length - 1));
+    } else if (e.key === 'ArrowUp') {
+      if (at === 0 && input) {
+        e.preventDefault();
+        input.focus();
+      } else {
+        moveTo(Math.max(at - 1, 0));
+      }
+    } else if (e.key === 'Enter' && focusedCard && at >= 0) {
+      // Only a card that shows its focus, or holds it, answers to Enter. Its buttons keep their own.
+      if (target?.closest(INTERACTIVE) || !(focusedCard.visible || target === cards[at])) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (tab === 'needs_you') {
+        inboxRef.current?.activateItem(focusedCard.id);
+      } else {
+        const bot = filteredBots.find(b => b.spec.id === focusedCard.id);
+        if (bot) handleOpenRuns(bot);
+      }
+    }
+  });
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (e: KeyboardEvent) => handleKeyRef.current(e);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [active, handleKeyRef]);
 
   const defaultCwd = useMemo(() => bots[0]?.spec.cwd ?? '', [bots]);
   const runsTargetBot = useMemo(
@@ -474,7 +662,7 @@ export function BotsView({
   );
 
   return (
-    <div className="space-y-4">
+    <div ref={rootRef} className="space-y-4">
       {/* Top Field Instrument Control Deck */}
       <section className="bento-hero space-y-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -509,7 +697,7 @@ export function BotsView({
             <SegmentedControl
               ariaLabel={txt.deckTitle}
               value={tab}
-              onChange={setTab}
+              onChange={switchTab}
               options={[
                 {
                   id: 'bots',
@@ -611,7 +799,7 @@ export function BotsView({
 
           <button
             type="button"
-            onClick={() => setTab('needs_you')}
+            onClick={() => switchTab('needs_you')}
             className="te-well flex cursor-pointer items-center justify-between px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
           >
             <div>
@@ -630,6 +818,65 @@ export function BotsView({
 
       {loadError && <Notice tone="warn">{loadError}</Notice>}
 
+      {/* Search Instrument: one bar for both sub-views */}
+      {!loading && (
+        <div
+          role="search"
+          className="te-well flex min-w-0 items-center gap-2.5 px-3 py-2 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden />
+          <input
+            ref={searchInputRef}
+            type="text"
+            role="searchbox"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            onFocus={() => setFocusedCard(null)}
+            onKeyDown={handleSearchKeyDown}
+            placeholder={searchLabel}
+            aria-label={searchLabel}
+            aria-keyshortcuts="Meta+F Control+F"
+            autoComplete="off"
+            spellCheck={false}
+            className="min-w-0 flex-1 scroll-mt-20 bg-transparent text-xs text-ellipsis text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={clearSearch}
+              aria-label={t('검색 지우기', 'Clear search')}
+              title={t('검색 지우기', 'Clear search') + ' · Esc'}
+              className="shrink-0 cursor-pointer rounded-[4px] p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden />
+            </button>
+          )}
+          <span
+            aria-hidden
+            className={`shrink-0 font-mono-num text-[11px] font-semibold ${shownCount < totalCount ? 'text-[var(--ink)]' : 'text-[var(--ink-muted)]'}`}
+          >
+            {shownCount} / {totalCount}
+          </span>
+          <span role="status" className="sr-only">
+            {t(`${totalCount}개 중 ${shownCount}개 표시`, `Showing ${shownCount} of ${totalCount}`)}
+          </span>
+          <span
+            aria-hidden
+            title={t('⌘F 검색 · ↑↓ 이동 · ↵ 열기', '⌘F search · ↑↓ move · ↵ open')}
+            className="hidden shrink-0 items-center gap-1 border-l border-dashed border-[var(--border)] pl-2.5 md:flex"
+          >
+            {SEARCH_KEYCAPS.map(cap => (
+              <kbd
+                key={cap}
+                className="rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[10px] leading-none text-[var(--ink-muted)] shadow-[0_1px_0_var(--border-strong)]"
+              >
+                {cap}
+              </kbd>
+            ))}
+          </span>
+        </div>
+      )}
+
       {/* Active Sub-View: Bots Fleet vs Needs You Inbox */}
       {loading ? (
         <div className="flex items-center justify-center gap-2 py-20 font-mono-num text-xs text-[var(--ink-muted)]">
@@ -638,7 +885,8 @@ export function BotsView({
         </div>
       ) : tab === 'needs_you' ? (
         <NeedsYouInbox
-          items={needsYouItems}
+          ref={inboxRef}
+          items={filteredNeedsYou}
           filter={needsYouFilter}
           loading={refreshing}
           lang={lang}
@@ -646,7 +894,13 @@ export function BotsView({
           presentationMode={presentationMode}
           highlightId={highlightNeedsYouId}
           busyKeys={needsYouBusyKeys}
-          botIndexById={botIndexById}
+          botIndexById={needsYouIndexById}
+          hasActiveSearch={hasActiveSearch}
+          totalCount={needsYouItems.length}
+          onClearSearch={clearSearch}
+          focusedId={focusedCard?.id ?? null}
+          focusVisible={focusedCard?.visible}
+          onFocusItem={focusCard}
           onFilterChange={setNeedsYouFilter}
           onRefresh={handleRefresh}
           onRespond={handleRespondNeedsYou}
@@ -690,7 +944,24 @@ export function BotsView({
             </div>
           )}
 
-          {filteredBots.length === 0 ? (
+          {bots.length > 0 && filteredBots.length === 0 ? (
+            <div className="bento-card space-y-3 px-6 py-12 text-center">
+              <div className="mx-auto flex size-10 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)]">
+                <Search className="h-5 w-5" aria-hidden />
+              </div>
+              <h3 className="text-sm font-bold text-[var(--ink)]">
+                {t('일치하는 봇이 없습니다', 'No bots match the current filter')}
+              </h3>
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+                <span>{t('필터 초기화', 'Clear filters')}</span>
+              </button>
+            </div>
+          ) : bots.length === 0 ? (
             <div className="bento-card space-y-3 px-6 py-12 text-center">
               <div className="mx-auto flex size-10 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)]">
                 <Bot className="h-5 w-5" aria-hidden />
@@ -726,26 +997,40 @@ export function BotsView({
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
               {filteredBots.map((b, idx) => {
                 const fleetIdx = botIndexById.get(b.spec.id) ?? idx;
+                const isFocused = focusedCard?.id === b.spec.id;
                 return (
-                  <BotCard
+                  // A one-column grid, so the card still fills its row like the direct grid child it used to be.
+                  <div
                     key={b.spec.id}
-                    bot={b}
-                    index={fleetIdx}
-                    lang={lang}
-                    privacy={privacy}
-                    presentationMode={presentationMode}
-                    accounts={accounts}
-                    protectedCapacity={protectedCapacity}
-                    dryRunResult={dryRunMap[b.spec.id] ?? null}
-                    busyAction={cardBusy[b.spec.id] ?? null}
-                    onDryRun={handleDryRun}
-                    onRunNow={handleRunNow}
-                    onOpenRuns={handleOpenRuns}
-                    onEdit={handleEdit}
-                    onToggleEnabled={handleToggleEnabled}
-                    onDelete={handleRequestDelete}
-                    onOpenNeedsYou={handleOpenNeedsYou}
-                  />
+                    data-bot-card-id={b.spec.id}
+                    role="group"
+                    aria-label={maskBotName(b.spec.name, fleetIdx, presentationMode)}
+                    tabIndex={isFocused ? 0 : -1}
+                    onPointerDown={() => focusCard(b.spec.id)}
+                    onFocus={e => focusCard(b.spec.id, isCardFocusVisible(e))}
+                    className={`grid min-w-0 scroll-mt-20 scroll-mb-4 grid-cols-1 rounded-[10px] outline-none ${
+                      isFocused && focusedCard.visible ? CARD_FOCUS_RING : ''
+                    }`}
+                  >
+                    <BotCard
+                      bot={b}
+                      index={fleetIdx}
+                      lang={lang}
+                      privacy={privacy}
+                      presentationMode={presentationMode}
+                      accounts={accounts}
+                      protectedCapacity={protectedCapacity}
+                      dryRunResult={dryRunMap[b.spec.id] ?? null}
+                      busyAction={cardBusy[b.spec.id] ?? null}
+                      onDryRun={handleDryRun}
+                      onRunNow={handleRunNow}
+                      onOpenRuns={handleOpenRuns}
+                      onEdit={handleEdit}
+                      onToggleEnabled={handleToggleEnabled}
+                      onDelete={handleRequestDelete}
+                      onOpenNeedsYou={handleOpenNeedsYou}
+                    />
+                  </div>
                 );
               })}
             </div>
@@ -815,10 +1100,7 @@ export function BotsView({
         privacy={privacy}
         presentationMode={presentationMode}
         onClose={() => setRunsTargetId(null)}
-        onOpenNeedsYouItem={nyId => {
-          setHighlightNeedsYouId(nyId);
-          setTab('needs_you');
-        }}
+        onOpenNeedsYouItem={revealNeedsYou}
       />
 
       {deleteTarget && !presentationMode && (
