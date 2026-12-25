@@ -216,10 +216,29 @@ wire! {
         #[serde(default, skip_serializing_if = "is_false")] pub suppress_always_allow_rule: bool,
         pub revision: u64, pub created_at: String,
     }
-    /// `decision` is "accept" | "accept_session" | "decline" | "cancel" | an option id.
-    pub struct ApprovalResolution {
-        pub decision: String, pub answers: Option<BTreeMap<String, Vec<String>>>,
-        pub updated_input: Option<Value>, pub revision: Option<u64>,
+}
+
+/// `decision` is "accept" | "accept_session" | "decline" | "cancel" | an option id.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalResolution {
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+/// `answers` can hold replies to `UserInputQuestion::is_secret` prompts, so `Debug` never prints them.
+impl std::fmt::Debug for ApprovalResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalResolution")
+            .field("decision", &self.decision)
+            .field_with("answers", |f| f.write_str(if self.answers.is_some() { r#"Some("<redacted>")"# } else { "None" }))
+            .field("updated_input", &self.updated_input)
+            .field("revision", &self.revision)
+            .finish()
     }
 }
 
@@ -1454,6 +1473,24 @@ mod tests {
         })).unwrap();
         assert_eq!(legacy, WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "sess-1".into(), supports_delta: false });
         assert!(to_value(&legacy).unwrap().get("supports_delta").is_none());
+    }
+
+    #[test]
+    fn approval_resolution_debug_redacts_answers_and_keeps_the_wire_shape() {
+        let wire = json!({"decision": "accept", "answers": {"token": ["hunter2"]}, "revision": 3});
+        let res: ApprovalResolution = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(&res).unwrap(), wire);
+        assert_eq!(
+            format!("{res:?}"),
+            r#"ApprovalResolution { decision: "accept", answers: Some("<redacted>"), updated_input: None, revision: Some(3) }"#
+        );
+        let msg = WsClientMsg::ResolveApproval { command_id: "c".into(), approval_id: "a".into(), resolution: res };
+        for dbg in [format!("{msg:?}"), format!("{msg:#?}")] {
+            assert!(dbg.contains("<redacted>") && !dbg.contains("hunter2") && !dbg.contains("token"), "{dbg}");
+        }
+        let bare: ApprovalResolution = from_value(json!({"decision": "decline"})).unwrap();
+        assert_eq!(to_value(&bare).unwrap(), json!({"decision": "decline"}));
+        assert!(format!("{bare:?}").contains("answers: None"));
     }
 
     #[test]

@@ -2210,7 +2210,6 @@ fn build_provider_timeline(
     out
 }
 
-#[optimize(size)]
 fn aggregate_recap(
     home: &Path,
     files: &[Arc<CachedRecapFile>],

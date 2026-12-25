@@ -2,6 +2,7 @@
 pub mod bots_client;
 #[allow(unused_imports)]
 pub use bots_client::run_cli_bots;
+use bots_client::loopback_http;
 
 use crate::{PerksReport, advisor, models::*, news, perks, providers, store::Store};
 use crate::routing::{self, ExecutionPlan, RoutingQuery};
@@ -10,8 +11,13 @@ use serde_json::{Value, json};
 use std::{fmt::Write as _, sync::OnceLock, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-const SERVER_URL: &str = "http://127.0.0.1:4747";
+/// The local daemon's base URL, honoring `NOCAP_PORT`.
+fn server_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| format!("http://127.0.0.1:{}", crate::server_port()))
+}
 
+/// Provider and feed requests, which respect the user's proxy. Daemon requests use `loopback_http`.
 fn http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(providers::build_http_client)
@@ -111,10 +117,9 @@ fn format_cook_order(dash: &DashboardResponse, query: &RoutingQuery, lang: &str)
     let plan = routing::plan_execution(dash, query);
     if plan.selected.is_none() {
         if dash.accounts.is_empty() {
-            return pick(ko,
-                "연결된 계정이 없습니다. http://127.0.0.1:4747 에서 로컬 감지 또는 계정을 추가해 주세요.",
-                "No connected accounts found in nocap. Run local discovery or add an account at http://127.0.0.1:4747.",
-            ).into();
+            let base = server_url();
+            return if ko { format!("연결된 계정이 없습니다. {base} 에서 로컬 감지 또는 계정을 추가해 주세요.") }
+                else { format!("No connected accounts found in nocap. Run local discovery or add an account at {base}.") };
         }
         if let Some(model) = query.model.as_deref() {
             return if ko { format!("‘{model}’ 모델에 맞는 사용 가능한 계정이 없습니다.") }
@@ -275,7 +280,7 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
 - `nocap status [--lang ko|en]` — Full quota breakdown for every connected account + 30-day local-TZ deadline agenda + codex-reset.com odds.
 - `nocap perks [--country CODE] [--json] [--lang ko|en]` — Show subscription benefits, claim status, and availability in the selected country.
 - `nocap refresh [--lang ko|en]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
-- `nocap open` — Open the visual dashboard (http://127.0.0.1:4747).
+- `nocap open` — Open the visual dashboard ({}).
 
 ## Response Style
 - Lead with **#1 COOK FIRST**: account name, plan tier, which native app to open, remaining tokens/value, and soonest local-TZ expiry.
@@ -283,7 +288,7 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
 - Never read or expose `~/Library/Application Support/nocap/store.json`.
 
 [nocap:skill] end of guide"#,
-        env!("CARGO_PKG_VERSION")
+        env!("CARGO_PKG_VERSION"), server_url()
     );
 }
 
@@ -305,15 +310,15 @@ async fn load_offline_dashboard(lang: &str, with_news: bool, force_refresh: bool
 }
 
 async fn fetch_text_for_client(task: Option<&str>, full: bool, force_refresh: bool, lang: &str) -> Result<String, String> {
-    let client = http();
+    let (client, base) = (loopback_http(), server_url());
     let norm_lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
     if force_refresh {
-        let _ = client.post(format!("{SERVER_URL}/api/refresh?lang={norm_lang}")).timeout(Duration::from_secs(12)).send().await;
+        let _ = client.post(format!("{base}/api/refresh?lang={norm_lang}")).timeout(Duration::from_secs(12)).send().await;
     }
     let mut query: Vec<(&str, &str)> = vec![("lang", norm_lang)];
     if let Some(t) = task.map(str::trim).filter(|s| !s.is_empty()) { query.push(("task", t)); }
     if full { query.push(("full", "1")); }
-    if let Ok(resp) = client.get(format!("{SERVER_URL}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await
+    if let Ok(resp) = client.get(format!("{base}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await
         && resp.status().is_success()
         && let Ok(text) = resp.text().await
         && !text.trim().is_empty()
@@ -447,11 +452,11 @@ fn format_online_status_bar(dash: &Value, task: Option<&str>) -> Option<String> 
 
 async fn cli_dashboard(lang: &str, with_news: bool, refresh: bool) -> Result<DashboardResponse, String> {
     let lang = if lang.eq_ignore_ascii_case("ko") { "ko" } else { "en" };
-    let client = http();
+    let (client, base) = (loopback_http(), server_url());
     if refresh {
-        let _ = client.post(format!("{SERVER_URL}/api/refresh?lang={lang}")).timeout(Duration::from_secs(12)).send().await;
+        let _ = client.post(format!("{base}/api/refresh?lang={lang}")).timeout(Duration::from_secs(12)).send().await;
     }
-    match client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await {
+    match client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await {
         Ok(resp) if resp.status().is_success() => {
             let value = resp.json::<Value>().await.map_err(|_| "Invalid dashboard response")?;
             routing_dashboard(&value).ok_or_else(|| "Incomplete dashboard response".into())
@@ -489,7 +494,7 @@ fn anonymize_perks_report_ids(report: &mut PerksReport) {
 pub async fn get_perks_output(country: Option<&str>, json: bool, lang: &str) -> Result<String, String> {
     let country = country.map(|raw| perks::normalize_country_code(raw).ok_or("Unsupported country code")).transpose()?;
     if !matches!(lang, "en" | "ko") { return Err("Language must be ko or en".into()); }
-    let mut req = http().get(format!("{SERVER_URL}/api/perks"))
+    let mut req = loopback_http().get(format!("{}/api/perks", server_url()))
         .header(reqwest::header::ACCEPT, if json { "application/json" } else { "text/plain" })
         .query(&[("lang", lang)]).timeout(Duration::from_secs(6));
     if let Some(code) = country { req = req.query(&[("country", code)]); }
@@ -522,36 +527,38 @@ pub async fn run_cli_perks(country: Option<&str>, json: bool, lang: &str) {
 }
 
 async fn fetch_api_credits_status(timeout_secs: u64) -> Option<Value> {
-    let r = http().get(format!("{SERVER_URL}/api/api-credits/status")).timeout(Duration::from_secs(timeout_secs)).send().await.ok()?;
+    let r = loopback_http().get(format!("{}/api/api-credits/status", server_url())).timeout(Duration::from_secs(timeout_secs)).send().await.ok()?;
     r.status().is_success().then_some(r)?.json::<Value>().await.ok()
 }
 
 fn format_api_env_exports(tok: &str) -> String {
+    let base = server_url();
     format!(
-        "export OPENAI_BASE_URL=\"{SERVER_URL}/v1\"\n\
+        "export OPENAI_BASE_URL=\"{base}/v1\"\n\
          export OPENAI_API_KEY=\"{tok}\"\n\
-         export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\"\n\
+         export ANTHROPIC_BASE_URL=\"{base}/v1/anthropic\"\n\
          export ANTHROPIC_API_KEY=\"{tok}\"\n\
-         export GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
-         export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\"\n\
+         export GEMINI_BASE_URL=\"{base}\"\n\
+         export GOOGLE_GEMINI_BASE_URL=\"{base}\"\n\
          export GEMINI_API_KEY=\"{tok}\""
     )
 }
 
 fn format_api_credits_text(v: &Value, lang: &str) -> String {
-    let ko = lang.eq_ignore_ascii_case("ko");
+    let (ko, base) = (lang.eq_ignore_ascii_case("ko"), server_url());
+    let (openai_base, anthropic_base) = (format!("{base}/v1"), format!("{base}/v1/anthropic"));
     let mut out = String::with_capacity(512);
     let _ = writeln!(
         out,
-        "{} · {}: {} · {}: ${:.2} / ${:.0}/mo\nProxy: OpenAI={} | Anthropic={} | Gemini={SERVER_URL}",
+        "{} · {}: {} · {}: ${:.2} / ${:.0}/mo\nProxy: OpenAI={} | Anthropic={} | Gemini={base}",
         pick(ko, "nocap API 크레딧", "nocap API Credits"),
         pick(ko, "준비된 키", "Ready keys"),
         v["ready_key_count"].as_u64().unwrap_or(0),
         pick(ko, "잔여", "Remaining"),
         v["total_remaining_ready_usd"].as_f64().unwrap_or(0.0),
         v["total_monthly_allowance_usd"].as_f64().unwrap_or(0.0),
-        v["proxy_openai_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1"),
-        v["proxy_anthropic_base_url"].as_str().unwrap_or("http://127.0.0.1:4747/v1/anthropic"),
+        v["proxy_openai_base_url"].as_str().unwrap_or(&openai_base),
+        v["proxy_anthropic_base_url"].as_str().unwrap_or(&anthropic_base),
     );
     if let Some(arr) = v["accounts"].as_array() {
         for acc in arr {
@@ -587,7 +594,7 @@ pub async fn run_cli_api(sub: &str) {
         }
         "help" | "-h" | "--help" => println!("Usage: nocap api [status|env]\n  status  Show expiry-ordered monthly API credit pools and Keychain key status\n  env     Print shell exports to route OpenAI/Anthropic/Gemini SDKs through nocap's local proxy"),
         _ => {
-            let Some(v) = fetch_api_credits_status(5).await else { die(format!("nocap daemon is not reachable at {SERVER_URL}. Start nocap.app first.")); };
+            let Some(v) = fetch_api_credits_status(5).await else { die(format!("nocap daemon is not reachable at {}. Start nocap.app first.", server_url())); };
             println!("{}", format_api_credits_text(&v, "en"));
         }
     }
@@ -623,7 +630,7 @@ fn parse_provider_arg(raw: &str) -> Result<ProviderKind, String> {
 }
 
 fn start_5h_url(id: &str, lang: &str) -> reqwest::Url {
-    let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
+    let mut url = reqwest::Url::parse(server_url()).expect("valid local daemon URL");
     url.path_segments_mut().expect("HTTP URL").extend(["api", "accounts", id, "start-5h"]);
     url.set_query(Some(&format!("lang={lang}")));
     url
@@ -710,8 +717,8 @@ async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
     let provider = parse_provider_arg(&args.provider)?;
     let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
     let ko = lang == "ko";
-    let client = http();
-    let dash: Dash = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+    let (client, base) = (loopback_http(), server_url());
+    let dash: Dash = client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
         .json().await.map_err(|e| e.to_string())?;
     let target = if let Some(q) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -735,7 +742,7 @@ async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
 async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
     let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
     let ko = lang == "ko";
-    let client = http();
+    let (client, base) = (loopback_http(), server_url());
     let post_one = |id: String| async move {
         let resp = client.post(start_5h_url(&id, lang)).timeout(Duration::from_secs(20)).send().await
             .map_err(|e| SwitchError::from(e).to_string())?;
@@ -751,7 +758,7 @@ async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
         return Ok(if ko { format!("⏱️ 5h 타이머 시동 완료: {id} ({wl} · {via})") }
             else { format!("Started 5h timer for {id} ({wl} via {via})") });
     }
-    let dash: Value = client.get(format!("{SERVER_URL}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+    let dash: Value = client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
         .json().await.map_err(|e| e.to_string())?;
     let targets: Vec<(String, String)> = dash["accounts"].as_array().into_iter().flatten().filter_map(|a| {
@@ -800,7 +807,7 @@ async fn mcp_api_credits(lang: &str) -> Result<String, String> {
 async fn mcp_sessions(args: SessionsToolArgs) -> Result<String, String> {
     // Fetch the full recent list before applying a provider/activity filter and the display limit.
     let limit = if args.provider.is_some() || args.active { 50 } else { args.limit.unwrap_or(15).clamp(1, 50) };
-    if let Ok(resp) = http().get(format!("{SERVER_URL}/api/sessions")).query(&[("limit", limit)]).timeout(Duration::from_secs(5)).send().await
+    if let Ok(resp) = loopback_http().get(format!("{}/api/sessions", server_url())).query(&[("limit", limit)]).timeout(Duration::from_secs(5)).send().await
         && resp.status().is_success()
         && let Ok(rows) = resp.json::<Vec<SessionRow>>().await
     {
@@ -865,7 +872,7 @@ impl From<reqwest::Error> for SwitchError {
 }
 
 fn switch_url(provider: ProviderKind, id: &str) -> reqwest::Url {
-    let mut url = reqwest::Url::parse(SERVER_URL).expect("valid local daemon URL");
+    let mut url = reqwest::Url::parse(server_url()).expect("valid local daemon URL");
     url.path_segments_mut().expect("HTTP URL").extend(["api", "accounts", id, &format!("activate-{}", provider.as_str())]);
     url.set_query(Some("lang=ko"));
     url
@@ -896,8 +903,8 @@ pub async fn run_switch_cli(query: Option<&str>) {
 async fn switch_cli(query: Option<&str>) -> Result<(), String> {
     #[derive(serde::Deserialize)]
     struct Accounts { accounts: Vec<SwitchAccount> }
-    let client = http();
-    let dash: Accounts = client.get(format!("{SERVER_URL}/api/dashboard?lang=ko")).send().await
+    let (client, base) = (loopback_http(), server_url());
+    let dash: Accounts = client.get(format!("{base}/api/dashboard?lang=ko")).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).to_string())?
         .json().await.map_err(|e| e.to_string())?;
     if let Some(query) = query {
@@ -919,7 +926,7 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
 }
 
 async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<(), String> {
-    match request_switch(client, provider, id).await {
+    match request_switch(loopback_http(), provider, id).await {
         Ok(res) => { if let Some(note) = res.daemon_note { println!("{note}"); } return Ok(()); }
         Err(SwitchError::Unreachable) => {}
         Err(err) => return Err(err.to_string()),
@@ -988,10 +995,17 @@ fn run_needs_switch(dash: &DashboardResponse, rec: &BurnRecommendation) -> Resul
     }
 }
 
+/// `--` ends option parsing, so a prompt such as `--dangerously-skip-permissions` stays a prompt.
+fn native_cli_args<'a>(bin: &str, model: Option<&'a str>, prompt: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(4);
+    if let Some(name) = model.filter(|name| !name.eq_ignore_ascii_case(bin)) { args.extend(["--model", name]); }
+    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) { args.extend(["--", p]); }
+    args
+}
+
 async fn launch_cli(bin: &str, model: Option<&str>, prompt: Option<&str>) {
     let mut cmd = tokio::process::Command::new(bin);
-    if let Some(name) = model.filter(|name| !name.eq_ignore_ascii_case(bin)) { cmd.args(["--model", name]); }
-    if let Some(p) = prompt.filter(|s| !s.trim().is_empty()) { cmd.arg(p); }
+    cmd.args(native_cli_args(bin, model, prompt));
     if let Err(e) = cmd.status().await { die(format!("{bin} 실행 실패: {e}")); }
 }
 
@@ -1296,14 +1310,14 @@ mod tests {
     #[test]
     fn api_env_exports_include_gemini_and_formatters_work() {
         let tok = "nocap_local_0123456789abcdef0123456789abcdef";
-        let env_out = format_api_env_exports(tok);
+        let (env_out, base) = (format_api_env_exports(tok), server_url());
         for line in [
-            format!("export OPENAI_BASE_URL=\"{SERVER_URL}/v1\""),
+            format!("export OPENAI_BASE_URL=\"{base}/v1\""),
             format!("export OPENAI_API_KEY=\"{tok}\""),
-            format!("export ANTHROPIC_BASE_URL=\"{SERVER_URL}/v1/anthropic\""),
+            format!("export ANTHROPIC_BASE_URL=\"{base}/v1/anthropic\""),
             format!("export ANTHROPIC_API_KEY=\"{tok}\""),
-            format!("export GEMINI_BASE_URL=\"{SERVER_URL}\""),
-            format!("export GOOGLE_GEMINI_BASE_URL=\"{SERVER_URL}\""),
+            format!("export GEMINI_BASE_URL=\"{base}\""),
+            format!("export GOOGLE_GEMINI_BASE_URL=\"{base}\""),
             format!("export GEMINI_API_KEY=\"{tok}\""),
         ] { assert!(env_out.lines().any(|l| l == line), "missing: {line}"); }
 
@@ -1495,6 +1509,27 @@ mod tests {
         for raw in ["--duration", "--duration 0", "--duration 5h", "--task --fallback", "--model", "--provider bad"] {
             assert!(parse(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn launched_prompts_cannot_be_parsed_as_cli_flags() {
+        for prompt in ["--dangerously-skip-permissions", "-c model=x", "review changes"] {
+            assert_eq!(native_cli_args("claude", Some("opus"), Some(prompt)), ["--model", "opus", "--", prompt]);
+            assert_eq!(native_cli_args("codex", None, Some(prompt)), ["--", prompt]);
+        }
+        assert_eq!(native_cli_args("codex", Some("gpt-5"), Some("  ")), ["--model", "gpt-5"]);
+        assert!(native_cli_args("claude", Some("Claude"), None).is_empty());
+    }
+
+    #[test]
+    fn daemon_urls_share_the_configured_server_port() {
+        let base = server_url();
+        assert_eq!(base, format!("http://127.0.0.1:{}", crate::server_port()));
+        for url in [switch_url(ProviderKind::Codex, "a"), start_5h_url("a", "en")] {
+            assert!(url.as_str().starts_with(&format!("{base}/api/")));
+        }
+        assert!(format_api_credits_text(&json!({}), "en")
+            .contains(&format!("OpenAI={base}/v1 | Anthropic={base}/v1/anthropic | Gemini={base}")));
     }
 
     #[test]

@@ -2,7 +2,6 @@
 
 use crate::advisor;
 use crate::models::{ProviderKind, TelegramSettings};
-use crate::providers;
 use crate::telegram::{
     BotTelegramCallback, bot_run_callback_data, escape_html, is_authorized_remote_command,
     needs_you_callback_data, parse_bot_callback_data, quick_actions_keyboard, truncate_html_safe,
@@ -21,9 +20,17 @@ const MAX_TG_SUMMARY_CHARS: usize = 200;
 const MAX_TG_DIFF_CHARS: usize = 260;
 const VERSION_DRIFT_GRACE: Duration = Duration::from_millis(150);
 
-fn http() -> &'static Client {
+/// Client for the local daemon only. `HTTP_PROXY` and system proxies must never carry loopback traffic.
+pub(super) fn loopback_http() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(providers::build_http_client)
+    CLIENT.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .connect_timeout(Duration::from_secs(6))
+            .build()
+            .expect("failed to build loopback HTTP client")
+    })
 }
 
 pub fn parse_loopback_base_url(raw: &str) -> Option<String> {
@@ -1461,12 +1468,12 @@ pub async fn post_respond_needs_you_at(
 pub fn format_bots_list_text(list: &BotsListResponse, lang: &str) -> String {
     let ko = is_ko(lang);
     if list.bots.is_empty() {
-        return pick(
-            ko,
-            "등록된 쿼터 게이트 봇이 없습니다. `nocap bots templates` 또는 웹 대시보드(http://127.0.0.1:4747)에서 봇을 생성하세요.",
-            "No quota-gated bots configured. Run `nocap bots templates` or create one in http://127.0.0.1:4747.",
-        )
-        .into();
+        let base_url = daemon_base_url();
+        return if ko {
+            format!("등록된 쿼터 게이트 봇이 없습니다. `nocap bots templates` 또는 웹 대시보드({base_url})에서 봇을 생성하세요.")
+        } else {
+            format!("No quota-gated bots configured. Run `nocap bots templates` or create one in {base_url}.")
+        };
     }
     let mut out = String::with_capacity(512);
     if ko {
@@ -2646,11 +2653,11 @@ pub async fn run_cli_bots(args: &[String]) {
         }
     };
     let base_url = daemon_base_url();
-    let command = execute_bots_cli_at(http(), &base_url, &parsed);
+    let command = execute_bots_cli_at(loopback_http(), &base_url, &parsed);
     let (outcome, drift_note) = if parsed.command == BotsSubcommand::Help {
         (command.await, None)
     } else {
-        with_version_drift_note(http(), &base_url, command).await
+        with_version_drift_note(loopback_http(), &base_url, command).await
     };
     if let Some(note) = drift_note {
         use std::io::Write as _;
@@ -2678,7 +2685,7 @@ pub struct BotsStatusToolArgs {
 }
 
 pub async fn mcp_bots_status(args: BotsStatusToolArgs) -> Result<String, String> {
-    mcp_bots_status_at(http(), &daemon_base_url(), args).await
+    mcp_bots_status_at(loopback_http(), &daemon_base_url(), args).await
 }
 
 pub async fn mcp_bots_status_at(

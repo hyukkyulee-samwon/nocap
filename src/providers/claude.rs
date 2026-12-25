@@ -1648,7 +1648,7 @@ impl Drop for EphemeralClaudeConfigDir { fn drop(&mut self) { let _ = fs::remove
 fn five_hour_command(bin: &Path, enriched_path: &str, config_dir: &Path, token: &str) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(["-p", "ok", "--model", "haiku", "--no-session-persistence", "--disable-slash-commands", "--tools", ""])
-        .current_dir("/tmp").env("PATH", enriched_path).env("CLAUDE_CONFIG_DIR", config_dir).env("CLAUDE_CODE_OAUTH_TOKEN", token)
+        .current_dir(config_dir).env("PATH", enriched_path).env("CLAUDE_CONFIG_DIR", config_dir).env("CLAUDE_CODE_OAUTH_TOKEN", token)
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
         cmd.env_remove(var);
@@ -2014,6 +2014,7 @@ mod tests {
             let ev = |n: &str| cmd.as_std().get_envs().find(|(k, _)| *k == n).map(|(_, v)| v.and_then(|s| s.to_str()));
             assert_eq!((ev("CLAUDE_CODE_OAUTH_TOKEN"), ev("CLAUDE_CONFIG_DIR"), ev("ANTHROPIC_API_KEY"), ev("ANTHROPIC_BASE_URL")), (Some(Some(token)), Some(p.to_str()), Some(None), Some(None)));
             assert!(cmd.as_std().get_args().all(|a| a != token));
+            assert_eq!(cmd.as_std().get_current_dir(), Some(p.as_path()), "runs in the private 0o700 directory, not /tmp");
         }
         drop(isolated);
         assert!(!p.exists());

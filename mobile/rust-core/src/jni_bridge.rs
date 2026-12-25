@@ -1,3 +1,7 @@
+// `guarded` needs unwinding: with `panic = "abort"`, any Rust panic would kill the host app process.
+#[cfg(not(panic = "unwind"))]
+compile_error!("JNI bridge requires panic=unwind for catch_unwind safety");
+
 use std::{
     collections::HashMap,
     ffi::{CStr, c_void},
