@@ -1,9 +1,9 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::{Future, pending},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, atomic::{AtomicBool, AtomicU64, Ordering}},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak, atomic::{AtomicBool, AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use chat_protocol::{
@@ -11,7 +11,7 @@ use chat_protocol::{
     RemoteSessionDelta, RemoteSessionTranscript, RemoteStart5hReq, RemoteToggleNotificationsReq,
     SubscribeTarget, ThreadSnapshot, WsClientMsg, WsServerMsg,
 };
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
@@ -24,7 +24,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls, connect_async,
-    tungstenite::{Error as WsError, Message, client::IntoClientRequest, error::TlsError as WsTlsError, http::{HeaderValue, header::AUTHORIZATION}},
+    tungstenite::{Bytes, Error as WsError, Message, client::IntoClientRequest, error::TlsError as WsTlsError, http::{HeaderValue, header::AUTHORIZATION}},
 };
 use url::{Host, Url};
 use crate::{
@@ -83,10 +83,11 @@ type BootstrapFetch = Pin<Box<dyn Future<Output = Polled> + Send>>;
 type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a foreground dial may stay unanswered before the next paired address is tried beside it.
+const SPARE_DIAL_DELAY: Duration = Duration::from_millis(500);
 const PING_INTERVAL: Duration = Duration::from_secs(45);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(105);
-const BG_TUNNEL_PING_INTERVAL: Duration = Duration::from_secs(75);
-const BG_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(210);
+const BG_PROXIED_IDLE_TIMEOUT: Duration = Duration::from_secs(210);
 const BG_DIRECT_PING_INTERVAL: Duration = Duration::from_secs(210);
 const BG_DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(450);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,6 +111,9 @@ const MAX_WS_BATCH: usize = 32;
 const ATTACHMENT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ATTACHMENT_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 55 * 1024 * 1024;
+const MAX_REMOTE_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PAIR_BODY_BYTES: usize = 1024 * 1024;
+const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
 const COMMAND_TOO_LARGE: &str = "That message is too large to send. Shorten it and try again.";
 const INVALID_COMMAND: (&str, &str) = ("invalid_command", "Invalid WebSocket command");
 const DEVICE_OFFLINE: (&str, &str) = ("device_offline", "Device is offline");
@@ -119,6 +123,7 @@ static SHARED_RT: OnceLock<Result<Runtime, String>> = OnceLock::new();
 static SHARED_HTTP: Mutex<Option<Arc<reqwest::Client>>> = Mutex::new(None);
 static PINNED_HTTP: LazyLock<Mutex<HashMap<(String, SocketAddr), reqwest::Client>>> = LazyLock::new(Mutex::default);
 static TUNNEL_PINS: LazyLock<Mutex<HashMap<String, (Ipv4Addr, Instant)>>> = LazyLock::new(Mutex::default);
+static ENGINES: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 fn shared_runtime() -> Result<&'static Runtime, String> {
     SHARED_RT.get_or_init(|| {
@@ -186,15 +191,41 @@ fn revocation_body(bytes: &[u8]) -> bool {
     matches!(if b.op == Some("error") { b.code } else { b.error }, Some("auth_revoked" | "unauthorized"))
 }
 
-async fn forbidden_revoked(mut resp: reqwest::Response) -> bool {
-    let mut body = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(b)) if body.len() + b.len() <= 4096 => body.extend_from_slice(&b),
-            Ok(None) => return revocation_body(&body),
-            _ => return false,
-        }
+async fn forbidden_revoked(resp: reqwest::Response) -> bool {
+    read_bounded_body(resp, 4096).await.is_ok_and(|body| revocation_body(&body))
+}
+
+#[derive(Debug)]
+pub(crate) enum BodyError { TooLarge, Transport(reqwest::Error) }
+
+/// Reads a body chunk by chunk and stops as soon as it passes `max_bytes`. `chunk` yields bytes after
+/// gzip decoding, so the limit also holds for compressed replies, which report no usable length.
+pub(crate) async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, BodyError> {
+    let declared = resp.content_length().unwrap_or(0);
+    if declared > max_bytes as u64 { return Err(BodyError::TooLarge); }
+    let mut body = Vec::with_capacity(declared as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(BodyError::Transport)? {
+        if chunk.len() > max_bytes - body.len() { return Err(BodyError::TooLarge); }
+        body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+async fn read_remote_json(resp: reqwest::Response) -> Result<Value, String> {
+    match read_bounded_body(resp, MAX_REMOTE_BODY_BYTES).await {
+        Ok(body) => serde_json::from_slice(&body).map_err(|_| "invalid_response".into()),
+        Err(BodyError::TooLarge) => Err("response_too_large".into()),
+        Err(BodyError::Transport(_)) => Err("invalid_response".into()),
+    }
+}
+
+/// Edge or gateway replies that say nothing about the request itself, so a read may use another path.
+pub(crate) fn path_failure(status: reqwest::StatusCode) -> bool { matches!(status.as_u16(), 502 | 503 | 504 | 530) }
+
+/// Cloudflare sends 530 with 1033 (no tunnel attached) or 1016 (no origin address) before it has
+/// anywhere to forward a request. Only then is it certain that the Mac did not act on a mutation.
+pub(crate) fn rejected_at_edge(status: reqwest::StatusCode, body: &[u8]) -> bool {
+    status.as_u16() == 530 && body.windows(4).any(|w| w == b"1033" || w == b"1016")
 }
 
 fn classify_error(error: WsError) -> DisconnectReason {
@@ -273,10 +304,14 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
     Ok(Frame::Msg(msg))
 }
 
-fn ping_and_idle(background: bool, is_tunnel: bool) -> (Duration, Duration) {
-    match (background, is_tunnel) {
+/// Cleartext endpoints are limited to loopback and tailnet addresses, so every HTTPS endpoint is
+/// terminated by a proxy (Cloudflare, Tailscale Serve, nginx) that may drop idle WebSockets after 60s.
+fn behind_proxy(urls: &NormalizedEndpoints) -> bool { urls.http_base.starts_with("https://") }
+
+fn ping_and_idle(background: bool, proxied: bool) -> (Duration, Duration) {
+    match (background, proxied) {
         (false, _) => (PING_INTERVAL, IDLE_TIMEOUT),
-        (true, true) => (BG_TUNNEL_PING_INTERVAL, BG_TUNNEL_IDLE_TIMEOUT),
+        (true, true) => (PING_INTERVAL, BG_PROXIED_IDLE_TIMEOUT),
         (true, false) => (BG_DIRECT_PING_INTERVAL, BG_DIRECT_IDLE_TIMEOUT),
     }
 }
@@ -355,7 +390,8 @@ async fn refresh_tunnel_pin(tunnel: &Tunnel, tried: Option<Ipv4Addr>) -> DohOutc
         url.query_pairs_mut().append_pair("name", &tunnel.host).append_pair("type", "A");
         let req = client.get(url).header("accept", "application/dns-json").timeout(DOH_TIMEOUT);
         let resp = timeout(DOH_TIMEOUT, send_http(req, None)).await.ok()?.ok()?;
-        resp.status().is_success().then_some(resp)?.json::<Value>().await.ok()
+        let body = read_bounded_body(resp.status().is_success().then_some(resp)?, MAX_PROBE_BODY_BYTES).await.ok()?;
+        serde_json::from_slice::<Value>(&body).ok()
     };
     let outcome = ans.await.as_ref().map_or(DohOutcome::Error, read_doh);
     // A lookup started on the previous network must not repopulate its cleared pins.
@@ -389,16 +425,66 @@ impl Http {
         }
         Err(err)
     }
-    async fn get(&self, url: &str, auth: &HeaderValue) -> reqwest::Result<reqwest::Response> {
-        self.send(|c| c.get(url).header(AUTHORIZATION, auth)).await
-    }
-    async fn post_json(&self, url: &str, auth: &HeaderValue, body: &Value) -> reqwest::Result<reqwest::Response> {
+    /// Resolves the tunnel pin up front, because a mutation is never sent a second time on this path.
+    async fn send_mutation(&self, req: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
         let mut ip = self.tunnel.as_ref().and_then(Tunnel::cached_ip);
         if ip.is_none() && let Some(t) = &self.tunnel && let DohOutcome::Resolved(r) = refresh_tunnel_pin(t, None).await {
             ip = Some(r);
         }
-        self.send_once(ip, &|c| c.post(url).header(AUTHORIZATION, auth).json(body)).await
+        self.send_once(ip, &req).await
     }
+}
+
+/// Paths that may receive `auth`, best first: the one carrying the live WebSocket, the caller's own
+/// endpoints, then the remaining addresses of that same pairing. An address outside the paired route
+/// is never added, so the bearer goes only where the WebSocket would already send it.
+fn trusted_bases(endpoint: &str, auth: &HeaderValue) -> Result<Vec<String>, String> {
+    let given = normalize_endpoints(endpoint.split('\n'))?;
+    let engines: Vec<Arc<Shared>> = ENGINES.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
+    let (mut live, mut spares) = (Vec::new(), Vec::new());
+    for engine in engines {
+        let control = engine.control();
+        let Some(route) = control.route.as_ref().filter(|r| r.auth == *auth) else { continue };
+        if control.outbound.is_some() { live.push(route.active().http_base.clone()); }
+        spares.extend(route.candidates.iter().map(|c| c.http_base.clone()));
+    }
+    let mut seen = HashSet::new();
+    Ok(live.into_iter().chain(given.into_iter().map(|c| c.http_base)).chain(spares).filter(|b| seen.insert(b.clone())).collect())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeat { Safe, OnlyIfUndelivered }
+
+/// Tries the paths one after another, never two at once. A read moves on after any path failure.
+/// REST mutations carry no command id for the Mac to deduplicate, so they move on only when the
+/// request provably never left: no connection was made, or Cloudflare reported no attached tunnel.
+async fn send_across(
+    bases: &[String], limit: Duration, repeat: Repeat,
+    request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, String> {
+    let mut first_failure = None;
+    for (i, base) in bases.iter().enumerate() {
+        let http = Http::new(Tunnel::of(base), limit)?;
+        let build = |client: &reqwest::Client| request(client, base);
+        let sent = match repeat {
+            Repeat::Safe => http.send(build).await,
+            Repeat::OnlyIfUndelivered => http.send_mutation(build).await,
+        };
+        let (failure, undelivered) = match sent {
+            Ok(resp) if repeat == Repeat::Safe && path_failure(resp.status()) => (Ok(resp), false),
+            Ok(resp) if repeat == Repeat::OnlyIfUndelivered && resp.status().as_u16() == 530 && i + 1 < bases.len() => {
+                let status = resp.status();
+                let body = read_bounded_body(resp, MAX_PROBE_BODY_BYTES).await.unwrap_or_default();
+                (Err("http_530".to_owned()), rejected_at_edge(status, &body))
+            }
+            Ok(resp) => return Ok(resp),
+            Err(error) => (Err(http_transport_err(&error).to_owned()), error.is_connect()),
+        };
+        if repeat == Repeat::OnlyIfUndelivered && !undelivered { return failure; }
+        // The preferred path's own answer explains the outcome best if no other path works.
+        first_failure.get_or_insert(failure);
+    }
+    first_failure.unwrap_or_else(|| Err("mac_unreachable".into()))
 }
 
 fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) -> Box<BootstrapSource> {
@@ -425,10 +511,10 @@ fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) 
                         .get(reqwest::header::ETAG)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned);
-                    let parsed: RemoteBootstrap = resp.json().await.map_err(|_| PollError::Unavailable)?;
-                    if let Some(etag) = next_etag {
-                        *cached_etag.lock().unwrap_or_else(|e| e.into_inner()) = Some(etag);
-                    }
+                    let body = read_bounded_body(resp, MAX_REMOTE_BODY_BYTES).await.map_err(|_| PollError::Unavailable)?;
+                    let parsed: RemoteBootstrap = serde_json::from_slice(&body).map_err(|_| PollError::Unavailable)?;
+                    // A later 304 must refer to the list just parsed, never to an older one.
+                    *cached_etag.lock().unwrap_or_else(|e| e.into_inner()) = next_etag;
                     Ok(BootstrapOutcome::Updated(parsed))
                 }
                 _ => Err(PollError::Unavailable),
@@ -463,6 +549,7 @@ struct Route {
     tunnels: HashMap<usize, Tunnel>,
 }
 
+#[derive(Clone)]
 struct DialTarget { urls: NormalizedEndpoints, auth: HeaderValue, tunnel: Option<Tunnel> }
 
 impl Route {
@@ -484,14 +571,37 @@ impl Route {
         }
     }
 
+    /// Adopts the address list the Mac reported over an authenticated bootstrap. Quick Tunnel names
+    /// change on every restart, so a newly advertised one replaces all others except the one in use.
+    fn adopt_advertised(&mut self, advertised: Vec<NormalizedEndpoints>) {
+        let quick = |urls: &NormalizedEndpoints| Tunnel::of(&urls.http_base).is_some();
+        if advertised.iter().any(quick) {
+            let mut tunnels = std::mem::take(&mut self.tunnels);
+            let mut active_idx = 0;
+            for (i, urls) in std::mem::take(&mut self.candidates).into_iter().enumerate() {
+                let active = i == self.active_idx;
+                if !active && quick(&urls) && !advertised.contains(&urls) { continue; }
+                if active { active_idx = self.candidates.len(); }
+                if let Some(tunnel) = tunnels.remove(&i) { self.tunnels.insert(self.candidates.len(), tunnel); }
+                self.candidates.push(urls);
+            }
+            self.active_idx = active_idx;
+        }
+        self.merge(advertised);
+    }
+
     fn same_or_superset(&self, incoming: &[NormalizedEndpoints]) -> bool {
         !incoming.is_empty() && incoming.iter().all(|c| self.candidates.contains(c))
     }
 
     fn active(&self) -> &NormalizedEndpoints { &self.candidates[self.active_idx] }
 
-    fn target(&self) -> DialTarget {
-        DialTarget { urls: self.active().clone(), auth: self.auth.clone(), tunnel: self.tunnels.get(&self.active_idx).cloned() }
+    /// The active candidate, then the spares that the current sweep has not tried yet.
+    fn dial_order(&self, already_failed: usize) -> Vec<(usize, DialTarget)> {
+        let count = self.candidates.len();
+        (0..count.saturating_sub(already_failed).max(1)).map(|n| (self.active_idx + n) % count).map(|i| {
+            (i, DialTarget { urls: self.candidates[i].clone(), auth: self.auth.clone(), tunnel: self.tunnels.get(&i).cloned() })
+        }).collect()
     }
 }
 
@@ -527,7 +637,7 @@ fn gone_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::NOT_FOUND
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Outage { consecutive_nxdomain: u32, gone: u32, answered: bool, tried_ip: Option<Ipv4Addr> }
 
 impl Outage {
@@ -543,6 +653,47 @@ impl Outage {
             self.gone.saturating_add(1)
         } else { 0 };
     }
+}
+
+/// Completes one authenticated WebSocket handshake. Dropping the future closes its connection, and no
+/// command is sent on a socket before `exchange` owns it.
+async fn handshake(target: DialTarget, mut outage: Outage) -> (Outage, Result<Socket, DisconnectReason>) {
+    outage.answered = false;
+    let mut unauthorized = false;
+    loop {
+        let mut req = match target.urls.ws_url.as_str().into_client_request() {
+            Ok(req) => req,
+            Err(e) => return (outage, Err(classify_error(e))),
+        };
+        req.headers_mut().insert(AUTHORIZATION, target.auth.clone());
+        outage.tried_ip = target.tunnel.as_ref().and_then(Tunnel::cached_ip);
+        let pinned = outage.tried_ip.zip(target.tunnel.as_ref()).map(|(ip, t)| t.pinned(ip));
+        match timeout(HANDSHAKE_TIMEOUT, dial(req, pinned)).await {
+            Ok(Ok(socket)) => return (Outage { answered: true, ..Default::default() }, Ok(socket)),
+            Ok(Err(e)) => {
+                outage.dial_failed(&e, target.tunnel.as_ref());
+                if matches!(&*e, WsError::Http(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED) {
+                    if unauthorized { return (outage, Err(DisconnectReason::AuthRevoked)); }
+                    // Confirm on this same endpoint before discarding a valid pairing.
+                    unauthorized = true;
+                    continue;
+                }
+                return (outage, Err(classify_error(*e)));
+            }
+            Err(_) => {
+                if let Some((ip, t)) = outage.tried_ip.zip(target.tunnel.as_ref()) { t.forget(ip); }
+                outage.gone = 0;
+                return (outage, Err(DisconnectReason::TransientNetwork));
+            }
+        }
+    }
+}
+
+enum Race {
+    Won(usize, Socket),
+    /// Every attempted candidate, in dial order.
+    Lost(Vec<(usize, DisconnectReason)>),
+    Interrupted,
 }
 
 struct SessionLiveness { idle_timeout: Duration, idle_deadline: Instant, wake_probe: Option<(u64, Instant)> }
@@ -753,48 +904,54 @@ impl Shared {
         Ok(())
     }
 
-    async fn session(&self, generation: u64, route: &DialTarget, policy: &mut BackoffPolicy, outage: &mut Outage, bootstrap: &BootstrapSource, dial_epoch: u64) -> Result<(), DisconnectReason> {
-        outage.answered = false;
-        let mut unauthorized = false;
-        let mut mode_rx = self.power_tx.subscribe();
-        let cur = *mode_rx.borrow_and_update();
-        if !cur.network_available || cur.network_epoch != dial_epoch {
-            return Err(DisconnectReason::TransientNetwork);
-        }
-        let socket = loop {
-            let mut req = route.urls.ws_url.as_str().into_client_request().map_err(classify_error)?;
-            req.headers_mut().insert(AUTHORIZATION, route.auth.clone());
-            outage.tried_ip = route.tunnel.as_ref().and_then(Tunnel::cached_ip);
-            let pinned = outage.tried_ip.zip(route.tunnel.as_ref()).map(|(ip, t)| t.pinned(ip));
-            tokio::select! {
-                dialed = timeout(HANDSHAKE_TIMEOUT, dial(req, pinned)) => match dialed {
-                    Ok(Ok(s)) => break s,
-                    Ok(Err(e)) => {
-                        outage.dial_failed(&e, route.tunnel.as_ref());
-                        if matches!(&*e, WsError::Http(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED) {
-                            if unauthorized { return Err(DisconnectReason::AuthRevoked); }
-                            // Confirm on this same endpoint before discarding a valid pairing.
-                            unauthorized = true;
-                            continue;
-                        }
-                        return Err(classify_error(*e));
-                    }
-                    Err(_) => {
-                        if let Some((ip, t)) = outage.tried_ip.zip(route.tunnel.as_ref()) { t.forget(ip); }
-                        outage.gone = 0;
-                        return Err(DisconnectReason::TransientNetwork);
-                    }
-                },
-                _ = wait_network_lost(&mut mode_rx, dial_epoch) => return Err(DisconnectReason::TransientNetwork),
-                _ = self.wake_reconnect.notified() => return Err(DisconnectReason::TransientNetwork),
-            }
+    /// Dials the first target and, while it stays unanswered in the foreground, adds one spare every
+    /// `SPARE_DIAL_DELAY`. The first completed handshake wins and the other attempts are dropped.
+    async fn race(&self, targets: &[(usize, DialTarget)], outages: &mut [Outage], mode_rx: &mut watch::Receiver<PowerMode>, dial_epoch: u64) -> Race {
+        let attempt = |order: usize, outages: &[Outage]| {
+            let (idx, target) = targets[order].clone();
+            let dialing = handshake(target, outages[idx]);
+            async move { (order, idx, dialing.await) }
         };
-        *outage = Outage { answered: true, ..Default::default() };
-        let is_tunnel = route.tunnel.is_some();
+        outages[targets[0].0].answered = false;
+        let (mut dials, mut launched, mut lost) = (FuturesUnordered::new(), 1, Vec::new());
+        dials.push(attempt(0, outages));
+        let mut next_spare = Instant::now() + SPARE_DIAL_DELAY;
+        loop {
+            let mode = *mode_rx.borrow_and_update();
+            if !mode.network_available || mode.network_epoch != dial_epoch { return Race::Interrupted; }
+            tokio::select! {
+                Some((order, idx, (outage, result))) = dials.next() => {
+                    outages[idx] = outage;
+                    match result {
+                        Ok(socket) => return Race::Won(idx, socket),
+                        Err(reason) => {
+                            lost.push((order, idx, reason));
+                            // A spare's terminal answer waits for the others, because the path in use may only be slow.
+                            if dials.is_empty() || (order == 0 && !should_retry(reason)) { break; }
+                        }
+                    }
+                }
+                // Background dials stay sequential so that a retry wakes one radio path at a time.
+                _ = sleep_until(next_spare), if !mode.background && launched < targets.len() => {
+                    dials.push(attempt(launched, outages));
+                    launched += 1;
+                    next_spare = Instant::now() + SPARE_DIAL_DELAY;
+                }
+                Ok(()) = mode_rx.changed() => {}
+                _ = self.wake_reconnect.notified() => return Race::Interrupted,
+            }
+        }
+        lost.sort_unstable_by_key(|(order, ..)| *order);
+        Race::Lost(lost.into_iter().map(|(_, idx, reason)| (idx, reason)).collect())
+    }
+
+    async fn run_session(&self, generation: u64, target: &DialTarget, socket: Socket, policy: &mut BackoffPolicy, dial_epoch: u64) -> Result<(), DisconnectReason> {
+        let bootstrap = remote_bootstrap(&target.urls.http_base, target.auth.clone(), target.tunnel.clone());
+        let proxied = behind_proxy(&target.urls);
         match socket {
-            Socket::Tcp(s) => self.exchange(generation, s, policy, bootstrap, is_tunnel, dial_epoch).await,
+            Socket::Tcp(s) => self.exchange(generation, s, policy, &*bootstrap, proxied, dial_epoch).await,
             #[cfg(test)]
-            Socket::Memory(s) => self.exchange(generation, s, policy, bootstrap, is_tunnel, dial_epoch).await,
+            Socket::Memory(s) => self.exchange(generation, s, policy, &*bootstrap, proxied, dial_epoch).await,
         }
     }
 
@@ -855,13 +1012,15 @@ impl Shared {
             }
             if let Some((provider, session_id, version)) = next {
                 *watched = Some((provider, session_id.clone(), version));
+                // Every watch request is answered with a full snapshot, which settles a pending resync.
+                self.state.take_watch_resync();
                 self.send(sock, WsClientMsg::WatchSession { provider, session_id, supports_delta: true }).await?;
             }
         }
         Ok(())
     }
 
-    async fn exchange(&self, generation: u64, mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, policy: &mut BackoffPolicy, bootstrap: &BootstrapSource, is_tunnel: bool, dial_epoch: u64) -> Result<(), DisconnectReason> {
+    async fn exchange(&self, generation: u64, mut sock: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, policy: &mut BackoffPolicy, bootstrap: &BootstrapSource, proxied: bool, dial_epoch: u64) -> Result<(), DisconnectReason> {
         let mut mode_rx = self.power_tx.subscribe();
         let cur = *mode_rx.borrow_and_update();
         if !cur.network_available || cur.network_epoch != dial_epoch {
@@ -898,7 +1057,7 @@ impl Shared {
             self.subscribe(&mut sock, targets).await?;
         }
         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
-        let (ping_iv, idle_timeout) = ping_and_idle(mode.background, is_tunnel);
+        let (ping_iv, idle_timeout) = ping_and_idle(mode.background, proxied);
         let mut ping = interval_at(Instant::now() + ping_iv, ping_iv);
         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut next_poll, mut repoll, mut fetch) = (Instant::now(), false, None::<BootstrapFetch>);
@@ -939,8 +1098,10 @@ impl Shared {
                                     let prev_epoch = matches!(msg, WsServerMsg::Hello { .. }).then(|| self.state.current_epoch());
                                     if matches!(&msg, WsServerMsg::Hello { .. }) || matches!(&msg, WsServerMsg::Error { code, .. } if code == "thread_not_found") { deselects = true; }
                                     if matches!(msg, WsServerMsg::CommandAck { .. }) { ack_seen = true; }
-                                    if matches!(msg, WsServerMsg::SessionSnapshot { .. }) { watch_resyncs = 0; }
+                                    let snapshot_revision = match &msg { WsServerMsg::SessionSnapshot { transcript } => Some(transcript.revision), _ => None };
                                     targets.extend(self.state.apply_server_msg(msg));
+                                    // A rejected snapshot settles nothing, so it must not refill the resync budget.
+                                    if snapshot_revision.is_some() && snapshot_revision == self.state.watched_revision() { watch_resyncs = 0; }
                                     if let Some(prev) = prev_epoch && prev != self.state.current_epoch() { epoch_changed = true; }
                                 }
                                 Frame::UnreadableEvent(id) => targets.extend(self.state.resync_thread(&id)),
@@ -975,7 +1136,7 @@ impl Shared {
                         watched = None;
                         watch_resyncs = 0;
                         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
-                    } else if self.state.take_watch_resync() && !mode.background && watch_resyncs < 2 {
+                    } else if !mode.background && watch_resyncs < 2 && self.state.take_watch_resync() {
                         watch_resyncs = watch_resyncs.saturating_add(1);
                         watched = None;
                         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
@@ -1002,7 +1163,7 @@ impl Shared {
                         return Err(DisconnectReason::TransientNetwork);
                     }
                     if next_mode.background != mode.background {
-                        let (new_ping, new_idle) = ping_and_idle(next_mode.background, is_tunnel);
+                        let (new_ping, new_idle) = ping_and_idle(next_mode.background, proxied);
                         let wall_now = SystemTime::now();
                         let mono_now = Instant::now();
                         if liveness.transition_idle_timeout(new_idle, &mut last_seen, wall_now, mono_now) {
@@ -1044,6 +1205,9 @@ impl Shared {
                             bootstrapped = true;
                             bg_bootstrap_pending = repoll;
                             bootstrap_retries = 0;
+                            if self.current(generation, |_| self.state.note_bootstrap_unchanged())? {
+                                self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
+                            }
                             (false, None)
                         }
                         Ok(BootstrapOutcome::Updated(b)) => {
@@ -1052,7 +1216,7 @@ impl Shared {
                             bootstrap_retries = 0;
                             let (c, stale_targets) = self.current(generation, |control| {
                                 let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(b);
-                                if let Some(route) = &mut control.route { route.merge(endpoints); }
+                                if let Some(route) = &mut control.route { route.adopt_advertised(endpoints); }
                                 let stale = if mode.background { Vec::new() } else { self.state.stale_selected_resync() };
                                 (c, stale)
                             })?;
@@ -1103,7 +1267,7 @@ impl Shared {
         let mut mode_rx = self.power_tx.subscribe();
         let (mut policy, mut sweep) = (BackoffPolicy::default(), Sweep::default());
         let mut outages = Vec::new();
-        loop {
+        'sweep: loop {
             if !mode_rx.borrow_and_update().network_available {
                 let _ = self.current(generation, |_| {
                     self.state.set_connection(ConnectionStatus::Disconnected);
@@ -1127,83 +1291,105 @@ impl Shared {
                     }
                 });
             }
-            // Bootstrap may have appended candidates during the previous exchange.
-            let Ok(Some((target, idx, count))) = self.current(generation, |c| {
-                c.route.as_ref().map(|r| (r.target(), r.active_idx, r.candidates.len()))
+            // Bootstrap may have changed the candidates during the previous exchange.
+            let Ok(Some((targets, count))) = self.current(generation, |c| {
+                c.route.as_ref().map(|r| (r.dial_order(sweep.failed), r.candidates.len()))
             }) else { return };
             outages.resize_with(count, Outage::default);
-            let outage = &mut outages[idx];
-            let bootstrap = remote_bootstrap(&target.urls.http_base, target.auth.clone(), target.tunnel.clone());
             let dial_epoch = mode_rx.borrow_and_update().network_epoch;
-            let Err(mut reason) = self.session(generation, &target, &mut policy, outage, &*bootstrap, dial_epoch).await else { return };
-            let answered = outage.answered;
-            let cur_mode = *mode_rx.borrow_and_update();
-            if self.handle_network_interruption(generation, cur_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
-                continue;
-            }
-            // Don't wait for a DNS probe before trying an untested fallback.
-            let repinned = if reason == DisconnectReason::TransientNetwork
-                && (count == 1 || policy.attempt() > 0 || answered)
-                && !self.reset_backoff.load(Ordering::Acquire)
-                && self.power_mode().network_available
-                && let Some(t) = &target.tunnel
-                && let Ok(doh) = Http::new(Some(t.clone()), DOH_TIMEOUT)
-            {
-                let outage = &mut outages[idx];
-                tokio::select! {
-                    r = self.diagnose(t, &doh, &target.urls.http_base, outage, &mut reason) => r,
-                    _ = wait_network_lost(&mut mode_rx, dial_epoch) => false,
+            let primary = targets[0].0;
+            let failures = match self.race(&targets, &mut outages, &mut mode_rx, dial_epoch).await {
+                Race::Won(idx, socket) => {
+                    let Some((_, target)) = targets.iter().find(|(i, _)| *i == idx) else { return };
+                    let promoted = self.current(generation, |c| if idx != primary && let Some(route) = &mut c.route {
+                        route.active_idx = idx;
+                        self.state.set_active_endpoint(&target.urls.http_base);
+                    });
+                    if promoted.is_err() { return; }
+                    let Err(reason) = self.run_session(generation, target, socket, &mut policy, dial_epoch).await else { return };
+                    vec![(idx, reason)]
                 }
-            } else {
-                false
+                Race::Lost(failures) => failures,
+                Race::Interrupted => vec![(primary, DisconnectReason::TransientNetwork)],
             };
-            let post_diag_mode = *mode_rx.borrow_and_update();
-            if self.handle_network_interruption(generation, post_diag_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
-                continue;
-            }
-            let background = self.power_mode().background;
-            let delay = self.current(generation, |c| {
-                let route = c.route.as_mut()?;
-                let had_live_session = c.outbound.is_some();
-                let woken = self.take_wake(&mut policy);
-                if woken || had_live_session {
-                    // A successful Hello or a new network starts a fresh sweep.
-                    outages.clear();
-                    sweep = Sweep::default();
+            // Candidates that failed side by side are settled in dial order, as if tried one by one.
+            for (idx, mut reason) in failures {
+                let Some((_, target)) = targets.iter().find(|(i, _)| *i == idx) else { continue 'sweep };
+                let answered = outages[idx].answered;
+                let cur_mode = *mode_rx.borrow_and_update();
+                if self.handle_network_interruption(generation, cur_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
+                    continue 'sweep;
                 }
-                (c.outbound, c.selection) = (None, None);
-                let tls_failed = sweep.tls_failed || reason == DisconnectReason::TlsError;
-                let delay = if (woken && (should_retry(reason) || reason == DisconnectReason::EndpointGone))
-                    || (repinned && route.candidates.len() == 1)
+                // Don't wait for a DNS probe before trying an untested fallback.
+                let repinned = if reason == DisconnectReason::TransientNetwork
+                    && (count == 1 || policy.attempt() > 0 || answered)
+                    && !self.reset_backoff.load(Ordering::Acquire)
+                    && self.power_mode().network_available
+                    && let Some(t) = &target.tunnel
+                    && let Ok(doh) = Http::new(Some(t.clone()), DOH_TIMEOUT)
                 {
-                    if woken && !had_live_session && route.candidates.len() > 1 {
-                        // Advance past a failing candidate so rapid network callbacks cannot pin the loop to a dead tunnel.
-                        route.active_idx = (route.active_idx + 1) % route.candidates.len();
+                    let outage = &mut outages[idx];
+                    tokio::select! {
+                        r = self.diagnose(t, &doh, &target.urls.http_base, outage, &mut reason) => r,
+                        _ = wait_network_lost(&mut mode_rx, dial_epoch) => false,
                     }
-                    Some(0)
                 } else {
-                    sweep.retry(route, reason, &mut policy, background)
+                    false
                 };
-                if let Some(retry_in_ms) = delay {
-                    let status = ConnectionStatus::Reconnecting { attempt: policy.attempt(), retry_in_ms };
-                    let error = match reason {
-                        _ if tls_failed => Some("tls_verification_failed"),
-                        DisconnectReason::TransientNetwork | DisconnectReason::EndpointGone => Some("mac_unreachable"),
-                        _ => None,
-                    };
-                    self.state.set_connection_details(status, Some(&route.active().http_base), error);
-                } else {
-                    c.cancel.take();
-                    if matches!(reason, DisconnectReason::AuthRevoked | DisconnectReason::UpdateRequired) { c.route = None; }
-                    self.state.set_connection(reason.terminal_status());
+                let post_diag_mode = *mode_rx.borrow_and_update();
+                if self.handle_network_interruption(generation, post_diag_mode, dial_epoch, reason, &mut policy, &mut outages, &mut sweep) {
+                    continue 'sweep;
                 }
-                delay
-            });
-            let Ok(Some(ms)) = delay else { return };
-            if ms > 0 && self.backoff(ms, &mut policy, &mut mode_rx, dial_epoch).await {
-                reset_http_clients();
-                outages.clear();
-                sweep = Sweep::default();
+                let background = self.power_mode().background;
+                let mut fresh_sweep = false;
+                let delay = self.current(generation, |c| {
+                    let route = c.route.as_mut()?;
+                    let had_live_session = c.outbound.is_some();
+                    let woken = self.take_wake(&mut policy);
+                    if woken || had_live_session {
+                        // A successful Hello or a new network starts a fresh sweep.
+                        outages.clear();
+                        sweep = Sweep::default();
+                        fresh_sweep = true;
+                    }
+                    (c.outbound, c.selection) = (None, None);
+                    let tls_failed = sweep.tls_failed || reason == DisconnectReason::TlsError;
+                    let delay = if (woken && (should_retry(reason) || reason == DisconnectReason::EndpointGone))
+                        || (repinned && route.candidates.len() == 1)
+                    {
+                        if woken && !had_live_session && route.candidates.len() > 1 {
+                            // Advance past a failing candidate so rapid network callbacks cannot pin the loop to a dead tunnel.
+                            route.active_idx = (route.active_idx + 1) % route.candidates.len();
+                        }
+                        Some(0)
+                    } else {
+                        sweep.retry(route, reason, &mut policy, background)
+                    };
+                    if let Some(retry_in_ms) = delay {
+                        let status = ConnectionStatus::Reconnecting { attempt: policy.attempt(), retry_in_ms };
+                        let error = match reason {
+                            _ if tls_failed => Some("tls_verification_failed"),
+                            DisconnectReason::TransientNetwork | DisconnectReason::EndpointGone => Some("mac_unreachable"),
+                            _ => None,
+                        };
+                        self.state.set_connection_details(status, Some(&route.active().http_base), error);
+                    } else {
+                        c.cancel.take();
+                        if matches!(reason, DisconnectReason::AuthRevoked | DisconnectReason::UpdateRequired) { c.route = None; }
+                        self.state.set_connection(reason.terminal_status());
+                    }
+                    delay
+                });
+                let Ok(Some(ms)) = delay else { return };
+                if ms > 0 {
+                    if self.backoff(ms, &mut policy, &mut mode_rx, dial_epoch).await {
+                        reset_http_clients();
+                        outages.clear();
+                        sweep = Sweep::default();
+                    }
+                    continue 'sweep;
+                }
+                if fresh_sweep { continue 'sweep; }
             }
         }
     }
@@ -1215,10 +1401,15 @@ impl MobileCoreEngine {
     pub fn new(on_change: OnChange) -> Result<Self, String> {
         let _ = shared_runtime()?;
         let (power_tx, _) = watch::channel(PowerMode::default());
-        Ok(Self { shared: Arc::new(Shared {
+        let shared = Arc::new(Shared {
             generation: AtomicU64::new(0), control: Mutex::default(), state: MobileStateStore::default(),
             on_change, reset_backoff: AtomicBool::new(false), wake_reconnect: Notify::new(), power_tx,
-        }) })
+        });
+        let mut engines = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
+        engines.retain(|e| e.strong_count() > 0);
+        engines.push(Arc::downgrade(&shared));
+        drop(engines);
+        Ok(Self { shared })
     }
 
     pub fn set_background(&self, background: bool) {
@@ -1407,7 +1598,11 @@ fn json_result(res: Result<Value, String>) -> String {
 async fn read_pair_response(resp: reqwest::Response) -> Result<Option<PairResponse>, String> {
     let status = resp.status();
     if status.is_success() {
-        let Ok(bytes) = resp.bytes().await else { return Ok(None) };
+        let bytes = match read_bounded_body(resp, MAX_PAIR_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(BodyError::TooLarge) => return Err("Invalid pairing response".into()),
+            Err(BodyError::Transport(_)) => return Ok(None),
+        };
         return match serde_json::from_slice(&bytes) {
             Ok(creds) => Ok(Some(creds)),
             Err(e) if e.is_eof() => Ok(None),
@@ -1419,7 +1614,8 @@ async fn read_pair_response(resp: reqwest::Response) -> Result<Option<PairRespon
         reqwest::StatusCode::FORBIDDEN => if forbidden_revoked(resp).await { Err("pairing_rejected".into()) } else { Ok(None) },
         reqwest::StatusCode::TOO_MANY_REQUESTS => Err("Too many pairing attempts. Wait a minute and try again.".into()),
         reqwest::StatusCode::BAD_REQUEST => {
-            let detail = resp.text().await.unwrap_or_default();
+            let body = read_bounded_body(resp, MAX_PAIR_BODY_BYTES).await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&body);
             if detail.contains("device_name") || detail.contains("device name") { Err("Invalid device name. Choose another name and try again.".into()) }
             else { Err("pairing_rejected".into()) }
         }
@@ -1460,13 +1656,20 @@ fn run_blocking<T: Send>(request: impl Future<Output = Result<T, String>> + Send
 
 pub fn pair_device(ep: &str, code: &str, name: &str) -> String { MobileCoreEngine::pair_device(ep, code, name) }
 
+/// Percent-encodes `segments` below `/api/remote`, ready to append to any candidate base.
+fn remote_path(segments: &[&str]) -> Result<String, String> {
+    let mut url = Url::parse("http://localhost/api/remote").map_err(|_| "Invalid endpoint URL")?;
+    url.path_segments_mut().map_err(|_| "Invalid endpoint URL")?.extend(segments);
+    Ok(url.path().to_owned())
+}
+
 pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_id: &str) -> String {
     json_result(run_blocking(async {
-        let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
+        let auth = bearer_header(bearer)?;
+        let bases = trusted_bases(ep, &auth)?;
         if provider.is_empty() || session_id.is_empty() { return Err("session_unavailable".into()); }
-        let mut url = Url::parse(&urls.http_base).map_err(|_| "Invalid endpoint URL")?;
-        url.path_segments_mut().map_err(|_| "Invalid endpoint URL")?.pop_if_empty().extend(["api", "remote", "sessions", provider, session_id]);
-        let resp = Http::new(Tunnel::of(&urls.http_base), HANDSHAKE_TIMEOUT)?.get(url.as_str(), &auth).await.map_err(|e| http_transport_err(&e))?;
+        let path = remote_path(&["sessions", provider, session_id])?;
+        let resp = send_across(&bases, HANDSHAKE_TIMEOUT, Repeat::Safe, |c, base| c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)).await?;
         match resp.status().as_u16() {
             200..300 => {}
             401 => return Err("auth_revoked".into()),
@@ -1474,8 +1677,8 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
             404 | 410 => return Err("session_unavailable".into()),
             s => return Err(format!("http_{s}")),
         }
-        match resp.json().await {
-            Ok(transcript @ Value::Object(_)) => Ok(json!({"ok": true, "transcript": transcript})),
+        match read_remote_json(resp).await? {
+            transcript @ Value::Object(_) => Ok(json!({"ok": true, "transcript": transcript})),
             _ => Err("invalid_response".into()),
         }
     }))
@@ -1490,12 +1693,13 @@ enum RemoteRequest<'a> {
 impl RemoteRequest<'_> {
     fn execute(&self, ep: &str, bearer: &str, timeout_secs: u64) -> String {
         json_result(run_blocking(async {
-            let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
-            let (base, http) = (&urls.http_base, Http::new(Tunnel::of(&urls.http_base), Duration::from_secs(timeout_secs))?);
+            let auth = bearer_header(bearer)?;
+            let (bases, limit) = (trusted_bases(ep, &auth)?, Duration::from_secs(timeout_secs));
+            let get = async |path: &str| send_across(&bases, limit, Repeat::Safe, |c, base| c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)).await;
             let resp = match self {
                 Self::Quotas { lang, range } => {
                     let q = url::form_urlencoded::Serializer::new(String::new()).append_pair("lang", lang).append_pair("range", range).finish();
-                    http.get(&format!("{base}/api/remote/quotas?{q}"), &auth).await
+                    get(&format!("/api/remote/quotas?{q}")).await?
                 }
                 Self::SearchSessions { query, provider, limit } => {
                     let q = {
@@ -1505,20 +1709,26 @@ impl RemoteRequest<'_> {
                         if !limit.is_empty() { ser.append_pair("limit", limit); }
                         ser.finish()
                     };
-                    let url = format!("{base}/api/remote/sessions/search?{q}");
-                    let first = http.get(&url, &auth).await;
-                    match first {
-                        Ok(r) if matches!(r.status().as_u16(), 502 | 503 | 504 | 530) => {
-                            sleep(Duration::from_millis(250)).await;
-                            http.get(&url, &auth).await
-                        }
-                        other => other,
+                    let path = format!("/api/remote/sessions/search?{q}");
+                    let first = get(&path).await?;
+                    if path_failure(first.status()) {
+                        sleep(Duration::from_millis(250)).await;
+                        get(&path).await?
+                    } else {
+                        first
                     }
                 }
-                Self::Action { route, body } => http.post_json(&format!("{base}/api/remote/{route}"), &auth, body).await,
-            }.map_err(|e| http_transport_err(&e))?;
+                Self::Action { route, body } => send_across(&bases, limit, Repeat::OnlyIfUndelivered, |c, base| {
+                    c.post(format!("{base}/api/remote/{route}")).header(AUTHORIZATION, &auth).json(body)
+                }).await?,
+            };
             let status = resp.status();
-            self.parse_reply(status, resp.json().await.unwrap_or(Value::Null))
+            let body = match read_bounded_body(resp, MAX_REMOTE_BODY_BYTES).await {
+                Ok(body) => serde_json::from_slice(&body).unwrap_or(Value::Null),
+                Err(BodyError::TooLarge) => return Err("response_too_large".into()),
+                Err(BodyError::Transport(_)) => Value::Null,
+            };
+            self.parse_reply(status, body)
         }))
     }
 
@@ -1618,7 +1828,8 @@ fn infer_attachment_kind(mime: &str, name: &str) -> &'static str {
 
 pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_name: &str, mime: &str) -> String {
     json_result(run_blocking(async {
-        let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
+        let auth = bearer_header(bearer)?;
+        let bases = trusted_bases(ep, &auth)?;
         let path = std::path::Path::new(file_path);
         let meta = std::fs::metadata(path).map_err(|_| "file_not_found".to_owned())?;
         if !meta.is_file() { return Err("invalid_file".into()); }
@@ -1640,31 +1851,15 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
         let clean_mime = sanitize_attachment_mime(mime);
         let content_type = HeaderValue::from_str(&clean_mime).map_err(|_| "invalid_mime".to_owned())?;
         let name_header = HeaderValue::from_str(&encoded_name).map_err(|_| "invalid_name".to_owned())?;
-        let mime_header = content_type.clone();
-
-        let url = format!("{}/api/remote/attachments", urls.http_base);
-        let http = Http::new(Tunnel::of(&urls.http_base), ATTACHMENT_TIMEOUT)?;
-        let mut ip = http.tunnel.as_ref().and_then(Tunnel::cached_ip);
-        if ip.is_none() && let Some(t) = &http.tunnel && let DohOutcome::Resolved(r) = refresh_tunnel_pin(t, None).await {
-            ip = Some(r);
-        }
-        let client = match http.tunnel.as_ref().zip(ip) {
-            Some((tunnel, pin_ip)) => Arc::new(pinned_http_client(&tunnel.host, tunnel.pinned(pin_ip)).map_err(|e| http_transport_err(&e))?),
-            None => http.plain.clone(),
-        };
-        let req = client
-            .post(&url)
-            .header(AUTHORIZATION, auth)
-            .header(reqwest::header::CONTENT_TYPE, content_type)
-            .header("x-attachment-name", name_header)
-            .header("x-attachment-mime", mime_header)
-            .timeout(http.limit)
-            .body(bytes);
-        let resp_res = send_http(req, ip).await;
-        if let Some((tunnel, pin_ip)) = http.tunnel.as_ref().zip(ip) {
-            tunnel.observe_response(pin_ip, resp_res.as_ref().ok().map(reqwest::Response::status));
-        }
-        let resp = resp_res.map_err(|e| http_transport_err(&e))?;
+        let bytes = Bytes::from(bytes);
+        let resp = send_across(&bases, ATTACHMENT_TIMEOUT, Repeat::OnlyIfUndelivered, |c, base| {
+            c.post(format!("{base}/api/remote/attachments"))
+                .header(AUTHORIZATION, &auth)
+                .header(reqwest::header::CONTENT_TYPE, &content_type)
+                .header("x-attachment-name", &name_header)
+                .header("x-attachment-mime", &content_type)
+                .body(bytes.clone())
+        }).await?;
         let status = resp.status();
         match status.as_u16() {
             200..300 => {}
@@ -1672,14 +1867,14 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
             403 => return Err(if forbidden_revoked(resp).await { "auth_revoked" } else { "write access required" }.into()),
             413 => return Err("attachment_too_large".into()),
             s => {
-                let err_body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                let err_body = read_remote_json(resp).await.unwrap_or(Value::Null);
                 if let Some(msg) = err_body["error"].as_str().or_else(|| err_body["message"].as_str()) {
                     return Err(msg.into());
                 }
                 return Err(format!("http_{s}"));
             }
         }
-        let body: Value = resp.json().await.map_err(|_| "invalid_response".to_owned())?;
+        let body = read_remote_json(resp).await?;
         let id = body["id"].as_str().filter(|s| is_valid_attachment_id(s)).ok_or_else(|| "invalid_response".to_owned())?;
         let out_name = body["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(display_name);
         let out_mime = body["mime"].as_str().filter(|s| !s.is_empty()).unwrap_or(&clean_mime);
@@ -1698,21 +1893,16 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
 
 pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, dest_path: &str) -> String {
     json_result(run_blocking(async {
-        let (urls, auth) = (validate_endpoint_url(ep)?, bearer_header(bearer)?);
+        let auth = bearer_header(bearer)?;
+        let bases = trusted_bases(ep, &auth)?;
         if !is_valid_attachment_id(attachment_id) { return Err("invalid_attachment_id".into()); }
         let dest_trimmed = dest_path.trim();
         if dest_trimmed.is_empty() { return Err("invalid_destination".into()); }
         let dest = std::path::Path::new(dest_trimmed);
-        let mut url = Url::parse(&urls.http_base).map_err(|_| "Invalid endpoint URL")?;
-        url.path_segments_mut()
-            .map_err(|_| "Invalid endpoint URL")?
-            .pop_if_empty()
-            .extend(["api", "remote", "attachments", attachment_id]);
-
-        let mut resp = Http::new(Tunnel::of(&urls.http_base), ATTACHMENT_TIMEOUT)?
-            .get(url.as_str(), &auth)
-            .await
-            .map_err(|e| http_transport_err(&e))?;
+        // The id is limited to unreserved characters above, so it needs no escaping.
+        let mut resp = send_across(&bases, ATTACHMENT_TIMEOUT, Repeat::Safe, |c, base| {
+            c.get(format!("{base}/api/remote/attachments/{attachment_id}")).header(AUTHORIZATION, &auth)
+        }).await?;
         match resp.status().as_u16() {
             200..300 => {}
             401 => return Err("auth_revoked".into()),
@@ -1845,6 +2035,7 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::{http::Response, protocol::{CloseFrame, Role}}};
 
     type Session = JoinHandle<Result<(), DisconnectReason>>;
+    impl Route { fn target(&self) -> DialTarget { self.dial_order(0).swap_remove(0).1 } }
     // Network-change tests invalidate process-wide caches used by the tunnel fixtures.
     static CACHE_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     fn no_bootstrap() -> Box<BootstrapSource> { Box::new(|| Box::pin(pending())) }
@@ -2186,6 +2377,10 @@ mod tests {
             ("calm-river.trycloudflare.com", "104.16.0.1:443".into(), DOH_URL));
         assert_eq!(Tunnel::of("https://calm-river.trycloudflare.com:8443").unwrap().pinned(Ipv4Addr::LOCALHOST).port(), 8443);
         for other in ["http://100.64.0.1:4747", "https://mac.example.com", "https://trycloudflare.com.example.net"] { assert!(Tunnel::of(other).is_none()); }
+        for (endpoint, proxied) in [("https://calm-river.trycloudflare.com", true), ("https://mac.example.com", true), ("https://mac.tail1234.ts.net", true),
+            ("http://100.64.0.1:4747", false), ("http://127.0.0.1:4747", false)] {
+            assert_eq!(behind_proxy(&validate_endpoint_url(endpoint).unwrap()), proxied, "{endpoint}");
+        }
         assert_eq!(read_doh(&json!({"Status": 0, "Answer": [{"type": 5, "data": "e."}, {"type": 1, "data": "104.16.230.132"}]})), Resolved(Ipv4Addr::new(104, 16, 230, 132)));
         assert_eq!(read_doh(&json!({"Status": 3})), NxDomain);
         for u in [json!({"Status": 2}), json!({"Status": 0}), json!({"Status": 0, "Answer": [{"type": 1, "data": "bad"}]}), json!({"login": "portal"})] { assert_eq!(read_doh(&u), Error); }
@@ -2228,7 +2423,7 @@ mod tests {
         }
         assert_eq!(ping_and_idle(false, false), (Duration::from_secs(45), Duration::from_secs(105)));
         assert_eq!(ping_and_idle(false, true), (Duration::from_secs(45), Duration::from_secs(105)));
-        assert_eq!(ping_and_idle(true, true), (Duration::from_secs(75), Duration::from_secs(210)));
+        assert_eq!(ping_and_idle(true, true), (Duration::from_secs(45), Duration::from_secs(210)));
         assert_eq!(ping_and_idle(true, false), (Duration::from_secs(210), Duration::from_secs(450)));
         let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert!(!slept_through(t0, t0) && !slept_through(t0, t0 + IDLE_TIMEOUT) && !slept_through(t0, t0 - Duration::from_secs(8 * 3600)));
@@ -2683,21 +2878,21 @@ mod tests {
         // Session transcript success + error codes.
         let tr = json!({"id": "sess 1/2", "provider": "claude", "title": "Earlier", "items": [{"id": "m1", "kind": "future", "text": "안녕하세요"}]});
         let (mac, mut reqs) = canned(http_reply("200 OK", &tr)).await;
-        assert_eq!(serde_json::from_str::<Value>(&fetch_session_transcript(&mac, "device-token", "claude", "sess 1/2")).unwrap(), json!({"ok": true, "transcript": tr}));
+        assert_eq!(serde_json::from_str::<Value>(&fetch_session_transcript(&mac, "transcript-token", "claude", "sess 1/2")).unwrap(), json!({"ok": true, "transcript": tr}));
         assert!(reqs.recv().await.unwrap().starts_with("GET /api/remote/sessions/claude/sess%201%2F2 "));
-        assert_eq!(serde_json::from_str::<Value>(&MobileCoreEngine::fetch_session_transcript(&mac, "device-token", "codex", "s")).unwrap()["ok"], true);
+        assert_eq!(serde_json::from_str::<Value>(&MobileCoreEngine::fetch_session_transcript(&mac, "transcript-token", "codex", "s")).unwrap()["ok"], true);
         let failed = |r: String| { let v: Value = serde_json::from_str(&r).unwrap(); assert!(v["ok"] == false && v.get("transcript").is_none()); v["error"].as_str().unwrap().to_owned() };
         for (st, body, code) in [("404 Not Found", json!({}), "session_unavailable"), ("401 Unauthorized", json!({}), "auth_revoked"),
             ("403 Forbidden", json!({}), "http_403"), ("403 Forbidden", json!({"error":"auth_revoked"}), "auth_revoked"),
             ("500 Internal Server Error", json!({}), "http_500"), ("200 OK", json!(["bad"]), "invalid_response")] {
             let (mac, _) = canned(http_reply(st, &body)).await;
-            assert_eq!(failed(fetch_session_transcript(&mac, "device-token", "claude", "s1")), code, "{st}");
+            assert_eq!(failed(fetch_session_transcript(&mac, "transcript-token", "claude", "s1")), code, "{st}");
         }
-        assert_eq!(failed(fetch_session_transcript(&refused().await, "device-token", "claude", "s1")), "mac_unreachable");
+        assert_eq!(failed(fetch_session_transcript(&refused().await, "transcript-token", "claude", "s1")), "mac_unreachable");
         let (mac, mut reqs) = canned(http_reply("200 OK", &json!({}))).await;
-        assert_eq!(failed(fetch_session_transcript(&mac, "device-token", "claude", "")), "session_unavailable");
+        assert_eq!(failed(fetch_session_transcript(&mac, "transcript-token", "claude", "")), "session_unavailable");
         assert_eq!(failed(fetch_session_transcript(&mac, "", "claude", "s1")), "Invalid device authorization");
-        assert!(failed(fetch_session_transcript("http://example.com", "device-token", "claude", "s1")).contains("Cleartext") && reqs.try_recv().is_err());
+        assert!(failed(fetch_session_transcript("http://example.com", "transcript-token", "claude", "s1")).contains("Cleartext") && reqs.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -3126,7 +3321,8 @@ mod tests {
             while let Ok(stream) = primary.accept().await {
                 let pd = pd.clone();
                 tokio::spawn(async move {
-                    sleep(Duration::from_millis(350)).await;
+                    // Slow, but inside `SPARE_DIAL_DELAY`.
+                    sleep(Duration::from_millis(250)).await;
                     if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                         pd.fetch_add(1, Ordering::SeqCst);
                         let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
@@ -3325,5 +3521,368 @@ mod tests {
         })).await;
         eventually(&engine, |u| u["watched_session"]["revision"] == 2).await;
         task.abort();
+    }
+
+    const MATCH: usize = 258;
+    /// A gzip member holding `matches * MATCH + 1` zero bytes in one fixed-Huffman block.
+    fn gzip_zeros(matches: usize) -> Vec<u8> {
+        let (mut out, mut acc, mut bits) = (vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255], 0u32, 0);
+        // Codes are listed bit-reversed: final block, fixed codes, literal 0, then (length 258, distance 1).
+        let codes = [(1, 1), (1, 2), (0x0c, 8)].into_iter().chain(std::iter::repeat_n((0xa3, 13), matches)).chain([(0, 7), (0, 7)]);
+        for (code, len) in codes {
+            acc |= code << bits;
+            bits += len;
+            while bits >= 8 { out.push(acc as u8); acc >>= 8; bits -= 8; }
+        }
+        let size = matches * MATCH + 1;
+        let crc = !(0..size).fold(!0u32, |crc, _| (0..8).fold(crc, |c, _| if c & 1 == 1 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 }));
+        out.extend(crc.to_le_bytes());
+        out.extend((size as u32).to_le_bytes());
+        out
+    }
+    /// Serves a gzip body without a length. With `hold`, the end is withheld and the connection stays open.
+    async fn gzip_server(status: &'static str, body: Vec<u8>, hold: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let _ = sock.read(&mut [0; 4096]).await;
+                    let _ = sock.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\nconnection: close\r\n\r\n").as_bytes()).await;
+                    let _ = sock.write_all(&body[..body.len() - if hold { 32 } else { 0 }]).await;
+                    if hold { let _ = sock.read(&mut [0; 1]).await; }
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gzip_replies_are_capped_by_their_inflated_size() {
+        let within = gzip_zeros(1_000);
+        let served = gzip_server("200 OK", within.clone(), false).await;
+        let get = async |base: &str| shared_http_client().unwrap().get(base).send().await.unwrap();
+        let resp = get(&served).await;
+        assert_eq!(resp.content_length(), None, "inflated size is unknown in advance");
+        assert_eq!(read_bounded_body(resp, 1_000 * MATCH + 1).await.unwrap(), vec![0; 1_000 * MATCH + 1]);
+        assert!(within.len() < 2_000);
+        assert!(matches!(read_bounded_body(get(&served).await, 1_000 * MATCH).await, Err(BodyError::TooLarge)));
+
+        // The compressed bytes stay far below the limit and the reply never ends, so only a running count can stop it.
+        let bomb = gzip_zeros(MAX_REMOTE_BODY_BYTES / MATCH + 1_000);
+        assert!(bomb.len() < MAX_REMOTE_BODY_BYTES / 100);
+        let ok = gzip_server("200 OK", bomb.clone(), true).await;
+        let failed = gzip_server("500 Internal Server Error", bomb.clone(), true).await;
+        let file = std::env::temp_dir().join(format!("nocap-gzip-test-{}", rand::random::<u64>()));
+        std::fs::write(&file, b"payload").unwrap();
+        let replies = timeout(Duration::from_secs(15), tokio::task::spawn_blocking({
+            let (ok, failed, file) = (ok.clone(), failed.clone(), file.to_str().unwrap().to_owned());
+            move || [
+                fetch_session_transcript(&ok, "gzip-token", "claude", "s"),
+                fetch_remote_quotas(&ok, "gzip-token", "ko", "30d"),
+                refresh_remote_quotas(&ok, "gzip-token", "", "", ""),
+                search_remote_sessions(&ok, "gzip-token", "q", "", ""),
+                upload_remote_attachment(&ok, "gzip-token", &file, "a.bin", ""),
+                upload_remote_attachment(&failed, "gzip-token", &file, "a.bin", ""),
+            ]
+        })).await.unwrap().unwrap();
+        let _ = std::fs::remove_file(&file);
+        let errors: Vec<String> = replies.iter().map(|r| serde_json::from_str::<Value>(r).unwrap()["error"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(errors, ["response_too_large", "response_too_large", "response_too_large", "response_too_large", "response_too_large", "http_500"]);
+        let poll = remote_bootstrap(&ok, bearer_header("gzip-token").unwrap(), None);
+        assert!(matches!(timeout(Duration::from_secs(5), poll()).await.unwrap(), Err(PollError::Unavailable)));
+
+        for (status, expected) in [("200 OK", "Invalid pairing response"), ("400 Bad Request", "pairing_rejected")] {
+            let pair = gzip_server(status, gzip_zeros(MAX_PAIR_BODY_BYTES / MATCH + 1_000), true).await;
+            let read = timeout(Duration::from_secs(5), async { read_pair_response(get(&pair).await).await }).await.unwrap();
+            assert_eq!(read.err().as_deref(), Some(expected));
+        }
+
+        // A declared length over the limit is refused before any of it is read.
+        let declared = reqwest::Response::from(Response::builder().body(vec![b' '; 65]).unwrap());
+        assert!(matches!(read_bounded_body(declared, 64).await, Err(BodyError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn not_modified_poll_evicts_a_vanished_thread_and_unsubscribes_it() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let polls = Arc::new(AtomicU64::new(0));
+        let p = polls.clone();
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let n = p.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(if n == 0 { BootstrapOutcome::Updated(serde_json::from_value(json!({"threads": [snapshot("kept").thread]})).unwrap()) } else { BootstrapOutcome::Unchanged })
+            })
+        });
+        // Discovered over the socket before the first poll, which does not list it.
+        let ids = |u: &Value| u["threads"].as_array().unwrap().iter().map(|t| t["thread_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("kept").thread])).await;
+        push(&mut peer, WsServerMsg::Snapshot { snapshot: snapshot("ghost") }).await;
+        eventually(&engine, |u| ids(u).len() == 2).await;
+        engine.select_thread("ghost");
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let ack = || WsServerMsg::CommandAck { command_id: "c".into(), ok: true, error: None, thread_id: None, turn_id: None };
+        for _ in 0..3 {
+            if ids(&ui(&engine)).len() == 1 { break; }
+            let before = polls.load(Ordering::SeqCst);
+            push(&mut peer, ack()).await;
+            timeout(Duration::from_secs(2), async { while polls.load(Ordering::SeqCst) == before { sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(ids(&ui(&engine)), ["kept"]);
+        assert!(ui(&engine)["selected_thread_id"].is_null());
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["ghost".into()] });
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_resync_survives_the_background_and_is_settled_by_the_next_watch() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.watch_session("claude", "s");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![])).await;
+        let watch = WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "s".into(), supports_delta: true };
+        assert_eq!(incoming(&mut peer).await, watch);
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::UnwatchSession { provider: Provider::Claude, session_id: "s".into() });
+
+        // A delta already in flight arrives after the unwatch and has no baseline.
+        let orphan = json!({"op": "session_delta", "delta": {
+            "provider": "claude", "id": "s", "title": "Fixture", "status": "active",
+            "revision": 2, "base_revision": 1, "base_item_count": 1, "drop_prefix": 0, "keep_len": 1, "items": []
+        }});
+        push_raw(&mut peer, orphan.clone()).await;
+        push(&mut peer, WsServerMsg::CookOrderUpdated { cook_order: vec![] }).await;
+        sleep(Duration::from_millis(100)).await;
+        assert!(engine.shared.state.take_watch_resync(), "the request must outlive the background");
+        push_raw(&mut peer, orphan.clone()).await;
+        sleep(Duration::from_millis(100)).await;
+
+        engine.set_background(false);
+        assert_eq!(incoming(&mut peer).await, watch);
+        assert!(!engine.shared.state.take_watch_resync());
+        // Snapshots that are refused as older than the polled revision do not refill the resync budget.
+        engine.shared.state.apply_bootstrap(serde_json::from_value(json!({"recent_sessions": [
+            {"id": "s", "provider": "claude", "title": "Fixture", "resume_id": "s", "status": "active", "revision": 9}
+        ]})).unwrap());
+        let mut rewatched = 0;
+        for _ in 0..4 {
+            push_raw(&mut peer, orphan.clone()).await;
+            push_raw(&mut peer, json!({"op": "session_snapshot", "transcript": {"provider": "claude", "id": "s", "title": "Fixture", "revision": 2}})).await;
+            if let Ok(Some(Ok(frame))) = timeout(Duration::from_millis(200), peer.next()).await {
+                assert_eq!(serde_json::from_slice::<WsClientMsg>(&frame.into_data()).unwrap(), watch);
+                rewatched += 1;
+            }
+        }
+        assert_eq!(rewatched, 2);
+        push_raw(&mut peer, json!({"op": "session_snapshot", "transcript": {"provider": "claude", "id": "s", "title": "Fixture", "revision": 9}})).await;
+        eventually(&engine, |u| u["watched_session"]["revision"] == 9).await;
+        assert!(!engine.shared.state.take_watch_resync());
+        task.abort();
+    }
+
+    #[test]
+    fn a_new_quick_tunnel_replaces_stale_ones_but_not_the_path_in_use() {
+        let urls = |list: &[&str]| normalize_endpoints(list.iter().copied()).unwrap();
+        let bases = |r: &Route| r.candidates.iter().map(|c| c.http_base.clone()).collect::<Vec<_>>();
+        let (one, two, three) = ("https://one.trycloudflare.com", "https://two.trycloudflare.com", "https://three.trycloudflare.com");
+        let (tail, own) = ("http://100.64.0.2:4748", "https://mac.example.com");
+        let mut route = Route::new(&[one, tail, two, own].join("\n"), "fixture").unwrap();
+        route.active_idx = 2;
+        // Without a Quick Tunnel in the list nothing supersedes the old names. They may still recover.
+        route.adopt_advertised(urls(&[tail]));
+        assert_eq!((bases(&route), route.active_idx), ([one, tail, two, own].map(String::from).to_vec(), 2));
+        route.adopt_advertised(Vec::new());
+        assert_eq!(route.candidates.len(), 4);
+
+        route.adopt_advertised(urls(&[three, tail]));
+        assert_eq!(bases(&route), [tail, two, own, three]);
+        assert_eq!(route.active().http_base, two);
+        let hosts: Vec<_> = route.dial_order(0).into_iter().map(|(i, t)| (i, t.tunnel.map(|t| t.host))).collect();
+        assert_eq!(hosts, [(1, Some("two.trycloudflare.com".into())), (2, None), (3, Some("three.trycloudflare.com".into())), (0, None)]);
+
+        // Once another path is in use, the old tunnel goes too, however often the Mac rotates.
+        route.active_idx = 0;
+        for i in 0..20 { route.adopt_advertised(urls(&[&format!("https://rotated-{i}.trycloudflare.com"), tail])); }
+        assert_eq!(bases(&route), [tail, own, "https://rotated-19.trycloudflare.com"]);
+        assert_eq!((route.active_idx, route.tunnels.len()), (0, 1));
+        assert_eq!(route.dial_order(2).iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0]);
+    }
+
+    /// Accepts connections and reads the request but never answers. Reports each request and each hang-up.
+    async fn silent() -> (String, mpsc::UnboundedReceiver<String>) {
+        let mut l = Listener::bind().await;
+        let (base, (seen, events)) = (format!("http://{}", l.addr()), mpsc::unbounded_channel());
+        tokio::spawn(async move {
+            while let Ok(mut s) = l.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0; 4096];
+                    while let Ok(n) = s.read(&mut chunk).await {
+                        if n == 0 { break; }
+                        let _ = seen.send(String::from_utf8_lossy(&chunk[..n]).into_owned());
+                    }
+                    let _ = seen.send("closed".into());
+                });
+            }
+        });
+        (base, events)
+    }
+
+    #[tokio::test]
+    async fn a_silent_path_fails_over_within_a_second_and_its_dial_is_dropped() {
+        let (hanging, mut dead) = silent().await;
+        let mut spare = Listener::bind().await;
+        let spare_url = format!("http://{}", spare.addr());
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let started = Instant::now();
+        engine.connect(&format!("{hanging}\n{spare_url}"), "race-token").unwrap();
+        let mut peer = accept_async(timeout(Duration::from_secs(2), spare.accept()).await.unwrap().unwrap()).await.unwrap();
+        assert!(started.elapsed() >= SPARE_DIAL_DELAY - Duration::from_millis(20) && started.elapsed() < Duration::from_secs(1));
+        peer.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await.unwrap();
+        let s = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(s["endpoint"], spare_url);
+        assert!(s["last_error"].is_null());
+        assert_eq!(engine.shared.control().route.as_ref().unwrap().active_idx, 1);
+
+        // The command reaches the winner alone. The other path saw one handshake and then a hang-up.
+        engine.send_command_json(r#"{"op":"send_turn","command_id":"once","thread_id":"t","prompt":"hi"}"#).unwrap();
+        let command = timeout(Duration::from_secs(2), peer.next()).await.unwrap().unwrap().unwrap();
+        assert!(command.to_text().unwrap().contains("\"once\""));
+        assert!(timeout(Duration::from_secs(2), dead.recv()).await.unwrap().unwrap().starts_with("GET /ws/chat "));
+        assert_eq!(timeout(Duration::from_secs(2), dead.recv()).await.unwrap().unwrap(), "closed");
+        assert!(dead.try_recv().is_err());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_slow_path_outlives_a_refusing_spare_and_background_dials_stay_single() {
+        // The spare rejects the bearer twice while the primary is still completing its handshake.
+        let mut slow = Listener::bind().await;
+        let slow_url = format!("http://{}", slow.addr());
+        tokio::spawn(async move {
+            let stream = slow.accept().await.unwrap();
+            sleep(Duration::from_millis(1_200)).await;
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await.unwrap();
+            while ws.next().await.is_some_and(|f| f.is_ok()) {}
+        });
+        let (refusing, mut refused_dials) = canned(http_reply("401 Unauthorized", &json!({}))).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.connect(&format!("{slow_url}\n{refusing}"), "slow-token").unwrap();
+        let s = eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        assert_eq!(s["endpoint"], slow_url);
+        assert_eq!(drain(&mut refused_dials).len(), 2);
+        engine.shutdown();
+
+        let (hanging, mut first) = silent().await;
+        let (other, mut second) = silent().await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.set_background(true);
+        engine.connect(&format!("{hanging}\n{other}"), "background-token").unwrap();
+        assert!(timeout(Duration::from_secs(2), first.recv()).await.unwrap().unwrap().starts_with("GET /ws/chat "));
+        sleep(SPARE_DIAL_DELAY * 2).await;
+        assert!(second.try_recv().is_err());
+        // Returning to the foreground adds the spare to the dial that is already waiting.
+        engine.set_background(false);
+        assert!(timeout(Duration::from_secs(1), second.recv()).await.unwrap().unwrap().starts_with("GET /ws/chat "));
+        assert!(first.try_recv().is_err());
+        engine.shutdown();
+    }
+
+    #[tokio::test]
+    async fn parallel_failures_count_once_per_sweep() {
+        // Both answer 503, but only after the spare has joined. That is one failed sweep, not two.
+        let slow_failure = async || {
+            let mut l = Listener::bind().await;
+            let (base, hits) = (format!("http://{}", l.addr()), Arc::new(AtomicU64::new(0)));
+            let h = hits.clone();
+            tokio::spawn(async move {
+                while let Ok(mut s) = l.accept().await {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let _ = s.read(&mut [0; 2048]).await;
+                        sleep(Duration::from_millis(700)).await;
+                        let _ = s.write_all(http_reply("503 Unavailable", &json!({})).as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+            (base, hits)
+        };
+        let ((a, a_hits), (b, b_hits)) = (slow_failure().await, slow_failure().await);
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.connect(&format!("{a}\n{b}"), "sweep-token").unwrap();
+        let s = eventually(&engine, |u| u["connection"]["attempt"].as_u64().unwrap_or(0) >= 1).await;
+        assert_eq!((s["connection"]["attempt"].as_u64(), s["last_error"].as_str(), s["endpoint"].as_str()), (Some(1), Some("mac_unreachable"), Some(a.as_str())));
+        // The next sweep may already have redialed the first path, but not yet the second.
+        assert!(a_hits.load(Ordering::SeqCst) <= 2 && b_hits.load(Ordering::SeqCst) == 1);
+        engine.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rest_calls_prefer_the_live_path_and_stay_inside_the_pairing() {
+        let index = json!({"threads": []});
+        let (live, mut live_reqs) = gateway(serde_json::to_value(hello(vec![])).unwrap(), index).await;
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let stale = refused().await;
+        engine.connect(&format!("{stale}\n{live}"), "paired-token").unwrap();
+        eventually(&engine, |u| u["connection"]["status"] == "connected").await;
+        let auth = |token: &str| bearer_header(token).unwrap();
+        assert_eq!(trusted_bases(&stale, &auth("paired-token")).unwrap(), [live.clone(), stale.clone()]);
+        assert_eq!(trusted_bases("https://typed.example", &auth("paired-token")).unwrap(), [live.clone(), "https://typed.example".into(), stale.clone()]);
+        // Another pairing's bearer never travels to this Mac's addresses.
+        assert_eq!(trusted_bases(&stale, &auth("other-token")).unwrap(), [stale.clone()]);
+        drain(&mut live_reqs);
+        assert_eq!(serde_json::from_str::<Value>(&fetch_session_transcript(&stale, "other-token", "claude", "s")).unwrap()["error"], "mac_unreachable");
+        assert!(live_reqs.try_recv().is_err());
+        engine.shutdown();
+        assert_eq!(trusted_bases(&stale, &auth("paired-token")).unwrap(), [stale]);
+        assert!(trusted_bases("http://example.com", &auth("paired-token")).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reads_try_every_path_and_mutations_stop_once_they_may_have_arrived() {
+        let quotas = json!({"generated_at": "now"});
+        let (good, mut good_reqs) = canned(http_reply("200 OK", &quotas)).await;
+        let read = |bases: &[&str]| serde_json::from_str::<Value>(&fetch_remote_quotas(&bases.join("\n"), "read-token", "ko", "30d")).unwrap();
+        for status in ["502 Bad Gateway", "503 Unavailable", "504 Timeout", "530 Origin DNS Error"] {
+            let (bad, mut bad_reqs) = canned(http_reply(status, &json!({"code": 1033}))).await;
+            assert_eq!(read(&[&bad, &good]), json!({"ok": true, "quotas": quotas}), "{status}");
+            assert_eq!((drain(&mut bad_reqs).len(), drain(&mut good_reqs).len()), (1, 1));
+        }
+        let (busy, _) = canned(http_reply("503 Unavailable", &json!({"error": "gateway unavailable"}))).await;
+        assert_eq!(read(&[&busy, &refused().await])["error"], "gateway unavailable");
+        // A definite answer is final.
+        let (denied, _) = canned(http_reply("403 Forbidden", &json!({}))).await;
+        assert_eq!(read(&[&denied, &good])["error"], "access denied");
+        assert!(good_reqs.try_recv().is_err());
+
+        let file = std::env::temp_dir().join(format!("nocap-failover-test-{}", rand::random::<u64>()));
+        std::fs::write(&file, b"payload").unwrap();
+        let (accepting, mut posts) = canned(http_reply("200 OK", &json!({"ok": true, "id": "att_1.bin"}))).await;
+        let mutate = |first: &str| {
+            let bases = format!("{first}\n{accepting}");
+            [refresh_remote_quotas(&bases, "write-token", "", "", ""), upload_remote_attachment(&bases, "write-token", file.to_str().unwrap(), "a.bin", "")]
+                .map(|r| serde_json::from_str::<Value>(&r).unwrap())
+        };
+        // Nothing was listening, or Cloudflare had no tunnel to forward to: the second path gets the only copy.
+        let (no_tunnel, _) = canned(http_reply("530 Origin DNS Error", &json!({"code": 1033}))).await;
+        for first in [refused().await, no_tunnel] {
+            assert!(mutate(&first).iter().all(|r| r["ok"] == true));
+            assert_eq!(drain(&mut posts).len(), 2);
+        }
+        // The Mac may have acted, so no other path is tried.
+        let (dropping, mut dropped) = canned(String::new()).await;
+        let (gateway_error, _) = canned(http_reply("502 Bad Gateway", &json!({}))).await;
+        let (unexplained, _) = canned(http_reply("530 Origin DNS Error", &json!({}))).await;
+        for (first, error) in [(&dropping, "mac_unreachable"), (&gateway_error, "http_502"), (&unexplained, "http_530")] {
+            assert!(mutate(first).iter().all(|r| r["error"] == error), "{error}");
+            assert!(posts.try_recv().is_err());
+        }
+        assert_eq!(drain(&mut dropped).len(), 2);
+        let _ = std::fs::remove_file(&file);
     }
 }
