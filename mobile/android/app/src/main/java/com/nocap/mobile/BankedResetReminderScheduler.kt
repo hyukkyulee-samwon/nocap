@@ -179,6 +179,7 @@ object BankedResetReminderRules {
     /**
      * Past leads are skipped unless they are in [pendingIds]: those were registered with the OS but
      * not delivered yet, which is routine for inexact alarms, so dropping them would lose the reminder.
+     * They stay until the reset expires, because the Mac can still redeem it after the trigger time.
      */
     fun planAlarms(
         targets: List<BankedResetReminderTarget>,
@@ -194,7 +195,7 @@ object BankedResetReminderRules {
 
         val alarms = mutableListOf<BankedResetReminderAlarm>()
         for (target in targets) {
-            if (target.deadlineAtMs <= nowMs) continue
+            if (target.expiresAtMs <= nowMs) continue
             for (minutes in leads) {
                 val fireAtMs = target.deadlineAtMs - minutes * 60_000L
                 val id = firedId(target.targetKey, minutes)
@@ -252,7 +253,9 @@ object BankedResetReminderRules {
         val clock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT).withZone(zone)
         val trigger = target.triggerAtMs
         val expiry = clock.format(Instant.ofEpochMilli(target.expiresAtMs))
+        // The Mac schedules from the nominal expiry, so a reset cut off by the subscription can expire first.
         val autoFirst = trigger != null && trigger <= target.expiresAtMs
+        val expiresFirst = trigger != null && !autoFirst
         // An inexact alarm can arrive late. Never promise more time than remains.
         val left = ((target.deadlineAtMs - nowMs + 59_999L) / 60_000L).coerceIn(0L, leadMinutes.toLong())
         val duration = formatLeadDuration(left.toInt(), korean)
@@ -265,21 +268,32 @@ object BankedResetReminderRules {
             else -> "💻 Banked reset expires in $duration — Open your Mac"
         }
         val account = target.accountLabel.trim()
-        val credit = target.creditLabel.ifBlank { if (korean) "리셋권" else "Banked reset" }
+        // The credit label and skip reason are free text from the Mac, so privacy hides them too.
+        val credit = target.creditLabel.takeUnless { privacy || it.isBlank() }
+            ?: if (korean) "리셋권" else "Banked reset"
         val body = buildString {
             append(target.providerName)
             if (account.isNotBlank()) append(" · ").append(if (privacy) "•••" else account)
             append(" · ").append(credit)
             if (target.creditCount > 1) append(" ×${target.creditCount}")
             appendLine()
-            if (trigger != null) {
+            if (autoFirst) {
                 append(if (korean) "자동 사용 " else "Auto-redeem ")
                 append(clock.format(Instant.ofEpochMilli(trigger))).append(" · ")
             }
             append(if (korean) "만료 $expiry" else "Expires $expiry")
             appendLine()
-            append(if (korean) "Mac을 깨우고 잠자기 모드를 해제해 두세요." else "Wake your Mac and keep it awake.")
-            target.skipReason?.takeIf { it.isNotBlank() }?.let {
+            append(
+                when {
+                    expiresFirst && korean -> "자동 사용 전에 만료됩니다. Mac에서 직접 사용하세요."
+                    expiresFirst -> "It expires before auto-redeem. Redeem it on your Mac."
+                    target.isAutoRedeemArmed && korean -> "Mac을 깨우고 잠자기 모드를 해제해 두세요."
+                    target.isAutoRedeemArmed -> "Wake your Mac and keep it awake."
+                    korean -> "Mac을 열어 만료 전에 리셋권을 확인하거나 사용하세요."
+                    else -> "Open your Mac to check or redeem it before it expires."
+                },
+            )
+            target.skipReason?.takeUnless { privacy || expiresFirst || it.isBlank() }?.let {
                 appendLine()
                 append(if (korean) "자동 사용을 건너뛸 수 있어요 · " else "May skip auto-redeem · ").append(it)
             }

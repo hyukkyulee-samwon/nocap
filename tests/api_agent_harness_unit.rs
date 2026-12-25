@@ -18,8 +18,9 @@ struct Round {
     reply: oneshot::Sender<Result<NativeApiModelResponse, String>>,
 }
 
+/// Long enough for a round of some twenty `sandbox-exec` launches on a busy machine.
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), future)
+    tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("native turn stalled")
 }
@@ -2035,6 +2036,7 @@ async fn credential_directories_are_rejected_as_workspace() {
     let mut candidates = Vec::new();
     for rel in [
         "Library/Application Support",
+        "Library/Caches",
         ".config",
         ".ssh",
         ".aws",
@@ -2093,6 +2095,21 @@ async fn credential_directories_are_rejected_as_workspace() {
             .await
             .unwrap_err();
         assert_eq!(err, "workspace_required", "{}", candidate.display());
+    }
+    for rel in ["Documents/app", "Library/CloudStorage/Drive/app"] {
+        let path = home.join(rel);
+        fs::create_dir_all(&path).unwrap();
+        f.manager
+            .create_thread(
+                Provider::Codex,
+                Some(path.display().to_string()),
+                None,
+                Some(settings(Provider::Codex, "never")),
+                None,
+                rel,
+            )
+            .await
+            .unwrap();
     }
     let id = f
         .manager

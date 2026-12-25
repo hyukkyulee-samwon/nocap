@@ -11,7 +11,9 @@ gemini-4-neon-xhigh    Gemini 4 Neon (XHigh)
 gemini-4-carbon-high    Gemini 4 Carbon (High)
 gemini-4-hydrogen-high    Gemini 4 Hydrogen (High)";
 
-pub(super) const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// The efforts a thread may be set to. The desktop app's models also offer `minimal`, which `agy --effort` does not take.
+pub(super) const EFFORTS: [&str; 6] = EFFORT_SUFFIXES;
+const FLAG_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 pub(super) const MODES: [&str; 4] = ["default", "plan", "accept-edits", "auto"];
 
 fn split_effort(model: &str) -> Option<(&str, &str)> {
@@ -52,7 +54,9 @@ fn acp_cache_put(home: PathBuf, resume: Option<String>, val: bool) {
 fn setting_args(s: &AntigravitySettings, resume: Option<&str>) -> Vec<String> {
     let mut args = vec![];
     if let Some(m) = &s.model { args.push(format!("--model={m}")); }
-    if let Some(e) = s.effort.as_deref().filter(|_| !s.model.as_deref().is_some_and(encodes_effort)) {
+    if let Some(e) = s.effort.as_deref().filter(|_| !s.model.as_deref().is_some_and(encodes_effort))
+        .and_then(|e| clamp_effort(FLAG_EFFORTS.into_iter(), e))
+    {
         args.push(format!("--effort={e}"));
     }
     if let Some(mode) = s.mode.as_deref().filter(|m| !m.is_empty() && *m != "default") {
@@ -88,7 +92,7 @@ fn parse_agy_models(output: &str) -> Vec<ModelOption> {
         Some(ModelOption {
             id: id.into(), display_name: if name.is_empty() { id } else { name }.into(),
             description: None, default_effort: None, service_tiers: vec![], is_default: false,
-            supported_efforts: if encodes_effort(id) { vec![] } else { EFFORTS.map(String::from).into() },
+            supported_efforts: if encodes_effort(id) { vec![] } else { FLAG_EFFORTS.map(String::from).into() },
         })
     }).collect()
 }
@@ -103,6 +107,8 @@ impl AntigravityManager {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self { bin, acp: Mutex::default(), models: RwLock::new(parse_agy_models(DEFAULT_MODELS)) }
     }
+
+    pub(super) fn bin(&self) -> &Path { &self.bin }
 
     async fn resolve_bin(&self) -> Option<PathBuf> {
         let bin = self.bin.clone();
@@ -229,7 +235,10 @@ impl AntigravityManager {
         }
         if !m.bind(id, p, Some(sid.into())) { return Err("thread_not_found".into()); }
         let mut model = string(&reply["models"], "currentModelId");
-        for (config, value) in config_values(settings, &reply["configOptions"]) {
+        for (config, value) in acp_values(settings, &reply["configOptions"]) {
+            // Read again for each option: a new model can bring other thought levels.
+            let options = self.acp_options(p);
+            let Some(value) = value.and_then(|v| offered_value(&options, config, v)) else { continue };
             match self.set_acp_option(p, sid, config, value).await {
                 Ok(res) if config == "model" => {
                     model = array(&res["configOptions"])
@@ -255,6 +264,8 @@ impl AntigravityManager {
             .unwrap_or((false, false))
     }
 
+    fn acp_options(&self, p: &Pipe) -> Value { lock(&self.acp).get(&p.generation).map(|s| s.options.clone()).unwrap_or_default() }
+
     async fn set_acp_option(&self, p: &Pipe, sid: &str, key: &str, value: &str) -> Result<Value> {
         let res = acp_rpc(p, "session/set_config_option", json!({"sessionId":sid,"configId":key,"value":value})).await?;
         if res["configOptions"].is_array() && let Some(s) = lock(&self.acp).get_mut(&p.generation) {
@@ -274,11 +285,16 @@ impl AntigravityManager {
             if value == prev && !(key == "thought_level" && value.is_some() && old.model != new.model) {
                 continue;
             }
-            let value = value
-                .or_else(|| if key == "mode" { Some("default") } else {
-                    array(&options).find(|o| o["id"] == key)?.get("currentValue")?.as_str()
-                })
-                .ok_or("agy_acp_default_unknown")?;
+            let options = self.acp_options(p);
+            let value = match value {
+                Some(level) if key == "thought_level" => match offered_value(&options, key, level) {
+                    Some(level) => level,
+                    None => continue,
+                },
+                Some(value) => value,
+                None if key == "mode" => "default",
+                None => array(&options).find(|o| o["id"] == key).and_then(|o| o["currentValue"].as_str()).ok_or("agy_acp_default_unknown")?,
+            };
             self.set_acp_option(p, &sid, key, value).await?;
         }
         Ok(())
@@ -447,8 +463,16 @@ fn acp_values<'a>(s: &'a AntigravitySettings, options: &Value) -> [(&'static str
     }
     [("model", model), ("thought_level", effort), ("mode", s.mode.as_deref().filter(|v| !v.is_empty()))]
 }
-fn config_values<'a>(s: &'a AntigravitySettings, options: &Value) -> Vec<(&'static str, &'a str)> {
-    acp_values(s, options).into_iter().filter_map(|(k, v)| v.filter(|v| k == "mode" || offers(options, k, v)).map(|v| (k, v))).collect()
+/// What to set option `key` to for `value`: a model only if offered, a thought level as close to it as the model allows.
+fn offered_value<'a>(options: &'a Value, key: &str, value: &'a str) -> Option<&'a str> {
+    match key {
+        "thought_level" => {
+            let levels: Vec<&str> = array(options).filter(|o| o["id"] == key).flat_map(|o| array(&o["options"])).filter_map(|o| o["value"].as_str()).collect();
+            clamp_effort(levels.iter().copied(), value)
+        }
+        "model" => offers(options, key, value).then_some(value),
+        _ => Some(value),
+    }
 }
 fn upsert(emit: &mut impl FnMut(Payload), item: ChatItem) { emit(Payload::ItemUpserted { item }); }
 fn tool_args(tool: &Value) -> &Value { if tool["args"].is_object() { &tool["args"] } else { &tool["rawInput"] } }
@@ -959,7 +983,7 @@ mod tests {
             ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
             ("v1.2_test", "v1.2_test"),
         ]);
-        assert_eq!(models.iter().map(|m| m.supported_efforts.len()).collect::<Vec<_>>(), [0, 0, EFFORTS.len()]);
+        assert_eq!(models.iter().map(|m| m.supported_efforts.len()).collect::<Vec<_>>(), [0, 0, FLAG_EFFORTS.len()]);
     }
 
     #[test]
@@ -1211,6 +1235,9 @@ mod tests {
         assert_eq!(args(Some("gemini-4-neon-high")), ["--model=gemini-4-neon-high", "--mode=plan", "--conversation=resume"]);
         assert_eq!(args(Some("gemini-4-neon")), ["--model=gemini-4-neon", "--effort=low", "--mode=plan", "--conversation=resume"]);
         assert_eq!(args(None), ["--effort=low", "--mode=plan", "--conversation=resume"]);
+        let lowest = agy_settings(Some("gemini-4-neon"), Some("minimal"), None);
+        assert!(validate_settings(&ProviderSettings::Antigravity(lowest.clone())).is_ok());
+        assert_eq!(setting_args(&lowest, None), ["--model=gemini-4-neon", "--effort=low"], "`agy --effort` has no minimal");
         assert!(AntigravityManager::new("agy".into()).models.read().unwrap().iter().all(|m| m.supported_efforts.is_empty()));
     }
 
@@ -1337,9 +1364,71 @@ mod tests {
             {"id":"model","options":[{"value":"base"},{"value":"other-high"}]},
             {"id":"thought_level","options":[{"value":"minimal"},{"value":"low"}]}
         ]);
-        assert_eq!(config_values(&agy_settings(Some("base-minimal"), Some("low"), Some("plan")), &options), [("model", "base"), ("thought_level", "minimal"), ("mode", "plan")]);
-        assert_eq!(config_values(&agy_settings(Some("other-high"), Some("low"), Some("plan")), &options), [("model", "other-high"), ("thought_level", "low"), ("mode", "plan")]);
-        assert_eq!(config_values(&agy_settings(Some("unknown"), Some("xhigh"), Some("plan")), &options), [("mode", "plan")]);
+        for (model, effort, sent) in [
+            ("base-minimal", "low", vec![("model", "base"), ("thought_level", "minimal")]),
+            ("other-high", "low", vec![("model", "other-high"), ("thought_level", "low")]),
+            ("unknown", "xhigh", vec![("thought_level", "low")]),
+        ] {
+            let s = agy_settings(Some(model), Some(effort), Some("plan"));
+            let offered = acp_values(&s, &options).into_iter().filter_map(|(k, v)| Some((k, offered_value(&options, k, v?)?))).collect::<Vec<_>>();
+            assert_eq!(offered, [sent, vec![("mode", "plan")]].concat(), "{model}");
+        }
+        assert_eq!(offered_value(&json!([{"id":"thought_level","options":[]}]), "thought_level", "low"), None);
+    }
+
+    #[tokio::test]
+    async fn thought_level_follows_the_levels_a_new_model_offers() {
+        let options = |levels: &[&str]| json!([
+            {"id":"model","options":[{"value":"big"},{"value":"small"}]},
+            {"id":"thought_level","options":levels.iter().map(|l| json!({"value":l})).collect::<Vec<_>>()},
+        ]);
+        // Offered at first: up to xhigh. `small` stops at low, `big` has no levels at all.
+        let body = recv_reply(1, json!({"protocolVersion":1}))
+            + &recv_reply(2, json!({"sessionId":"native","models":{"currentModelId":"other"},"configOptions":options(&["low", "xhigh"])}))
+            + &recv_reply(3, json!({"configOptions":options(&["minimal", "low"])})) + &recv_reply(4, json!({})) + &recv_reply(5, json!({"stopReason":"end_turn"}))
+            + &recv_reply(6, json!({"configOptions":options(&[])})) + &recv_reply(7, json!({"configOptions":options(&["minimal"])})) + &recv_reply(8, json!({}));
+        let f = FakeAgy::new(body);
+        f.db("antigravity");
+        let mut settings = agy_settings(Some("small"), Some("xhigh"), None);
+        let id = f.dormant(settings.clone(), None);
+        f.m.send_turn(&id, "hello", None, "send").await.unwrap();
+        f.wait_idle(&id).await;
+        for model in ["big", "small"] {
+            settings.model = Some(model.into());
+            f.m.update_settings(&id, ProviderSettings::Antigravity(settings.clone())).await.unwrap();
+        }
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Antigravity(settings), "the chosen level is kept");
+        let set: Vec<_> = f.wire().into_iter().filter(|v| v["method"] == "session/set_config_option")
+            .map(|v| (v["params"]["configId"].as_str().unwrap().to_owned(), v["params"]["value"].as_str().unwrap().to_owned())).collect();
+        let pairs: Vec<_> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(pairs, [("model", "small"), ("thought_level", "low"), ("model", "big"), ("model", "small"), ("thought_level", "minimal")]);
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn retired_or_updated_agy_is_relaunched_with_the_same_conversation() {
+        let turn = |id: u64| recv_reply(id, json!({"stopReason":"end_turn"}));
+        let (f, id) = FakeAgy::acp(handshake() + &turn(3) + &turn(4));
+        let send = async |key: &str| {
+            f.m.send_turn(&id, key, None, key).await.unwrap();
+            f.wait_idle(&id).await;
+            f.m.pipe(&id).unwrap()
+        };
+        let first = send("one").await;
+        assert!(Arc::ptr_eq(&first, &send("two").await));
+        f.m.retire_provider_pipes(Provider::Antigravity).await;
+        timeout(Duration::from_secs(3), async { while first.alive() { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("native"));
+        let second = send("three").await;
+        let bin = f.home.join("agy");
+        let staged = f.home.join("staged");
+        std::fs::write(&staged, std::fs::read_to_string(&bin).unwrap() + "# updated\n").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::rename(&staged, &bin).unwrap();
+        assert!(!Arc::ptr_eq(&second, &send("four").await) && !second.alive());
+        let resumed: Vec<_> = f.wire().into_iter().filter(|v| v["params"]["sessionId"] == "native" && v["method"] != "session/prompt").map(|v| v["method"].clone()).collect();
+        assert_eq!(resumed.len(), 3, "each process resumes the conversation: {resumed:?}");
+        f.m.shutdown().await;
     }
 
     #[tokio::test]

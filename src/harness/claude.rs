@@ -72,6 +72,12 @@ impl ClaudeManager {
             cache_lock: Mutex::default(),
         }
     }
+    pub(super) fn bin(&self) -> &Path { &self.bin }
+    fn effort(&self, s: &ClaudeSettings) -> Option<String> {
+        let learned = lock(&self.models).clone();
+        let catalog = if learned.is_empty() { fallback_models() } else { learned };
+        resolve_effort(&catalog, s.model.as_deref(), s.effort.as_deref())
+    }
     /// Points the model cache at `path` and loads whatever valid catalog it already holds.
     pub(super) fn configure_cache_path(&self, path: PathBuf) {
         let cached = std::fs::read(&path).ok()
@@ -245,7 +251,8 @@ impl ClaudeManager {
             r#"--settings={"disableRemoteControl":true,"remoteControlAtStartup":false}"#,
         ]);
         let mode = s.permission_mode.as_deref().filter(|m| *m != "default");
-        for (flag, val) in [("--model", s.model.as_deref()), ("--effort", s.effort.as_deref()), ("--permission-mode", mode), ("--resume", resume)] {
+        let effort = self.effort(s);
+        for (flag, val) in [("--model", s.model.as_deref()), ("--effort", effort.as_deref()), ("--permission-mode", mode), ("--resume", resume)] {
             if let Some(val) = val { cmd.arg(format!("{flag}={val}")); }
         }
         if !s.allowed_tools.is_empty() { cmd.arg(format!("--allowedTools={}", s.allowed_tools.join(","))); }
@@ -295,7 +302,10 @@ impl ClaudeManager {
     }
 }
 fn fallback_models() -> Vec<ModelOption> {
-    [("claude-fable-5-2", "Fable 5.2", false), ("claude-opus-5-5", "Opus 5.5", true), ("sonnet", "Sonnet", false), ("haiku", "Haiku", false)]
+    [
+        ("claude-fable-5-2", "Fable 5.2", false), ("claude-opus-5-6", "Opus 5.6", true),
+        ("claude-sonnet-5-6", "Sonnet 5.6", false), ("haiku", "Haiku", false),
+    ]
         .into_iter()
         .map(|(id, name, is_default)| ModelOption {
             id: id.into(), display_name: name.into(), description: None, default_effort: None,
@@ -373,13 +383,6 @@ pub(super) async fn live_settings(
         return Ok(None);
     }
     let p = match m.pipe(id) { Ok(p) => p, Err(_) if idle => return Ok(None), Err(e) => return Err(e) };
-    if old.effort != new.effort
-        && control(&p, json!({"subtype":"apply_flag_settings","settings":{"effortLevel":new.effort}})).await.is_err()
-    {
-        if !idle { return Err("restart_required".into()); }
-        p.close().await;
-        return Ok(None);
-    }
     let mut resolved = None;
     if old.model != new.model {
         let reply = control(&p, json!({"subtype":"set_model","model":new.model})).await?;
@@ -389,6 +392,18 @@ pub(super) async fn live_settings(
             thread.model = running;
             if let ProviderSettings::Claude(cs) = &mut thread.settings { cs.model = new.model.clone(); }
         });
+    }
+    // After the model, which decides the levels there are: changing only the model can change the level too.
+    let effort = m.inner.claude.effort(new);
+    if m.inner.claude.effort(old) != effort
+        && control(&p, json!({"subtype":"apply_flag_settings","settings":{"effortLevel":effort}})).await.is_err()
+    {
+        if idle {
+            p.close().await;
+            return Ok(resolved);
+        }
+        // The model has already changed, so only a level the user asked for is worth reporting.
+        if old.effort != new.effort { return Err("restart_required".into()); }
     }
     if old.permission_mode != new.permission_mode {
         m.ensure_visible(id)?;
@@ -933,10 +948,119 @@ mod tests {
         assert_eq!((session.window_label.as_deref(), session.resets_at.as_deref()), (Some("five_hour"), Some("2026-12-07T15:00:00Z")));
     }
 
+    /// A CLI that logs its arguments and frames, accepts every control request and answers each prompt at once, or
+    /// after `go` exists if the prompt says hold.
+    fn chatty() -> Cli {
+        let cli = Cli::new("2.1.500 (Claude Code)", &format!(r#"root=${{0%/*}}
+printf '%s\n' "$*" >> "$root/argv"
+while read -r frame; do
+  printf '%s\n' "$frame" >> "$root/wire"
+  id=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$frame" in
+    *'"initialize"'*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":%s}}}}\n' "$id" '{models}' ;;
+    *'"control_request"'*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id" ;;
+    *'"type":"user"'*)
+      {init}
+      case "$frame" in *hold*) while [ ! -f "$root/go" ]; do sleep 0.02; done ;; esac
+      {result} ;;
+  esac
+done
+"#,
+            models = json!({"models":[
+                {"value":"big","displayName":"Big","isDefault":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+                {"value":"small","displayName":"Small","supportedEffortLevels":["low","medium"]}, {"value":"tiny","displayName":"Tiny"},
+            ]}),
+            init = emit(json!({"type":"system","subtype":"init","session_id":"native-1"})).trim(),
+            result = emit(json!({"type":"result","subtype":"success","is_error":false,"result":"done"})).trim()));
+        fs::create_dir(cli.0.join("project")).unwrap();
+        cli
+    }
+    fn lines(cli: &Cli, file: &str) -> Vec<String> { fs::read_to_string(cli.0.join(file)).unwrap_or_default().lines().map(str::to_owned).collect() }
+    async fn gone(p: &Pipe) {
+        timeout(Duration::from_secs(5), async { while p.alive() { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.expect("the CLI kept running");
+    }
+
+    #[tokio::test]
+    async fn retired_or_updated_clis_are_relaunched_with_the_same_conversation() {
+        let cli = chatty();
+        let m = cli.manager();
+        let id = cli.create(&m, Some("hi")).await.unwrap();
+        let idle = |s: &ThreadSnapshot| s.thread.active_turn_id.is_none();
+        until(&m, &id, idle).await;
+        let first = m.pipe(&id).unwrap();
+        m.retire_provider_pipes(Provider::Antigravity).await;
+        assert!(first.alive() && !first.retired.load(Ordering::Acquire), "another provider's login");
+        m.retire_provider_pipes(Provider::Claude).await;
+        gone(&first).await;
+        let kept = m.get_snapshot(&id).unwrap();
+        assert_eq!((kept.thread.native_resume_id.as_deref(), kept.thread.status, kept.thread.last_error.as_deref()), (Some("native-1"), ThreadRunStatus::Idle, None));
+        assert!(!kept.items.is_empty() && m.list_threads().len() == 1);
+
+        // A running turn finishes first.
+        m.send_turn(&id, "hold", None, "hold").await.unwrap();
+        let second = m.pipe(&id).unwrap();
+        m.retire_provider_pipes(Provider::Claude).await;
+        tokio::time::sleep(TRANSCRIPT_GRACE * 2).await;
+        assert!(second.alive() && m.get_snapshot(&id).unwrap().thread.active_turn_id.is_some());
+        fs::write(cli.0.join("go"), "").unwrap();
+        gone(&second).await;
+        assert_eq!(until(&m, &id, idle).await.thread.last_error, None);
+
+        // A replaced binary is noticed by the next turn, an unchanged one keeps its process.
+        m.send_turn(&id, "again", None, "again").await.unwrap();
+        until(&m, &id, idle).await;
+        let third = m.pipe(&id).unwrap();
+        m.send_turn(&id, "same CLI", None, "same").await.unwrap();
+        until(&m, &id, idle).await;
+        assert!(Arc::ptr_eq(&third, &m.pipe(&id).unwrap()));
+        let updated = fs::read_to_string(cli.0.join("claude")).unwrap() + "# updated\n";
+        fs::write(cli.0.join("staged"), updated).unwrap();
+        fs::set_permissions(cli.0.join("staged"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(cli.0.join("staged"), cli.0.join("claude")).unwrap();
+        m.send_turn(&id, "new CLI", None, "new").await.unwrap();
+        until(&m, &id, idle).await;
+        assert!(!third.alive() && m.pipe(&id).is_ok());
+        assert_eq!(lines(&cli, "argv").iter().map(|a| a.contains("--resume=native-1")).collect::<Vec<_>>(), [false, true, true, true]);
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn efforts_follow_the_model_and_the_setting_is_kept() {
+        let cli = chatty();
+        let m = cli.manager();
+        let probed = m.probe_capabilities().await;
+        assert_eq!(probed[1].models.len(), 3, "the CLI did not answer in time");
+        let set = |model: &str, effort: &str| ClaudeSettings { model: Some(model.into()), effort: Some(effort.into()), ..Default::default() };
+        let id = cli.create_with(&m, set("small", "max"), Some("hi"), "create").await.unwrap().thread_id;
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert!(lines(&cli, "argv").last().unwrap().contains("--model=small --effort=medium"));
+        let pipe = m.pipe(&id).unwrap();
+        for (to, sent) in [
+            (set("big", "max"), vec![json!({"subtype":"set_model","model":"big"}), json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"max"}})]),
+            (set("tiny", "max"), vec![json!({"subtype":"set_model","model":"tiny"}), json!({"subtype":"apply_flag_settings","settings":{"effortLevel":null}})]),
+            (set("small", "low"), vec![json!({"subtype":"set_model","model":"small"}), json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}})]),
+            (set("small", "high"), vec![json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"medium"}})]),
+            (set("small", "max"), vec![]),
+        ] {
+            let before = lines(&cli, "wire").len();
+            m.update_settings(&id, ProviderSettings::Claude(to.clone())).await.unwrap();
+            let requests: Vec<Value> = lines(&cli, "wire")[before..].iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["request"].clone()).collect();
+            assert_eq!(requests, sent, "{to:?}");
+            assert_eq!(m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Claude(to));
+        }
+        assert!(Arc::ptr_eq(&pipe, &m.pipe(&id).unwrap()));
+        m.shutdown().await;
+        let id = cli.create_with(&cli.manager(), set("claude-opus-5-5", "xhigh"), None, "create").await.unwrap().thread_id;
+        assert!(!id.is_empty() && lines(&cli, "argv").last().unwrap().contains("--effort=xhigh"), "a model outside the catalog is left alone");
+    }
+
     #[test]
     fn fallback_models_are_unique_and_named() {
         let models = fallback_models();
-        assert_eq!(model_rows(&models), [("claude-fable-5-2", "Fable 5.2", false), ("claude-opus-5-5", "Opus 5.5", true), ("sonnet", "Sonnet", false), ("haiku", "Haiku", false)]);
+        assert_eq!(model_rows(&models), [
+            ("claude-fable-5-2", "Fable 5.2", false), ("claude-opus-5-6", "Opus 5.6", true),
+            ("claude-sonnet-5-6", "Sonnet 5.6", false), ("haiku", "Haiku", false),
+        ]);
         assert!(models.iter().all(|m| m.supported_efforts == EFFORTS));
     }
 

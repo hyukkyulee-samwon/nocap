@@ -7,6 +7,9 @@ pub(super) const THREAD_COMMANDS: [&str; 6] = ["compact", "review", "fork", "sid
 const SIDE: &str = "side";
 const RESUMED: &str = "nocapResumed";
 const RETRYING: &str = "codex_retry: ";
+/// How long a thread status or `error` that ends a turn waits for the `turn/completed` that normally comes right behind
+/// it, which alone knows how the turn ended.
+const SETTLE_GRACE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(2) };
 const APPROVAL_POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
 const SANDBOX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 
@@ -17,47 +20,67 @@ impl Drop for Handshake<'_> {
 
 type Connection = Arc<OnceCell<Result<Arc<Pipe>>>>;
 
-/// Identifies the on-disk `codex` executable an `app-server` was launched from, so an update can be noticed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BinaryFingerprint {
-    path: PathBuf,
-    modified: Option<std::time::SystemTime>,
-    len: u64,
+/// The login in Codex's `auth.json` as a digest, so a switched account can be noticed. Codex rewrites the file whenever
+/// it refreshes its tokens, so those are left out in favour of the user the ID token names.
+type AuthFingerprint = Option<[u8; 32]>;
+fn auth_path(home: Option<&Path>) -> Option<PathBuf> {
+    let configured = std::env::var_os("CODEX_HOME").filter(|v| !cfg!(test) && !v.is_empty()).map(PathBuf::from);
+    configured.or_else(|| Some(home?.join(".codex"))).map(|dir| dir.join("auth.json"))
 }
-fn binary_fingerprint(bin: &Path) -> Option<BinaryFingerprint> {
-    let resolved = cli_binary(bin)?;
-    let path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let meta = std::fs::metadata(&path).ok()?;
-    Some(BinaryFingerprint { modified: meta.modified().ok(), len: meta.len(), path })
+/// `Some(None)` means signed out. `None` means the file could not be read whole, which says nothing about the login.
+fn auth_fingerprint(path: &Path) -> Option<AuthFingerprint> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let mut auth: Value = serde_json::from_slice(&bytes).ok()?;
+    auth.as_object_mut()?.remove("last_refresh");
+    if let Some(tokens) = auth.get_mut("tokens").and_then(Value::as_object_mut) {
+        let user = tokens.get("id_token").and_then(Value::as_str).and_then(|jwt| jwt.split('.').nth(1))
+            .and_then(|claims| URL_SAFE_NO_PAD.decode(claims.trim_end_matches('=')).ok())
+            .and_then(|claims| string(&serde_json::from_slice(&claims).ok()?, "sub"));
+        for secret in ["id_token", "access_token", "refresh_token"] { tokens.remove(secret); }
+        tokens.insert("sub".into(), json!(user));
+    }
+    Some(Some(Sha256::digest(auth.to_string().as_bytes()).into()))
 }
 
 pub(super) struct CodexSupervisor {
     bin: PathBuf,
     current: Mutex<Connection>,
-    spawned_bin: Mutex<Option<BinaryFingerprint>>,
+    /// What `model/list` last advertised, for [`resolve_effort`].
+    catalog: Mutex<Vec<ModelOption>>,
+    /// The login the live `app-server` was spawned with.
+    spawned_auth: Mutex<Option<AuthFingerprint>>,
     pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
     pub(super) fn new(bin: PathBuf) -> Self {
-        Self { bin, current: Mutex::default(), spawned_bin: Mutex::default(), lifecycle: Default::default() }
+        Self { bin, current: Mutex::default(), catalog: Mutex::default(), spawned_auth: Mutex::default(), lifecycle: Default::default() }
     }
-    /// Whether the on-disk `codex` differs from the one the live `app-server` was spawned from.
-    fn binary_updated(&self) -> bool {
-        let Some(now) = binary_fingerprint(&self.bin) else { return false };
-        lock(&self.spawned_bin).as_ref().is_some_and(|spawned| *spawned != now)
+    fn login(&self, m: &HarnessManager) -> Option<AuthFingerprint> {
+        auth_fingerprint(&auth_path(m.inner.workspace_home.as_deref())?)
     }
-    /// Retires an idle `app-server` whose `codex` binary has since been replaced (e.g. by an upgrade), so the
-    /// next request spawns the new binary and its model list without restarting nocap.
+    /// Whether the live `app-server` should be replaced: at once when the login changed, and when idle if only the
+    /// on-disk `codex` did.
+    fn outdated(&self, m: &HarnessManager) -> bool {
+        let Some(p) = lock(&self.current).get().and_then(|r| r.as_ref().ok().cloned()).filter(|p| p.alive()) else { return false };
+        let spawned = *lock(&self.spawned_auth);
+        spawned.zip(self.login(m)).is_some_and(|(ran, now)| ran != now) || (p.outdated(&self.bin) && idle(m, &p))
+    }
+    /// Retires an `app-server` whose `codex` binary has since been replaced (e.g. by an upgrade) or whose login has
+    /// changed, so the next request spawns a current one without restarting nocap. Running turns finish on the old one.
     ///
     /// Takes `lifecycle` exclusively: a request that already holds the pipe (under a read guard) but has not yet
     /// marked its turn active would otherwise look idle and be closed mid-flight. Callers must not hold a
     /// `lifecycle` guard themselves.
     pub(super) async fn retire_if_updated(&self, m: &HarnessManager) {
-        if !self.binary_updated() { return; }
+        if !self.outdated(m) { return; }
         let _exclusive = self.lifecycle.write().await;
-        if !self.binary_updated() { return; }
-        let live = lock(&self.current).get().and_then(|r| r.as_ref().ok().cloned());
-        if live.is_some_and(|p| p.alive() && idle(m, &p)) { self.retire(m).await; }
+        if self.outdated(m) { self.retire(m).await; }
     }
     pub(super) async fn retire(&self, m: &HarnessManager) {
         let old = std::mem::take(&mut *lock(&self.current));
@@ -75,7 +98,7 @@ impl CodexSupervisor {
             slot.clone()
         };
         cell.get_or_init(|| async {
-            let fingerprint = binary_fingerprint(&self.bin);
+            let login = self.login(m);
             let mut cmd = cli_command(&self.bin);
             cmd.args(["app-server", "--listen", "stdio://"])
                 .env_remove("OPENAI_BASE_URL").env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
@@ -88,7 +111,7 @@ impl CodexSupervisor {
             if let Err(e) = init { p.close().await; return Err(e); }
             hs.complete = true;
             drop(hs);
-            *lock(&self.spawned_bin) = fingerprint;
+            *lock(&self.spawned_auth) = login;
             Ok(p)
         }).await.clone()
     }
@@ -111,8 +134,10 @@ impl CodexSupervisor {
             if !seen.insert(cursor.clone()) { return Err("repeated model cursor".into()); }
             params = json!({"cursor":cursor});
         }
+        lock(&self.catalog).clone_from(&models);
         Ok(models)
     }
+    fn effort(&self, model: Option<&str>, wanted: Option<&str>) -> Option<String> { resolve_effort(&lock(&self.catalog), model, wanted) }
     /// Callers hold a `lifecycle` read guard and run [`Self::retire_if_updated`] beforehand (without a guard).
     pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities {
         let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
@@ -164,11 +189,16 @@ fn params(cwd: Option<&str>, s: &CodexSettings) -> Value {
     set_opts(&mut v, &[("cwd", cwd), ("model", s.model.as_deref()), ("serviceTier", s.service_tier.as_deref()), ("approvalPolicy", s.approval_policy.as_deref())]);
     v
 }
-pub(super) async fn open(p: &Pipe, cwd: Option<&str>, resume: Option<&str>, s: &CodexSettings) -> Result<Value> {
+/// `running` is the model a resumed thread last ran, if known. It decides the effort when no model is chosen.
+pub(super) async fn open(
+    m: &HarnessManager, p: &Pipe, cwd: Option<&str>, resume: Option<&str>, running: Option<&str>, s: &CodexSettings,
+) -> Result<Value> {
     sandbox(s)?;
     let mut v = params(cwd, s);
     set_opts(&mut v, &[("sandbox", s.sandbox_mode.as_deref()), ("threadId", resume)]);
-    if let Some(e) = &s.effort { v["config"] = json!({"model_reasoning_effort":e}); }
+    let model = s.model.as_deref().or(running);
+    let effort = if model.is_none() && resume.is_some() { s.effort.clone() } else { m.inner.codex.effort(model, s.effort.as_deref()) };
+    if let Some(e) = effort { v["config"] = json!({"model_reasoning_effort":e}); }
     let mut result = call(p, if resume.is_some() { "thread/resume" } else { "thread/start" }, v).await?;
     if resume.is_some() { carry_resumed(&mut result); }
     Ok(result)
@@ -260,11 +290,60 @@ fn names_skill(text: &str, name: &str) -> bool {
         !continues && !text[..at].ends_with(word)
     })
 }
+/// `text` with Markdown code left out: a `$name` in a pasted script is a shell variable, not a skill.
+fn without_code(text: &str) -> String {
+    fn fence(line: &str) -> Option<(char, usize, &str)> {
+        let line = line.trim_start();
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = line.trim_start_matches(mark);
+        let len = line.len() - rest.len();
+        (len >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, len, rest))
+    }
+    fn push_prose(out: &mut String, mut prose: &str) {
+        while let Some(at) = prose.find('`') {
+            let ticks = |s: &str| s.len() - s.trim_start_matches('`').len();
+            let (before, code) = prose.split_at(at);
+            let open = ticks(code);
+            let (mut end, body) = (None, &code[open..]);
+            let mut from = 0;
+            while let Some(next) = body[from..].find('`').map(|i| from + i) {
+                let close = ticks(&body[next..]);
+                if close == open { end = Some(next + close); break; }
+                from = next + close;
+            }
+            out.push_str(before);
+            // A run of backticks that nothing closes is ordinary text.
+            out.push_str(if end.is_some() { " ` " } else { &code[..open] });
+            prose = &body[end.unwrap_or(0)..];
+        }
+        out.push_str(prose);
+    }
+    let (mut out, mut prose, mut open) = (String::with_capacity(text.len()), String::new(), None);
+    for line in text.split_inclusive('\n') {
+        let found = fence(line);
+        match (open, found) {
+            (Some((mark, len)), Some((m, n, rest))) if m == mark && n >= len && rest.trim().is_empty() => open = None,
+            (Some(_), _) => {}
+            (None, Some((mark, len, _))) => {
+                push_prose(&mut out, &std::mem::take(&mut prose));
+                open = Some((mark, len));
+            }
+            (None, None) => {
+                prose.push_str(line);
+                // A code span ends with its paragraph at the latest.
+                if line.trim().is_empty() { push_prose(&mut out, &std::mem::take(&mut prose)); }
+            }
+        }
+    }
+    push_prose(&mut out, &prose);
+    out
+}
 fn named_skills(prompt: &str, reply: &Value) -> Vec<(String, String)> {
+    let prompt = without_code(prompt);
     let mut named: Vec<(String, String)> = Vec::new();
     for skill in listed_skills(reply) {
         let (Some(name), Some(path)) = (string(skill, "name"), string(skill, "path")) else { continue };
-        if skill["enabled"] != false && !name.is_empty() && !named.iter().any(|(k, _)| *k == name) && names_skill(prompt, &name) {
+        if skill["enabled"] != false && !name.is_empty() && !named.iter().any(|(k, _)| *k == name) && names_skill(&prompt, &name) {
             named.push((name, path));
         }
     }
@@ -341,7 +420,6 @@ pub(super) async fn start(
     let mut v = params(cwd, s);
     (v["threadId"], v["input"]) = (json!(id), input);
     if let Some(mode) = sandbox(s)? && s.sandbox_mode != previous.sandbox_mode { v["sandboxPolicy"] = json!({"type":mode}); }
-    if let Some(e) = &s.effort { v["effort"] = json!(e); }
     if previous.service_tier.is_some() && s.service_tier.is_none() { v["serviceTier"] = Value::Null; }
     let (r_sb, r_pol, r_mod, r_eff) = (
         previous.sandbox_mode.is_some() && s.sandbox_mode.is_none(),
@@ -361,13 +439,16 @@ pub(super) async fn start(
         }
         if r_eff {
             let effort = match string(&defaults, "reasoningEffort") {
-                Some(e) => e,
-                None => manager.inner.codex.models(manager).await?.into_iter()
-                    .find(|m| defaults["model"] == m.id).and_then(|m| m.default_effort).ok_or("missing Codex default effort")?,
+                Some(e) => Some(e),
+                None => manager.inner.codex.models(manager).await.unwrap_or_default().into_iter()
+                    .find(|m| defaults["model"] == m.id).and_then(|m| m.default_effort),
             };
-            v["effort"] = json!(effort);
+            // A model without reasoning has no default to go back to.
+            if let Some(e) = effort { v["effort"] = json!(e); }
         }
     }
+    let running = manager.summary(id)?.model;
+    if let Some(e) = manager.inner.codex.effort(v["model"].as_str().or(running.as_deref()), s.effort.as_deref()) { v["effort"] = json!(e); }
     manager.ensure_visible(id)?;
     string(&call(p, "turn/start", v).await?["turn"], "id").ok_or_else(|| "missing turn.id".into())
 }
@@ -493,7 +574,7 @@ fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
-enum Update { Event(Payload), Title(String), Retrying(String), Rerouted(String, ChatItem), SystemError }
+enum Update { Event(Payload), Title(String), Retrying(String), Rerouted(String, ChatItem), SystemError, NotLoaded, Idle, Active }
 fn notice(turn: Option<&str>, title: &str, text: String, native: &Value) -> ChatItem {
     let mut i = item(uid(), turn, ChatItemKind::Artifact, native.clone());
     (i.title, i.text, i.status) = (Some(title.into()), text, Some("completed".into()));
@@ -579,7 +660,13 @@ fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -
         "thread/compacted" => Payload::ItemUpserted { item: notice(turn, "compact_boundary", "Conversation compacted".into(), v) },
         "thread/status/changed" => {
             let s = &v["status"];
-            return (s["type"].as_str().or_else(|| s.as_str()) == Some("systemError")).then_some(Update::SystemError);
+            return match s["type"].as_str().or_else(|| s.as_str())? {
+                "systemError" => Some(Update::SystemError),
+                "notLoaded" => Some(Update::NotLoaded),
+                "idle" => Some(Update::Idle),
+                "active" => Some(Update::Active),
+                _ => None,
+            };
         }
         "model/rerouted" => {
             let model = |keys: &[&str]| field(v, keys).and_then(Value::as_str).filter(|m| !m.trim().is_empty());
@@ -612,7 +699,11 @@ fn apply_inner(m: &HarnessManager, id: &str, turn: Option<&str>, upd: Update, kn
         Update::Title(title) => m.publish(id, None, |r| (r.state.snapshot.thread.title != title).then(|| updated_thread(r, |t| t.title = title)).flatten()),
         Update::Retrying(msg) => m.modify_summary(id, |t| t.last_error = Some(format!("{RETRYING}{msg}"))),
         Update::Rerouted(model, item) => { m.modify_summary(id, |t| t.model = Some(model)); m.publish_event(id, turn, Payload::ItemUpserted { item }); }
-        Update::SystemError => m.publish(id, None, |r| r.state.snapshot.thread.last_error.is_none().then(|| updated_thread(r, |t| t.last_error = Some("codex_system_error".into()))).flatten()),
+        Update::SystemError => m.publish(id, None, |r| {
+            let last = &r.state.snapshot.thread.last_error;
+            (last.is_none() || is_retrying(last)).then(|| updated_thread(r, |t| t.last_error = Some("codex_system_error".into()))).flatten()
+        }),
+        Update::NotLoaded | Update::Idle | Update::Active => {}
         Update::Event(payload) => {
             let moved = !matches!(payload, Payload::TurnStarted { .. } | Payload::TurnCompleted { .. } | Payload::Error { .. });
             let clear = moved && known_retrying.unwrap_or_else(|| m.threads().get(id).is_some_and(|r| is_retrying(&r.state.snapshot.thread.last_error)));
@@ -621,7 +712,62 @@ fn apply_inner(m: &HarnessManager, id: &str, turn: Option<&str>, upd: Update, kn
         }
     }
 }
-fn notify(m: &HarnessManager, p: &Pipe, method: &str, v: &Value) {
+fn stop_if_retired(m: &HarnessManager, p: &Pipe) {
+    if p.retired.load(Ordering::Acquire) && idle(m, p) { p.stop.send_replace(true); }
+}
+/// Ends `turn` in place of a `turn/completed` that Codex never sent. A no-op once the turn has ended or moved on.
+fn settle(m: &HarnessManager, p: &Pipe, id: &str, turn: &str) {
+    if !m.threads().get(id).is_some_and(|r| r.generation == p.generation && r.state.snapshot.thread.active_turn_id.as_deref() == Some(turn)) { return; }
+    m.cancel_approvals(p, id);
+    m.publish(id, Some(turn), |r| {
+        let snap = &r.state.snapshot;
+        if r.generation != p.generation || snap.thread.active_turn_id.as_deref() != Some(turn) { return None; }
+        let failure = snap.thread.last_error.clone().filter(|e| !e.starts_with(RETRYING));
+        let of_turn = || snap.items.iter().rev().filter(|i| i.turn_id.as_deref() == Some(turn));
+        let running = |s: &Option<String>| matches!(s.as_deref(), Some("inProgress" | "in_progress"));
+        let answered = !of_turn().any(|i| running(&i.status))
+            && of_turn().next().is_some_and(|i| i.kind == ChatItemKind::Message && i.role == ChatRole::Assistant);
+        let (status, error) = match failure {
+            _ if snap.thread.status == ThreadRunStatus::Stopping => ("interrupted", None),
+            Some(e) => ("failed", Some(e)),
+            None => (if answered { "completed" } else { "interrupted" }, None),
+        };
+        r.codex_settled = Some(turn.to_owned());
+        Some(Payload::TurnCompleted { turn_id: turn.into(), status: status.into(), error })
+    });
+    stop_if_retired(m, p);
+}
+pub(super) struct Settling {
+    turn: String,
+    due: Instant,
+    /// Codex said the thread itself stopped, so output that still trickles in only moves the deadline.
+    stopped: bool,
+}
+/// Settles the running turn once the grace period is over, see [`Settling`].
+fn settle_after_grace(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: String, stopped: bool) {
+    let mut due = Instant::now() + SETTLE_GRACE;
+    if let Some(r) = m.threads_mut().get_mut(id) {
+        let stopped = stopped || r.codex_settling.as_ref().is_some_and(|s| s.turn == turn && s.stopped);
+        r.codex_settling = Some(Settling { turn: turn.clone(), due, stopped });
+    }
+    let (owner, p, id) = (Arc::downgrade(&m.inner), p.clone(), id.to_owned());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep_until(due).await;
+            let Some(inner) = owner.upgrade() else { return };
+            let m = HarnessManager::local(inner);
+            {
+                let mut threads = m.threads_mut();
+                let Some(r) = threads.get_mut(&id) else { return };
+                let Some(s) = r.codex_settling.as_ref().filter(|s| s.turn == turn) else { return };
+                if s.due > due { due = s.due; continue; }
+                r.codex_settling = None;
+            }
+            return settle(&m, &p, &id, &turn);
+        }
+    });
+}
+fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
     let Some(id) = v["threadId"].as_str() else {
         if matches!(method, "warning" | "configWarning") && let Some(text) = warning_text(v) {
             let served: Vec<String> = m.threads().iter().filter(|(_, r)| r.generation == p.generation).map(|(id, _)| id.clone()).collect();
@@ -629,16 +775,32 @@ fn notify(m: &HarnessManager, p: &Pipe, method: &str, v: &Value) {
         }
         return;
     };
-    let was_retrying = {
+    let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
+    let (was_retrying, settling, settled) = {
         let threads = m.threads();
         let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else { return };
-        is_retrying(&r.state.snapshot.thread.last_error)
+        (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some() && r.codex_settled.as_deref() == turn)
     };
     if method == "serverRequest/resolved" { m.cancel_native(p, &v["requestId"], Some(id)); return; }
-    let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
+    if method == "turn/completed" && settled { stop_if_retired(m, p); return; }
     let Some(upd) = update(method, v, turn, &ThreadLookup(m, id)) else { return };
+    let stopped = matches!(upd, Update::SystemError | Update::NotLoaded | Update::Idle);
+    let ends = stopped || matches!(upd, Update::Event(Payload::Error { .. }));
+    if settling && let Some(r) = m.threads_mut().get_mut(id) {
+        let resumed = matches!(upd, Update::Active | Update::Retrying(_) | Update::Event(Payload::TurnStarted { .. }));
+        let output = method == "item/started" || matches!(upd, Update::Event(Payload::TextDelta { .. } | Payload::ReasoningDelta { .. } | Payload::CommandOutputDelta { .. }));
+        match &mut r.codex_settling {
+            Some(s) if output && s.stopped => s.due = Instant::now() + SETTLE_GRACE,
+            s if output || resumed => *s = None,
+            _ => {}
+        }
+    }
     apply_inner(m, id, turn, upd, Some(was_retrying));
-    if method == "turn/completed" && p.retired.load(Ordering::Acquire) && idle(m, p) { p.stop.send_replace(true); }
+    if ends {
+        let active = m.threads().get(id).and_then(|r| r.state.snapshot.thread.active_turn_id.clone());
+        if let Some(active) = active.filter(|a| turn.is_none_or(|t| t == a)) { settle_after_grace(m, p, id, active, stopped); }
+    }
+    if method == "turn/completed" { stop_if_retired(m, p); }
 }
 fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: &Value) {
     let kind = match method {
@@ -784,6 +946,264 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A `codex app-server` that logs each request to `wire` and answers with fixed replies.
+    struct FakeCodex { dir: PathBuf, m: HarnessManager }
+    impl FakeCodex {
+        fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = std::env::temp_dir().join(format!("nocap-codex-{}", uid()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let levels = |of: &[&str]| of.iter().map(|e| json!({"reasoningEffort":e})).collect::<Vec<_>>();
+            let models = json!({"data":[
+                {"model":"m","isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":levels(&["low", "medium", "high"])},
+                {"model":"plain","supportedReasoningEfforts":[]},
+            ]});
+            let body = format!(r#"#!/bin/sh
+root=${{0%/*}}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$root/wire"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"model/list"'*) r='{models}' ;;
+    *'"thread/start"'*) r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
+    *'"thread/resume"'*) r='{{"thread":{{"id":"native"}}}}' ;;
+    *'"turn/start"'*)
+      cat "$root/echo" 2>/dev/null
+      [ -f "$root/refuse" ] && printf '{{"id":%s,"error":{{"code":-1,"message":"refused"}}}}\n' "$id" && continue
+      r='{{"turn":{{"id":"started"}}}}' ;;
+    *) r='{{}}' ;;
+  esac
+  printf '{{"id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#);
+            std::fs::write(dir.join("codex"), body).unwrap();
+            std::fs::set_permissions(dir.join("codex"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let m = HarnessManager::with_binaries(dir.join("codex"), dir.join("no-claude"), dir.join("no-agy")).with_workspace_home(dir.clone());
+            Self { dir, m }
+        }
+        /// A thread bound to the live app-server.
+        async fn thread(&self, settings: CodexSettings) -> (Arc<Pipe>, String) {
+            let (p, id) = (self.m.inner.codex.connection(&self.m).await.unwrap(), open_thread(&self.m, settings));
+            let mut threads = self.m.threads_mut();
+            let r = threads.get_mut(&id).unwrap();
+            (r.generation, r.ready) = (p.generation.clone(), true);
+            drop(threads);
+            (p, id)
+        }
+        fn sent(&self, method: &str) -> Vec<Value> {
+            let wire = std::fs::read_to_string(self.dir.join("wire")).unwrap();
+            wire.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["method"] == method).map(|v| v["params"].clone()).collect()
+        }
+        fn log_in(&self, account: &str, token: &str) {
+            std::fs::create_dir_all(self.dir.join(".codex")).unwrap();
+            let auth = json!({"tokens":{"account_id":account,"access_token":token,"refresh_token":token},"last_refresh":token});
+            std::fs::write(self.dir.join(".codex/auth.json"), auth.to_string()).unwrap();
+        }
+    }
+    impl Drop for FakeCodex { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+
+    fn completions(events: &mut broadcast::Receiver<HarnessEvent>) -> Vec<(String, String, Option<String>)> {
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match &e.payload {
+            Payload::TurnCompleted { turn_id, status, error } => Some((turn_id.clone(), status.clone(), error.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_ends_exactly_once_with_or_without_its_completion() {
+        type Frame = (&'static str, Value);
+        let f = FakeCodex::new();
+        let status = |s: &str| -> Frame { ("thread/status/changed", json!({"status":{"type":s}})) };
+        let error = |msg: &str, retry: bool| -> Frame { ("error", json!({"turnId":"t1","willRetry":retry,"error":{"message":msg}})) };
+        let done = |s: &str, msg: Option<&str>| -> Frame { ("turn/completed", json!({"turn":{"id":"t1","status":s,"error":msg.map(|m| json!({"message":m}))}})) };
+        let answer = || -> Frame { ("item/completed", json!({"turnId":"t1","item":{"type":"agentMessage","id":"a","text":"Done."}})) };
+        let command = || -> Frame { ("item/started", json!({"turnId":"t1","item":{"type":"commandExecution","id":"c","command":"sleep 9","status":"inProgress"}})) };
+        let delta = || -> Frame { ("item/agentMessage/delta", json!({"turnId":"t1","itemId":"a","delta":"…"})) };
+        let limit = Some("usage limit");
+        for (case, frames, ended, reason) in [
+            ("completion after idle", vec![answer(), status("idle"), done("completed", None)], "completed", None),
+            ("completion before idle", vec![answer(), done("completed", None), status("idle")], "completed", None),
+            ("completion after idle, no answer", vec![command(), status("idle"), done("completed", None)], "completed", None),
+            ("the real error wins", vec![status("systemError"), error("usage limit", false), done("failed", limit)], "failed", limit),
+            ("idle only, answered", vec![answer(), status("idle")], "completed", None),
+            ("idle only, still working", vec![command(), status("idle")], "interrupted", None),
+            ("unloaded", vec![command(), status("notLoaded")], "interrupted", None),
+            ("output after the thread stopped", vec![status("idle"), delta(), command()], "interrupted", None),
+            ("system error only", vec![command(), status("systemError")], "failed", Some("codex_system_error")),
+            ("system error while retrying", vec![error("reconnecting", true), status("systemError")], "failed", Some("codex_system_error")),
+            ("fatal error only", vec![error("usage limit", false)], "failed", Some("codex_error: usage limit")),
+        ] {
+            let (p, id) = f.thread(CodexSettings::default()).await;
+            let mut events = f.m.subscribe_thread(&id).unwrap();
+            let send = |(method, mut v): Frame| { v["threadId"] = json!(id); notify(&f.m, &p, method, &v) };
+            send(("turn/started", json!({"turn":{"id":"t1"}})));
+            f.m.publish_event(&id, None, Payload::ItemUpserted { item: { let mut i = item("unclaimed".into(), None, ChatItemKind::ToolCall, Value::Null); i.status = Some("in_progress".into()); i } });
+            let settled = !frames.iter().any(|f| f.0 == "turn/completed");
+            for frame in frames { send(frame); }
+            let snap = timeout(Duration::from_secs(5), async {
+                loop {
+                    let snap = f.m.get_snapshot(&id).unwrap();
+                    if snap.thread.active_turn_id.is_none() { return snap; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("{case}: the turn never ended"));
+            assert!(snap.items.iter().all(|i| !matches!(i.status.as_deref(), Some("inProgress" | "in_progress"))), "{case}: {:?}", snap.items);
+            tokio::time::sleep(SETTLE_GRACE + Duration::from_millis(50)).await;
+            if settled { send(done("completed", None)); } // Late, and maybe unlike how the turn was settled.
+            assert_eq!(completions(&mut events), [("t1".into(), ended.to_owned(), reason.map(str::to_owned))], "{case}");
+            assert_eq!(f.m.get_snapshot(&id).unwrap().thread.last_error.as_deref(), reason, "{case}");
+        }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_goes_on_is_not_settled_and_a_settled_one_leaves_nothing_behind() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        let send = |method: &str, mut v: Value| { v["threadId"] = json!(id); notify(&f.m, &p, method, &v) };
+        let mut events = f.m.subscribe_thread(&id).unwrap();
+        let grace = || tokio::time::sleep(SETTLE_GRACE * 2);
+        let status = |s: &str| json!({"status":{"type":s}});
+        send("turn/started", json!({"turn":{"id":"t1"}}));
+        send("thread/status/changed", status("idle"));
+        send("thread/status/changed", status("active"));
+        grace().await;
+        send("error", json!({"turnId":"t1","willRetry":false,"error":{"message":"a tool failed"}}));
+        send("item/agentMessage/delta", json!({"turnId":"t1","itemId":"a","delta":"Going on"}));
+        grace().await;
+        assert_eq!((completions(&mut events), f.m.get_snapshot(&id).unwrap().thread.active_turn_id.as_deref()), (vec![], Some("t1")));
+
+        // A pending settlement never reaches into the next turn.
+        send("thread/status/changed", status("idle"));
+        send("turn/completed", json!({"turn":{"id":"t1","status":"completed"}}));
+        send("turn/started", json!({"turn":{"id":"t2"}}));
+        grace().await;
+        assert_eq!((completions(&mut events).len(), f.m.get_snapshot(&id).unwrap().thread.active_turn_id.as_deref()), (1, Some("t2")));
+
+        // Settling withdraws open approvals and lets a retired app-server go.
+        approval(&f.m, &p, &json!(7), "item/commandExecution/requestApproval", &json!({"threadId":id,"turnId":"t2","itemId":"c","command":"ls"}));
+        assert_eq!(f.m.get_snapshot(&id).unwrap().pending_approvals.len(), 1);
+        f.m.reset_codex_runtime().await;
+        assert!(p.alive(), "a running turn finishes on the app-server it started on");
+        send("thread/status/changed", status("systemError"));
+        grace().await;
+        let snap = f.m.get_snapshot(&id).unwrap();
+        assert_eq!((snap.pending_approvals.len(), snap.thread.pending_approval_count, snap.thread.status), (0, 0, ThreadRunStatus::Error));
+        assert!(lock(&f.m.inner.approvals.pending).is_empty() && !p.alive());
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn attachments_reach_a_user_message_echoed_before_the_turn_reply() {
+        use std::os::unix::fs::DirBuilderExt;
+        let f = FakeCodex::new();
+        let (_p, id) = f.thread(CodexSettings::default()).await;
+        let uploads = std::env::temp_dir().join(ATTACHMENT_DIR);
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&uploads);
+        let png = uploads.join(format!("{}.png", uid()));
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = AttachmentRef { path: png.display().to_string(), mime: None };
+        let pending = || f.m.threads()[&id].pending_codex_attachments.is_some();
+
+        std::fs::write(f.dir.join("refuse"), "").unwrap();
+        assert!(f.m.send_turn_with_attachments(&id, "look", None, std::slice::from_ref(&image), "refused").await.is_err());
+        assert!(!pending(), "a refused turn leaves no attachments for the next one");
+        std::fs::remove_file(f.dir.join("refuse")).unwrap();
+
+        let echo = [
+            json!({"method":"turn/started","params":{"threadId":id,"turn":{"id":"started"}}}),
+            json!({"method":"item/completed","params":{"threadId":id,"turnId":"started","item":{"type":"userMessage","id":"u","content":[{"type":"text","text":"look"}]}}}),
+        ];
+        std::fs::write(f.dir.join("echo"), echo.map(|e| e.to_string() + "\n").concat()).unwrap();
+        f.m.send_turn_with_attachments(&id, "look", None, &[image], "sent").await.unwrap();
+        let snap = f.m.get_snapshot(&id).unwrap();
+        let user = snap.items.iter().find(|i| i.id == "u").expect("the echo came before the reply");
+        assert_eq!(user.metadata["attachments"][0]["mime"], "image/png");
+        notify(&f.m, &f.m.pipe(&id).unwrap(), "turn/completed", &json!({"threadId":id,"turn":{"id":"started","status":"completed"}}));
+        assert!(!pending());
+        std::fs::remove_file(&png).unwrap();
+        f.m.shutdown().await;
+    }
+
+    #[test]
+    fn the_login_digest_ignores_refreshed_tokens_but_not_another_account() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let path = std::env::temp_dir().join(format!("nocap-auth-{}.json", uid()));
+        let digest = |auth: Value| { std::fs::write(&path, auth.to_string()).unwrap(); auth_fingerprint(&path) };
+        let login = |account: &str, user: &str, n: u32| json!({"auth_mode":"chatgpt","last_refresh":n,"tokens":{
+            "account_id":account,"access_token":format!("access-{n}"),"refresh_token":format!("refresh-{n}"),
+            "id_token":format!("h.{}.s{n}", URL_SAFE_NO_PAD.encode(json!({"sub":user,"exp":n}).to_string()))}});
+        let first = digest(login("team", "ann", 1));
+        assert!(matches!(first, Some(Some(_))));
+        assert_eq!(digest(login("team", "ann", 2)), first, "a token refresh is the same login");
+        assert_ne!(digest(login("home", "ann", 2)), first);
+        assert_ne!(digest(login("team", "bob", 2)), first, "two people can share one workspace account");
+        assert_ne!(digest(json!({"OPENAI_API_KEY":"one"})), digest(json!({"OPENAI_API_KEY":"two"})));
+        std::fs::write(&path, "{\"tokens\":").unwrap();
+        assert_eq!(auth_fingerprint(&path), None, "a half-written file says nothing");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(auth_fingerprint(&path), Some(None), "signed out");
+    }
+
+    #[tokio::test]
+    async fn a_new_login_replaces_the_app_server_and_keeps_its_threads() {
+        let f = FakeCodex::new();
+        let server = || async { f.m.inner.codex.connection(&f.m).await.unwrap() };
+        f.log_in("a", "1");
+        let (first, id) = f.thread(CodexSettings::default()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+        f.log_in("a", "2");
+        f.m.inner.codex.retire_if_updated(&f.m).await;
+        assert!(Arc::ptr_eq(&first, &server().await), "a token refresh changes nothing");
+
+        notify(&f.m, &first, "turn/started", &json!({"threadId":id,"turn":{"id":"t1"}}));
+        f.log_in("b", "3");
+        f.m.inner.codex.retire_if_updated(&f.m).await;
+        let second = server().await;
+        assert!(!Arc::ptr_eq(&first, &second) && first.alive() && second.alive(), "new requests use the new login at once");
+        notify(&f.m, &first, "turn/completed", &json!({"threadId":id,"turn":{"id":"t1","status":"completed"}}));
+        assert!(!first.alive(), "the old login is dropped with its last turn");
+
+        f.log_in("c", "4");
+        let turn = f.m.send_turn(&id, "again", None, "again").await.unwrap().turn_id;
+        assert_eq!(turn, "started");
+        assert!(!second.alive(), "starting a turn checks the login");
+        assert_eq!(f.sent("thread/resume")[0]["threadId"], "native");
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("native"));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn efforts_are_clamped_to_the_model_and_the_setting_is_kept() {
+        let f = FakeCodex::new();
+        let set = |model: Option<&str>, effort: Option<&str>| CodexSettings { model: model.map(str::to_owned), effort: effort.map(str::to_owned), ..Default::default() };
+        let (p, id) = f.thread(set(Some("m"), Some("max"))).await;
+        let start = async |now: &CodexSettings, before: &CodexSettings| {
+            start(&f.m, &p, &id, json!([]), None, now, before).await.unwrap();
+            f.sent("turn/start").pop().unwrap().get("effort").cloned()
+        };
+        let none = set(None, None);
+        assert_eq!(start(&set(Some("m"), Some("max")), &none).await, Some(json!("max")), "no catalog yet, so nothing to clamp to");
+        f.m.inner.codex.models(&f.m).await.unwrap();
+        for (model, effort, sent) in [("m", "max", Some("high")), ("m", "low", Some("low")), ("m", "minimal", Some("low")), ("plain", "high", None), ("unlisted", "ultra", Some("ultra"))] {
+            assert_eq!(start(&set(Some(model), Some(effort)), &none).await, sent.map(|e| json!(e)), "{model} {effort}");
+            open(&f.m, &p, None, None, None, &set(Some(model), Some(effort))).await.unwrap();
+            assert_eq!(f.sent("thread/start").pop().unwrap()["config"]["model_reasoning_effort"].as_str(), sent, "{model} {effort}");
+        }
+        // Back to the defaults, which resolve to a model without reasoning.
+        assert_eq!(start(&none, &set(Some("m"), Some("high"))).await, None);
+        assert_eq!(f.sent("turn/start").pop().unwrap()["model"], "plain");
+        assert_eq!(start(&set(None, Some("high")), &set(Some("m"), Some("high"))).await, None);
+        // A resumed thread without a chosen model runs on whichever it had.
+        for (running, sent) in [(Some("m"), "high"), (None, "max")] {
+            open(&f.m, &p, None, Some("native"), running, &set(None, Some("max"))).await.unwrap();
+            assert_eq!(f.sent("thread/resume").pop().unwrap()["config"]["model_reasoning_effort"], sent);
+        }
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Codex(set(Some("m"), Some("max"))));
+        f.m.shutdown().await;
+    }
+
     #[tokio::test]
     async fn switching_a_home_thread_to_native_api_preserves_subscription_settings() {
         let m = manager();
@@ -908,8 +1328,11 @@ done
         for status in [json!({"type":"systemError"}), json!("systemError")] {
             assert_eq!(upd("thread/status/changed", &json!({"threadId":"t","status":status}), None, none), Some(Update::SystemError));
         }
-        for status in [json!({"type":"idle"}), json!({"type":"active","activeFlags":[]}), json!(null)] {
-            assert_eq!(upd("thread/status/changed", &json!({"threadId":"t","status":status}), None, none), None);
+        for (status, expected) in [
+            (json!({"type":"idle"}), Some(Update::Idle)), (json!({"type":"notLoaded"}), Some(Update::NotLoaded)),
+            (json!({"type":"active","activeFlags":[]}), Some(Update::Active)), (json!(null), None),
+        ] {
+            assert_eq!(upd("thread/status/changed", &json!({"threadId":"t","status":status}), None, none), expected);
         }
     }
 
@@ -977,6 +1400,14 @@ done
         assert_eq!(named("$deploy-prod then ($plugin:lint)"), ["deploy-prod", "plugin:lint"]);
         assert_eq!(named("$deploy: now, 그리고 $deploy-prod도"), ["deploy", "deploy-prod"]);
         for prose in ["costs $5", "a$deploy", "$deployment", "$off", "$no-path", "deploy", "$plugin"] { assert!(named(prose).is_empty(), "{prose}"); }
+        for code in [
+            "run `echo $deploy` please", "``a ` $deploy``", "`$deploy\nstill code`", "```sh\n$deploy\n```\nwhat does this do?",
+            "~~~\n$deploy\n```\n$deploy\n~~~", "````\n```\n$deploy\n```\n$deploy\n````", "- item\n    ```\n    $deploy\n    ```", "```\n$deploy",
+        ] { assert!(named(code).is_empty(), "{code}"); }
+        for prose in [
+            "`code` $deploy", "$deploy `$off`", "a ` lone tick $deploy", "`unclosed\n\n$deploy `later`", "```\nx\n```\n$deploy", "```\nx\n`````\n$deploy",
+            "```inline``` $deploy", "``a` $deploy",
+        ] { assert_eq!(named(prose), ["deploy"], "{prose}"); }
         assert!(named_skills("$deploy", &json!({"data":null})).is_empty());
         assert_eq!((skills_params(Some("/w")), skills_params(None)), (json!({"cwds":["/w"]}), json!({})));
     }
