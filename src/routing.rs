@@ -67,11 +67,11 @@ pub struct SequencerSimulation {
     pub assumption_note: String,
 }
 
-fn percent(w: &QuotaWindow) -> Option<f64> {
-    w.remaining_percent
-        .filter(|p| p.is_finite())
-        .or_else(|| w.used_percent.filter(|p| p.is_finite()).map(|p| 100.0 - p))
-        .map(|p| p.clamp(0.0, 100.0))
+fn percent_at(w: &QuotaWindow, now: Option<DateTime<Utc>>) -> Option<f64> {
+    match now {
+        Some(t) => w.effective_remaining_pct_at(t),
+        None => w.raw_remaining_pct(),
+    }
 }
 
 fn word(text: &str, needle: &str) -> bool {
@@ -89,22 +89,13 @@ fn scope(text: &str) -> Option<&'static str> {
         .find(|s| word(text, s))
 }
 
-fn ag_pool(w: &QuotaWindow) -> Option<&'static str> {
-    if tagged(w, "gemini") {
-        Some("Gemini")
-    } else if tagged(w, "claude") || tagged(w, "3p") || scope(&w.label).is_some() {
-        Some("Claude")
-    } else {
-        None
-    }
-}
-
 // A session limit and a weekly limit in the same pool are simultaneous constraints.
 // Across independent Antigravity pools, prefer a usable first-party pool.
 #[derive(Default)]
 struct Pool<'a> {
     label: Option<&'static str>,
     windows: Vec<&'a QuotaWindow>,
+    now: Option<DateTime<Utc>>,
 }
 
 impl Pool<'_> {
@@ -114,7 +105,7 @@ impl Pool<'_> {
         }
         let mut min_pct: Option<f64> = None;
         for w in &self.windows {
-            let p = percent(w)?;
+            let p = percent_at(w, self.now)?;
             min_pct = Some(match min_pct {
                 Some(cur) => cur.min(p),
                 None => p,
@@ -126,7 +117,7 @@ impl Pool<'_> {
     fn has_depleted_window(&self) -> bool {
         self.windows
             .iter()
-            .filter_map(|w| percent(w))
+            .filter_map(|w| percent_at(w, self.now))
             .any(|v| v <= EMPTY_PCT)
     }
 
@@ -137,7 +128,7 @@ impl Pool<'_> {
             remaining_pct: if remaining_pct.is_none() && any_depleted {
                 self.windows
                     .iter()
-                    .filter_map(|w| percent(w))
+                    .filter_map(|w| percent_at(w, self.now))
                     .min_by(f64::total_cmp)
             } else {
                 remaining_pct
@@ -151,8 +142,8 @@ impl Pool<'_> {
     fn gauges(&self) -> (Option<f64>, Option<f64>) {
         let mut groups = [(None::<f64>, false); 2];
         for w in &self.windows {
-            let (min_pct, unknown) = &mut groups[usize::from(is_primary_5h_window(w))];
-            match percent(w) {
+            let (min_pct, unknown) = &mut groups[usize::from(has_5h_shape(w))];
+            match percent_at(w, self.now) {
                 Some(p) => *min_pct = Some(min_pct.map_or(p, |cur| cur.min(p))),
                 None => *unknown = true,
             }
@@ -167,6 +158,7 @@ fn model_pool<'a>(
     windows: &'a [QuotaWindow],
     mode: Option<Session5hMode>,
     model: Option<&str>,
+    now: Option<DateTime<Utc>>,
 ) -> Pool<'a> {
     let model = model.map(str::trim).filter(|s| !s.is_empty());
     let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
@@ -177,6 +169,7 @@ fn model_pool<'a>(
     let make = |label, windows: Vec<_>| Pool {
         label: Some(label),
         windows,
+        now,
     };
     let claude = |m| word(m, "claude") || scope(m).is_some();
     match provider {
@@ -187,7 +180,8 @@ fn model_pool<'a>(
                     usable
                         .clone()
                         .filter(|w| {
-                            ag_pool(w) == Some(name) && (primary(w) || w.window_seconds.is_none())
+                            ag_pool(w) == Some(name)
+                                && (primary(w) || w.window_seconds.is_none_or(|s| s <= 21_600 || s >= 86_400))
                         })
                         .collect(),
                 )
@@ -196,7 +190,7 @@ fn model_pool<'a>(
                 if word(m, "gemini") {
                     return family("Gemini");
                 }
-                if claude(m) {
+                if claude(m) || word(m, "3p") {
                     return family("Claude");
                 }
                 return Pool::default();
@@ -289,26 +283,32 @@ pub fn resolve_model_quota(
     acc: &PublicAccount,
     requested_model: Option<&str>,
 ) -> AccountModelQuota {
-    model_pool(
-        acc.provider,
-        &acc.windows,
-        acc.session_5h_mode,
-        requested_model,
-    )
-    .quota()
+    resolve_model_quota_at(acc, requested_model, Utc::now())
 }
 
+pub fn resolve_model_quota_at(
+    acc: &PublicAccount,
+    requested_model: Option<&str>,
+    now: DateTime<Utc>,
+) -> AccountModelQuota {
+    model_pool(acc.provider, &acc.windows, acc.session_5h_mode, requested_model, Some(now)).quota()
+}
+
+/// Percentages exactly as last synced, for bots::gate, which reads the raw windows itself.
+/// Use `resolve_record_model_quota_at` to count an elapsed window as refilled.
 pub fn resolve_record_model_quota(
     acc: &AccountRecord,
     requested_model: Option<&str>,
 ) -> AccountModelQuota {
-    model_pool(
-        acc.provider,
-        &acc.windows,
-        Some(acc.session_5h_mode()),
-        requested_model,
-    )
-    .quota()
+    model_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, None).quota()
+}
+
+pub fn resolve_record_model_quota_at(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+    now: DateTime<Utc>,
+) -> AccountModelQuota {
+    model_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, Some(now)).quota()
 }
 
 #[allow(dead_code, reason = "Host failover entry point")]
@@ -316,7 +316,15 @@ pub fn is_account_depleted_for_failover(
     acc: &AccountRecord,
     requested_model: Option<&str>,
 ) -> bool {
-    resolve_record_model_quota(acc, requested_model).depleted
+    is_account_depleted_for_failover_at(acc, requested_model, Utc::now())
+}
+
+pub fn is_account_depleted_for_failover_at(
+    acc: &AccountRecord,
+    requested_model: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    resolve_record_model_quota_at(acc, requested_model, now).depleted
 }
 
 // Weekly percentage points, excluding hypothetical Banked Reset redemptions.
@@ -354,11 +362,11 @@ fn predict(
     let mut known = false;
     let (session, weekly) = pool.gauges();
     for w in &pool.windows {
-        let Some(rem) = percent(w) else { continue };
+        let Some(rem) = percent_at(w, pool.now) else { continue };
         known = true;
         // The provider doesn't publish a token capacity for the shorter window.
         // Use a day's average consumption per 5h as a conservative proxy.
-        let short = is_primary_5h_window(w);
+        let short = has_5h_shape(w);
         let demand = if short { burn * 24.0 / 5.0 } else { burn };
         let reserve = if short && weekly.is_some() {
             0.0
@@ -456,6 +464,7 @@ fn candidate<'a>(
         &account.windows,
         account.session_5h_mode,
         model,
+        Some(dash.generated_at),
     );
     if model.is_some() && pool.windows.is_empty() {
         return None;
@@ -603,11 +612,14 @@ pub fn simulate_dashboard_at_offset(
         let policy = advisor::active_policy(&store.protected_capacity, acc.provider, now);
         let has_weekly = acc.windows.iter().any(is_aggregate_weekly_window);
         for w in &mut acc.windows {
-            let short = is_primary_5h_window(w);
+            let named_ag = acc.provider == ProviderKind::Antigravity && ag_pool(w).is_some();
+            let short = is_primary_5h_window(w) || (named_ag && has_5h_shape(w));
             if short && current.session_5h_mode == Some(Session5hMode::WeeklyOnly) {
                 continue;
             }
-            if !short && !is_aggregate_weekly_window(w) && w.window_seconds != Some(604_800) {
+            if !short && !is_aggregate_weekly_window(w) && w.window_seconds != Some(604_800)
+                && !(named_ag && (has_weekly_shape(w) || w.window_seconds.is_none()))
+            {
                 continue;
             }
             let rem = if let Some(at) = w.resets_at.filter(|at| crossed(*at)) {
@@ -620,7 +632,9 @@ pub fn simulate_dashboard_at_offset(
                 // A fresh session is idle until its next use. Weekly clocks keep running.
                 w.resets_at = (!short).then(|| at + Duration::days(7));
                 100.0
-            } else if let Some(rem) = percent(w) {
+            } else if let Some(rem) = w.effective_remaining_pct_at(now) {
+                // Start at the natural refill, then allow projected demand to reduce it.
+                if w.is_elapsed_at(now) { w.resets_at = None; }
                 let demand = if short { burn * 24.0 / 5.0 } else { burn };
                 let reserve = policy
                     .filter(|_| !short || !has_weekly)
@@ -692,7 +706,7 @@ pub fn simulate_dashboard_at_offset(
                 && plan.selected.as_ref().is_none_or(|r| a.id == r.account_id)
         });
         let pool = acc
-            .map(|a| model_pool(provider, &a.windows, a.session_5h_mode, None))
+            .map(|a| model_pool(provider, &a.windows, a.session_5h_mode, None, Some(simulated_at)))
             .unwrap_or_default();
         let (session_5h_pct, weekly_7d_pct) = pool.gauges();
         let next_reset_label = pool

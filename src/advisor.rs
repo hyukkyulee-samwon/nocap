@@ -126,40 +126,42 @@ fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> Timel
     }
 }
 
-/// Extracts primary (session_5h, weekly_7d) windows in a single zero-allocation pass,
-/// excluding secondary specialty caps and preferring Antigravity's 1P Gemini pool while usable.
-fn find_primary_windows(provider: ProviderKind, windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let (mut first_s, mut first_wk, mut s_cnt, mut wk_cnt) = (None, None, 0usize, 0usize);
-    let (mut gem_s, mut gem_wk, mut cld_s, mut cld_wk) = (None, None, None, None);
-    let is_ag = provider == ProviderKind::Antigravity;
+/// Picks (session, weekly) from one pool. Antigravity's Gemini and Claude pools are independent, so the first
+/// one with quota left wins. Per-model buckets have no window length and stand in for a missing session limit.
+fn find_primary_windows_at(provider: ProviderKind, windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+    let (mut first_s, mut first_wk) = (None, None);
+    let mut families = [(None, None, None); 2];
     for w in windows {
         if contains_ascii_icase(&w.label, "extra usage") { continue; }
-        if is_primary_5h_window(w) {
-            first_s.get_or_insert(w);
-            s_cnt += 1;
-            if is_ag {
-                if gem_s.is_none() && contains_ascii_icase(&w.label, "gemini") { gem_s = Some(w); }
-                if cld_s.is_none() && contains_ascii_icase(&w.label, "claude") { cld_s = Some(w); }
-            }
-        } else if is_aggregate_weekly_window(w) {
-            first_wk.get_or_insert(w);
-            wk_cnt += 1;
-            if is_ag {
-                if gem_wk.is_none() && contains_ascii_icase(&w.label, "gemini") { gem_wk = Some(w); }
-                if cld_wk.is_none() && contains_ascii_icase(&w.label, "claude") { cld_wk = Some(w); }
-            }
+        if is_primary_5h_window(w) { first_s.get_or_insert(w); }
+        else if is_aggregate_weekly_window(w) { first_wk.get_or_insert(w); }
+
+        if provider != ProviderKind::Antigravity { continue; }
+        let Some(family) = ag_pool(w) else { continue };
+        let (session, weekly, bucket) = &mut families[usize::from(family == "Claude")];
+        let slot = if has_5h_shape(w) { session }
+            else if has_weekly_shape(w) { weekly }
+            else if w.window_seconds.is_none() { bucket }
+            else { continue };
+        // Multiple model buckets in one family share the tightest known constraint.
+        if slot.is_none_or(|old: &QuotaWindow| w.effective_remaining_pct_at(now).is_some_and(|p| {
+            old.effective_remaining_pct_at(now).is_none_or(|old_pct| p < old_pct)
+        })) {
+            *slot = Some(w);
         }
     }
-    if is_ag && (s_cnt > 1 || wk_cnt > 1) {
-        let has_wk = |p: &(Option<&QuotaWindow>, Option<&QuotaWindow>)| {
-            p.1.and_then(|w| w.remaining_percent).or_else(|| p.0.and_then(|w| w.remaining_percent)).is_none_or(|r| r > 1.0)
-        };
-        let mut pools = [(gem_s, gem_wk), (cld_s, cld_wk)].into_iter().filter(|(s, wk)| s.is_some() || wk.is_some());
-        if let Some(first) = pools.next() {
-            return if has_wk(&first) { first } else { pools.find(has_wk).unwrap_or(first) };
-        }
-    }
-    (first_s, first_wk)
+    families.into_iter()
+        .map(|(s, wk, bucket)| (s.or(bucket), wk))
+        .filter(|(s, wk)| s.is_some() || wk.is_some())
+        .min_by_key(|&(s, wk)| {
+            let mut rank = 1; // Unknown. Stable ties prefer Gemini.
+            for pct in [s, wk].into_iter().flatten().filter_map(|w| w.effective_remaining_pct_at(now)) {
+                if pct <= 1.0 { return 2; }
+                rank = 0;
+            }
+            rank
+        })
+        .unwrap_or((first_s, first_wk))
 }
 
 pub(crate) fn claude_weekly_only_reason(ko: bool) -> &'static str {
@@ -167,7 +169,8 @@ pub(crate) fn claude_weekly_only_reason(ko: bool) -> &'static str {
 }
 
 pub(crate) fn switch_weekly_percent(provider: ProviderKind, windows: &[QuotaWindow]) -> String {
-    find_primary_windows(provider, windows).1.and_then(|w| w.remaining_percent)
+    let now = Utc::now();
+    find_primary_windows_at(provider, windows, now).1.and_then(|w| w.effective_remaining_pct_at(now))
         .map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into())
 }
 
@@ -344,7 +347,7 @@ fn build_token_estimate(
         else { (tier.price_scaled_baseline, "tier_baseline") };
 
     let rem_pct = if subscription_ended { Some(0.0) }
-        else { weekly_win.and_then(|w| w.remaining_percent).or_else(|| session_win.and_then(|w| w.remaining_percent)) };
+        else { weekly_win.and_then(|w| w.effective_remaining_pct_at(now)).or_else(|| session_win.and_then(|w| w.effective_remaining_pct_at(now))) };
     let remaining_weekly_tokens = rem_pct.map(|p| (weekly_capacity_tokens as f64 * (p / 100.0)).round() as u64);
     let banked_reset_tokens = weekly_capacity_tokens.saturating_mul(banked.len() as u64);
     let total_available_tokens = if subscription_ended { Some(0) }
@@ -558,7 +561,7 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
 
         // 3. Weekly reset imminent
         if let (Some(w), Some(rem)) = (s.weekly_win, s.weekly_rem)
-            && rem > 5.0 && let Some(reset_at) = w.resets_at.filter(|r| s.sub_end_at.is_none_or(|e| *r <= e))
+            && rem > 5.0 && let Some(reset_at) = w.resets_at.filter(|r| *r > s.now && s.sub_end_at.is_none_or(|e| *r <= e))
         {
             let hrs = (reset_at - s.now).num_minutes() as f64 / 60.0;
             let rem_s = est.remaining_weekly_tokens.map(|t| format!("~{} tok", format_tokens_short(t))).unwrap_or_else(|| format!("{rem:.0}%"));
@@ -819,7 +822,7 @@ fn push_account_timeline(s: &AccountState<'_>, notes: &PolicyNotes, perks: &Acco
         });
     }
 
-    if let Some(resets_at) = s.weekly_win.and_then(|w| w.resets_at) {
+    if let Some(resets_at) = s.weekly_win.and_then(|w| w.resets_at).filter(|r| *r > s.now) {
         let cutoff = s.sub_end_at.filter(|at| *at < resets_at);
         let at = cutoff.unwrap_or(resets_at);
         if let Some(days) = timeline_days(at, s.now) {
@@ -1036,8 +1039,9 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let session_mode = acc.session_5h_mode();
         let mut windows = acc.windows.clone();
         if session_mode == Session5hMode::WeeklyOnly { windows.retain(|w| !is_primary_5h_window(w)); }
-        let (session_win, weekly_win) = find_primary_windows(acc.provider, &windows);
-        let (session_rem, weekly_rem) = (session_win.and_then(|w| w.remaining_percent), weekly_win.and_then(|w| w.remaining_percent));
+        let (session_win, weekly_win) = find_primary_windows_at(acc.provider, &windows, now);
+        let session_rem = session_win.and_then(|w| w.effective_remaining_pct_at(now));
+        let weekly_rem = weekly_win.and_then(|w| w.effective_remaining_pct_at(now));
 
         let peer_cal = peer_sums.get(&tier.peer_bucket_key()).map(|&(s, c)| s / c);
         let token_est = build_token_estimate(
@@ -1078,9 +1082,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
             }
         });
         let global_24h = active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, now));
+        let weekly_elapsed = weekly_win.is_some_and(|w| w.is_elapsed_at(now));
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
-        let has_usable_banked_now = !subscription_ended && !global_24h && banked.iter().any(|b| {
+        let has_usable_banked_now = !subscription_ended && !global_24h && !weekly_elapsed && banked.iter().any(|b| {
             if b.usable_now == Some(false) { false }
             else if is_weekly_empty { !weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true)) }
             else if is_session_empty { b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
@@ -1782,7 +1787,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_dual_pool_prefers_gemini_over_untouched_claude_3p() {
+    fn antigravity_dual_pool_prefers_gemini_only_while_session_is_usable() {
         let now = Utc::now();
         let (gem_r, cld_r) = (now + Duration::hours(65), now + Duration::hours(130));
         for gem_5h in [88.4, 0.0] {
@@ -1794,9 +1799,10 @@ mod tests {
                 qw("agy-1-1-3p-5h", "Claude (3P) Session (5h)", 100.0, 18_000, Some(now + Duration::hours(2))),
             ];
             let d = dash_ko(vec![agy], vec![]);
-            if gem_5h > 1.0 { assert_eq!(d.recommendations[0].weekly_remaining, Some(54.0)); } else { assert!(d.recommendations.is_empty()); }
+            let (rem, reset) = if gem_5h > 1.0 { (54.0, gem_r) } else { (100.0, cld_r) };
+            assert_eq!(d.recommendations[0].weekly_remaining, Some(rem));
             let wk = event(&d, "ag-ultra", "weekly_reset");
-            assert_eq!((wk.remaining_percent, wk.at, d.accounts[0].token_estimate.burn_plan.as_ref().unwrap().deadline_at), (Some(54.0), gem_r, Some(gem_r)));
+            assert_eq!((wk.remaining_percent, wk.at, d.accounts[0].token_estimate.burn_plan.as_ref().unwrap().deadline_at), (Some(rem), reset, Some(reset)));
         }
     }
 
