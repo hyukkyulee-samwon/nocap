@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::advisor;
 use crate::models::{
@@ -44,48 +44,115 @@ pub struct GateContext<'a> {
     pub bypass_schedule_checks: bool,
 }
 
-/// Quota admission check that derives the active local CLI logins from the store itself.
-#[allow(dead_code, reason = "BotManager passes host-provided ids to `evaluate_gate_with_active`")]
+/// A missing provider means the CLI is logged out. A live login that we cannot
+/// attribute to a stored account must never fall back to another account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalLogin {
+    Account(String),
+    UnmatchedLocalLogin,
+}
+
+pub type LocalLogins = HashMap<ProviderKind, LocalLogin>;
+
+pub(super) fn local_logins(store: &PersistedStore) -> LocalLogins {
+    #[cfg(test)]
+    return resolve_local_logins(store, None, &Default::default(), None);
+
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
+        let auth = home.and_then(|dir| match std::fs::read(dir.join("auth.json")) {
+            Ok(raw) => Some(serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(serde_json::Value::Null),
+        });
+        resolve_local_logins(
+            store,
+            auth.as_ref(),
+            &providers::claude::read_active_local_full_identity(),
+            providers::antigravity::cached_active_local_email().as_deref(),
+        )
+    }
+}
+
+fn resolve_local_logins(
+    store: &PersistedStore,
+    codex: Option<&serde_json::Value>,
+    claude: &providers::claude::ActiveLocalIdentity,
+    ag_email: Option<&str>,
+) -> LocalLogins {
+    use LocalLogin::{Account, UnmatchedLocalLogin};
+    use providers::str_at;
+
+    let mut logins = LocalLogins::new();
+    if let Some(auth) = codex {
+        // Explicit ChatGPT mode may retain an old key. In API-key mode even
+        // leftover ChatGPT tokens do not identify the billed principal.
+        let mode = str_at(Some(auth), "/auth_mode");
+        let api_key = mode.is_some_and(|m| m.eq_ignore_ascii_case("apikey") || m.eq_ignore_ascii_case("api_key"))
+            || (mode.is_none() && str_at(Some(auth), "/OPENAI_API_KEY").is_some());
+        let tokens = auth.get("tokens");
+        let claims;
+        let id = if let Some(account) = str_at(tokens, "/account_id") {
+            Some(account)
+        } else {
+            claims = str_at(tokens, "/id_token").and_then(providers::codex::decode_jwt_claims);
+            str_at(claims.as_ref(), "/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+        };
+        if api_key || !auth.is_object() {
+            logins.insert(ProviderKind::Codex, UnmatchedLocalLogin);
+        } else if let Some(id) = id {
+            let mut matches = store.accounts.iter().filter(|a| {
+                a.provider == ProviderKind::Codex
+                    && a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()) == Some(id)
+            });
+            let login = match (matches.next(), matches.next()) {
+                (Some(a), None) => Account(a.id.clone()),
+                _ => UnmatchedLocalLogin,
+            };
+            logins.insert(ProviderKind::Codex, login);
+        } else if str_at(tokens, "/access_token").is_some() || str_at(tokens, "/refresh_token").is_some() {
+            logins.insert(ProviderKind::Codex, UnmatchedLocalLogin);
+        }
+    }
+    if claude != &Default::default() {
+        let id = advisor::resolve_active_claude_account_id(&store.accounts, claude);
+        logins.insert(ProviderKind::Claude, id.map_or(UnmatchedLocalLogin, Account));
+    }
+    if let Some(email) = providers::nonempty(ag_email) {
+        let id = advisor::resolve_active_antigravity_account_id(&store.accounts, Some(email));
+        logins.insert(ProviderKind::Antigravity, id.map_or(UnmatchedLocalLogin, Account));
+    }
+    logins
+}
+
+#[allow(dead_code, reason = "BotManager supplies a single host snapshot for each decision")]
 #[optimize(speed)]
 pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
-    let active_local_ids: HashSet<String> =
-        advisor::build_dashboard(ctx.store, crate::models::NewsSnapshot::default(), "en")
-            .accounts
-            .into_iter()
-            .filter(|a| a.is_active_local)
-            .map(|a| a.id)
-            .collect();
-    evaluate_gate_with_active(bot, ctx, &active_local_ids)
+    evaluate_gate_with_active(bot, ctx, &local_logins(ctx.store))
 }
 
-/// Whether a run of `bot` spawns the subscription CLI, which always bills whichever account is
-/// logged in locally. `ExpiringApiCredit` runs bill the API credit proxy instead.
-fn uses_subscription_cli(bot: &BotSpec) -> bool {
-    !matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
-}
-
-/// `true` when another account on `acc.provider` is the active local CLI login, so a subscription run
-/// nominally admitted for `acc` would really bill that other account, even one disabled in nocap.
 pub(crate) fn is_inactive_principal(
     bot: &BotSpec,
     acc: &AccountRecord,
-    store: &PersistedStore,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
 ) -> bool {
-    uses_subscription_cli(bot)
-        && !active_local_ids.contains(&acc.id)
-        && store.accounts.iter().any(|other| {
-            other.provider == acc.provider && active_local_ids.contains(&other.id)
+    !super::runner::requires_api_credit_proxy(bot)
+        && logins.get(&acc.provider).is_some_and(|login| {
+            !matches!(login, LocalLogin::Account(id) if id == &acc.id)
         })
 }
 
 /// Pure, deterministic quota admission check for scheduled and on-demand bot runs, bound to the
-/// accounts in `active_local_ids` wherever a provider has an active local CLI login.
+/// accounts in `logins` wherever a provider has an active local CLI login.
 #[optimize(speed)]
 pub fn evaluate_gate_with_active(
     bot: &BotSpec,
     ctx: &GateContext<'_>,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
 ) -> GateDecision {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
     let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
@@ -103,7 +170,7 @@ pub fn evaluate_gate_with_active(
                 acc,
                 bot,
                 ctx,
-                is_inactive_principal(bot, acc, ctx.store, active_local_ids),
+                is_inactive_principal(bot, acc, logins),
                 safety_margin_pct,
                 min_surplus_pct,
                 require_5h_headroom_pct,
@@ -182,7 +249,7 @@ fn check_bot_preconditions(bot: &BotSpec, ctx: &GateContext<'_>) -> Option<GateD
     None
 }
 
-fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
+pub(super) fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
     if !acc.enabled {
         return false;
     }
@@ -338,7 +405,7 @@ fn is_unsynced_past_reset(w: &QuotaWindow, acc: &AccountRecord, now: DateTime<Ut
 pub fn earliest_quota_reset(
     bot: &BotSpec,
     store: &PersistedStore,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
@@ -350,7 +417,7 @@ pub fn earliest_quota_reset(
         .accounts
         .iter()
         .filter(|acc| matches_candidate_filter(acc, bot))
-        .filter(|acc| !is_inactive_principal(bot, acc, store, active_local_ids))
+        .filter(|acc| !is_inactive_principal(bot, acc, logins))
         .filter_map(|acc| {
             let protected_pct = advisor::active_policy(&store.protected_capacity, acc.provider, now)
                 .map_or(0.0, |p| p.protected_pct);
@@ -981,6 +1048,44 @@ mod tests {
             backoff_until: None,
             bypass_schedule_checks: false,
         }
+    }
+
+    #[test]
+    fn unmatched_live_logins_block_backups_but_logged_out_clis_keep_the_fallback() {
+        use serde_json::json;
+        let bot = default_bot();
+        let mut backup = make_account("backup", ProviderKind::Codex, AccountSource::OAuth,
+            Some("Pro"), vec![weekly_window(90.0, 48)]);
+        backup.credentials = Some(crate::models::AccountCredentials {
+            external_account_id: Some("saved".into()), ..Default::default()
+        });
+        let store = PersistedStore { accounts: vec![backup], ..Default::default() };
+        let ctx = default_ctx(&store, &[]);
+        let resolve = |auth: &serde_json::Value| resolve_local_logins(&store, Some(auth), &Default::default(), None);
+        for auth in [
+            json!({"tokens":{"account_id":"deleted"}}),
+            json!({"OPENAI_API_KEY":"synthetic"}),
+            json!({"auth_mode":"apikey","tokens":{"account_id":"saved"}}),
+            json!({"tokens":{"access_token":"unattributed"}}),
+        ] {
+            let logins = resolve(&auth);
+            assert_eq!(logins[&ProviderKind::Codex], LocalLogin::UnmatchedLocalLogin);
+            let decision = evaluate_gate_with_active(&bot, &ctx, &logins);
+            assert_eq!(decision.deny_reason, Some(GateDenyReason::NoMatchingAccounts));
+            assert_eq!(earliest_quota_reset(&bot, &store, &logins, now()), None);
+            assert!(super::super::resolve_execution_target(&bot, &decision, &store, &logins).is_none());
+        }
+        let logged_out = resolve(&json!({"tokens":null, "OPENAI_API_KEY":null}));
+        assert!(logged_out.is_empty());
+        assert!(evaluate_gate_with_active(&bot, &ctx, &logged_out).admitted);
+        let saved = resolve(&json!({"auth_mode":"chatgpt","OPENAI_API_KEY":"old","tokens":{"account_id":"saved"}}));
+        assert_eq!(saved[&ProviderKind::Codex], LocalLogin::Account("backup".into()));
+        let other = resolve_local_logins(&store, None, &providers::claude::ActiveLocalIdentity {
+            account_uuid: Some("deleted".into()), ..Default::default()
+        }, Some("deleted@example.invalid"));
+        assert_eq!(other[&ProviderKind::Claude], LocalLogin::UnmatchedLocalLogin);
+        assert_eq!(other[&ProviderKind::Antigravity], LocalLogin::UnmatchedLocalLogin);
+        assert!(evaluate_gate_with_active(&bot, &ctx, &other).admitted);
     }
 
     #[test]
