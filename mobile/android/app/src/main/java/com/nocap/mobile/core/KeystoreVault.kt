@@ -4,7 +4,6 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
-import java.net.URI
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
@@ -34,9 +33,8 @@ internal data class PairingRecord(
         val primary = PairingUriParser.validEndpointOrNull(active) ?: PairingUriParser.validEndpointOrNull(endpoint)
         val fresh = advertised.mapNotNull(PairingUriParser::validEndpointOrNull)
         // A newly advertised Quick Tunnel supersedes previous temporary hosts. Keep stable fallbacks.
-        fun quickTunnel(url: String) = URI(url).host.endsWith(".trycloudflare.com", ignoreCase = true)
         val saved = allEndpoints()
-        val remaining = if (fresh.any(::quickTunnel)) saved.filterNot(::quickTunnel) else saved
+        val remaining = if (fresh.any(PairingUriParser::isQuickTunnel)) saved.filterNot(PairingUriParser::isQuickTunnel) else saved
         val candidates = (listOfNotNull(primary) + fresh + remaining).distinct()
         if (candidates.isEmpty()) return this
         return copy(endpoint = candidates.first(), endpoints = candidates.drop(1))

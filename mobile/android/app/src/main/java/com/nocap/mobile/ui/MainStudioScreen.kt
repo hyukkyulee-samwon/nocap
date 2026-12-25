@@ -208,7 +208,7 @@ internal fun ChatCommand.Plan.submitPlan(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapViewModel) {
-    val drafts = rememberSaveableStateHolder()
+    val chatStates = rememberSaveableStateHolder()
     val status = state.connection.status
     val online = status == "connected"
     val effectiveAllowWrite = session.effectiveAllowWrite(state)
@@ -522,9 +522,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         }
                         if (preview != null && previewProvider != null) {
                             key(preview.rowKey) {
-                                // Kept per Mac session like a chat's draft, so Home and back finds the queued text still there.
-                                drafts.SaveableStateProvider("preview:" + preview.rowKey) {
-                                    val queueDraft = rememberSaveable { mutableStateOf("") }
+                                chatStates.SaveableStateProvider("preview:" + preview.rowKey) {
                                     SessionPreview(
                                         preview, previewProvider, previewTranscript,
                                         session.previewError.takeIf { previewTranscript == null }, skin,
@@ -535,10 +533,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         queueError = session.previewQueueError,
                                         onRetry = { studio.openSessionPreview(preview, activeWriterOnMac = session.previewActiveWriter) },
                                         onResumeInCli = { studio.resumeInCli(it) },
-                                        onQueuePrompt = { text, clear -> studio.queueSessionPrompt(text, clear) },
+                                        onQueuePrompt = studio::queueSessionPrompt,
                                         voice = voice, imeVisible = imeVisible,
-                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = queueDraft,
-                                        loadAttachment = studio::ensureAttachmentCached,
+                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = studio.queueDraft(preview).plainText,
+                                        loadAttachment = studio.attachmentFiles,
                                     ) {
                                         // Same place as in a live chat: right above the input.
                                         AnimatedVisibility(!imeVisible || quotaFailure) {
@@ -551,7 +549,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             key(thread.threadId) {
                                 ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
                                     externalActivity = externalMacActivity, showWorkingFooter = false, live = live,
-                                    loadAttachment = studio::ensureAttachmentCached)
+                                    loadAttachment = studio.attachmentFiles)
                             }
                             UnavailableBanner(capability)
                             if (showRecoveryCard && recoveryState != null) {
@@ -569,8 +567,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }
                             }
                             val liveSettings = capability?.supportsLiveSettings == true
-                            drafts.SaveableStateProvider(thread.threadId) {
-                                val draft = rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
+                            chatStates.SaveableStateProvider(thread.threadId) {
+                                val draft = studio.draft(thread.threadId)
                                 var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
                                 var settingsEdited by key(thread.settings) {
                                     rememberSaveable(thread.threadId) { mutableStateOf(false) }
@@ -591,7 +589,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 Composer(thread, capability, effectiveAllowWrite, canWrite && !externalMacWorking, allowApprovals = effectiveAllowApprovals,
                                     settings = settings, turnSettings = if (!liveSettings && settingsEdited) settings else null,
                                     rateLimit = snapshot?.rateLimit, onSendTurn = ::sendTurn, onSettings = { editSettings(it) },
-                                    studio = studio, skin = skin, draftState = draft, voice = voice, voiceInputPaused = voicePaused,
+                                    studio = studio, skin = skin, draft = draft, voice = voice, voiceInputPaused = voicePaused,
                                     onSteerQueued = {}, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
@@ -1809,10 +1807,10 @@ private fun ColumnScope.SessionPreview(
     allowWrite: Boolean, canWrite: Boolean, live: Boolean,
     activeWriterOnMac: Boolean, queueing: Boolean, queueNotice: String?, queueError: String?,
     onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
-    onQueuePrompt: (String, () -> Unit) -> Unit,
+    onQueuePrompt: (String) -> Unit,
     voice: VoiceController, imeVisible: Boolean,
     voicePaused: Boolean, voiceAutoSend: Boolean, queueDraftState: MutableState<String>,
-    loadAttachment: suspend (String) -> java.io.File? = { null },
+    loadAttachment: AttachmentLoader = AttachmentLoader.None,
     sessionBar: @Composable () -> Unit,
 ) {
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
@@ -1902,7 +1900,7 @@ private fun ColumnScope.SessionPreview(
 private fun CodexQueueComposer(
     skin: ProviderChatSkin, allowWrite: Boolean, canWrite: Boolean, queueing: Boolean,
     queueNotice: String?, queueError: String?, voice: VoiceController, voicePaused: Boolean, voiceAutoSend: Boolean,
-    imeVisible: Boolean, draftState: MutableState<String>, onQueuePrompt: (String, () -> Unit) -> Unit,
+    imeVisible: Boolean, draftState: MutableState<String>, onQueuePrompt: (String) -> Unit,
 ) {
     var queueDraft by draftState
     DisposableEffect(voice) { onDispose { voice.cancelListening() } }
@@ -1915,7 +1913,7 @@ private fun CodexQueueComposer(
         // Invalidate dictation first so a late result cannot append to a message already queued.
         if (voice.inputActive) voice.cancelListening()
         queueDraft = text
-        onQueuePrompt(text) { queueDraft = "" }
+        onQueuePrompt(text)
     }
     // A recognition result can arrive several recompositions after the mic was pressed.
     val finishDictation by rememberUpdatedState<(String, Boolean) -> Unit> { spoken, isFinal ->

@@ -10,10 +10,13 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.OpenableColumns
+import android.security.NetworkSecurityPolicy
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import androidx.annotation.StringRes
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,9 +45,11 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -116,7 +121,7 @@ private class PairReply(
 )
 
 @Serializable
-private class QueuePromptReq(val prompt: String)
+private class QueuePromptReq(val prompt: String, @SerialName("command_id") val commandId: String)
 
 internal fun isCodexActiveWriterError(error: String?): Boolean {
     val lower = error?.lowercase(Locale.ROOT) ?: return false
@@ -160,8 +165,15 @@ data class PendingAttachment(
     val remoteId: String? = null,
     val uploading: Boolean = true,
     val error: String? = null,
+    /** The file the user picked. Android may stop letting the app read it once the app has been closed. */
+    val sourceUri: String? = null,
+    /** False after a failure that a second try cannot change. */
+    val retryable: Boolean = true,
+    val uploadedAtMs: Long = 0L,
 ) {
     val isReady: Boolean get() = !uploading && error == null && remoteId != null
+    val canRetry: Boolean get() = error != null && retryable
+    fun expired(nowMs: Long): Boolean = isReady && nowMs - uploadedAtMs > AttachmentRules.UPLOAD_LIFETIME_MS
     fun toRef(): AttachmentRef? = remoteId?.let { AttachmentRef(path = it, mime = mime) }
 }
 
@@ -296,6 +308,14 @@ internal data class ThreadLink(val threadId: String, val approvalId: String? = n
     }
 }
 
+/** Whether a cold start still reopens the chat that was on screen when the app was left. */
+internal object LastScreenRules {
+    const val MAX_AGE_MS = 4L * 60 * 60 * 1000
+
+    /** [leftAtMs] is null if the state was saved before the time was recorded. A clock set back since then is no time passed. */
+    fun isStale(leftAtMs: Long?, nowMs: Long): Boolean = leftAtMs != null && nowMs - leftAtMs > MAX_AGE_MS
+}
+
 /** Only the command whose originating screen is still current may navigate on acknowledgement. */
 internal class CreateNavigation {
     var commandId: String? = null
@@ -385,6 +405,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val createNavigation = CreateNavigation()
     private var readPositions: SharedPreferences? = null
     private var foreground = false
+
+    init {
+        // Before anything below restores from the saved state. This only decides what is on screen; drafts are kept.
+        if (LastScreenRules.isStale(saved.get<Bundle>(KEY_LEFT)?.getLong(KEY_LEFT_AT), System.currentTimeMillis())) {
+            for (key in listOf(KEY_HOME, KEY_SELECTED, KEY_LINK, KEY_LINK_APPROVAL, KEY_REVIEW, KEY_REVIEW_APPROVAL)) {
+                saved.remove<Any>(key)
+            }
+        }
+        // Called when the system saves the app's state, which is as the user leaves it.
+        saved.setSavedStateProvider(KEY_LEFT) { Bundle().apply { putLong(KEY_LEFT_AT, System.currentTimeMillis()) } }
+    }
+
     internal var review by mutableStateOf(saved.get<String>(KEY_REVIEW)?.let { ThreadLink(it, saved[KEY_REVIEW_APPROVAL]) })
         private set
     internal var linkVersion by mutableStateOf(0)
@@ -402,23 +434,30 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal val deviceState = runtime.deviceState
     internal val configuredEndpoints: List<String> get() = device?.allEndpoints().orEmpty()
 
+    /** The address the live connection runs over, or null while there is none. */
+    private fun liveEndpoint(ui: MobileUiState = state.value): String? =
+        if (ui.connection.status == "connected") PairingUriParser.validEndpointOrNull(ui.endpoint) else null
+
     // Capture the active URL and its matching credentials together before dispatching to IO.
-    private fun restPairing(preferHttps: Boolean = false): PairingRecord? {
+    private fun restPairing(): PairingRecord? {
+        val paired = device ?: return null
+        return paired.at(liveEndpoint() ?: paired.endpoint)
+    }
+
+    /**
+     * [restPairing] for the requests Android sends itself. Its network security config permits TLS only, so unlike the
+     * native core these cannot use a live connection over plain HTTP to a Tailscale address.
+     */
+    private fun platformPairing(): PairingRecord? {
         val paired = device ?: return null
         val ui = state.value
-        val active = if (ui.connection.status == "connected") PairingUriParser.validEndpointOrNull(ui.endpoint) else null
-        val chosen = if (preferHttps) {
-            active?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                ?: paired.allEndpoints().firstOrNull { it.startsWith("https://", ignoreCase = true) }
-                ?: ui.advertisedEndpoints.asSequence().mapNotNull(PairingUriParser::validEndpointOrNull)
-                    .firstOrNull { it.startsWith("https://", ignoreCase = true) }
-                ?: active
-                ?: paired.endpoint
-        } else {
-            active ?: paired.endpoint
-        }
-        return if (chosen == paired.endpoint) paired else paired.copy(endpoint = chosen)
+        val live = liveEndpoint(ui)
+        // With nothing reachable the request itself fails, and says that it needs HTTPS.
+        return paired.at(PairedHttp.endpoint(live, ui.advertisedEndpoints, paired.allEndpoints(), ::platformMayReach)
+            ?: live ?: paired.endpoint)
     }
+
+    private fun PairingRecord.at(chosen: String) = if (chosen == endpoint) this else copy(endpoint = chosen)
 
     // The inbox comes first. Only a chat left open before process death is reopened in its place.
     private val sessionState = MutableStateFlow(SessionUi(homeVisible = saved.get<Boolean>(KEY_HOME) != false))
@@ -457,7 +496,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // Native state exposes only its last ack. Keep one mutation in flight and
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
-    private val pendingAttachmentsMap = mutableStateMapOf<String, List<PendingAttachment>>()
+    private val drafts = nocapApp.drafts
+    private val uploadJobs = HashMap<String, Job>()
+    /** Set by a new pairing, which may be with another Mac: drafts for chats it does not list are dropped. */
+    private var draftsFromOldPairing = false
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
     private var snapshotTimeout: Job? = null
@@ -488,7 +530,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal var resumeTarget by mutableStateOf<String?>(null)
         private set
     private var pendingResumeSession: RemoteRecentSession? = null
-    private var queuePromptJob: Job? = null
     /** A new, resumed or continued chat is waiting for the Mac to open it. */
     internal val opening get() = activeOwner == CREATE
     internal val createAck get() = commands[CREATE]?.ack
@@ -637,6 +678,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
+                if (hello && draftsFromOldPairing) {
+                    draftsFromOldPairing = false
+                    val chats = next.threads.map { it.threadId } + next.recentSessions.map(::queueKey)
+                    drafts.retain(chats.toSet()::contains)
+                }
                 val latestQuotaAlert = next.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val priorQuotaAlert = prior.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val quotaAlertArrived = latestQuotaAlert != null && latestQuotaAlert != priorQuotaAlert
@@ -670,14 +716,21 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun restorePairing() {
         val active = runtime.device
-        if (active != null && runtime.handle != 0L) {
+        if (active != null && runtime.handle != 0L && drafts.loaded) {
             attachPairing(active)
+            resumeSentTurns()
             sessionState.update { it.copy(ready = true, busy = false) }
             return
         }
         sessionState.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
+                // Before any chat can be typed in, so that what is typed never competes with what was saved.
+                loadDrafts()
+                runtime.device?.takeIf { runtime.handle != 0L }?.let {
+                    attachPairing(it)
+                    return@launch
+                }
                 val device = try {
                     vault.loadWithRetry()
                 } catch (cancel: CancellationException) {
@@ -873,8 +926,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         snapshotTimeout?.cancel()
         activeOwner = null
         commands.clear()
-        pendingAttachmentsMap.clear()
-        saved.remove<String>(KEY_SENT_ATTACHMENTS)
         bots.syncEnvironment(BotPermissions(online = false, allowWrite = false, allowApprovals = false), null)
         submittedApproval = null
         readPositions = null
@@ -1066,8 +1117,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     retireHandle()
                     sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
                 }
+                // The Mac behind the new pairing may not have what was uploaded over the old one.
+                cancelUploads()
+                requireUpload { it.error == null }
+                draftsFromOldPairing = true
                 check(runtime.ensureHandle() != 0L)
                 connect(device)
+                resumeSentTurns()
                 closeInvite()
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -1091,6 +1147,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val device = this@NocapViewModel.device ?: vault.loadWithRetry()
                 if (device == null) {
                     retireHandle()
+                    forgetDrafts()
                     sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
                     report(text(R.string.vm_pair_again))
                 } else connect(device)
@@ -1109,6 +1166,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         clearAllBankedResetReminders()
         disconnect()
         retireHandle()
+        forgetDrafts()
         forgetNavigation()
         sessionState.value = SessionUi(ready = true, busy = true)
         viewModelScope.launch {
@@ -1168,6 +1226,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val reconnected = runtime.setAppForeground(visible)
         syncActiveForegroundThread()
         if (visible) {
+            requireUpload { it.expired(System.currentTimeMillis()) }
             if (sessionState.value.desiredWatch != null && transcriptJob?.isActive != true) {
                 applyDesiredWatch(retry = true)
             }
@@ -1217,8 +1276,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
         val (owner, command) = commands.entries.find { it.value.id == ack.commandId } ?: return null
-        finish(owner, command.copy(ack = ack, uncertain = false, awaitingSnapshot = false))
+        val answered = command.copy(ack = ack, uncertain = false, awaitingSnapshot = false)
+        finish(owner, answered)
         if (command.uncertain && session.value.error == command.ack?.error) clearError()
+        settleDraft(owner, answered)
         return command.message
     }
 
@@ -1237,7 +1298,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val error = text(R.string.vm_unconfirmed)
         finish(owner, pending.copy(
             ack = CommandAckState(pending.id, false, error), uncertain = true,
-            awaitingSnapshot = pending.message is WsClientMsg.SendTurn,
+            awaitingSnapshot = pending.message.userTurn != null,
         ))
         report(error)
     }
@@ -1248,23 +1309,28 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      */
     private fun settleSentTurns(ui: MobileUiState) {
         for ((owner, command) in commands.toMap()) {
-            val message = command.message as? WsClientMsg.SendTurn ?: continue
+            val turn = command.message.userTurn ?: continue
             if (!command.uncertain) continue
-            val snapshot = SentTurnRules.currentSnapshot(ui, message.threadId)
+            val snapshot = SentTurnRules.currentSnapshot(ui, turn.threadId)
             if (snapshot == null) {
-                if (command.awaitingSnapshot && canLoadSnapshot(ui, message.threadId)) startSnapshotTimeout()
+                if (command.awaitingSnapshot && canLoadSnapshot(ui, turn.threadId)) startSnapshotTimeout()
             } else if (SentTurnRules.wasDelivered(
-                    snapshot.items, message.prompt, message.attachments.size, command.sentAtMs, command.knownItemIds,
+                    snapshot.items, turn.prompt, turn.attachments.size, command.sentAtMs, command.knownItemIds,
                 )) {
-                commands[owner] = command.copy(
-                    ack = CommandAckState(command.id, true, threadId = message.threadId),
+                settle(owner, command.copy(
+                    ack = CommandAckState(command.id, true, threadId = turn.threadId),
                     uncertain = false, awaitingSnapshot = false,
-                )
+                ))
                 if (session.value.error == command.ack?.error) clearError()
             } else if (command.awaitingSnapshot) {
-                commands[owner] = command.copy(awaitingSnapshot = false)
+                settle(owner, command.copy(awaitingSnapshot = false))
             }
         }
+    }
+
+    private fun settle(owner: String, command: TrackedCommand) {
+        commands[owner] = command
+        settleDraft(owner, command)
     }
 
     /** Only the selected chat is streamed, so another one's snapshot will not come until it is opened. */
@@ -1277,9 +1343,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         snapshotTimeout = viewModelScope.launch {
             delay(SNAPSHOT_TIMEOUT_MS)
             for ((owner, command) in commands.toMap()) {
-                val message = command.message as? WsClientMsg.SendTurn ?: continue
-                if (command.awaitingSnapshot && canLoadSnapshot(state.value, message.threadId)) {
-                    commands[owner] = command.copy(awaitingSnapshot = false)
+                val turn = command.message.userTurn ?: continue
+                if (command.awaitingSnapshot && canLoadSnapshot(state.value, turn.threadId)) {
+                    settle(owner, command.copy(awaitingSnapshot = false))
                 }
             }
         }
@@ -1294,7 +1360,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         // A retry under the same id may already have been delivered the first time, so it keeps that attempt's marks.
         val tracked = prior?.takeIf { it.id == id }?.copy(ack = null, uncertain = false) ?: TrackedCommand(
             id, message, sentAtMs = System.currentTimeMillis(),
-            knownItemIds = if (message is WsClientMsg.SendTurn) SentTurnRules.userMessageIds(uiState, message.threadId) else emptySet(),
+            knownItemIds = message.userTurn?.let { SentTurnRules.userMessageIds(uiState, it.threadId) }.orEmpty(),
         )
         val pairing = session.value
         val effectiveAllowWrite = pairing.effectiveAllowWrite(uiState)
@@ -1458,7 +1524,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (recent.providerKind == null) return
         rememberSearchSession(recent)
         cancelNavigation()
-        queuePromptJob?.cancel()
         sessionState.update {
             it.copy(
                 previewSource = recent, previewTranscript = null, previewError = null,
@@ -1470,65 +1535,42 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     /** Queues a follow-up prompt into an active Codex Desktop/CLI thread without taking its writer lock. */
-    fun queueSessionPrompt(rawPrompt: String, onAccepted: () -> Unit = {}) {
+    fun queueSessionPrompt(rawPrompt: String) {
         val source = sessionState.value.previewSource ?: return
         val provider = source.providerKind ?: return
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty() || sessionState.value.previewQueueing) return
         val ui = state.value
         if (!sessionState.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
-        val paired = restPairing() ?: return
-        queuePromptJob?.cancel()
+        val paired = platformPairing() ?: return
+        val draft = queueDraft(source)
+        val request = QueuePromptReq(prompt, draft.queueId(prompt, ::commandId))
+        drafts.save()
         sessionState.update { it.copy(previewQueueing = true, previewQueueNotice = null, previewQueueError = null) }
-        queuePromptJob = viewModelScope.launch {
-            try {
-                val base = PairingUriParser.validateEndpoint(paired.endpoint)
-                val encodedId = URLEncoder.encode(source.id, Charsets.UTF_8.name()).replace("+", "%20")
-                val payload = WireJson.encodeToString(QueuePromptReq.serializer(), QueuePromptReq(prompt))
-                val (status, json) = withContext(Dispatchers.IO) {
-                    val http = URL("$base/api/remote/sessions/${provider.wireName}/$encodedId/queue").openConnection() as HttpURLConnection
-                    try {
-                        http.instanceFollowRedirects = false
-                        http.connectTimeout = 15_000
-                        http.readTimeout = 25_000
-                        http.requestMethod = "POST"
-                        http.doOutput = true
-                        http.useCaches = false
-                        http.setRequestProperty("Content-Type", "application/json")
-                        http.setRequestProperty("Authorization", "Bearer ${paired.bearerToken}")
-                        val bytes = payload.toByteArray(Charsets.UTF_8)
-                        http.setFixedLengthStreamingMode(bytes.size)
-                        http.outputStream.use { it.write(bytes) }
-                        val code = http.responseCode
-                        val stream = if (code in 200..299) http.inputStream else http.errorStream
-                        val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                        val parsed = runCatching { WireJson.parseToJsonElement(raw).jsonObject }.getOrNull()
-                        code to parsed
-                    } finally {
-                        http.disconnect()
-                    }
-                }
-                if (!isActive || sessionState.value.previewSource?.rowKey != source.rowKey) return@launch
-                if (status in 200..299 && json?.get("ok") != JsonPrimitive(false)) {
-                    sessionState.update {
-                        it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent), previewQueueError = null)
-                    }
-                    onAccepted()
-                    applyDesiredWatch(retry = true)
-                } else {
-                    val err = (json?.get("error") as? JsonPrimitive)?.content?.takeIf(String::isNotBlank)
-                        ?: text(R.string.codex_queue_failed)
-                    sessionState.update { it.copy(previewQueueing = false, previewQueueNotice = null, previewQueueError = err) }
-                }
+        // Not cancelled by leaving the preview, so a prompt that did arrive is never offered as unsent.
+        viewModelScope.launch {
+            val error = try {
+                requestPairedHttpsJson(
+                    paired, "POST", "/api/remote/sessions/${provider.wireName}/${encodedPathSegment(source.id)}/queue",
+                    WireJson.encodeToString(request), connectTimeoutMs = 15_000, readTimeoutMs = 25_000,
+                ).error
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                if (sessionState.value.previewSource?.rowKey == source.rowKey) {
-                    sessionState.update {
-                        it.copy(previewQueueing = false, previewQueueNotice = null, previewQueueError = text(R.string.codex_queue_failed))
-                    }
-                }
+                "http_0"
             }
+            if (error == null) draft.queueAccepted(prompt)
+            if (sessionState.value.previewSource?.rowKey != source.rowKey) return@launch
+            sessionState.update {
+                it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },
+                    previewQueueError = when {
+                        error == null -> null
+                        error == "https_required" -> text(R.string.codex_queue_requires_https)
+                        error.startsWith("http_") -> text(R.string.codex_queue_failed)
+                        else -> error
+                    })
+            }
+            if (error == null) applyDesiredWatch(retry = true)
         }
     }
 
@@ -1541,7 +1583,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun closeSessionPreview() {
-        queuePromptJob?.cancel()
         sessionState.update {
             it.copy(
                 previewSource = null, previewTranscript = null, previewError = null,
@@ -1553,7 +1594,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun clearSessionWatches() {
-        queuePromptJob?.cancel()
         sessionState.update {
             it.copy(
                 previewSource = null, previewTranscript = null, previewError = null,
@@ -1610,79 +1650,116 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         attachments: List<AttachmentRef> = emptyList(),
     ) = submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings, attachments) }
 
-    internal fun attachmentsDir(): File =
+    private fun attachmentsDir(): File =
         File(getApplication<Application>().cacheDir, "attachments").apply { mkdirs() }
 
-    internal fun attachmentsFor(threadId: String): List<PendingAttachment> =
-        pendingAttachmentsMap[threadId].orEmpty()
+    /** Where to record a memo for [stageAndUploadFile]. */
+    internal fun newRecordingFile() = File(attachmentsDir(), "$STAGED${UUID.randomUUID()}.m4a")
+
+    /** What is not sent yet in a chat. */
+    internal fun draft(threadId: String): Draft = drafts[threadId]
+
+    /** What is not queued yet for a Mac session shown in the transcript view. */
+    internal fun queueDraft(session: RemoteRecentSession): Draft = drafts[queueKey(session)]
+    private fun queueKey(session: RemoteRecentSession) = "preview:" + session.rowKey
+
+    /** The composer's message is on its way. Its text and files wait in the draft until the Mac says how that went. */
+    internal fun draftSent(threadId: String, text: String, attachments: List<PendingAttachment>) {
+        val command = commands["composer:$threadId"] ?: return
+        drafts[threadId].send(SentDraft(text, command.message, attachments, command.sentAtMs, command.knownItemIds))
+        // Written at once: were the app killed now, the file would still offer the text as unsent.
+        drafts.save()
+    }
+
+    /** Once it is known how the composer's message fared, its text goes back to the field or off this phone. */
+    private fun settleDraft(owner: String, command: TrackedCommand) {
+        val ack = command.ack ?: return
+        val turn = command.message.userTurn ?: return
+        // The side chat's sheet has a field of its own.
+        if (command.awaitingSnapshot || turn.threadId == sideChat?.threadId) return
+        val draft = drafts[turn.threadId]
+        if (ack.ok) {
+            draft.delivered(turn.prompt, turn.attachments)
+            consumeCommand(owner, command.id)
+        } else draft.restoreSent()
+    }
+
+    /** Follows up messages whose confirmation was lost with the app or the pairing: the chat's next snapshot shows if they arrived. */
+    private fun resumeSentTurns() {
+        for ((threadId, draft) in drafts.all) {
+            val sent = draft.sent ?: continue
+            val id = when (val message = sent.message) {
+                is WsClientMsg.SendTurn -> message.commandId
+                is WsClientMsg.SteerTurn -> message.commandId
+                else -> continue
+            }
+            val owner = "composer:$threadId"
+            if (owner in commands) continue
+            commands[owner] = TrackedCommand(id, sent.message, CommandAckState(id, false, text(R.string.vm_unconfirmed)),
+                uncertain = true, sentAtMs = sent.sentAtMs, knownItemIds = sent.knownItemIds, awaitingSnapshot = true)
+        }
+        settleSentTurns(state.value)
+    }
+
+    private suspend fun loadDrafts() {
+        if (drafts.load()) {
+            requireUpload { it.uploading || it.expired(System.currentTimeMillis()) }
+            val kept = drafts.all.values.flatMap { it.attachments + it.sent?.attachments.orEmpty() }.mapTo(HashSet()) { it.localPath }
+            withContext(Dispatchers.IO) {
+                attachmentsDir().listFiles { file -> file.name.startsWith(STAGED) && file.path !in kept }?.forEach(File::delete)
+            }
+        }
+        resumeSentTurns()
+    }
+
+    internal fun flushDrafts() = drafts.flush(DRAFT_FLUSH_MS)
+
+    /** For an unpaired phone: forgets every draft, and every file sent or received. */
+    private fun forgetDrafts() {
+        cancelUploads()
+        drafts.clear()
+        viewModelScope.launch {
+            withContext(NonCancellable + Dispatchers.IO) { attachmentsDir().listFiles()?.forEach(File::delete) }
+        }
+    }
+
+    private fun cancelUploads() {
+        for (job in uploadJobs.values) job.cancel()
+        uploadJobs.clear()
+    }
+
+    /** Leaves the files [which] picks on their message, to be uploaded once more. */
+    private fun requireUpload(which: (PendingAttachment) -> Boolean) {
+        for (draft in drafts.all.values) draft.updateAttachments {
+            if (which(it)) it.copy(uploading = false, remoteId = null, error = text(R.string.attachment_error_again)) else it
+        }
+    }
+
+    internal fun attachmentsFor(threadId: String): List<PendingAttachment> = drafts[threadId].attachments
+
+    /** How many more files the next message in [threadId] can take. */
+    internal fun attachmentRoom(threadId: String): Int =
+        (AttachmentRules.MAX_ATTACHMENTS - attachmentsFor(threadId).size).coerceAtLeast(0)
 
     internal fun removePendingAttachment(threadId: String, localId: String) {
-        val current = pendingAttachmentsMap[threadId].orEmpty()
-        val removed = current.firstOrNull { it.localId == localId }
-        val next = current.filterNot { it.localId == localId }
-        if (next.isEmpty()) pendingAttachmentsMap.remove(threadId) else pendingAttachmentsMap[threadId] = next
-        if (removed != null && removed.localPath.contains("/staged-")) {
-            val file = File(removed.localPath)
-            if (file.isFile) runCatching { file.delete() }
-        }
+        val draft = drafts[threadId]
+        val removed = draft.attachments.firstOrNull { it.localId == localId } ?: return
+        draft.attachments = draft.attachments - removed
+        // An upload still running deletes its own files once the native call returns.
+        uploadJobs.remove(localId)?.cancel()
+        if (removed.localPath.isNotEmpty()) viewModelScope.launch(Dispatchers.IO) { File(removed.localPath).delete() }
     }
 
-    internal fun clearPendingAttachments(threadId: String) {
-        pendingAttachmentsMap.remove(threadId)
-    }
-
-    internal fun restorePendingAttachments(threadId: String, items: List<PendingAttachment>) {
-        if (items.isEmpty()) return
-        val existing = pendingAttachmentsMap[threadId].orEmpty()
-        val existingIds = existing.mapTo(HashSet()) { it.localId }
-        val restored = items.filter { it.localId !in existingIds }
-        if (restored.isNotEmpty()) {
-            pendingAttachmentsMap[threadId] = restored + existing
-        }
-    }
-
-    /** Attachments already on the Mac whose turn turned out to be delivered must not go out again. */
-    internal fun dropDeliveredAttachments(threadId: String, delivered: List<AttachmentRef>) {
-        val current = pendingAttachmentsMap[threadId] ?: return
-        val next = current.filterNot { it.toRef() in delivered }
-        if (next.isEmpty()) pendingAttachmentsMap.remove(threadId) else pendingAttachmentsMap[threadId] = next
-    }
-
-    private fun sentAttachments(): Map<String, List<PendingAttachment>> = saved.get<String>(KEY_SENT_ATTACHMENTS)?.let {
-        runCatching { WireJson.decodeFromString<Map<String, List<PendingAttachment>>>(it) }.getOrNull()
-    }.orEmpty()
-
-    /** Keeps the attachments of the turn on its way, across recomposition, rotation and process death. */
-    internal fun holdSentAttachments(threadId: String, items: List<PendingAttachment>) {
-        val held = sentAttachments()
-        val next = if (items.isEmpty()) held - threadId else held + (threadId to items)
-        if (next == held) return
-        if (next.isEmpty()) saved.remove<String>(KEY_SENT_ATTACHMENTS) else saved[KEY_SENT_ATTACHMENTS] = WireJson.encodeToString(next)
-    }
-
-    internal fun takeSentAttachments(threadId: String): List<PendingAttachment> {
-        val items = sentAttachments()[threadId].orEmpty()
-        holdSentAttachments(threadId, emptyList())
-        return items
-    }
-
+    /** False once the user has taken the file off the message. */
     private fun updatePendingAttachment(
         threadId: String,
         localId: String,
         transform: (PendingAttachment) -> PendingAttachment,
     ): Boolean {
-        val current = pendingAttachmentsMap[threadId] ?: return false
-        val index = current.indexOfFirst { it.localId == localId }
-        if (index < 0) return false
-        val mutable = current.toMutableList()
-        mutable[index] = transform(mutable[index])
-        pendingAttachmentsMap[threadId] = mutable
+        val draft = drafts[threadId]
+        if (draft.attachments.none { it.localId == localId }) return false
+        draft.attachments = draft.attachments.map { if (it.localId == localId) transform(it) else it }
         return true
-    }
-
-    private fun appendPendingAttachment(threadId: String, item: PendingAttachment) {
-        val current = pendingAttachmentsMap[threadId].orEmpty()
-        pendingAttachmentsMap[threadId] = current + item
     }
 
     private fun resolveDisplayName(uri: Uri): String {
@@ -1711,6 +1788,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun mapAttachmentError(code: String?): String = when (code) {
         "attachment_too_large" -> text(R.string.attachment_error_too_large)
         "empty_file" -> text(R.string.attachment_error_empty)
+        "read_failed" -> text(R.string.attachment_error_read)
         "auth_revoked" -> text(R.string.vm_pair_again)
         "write access required", "forbidden" -> text(R.string.vm_not_allowed)
         "mac_unreachable" -> text(R.string.pairing_error_unreachable)
@@ -1718,156 +1796,93 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         else -> text(R.string.attachment_error_upload)
     }
 
-    internal fun stageAndUploadUri(threadId: String, uri: Uri) {
-        val localId = UUID.randomUUID().toString()
-        val displayName = resolveDisplayName(uri)
-        val mime = resolveMimeType(uri, displayName)
-        val kind = AttachmentRules.inferKind(mime, displayName)
-        appendPendingAttachment(
-            threadId,
-            PendingAttachment(
-                localId = localId,
-                name = displayName,
-                mime = mime,
-                size = 0L,
-                kind = kind,
-                localPath = "",
-                uploading = true,
-            ),
-        )
-        viewModelScope.launch {
-            val dir = withContext(Dispatchers.IO) { attachmentsDir() }
-            val ext = displayName.substringAfterLast('.', "").takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }
-            val stagedFile = File(dir, "staged-${localId}" + if (ext != null) ".$ext" else "")
-            val stagedResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    val resolver = getApplication<Application>().contentResolver
-                    val input = resolver.openInputStream(uri) ?: error("read_failed")
-                    var total = 0L
-                    input.use { src ->
-                        FileOutputStream(stagedFile).use { dst ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                val read = src.read(buf)
-                                if (read <= 0) break
-                                total += read
-                                if (total > AttachmentRules.MAX_UPLOAD_BYTES) {
-                                    throw IllegalStateException("attachment_too_large")
-                                }
-                                dst.write(buf, 0, read)
-                            }
-                            dst.flush()
-                        }
-                    }
-                    if (total == 0L) throw IllegalStateException("empty_file")
-                    total
+    /** Attaches as many of [uris] as still fit. False if some did not. */
+    internal fun stageAndUploadUris(threadId: String, uris: List<Uri>): Boolean {
+        val fitting = uris.take(attachmentRoom(threadId))
+        for (uri in fitting) {
+            val name = resolveDisplayName(uri)
+            val mime = resolveMimeType(uri, name)
+            attach(threadId, PendingAttachment(UUID.randomUUID().toString(), name, mime, size = 0L,
+                kind = AttachmentRules.inferKind(mime, name), localPath = "", sourceUri = uri.toString()))
+        }
+        return fitting.size == uris.size
+    }
+
+    /** Attaches a [newRecordingFile]. Deletes it and returns false if it does not fit. */
+    internal fun stageAndUploadFile(threadId: String, file: File, displayName: String, mime: String): Boolean {
+        if (attachmentRoom(threadId) == 0) {
+            file.delete()
+            return false
+        }
+        attach(threadId, PendingAttachment(UUID.randomUUID().toString(), displayName, mime, size = file.length(),
+            kind = AttachmentRules.inferKind(mime, displayName), localPath = file.path))
+        return true
+    }
+
+    internal fun retryAttachment(threadId: String, localId: String) {
+        val item = attachmentsFor(threadId).firstOrNull { it.localId == localId && it.canRetry } ?: return
+        updatePendingAttachment(threadId, localId) { it.copy(uploading = true, error = null) }
+        startUpload(threadId, item)
+    }
+
+    private fun attach(threadId: String, item: PendingAttachment) {
+        drafts[threadId].attachments += item
+        startUpload(threadId, item)
+    }
+
+    private fun startUpload(threadId: String, item: PendingAttachment) {
+        val id = item.localId
+        uploadJobs[id] = viewModelScope.launch {
+            val written = mutableListOf<File>()
+            try {
+                upload(threadId, item, written)
+            } finally {
+                if (uploadJobs[id] === coroutineContext.job) uploadJobs.remove(id)
+                // Taken off the message while it was on its way.
+                if (attachmentsFor(threadId).none { it.localId == id }) {
+                    withContext(NonCancellable + Dispatchers.IO) { written.forEach(File::delete) }
                 }
             }
-            val size = stagedResult.getOrNull()
-            if (size == null) {
-                runCatching { stagedFile.delete() }
-                val err = stagedResult.exceptionOrNull()?.message
-                val message = when (err) {
-                    "attachment_too_large" -> text(R.string.attachment_error_too_large)
-                    "empty_file" -> text(R.string.attachment_error_empty)
-                    else -> text(R.string.attachment_error_read)
-                }
-                updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = message) }
-                return@launch
-            }
-            val stillPresent = updatePendingAttachment(threadId, localId) {
-                it.copy(size = size, localPath = stagedFile.absolutePath)
-            }
-            if (!stillPresent) {
-                runCatching { stagedFile.delete() }
-                return@launch
-            }
-            uploadStagedFileInternal(threadId, localId, stagedFile, displayName, mime, size)
         }
     }
 
-    internal fun stageAndUploadFile(threadId: String, file: File, displayName: String, mime: String) {
-        val localId = UUID.randomUUID().toString()
-        val kind = AttachmentRules.inferKind(mime, displayName)
-        val initialSize = runCatching { file.length() }.getOrDefault(0L).coerceAtLeast(0L)
-        appendPendingAttachment(
-            threadId,
-            PendingAttachment(
-                localId = localId,
-                name = displayName,
-                mime = mime,
-                size = initialSize,
-                kind = kind,
-                localPath = file.absolutePath,
-                uploading = true,
-            ),
-        )
-        viewModelScope.launch {
-            val dir = withContext(Dispatchers.IO) { attachmentsDir() }
-            val ext = displayName.substringAfterLast('.', "").takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }
-            val stagedFile = if (file.parentFile?.absolutePath == dir.absolutePath && file.name.startsWith("staged-")) {
-                file
-            } else {
-                File(dir, "staged-${localId}" + if (ext != null) ".$ext" else "")
-            }
-            val sizeResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    if (!file.isFile) throw IllegalStateException("read_failed")
-                    val len = file.length()
-                    if (len == 0L) throw IllegalStateException("empty_file")
-                    if (len > AttachmentRules.MAX_UPLOAD_BYTES) throw IllegalStateException("attachment_too_large")
-                    if (stagedFile.absolutePath != file.absolutePath) {
-                        file.copyTo(stagedFile, overwrite = true)
-                    }
-                    stagedFile.length()
-                }
-            }
-            val size = sizeResult.getOrNull()
-            if (size == null) {
-                if (stagedFile.absolutePath != file.absolutePath) runCatching { stagedFile.delete() }
-                val err = sizeResult.exceptionOrNull()?.message
-                val message = when (err) {
-                    "attachment_too_large" -> text(R.string.attachment_error_too_large)
-                    "empty_file" -> text(R.string.attachment_error_empty)
-                    else -> text(R.string.attachment_error_read)
-                }
-                updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = message) }
-                return@launch
-            }
-            val stillPresent = updatePendingAttachment(threadId, localId) {
-                it.copy(size = size, localPath = stagedFile.absolutePath)
-            }
-            if (!stillPresent) {
-                runCatching { stagedFile.delete() }
-                return@launch
-            }
-            uploadStagedFileInternal(threadId, localId, stagedFile, displayName, mime, size)
+    /** Copies the picked file if that is still to do, and uploads the copy. Every file it makes is added to [written] first. */
+    private suspend fun upload(threadId: String, item: PendingAttachment, written: MutableList<File>) {
+        val id = item.localId
+        fun fail(code: String?) {
+            // The same file would only be refused again.
+            val final = code == "attachment_too_large" || code == "empty_file"
+            updatePendingAttachment(threadId, id) { it.copy(uploading = false, error = mapAttachmentError(code), retryable = !final) }
         }
-    }
-
-    private suspend fun uploadStagedFileInternal(
-        threadId: String,
-        localId: String,
-        stagedFile: File,
-        displayName: String,
-        mime: String,
-        size: Long,
-    ) {
+        val dir = withContext(Dispatchers.IO) { attachmentsDir() }
+        val copied = File(item.localPath)
+        val extension = item.name.substringAfterLast('.', "")
+            .takeIf { it.isNotEmpty() && it.length <= 12 && it.all(Char::isLetterOrDigit) }
+        val staged = if (withContext(Dispatchers.IO) { copied.isFile }) copied
+            else File(dir, STAGED + id + extension?.let { ".$it" }.orEmpty())
+        written += staged
+        val problem = withContext(Dispatchers.IO) {
+            try {
+                if (staged != copied) copyPicked(item.sourceUri, staged)
+                AttachmentRules.sizeProblem(staged.length())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                "read_failed"
+            }.also { if (it != null) staged.delete() }
+        }
+        if (problem != null) return fail(problem)
+        val size = withContext(Dispatchers.IO) { staged.length() }
+        if (!updatePendingAttachment(threadId, id) { it.copy(size = size, localPath = staged.path) }) return
         val paired = restPairing()
         if (paired == null) {
-            updatePendingAttachment(threadId, localId) { it.copy(uploading = false, error = text(R.string.connection_disconnected)) }
+            updatePendingAttachment(threadId, id) { it.copy(uploading = false, error = text(R.string.connection_disconnected)) }
             return
         }
         val reply = try {
             withContext(Dispatchers.IO) {
                 WireJson.decodeFromString<AttachmentUploadReply>(
-                    NativeCore.nativeUploadAttachment(
-                        paired.endpoint,
-                        paired.bearerToken,
-                        stagedFile.absolutePath,
-                        displayName,
-                        mime,
-                    )
+                    NativeCore.nativeUploadAttachment(paired.endpoint, paired.bearerToken, staged.path, item.name, item.mime)
                 )
             }
         } catch (cancel: CancellationException) {
@@ -1877,51 +1892,65 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         } catch (_: Exception) {
             AttachmentUploadReply(error = "upload_failed")
         }
-        val remoteId = reply.id?.takeIf { reply.ok && AttachmentRules.validId(it) }
-        if (remoteId == null) {
-            updatePendingAttachment(threadId, localId) {
-                it.copy(uploading = false, error = mapAttachmentError(reply.error))
-            }
-            return
-        }
-        val cachedFile = withContext(Dispatchers.IO) {
-            val target = File(attachmentsDir(), remoteId)
-            val moved = runCatching {
-                if (target.exists()) target.delete()
-                stagedFile.renameTo(target)
-            }.getOrDefault(false)
-            if (moved) target else runCatching {
-                stagedFile.copyTo(target, overwrite = true)
-                stagedFile.delete()
+        val remoteId = reply.id?.takeIf { reply.ok && AttachmentRules.validId(it) } ?: return fail(reply.error)
+        // Under its own id, the file is also the transcript's copy once the message is sent.
+        val target = File(dir, remoteId)
+        written += target
+        val cached = withContext(Dispatchers.IO) {
+            if (staged == target || staged.renameTo(target)) target else runCatching {
+                staged.copyTo(target, overwrite = true)
+                staged.delete()
                 target
-            }.getOrDefault(stagedFile)
+            }.getOrDefault(staged)
         }
-        val resolvedName = reply.name?.takeIf(String::isNotBlank) ?: displayName
-        val resolvedMime = reply.mime?.takeIf(String::isNotBlank) ?: mime
-        val resolvedKind = reply.kind?.takeIf(String::isNotBlank) ?: AttachmentRules.inferKind(resolvedMime, resolvedName)
-        val resolvedSize = if (reply.size > 0L) reply.size else size
-        updatePendingAttachment(threadId, localId) {
+        val name = reply.name?.takeIf(String::isNotBlank) ?: item.name
+        val mime = reply.mime?.takeIf(String::isNotBlank) ?: item.mime
+        updatePendingAttachment(threadId, id) {
             it.copy(
-                name = resolvedName,
-                mime = resolvedMime,
-                size = resolvedSize,
-                kind = resolvedKind,
-                localPath = cachedFile.absolutePath,
+                name = name,
+                mime = mime,
+                size = if (reply.size > 0L) reply.size else size,
+                kind = reply.kind?.takeIf(String::isNotBlank) ?: AttachmentRules.inferKind(mime, name),
+                localPath = cached.path,
                 remoteId = remoteId,
                 uploading = false,
                 error = null,
+                uploadedAtMs = System.currentTimeMillis(),
             )
         }
     }
 
+    private suspend fun copyPicked(source: String?, target: File) {
+        val input = source?.let { getApplication<Application>().contentResolver.openInputStream(Uri.parse(it)) }
+            ?: throw IOException("Nothing to read")
+        input.use { from ->
+            FileOutputStream(target).use { to ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = from.read(buffer)
+                    if (read < 0) break
+                    to.write(buffer, 0, read)
+                    total += read
+                    // Enough to tell that it is too large.
+                    if (total > AttachmentRules.MAX_UPLOAD_BYTES) break
+                }
+            }
+        }
+    }
+
+    /** The files of a chat's messages, for its transcript. */
+    internal val attachmentFiles = AttachmentLoader(cached = ::cachedAttachment, download = ::ensureAttachmentCached)
+
+    private suspend fun cachedAttachment(attachmentId: String): File? {
+        if (!AttachmentRules.validId(attachmentId)) return null
+        return withContext(Dispatchers.IO) { File(attachmentsDir(), attachmentId).takeIf { it.isFile && it.length() > 0L } }
+    }
+
     suspend fun ensureAttachmentCached(attachmentId: String): File? {
         if (!AttachmentRules.validId(attachmentId)) return null
-        val cached = withContext(Dispatchers.IO) {
-            File(attachmentsDir(), attachmentId)
-        }
-        if (withContext(Dispatchers.IO) { cached.isFile && cached.length() > 0L }) {
-            return cached
-        }
+        cachedAttachment(attachmentId)?.let { return it }
         val paired = restPairing() ?: return null
         val reply = try {
             withContext(Dispatchers.IO) {
@@ -1930,7 +1959,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         paired.endpoint,
                         paired.bearerToken,
                         attachmentId,
-                        cached.absolutePath,
+                        File(attachmentsDir(), attachmentId).absolutePath,
                     )
                 )
             }
@@ -1941,9 +1970,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         } catch (_: Exception) {
             return null
         }
-        return if (reply.ok && withContext(Dispatchers.IO) { cached.isFile && cached.length() > 0L }) {
-            cached
-        } else null
+        return if (reply.ok) cachedAttachment(attachmentId) else null
     }
 
     fun steerTurn(threadId: String, expectedTurnId: String, prompt: String): Boolean {
@@ -2021,8 +2048,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     )
 
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
-    // same bearer + JSON contract over HTTPS or validated private Tailscale/loopback transport.
-    // Never follow a redirect with pairing credentials.
+    // same bearer + JSON contract over HTTPS. Never follow a redirect with pairing credentials.
     private suspend fun requestPairedHttpsJson(
         paired: PairingRecord,
         method: String,
@@ -2031,13 +2057,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         connectTimeoutMs: Int = 20_000,
         readTimeoutMs: Int = 45_000,
     ): PairedHttpsReply {
-        val base = resolvePairedRestBase(paired.endpoint)
+        val base = resolvePairedRestBase(paired.endpoint)?.takeIf(::platformMayReach)
             ?: return PairedHttpsReply(status = 0, json = null, error = "https_required")
+        // Any other address than the live one may be dead, and is not worth the full wait.
+        val connectTimeout = if (base == liveEndpoint()) connectTimeoutMs else minOf(connectTimeoutMs, FALLBACK_CONNECT_TIMEOUT_MS)
         return withContext(Dispatchers.IO) {
             val http = URL(base + path).openConnection() as HttpURLConnection
             try {
                 http.instanceFollowRedirects = false
-                http.connectTimeout = connectTimeoutMs
+                http.connectTimeout = connectTimeout
                 http.readTimeout = readTimeoutMs
                 http.requestMethod = method
                 http.useCaches = false
@@ -2052,7 +2080,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 val code = http.responseCode
                 val stream = if (code in 200..299) http.inputStream else http.errorStream
-                val raw = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val raw = PairedHttp.readBody(stream)
                 val parsed = if (raw.isBlank()) JsonObject(emptyMap())
                 else runCatching { WireJson.parseToJsonElement(raw).jsonObject }.getOrNull()
                 val errCode = if (code !in 200..299 || parsed?.get("ok") == JsonPrimitive(false)) {
@@ -2118,7 +2146,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val ui = state.value
         if (ui.connection.status != "connected") return
         val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
-        val paired = restPairing(preferHttps = true) ?: return
+        val paired = platformPairing() ?: return
         val marker = RecoveryRules.markerFor(thread)
         val current = recoveryStates[threadId]
         if (current?.resuming == true || current?.dismissing == true) return
@@ -2215,7 +2243,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
             return
         }
-        val paired = restPairing(preferHttps = true) ?: return
+        val paired = platformPairing() ?: return
         val req = RecoveryRules.buildRecoverRequest(
             customPrompt = customPrompt,
             suggestedPrompt = current.context?.suggestedResumePrompt,
@@ -2316,7 +2344,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
             return
         }
-        val paired = restPairing(preferHttps = true) ?: return
+        val paired = platformPairing() ?: return
         recoveryJobs.remove(threadId)?.cancel()
         val executing = current.copy(
             loading = false,
@@ -2379,7 +2407,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun requestRelay(loading: RelayHandoffState, path: String, body: String, accept: (JsonObject) -> Unit) {
-        val paired = restPairing(preferHttps = true) ?: return
+        val paired = platformPairing() ?: return
         val ui = state.value
         if (!session.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
         relayJob?.cancel()
@@ -2841,6 +2869,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     override fun onCleared() {
         clearRecoveryState()
         clearSessionWatches()
+        // Uploads end with this view model. The next one offers to try them again.
+        cancelUploads()
+        requireUpload { it.uploading }
+        flushDrafts()
         runtime.updateActiveForegroundThread(null)
         if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
             nocapApp.onStopBackgroundRequested = null
@@ -2856,6 +2888,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun commandId() = UUID.randomUUID().toString()
 
     private companion object {
+        /** Starts the name of a file that is not uploaded yet. */
+        const val STAGED = "staged-"
         const val CREATE = "create"
         const val SIDE_CREATE = "side_create"
         const val CLOSE = "close"
@@ -2864,11 +2898,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_REVIEW = "review_thread"
         const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
+        const val KEY_LEFT = "left"
+        const val KEY_LEFT_AT = "at"
         const val KEY_HOME = "home"
         const val KEY_HOME_TAB = "home_tab"
         const val KEY_HOME_TAB_VERSION = "home_tab_version"
-        const val KEY_SENT_ATTACHMENTS = "sent_attachments"
         const val SNAPSHOT_TIMEOUT_MS = 10_000L
+        const val FALLBACK_CONNECT_TIMEOUT_MS = 8_000
+        const val DRAFT_FLUSH_MS = 500L
         const val SEARCH_CACHE_TTL_MS = 15_000L
         // Kept outside the "banked_reset_reminder/" tags, which BankedResetReminderScheduler cancels.
         const val TEST_REMINDER_TAG = "banked_reset_reminder_test"
@@ -2888,6 +2925,13 @@ private fun hasNotificationPermission(context: Context): Boolean =
  */
 internal fun resolvePairedRestBase(endpoint: String?): String? =
     PairingUriParser.validEndpointOrNull(endpoint)
+
+/** Whether Android lets this app's own HTTP stack open [endpoint]: always over TLS, otherwise as the network security config says. */
+private fun platformMayReach(endpoint: String): Boolean {
+    val url = URL(endpoint)
+    return url.protocol.equals("https", ignoreCase = true) ||
+        NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted(url.host)
+}
 
 /** The provider's name on the wire, as the Mac's routes expect it. */
 internal val Provider.wireName: String

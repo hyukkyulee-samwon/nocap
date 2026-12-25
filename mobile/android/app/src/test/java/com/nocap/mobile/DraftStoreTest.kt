@@ -1,0 +1,210 @@
+package com.nocap.mobile
+
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import com.nocap.mobile.core.AttachmentRef
+import com.nocap.mobile.core.ProviderSettings
+import com.nocap.mobile.core.WsClientMsg
+import com.nocap.mobile.ui.DraftStore
+import com.nocap.mobile.ui.LastScreenRules
+import com.nocap.mobile.ui.PendingAttachment
+import com.nocap.mobile.ui.SentDraft
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class DraftStoreTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val scope = CoroutineScope(Job() + Dispatchers.Unconfined)
+    private lateinit var file: File
+    private var now = 1_800_000_000_000L
+
+    @Before fun setUp() { file = File(folder.root, "private/drafts.json") }
+    @After fun tearDown() = scope.cancel()
+
+    /** Like a new process: a store that knows only what is on disk. */
+    private fun open() = DraftStore(file, scope, Dispatchers.IO) { now }.also { runBlocking { it.load() } }
+    private fun DraftStore.stop() = flush(5_000)
+
+    private fun attachment(id: String, remoteId: String? = "$id-remote.png") =
+        PendingAttachment(id, "$id.png", "image/png", 10, "image", "/cache/$id", remoteId, uploading = false)
+
+    private fun turn(prompt: String, vararg files: PendingAttachment) = SentDraft(
+        prompt, WsClientMsg.SendTurn("cmd", "a", prompt, ProviderSettings.Claude(effort = "max"), files.mapNotNull { it.toRef() }),
+        files.toList(), sentAtMs = 5, knownItemIds = setOf("item"),
+    )
+
+    @Test fun draftsOfEveryChatSurviveTheProcess() {
+        val store = open()
+        store["a"].value = TextFieldValue("한글 draft", TextRange(2))
+        store["b"].attachments += attachment("photo")
+        store["preview:codex:1"].plainText.value = "queue me"
+        store.stop()
+
+        val next = open()
+        assertEquals("한글 draft", next["a"].text)
+        assertEquals(TextRange(8), next["a"].value.selection)
+        assertEquals(listOf(attachment("photo")), next["b"].attachments)
+        assertEquals("queue me", next["preview:codex:1"].plainText.value)
+        assertEquals("", next["c"].text)
+        assertFalse(File(file.path + ".tmp").exists())
+    }
+
+    @Test fun nothingIsWrittenBeforeTheFileWasRead() = runBlocking {
+        open().run { this["a"].text = "saved"; stop() }
+        val early = DraftStore(file, scope, Dispatchers.IO) { now }
+        early["b"].text = "too early"
+        early.stop()
+        assertTrue(early.load())
+        assertEquals("saved", early["a"].text)
+        assertFalse(early.load())
+    }
+
+    @Test fun anEmptiedDraftLeavesTheDisk() {
+        val store = open()
+        store["a"].text = "secret"
+        store.stop()
+        assertTrue(file.readText().contains("secret"))
+        store["a"].text = ""
+        store.stop()
+        assertFalse(file.exists())
+    }
+
+    @Test fun clearingRemovesEveryTraceEvenBeforeTheFirstLoad() {
+        open().run { this["a"].text = "secret"; stop() }
+        File(file.path + ".tmp").writeText("secret, cut short")
+        val store = DraftStore(file, scope, Dispatchers.IO) { now }
+        store.clear()
+        store.stop()
+        assertEquals(emptyList<String>(), file.parentFile!!.list()!!.toList())
+        assertEquals("", store["a"].text)
+    }
+
+    @Test fun aMessageOnItsWayIsRememberedAsSentAndNotAsADraft() {
+        val store = open()
+        val photo = attachment("photo")
+        store["a"].text = "fix it"
+        store["a"].attachments += photo
+        store["a"].send(turn("fix it", photo))
+        assertEquals("", store["a"].text)
+        assertEquals(emptyList<PendingAttachment>(), store["a"].attachments)
+        store["a"].text = "next"
+        store.stop()
+
+        val next = open()
+        assertEquals("next", next["a"].text)
+        assertEquals(turn("fix it", photo), next["a"].sent)
+        // It arrived: only what was written since is left.
+        next["a"].delivered("fix it", listOfNotNull(photo.toRef()))
+        next.stop()
+        assertNull(open()["a"].sent)
+        assertEquals("next", open()["a"].text)
+        assertFalse(file.readText().contains("fix it"))
+    }
+
+    @Test fun aMessageThatDidNotArriveGoesBackAboveWhatWasWrittenSince() {
+        val draft = open()["a"]
+        val photo = attachment("photo")
+        draft.text = "fix it"
+        draft.attachments += photo
+        draft.send(turn("fix it", photo))
+        draft.text = "next"
+        draft.attachments += attachment("second")
+        draft.restoreSent()
+        assertEquals("fix it\nnext", draft.text)
+        assertEquals(listOf("photo", "second"), draft.attachments.map { it.localId })
+        // There is nothing left to restore a second time.
+        draft.restoreSent()
+        assertEquals("fix it\nnext", draft.text)
+        assertEquals(2, draft.attachments.size)
+    }
+
+    @Test fun aLateConfirmationTakesBackARestoredMessageUnlessItWasEdited() {
+        val photo = attachment("photo")
+        val refs = listOf(AttachmentRef("photo-remote.png", "image/png"))
+        val draft = open()["a"]
+        draft.text = "/review "
+        draft.attachments += photo
+        draft.send(turn("/review", photo).copy(text = "/review "))
+        draft.restoreSent()
+        assertEquals("/review ", draft.text)
+        draft.delivered("/review", refs)
+        assertEquals("", draft.text)
+        assertEquals(emptyList<PendingAttachment>(), draft.attachments)
+
+        draft.text = "/review the tests"
+        draft.delivered("/review", refs)
+        assertEquals("/review the tests", draft.text)
+    }
+
+    @Test fun aQueuedPromptKeepsItsIdUntilTheMacTookItOrItChanged() {
+        var ids = 0
+        val newId = { "id-${++ids}" }
+        val store = open()
+        store["p"].text = "ship it"
+        assertEquals("id-1", store["p"].queueId("ship it", newId))
+        store.stop()
+
+        val next = open()
+        // The app was closed before an answer came, so the Mac may already have it.
+        assertEquals("id-1", next["p"].queueId("ship it", newId))
+        assertEquals("id-2", next["p"].queueId("ship it now", newId))
+        next["p"].text = " ship it now\n"
+        next["p"].queueAccepted("ship it now")
+        assertEquals("", next["p"].text)
+        // The same words again are a new message.
+        assertEquals("id-3", next["p"].queueId("ship it now", newId))
+    }
+
+    @Test fun aDraftWrittenWhileItWasBeingQueuedIsKept() {
+        val draft = open()["p"]
+        draft.text = "something else"
+        draft.queueAccepted("ship it")
+        assertEquals("something else", draft.text)
+    }
+
+    @Test fun oldAndUnreadableDraftsAreLeftOutWithoutTheOthers() {
+        val store = open()
+        store["old"].text = "from last month"
+        now += DraftStore.MAX_AGE_MS
+        store["new"].text = "today"
+        store.stop()
+        file.writeText(file.readText().replaceFirst("{", """{"broken":{"sent":{"text":"x","message":{"op":"from_the_future"}}},"""))
+        val next = open()
+        assertEquals(setOf("new"), next.all.keys)
+        file.writeText("not json")
+        assertEquals(0, open().all.size)
+    }
+
+    @Test fun aNewPairingKeepsOnlyTheChatsItLists() {
+        val store = open()
+        store["a"].text = "here"
+        store["b"].text = "gone"
+        store.retain(setOf("a")::contains)
+        store.stop()
+        assertEquals(setOf("a"), open().all.keys)
+    }
+
+    @Test fun aChatIsReopenedForFourHours() {
+        val left = 1_800_000_000_000L
+        assertFalse(LastScreenRules.isStale(left, left))
+        assertFalse(LastScreenRules.isStale(left, left + LastScreenRules.MAX_AGE_MS))
+        assertTrue(LastScreenRules.isStale(left, left + LastScreenRules.MAX_AGE_MS + 1))
+        assertEquals(4L * 3_600_000, LastScreenRules.MAX_AGE_MS)
+        // Saved by a version that did not record the time, or before the clock was set back.
+        assertFalse(LastScreenRules.isStale(null, left))
+        assertFalse(LastScreenRules.isStale(left, left - 86_400_000))
+    }
+}

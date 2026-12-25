@@ -1,9 +1,20 @@
 package com.nocap.mobile.ui
 
+import com.nocap.mobile.core.AttachmentRef
 import com.nocap.mobile.core.AttachmentRules
 import com.nocap.mobile.core.ChatItem
 import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.ThreadSnapshot
+import com.nocap.mobile.core.WsClientMsg
+
+/** What a message adds to a chat as the user's own words. */
+internal class UserTurn(val threadId: String, val prompt: String, val attachments: List<AttachmentRef> = emptyList())
+
+internal val WsClientMsg.userTurn: UserTurn? get() = when (this) {
+    is WsClientMsg.SendTurn -> UserTurn(threadId, prompt, attachments)
+    is WsClientMsg.SteerTurn -> UserTurn(threadId, prompt)
+    else -> null
+}
 
 /** Works out from the Mac's own transcript whether a turn whose acknowledgement was lost got there. */
 internal object SentTurnRules {

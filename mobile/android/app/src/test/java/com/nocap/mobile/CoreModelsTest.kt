@@ -897,6 +897,19 @@ class CoreModelsTest {
         }
     }
 
+    @Test fun aKeptEffortRunsAsTheClosestOneTheModelHas() {
+        val some = listOf("low", "medium", "high")
+        assertEquals("medium", SettingsRules.effectiveEffort("medium", some, "low"))
+        assertEquals("low", SettingsRules.effectiveEffort(null, some, "low"))
+        assertNull(SettingsRules.effectiveEffort(null, some, null))
+        // Down to the next one, and up only when there is nothing below.
+        assertEquals("high", SettingsRules.effectiveEffort("ultra", some, "low"))
+        assertEquals("medium", SettingsRules.effectiveEffort("high", listOf("medium", "max"), null))
+        assertEquals("medium", SettingsRules.effectiveEffort("minimal", listOf("max", "medium"), null))
+        assertEquals("low", SettingsRules.effectiveEffort("brand-new", some, "low"))
+        assertNull(SettingsRules.effectiveEffort("max", emptyList(), "low"))
+    }
+
     @Test fun dangerousSettingValuesAreFlaggedAndUnknownSlugsGetReadableNames() {
         for (value in listOf("danger-full-access", "never", "bypassPermissions", "dontAsk")) assertTrue(value, SettingsRules.isDangerous(value))
         for (value in listOf(null, "", "workspace-write", "read-only", "on-request", "untrusted", "default", "acceptEdits", "plan", "auto"))

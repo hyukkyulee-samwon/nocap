@@ -2,6 +2,7 @@ package com.nocap.mobile.ui
 
 import androidx.annotation.StringRes
 import com.nocap.mobile.R
+import com.nocap.mobile.core.AttachmentRules
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.SlashCommandInfo
 
@@ -43,6 +44,10 @@ internal object ComposerRules {
         hasReadyAttachments: Boolean = false,
         hasUploading: Boolean = false,
     ): Boolean = !hasUploading && (text.isNotBlank() || hasReadyAttachments)
+
+    /** Whether all of a message's files can go out with it. One still uploading or failed holds it back, instead of being left behind. */
+    fun attachmentsReady(attachments: List<PendingAttachment>): Boolean =
+        attachments.size <= AttachmentRules.MAX_ATTACHMENTS && attachments.all { it.isReady }
 
     // A hardware Enter during composition belongs to the IME (it commits the
     // syllable), so that path keeps the composing guard.

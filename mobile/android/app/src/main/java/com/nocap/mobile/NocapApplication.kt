@@ -10,9 +10,11 @@ import com.nocap.mobile.core.NativeCore
 import com.nocap.mobile.core.PairingRecord
 import com.nocap.mobile.core.WireJson
 import com.nocap.mobile.core.reusing
+import com.nocap.mobile.ui.DraftStore
 import com.nocap.mobile.ui.MobileAlertNotifier
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -598,6 +600,11 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
 class NocapApplication : Application() {
     val alertNotifier by lazy { MobileAlertNotifier(this) }
     internal val coreRuntime by lazy { ProcessCoreRuntime(this) }
+
+    /** Unsent messages. Device-to-device transfer would copy filesDir, but leaves noBackupFilesDir out. */
+    internal val drafts by lazy {
+        DraftStore(File(noBackupFilesDir, "drafts.json"), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+    }
 
     /** Invoked on the main thread. The owner clears the callback when it stops observing. */
     var onStopBackgroundRequested: (() -> Unit)? = null
