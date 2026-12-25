@@ -3,19 +3,23 @@ use crate::{
     models::ProviderKind,
     recap::{
         DiscoveredFile, FileStamp, clean_human_text, codex_payload_is_headless,
-        discover_local_transcripts, extract_claude_user_text, extract_codex_user_text,
-        parse_rfc3339_utc, provider_id, read_transcript_lines,
+        discover_local_transcripts, parse_rfc3339_utc, provider_id, read_transcript_lines_checked,
     },
 };
 use chrono::{DateTime, Local, Utc};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+};
 use serde_json::Value;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fmt,
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -33,6 +37,8 @@ const MAX_TOOLS_PER_TURN: usize = 24;
 static VAULT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static MANIFEST_CACHE: Mutex<Option<CachedManifest>> = Mutex::new(None);
+/// Serializes corrupt-manifest recovery. Separate from the write lock, which sync already holds while loading.
+static MANIFEST_RECOVERY_LOCK: Mutex<()> = Mutex::new(());
 
 /// Last parsed manifest, valid only while the file's path, mtime, and length are unchanged.
 struct CachedManifest {
@@ -331,14 +337,38 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("vault");
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    {
+    let written = (|| {
         let mut f = File::create(&tmp)?;
         set_private_file_perms(&tmp);
         f.write_all(bytes)?;
         f.flush()?;
+        // The rename must never become durable before the bytes it points at.
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    written
+}
+
+/// Moves a damaged vault file aside as `<name>.corrupt.<unix_ms>` so its bytes are never overwritten.
+fn quarantine_corrupt_file(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vault");
+    let mut ts = Utc::now().timestamp_millis();
+    loop {
+        let dest = path.with_file_name(format!("{name}.corrupt.{ts}"));
+        if dest.symlink_metadata().is_err() {
+            fs::rename(path, &dest)?;
+            set_private_file_perms(&dest);
+            return Ok(dest);
+        }
+        ts += 1;
+    }
 }
 
 fn manifest_path(vault_dir: &Path) -> PathBuf {
@@ -357,12 +387,38 @@ pub fn load_manifest_at(vault_dir: &Path) -> VaultManifest {
     Arc::unwrap_or_clone(load_manifest_shared(vault_dir))
 }
 
+/// Modification time and length, used to tell whether a cached manifest is still current.
+fn manifest_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    fs::metadata(path)
+        .and_then(|md| Ok((md.modified()?, md.len())))
+        .ok()
+}
+
+fn cache_manifest(path: PathBuf, stamp: Option<(SystemTime, u64)>, manifest: &Arc<VaultManifest>) {
+    if let Some(stamp) = stamp {
+        *MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedManifest {
+            path,
+            stamp,
+            manifest: Arc::clone(manifest),
+        });
+    }
+}
+
+/// `Ok(None)` when the manifest does not exist; `Err` when it exists but is unreadable or malformed.
+fn read_manifest_file(path: &Path) -> io::Result<Option<VaultManifest>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
     let path = manifest_path(vault_dir);
     // Stamp is taken before reading, so a concurrent rewrite can only cause a later re-read.
-    let stamp = fs::metadata(&path)
-        .and_then(|md| Ok((md.modified()?, md.len())))
-        .ok();
+    let stamp = manifest_stamp(&path);
     if let Some(stamp) = stamp {
         let cache = MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref()
@@ -372,21 +428,96 @@ fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
             return Arc::clone(&cached.manifest);
         }
     }
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Arc::default();
+    match read_manifest_file(&path) {
+        Ok(Some(manifest)) => {
+            let manifest = Arc::new(manifest);
+            cache_manifest(path, stamp, &manifest);
+            manifest
+        }
+        // No manifest but shards on disk means an earlier recovery could not save one. The next sync
+        // writes it; saving here could overwrite a sync that is still in progress.
+        Ok(None) => Arc::new(rebuild_manifest_from_shards(vault_dir)),
+        Err(_) => recover_corrupt_manifest(vault_dir, path),
+    }
+}
+
+/// Quarantines a damaged `manifest.json` and rebuilds the session index from the month shards.
+fn recover_corrupt_manifest(vault_dir: &Path, path: PathBuf) -> Arc<VaultManifest> {
+    let _guard = MANIFEST_RECOVERY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have finished recovery (or a sync may have saved) while we waited.
+    let stamp = manifest_stamp(&path);
+    if let Ok(Some(manifest)) = read_manifest_file(&path) {
+        let manifest = Arc::new(manifest);
+        cache_manifest(path, stamp, &manifest);
+        return manifest;
+    }
+    // Settings precede the bulky maps, so an opt-out usually survives truncation; keep honoring it.
+    let auto_sync_off = fs::read(&path).is_ok_and(|raw| {
+        let head = String::from_utf8_lossy(&raw[..raw.len().min(512)]).replace(char::is_whitespace, "");
+        head.contains("\"auto_sync\":false")
+    });
+    let quarantined = quarantine_corrupt_file(&path);
+    let mut manifest = rebuild_manifest_from_shards(vault_dir);
+    manifest.auto_sync = !auto_sync_off;
+    match quarantined {
+        Ok(_) => {
+            tracing::warn!(sessions = manifest.sessions.len(), "vault manifest was corrupt; quarantined it and rebuilt the index from month shards");
+            if let Err(e) = save_manifest_at(vault_dir, &manifest) {
+                tracing::warn!("rebuilt vault manifest could not be saved: {e}");
+            }
+        }
+        // Never write over bytes we failed to preserve.
+        Err(e) => tracing::warn!("corrupt vault manifest could not be quarantined: {e}"),
+    }
+    Arc::new(manifest)
+}
+
+fn rebuild_manifest_from_shards(vault_dir: &Path) -> VaultManifest {
+    let mut manifest = VaultManifest::default();
+    let Ok(entries) = fs::read_dir(months_dir(vault_dir)) else {
+        return manifest;
     };
-    let Ok(manifest) = serde_json::from_str::<VaultManifest>(&raw) else {
-        return Arc::default();
-    };
-    let manifest = Arc::new(manifest);
-    if let Some(stamp) = stamp {
-        *MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedManifest {
-            path,
-            stamp,
-            manifest: Arc::clone(&manifest),
-        });
+    let mut months: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".jsonl.zst")?.to_owned()))
+        .filter(|m| !m.starts_with('.'))
+        .collect();
+    months.sort();
+    for month in months {
+        for rec in salvage_month_shard(vault_dir, &month).0 {
+            manifest
+                .sessions
+                .insert(rec.session_key.clone(), meta_from_record(&rec));
+        }
     }
     manifest
+}
+
+/// Index entry for an archived record whose source transcript is not (or no longer) known.
+fn meta_from_record(rec: &VaultSessionRecord) -> VaultSessionMeta {
+    let clean_bytes = serialized_len(rec);
+    VaultSessionMeta {
+        session_key: rec.session_key.clone(),
+        provider: rec.provider.clone(),
+        month: rec.month.clone(),
+        started_at: rec.started_at,
+        ended_at: rec.ended_at,
+        project: rec.project.clone(),
+        models: rec.models.clone(),
+        user_turns: rec.user_turns,
+        assistant_turns: rec.assistant_turns,
+        tool_calls: rec.tool_calls,
+        raw_bytes: clean_bytes,
+        clean_bytes,
+        first_prompt: rec
+            .turns
+            .iter()
+            .find(|t| t.role == "user")
+            .map(|t| preview_text(&t.text))
+            .unwrap_or_default(),
+        source_deleted: false,
+        source_paths: Vec::new(),
+    }
 }
 
 fn save_manifest_at(vault_dir: &Path, manifest: &VaultManifest) -> io::Result<()> {
@@ -428,21 +559,51 @@ fn for_each_shard_line(
     month: &str,
     on_line: impl FnMut(&str),
 ) -> io::Result<()> {
-    let path = month_shard_path(vault_dir, month);
-    if !path.exists() {
-        return Ok(());
+    match read_transcript_lines_checked(&month_shard_path(vault_dir, month), true, on_line) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-    read_transcript_lines(&path, true, on_line)
+}
+
+/// Every record that still decodes, plus the first decode or parse failure if the shard is damaged.
+fn salvage_month_shard(vault_dir: &Path, month: &str) -> (Vec<VaultSessionRecord>, Option<io::Error>) {
+    let mut records = Vec::new();
+    let mut bad_line: Option<io::Error> = None;
+    let read = for_each_shard_line(vault_dir, month, |line| {
+        match serde_json::from_str::<VaultSessionRecord>(line) {
+            Ok(rec) => records.push(rec),
+            Err(e) => {
+                bad_line.get_or_insert_with(|| io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        }
+    });
+    (records, read.err().or(bad_line))
 }
 
 fn read_month_shard(vault_dir: &Path, month: &str) -> io::Result<Vec<VaultSessionRecord>> {
-    let mut records = Vec::new();
-    for_each_shard_line(vault_dir, month, |line| {
-        if let Ok(rec) = serde_json::from_str::<VaultSessionRecord>(line) {
-            records.push(rec);
-        }
-    })?;
-    Ok(records)
+    match salvage_month_shard(vault_dir, month) {
+        (records, None) => Ok(records),
+        (_, Some(e)) => Err(e),
+    }
+}
+
+/// Reads a shard that is about to be rewritten. A damaged shard is moved aside first, and whatever
+/// still decodes is carried over; the returned path is where the damaged original now lives.
+fn read_month_shard_for_merge(
+    vault_dir: &Path,
+    month: &str,
+) -> io::Result<(Vec<VaultSessionRecord>, Option<PathBuf>)> {
+    let err = match read_month_shard(vault_dir, month) {
+        Ok(records) => return Ok((records, None)),
+        Err(e) => e,
+    };
+    if !matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+        return Err(err);
+    }
+    let (salvaged, _) = salvage_month_shard(vault_dir, month);
+    let quarantined = quarantine_corrupt_file(&month_shard_path(vault_dir, month))?;
+    tracing::warn!(month, salvaged = salvaged.len(), "vault month shard was corrupt; quarantined it: {err}");
+    Ok((salvaged, Some(quarantined)))
 }
 
 fn write_month_shard(
@@ -809,42 +970,320 @@ struct ExtractedSession {
     source_path: String,
 }
 
-fn extract_claude_assistant_parts(content: &Value) -> (Option<String>, Vec<String>, u32) {
-    if let Some(s) = content.as_str() {
-        let t = s.trim();
-        return ((!t.is_empty()).then(|| t.to_owned()), Vec::new(), 0);
-    }
-    let Some(arr) = content.as_array() else {
-        return (None, Vec::new(), 0);
+// Transcript rows are classified by their parsed `type` fields, never by searching the raw line: people
+// paste transcripts, tool names, and JSON into chats. The types below stream over a row and drop
+// everything they do not name (tool output, arguments, thinking, usage) without allocating it, and an
+// unexpected JSON type yields "absent" instead of failing the row.
+
+/// Visitor methods for JSON values that carry nothing we want.
+macro_rules! skip_json {
+    (scalars => $empty:expr) => {
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any JSON value") }
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($empty) }
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($empty) }
     };
-    let mut text_parts = Vec::new();
-    let mut tools = Vec::new();
-    let mut tool_count = 0u32;
-    for block in arr {
-        match block.get("type").and_then(Value::as_str).unwrap_or("") {
-            "text" => {
-                if let Some(txt) = block.get("text").and_then(Value::as_str) {
-                    let t = txt.trim();
-                    if !t.is_empty() {
-                        text_parts.push(t.to_owned());
-                    }
-                }
-            }
-            "tool_use" => {
-                tool_count += 1;
-                if let Some(name) = block.get("name").and_then(Value::as_str) {
-                    push_unique_tool(&mut tools, name);
-                }
-            }
-            _ => {}
+    (string => $empty:expr) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($empty) }
+    };
+    (seq => $empty:expr) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok($empty)
         }
-    }
-    let joined = if text_parts.is_empty() {
-        None
-    } else {
-        Some(text_parts.join("\n\n"))
     };
-    (joined, tools, tool_count)
+    (map => $empty:expr) => {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok($empty)
+        }
+    };
+}
+
+/// A JSON string, borrowed from the line when it has no escapes.
+#[derive(Default)]
+struct LazyStr<'a>(Option<Cow<'a, str>>);
+
+impl LazyStr<'_> {
+    fn get(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for LazyStr<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a str>);
+        impl<'de: 'a, 'a> Visitor<'de> for V<'a> {
+            type Value = LazyStr<'a>;
+            skip_json!(scalars => LazyStr(None));
+            skip_json!(seq => LazyStr(None));
+            skip_json!(map => LazyStr(None));
+            fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+                Ok(LazyStr(Some(Cow::Borrowed(s))))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(LazyStr(Some(Cow::Owned(s.to_owned()))))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+/// A JSON object decoded as `T`.
+struct LazyObj<T>(Option<T>);
+
+impl<T> Default for LazyObj<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LazyObj<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = LazyObj<T>;
+            skip_json!(scalars => LazyObj(None));
+            skip_json!(string => LazyObj(None));
+            skip_json!(seq => LazyObj(None));
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(|v| LazyObj(Some(v)))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+/// A JSON array of objects; elements of another type keep their place as `LazyObj(None)`.
+struct LazySeq<T>(Vec<LazyObj<T>>);
+
+impl<T> Default for LazySeq<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LazySeq<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = LazySeq<T>;
+            skip_json!(scalars => LazySeq::default());
+            skip_json!(string => LazySeq::default());
+            skip_json!(map => LazySeq::default());
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(LazySeq(items))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+/// Message content: a plain string or an array of typed blocks.
+#[derive(Default)]
+enum LazyContent<'a> {
+    Text(Cow<'a, str>),
+    Blocks(Vec<LazyObj<ContentBlock<'a>>>),
+    #[default]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ContentBlock<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: LazyStr<'a>,
+    #[serde(borrow, default)]
+    text: LazyStr<'a>,
+    #[serde(borrow, default)]
+    name: LazyStr<'a>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for LazyContent<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<'a>(PhantomData<&'a str>);
+        impl<'de: 'a, 'a> Visitor<'de> for V<'a> {
+            type Value = LazyContent<'a>;
+            skip_json!(scalars => LazyContent::Other);
+            skip_json!(map => LazyContent::Other);
+            fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+                Ok(LazyContent::Text(Cow::Borrowed(s)))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(LazyContent::Text(Cow::Owned(s.to_owned())))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element()? {
+                    blocks.push(block);
+                }
+                Ok(LazyContent::Blocks(blocks))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+impl<'a> LazyContent<'a> {
+    fn blocks(&self) -> impl Iterator<Item = &ContentBlock<'a>> {
+        let blocks: &[LazyObj<ContentBlock<'a>>] = match self {
+            Self::Blocks(blocks) => blocks,
+            _ => &[],
+        };
+        blocks.iter().filter_map(|b| b.0.as_ref())
+    }
+
+    /// Text of the string content or of every block whose type passes `accept`, cleaned and joined.
+    fn joined_text(
+        &self,
+        accept: impl Fn(&str) -> bool,
+        clean: impl Fn(&str) -> Option<String>,
+        separator: &str,
+    ) -> Option<String> {
+        if let Self::Text(s) = self {
+            return clean(s);
+        }
+        let parts: Vec<String> = self
+            .blocks()
+            .filter(|b| accept(b.kind.get().unwrap_or("")))
+            .filter_map(|b| b.text.get().and_then(&clean))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(separator))
+    }
+
+    /// What the person typed, without injected markup or tool output.
+    fn user_text(&self, accept: impl Fn(&str) -> bool) -> Option<String> {
+        self.joined_text(accept, clean_human_text, "\n")
+    }
+
+    fn assistant_text(&self, accept: impl Fn(&str) -> bool) -> Option<String> {
+        let trimmed = |s: &str| Some(s.trim()).filter(|t| !t.is_empty()).map(str::to_owned);
+        self.joined_text(accept, trimmed, "\n\n")
+    }
+}
+
+/// Codex and Antigravity user content uses several text block types; only these are not the user's words.
+fn is_user_text_block(kind: &str) -> bool {
+    !matches!(kind, "tool_use" | "tool_result" | "thinking")
+}
+
+#[derive(Deserialize)]
+struct ClaudeRow<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: LazyStr<'a>,
+    #[serde(rename = "sessionId", borrow, default)]
+    session_id: LazyStr<'a>,
+    #[serde(borrow, default)]
+    cwd: LazyStr<'a>,
+    #[serde(borrow, default)]
+    timestamp: LazyStr<'a>,
+    #[serde(rename = "isSidechain", default)]
+    is_sidechain: Option<Value>,
+    #[serde(rename = "isMeta", default)]
+    is_meta: Option<Value>,
+    #[serde(borrow, default)]
+    message: LazyObj<ClaudeMessage<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage<'a> {
+    #[serde(borrow, default)]
+    id: LazyStr<'a>,
+    #[serde(borrow, default)]
+    model: LazyStr<'a>,
+    #[serde(borrow, default)]
+    content: LazyContent<'a>,
+}
+
+#[derive(Deserialize)]
+struct CodexRow<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: LazyStr<'a>,
+    #[serde(borrow, default)]
+    timestamp: LazyStr<'a>,
+    #[serde(borrow, default)]
+    payload: LazyObj<CodexPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: LazyStr<'a>,
+    #[serde(borrow, default)]
+    id: LazyStr<'a>,
+    #[serde(borrow, default)]
+    session_id: LazyStr<'a>,
+    #[serde(borrow, default)]
+    cwd: LazyStr<'a>,
+    #[serde(borrow, default)]
+    originator: LazyStr<'a>,
+    #[serde(borrow, default)]
+    thread_source: LazyStr<'a>,
+    #[serde(default)]
+    source: Option<Value>,
+    #[serde(borrow, default)]
+    model: LazyStr<'a>,
+    #[serde(borrow, default)]
+    role: LazyStr<'a>,
+    #[serde(borrow, default)]
+    name: LazyStr<'a>,
+    #[serde(borrow, default)]
+    message: LazyStr<'a>,
+    #[serde(borrow, default)]
+    content: LazyContent<'a>,
+    #[serde(borrow, default)]
+    thread_settings: LazyObj<CodexThreadSettings<'a>>,
+}
+
+impl CodexPayload<'_> {
+    fn is_headless(&self) -> bool {
+        codex_payload_is_headless(&serde_json::json!({
+            "source": self.source,
+            "originator": self.originator.get(),
+            "thread_source": self.thread_source.get(),
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct CodexThreadSettings<'a> {
+    #[serde(borrow, default)]
+    model: LazyStr<'a>,
+}
+
+#[derive(Deserialize)]
+struct AntigravityRow<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: LazyStr<'a>,
+    #[serde(borrow, default)]
+    source: LazyStr<'a>,
+    #[serde(borrow, default)]
+    created_at: LazyStr<'a>,
+    #[serde(borrow, default)]
+    model: LazyStr<'a>,
+    #[serde(borrow, default)]
+    content: LazyContent<'a>,
+    #[serde(borrow, default)]
+    tool_calls: LazySeq<AntigravityToolCall<'a>>,
+}
+
+#[derive(Deserialize)]
+struct AntigravityToolCall<'a> {
+    #[serde(borrow, default)]
+    name: LazyStr<'a>,
+    #[serde(borrow, default)]
+    function: LazyObj<AntigravityFunction<'a>>,
+}
+
+#[derive(Deserialize)]
+struct AntigravityFunction<'a> {
+    #[serde(borrow, default)]
+    name: LazyStr<'a>,
 }
 
 fn extract_claude_vault_session(
@@ -867,37 +1306,31 @@ fn extract_claude_vault_session(
     let mut total_tool_calls = 0u32;
     let mut redactions = 0u64;
 
-    read_transcript_lines(&file.path, false, |line| {
-        let is_user = line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"");
-        let is_asst =
-            line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"");
-        if !is_user && !is_asst {
+    read_transcript_lines_checked(&file.path, false, |line| {
+        // Only a prefilter: a user/assistant row always contains one of these. The parsed type decides.
+        if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
             return;
         }
-        // Fast-skip multi-MB tool_result user payloads without JSON DOM parsing
-        if is_user && line.contains("\"tool_result\"") {
-            return;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Ok(row) = serde_json::from_str::<ClaudeRow<'_>>(line) else {
             return;
         };
+        let kind = row.kind.get().unwrap_or("");
+        if kind != "user" && kind != "assistant" {
+            return;
+        }
         if session_id.is_none()
-            && let Some(sid) = v.get("sessionId").and_then(Value::as_str)
+            && let Some(sid) = row.session_id.get()
             && !sid.is_empty()
         {
             session_id = Some(sid.to_owned());
         }
         if project.is_none()
-            && let Some(cwd) = v.get("cwd").and_then(Value::as_str)
+            && let Some(cwd) = row.cwd.get()
         {
             project = extract_project_basename(cwd);
         }
-        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind != "user" && kind != "assistant" {
-            return;
-        }
-        let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
-        let is_meta = v.get("isMeta").and_then(Value::as_bool) == Some(true);
+        let sidechain = row.is_sidechain.as_ref().and_then(Value::as_bool) == Some(true);
+        let is_meta = row.is_meta.as_ref().and_then(Value::as_bool) == Some(true);
         if sidechain {
             saw_sidechain = true;
             return;
@@ -907,18 +1340,18 @@ fn extract_claude_vault_session(
         }
         saw_main = true;
 
-        let ts = v
-            .get("timestamp")
-            .and_then(Value::as_str)
+        let ts = row
+            .timestamp
+            .get()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(fallback_ts);
-        let Some(msg) = v.get("message") else {
+        let Some(msg) = &row.message.0 else {
             return;
         };
 
         if kind == "user" {
-            if let Some(content) = msg.get("content")
-                && let Some(clean) = extract_claude_user_text(content)
+            // Tool results also arrive as user rows; their blocks are skipped, any typed text beside them is kept.
+            if let Some(clean) = msg.content.user_text(|k| k == "text")
                 && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
             {
                 last_asst_msg_id = None;
@@ -939,24 +1372,22 @@ fn extract_claude_vault_session(
             }
         } else {
             let model = msg
-                .get("model")
-                .and_then(Value::as_str)
+                .model
+                .get()
                 .filter(|m| !m.starts_with('<') && !m.is_empty())
                 .map(clean_model_name);
             if let Some(ref m) = model {
                 models_set.insert(m.clone());
             }
-            let msg_id = msg.get("id").and_then(Value::as_str).map(str::to_owned);
-            let Some(content) = msg.get("content") else {
-                return;
-            };
-            let (raw_text, tools, tool_count) = extract_claude_assistant_parts(content);
-            total_tool_calls += tool_count;
-            for t in &tools {
-                push_unique_tool(&mut pending_tools, t);
+            let msg_id = msg.id.get().map(str::to_owned);
+            for tool in msg.content.blocks().filter(|b| b.kind.get() == Some("tool_use")) {
+                total_tool_calls += 1;
+                if let Some(name) = tool.name.get() {
+                    push_unique_tool(&mut pending_tools, name);
+                }
             }
 
-            if let Some(rt) = raw_text
+            if let Some(rt) = msg.content.assistant_text(|k| k == "text")
                 && let Some(text) = sanitize_turn_text(&rt, redact_secrets, &mut redactions)
             {
                 let same_msg = msg_id.is_some() && msg_id == last_asst_msg_id;
@@ -1025,31 +1456,6 @@ fn extract_claude_vault_session(
     ))
 }
 
-fn extract_codex_assistant_text(content: &Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        let t = s.trim();
-        return (!t.is_empty()).then(|| t.to_owned());
-    }
-    let arr = content.as_array()?;
-    let mut parts = Vec::new();
-    for item in arr {
-        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if matches!(item_type, "output_text" | "text")
-            && let Some(txt) = item.get("text").and_then(Value::as_str)
-        {
-            let t = txt.trim();
-            if !t.is_empty() {
-                parts.push(t.to_owned());
-            }
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n\n"))
-    }
-}
-
 fn extract_codex_vault_session(
     file: &DiscoveredFile,
     redact_secrets: bool,
@@ -1067,94 +1473,78 @@ fn extract_codex_vault_session(
     let mut last_user_text: Option<String> = None;
     let mut last_asst_text: Option<String> = None;
 
-    read_transcript_lines(&file.path, file.is_zst, |line| {
-        // Fast-path huge tool outputs without parsing
-        if line.contains("_output\"") || line.contains("\"token_count\"") || line.contains("\"token_usage_record\"") {
-            return;
-        }
-        // Fast-path tool calls to grab tool name & count without parsing giant write payloads
-        if line.contains("\"response_item\"")
-            && (line.contains("\"custom_tool_call\"")
-                || line.contains("\"function_call\"")
-                || line.contains("\"local_shell_call\"")
-                || line.contains("\"web_search_call\"")
-                || line.contains("\"mcp_tool_call\""))
-        {
-            total_tool_calls += 1;
-            if let Some(name) = fast_extract_ascii_str(line, "\"name\"") {
-                push_unique_tool(&mut pending_tools, name);
-            } else if line.contains("\"local_shell_call\"") {
-                push_unique_tool(&mut pending_tools, "shell");
-            } else if line.contains("\"web_search_call\"") {
-                push_unique_tool(&mut pending_tools, "web_search");
-            }
-            return;
-        }
-
-        let is_msg_item = line.contains("\"response_item\"")
-            && (line.contains("\"role\":\"user\"")
-                || line.contains("\"role\": \"user\"")
-                || line.contains("\"role\":\"assistant\"")
-                || line.contains("\"role\": \"assistant\""));
-        if !is_msg_item
-            && !line.contains("\"session_meta\"")
-            && !line.contains("\"turn_context\"")
-            && !line.contains("\"thread_settings_applied\"")
-            && !line.contains("\"user_message\"")
-            && !line.contains("\"agent_message\"")
-        {
-            return;
-        }
-
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    read_transcript_lines_checked(&file.path, file.is_zst, |line| {
+        let Ok(row) = serde_json::from_str::<CodexRow<'_>>(line) else {
             return;
         };
-        let ts = v
-            .get("timestamp")
-            .and_then(Value::as_str)
+        let top_type = row.kind.get().unwrap_or("");
+        let payload = match row.payload.0 {
+            Some(payload) => payload,
+            // Early rollouts wrote metadata fields directly on the row.
+            None if matches!(top_type, "session_meta" | "turn_context") => {
+                match serde_json::from_str::<CodexPayload<'_>>(line) {
+                    Ok(payload) => payload,
+                    Err(_) => return,
+                }
+            }
+            None => return,
+        };
+        let payload_type = payload.kind.get().unwrap_or("");
+        let ts = row
+            .timestamp
+            .get()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(fallback_ts);
-        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-        let payload = v.get("payload").unwrap_or(&v);
-        let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
 
         match top_type {
             "session_meta" => {
                 if session_id.is_none() {
                     session_id = payload
-                        .get("id")
-                        .or_else(|| payload.get("session_id"))
-                        .and_then(Value::as_str)
+                        .id
+                        .get()
+                        .or_else(|| payload.session_id.get())
                         .map(str::to_owned);
                 }
                 if project.is_none()
-                    && let Some(cwd) = payload.get("cwd").and_then(Value::as_str)
+                    && let Some(cwd) = payload.cwd.get()
                 {
                     project = extract_project_basename(cwd);
                 }
-                is_subagent |= codex_payload_is_headless(payload);
+                is_subagent |= payload.is_headless();
             }
             "turn_context" => {
-                if let Some(m) = payload.get("model").and_then(Value::as_str) {
+                if let Some(m) = payload.model.get() {
                     let clean = clean_model_name(m);
                     models_set.insert(clean.clone());
                     cur_model = Some(clean);
                 }
             }
             "event_msg" if payload_type == "thread_settings_applied" => {
-                if let Some(m) = payload
-                    .pointer("/thread_settings/model")
-                    .and_then(Value::as_str)
-                {
+                if let Some(m) = payload.thread_settings.0.as_ref().and_then(|s| s.model.get()) {
                     let clean = clean_model_name(m);
                     models_set.insert(clean.clone());
                     cur_model = Some(clean);
                 }
             }
+            "response_item"
+                if matches!(
+                    payload_type,
+                    "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call" | "mcp_tool_call"
+                ) =>
+            {
+                total_tool_calls += 1;
+                let name = payload.name.get().filter(|n| !n.trim().is_empty());
+                let fallback = match payload_type {
+                    "local_shell_call" => "shell",
+                    "web_search_call" => "web_search",
+                    _ => "",
+                };
+                push_unique_tool(&mut pending_tools, name.unwrap_or(fallback));
+            }
             "response_item" if payload_type == "message" => {
-                match payload.get("role").and_then(Value::as_str) {
+                match payload.role.get() {
                     Some("user") => {
-                        if let Some(clean) = payload.get("content").and_then(extract_codex_user_text)
+                        if let Some(clean) = payload.content.user_text(is_user_text_block)
                             && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
                         {
                             if last_user_text.as_deref() != Some(text.as_str()) {
@@ -1172,7 +1562,7 @@ fn extract_codex_vault_session(
                         }
                     }
                     Some("assistant") => {
-                        if let Some(raw) = payload.get("content").and_then(extract_codex_assistant_text)
+                        if let Some(raw) = payload.content.assistant_text(|k| matches!(k, "output_text" | "text"))
                             && let Some(text) = sanitize_turn_text(&raw, redact_secrets, &mut redactions)
                         {
                             if last_asst_text.as_deref() != Some(text.as_str()) {
@@ -1192,7 +1582,7 @@ fn extract_codex_vault_session(
                 }
             }
             "event_msg" if payload_type == "user_message" => {
-                if let Some(raw) = payload.get("message").and_then(Value::as_str)
+                if let Some(raw) = payload.message.get()
                     && let Some(clean) = clean_human_text(raw)
                     && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
                 {
@@ -1211,7 +1601,7 @@ fn extract_codex_vault_session(
                 }
             }
             "event_msg" if payload_type == "agent_message" => {
-                if let Some(raw) = payload.get("message").and_then(Value::as_str)
+                if let Some(raw) = payload.message.get()
                     && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
                 {
                     if last_asst_text.as_deref() != Some(text.as_str()) {
@@ -1269,36 +1659,25 @@ fn extract_antigravity_vault_session(
     let mut total_tool_calls = 0u32;
     let mut redactions = 0u64;
 
-    read_transcript_lines(&file.path, false, |line| {
-        let is_user = line.contains("\"USER_INPUT\"");
-        let is_planner = line.contains("\"PLANNER_RESPONSE\"");
-        if !is_user && !is_planner {
+    read_transcript_lines_checked(&file.path, false, |line| {
+        // Only a prefilter: the parsed type below decides.
+        if !line.contains("\"USER_INPUT\"") && !line.contains("\"PLANNER_RESPONSE\"") {
             return;
         }
-        // Skip PLANNER_RESPONSE lines that only contain tool calls/thinking and no visible content
-        // unless we still want to count tool calls cheaply
-        if is_planner && !line.contains("\"content\"") {
-            total_tool_calls += line.matches("\"tool_calls\"").count() as u32;
-            return;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+        let Ok(row) = serde_json::from_str::<AntigravityRow<'_>>(line) else {
             return;
         };
-        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        let ts = v
-            .get("created_at")
-            .and_then(Value::as_str)
+        let kind = row.kind.get().unwrap_or("");
+        let ts = row
+            .created_at
+            .get()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(fallback_ts);
 
         if kind == "USER_INPUT" {
-            let injected = v
-                .get("source")
-                .and_then(Value::as_str)
-                .is_some_and(|src| src != "USER_EXPLICIT");
+            let injected = row.source.get().is_some_and(|src| src != "USER_EXPLICIT");
             if !injected
-                && let Some(content) = v.get("content")
-                && let Some(clean) = extract_codex_user_text(content)
+                && let Some(clean) = row.content.user_text(is_user_text_block)
                 && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
             {
                 pending_tools.clear();
@@ -1317,27 +1696,22 @@ fn extract_antigravity_vault_session(
                 });
             }
         } else if kind == "PLANNER_RESPONSE" {
-            let model = v
-                .get("model")
-                .and_then(Value::as_str)
+            let model = row
+                .model
+                .get()
                 .filter(|m| !m.is_empty())
                 .map(clean_model_name);
             if let Some(ref m) = model {
                 models_set.insert(m.clone());
             }
-            if let Some(tcs) = v.get("tool_calls").and_then(Value::as_array) {
-                total_tool_calls += tcs.len() as u32;
-                for tc in tcs {
-                    let name = tc
-                        .get("name")
-                        .or_else(|| tc.pointer("/function/name"))
-                        .and_then(Value::as_str);
-                    if let Some(n) = name {
-                        push_unique_tool(&mut pending_tools, n);
-                    }
+            total_tool_calls += row.tool_calls.0.len() as u32;
+            for call in row.tool_calls.0.iter().filter_map(|c| c.0.as_ref()) {
+                let nested = || call.function.0.as_ref().and_then(|f| f.name.get());
+                if let Some(name) = call.name.get().or_else(nested) {
+                    push_unique_tool(&mut pending_tools, name);
                 }
             }
-            if let Some(raw) = v.get("content").and_then(Value::as_str)
+            if let LazyContent::Text(raw) = &row.content
                 && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
             {
                 let attached_tools = std::mem::take(&mut pending_tools);
@@ -1378,15 +1752,6 @@ fn extract_antigravity_vault_session(
         redactions,
         &file.path,
     ))
-}
-
-fn fast_extract_ascii_str<'a>(line: &'a str, key_quoted: &str) -> Option<&'a str> {
-    let idx = line.find(key_quoted)?;
-    let rest = line[idx + key_quoted.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1496,8 +1861,8 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
         .min(8)
         .min(parsed_files.max(1));
     let next_idx = AtomicUsize::new(0);
-    let parsed_results: Mutex<Vec<(String, PersistedFileStamp, Option<ExtractedSession>)>> =
-        Mutex::new(Vec::with_capacity(parsed_files));
+    type ParsedFile = (String, PersistedFileStamp, io::Result<Option<ExtractedSession>>);
+    let parsed_results: Mutex<Vec<ParsedFile>> = Mutex::new(Vec::with_capacity(parsed_files));
 
     if !to_parse.is_empty() {
         std::thread::scope(|s| {
@@ -1512,7 +1877,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                         let file = &to_parse[i];
                         let path_key = file.path.to_string_lossy().into_owned();
                         let stamp = PersistedFileStamp::from_stamp(file.stamp);
-                        let extracted = extract_discovered_file(file, redact_secrets).ok().flatten();
+                        let extracted = extract_discovered_file(file, redact_secrets);
                         local_out.push((path_key, stamp, extracted));
                     }
                     if !local_out.is_empty() {
@@ -1530,8 +1895,19 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     let mut redactions_applied = 0u64;
     let mut dirty_months: BTreeMap<String, Vec<ExtractedSession>> = BTreeMap::new();
 
-    for (path_key, stamp, maybe_session) in extracted_items {
-        manifest.source_stamps.insert(path_key, stamp);
+    for (path_key, stamp, extracted) in extracted_items {
+        let maybe_session = match extracted {
+            Ok(session) => {
+                manifest.source_stamps.insert(path_key, stamp);
+                session
+            }
+            // Leave unreadable files unstamped so the next pass retries them.
+            Err(e) => {
+                tracing::warn!("vault could not read a transcript; will retry on the next sync: {e}");
+                manifest.source_stamps.remove(&path_key);
+                None
+            }
+        };
         if let Some(ex) = maybe_session {
             redactions_applied += ex.redactions;
             dirty_months
@@ -1546,11 +1922,13 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     let mut months_written = 0usize;
 
     for (month, incoming) in dirty_months {
-        let mut shard_map: BTreeMap<String, VaultSessionRecord> = read_month_shard(vault_dir, &month)?
+        let (existing, quarantined) = read_month_shard_for_merge(vault_dir, &month)?;
+        let mut shard_map: BTreeMap<String, VaultSessionRecord> = existing
             .into_iter()
             .map(|r| (r.session_key.clone(), r))
             .collect();
-        let mut shard_changed = false;
+        // The quarantined shard is gone from its usual path, so it must be written back.
+        let mut shard_changed = quarantined.is_some();
 
         for ex in incoming {
             let key = ex.record.session_key.clone();
@@ -1618,11 +1996,38 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                 );
                 shard_map.insert(key, ex.record);
                 shard_changed = true;
+            } else if let Some(existing) = shard_map.get(&key) {
+                // A rebuilt manifest does not know where its sessions came from; relink the source.
+                let meta = manifest
+                    .sessions
+                    .entry(key)
+                    .or_insert_with(|| meta_from_record(existing));
+                if meta.source_paths.is_empty() {
+                    meta.source_paths.push(ex.source_path);
+                    meta.raw_bytes = meta.raw_bytes.max(ex.raw_bytes);
+                }
+            }
+        }
+
+        if quarantined.is_some() {
+            // Records lost to corruption can be archived again wherever their transcript still exists.
+            for meta in manifest.sessions.values() {
+                if meta.month == month && !shard_map.contains_key(&meta.session_key) {
+                    for path in &meta.source_paths {
+                        manifest.source_stamps.remove(path);
+                    }
+                }
             }
         }
 
         if shard_changed {
-            write_month_shard(vault_dir, &month, &shard_map)?;
+            if let Err(e) = write_month_shard(vault_dir, &month, &shard_map) {
+                // Put the damaged original back so the next pass can still salvage it.
+                if let Some(original) = &quarantined {
+                    let _ = fs::rename(original, month_shard_path(vault_dir, &month));
+                }
+                return Err(e);
+            }
             months_written += 1;
         }
     }
@@ -1837,26 +2242,45 @@ pub fn get_vault_session_at(
     };
     let quoted_key = serde_json::to_string(session_key).unwrap_or_default();
     let mut found: Option<VaultSessionRecord> = None;
-    for_each_shard_line(vault_dir, &meta.month, |line| {
+    let read = for_each_shard_line(vault_dir, &meta.month, |line| {
         if found.is_none() && line.contains(&quoted_key) {
             found = serde_json::from_str::<VaultSessionRecord>(line)
                 .ok()
                 .filter(|r| r.session_key == session_key);
         }
-    })?;
+    });
+    // Damage elsewhere in the shard does not matter once the requested session was read.
+    if found.is_none() {
+        read?;
+    }
     Ok(found)
 }
 
-fn make_snippet(text: &str, query_lower: &str) -> String {
-    let lower = text.to_lowercase();
-    let Some(byte_pos) = lower.find(query_lower) else {
+/// Lowercases one char at a time. `ς` folds to `σ` because `str::to_lowercase` picks between them by
+/// context, which would make a query and its match disagree.
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().map(|l| if l == 'ς' { 'σ' } else { l })
+}
+
+fn make_snippet(text: &str, query: &str) -> String {
+    let query: String = query.chars().flat_map(fold_case).collect();
+    let chars: Vec<char> = text.chars().collect();
+    // Lowercasing can lengthen a char ('İ' becomes two), so remember where each one starts in `lower`.
+    let mut lower = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(chars.len());
+    for &c in &chars {
+        starts.push(lower.len());
+        lower.extend(fold_case(c));
+    }
+    let Some(byte_pos) = lower.find(&query).filter(|_| !query.is_empty()) else {
         return preview_text(text);
     };
-    // Map byte position in `lower` roughly to char index (safe for Hangul + ASCII)
-    let prefix_chars = lower[..byte_pos].chars().count();
-    let chars: Vec<char> = text.chars().collect();
-    let start = prefix_chars.saturating_sub(42);
-    let end = (prefix_chars + query_lower.chars().count() + 88).min(chars.len());
+    // Index of the source char whose lowercase form covers a byte of `lower`.
+    let char_at = |byte: usize| starts.partition_point(|&s| s <= byte).saturating_sub(1);
+    let match_start = char_at(byte_pos);
+    let match_end = char_at(byte_pos + query.len() - 1) + 1;
+    let end = (match_end + 88).min(chars.len());
+    let start = match_start.saturating_sub(42).min(end);
     let mut s: String = chars[start..end].iter().collect();
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if start > 0 {
@@ -1886,10 +2310,10 @@ fn search_month_shard(
     provider: Option<&str>,
     limit: usize,
     matches: &impl Fn(&str) -> bool,
-) -> io::Result<MonthMatches> {
+) -> MonthMatches {
     let mut total = 0usize;
     let mut newest: VecDeque<(VaultSessionRecord, VaultTurn)> = VecDeque::new();
-    for_each_shard_line(vault_dir, month, |line| {
+    let read = for_each_shard_line(vault_dir, month, |line| {
         let Ok(mut rec) = serde_json::from_str::<VaultSessionRecord>(line) else {
             return;
         };
@@ -1923,8 +2347,11 @@ fn search_month_shard(
             }
             newest.push_back((rec, turn));
         }
-    })?;
-    Ok((total, newest))
+    });
+    if let Err(e) = read {
+        tracing::warn!(month, "vault search only covers the readable part of a damaged shard: {e}");
+    }
+    (total, newest)
 }
 
 pub fn search_vault_at(
@@ -1991,14 +2418,12 @@ pub fn search_vault_at(
                     let Some(month) = months.get(i) else {
                         break;
                     };
-                    if let Ok(found) =
-                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches)
-                    {
-                        month_results
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((i, found));
-                    }
+                    let found =
+                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches);
+                    month_results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((i, found));
                 }
             });
         }
@@ -2072,9 +2497,10 @@ pub fn export_vault_to_dir(
     let mut turns_exported = 0usize;
 
     for month in months {
-        let Ok(records) = read_month_shard(vault_dir, &month) else {
-            continue;
-        };
+        let (records, damage) = salvage_month_shard(vault_dir, &month);
+        if let Some(e) = damage {
+            tracing::warn!(month, "vault export only includes the readable part of a damaged shard: {e}");
+        }
         for rec in records {
             match format {
                 VaultExportFormat::ArchiveJsonl => {
