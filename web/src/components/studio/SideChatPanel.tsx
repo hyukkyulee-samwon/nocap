@@ -2,7 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownLeft, ArrowUp, Columns2, Copy, GitFork, Link2, MessageSquareDashed, RotateCcw, Square, Wrench, X } from 'lucide-react';
 import type { ChatItem, ProviderKind, SideExchange } from '../../types';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
-import { sideCommandFor } from './ComposerExtras';
+import { isComposerSendKey, SendKeyToggle, sideCommandFor, useComposerGuard, useComposerSendKey } from './ComposerExtras';
 import type { StudioSnapshot } from './useHarnessStream';
 
 export interface SideChatSession { threadId?: string; exchanges: SideExchange[]; asking?: string; notice?: string; }
@@ -52,7 +52,7 @@ interface Props {
 }
 export default function SideChatPanel({ ko, privacy, mainTitle, provider, session, snapshot, error, busy, ready, onSend, onStop, onError, onInsert, onPromote, onClear, onClose }: Props) {
   const [draft, setDraft] = useState(''), [showEarlier, setShowEarlier] = useState(false);
-  const viewport = useRef<HTMLDivElement>(null), field = useRef<HTMLTextAreaElement>(null), follow = useRef(true), composing = useRef(false);
+  const viewport = useRef<HTMLDivElement>(null), field = useRef<HTMLTextAreaElement>(null), follow = useRef(true), guard = useComposerGuard(), [sendKey] = useComposerSendKey();
   const { threadId, exchanges, asking, notice } = session;
   useLayoutEffect(() => { if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; }, [snapshot, exchanges, asking, showEarlier]);
   useLayoutEffect(() => { field.current?.focus(); }, []);
@@ -66,7 +66,7 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
     for (let i = rows.length - 1; i >= 0; i--) { const r = rows[i]; if (r.kind === 'message' && r.item.role === 'assistant') return r.item.text; }
     return exchanges[exchanges.length - 1]?.response ?? '';
   }, [privacy, rows, exchanges]);
-  async function send() { if (!canSend || composing.current) return; try { await onSend(draft.trim()); setDraft(v => (v === draft ? '' : v)); } catch (e) { onError(e); } }
+  async function send() { if (!canSend) return; try { await onSend(draft.trim()); setDraft(v => (v === draft ? '' : v)); } catch (e) { onError(e); } }
   const copyAnswer = async () => { try { await navigator.clipboard.writeText(answer); } catch (e) { onError(e); } };
   const actions: [string, boolean, () => void, React.ReactNode][] = [
     ...(active && onStop ? [[ko ? '중단' : 'Stop', status === 'stopping', onStop, <Square key="s" size={10} fill="currentColor"/>] as [string, boolean, () => void, React.ReactNode]] : []),
@@ -75,7 +75,7 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
     [claude ? (ko ? '분기' : 'Fork') : (ko ? '2분할로 승격' : 'Promote to Pane B'), busy || (!threadId && !exchanges.length), onPromote, claude ? <GitFork key="p" size={12}/> : <Columns2 key="p" size={12}/>],
     [ko ? '초기화' : 'Clear', waiting || !!asking, () => { setDraft(''); setShowEarlier(false); onClear(); }, <RotateCcw key="r" size={12}/>],
   ];
-  return <aside aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !composing.current && !e.nativeEvent.isComposing) { e.stopPropagation(); onClose(); } }}>
+  return <aside aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !guard.blocked()) { e.stopPropagation(); onClose(); } }}>
     <header className="space-y-2 border-b border-dashed border-[var(--border)] px-4 py-3">
       <div className="flex items-center gap-2"><MessageSquareDashed size={16} className="text-[var(--chat-accent)]"/><h2 className="flex-1 text-sm font-semibold">{title}</h2><button type="button" className={tool} onClick={onClose} aria-label={ko ? '닫기' : 'Close'}><X size={15}/></button></div>
       <p className={muted}>{ko ? hintKo : hintEn}</p>
@@ -96,11 +96,12 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
     </div>
     <div className="flex flex-wrap items-center gap-x-0.5 gap-y-1 border-t border-dashed border-[var(--border)] px-2 py-1.5">
       {actions.map(([lbl, dis, fn, icon]) => <button key={lbl} type="button" className={tool} disabled={dis} onClick={fn}>{icon}{lbl}</button>)}
-      <button type="button" className={tool + ' ml-auto'} onClick={onClose}>{ko ? 'Esc 닫기' : 'Esc to close'}</button>
+      {!privacy && <SendKeyToggle ko={ko} compact className="ml-auto"/>}
+      <button type="button" className={tool + (privacy ? ' ml-auto' : '')} onClick={onClose}>{ko ? 'Esc 닫기' : 'Esc to close'}</button>
     </div>
-    {!privacy && <form className="te-well mx-3 mb-3 mt-1 flex items-end gap-2 rounded-[8px] p-2 focus-within:border-[var(--ink-muted)]" onSubmit={e => { e.preventDefault(); void send(); }}>
-      <textarea ref={field} rows={2} value={draft} onChange={e => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }}
-        onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !composing.current && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}
+    {!privacy && <form className="te-well mx-3 mb-3 mt-1 flex items-end gap-2 rounded-[8px] p-2 focus-within:border-[var(--ink-muted)]" {...guard.formEvents} onSubmit={e => guard.submit(e, () => void send())}>
+      <textarea ref={field} rows={2} value={draft} onChange={e => setDraft(e.target.value)}
+        onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}
         aria-label={title} placeholder={ko ? phKo : phEn} className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none"/>
       <button type="submit" disabled={!canSend} aria-label={ko ? '전송' : 'Send'} className="te-key-primary cursor-pointer rounded-[6px] p-2 disabled:opacity-35"><ArrowUp size={14}/></button>
     </form>}

@@ -14,6 +14,7 @@ import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 import { primaryStyle, tr, useLatest } from './modalShared';
 import { HardwareLed, HorizontalVuBar, SegmentedControl, ToneChip } from './InstrumentPrimitives';
+import { isComposerSendKey, SendKeyToggle, sendKeyLabel, useComposerGuard, useComposerSendKey } from './studio/composerInput';
 
 type StudioMode = 'chat' | 'compare' | 'image';
 type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl' | 'gemini';
@@ -614,6 +615,10 @@ const PromptComposer = memo(function PromptComposer({
 }) {
   const t = tr(ko);
   const [prompt, setPrompt] = useState('');
+  const guard = useComposerGuard();
+  const [sendKey] = useComposerSendKey();
+  const keyName = sendKeyLabel(sendKey);
+  const newlineKey = sendKey === 'enter' ? 'Shift+Enter' : 'Enter';
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wasRunningRef = useRef(false);
   useEffect(() => {
@@ -635,15 +640,16 @@ const PromptComposer = memo(function PromptComposer({
         ? t('이미지 생성을 위해 OpenAI API 키를 먼저 등록해 주세요...', 'Register an OpenAI API key to generate images...')
         : t('생성할 이미지를 설명하세요 (OpenAI gpt-image-1 · 무료 크레딧 자동 차감)...', 'Describe an image to generate with OpenAI gpt-image-1...')
       : mode === 'compare'
-        ? t('OpenAI · Claude · Gemini에 동시에 보낼 프롬프트를 입력하세요 (Enter 전송)...', 'Prompt to run side-by-side across OpenAI, Claude, and Gemini...')
-        : t('프롬프트를 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)...', 'Enter prompt (Enter to send, Shift+Enter for newline)...');
+        ? t(`OpenAI · Claude · Gemini에 동시에 보낼 프롬프트를 입력하세요 (${keyName} 전송)...`, `Prompt to run side-by-side across OpenAI, Claude, and Gemini (${keyName} to send)...`)
+        : t(`프롬프트를 입력하세요 (${keyName} 전송 · ${newlineKey} 줄바꿈)...`, `Enter prompt (${keyName} to send, ${newlineKey} for newline)...`);
 
   return (
-    <form onSubmit={(e) => { e.preventDefault(); void submit(); }} className="te-well flex items-end gap-2 rounded-[9px] p-2.5 transition-colors focus-within:border-[var(--border-strong)]">
+    <form {...guard.formEvents} onSubmit={(e) => guard.submit(e, () => void submit())} className="te-well flex items-end gap-2 rounded-[9px] p-2.5 transition-colors focus-within:border-[var(--border-strong)]">
       <textarea ref={textareaRef} rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
+        onKeyDown={(e) => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); void submit(); } }}
         readOnly={running} disabled={disabled} placeholder={placeholder}
         className="min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none disabled:opacity-50" style={INK} />
+      <SendKeyToggle ko={ko} compact className="mb-1" />
       {running ? (
         <button type="button" onClick={onAbort} className="te-key inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold" style={WARN_KEY}>
           <Square className="h-3 w-3 fill-current" />{t('중단', 'Stop')}
