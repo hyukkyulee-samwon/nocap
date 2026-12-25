@@ -290,8 +290,13 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val quotasList = rememberLazyListState()
     val botsList = rememberLazyListState()
     val botsController = rememberBotsController(studio, state, session)
+    var handledHomeTabVersion by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(studio.requestedHomeTabVersion) {
-        if (studio.requestedHomeTabVersion > 0) {
+        val version = studio.requestedHomeTabVersion
+        if (version == 0) {
+            if (handledHomeTabVersion != 0) handledHomeTabVersion = 0
+        } else if (version != handledHomeTabVersion) {
+            handledHomeTabVersion = version
             home.tab = studio.requestedHomeTab
         }
     }
@@ -1177,7 +1182,12 @@ private fun HomeScreen(
                     onChangeRange = studio::changeQuotasRange,
                     onTogglePrivacy = studio::toggleQuotasPrivacy,
                     onToggleMacNotifications = studio::toggleMacNotifications,
-                    onUpdateMobileAlertPrefs = studio::updateMobileAlertPrefs,
+                    onUpdateMobileAlertPrefs = { done, reset, keepAlive -> studio.updateMobileAlertPrefs(done, reset, keepAlive) },
+                    onUpdateBankedResetReminder = { enabled, minutes -> studio.updateBankedResetReminder(enabled, minutes) },
+                    onResetBankedReminderMinutes = studio::resetBankedReminderMinutesToDefault,
+                    onSendTestBankedResetReminder = studio::sendTestBankedResetReminder,
+                    onToggleBankedReminderMinute = studio::toggleBankedReminderMinute,
+                    onAddBankedReminderMinute = studio::addBankedReminderMinute,
                     onRequestNotificationPermission = studio::requestNotificationPermission,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -2183,16 +2193,22 @@ private fun relativeTime(timestamp: String?, now: Long = System.currentTimeMilli
         DateUtils.FORMAT_ABBREV_RELATIVE).toString()
 }
 
+/** [endpoint] without its host, which can carry the Mac's name, a tailnet or an IP address. */
+private fun maskedEndpoint(endpoint: String): String =
+    endpoint.substringBefore("://") + "://•••" + if (".ts.net" in endpoint) ".ts.net" else ""
+
 @Composable
 private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: () -> Unit, studio: NocapViewModel, onUnpair: () -> Unit) {
     val status = state.connection.status
     val korean = LocalConfiguration.current.locales[0].language == "ko"
     val paired by studio.deviceState.collectAsStateWithLifecycle()
     val quotasUi by studio.quotasUi.collectAsStateWithLifecycle()
+    var showReminderIntervals by rememberSaveable { mutableStateOf(false) }
     val configured = (paired?.allEndpoints().orEmpty() + state.advertisedEndpoints.mapNotNull(PairingUriParser::validEndpointOrNull)).distinct()
     val endpoint = PairingUriParser.validEndpointOrNull(state.endpoint) ?: configured.firstOrNull()
     val allEndpoints = (listOfNotNull(endpoint) + configured).distinct()
     val fallbacks = configured.filterNot { it == endpoint }
+    val shownAddress = { address: String -> if (quotasUi.privacy) maskedEndpoint(address) else address }
     val hasTailscaleCandidate = allEndpoints.any(PairingUriParser::isTailscaleEndpoint)
     val effectiveAllowWrite = session.effectiveAllowWrite(state)
     val effectiveAllowApprovals = session.effectiveAllowApprovals(state)
@@ -2203,7 +2219,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ConnectionPill(state.connection)
             endpoint?.let {
-                Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                Text(shownAddress(it), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (hasTailscaleCandidate && status in setOf("reconnecting", "error", "repair_required")) {
@@ -2212,7 +2228,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
             }
             if (fallbacks.isNotEmpty()) {
                 Text(if (korean) "대체 주소" else "Fallback endpoints", style = MaterialTheme.typography.labelMedium)
-                Text(fallbacks.joinToString("\n"), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                Text(fallbacks.map(shownAddress).distinct().joinToString("\n"), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(stringResource(when {
@@ -2224,7 +2240,14 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
             when (status) {
                 "auth_revoked" -> Text(stringResource(R.string.revoked_detail))
                 "update_required" -> Text(stringResource(R.string.update_required_detail))
-                "error" -> state.connection.message?.let { Text(errorText(it), color = MaterialTheme.colorScheme.error) }
+                "error" -> state.connection.message?.let {
+                    // Text that is not a known code is shown verbatim, so it could name a host or an account.
+                    val verbatim = ErrorRules.resId(it) == null && ErrorRules.unknownCode(it) == null
+                    Text(
+                        if (quotasUi.privacy && verbatim) stringResource(R.string.connection_error) else errorText(it),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
             if (needsRepair) Text(stringResource(R.string.repair_banner_title), color = amber(), style = MaterialTheme.typography.bodyMedium)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -2258,6 +2281,77 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
                 Switch(quotasUi.backgroundKeepAlive, onCheckedChange = null)
             }
             BatteryOptimizationButton(backgroundKeepAlive = quotasUi.backgroundKeepAlive)
+            val reminderSummary = formatReminderLeadSummary(quotasUi.bankedResetReminderMinutes, korean)
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(quotasUi.notifyBankedResetReminder, role = Role.Switch) { enabled ->
+                        studio.updateBankedResetReminder(enabled)
+                    }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (korean) "리셋권 Mac 오픈 리마인드 ($reminderSummary)"
+                        else "Banked reset Mac-open reminders ($reminderSummary)",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (quotasUi.notifyBankedResetReminder) {
+                            val next = quotasUi.nextBankedResetReminderAtMs?.takeIf { it > System.currentTimeMillis() }?.let { nextAt ->
+                                if (korean) " · 다음 ${humanTimeMillis(nextAt)}" else " · Next ${humanTimeMillis(nextAt)}"
+                            }.orEmpty()
+                            (if (korean) "켜짐 · 앱을 닫거나 연결이 끊겨도 리셋권 사용 전 Mac 오픈 알람"
+                            else "On · Reminds you to open your Mac before a banked reset, even when closed or disconnected") + next
+                        } else {
+                            if (korean) "꺼짐 · 리셋권 자동 사용 전 휴대폰 리마인드 알람 끔"
+                            else "Off · No phone reminders before a banked reset auto-redeems"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(quotasUi.notifyBankedResetReminder, onCheckedChange = null)
+            }
+            AnimatedVisibility(visible = quotasUi.notifyBankedResetReminder) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!quotasUi.notificationPermissionGranted) {
+                        AssistChip(
+                            onClick = studio::requestNotificationPermission,
+                            label = { Text(if (korean) "휴대폰 알림 권한 허용하기" else "Allow notifications") },
+                        )
+                    }
+                    AssistChip(
+                        onClick = { showReminderIntervals = !showReminderIntervals },
+                        label = { Text(if (korean) "알람 간격 설정" else "Customize intervals") },
+                        trailingIcon = {
+                            Icon(
+                                if (showReminderIntervals) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (showReminderIntervals) {
+                                    if (korean) "접기" else "Collapse"
+                                } else {
+                                    if (korean) "펼치기" else "Expand"
+                                },
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                    )
+                    AnimatedVisibility(visible = showReminderIntervals) {
+                        BankedResetReminderConfigurator(
+                            ui = quotasUi,
+                            onUpdate = { enabled, minutes -> studio.updateBankedResetReminder(enabled, minutes) },
+                            onResetMinutes = studio::resetBankedReminderMinutesToDefault,
+                            onSendTestBankedResetReminder = studio::sendTestBankedResetReminder,
+                            onToggleMinute = studio::toggleBankedReminderMinute,
+                            onAddMinute = studio::addBankedReminderMinute,
+                        )
+                    }
+                    // The expanded configurator already ends with this prompt.
+                    if (!showReminderIntervals) ExactAlarmAssist()
+                }
+            }
             when (status) {
                 "auth_revoked" -> Button(enabled = !session.busy, modifier = Modifier.fillMaxWidth(), onClick = {
                     onClose()

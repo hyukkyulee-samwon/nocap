@@ -13,6 +13,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.nocap.mobile.BankedResetReminderRules
 import com.nocap.mobile.MainActivity
 import com.nocap.mobile.NocapConnectionService
 import com.nocap.mobile.R
@@ -34,6 +35,8 @@ data class MobileAlertSettings(
     val notifySessionDone: Boolean = true,
     val notifyQuotaReset: Boolean = true,
     val backgroundKeepAlive: Boolean = false,
+    val notifyBankedResetReminder: Boolean = true,
+    val bankedResetReminderMinutes: List<Int> = BankedResetReminderRules.DEFAULT_LEAD_MINUTES,
 )
 
 object MobileAlertRules {
@@ -100,6 +103,7 @@ class MobileAlertNotifier(context: Context) {
         const val ACTION_OPEN_ALERT = "com.nocap.mobile.OPEN_ALERT"
         const val ACTION_STOP_SERVICE = "com.nocap.mobile.STOP_CONNECTION_SERVICE"
         const val EXTRA_TARGET_TAB = "target_tab"
+        const val CHANNEL_RESET_REMINDERS = "nocap_reset_reminders"
 
         private const val BACKGROUND = "nocap_bg_link"
         private const val SESSION_DONE = "nocap_session_done"
@@ -130,12 +134,18 @@ class MobileAlertNotifier(context: Context) {
             notifySessionDone = prefs.getBoolean("notifySessionDone", true),
             notifyQuotaReset = prefs.getBoolean("notifyQuotaReset", true),
             backgroundKeepAlive = prefs.getBoolean(KEEP_ALIVE, false),
+            notifyBankedResetReminder = prefs.getBoolean("notifyBankedResetReminder", true),
+            bankedResetReminderMinutes = BankedResetReminderRules.parseLeadMinutesCsv(
+                prefs.getString("bankedResetReminderMinutes", null),
+            ),
         )
         set(value) {
             prefs.edit()
                 .putBoolean("notifySessionDone", value.notifySessionDone)
                 .putBoolean("notifyQuotaReset", value.notifyQuotaReset)
                 .putBoolean(KEEP_ALIVE, value.backgroundKeepAlive)
+                .putBoolean("notifyBankedResetReminder", value.notifyBankedResetReminder)
+                .putString("bankedResetReminderMinutes", BankedResetReminderRules.encodeLeadMinutesCsv(value.bankedResetReminderMinutes))
                 .apply()
         }
 
@@ -155,6 +165,7 @@ class MobileAlertNotifier(context: Context) {
                 NotificationChannel(SESSION_DONE, "작업 완료 알림 / Task Completion", high),
                 NotificationChannel(APPROVALS, "도구 승인 요청 / Tool Approvals", high),
                 NotificationChannel(QUOTA_RESETS, "쿼터 리셋 알림 / Quota Resets", high),
+                NotificationChannel(CHANNEL_RESET_REMINDERS, "리셋권 Mac 오픈 리마인드 / Banked Reset Mac Reminders", high),
                 NotificationChannel(CONNECTION_ALERTS, "Mac 연결 알림 / Mac connection alerts", high),
             )
         )
