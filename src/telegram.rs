@@ -87,6 +87,20 @@ fn sanitize_err(e: reqwest::Error) -> String {
     e.without_url().to_string()
 }
 
+/// Replaces the bot token in `text`. Matching only the part after the colon also catches the `%3A`-encoded form.
+fn scrub_token(token: &str, text: &str) -> String {
+    let token = token.trim();
+    let needle = token.split_once(':').map(|(_, secret)| secret).filter(|s| s.len() >= 16).unwrap_or(token);
+    if needle.is_empty() { return text.to_owned(); }
+    text.replace(needle, "[REDACTED_BOT_TOKEN]")
+}
+
+/// Telegram's own reason for a failed call. Scrubbed before it is cut, so the cut cannot leave part of the token behind.
+fn api_error_detail(token: &str, reply: &Value) -> String {
+    let description = reply.get("description").and_then(Value::as_str).unwrap_or("no description");
+    scrub_token(token, description).into_chars().take(120).collect()
+}
+
 async fn post_json(client: &Client, token: &str, method: &str, body: &Value, secs: u64) -> Result<reqwest::Response, reqwest::Error> {
     client.post(api_url(token, method)).json(body).timeout(Duration::from_secs(secs)).send().await
 }
@@ -118,7 +132,7 @@ pub async fn verify_and_register_bot(client: &Client, token: &str) -> Result<Str
     }
     let val: Value = resp.json().await.map_err(|e| format!("Telegram 응답 파싱 실패: {}", sanitize_err(e)))?;
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("Telegram 봇 검증 실패: {}", val.get("description").and_then(Value::as_str).unwrap_or("Unauthorized")));
+        return Err(format!("Telegram 봇 검증 실패: {}", api_error_detail(clean, &val)));
     }
     let username = val.pointer("/result/username").and_then(Value::as_str)
         .ok_or_else(|| "봇 username을 가져오지 못했습니다".to_owned())?.to_owned();
@@ -187,8 +201,9 @@ pub async fn send_message(client: &Client, token: &str, chat_id: i64, html_text:
         .map_err(|e| format!("Telegram 전송 실패: {}", sanitize_err(e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let snippet: String = resp.text().await.unwrap_or_default().into_chars().take(120).collect();
-        return Err(format!("Telegram 전송 오류 (HTTP {status}): {snippet}"));
+        // A body that is not JSON came from a proxy or gateway and is not shown.
+        let reply: Value = resp.json().await.unwrap_or_default();
+        return Err(format!("Telegram 전송 오류 (HTTP {status}): {}", api_error_detail(token, &reply)));
     }
     Ok(())
 }
@@ -384,11 +399,18 @@ pub async fn get_updates(client: &Client, token: &str, offset: i64, timeout_secs
     if !resp.status().is_success() {
         return Err(format!("Telegram getUpdates HTTP {}", resp.status()));
     }
-    let mut val: Value = resp.json().await.map_err(sanitize_err)?;
-    Ok(match val.get_mut("result").map(Value::take) {
-        Some(Value::Array(updates)) => updates,
-        _ => Vec::new(),
-    })
+    parse_updates(token, resp.json().await.map_err(sanitize_err)?)
+}
+
+/// Telegram can report a failure with HTTP 200 and `ok: false`. That must not pass for an empty batch of updates.
+fn parse_updates(token: &str, mut reply: Value) -> Result<Vec<Value>, String> {
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("Telegram getUpdates 실패: {}", api_error_detail(token, &reply)));
+    }
+    match reply.get_mut("result").map(Value::take) {
+        Some(Value::Array(updates)) => Ok(updates),
+        _ => Err("Telegram getUpdates 응답 형식이 올바르지 않습니다".into()),
+    }
 }
 
 #[cfg(test)]
@@ -517,5 +539,49 @@ mod tests {
         assert!(!is_authorized_remote_command(&cfg, 888));
         cfg.allow_remote_commands = false;
         assert!(!is_authorized_remote_command(&cfg, 777));
+    }
+
+    const FIXTURE_TOKEN: &str = "123456:FIXTURE-not-a-real-bot-token";
+
+    #[test]
+    fn scrub_token_covers_plain_encoded_short_and_empty_tokens() {
+        let secret = FIXTURE_TOKEN.split_once(':').unwrap().1;
+        for text in [format!("GET /bot{FIXTURE_TOKEN}/getMe"), format!("GET /bot123456%3A{secret}/getMe")] {
+            let scrubbed = scrub_token(FIXTURE_TOKEN, &text);
+            assert!(!scrubbed.contains(secret) && scrubbed.contains("[REDACTED_BOT_TOKEN]") && scrubbed.ends_with("/getMe"), "{scrubbed}");
+        }
+        // A secret too short to be one is matched only together with its bot id.
+        assert_eq!(scrub_token("1:ab", "about bot1:ab"), "about bot[REDACTED_BOT_TOKEN]");
+        for token in ["", "  "] { assert_eq!(scrub_token(token, "Bad Request"), "Bad Request"); }
+    }
+
+    #[test]
+    fn api_error_detail_scrubs_before_cutting() {
+        let secret = FIXTURE_TOKEN.split_once(':').unwrap().1;
+        // The cut at 120 falls inside the secret.
+        let reply = json!({ "ok": false, "description": format!("{}{FIXTURE_TOKEN} tail", "x".repeat(105)) });
+        let detail = api_error_detail(FIXTURE_TOKEN, &reply);
+        assert_eq!(detail.chars().count(), 120);
+        assert!(!detail.contains(&secret[..4]), "{detail}");
+
+        let reply = json!({ "ok": false, "description": "Bad Request: chat not found" });
+        assert_eq!(api_error_detail(FIXTURE_TOKEN, &reply), "Bad Request: chat not found");
+        for reply in [Value::Null, json!({ "ok": false }), json!({ "description": 7 })] {
+            assert_eq!(api_error_detail(FIXTURE_TOKEN, &reply), "no description");
+        }
+    }
+
+    #[test]
+    fn parse_updates_accepts_only_a_successful_array() {
+        let updates = json!([{ "update_id": 1 }, { "update_id": 2 }]);
+        assert_eq!(parse_updates(FIXTURE_TOKEN, json!({ "ok": true, "result": updates })).unwrap().len(), 2);
+        assert!(parse_updates(FIXTURE_TOKEN, json!({ "ok": true, "result": [] })).unwrap().is_empty());
+
+        let failed = json!({ "ok": false, "description": format!("Conflict for {FIXTURE_TOKEN}"), "result": [] });
+        let err = parse_updates(FIXTURE_TOKEN, failed).unwrap_err();
+        assert!(err.contains("Conflict for ") && !err.contains(FIXTURE_TOKEN), "{err}");
+        for bad in [json!({ "result": [] }), json!({ "ok": "true", "result": [] }), json!({ "ok": true, "result": {} }), json!({ "ok": true }), json!([])] {
+            assert!(parse_updates(FIXTURE_TOKEN, bad.clone()).is_err(), "{bad}");
+        }
     }
 }
