@@ -118,6 +118,81 @@ pub fn is_aggregate_weekly_window(w: &QuotaWindow) -> bool {
     has_weekly_shape(w) && !has_5h_shape(w) && !is_scoped_secondary_window(w)
 }
 
+pub(crate) fn window_cadence_rank(w: &QuotaWindow) -> u8 {
+    match w.window_seconds {
+        Some(s) if s <= 21_600 => 0,
+        Some(s) if s >= 86_400 => 2,
+        Some(_) => 1,
+        None if has_5h_shape(w) => 0,
+        None if has_weekly_shape(w) => 2,
+        None => 3,
+    }
+}
+
+fn prefixed_group_idx(id: &str, prefix: &str, require_second_num: bool) -> Option<usize> {
+    let rest = id.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &id[prefix.len()..])?;
+    let (first, after) = rest.split_once('-')?;
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    if require_second_num && !after.split_once('-').is_some_and(|(b, _)| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    first.parse().ok()
+}
+
+fn strip_trailing_cadence(s: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "(5h)", "(7d)", "(5-hour)", "(7-day)", "(5 hour)", "(7 day)", "(session)", "(weekly)",
+        "five_hour", "seven_day", "5-hour", "7-day", "5_hour", "7_day", "5 hour", "7 day", "session", "weekly", "5h", "7d",
+    ];
+    let is_sep = |c: char| c.is_whitespace() || matches!(c, '-' | '_' | ':' | '/' | '·');
+    let mut cur = s.trim_matches(is_sep);
+    while let Some(&suf) = SUFFIXES.iter().find(|&&suf| {
+        cur.len() >= suf.len() && cur.as_bytes()[cur.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes()) && {
+            let p = &cur[..cur.len() - suf.len()];
+            p.is_empty() || suf.starts_with('(') || p.chars().next_back().is_some_and(|c| is_sep(c) || c == ')')
+        }
+    }) {
+        cur = cur[..cur.len() - suf.len()].trim_end_matches(is_sep);
+    }
+    cur
+}
+
+fn strip_leading_id_cadence(id: &str) -> &str {
+    ["five_hour_", "seven_day_", "five-hour-", "seven-day-", "session_", "weekly_", "session-", "weekly-"]
+        .into_iter().find_map(|p| (id.len() >= p.len() && id.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then(|| &id[p.len()..]))
+        .unwrap_or(id)
+}
+
+/// Orders quota windows for display so primary `Session (5h)` always precedes primary `Weekly (7d)`,
+/// while scoped/secondary families remain after primary windows in their first-seen family order
+/// with `5h`/session before `7d`/weekly within each family.
+pub fn sort_windows_for_display(windows: &mut [QuotaWindow]) {
+    if windows.len() <= 1 { return; }
+    let mut families: Vec<String> = Vec::new();
+    windows.sort_by_cached_key(|w| {
+        let cadence = window_cadence_rank(w);
+        if w.id.eq_ignore_ascii_case("claude-extra-usage") || contains_ignore_ascii_case(&w.label, "extra usage") {
+            return (2u8, 0usize, cadence);
+        }
+        let agy_gi = prefixed_group_idx(&w.id, "agy-", true);
+        let pool = ag_pool(w);
+        let secondary = is_scoped_secondary_window(w) || pool == Some("Claude")
+            || contains_ignore_ascii_case(&w.id, "codex-add-")
+            || contains_ignore_ascii_case(&w.id, "gpt-oss") || contains_ignore_ascii_case(&w.label, "gpt-oss")
+            || (agy_gi.is_some_and(|gi| gi > 0) && pool != Some("Gemini"));
+        if !secondary && (is_primary_5h_window(w) || is_aggregate_weekly_window(w)) {
+            return (0, 0, cadence);
+        }
+        let stripped = strip_trailing_cadence(&w.label);
+        let fam = if let Some(gi) = agy_gi { format!("agy:{gi}") }
+            else if let Some(i) = prefixed_group_idx(&w.id, "codex-add-", false) { format!("codex-add:{i}") }
+            else if !stripped.is_empty() { format!("lbl:{}", stripped.to_ascii_lowercase()) }
+            else { format!("id:{}", strip_trailing_cadence(strip_leading_id_cadence(&w.id)).to_ascii_lowercase()) };
+        let fi = families.iter().position(|f| f == &fam).unwrap_or_else(|| { families.push(fam); families.len() - 1 });
+        (1, fi, cadence)
+    });
+}
+
 pub fn claude_plan_is_explicit_ultra(plan: Option<&str>, billing_plan: Option<&str>) -> bool {
     [plan, billing_plan].into_iter().flatten().any(|s| s.to_ascii_lowercase().contains("ultra"))
 }
@@ -858,5 +933,68 @@ mod session_mode_tests {
         let dbg_tg = format!("{tg:?}");
         assert!(!dbg_tg.contains("AAH_super_secret"));
         assert!(dbg_tg.contains("bot_token: Some(<redacted>)") && dbg_tg.contains("nocap_bot"));
+    }
+
+    #[test]
+    fn sort_windows_for_display_places_5h_before_7d_within_primary_and_scoped_families() {
+        let win = |id: &str, label: &str, secs: Option<u64>| QuotaWindow {
+            id: id.into(), label: label.into(), remaining_percent: Some(80.0),
+            used_percent: Some(20.0), window_seconds: secs, resets_at: None, extra_note: None,
+        };
+
+        // Antigravity cached order: Weekly before Session in both Gemini and Claude (3P) groups
+        let mut agy = vec![
+            win("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", Some(604_800)),
+            win("agy-0-1-gemini-session", "Gemini Session (5h)", Some(18_000)),
+            win("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", Some(604_800)),
+            win("agy-1-1-3p-session", "Claude (3P) Session (5h)", Some(18_000)),
+        ];
+        sort_windows_for_display(&mut agy);
+        assert_eq!(
+            agy.iter().map(|w| (w.id.as_str(), w.label.as_str())).collect::<Vec<_>>(),
+            vec![
+                ("agy-0-1-gemini-session", "Gemini Session (5h)"),
+                ("agy-0-0-gemini-weekly", "Gemini Weekly (7d)"),
+                ("agy-1-1-3p-session", "Claude (3P) Session (5h)"),
+                ("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)"),
+            ],
+        );
+
+        // Codex order: scoped Spark Session must never lift above primary Weekly (7d)
+        let mut codex = vec![
+            win("codex-primary", "Session (5h)", Some(18_000)),
+            win("codex-secondary", "Weekly (7d)", Some(604_800)),
+            win("codex-add-0-p", "Codex Spark Session", Some(18_000)),
+            win("codex-add-0-s", "Codex Spark Weekly", Some(604_800)),
+        ];
+        sort_windows_for_display(&mut codex);
+        assert_eq!(
+            codex.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            vec!["Session (5h)", "Weekly (7d)", "Codex Spark Session", "Codex Spark Weekly"],
+        );
+
+        // Reversed Codex + multiple scoped families + Claude Extra Usage stay cleanly grouped
+        let mut mixed = vec![
+            win("claude-extra-usage", "Extra Usage ($12.00 left)", None),
+            win("seven_day_opus", "Opus Weekly", Some(604_800)),
+            win("seven_day", "Weekly (7d)", Some(604_800)),
+            win("sp-wk", "Codex Spark Weekly", Some(604_800)),
+            win("five_hour", "Session (5h)", Some(18_000)),
+            win("seven_day_sonnet", "Sonnet Weekly", Some(604_800)),
+            win("sp-5h", "Codex Spark Session", Some(18_000)),
+        ];
+        sort_windows_for_display(&mut mixed);
+        assert_eq!(
+            mixed.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            vec![
+                "Session (5h)",
+                "Weekly (7d)",
+                "Opus Weekly",
+                "Codex Spark Session",
+                "Codex Spark Weekly",
+                "Sonnet Weekly",
+                "Extra Usage ($12.00 left)",
+            ],
+        );
     }
 }

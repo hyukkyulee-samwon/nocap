@@ -402,6 +402,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     for (gi, g) in groups.iter().enumerate() {
         let gname = g.get("displayName").or_else(|| g.get("name")).and_then(Value::as_str).unwrap_or("");
         let Some(buckets) = g.get("buckets").and_then(Value::as_array) else { continue };
+        let group_start = windows.len();
         for (bi, b) in buckets.iter().enumerate() {
             if b.get("disabled").and_then(Value::as_bool) == Some(true) { continue; }
             let raw_id = b.get("bucketId").or_else(|| b.get("id")).or_else(|| b.get("displayName")).and_then(Value::as_str).unwrap_or("quota");
@@ -425,6 +426,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
                 extra_note: None,
             });
         }
+        windows[group_start..].sort_by_key(window_cadence_rank);
     }
     if windows.is_empty() { return Err("Antigravity 쿼터 버킷이 비어 있습니다".into()); }
     Ok(windows)
@@ -802,5 +804,37 @@ mod tests {
         let body = "YouTube Premium\nNext payment: Dec 12, 2026\nManage\nGoogle One\nGoogle AI Ultra (30 TB)\nNext payment: Dec 30, 2026\nManage";
         assert_eq!(parse_google_play_billing(None, None, &[], Some(body)), GooglePlayBillingParseOutcome::Matched(GooglePlayBillingMatch { next_renewal_date: "2026-12-30".into(), renewal_day: 30, auto_renew: true, plan_title: Some("Google AI Ultra (30 TB)".into()) }));
         assert!(!infer_auto_renew_from_block("자동 갱신 취소됨 · 2027년 1월 5일 만료") && !infer_auto_renew_from_block("Will not renew · Ends on Jan 5, 2027") && infer_auto_renew_from_block("다음 결제: 2027년 1월 5일 · 자동 갱신"));
+    }
+
+    #[test]
+    fn parse_summary_windows_orders_5h_before_7d_within_each_group_preserving_stable_ids() {
+        let payload = json!({
+            "groups": [
+                {
+                    "displayName": "Gemini",
+                    "buckets": [
+                        { "bucketId": "gemini-weekly", "remainingFraction": 0.77, "resetTime": "2026-12-27T09:00:00Z" },
+                        { "bucketId": "gemini-session", "remainingFraction": 1.0 }
+                    ]
+                },
+                {
+                    "displayName": "Claude (3P)",
+                    "buckets": [
+                        { "bucketId": "3p-weekly", "remainingFraction": 0.65, "resetTime": "2026-12-28T09:00:00Z" },
+                        { "bucketId": "3p-5h", "remainingFraction": 0.90, "resetTime": "2026-12-25T10:00:00Z" }
+                    ]
+                }
+            ]
+        });
+        let windows = parse_summary_windows(&payload).unwrap();
+        assert_eq!(
+            windows.iter().map(|w| (w.id.as_str(), w.label.as_str(), w.window_seconds)).collect::<Vec<_>>(),
+            vec![
+                ("agy-0-1-gemini-session", "Gemini Session (5h)", Some(18_000)),
+                ("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", Some(604_800)),
+                ("agy-1-1-3p-5h", "Claude (3P) Session (5h)", Some(18_000)),
+                ("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", Some(604_800)),
+            ],
+        );
     }
 }

@@ -124,6 +124,11 @@ const SKIP: &[&str] = &[
     ".git", "node_modules", "target", ".nocap-worktrees", "build", "dist", ".gradle", ".next", "__pycache__",
 ];
 
+/// More to leave out of a file search of the whole home folder: other apps' data and logins.
+const SKIP_IN_HOME: &[&str] = &["Library", ".codex", ".claude", ".gemini", ".ssh", ".aws", ".gnupg"];
+/// Folders in the home folder that macOS asks the user about before an app may read them. They are listed, not opened.
+const ASKS_IN_HOME: &[&str] = &["Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures"];
+
 #[derive(Clone, Default)]
 struct Manifest {
     name: Option<String>,
@@ -517,7 +522,12 @@ fn rank(path: &str, q: &str) -> Option<u8> {
 }
 
 pub fn workspace_files(cwd: &str, q: &str) -> io::Result<Vec<WorkspaceFileEntry>> {
+    files_under(cwd, q, dirs::home_dir().as_deref())
+}
+
+fn files_under(cwd: &str, q: &str, home: Option<&Path>) -> io::Result<Vec<WorkspaceFileEntry>> {
     let root = Path::new(cwd).canonicalize()?;
+    let is_home = home.and_then(|h| h.canonicalize().ok()).is_some_and(|h| h == root);
     let mut dirs = VecDeque::from([(PathBuf::new(), 1usize)]);
     let mut remaining = 4000usize;
     let query = q.trim().to_lowercase();
@@ -538,7 +548,8 @@ pub fn workspace_files(cwd: &str, q: &str) -> io::Result<Vec<WorkspaceFileEntry>
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if SKIP.contains(&name) {
+            let top_of_home = is_home && depth == 1;
+            if SKIP.contains(&name) || (top_of_home && SKIP_IN_HOME.contains(&name)) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else { continue };
@@ -550,7 +561,7 @@ pub fn workspace_files(cwd: &str, q: &str) -> io::Result<Vec<WorkspaceFileEntry>
             if let Some(score) = rank(&display, &query) {
                 matches.push((score, depth, WorkspaceFileEntry { path: display.into_owned(), is_dir: kind.is_dir() }));
             }
-            if kind.is_dir() && depth < 6 {
+            if kind.is_dir() && depth < 6 && !(top_of_home && ASKS_IN_HOME.contains(&name)) {
                 children.push(path);
             }
         }
@@ -914,6 +925,21 @@ mod tests {
         assert_eq!(workspace_files(cwd, "file-").unwrap().len(), 30);
         assert!(workspace_files(cwd, "absent").unwrap().is_empty());
         assert!(workspace_files(f.0.join("needle").to_str().unwrap(), "").is_err());
+    }
+
+    #[test]
+    fn file_search_of_the_home_folder_leaves_private_folders_out() {
+        let home = Fixture::new();
+        for d in SKIP_IN_HOME.iter().chain(ASKS_IN_HOME).chain(&["code"]) { home.write(&format!("{d}/needle"), ""); }
+        home.write("code/app/Library/needle", "");
+        let search = |cwd: &Path, q: &str| -> Vec<String> {
+            files_under(cwd.to_str().unwrap(), q, Some(&home.0)).unwrap().into_iter().map(|e| e.path).collect()
+        };
+        assert_eq!(search(&home.0, "needle"), ["code/needle", "code/app/Library/needle"]);
+        assert_eq!(search(&home.0, "documents"), ["Documents"], "still offered by name");
+        assert!(search(&home.0, "ssh").is_empty());
+        assert_eq!(search(&home.0.join("Documents"), "needle"), ["needle"], "a project in Documents is searched");
+        assert_eq!(search(&home.0.join("code/app"), "needle"), ["Library/needle"], "a repo may have a Library folder");
     }
 
     #[test]

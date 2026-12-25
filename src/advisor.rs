@@ -1161,6 +1161,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
             });
         }
 
+        sort_windows_for_display(&mut windows);
         public_accounts.push(PublicAccount {
             id: acc.id.clone(), provider: acc.provider, provider_name: acc.provider.display_name().to_owned(),
             source: acc.source, label: acc.label.clone(), email: acc.email.clone(),
@@ -1916,5 +1917,36 @@ mod tests {
         let d = dash_ko(vec![cal_pm, make_account("pm-new", Codex, "Pro Max", 98.0, 120, &[]), make_account("pro-200", Codex, "Pro", 80.0, 100, &[])], vec![]);
         let est = |id: &str| &d.accounts.iter().find(|a| a.id == id).unwrap().token_estimate;
         assert_eq!((est("pm-cal").estimation_source.as_str(), est("pm-new").estimation_source.as_str(), est("pro-200").estimation_source.as_str(), est("pm-new").weekly_capacity_tokens), ("calibrated", "peer_calibrated", "tier_baseline", est("pm-cal").weekly_capacity_tokens));
+    }
+
+    #[test]
+    fn dashboard_projection_normalizes_cached_window_order_across_antigravity_and_codex() {
+        let now = policy_now();
+        let mut agy = make_account_at(now, "ag-cached", Antigravity, "AI Ultra", 77.0, 43, &[]);
+        agy.windows = vec![
+            qw("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", 77.0, 604_800, Some(now + Duration::hours(43))),
+            qw("agy-0-1-gemini-session", "Gemini Session (5h)", 100.0, 18_000, None),
+            qw("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", 80.0, 604_800, Some(now + Duration::hours(90))),
+            qw("agy-1-1-3p-session", "Claude (3P) Session (5h)", 95.0, 18_000, Some(now + Duration::hours(3))),
+        ];
+        let mut codex = make_account_at(now, "cdx-spark", Codex, "Plus", 60.0, 80, &[]);
+        codex.windows = vec![
+            qw("codex-primary", "Session (5h)", 85.0, 18_000, Some(now + Duration::hours(2))),
+            qw("codex-secondary", "Weekly (7d)", 60.0, 604_800, Some(now + Duration::hours(80))),
+            qw("codex-add-0-p", "Codex Spark Session", 100.0, 18_000, None),
+            qw("codex-add-0-s", "Codex Spark Weekly", 90.0, 604_800, Some(now + Duration::hours(80))),
+        ];
+
+        let d = policy_dashboard(vec![agy, codex], "ko");
+        let agy_card = d.accounts.iter().find(|a| a.id == "ag-cached").unwrap();
+        assert_eq!(
+            agy_card.windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            vec!["Gemini Session (5h)", "Gemini Weekly (7d)", "Claude (3P) Session (5h)", "Claude (3P) Weekly (7d)"],
+        );
+        let cdx_card = d.accounts.iter().find(|a| a.id == "cdx-spark").unwrap();
+        assert_eq!(
+            cdx_card.windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            vec!["Session (5h)", "Weekly (7d)", "Codex Spark Session", "Codex Spark Weekly"],
+        );
     }
 }

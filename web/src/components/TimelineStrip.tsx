@@ -909,7 +909,7 @@ function availabilityTape(accounts: PublicAccount[], now: number, step: number) 
           if (reset && reset > now && reset < quota.cutoff && reset > at - step * 60_000 && reset <= at) resets.add(label);
         }
       }
-      return { available, resets: [...resets] };
+      return { available, resets: (['5H', '7D'] as const).filter(label => resets.has(label)) };
     };
     return {
       provider, short: providerMeta(provider).short, current: sample(0),

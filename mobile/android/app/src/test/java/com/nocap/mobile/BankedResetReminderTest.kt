@@ -222,7 +222,7 @@ class BankedResetReminderTest {
         assertTrue(planAlarms(targets, settings, expiry + minute).isEmpty())
     }
 
-    @Test fun overduePendingLeadSurvivesReplanningUntilFiredDeselectedOrPastTheDeadline() {
+    @Test fun overduePendingLeadSurvivesReplanningUntilFiredDeselectedOrExpired() {
         val target = target()
         val targets = listOf(target)
         val overdue = BankedResetReminderAlarm(target.targetKey, 30, trigger - 30 * minute)
@@ -237,14 +237,17 @@ class BankedResetReminderTest {
             assertEquals(listOf(15, 3), planAlarms(targets, settings, nowMs).map { it.leadMinutes })
         }
         assertEquals(listOf(overdue), planAlarms(targets, settings, late, maxAlarms = 1, pendingIds = pending))
-        assertEquals(listOf(overdue), planAlarms(targets, settings, trigger - 1, pendingIds = pending))
+        // The Mac can still redeem between the trigger and the expiry, so a late lead is worth showing.
+        for (nowMs in listOf(trigger - 1, trigger, expiry - 1)) {
+            assertEquals(listOf(overdue), planAlarms(targets, settings, nowMs, pendingIds = pending))
+        }
 
-        // Delivery, the deadline, deselecting the interval and turning reminders off all end it.
+        // Delivery, the expiry, deselecting the interval and turning reminders off all end it.
         assertEquals(
             listOf(15, 3),
             planAlarms(targets, settings, late, firedIds = pending, pendingIds = pending).map { it.leadMinutes },
         )
-        assertTrue(planAlarms(targets, settings, trigger, pendingIds = pending).isEmpty())
+        assertTrue(planAlarms(targets, settings, expiry, pendingIds = pending).isEmpty())
         val deselected = settings.copy(bankedResetReminderMinutes = listOf(60, 15, 3))
         assertEquals(
             listOf(15, 3), planAlarms(targets, deselected, late, pendingIds = pending).map { it.leadMinutes },
@@ -391,7 +394,36 @@ class BankedResetReminderTest {
         }
     }
 
-    @Test fun manualExpiryCopyMasksEmailsAndNonEmailLabelsWithoutHidingCredit() {
+    @Test fun subscriptionCutoffBeforeAutoRedeemAsksToRedeemManually() {
+        val cutoff = trigger - 45 * minute
+        val target = target().copy(expiresAtMs = cutoff)
+        for (korean in listOf(true, false)) {
+            val (title, body) = buildNotificationCopy(
+                target, 30, cutoff - 30 * minute, korean, zone = ZoneId.of("Asia/Seoul"),
+            )
+            assertTrue(title.contains(if (korean) "만료 30분 전" else "expires in 30m"))
+            assertTrue(body.contains("20:05"))
+            assertTrue(body.contains(if (korean) "Mac에서 직접 사용하세요" else "Redeem it on your Mac"))
+            // The Mac's trigger time and skip reason describe an auto-redeem that comes too late.
+            assertFalse(body.contains("20:50"))
+            assertFalse(body.contains(armed.nextSkipReason!!))
+            assertFalse(body.contains(if (korean) "잠자기 모드" else "keep it awake"))
+        }
+    }
+
+    @Test fun onlyAnArmedResetIsPromisedToRunByKeepingTheMacAwake() {
+        val manual = extractTargets(quotas(account), now).single()
+        for ((target, ko, en) in listOf(
+            Triple(manual, "확인하거나 사용하세요", "check or redeem it"),
+            Triple(target(), "잠자기 모드를 해제", "keep it awake"),
+            Triple(target().copy(triggerAtMs = null), "잠자기 모드를 해제", "keep it awake"),
+        )) {
+            assertTrue(buildNotificationCopy(target, 15, now, korean = true).second.contains(ko))
+            assertTrue(buildNotificationCopy(target, 15, now, korean = false).second.contains(en))
+        }
+    }
+
+    @Test fun privacyHidesTheAccountCreditLabelAndSkipReason() {
         val reset = extractTargets(quotas(account), now).single()
         for (korean in listOf(true, false)) {
             for (label in listOf(email, "Personal account")) {
@@ -402,7 +434,8 @@ class BankedResetReminderTest {
                 assertTrue(title.contains(if (korean) "만료 30분 전" else "expires in 30m"))
                 assertTrue(title.contains("Mac"))
                 assertTrue(body.contains("12:00"))
-                assertTrue(body.contains(credit.label))
+                assertTrue(body.contains(if (korean) "리셋권" else "Banked reset"))
+                assertFalse(body.contains(credit.label))
                 assertFalse(body.contains(label))
                 assertFalse(body.contains("@"))
                 assertFalse(body.contains(if (korean) "자동 사용" else "Auto-redeem"))
@@ -417,7 +450,7 @@ class BankedResetReminderTest {
         val (past, body) = buildNotificationCopy(target, 15, trigger + minute, korean = true, privacy = true)
         assertFalse(past.contains("15분"))
         assertTrue(past.contains("지금"))
-        assertFalse(body.contains(email))
-        assertTrue(body.contains(armed.nextSkipReason!!))
+        for (private in listOf(email, credit.label, armed.nextSkipReason!!)) assertFalse(body.contains(private))
+        assertTrue(body.contains("자동 사용"))
     }
 }
