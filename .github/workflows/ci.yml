@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    name: Zero-Injection, Rust 1.101+, Web & macOS Shell Gates
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Rust MSRV (1.101.0+)
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          python3 - <<'PY'
+          import re, subprocess, sys
+          out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          m = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", out)
+          if not m or tuple(map(int, m.groups())) < (1, 101, 0):
+              print(f"::error::Rust 1.101.0+ is required, got: {out}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build & test web studio (tsc -b + Vite + bun test)
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run build
+          bun run test
+
+      - name: Run Zero-Injection guard & Rust workspace test gates
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked
+          cargo test -p chat-protocol -p nocap-mobile-core --locked
+          cargo test --bins --locked
+          cargo test \
+            --test zero_injection_anti_harness_guard \
+            --test cli_switch_efficiency_invariants \
+            --test p0_p1_p2_invariants \
+            --test rust_1_101_eval \
+            --test rust_1_101_opus56_invariants \
+            --locked
+
+      - name: Run macOS packaging & Swift shell self-tests
+        run: |
+          set -euo pipefail
+          ./macos/build-app.sh --self-test
+          BIN="$(mktemp -t nocap-shell-tests)"
+          trap 'rm -f "$BIN"' EXIT
+          swiftc -target "$(uname -m)-apple-macos13.0" -D NOCAP_SHELL_TESTS \
+            -framework AppKit -framework SwiftUI -framework UserNotifications -framework WebKit \
+            -framework Speech -framework AVFoundation -framework Network \
+            macos/NocapApp.swift -o "$BIN"
+          "$BIN"

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   AlertTriangle, ChevronDown, ChevronRight, EyeOff, GitBranch, Loader2,
   Play, RefreshCw, RotateCcw, ShieldCheck, X,
@@ -22,6 +22,10 @@ const DEFAULT_RESUME_PROMPT =
   'Previous turn was interrupted. Inspect current workspace/git state first, keep valid edits, and continue from where we stopped.';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
+
+const blockRepeatActivation = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+  if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault();
+};
 
 function freshCommandUuid(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -427,6 +431,7 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
         <button
           type="button"
           disabled={locked}
+          onKeyDown={blockRepeatActivation}
           onClick={() => void handleDismiss()}
           className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-45"
         >
@@ -441,6 +446,7 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
         <button
           type="button"
           disabled={locked}
+          onKeyDown={blockRepeatActivation}
           onClick={() => void handleResume()}
           data-recovery-resume
           className="te-key-signal inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"

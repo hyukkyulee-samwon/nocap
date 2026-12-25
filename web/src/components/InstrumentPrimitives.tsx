@@ -283,10 +283,17 @@ export interface CommandItem {
   icon?: ReactNode; accent?: boolean; disabled?: boolean; onRun: () => void;
 }
 
+function filterCommandItems(items: CommandItem[], rawQuery: string): CommandItem[] {
+  const q = rawQuery.trim().toLowerCase();
+  return q
+    ? items.filter(it => it.label.toLowerCase().includes(q) || (it.detail?.toLowerCase().includes(q) ?? false) || it.group.toLowerCase().includes(q))
+    : items;
+}
+
 /** Instant-open Teenage Engineering Command Deck (⌘K on Quotas / API Studio). */
 export function CommandPalette({ open, lang, items, onClose }: { open: boolean; lang: Lang; items: CommandItem[]; onClose: () => void }) {
   const [query, setQuery] = useState('');
-  const [idx, setIdx] = useState(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -301,17 +308,23 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
   }, [onClose]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery('');
+      setActiveId(null);
+      return;
+    }
     prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setQuery(''); setIdx(0);
     inputRef.current?.focus();
   }, [open]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? items.filter(it => it.label.toLowerCase().includes(q) || (it.detail?.toLowerCase().includes(q) ?? false) || it.group.toLowerCase().includes(q)) : items;
-  }, [items, query]);
-  const safeIdx = filtered.length ? Math.min(idx, filtered.length - 1) : -1;
+  const filtered = useMemo(() => filterCommandItems(items, query), [items, query]);
+  const matchedIdx = activeId !== null ? filtered.findIndex(it => it.id === activeId) : -1;
+  const safeIdx = filtered.length ? (matchedIdx >= 0 ? matchedIdx : 0) : -1;
+  const resolvedId = safeIdx >= 0 ? filtered[safeIdx].id : null;
+
+  useEffect(() => {
+    if (open && activeId !== resolvedId) setActiveId(resolvedId);
+  }, [open, activeId, resolvedId]);
 
   useEffect(() => { if (open && safeIdx >= 0) optionRefs.current[safeIdx]?.scrollIntoView({ block: 'nearest' }); }, [open, safeIdx]);
 
@@ -333,9 +346,12 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
 
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'ArrowDown') { e.preventDefault(); if (filtered.length) setIdx(i => (i + 1) % filtered.length); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); if (filtered.length) setIdx(i => (i - 1 + filtered.length) % filtered.length); }
-    else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && safeIdx >= 0) { e.preventDefault(); executeItem(filtered[safeIdx]); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); if (filtered.length) setActiveId(filtered[(safeIdx + 1) % filtered.length].id); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); if (filtered.length) setActiveId(filtered[(safeIdx - 1 + filtered.length) % filtered.length].id); }
+    else if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && safeIdx >= 0) {
+      e.preventDefault();
+      if (!e.repeat) executeItem(filtered[safeIdx]);
+    }
   };
 
   if (!open) return null;
@@ -350,7 +366,8 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
           <HardwareLed tone="signal" size="sm" />
           <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden />
           <input ref={inputRef} type="text" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId}
-            aria-label={ko ? '명령 검색' : 'Search commands'} value={query} onChange={e => { setQuery(e.target.value); setIdx(0); }} onKeyDown={handleInputKeyDown}
+            aria-label={ko ? '명령 검색' : 'Search commands'} value={query}
+            onChange={e => { const next = e.target.value; setQuery(next); setActiveId(filterCommandItems(items, next)[0]?.id ?? null); }} onKeyDown={handleInputKeyDown}
             placeholder={ko ? '뷰 이동, 계정 전환, 설정, 볼트, 리캡 검색...' : 'Jump to view, switch account, settings, vault, recap...'}
             className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none" />
           <button type="button" onClick={closeAndRestore} aria-label={ko ? '닫기' : 'Close'}
@@ -369,7 +386,7 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
                 {item.group !== (i > 0 ? filtered[i - 1].group : null) && <div className="te-label px-2.5 pb-1 pt-2 first:pt-1" aria-hidden="true">{item.group}</div>}
                 <button
                   ref={el => { optionRefs.current[i] = el; }} id={`${listId}-opt-${item.id}`} role="option" aria-selected={active} aria-disabled={item.disabled || undefined}
-                  type="button" disabled={item.disabled} tabIndex={-1} onMouseEnter={() => setIdx(i)} onClick={() => executeItem(item)}
+                  type="button" disabled={item.disabled} tabIndex={-1} onMouseEnter={() => setActiveId(item.id)} onClick={() => executeItem(item)}
                   className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[6px] px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${active ? 'bg-[var(--surface-hover)] text-[var(--ink)]' : 'bg-transparent text-[var(--ink-secondary)]'}`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">

@@ -1700,7 +1700,10 @@ mod tests {
                     log[i].push(WsServerMsg::Event { event: event.clone() });
                     // Step 2 loses the socket before the event gets through.
                     unbroken[i] &= step == 1 && (late || subscribed == Some(i));
-                    if unbroken[i] { prop_assert!(store.apply_server_msg(WsServerMsg::Event { event }).is_empty()); }
+                    if unbroken[i] {
+                        let ev = WsServerMsg::Event { event };
+                        prop_assert!(store.apply_server_msg(ev).is_empty());
+                    }
                 }
                 if step == 2 {
                     store.apply_server_msg(hello(mac.iter().map(|st| st.snapshot.thread.clone()).collect()));
