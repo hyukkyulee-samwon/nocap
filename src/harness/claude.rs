@@ -167,6 +167,22 @@ impl ClaudeManager {
         }
     }
     async fn initialize_reply(&self) -> Option<Value> {
+        struct EphemeralProbeDir(std::path::PathBuf);
+        impl EphemeralProbeDir {
+            fn new() -> std::io::Result<Self> {
+                let p = std::env::temp_dir().join(format!("nocap-claude-probe-{}", uuid::Uuid::new_v4()));
+                let mut b = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+                b.create(&p)?;
+                Ok(Self(p))
+            }
+        }
+        impl Drop for EphemeralProbeDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+        // Declared before `child` and `group` so reverse drop order kills the process group,
+        // reaps `child`, and deletes the ephemeral working directory last.
+        let probe_dir = EphemeralProbeDir::new().ok()?;
         let mut cmd = cli_command(&self.bin);
         cmd.args([
             "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -176,7 +192,7 @@ impl ClaudeManager {
         for var in SCRUB_ENV { cmd.env_remove(var); }
         // Own process group, so MCP stdio servers and hooks the CLI spawns die with it on every exit path.
         cmd.process_group(0);
-        cmd.current_dir(std::env::temp_dir())
+        cmd.current_dir(&probe_dir.0)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let mut child = cmd.spawn().ok()?;
         // Declared after `child` so that, if this future is dropped mid-probe, the group is killed first

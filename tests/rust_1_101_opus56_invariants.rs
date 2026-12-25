@@ -5,7 +5,7 @@
 //! Seeds are fixed, fixtures are synthetic, and files only go to temporary directories: the tests below never open the
 //! user's real store, vault, Keychain or transcripts.
 //!
-//! Tests named `known_defect_*` fail today and are ignored. Remove `#[ignore]` together with the defect.
+//! All previously identified defects (`quota`, `store_sync`, `vault_archive`) are fixed and kept as active regression tests.
 #![allow(dead_code)]
 
 #[path = "../src/advisor.rs"]
@@ -586,12 +586,10 @@ mod quota {
         }
     }
 
-    /// Fails today. `score_account` in src/advisor.rs lifts a score to 5..=25 only if it is exactly 0. An account with a
-    /// little value at stake therefore scores less than one with next to none, and less than the 1 to 3 points of an
-    /// exhausted one. The Cook Order leaves exhausted accounts out, but the account list sorts all of them by this score.
+    /// Regression test: `score_account` in src/advisor.rs must keep usable accounts above exhausted ones and ordered
+    /// by remaining quota even when a low-tier account's dollar value falls near the old `$1` threshold.
     #[test]
-    #[ignore = "known defect in src/advisor.rs"]
-    fn known_defect_more_quota_can_rank_below_less_and_below_none() {
+    fn more_quota_never_ranks_below_less_or_exhausted() {
         let claude_pro = |id: &str, left: f64| {
             let weekly = Some(Gauge { remaining: Some(left), used: None, resets_in: Some(5 * 1_440) });
             let mut acc = new_account(id.into(), Claude, OAuth, id.into(), None, None);
@@ -972,17 +970,18 @@ mod store_sync {
         }
     }
 
-    /// Fails today. `record_account_usage_delta` in src/store.rs starts an account's ledger with the reported percentage.
-    /// JSON writes NaN as `null`, which is no `f64`, so the next start takes the whole file for corrupt and begins with an
-    /// empty store. Antigravity can report it: `parse_summary_windows` accepts a `remainingFraction` of "NaN".
+    /// Regression test: non-finite quota percentages (NaN/Infinity) must be sanitized before entering the ledger or
+    /// store.json so serde_json never writes `null` into a required `f64` field.
     #[test]
-    #[ignore = "known defect in src/store.rs"]
-    fn known_defect_one_nan_percentage_makes_the_whole_store_unreadable() {
-        let mut record = World::default().sign_in(4);
-        record.windows[0].used_percent = Some(f64::NAN);
-        let disk = Disk(Store::test_fixture(PersistedStore::default()));
-        run(disk.0.upsert_account(record)).unwrap();
-        serde_json::from_slice::<PersistedStore>(&fs::read(disk.0.store_path()).unwrap()).unwrap();
+    fn non_finite_percentage_never_makes_the_store_unreadable() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut record = World::default().sign_in(4);
+            record.windows[0].used_percent = Some(bad);
+            let disk = Disk(Store::test_fixture(PersistedStore::default()));
+            run(disk.0.upsert_account(record)).unwrap();
+            let roundtrip = serde_json::from_slice::<PersistedStore>(&fs::read(disk.0.store_path()).unwrap()).unwrap();
+            assert_eq!(roundtrip.accounts[0].windows[0].used_percent, None);
+        }
     }
 
     /// Adds an account together with everything the store files under its id.
@@ -1352,12 +1351,10 @@ mod vault_archive {
         frame
     }
 
-    /// Fails today. The zstd reader keeps back the last 128 KB it decoded until the file is complete, and
-    /// `read_transcript_lines_checked` in src/recap.rs stops at the error, so the records right before a cut are not
-    /// carried over. They are only left in the file that was set aside.
+    /// Regression test: `TranscriptDecoder` in src/recap.rs releases ruzstd's retained window after a mid-stream cut
+    /// so readable records right before the cut are still carried over.
     #[test]
-    #[ignore = "known defect in src/recap.rs"]
-    fn known_defect_readable_records_right_before_a_cut_are_not_carried_over() {
+    fn readable_records_right_before_a_cut_are_carried_over() {
         // Random words hardly compress, so this month takes several blocks.
         let mut state = 1u64;
         let mut word = || { state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1); format!("{:x} ", state >> 16) };

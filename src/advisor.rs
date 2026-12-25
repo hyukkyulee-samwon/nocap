@@ -528,13 +528,11 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
         reasons.push(loc(ko, "유료 구독이 종료되었습니다.", "The paid subscription has ended.").into());
     } else if s.has_usable_quota {
         // 1. Value-weighted remaining capacity / daily burn pressure
-        if let (Some(rem_val), Some(rem_tok)) = (est.remaining_weekly_value_usd, est.remaining_weekly_tokens) && rem_val > 0.0 {
+        if let (Some(rem_val), Some(rem_tok)) = (est.remaining_weekly_value_usd, est.remaining_weekly_tokens) && rem_val > 1.0 {
             let daily_usd = est.daily_burn_target_usd.unwrap_or(rem_val / 7.0);
             score += (daily_usd * 1.1).min(30.0);
-            if rem_val > 1.0 {
-                let tok = format_tokens_short(rem_tok);
-                reasons.push(lfmt!(ko, ("{tier} · 예상 잔여 ~{tok} tok (주간 가치 ≈ ${rem_val:.0}, 일 ${daily_usd:.0} 소진 권장)"), ("{tier} · ~{tok} tok left (≈ ${rem_val:.0}/wk, burn ${daily_usd:.0}/d)")));
-            }
+            let tok = format_tokens_short(rem_tok);
+            reasons.push(lfmt!(ko, ("{tier} · 예상 잔여 ~{tok} tok (주간 가치 ≈ ${rem_val:.0}, 일 ${daily_usd:.0} 소진 권장)"), ("{tier} · ~{tok} tok left (≈ ${rem_val:.0}/wk, burn ${daily_usd:.0}/d)")));
         }
 
         // 2. Banked Reset expiration & tier-weighted value

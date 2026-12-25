@@ -230,13 +230,14 @@ pub struct ApprovalResolution {
     pub revision: Option<u64>,
 }
 
-/// `answers` can hold replies to `UserInputQuestion::is_secret` prompts, so `Debug` never prints them.
+/// `answers` can hold replies to `UserInputQuestion::is_secret` prompts, and `updated_input` can hold
+/// edited tool inputs or secrets, so `Debug` never prints either.
 impl std::fmt::Debug for ApprovalResolution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ApprovalResolution")
             .field("decision", &self.decision)
             .field_with("answers", |f| f.write_str(if self.answers.is_some() { r#"Some("<redacted>")"# } else { "None" }))
-            .field("updated_input", &self.updated_input)
+            .field_with("updated_input", |f| f.write_str(if self.updated_input.is_some() { r#"Some("<redacted>")"# } else { "None" }))
             .field("revision", &self.revision)
             .finish()
     }
@@ -1514,6 +1515,14 @@ mod tests {
         let bare: ApprovalResolution = from_value(json!({"decision": "decline"})).unwrap();
         assert_eq!(to_value(&bare).unwrap(), json!({"decision": "decline"}));
         assert!(format!("{bare:?}").contains("answers: None"));
+
+        let edited_wire = json!({"decision": "accept", "updated_input": {"api_key": "sk-secret-value"}, "revision": 4});
+        let edited: ApprovalResolution = from_value(edited_wire.clone()).unwrap();
+        assert_eq!(to_value(&edited).unwrap(), edited_wire);
+        for dbg in [format!("{edited:?}"), format!("{edited:#?}")] {
+            assert!(dbg.contains(r#"updated_input: Some("<redacted>")"#), "{dbg}");
+            assert!(!dbg.contains("sk-secret-value") && !dbg.contains("api_key"), "{dbg}");
+        }
     }
 
     #[test]

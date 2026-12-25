@@ -416,6 +416,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
             };
             let rem = b.get("remainingFraction").or_else(|| b.get("remaining_fraction")).or_else(|| b.pointer("/remaining/remainingFraction"))
                 .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|f| f.is_finite())
                 .map(|f| (f * 100.0).clamp(0.0, 100.0));
             let low = raw_id.to_ascii_lowercase();
             let window_seconds = if low.contains("session") || low.contains("5h") { Some(5 * 3600) } else if low.contains("weekly") || low.contains("7d") { Some(7 * 86400) } else { None };
@@ -436,7 +437,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
 fn parse_bucket_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     let buckets = value.get("buckets").and_then(Value::as_array).ok_or("buckets 없음")?;
     let windows: Vec<_> = buckets.iter().enumerate().map(|(i, b)| {
-        let rem = b.get("remainingFraction").and_then(Value::as_f64).map(|f| (f * 100.0).clamp(0.0, 100.0));
+        let rem = b.get("remainingFraction").and_then(Value::as_f64).filter(|f| f.is_finite()).map(|f| (f * 100.0).clamp(0.0, 100.0));
         QuotaWindow {
             id: format!("agy-m-{i}"), label: b.get("modelId").and_then(Value::as_str).unwrap_or("Model").to_owned(),
             remaining_percent: rem, used_percent: rem.map(|r| 100.0 - r), window_seconds: None,
@@ -836,5 +837,23 @@ mod tests {
                 ("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", Some(604_800)),
             ],
         );
+    }
+
+    #[test]
+    fn parse_summary_windows_ignores_non_finite_remaining_fractions() {
+        let payload = json!({
+            "groups": [{
+                "displayName": "Gemini",
+                "buckets": [
+                    { "bucketId": "gemini-weekly", "remainingFraction": "NaN" },
+                    { "bucketId": "gemini-session", "remainingFraction": "Infinity" }
+                ]
+            }]
+        });
+        let windows = parse_summary_windows(&payload).unwrap();
+        assert_eq!(windows.len(), 2);
+        for w in windows {
+            assert_eq!((w.remaining_percent, w.used_percent), (None, None), "{}", w.id);
+        }
     }
 }

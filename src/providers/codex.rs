@@ -482,14 +482,27 @@ async fn send_responses_with_retry(client: &Client, account: &mut AccountRecord,
     Ok(resp)
 }
 
+struct EphemeralCodexDir(PathBuf);
+impl EphemeralCodexDir {
+    fn new() -> std::io::Result<Self> {
+        let p = std::env::temp_dir().join(format!("nocap-codex-5h-{}", uuid::Uuid::new_v4()));
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&p)?;
+        Ok(Self(p))
+    }
+}
+impl Drop for EphemeralCodexDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Result<String, String> {
     let is_active = account.credentials.as_ref().and_then(|c| c.external_account_id.as_deref())
         .zip(read_active_local_account_id()).is_some_and(|(a, b)| a == b);
-    if is_active && let Some(bin) = find_codex_binary() {
+    if is_active && let Some(bin) = find_codex_binary() && let Ok(isolated) = EphemeralCodexDir::new() {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.args(["exec", "--ephemeral", "--skip-git-repo-check", "-m", "gpt-5.1-codex-mini", "reply ok"])
-            .current_dir("/tmp").env("PATH", codex_path(&home))
+            .current_dir(&isolated.0).env("PATH", codex_path(&home))
             .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
         if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await && out.status.success() {
             return Ok("Codex CLI (--ephemeral)".into());
