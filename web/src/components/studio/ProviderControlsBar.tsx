@@ -128,8 +128,8 @@ const TRIGGER: Record<ProviderKind, { shape: string; tone: string }> = {
 };
 const TINTED = 'border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] text-[var(--chat-accent-ink)]';
 
-const Select = memo(function Select({ icon: Icon, name, value, choices, fallback, hint, onChange, advertisedOnly, unavailable, allowEmpty = true, variant, accent, locked }: {
-  icon?: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; hint?: string; advertisedOnly?: boolean; unavailable?: string; allowEmpty?: boolean;
+const Select = memo(function Select({ icon: Icon, name, value, choices, fallback, emptyLabel, hint, onChange, advertisedOnly, unavailable, allowEmpty = true, variant, accent, locked }: {
+  icon?: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; emptyLabel?: string; hint?: string; advertisedOnly?: boolean; unavailable?: string; allowEmpty?: boolean;
   onChange: (value?: string) => void; variant: ProviderKind; accent?: boolean; locked?: boolean;
 }) {
   const opt = choices.find(c => c.id === value), custom = !!value && !opt && !advertisedOnly, stale = !!value && !opt && advertisedOnly;
@@ -140,7 +140,7 @@ const Select = memo(function Select({ icon: Icon, name, value, choices, fallback
     {!locked && <ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-45"/>}
     <select disabled={locked} aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
-      {allowEmpty && <option value="">{fallback}</option>}
+      {allowEmpty && <option value="">{emptyLabel ?? fallback}</option>}
       {custom && <option value={value}>{value}</option>}
       {choices.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
     </select>
@@ -248,7 +248,9 @@ export default memo(function ProviderControlsBar({
   const runningLabel = runningId && (!nativeApi || modelsById.has(runningId))
     ? modelsById.get(runningId) ?? (runningOpt && modelsById.get(runningOpt.id)) ?? (privacy ? hiddenModel : provider === 'claude' ? claudeModelName(runningId, '') : reportedModel)
     : undefined;
-  const modelFallback = runningLabel ?? (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model');
+  const defaultLabel = (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model'), modelFallback = runningLabel ?? defaultLabel;
+  // The empty option means "not pinned". While a model is pinned, the running one is that pin, so it says nothing about the default.
+  const unpinned = model ? defaultLabel : modelFallback, unpinnedLabel = unpinned === model || modelChoices.some(c => c.label === unpinned) ? resolved(unpinned) : unpinned;
   const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : 'auto';
   const glyph = (icon: LucideIcon) => (agy ? icon : undefined);
   const savedEffort = settings.effort, effortName = t('추론 강도', 'Reasoning effort'), effortIds = optLists.effort.map(c => c.id);
@@ -289,7 +291,7 @@ export default memo(function ProviderControlsBar({
             onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
           {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
         </label>
-      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model ? (advertised(model)?.id ?? model) : undefined} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} choices={modelChoices} onChange={changeModel}/>}
+      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model ? (advertised(model)?.id ?? model) : undefined} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} emptyLabel={unpinnedLabel} choices={modelChoices} onChange={changeModel}/>}
     </fieldset>
     {renderSecondary ? renderSecondary(secondary) : secondary}
   </div>;
