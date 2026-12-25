@@ -3291,15 +3291,15 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
         assert_eq!(m.get_snapshot(id).unwrap().items, before);
     }
 
-    // A client names a path on this Mac. Only an image in the upload folder is read.
+    // A client names a path on this Mac. Only a file of a known type in the upload folder is read.
     let outside = f.0.join("outside.png");
     fs::write(&outside, b"synthetic").unwrap();
     let link = upload_dir().join(format!("{}-link.png", Uuid::new_v4()));
     std::os::unix::fs::symlink(&png.0, &link).unwrap();
     let escape = upload_dir().join("..").join(f.0.file_name().unwrap()).join("outside.png");
-    let notes = Upload::new("notes.txt", b"not an image");
+    let program = Upload::new("tool.exe", b"not a known type");
     let huge = Upload::new("huge.png", b"");
-    fs::File::options().write(true).open(&huge.0).unwrap().set_len(10 * 1024 * 1024 + 1).unwrap();
+    fs::File::options().write(true).open(&huge.0).unwrap().set_len(50 * 1024 * 1024 + 1).unwrap();
     let missing = upload_dir().join(format!("{}-missing.png", Uuid::new_v4()));
     let folder = upload_dir();
     let refused = [
@@ -3309,12 +3309,12 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
         (folder.to_str().unwrap(), "attachment_not_allowed"),
         ("shot.png", "attachment_not_allowed"),
         ("/etc/hosts", "attachment_not_allowed"),
-        (notes.0.to_str().unwrap(), "unsupported_image_type"),
+        (program.0.to_str().unwrap(), "unsupported_image_type"),
         (huge.0.to_str().unwrap(), "attachment_too_large"),
         (missing.to_str().unwrap(), "attachment_not_found"),
     ];
     for (i, (path, error)) in refused.iter().enumerate() {
-        for id in [&codex_id, &claude_id] {
+        for id in [&codex_id, &claude_id, &agy_id] {
             let command = format!("refused-{i}-{id}");
             let sent = m
                 .send_turn_with_attachments(id, "look", None, &[attachment(path)], &command)
@@ -3326,10 +3326,6 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
     let many = vec![png.attachment(); 9];
     let crowd = m.send_turn_with_attachments(&claude_id, "look", None, &many, "many").await;
     assert_eq!(crowd.unwrap_err(), "too_many_attachments");
-    let agy = m
-        .send_turn_with_attachments(&agy_id, "look", None, &[png.attachment()], "agy")
-        .await;
-    assert_eq!(agy.unwrap_err(), "attachments_unsupported");
     // The socket carries attachments to the same check.
     m.probe_capabilities().await;
     let (mut ws, server) = ws_connect(&m, || None).await;
@@ -3386,12 +3382,24 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
     let snapshot = m.get_snapshot(&claude_id).unwrap();
     let user = snapshot.items.iter().find(|i| i.role == ChatRole::User).unwrap();
     assert_eq!((user.text.as_str(), user.turn_id.as_ref()), ("hold", Some(&turn.turn_id)));
+    let described = |upload: &Upload, name: &str, mime: &str, bytes: &[u8]| {
+        let id = upload.0.file_name().unwrap().to_str().unwrap();
+        json!({"id":id,"path":upload.canonical(),"name":name,"mime":mime,"size":bytes.len(),"kind":"image"})
+    };
     assert_eq!(
         user.metadata["attachments"],
         json!([
-            {"path":png.canonical(),"mime":"image/png"},
-            {"path":jpeg.canonical(),"mime":"image/jpeg"},
+            described(&png, "shot.png", "image/png", b"\x89PNG synthetic fixture"),
+            described(&jpeg, "photo.JPEG", "image/jpeg", b"synthetic jpeg fixture"),
         ])
+    );
+
+    // `agy` takes text alone, so it is told where the file is.
+    m.send_turn_with_attachments(&agy_id, "look", None, &[png.attachment()], "agy-image").await.unwrap();
+    let said = logged(&f, "agy", |frame| frame["event"] == "user").await;
+    assert_eq!(
+        said["message"]["content"],
+        json!(format!("[Attached image: {} (shot.png, image/png, 22 bytes)]\nlook", png.canonical()))
     );
     m.shutdown().await;
 }
