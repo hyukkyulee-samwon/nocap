@@ -1207,27 +1207,73 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
     snap
 }
 
+/// The threads saved at `path`. A corrupt file is copied to `<path>.corrupt.<unix_s>.bak`, then read thread by thread so
+/// that a damaged or truncated entry costs no earlier one. The flag reports that copy: the file can be rewritten cleanly.
 #[optimize(size)]
-fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
-    #[derive(serde::Deserialize)]
-    struct LoosePersistedThreadsFile {
-        #[allow(dead_code)]
-        version: u32,
-        threads: Vec<Value>,
+fn read_persisted_threads(path: &Path) -> (Vec<ThreadSnapshot>, bool) {
+    struct SalvageThreads<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SalvageThreads<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+            struct Seq<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+            impl<'de> serde::de::Visitor<'de> for Seq<'_> {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a threads array") }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                    while let Some(raw) = seq.next_element::<Box<serde_json::value::RawValue>>()? {
+                        self.0.push(raw);
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_seq(Seq(self.0))
+        }
     }
-    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    struct FileVisitor<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+    impl<'de> serde::de::Visitor<'de> for FileVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("persisted threads object") }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "threads" {
+                    map.next_value_seed(SalvageThreads(self.0))?;
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let bytes = std::fs::read(path).unwrap_or_default();
+    if bytes.is_empty() { return Default::default(); }
     if let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) {
-        return file.threads.into_iter().take(PERSIST_MAX_THREADS).collect();
+        return (file.threads.into_iter().take(PERSIST_MAX_THREADS).collect(), false);
     }
-    let Ok(loose) = serde_json::from_slice::<LoosePersistedThreadsFile>(&bytes) else {
-        return Vec::new();
+
+    let mut stamp = Utc::now().timestamp();
+    let backup = loop {
+        let free = path.with_added_extension(format!("corrupt.{stamp}.bak"));
+        if free.symlink_metadata().is_err() { break free; }
+        stamp += 1;
     };
-    loose
-        .threads
-        .into_iter()
-        .filter_map(|v| serde_json::from_value::<ThreadSnapshot>(v).ok())
+    let backed_up = write_private_file(&backup, &bytes);
+
+    // Lossy + streaming RawValue seed: neither invalid UTF-8 nor a torn trailing entry discards intact prefix threads.
+    let lossy = String::from_utf8_lossy(&bytes);
+    let mut saved = Vec::new();
+    let mut de = serde_json::Deserializer::from_str(&lossy);
+    let _ = serde::Deserializer::deserialize_map(&mut de, FileVisitor(&mut saved));
+    let threads: Vec<ThreadSnapshot> = saved.iter()
+        .filter_map(|raw| serde_json::from_str(raw.get()).ok())
         .take(PERSIST_MAX_THREADS)
-        .collect()
+        .collect();
+    // Parse errors stay out of the log: they can quote the conversation.
+    match &backed_up {
+        Ok(()) => tracing::warn!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt; kept a copy at {}", backup.display()),
+        Err(e) => tracing::error!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt and could not be backed up: {e}"),
+    }
+    (threads, backed_up.is_ok())
 }
 
 /// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
@@ -1472,8 +1518,7 @@ impl HarnessManager {
     }
 
     fn restore_persisted_threads(&self, path: &Path) {
-        let loaded = read_persisted_threads(path);
-        if loaded.is_empty() { return; }
+        let (loaded, repair) = read_persisted_threads(path);
         let mut threads = self.threads_mut();
         for raw in loaded {
             let id = raw.thread.thread_id.clone();
@@ -1519,6 +1564,9 @@ impl HarnessManager {
                 alerted_turns: HashSet::new(),
             });
         }
+        drop(threads);
+        // Otherwise every restart before the next save would back up the same damage again.
+        if repair { self.schedule_persist(); }
     }
 
     /// Ids to persist, newest first, plus copies of only those snapshots `encoded` does not already hold.
@@ -3680,6 +3728,87 @@ mod tests {
         let newest = restored.get_snapshot(&format!("t-{:03}", PERSIST_MAX_THREADS + 4)).unwrap();
         assert_eq!(newest.items.len(), PERSIST_MAX_ITEMS);
         assert_eq!(newest.items.first().unwrap().id, "item-25");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistence_recovers_intact_threads_and_backs_up_the_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-corrupt-{}", uid()));
+        let path = dir.join("harness-threads.json");
+        let read = |p: &Path| std::fs::read(p).unwrap();
+        // Every backup with its timestamp, oldest first.
+        let backups = || {
+            let mut found: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir).unwrap()
+                .filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    let ts = path.file_name()?.to_str()?.strip_prefix("harness-threads.json.corrupt.")?.strip_suffix(".bak")?;
+                    Some((ts.parse().unwrap(), path))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let restore = || {
+            let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+            let mut ids: Vec<String> = m.list_threads().into_iter().map(|t| t.thread_id).collect();
+            ids.sort();
+            (m, ids)
+        };
+
+        let (m, _) = restore();
+        for id in ["first", "second", "third"] {
+            let s = HarnessManager::new_summary(
+                id.into(), None, Provider::Codex, format!("Thread {id}"), None,
+                ProviderSettings::default_for(Provider::Codex), None, true,
+            );
+            m.insert(s, uid()).unwrap();
+            m.threads_mut().get_mut(id).unwrap().ready = true;
+        }
+        m.flush_persistence().await.unwrap();
+        drop(m);
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "second", "third"]);
+        assert!(backups().is_empty(), "an intact file needs no backup");
+        drop(m);
+
+        // One thread no longer parses, another holds a byte that is not UTF-8, and everyone may read the file.
+        let mut damaged = String::from_utf8(read(&path)).unwrap().replacen(r#""title":"Thread second""#, r#""title":7"#, 1).into_bytes();
+        let at = damaged.windows(12).position(|w| w == b"Thread third").unwrap();
+        damaged[at] = 0xff;
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let started = Utc::now().timestamp();
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "third"]);
+        assert_eq!(m.get_snapshot("third").unwrap().thread.title, "\u{fffd}hread third");
+        let kept = backups();
+        assert_eq!(kept.len(), 1);
+        assert!((started..=Utc::now().timestamp()).contains(&kept[0].0), "stamped in unix seconds");
+        assert_eq!(read(&kept[0].1), damaged);
+        assert_eq!(std::fs::metadata(&kept[0].1).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // The survivors replace the damaged file unprompted, so later restarts don't back it up again.
+        timeout(Duration::from_secs(10), async {
+            while read(&path) == damaged { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("the damaged file is replaced");
+        drop(m);
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "third"]);
+        assert_eq!(backups(), kept);
+        drop(m);
+
+        // A file cut short partway through the second entry still recovers the intact first entry and backs up torn bytes.
+        let repaired = read(&path);
+        let cut = repaired.windows(8).rposition(|w| w == b"\"items\":").unwrap();
+        let torn = repaired[..cut].to_vec();
+        std::fs::write(&path, &torn).unwrap();
+        let (_m, ids) = restore();
+        assert_eq!(ids.len(), 1);
+        let both = backups();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], kept[0]);
+        assert_eq!((read(&both[0].1), read(&both[1].1)), (damaged.clone(), torn));
+        assert_eq!(std::fs::metadata(&both[1].1).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
