@@ -54,6 +54,18 @@ fn shared_http_client() -> reqwest::Client { HTTP_CLIENT.get_or_init(|| build_ht
 fn shared_proxy_http_client() -> reqwest::Client { PROXY_HTTP_CLIENT.get_or_init(|| build_http_client(300)).clone() }
 fn cached_host_iana_tz() -> Option<&'static str> { HOST_IANA_TZ.get_or_init(perks::detect_host_iana_tz).as_deref() }
 
+#[allow(dead_code)]
+pub fn server_port() -> u16 {
+    static PORT: OnceLock<u16> = OnceLock::new();
+    *PORT.get_or_init(|| {
+        std::env::var("NOCAP_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(4747)
+    })
+}
+
 struct ProviderMeta {
     perk_id: &'static str,
     keys_url: &'static str,

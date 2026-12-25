@@ -1762,10 +1762,11 @@ pub mod desktop_harness {
         const TRIM: [char; 4] = ['.', ' ', '_', '-'];
         let base = name.rsplit(['/', '\\']).next().unwrap_or("");
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
-        let clean: String = icu_normalizer::ComposingNormalizer::new_nfc().normalize(stem).chars()
+        let stripped: String = stem.chars()
             .filter(|c| !c.is_control() && !matches!(c,
                 '/' | '\\' | '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
             .collect();
+        let clean = icu_normalizer::ComposingNormalizer::new_nfc().normalize(&stripped);
         let capped: String = clean.trim_matches(TRIM).chars().take(100).collect();
         let stem = capped.trim_end_matches(TRIM);
         let fallback = if kind == "image" { "image" } else { "file" };
