@@ -535,7 +535,11 @@ fn run_cli(binary: &Path, args: &[&str], limit: Duration, with_stderr: bool) -> 
     let (mut output, mut buf) = (Vec::new(), [0u8; 8192]);
     let drained = loop {
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() || stdout.set_read_timeout(Some(rem)).is_err_and(|e| e.kind() != ErrorKind::InvalidInput) {
+        if rem.is_zero()
+            || stdout
+                .set_read_timeout(Some(rem))
+                .is_err_and(|e| !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected))
+        {
             break false;
         }
         match stdout.read(&mut buf) {
@@ -2075,7 +2079,10 @@ mod tunnel_tests {
             wait_until("not republished", || published() >= 2 && config.exists()).await;
             assert!(!watcher.is_finished());
             let other = r#"{"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:6000"}}}}}"#;
-            fs::write(&config, other).unwrap(); check_now.notify_one();
+            let other_tmp = cli.0.with_file_name("config.other");
+            fs::write(&other_tmp, other).unwrap();
+            fs::rename(&other_tmp, &config).unwrap();
+            check_now.notify_one();
             let (tunnel, reason) = timeout(Duration::from_secs(3), watcher).await.expect("takeover missed").unwrap();
             assert_eq!((reason.as_str(), published()), (SERVE_PORT_IN_USE, 2));
             drop(tunnel); tokio::time::sleep(Duration::from_millis(150)).await;
