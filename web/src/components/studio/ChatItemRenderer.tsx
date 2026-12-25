@@ -406,27 +406,33 @@ function Step({ ko, streaming, icon: Icon, name, detail, call, status, denied, d
   ko: boolean; streaming: boolean; icon: LucideIcon; name: string; detail?: string; call?: boolean; status?: string; denied?: boolean;
   duration?: number; stat?: ReactNode; open: boolean; onToggle: () => void; preview?: ReactNode; children?: ReactNode;
 }) {
-  const phase = !streaming && isActivePhase(phaseOf(status)) ? undefined : phaseOf(status), deniedTxt = L(ko, 'Auto-denied', '자동 거부됨');
+  const level = useContext(IndentContext), phase = !streaming && isActivePhase(phaseOf(status)) ? undefined : phaseOf(status), deniedTxt = L(ko, 'Auto-denied', '자동 거부됨');
   const state = denied ? deniedTxt : phase && phase !== 'other' ? phaseLabel[phase][ko ? 1 : 0] : undefined;
   const brief = detail?.trim().slice(0, 160).split('\n', 1)[0], body = Children.toArray(children).length > 0 ? children : null, below = open ? body : preview;
   const dot = denied ? 'bg-[var(--warn-ink)]' : isActivePhase(phase) ? `${pulse} bg-[var(--chat-accent)]` : phase === 'failed' ? 'bg-[var(--danger-ink)]' : phase === 'done' ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]';
   const row = <>
     <span role={state ? 'img' : undefined} aria-label={state} aria-hidden={state ? undefined : true} className={'size-1.5 shrink-0 rounded-full ' + dot}/>
     <Icon size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-    <span className={'min-w-0 truncate font-medium text-[var(--ink)] ' + (call ? 'font-mono text-[12px]' : '')}>{name}</span>
-    {brief && <code title={detail} className="min-w-0 truncate rounded bg-[var(--surface-subtle)] px-1.5 py-px font-mono text-[11.5px] text-[var(--ink-secondary)]">{brief}</code>}
+    <span title={name} className={'min-w-0 truncate font-medium text-[var(--ink)] ' + (call ? 'font-mono text-[12px]' : '')}>{name}</span>
+    {brief && <code title={detail} className="min-w-8 shrink-[999] truncate rounded bg-[var(--surface-subtle)] px-1.5 py-px font-mono text-[11.5px] text-[var(--ink-secondary)]">{brief}</code>}
     {stat}
     {duration !== undefined && <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1 font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">{durationLabel(duration)}</span>}
     {denied ? <span className="shrink-0 rounded border border-[var(--warn-border)] bg-[var(--warn-bg)] px-1.5 font-[family-name:var(--chat-font)] text-[11px] font-medium text-[var(--warn-ink)]">{deniedTxt}</span>
       : phase === 'failed' ? <span className="shrink-0 font-[family-name:var(--chat-font)] text-[11.5px] font-medium text-[var(--danger-ink)]">{phaseLabel.failed[ko ? 1 : 0]}</span>
-      : (phase === 'stopped' || phase === 'other') && <span className="shrink-0 font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{phase === 'other' ? status : phaseLabel.stopped[ko ? 1 : 0]}</span>}
+      : (phase === 'stopped' || phase === 'other') && <span title={phase === 'other' ? status : undefined} className={'shrink-0 font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)] ' + (phase === 'other' ? 'max-w-28 truncate' : '')}>{phase === 'other' ? status : phaseLabel.stopped[ko ? 1 : 0]}</span>}
   </>;
   const cls = 'flex max-w-full min-w-0 items-center gap-2 rounded-md py-0.5 text-left text-[13px] text-[var(--ink-secondary)]';
   return <div className="min-w-0">
     {body ? <button type="button" aria-expanded={open} onClick={onToggle} className={cls + ' transition-colors hover:text-[var(--ink)]'}>{row}<ChevronRight size={13} aria-hidden="true" className={'shrink-0 opacity-60 transition-transform ' + (open ? 'rotate-90' : '')}/></button> : <div className={cls}>{row}</div>}
-    {below && <div className="ml-[2.5px] mt-1.5 min-w-0 space-y-2 border-l border-[var(--border)] pl-[17px]">{below}</div>}
+    {below && <IndentContext.Provider value={level + 1}><div className={'mt-1.5 min-w-0 space-y-2 ' + (level < INDENT_LEVELS ? 'ml-[2.5px] border-l border-[var(--border)] pl-[17px]' : '')}>{below}</div></IndentContext.Provider>}
   </div>;
 }
+
+const INDENT_LEVELS = 4, AUTO_OPEN_AGENTS = 8;
+/** Indented wrappers around a node. Past the cap, nesting costs no width. */
+const IndentContext = createContext(0);
+/** Subagents that start closed because their turn has too many siblings. */
+const FoldContext = createContext<ReadonlySet<string>>(new Set());
 
 // A jump may cross the history window, a folded activity and nested tool calls.
 const RevealContext = createContext<{ selection: TapeSelection; path: Set<string> } | null>(null);
@@ -448,7 +454,8 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
   useReveal([item], setChoice);
   const { icon, name, detail, call, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
   const text = item.text || legacyOut || '', phase = phaseOf(item.status), patch = itemDiff(item), stats = subagentStats(item, ko);
-  const open = choice ?? (hasChildren || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase)) || phase === 'failed')));
+  const folded = useContext(FoldContext).has(item.id);
+  const open = choice ?? ((hasChildren && !folded) || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase)) || phase === 'failed')));
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
   const content: ReactNode = patch ? <UnifiedDiff diff={patch} ko={ko}/>
@@ -458,9 +465,10 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
       {text && <pre className="max-h-96 overflow-auto p-3">{text}</pre>}
     </div> : text ? (item.kind === 'subagent' || item.kind === 'reasoning' ? <LazyMarkdownContent compact text={text}/> : <pre className={outCls + ' max-h-60'}>{text}</pre>) : undefined;
   return <Step ko={ko} streaming={streaming} icon={icon} name={name} detail={detail} call={call} status={item.status} denied={isAutoDenied(item, provider)}
-    duration={stats ? undefined : durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : stats && <span className="shrink-0 whitespace-nowrap font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
+    duration={stats ? undefined : durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : stats && <span title={stats} className="min-w-0 shrink-[99] truncate font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
     open={open} onToggle={() => setChoice(!open)} preview={preview}>
-    {content}{hasChildren && <div className="space-y-2">{children}</div>}
+    {/* A click inside keeps the agent open: folding it later would unmount what was opened there. */}
+    {content}{hasChildren && <div className="space-y-2" onClickCapture={() => setChoice(true)}>{children}</div>}
     {(item.kind === 'tool_call' || item.kind === 'subagent') && item.metadata != null && <div>
       <button type="button" aria-expanded={raw} onClick={() => setRaw(v => !v)} className="rounded px-1 text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]">Raw</button>
       {raw && <pre className="mt-1 max-h-60 overflow-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] p-2 font-mono text-[10.5px] text-[var(--ink-secondary)]">{JSON.stringify(item.metadata, null, 2)}</pre>}
@@ -529,7 +537,26 @@ interface NodeContext { childrenMap: Map<string, ChatItem[]>; provider: Provider
 interface ItemNodeProps extends NodeContext { item: ChatItem; bare: boolean; lead?: boolean; live?: boolean; }
 interface ActivityGroupProps extends NodeContext { items: ChatItem[]; }
 
-const isStreamingStep = (it: ChatItem, { streaming, activeTurnId }: NodeContext) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
+const isStreamingStep = (it: ChatItem, { streaming, activeTurnId }: Pick<NodeContext, 'streaming' | 'activeTurnId'>) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
+/** Live Claude marks a call completed when it is sent; only `tool_result` means it ended, and not even that for one launched in the background. */
+const isRunningAgent = (it: ChatItem) => {
+  const p = phaseOf(it.status), m = rec(it.metadata), result = rec(m?.tool_use_result);
+  return !p || isActivePhase(p) || (p === 'done' && ((!!m?.block && !m.tool_result) || result?.isAsync === true || result?.status === 'async_launched'));
+};
+/** With more than AUTO_OPEN_AGENTS siblings in a turn, only the first few running ones start open. */
+function foldedAgents(roots: ChatItem[], childMap: Map<string, ChatItem[]>, live: Pick<NodeContext, 'streaming' | 'activeTurnId'>) {
+  const out: string[] = [];
+  for (const siblings of [roots, ...Array.from(childMap.values())]) {
+    const turns = new Map<string | undefined, ChatItem[]>();
+    for (const it of siblings) if (isSubagentCall(it)) { const t = turns.get(it.turn_id); if (t) t.push(it); else turns.set(it.turn_id, [it]); }
+    turns.forEach(agents => {
+      if (agents.length <= AUTO_OPEN_AGENTS) return;
+      let left = AUTO_OPEN_AGENTS;
+      for (const it of agents) if (!(isStreamingStep(it, live) && isRunningAgent(it) && left-- > 0)) out.push(it.id);
+    });
+  }
+  return out;
+}
 const sameContext = (a: NodeContext, b: NodeContext) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.streaming === b.streaming && a.activeTurnId === b.activeTurnId;
 /** `childrenMap` is new on every delta, so its nested steps are compared instead of the map. */
 export const sameItemNode = (a: ItemNodeProps, b: ItemNodeProps) => a.item === b.item && a.bare === b.bare && a.lead === b.lead && a.live === b.live && sameContext(a, b) && sameDescendants(a.item.id, a.childrenMap, b.childrenMap);
@@ -538,12 +565,12 @@ export const sameActivityGroup = (a: ActivityGroupProps, b: ActivityGroupProps) 
 
 const ActivityGroup = memo(function ActivityGroup({ items, children, ...ctx }: ActivityGroupProps & { children: ReactNode }) {
   const { childrenMap: descendants, provider, ko } = ctx, streaming = isStreamingStep(items[0], ctx);
-  const [open, setOpen] = useState<boolean>(), panel = useId();
+  const [open, setOpen] = useState<boolean>(), panel = useId(), level = useContext(IndentContext), indent = level < INDENT_LEVELS;
   const revealing = useReveal(items, setOpen);
   const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
   const halted = failed || denied || stopped, Icon = halted ? TriangleAlert : Check;
   const outcome = items.every(isSubagentCall) ? subagentsLabel(items.length, ko) : L(ko, `${count} steps`, `${count}개 단계${halted ? '' : ' 완료'}`);
-  return <section className={card}>
+  return <section className={indent ? card : 'min-w-0'}>
     <button type="button" aria-expanded={!!open} aria-controls={panel} onClick={() => setOpen(v => !v)} className="flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
       {active ? <span aria-label={L(ko, 'In progress', '진행 중')} role="img" className={`mx-1 size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ${open ? '' : pulse}`}/>
         : <Icon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : denied ? 'text-[var(--warn-ink)]' : stopped ? 'text-[var(--ink-muted)]' : 'text-[var(--ok-ink)]')}/>}
@@ -557,7 +584,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, children, ...ctx }: A
       <ChevronRight size={14} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (open ? 'rotate-90' : '')}/>
     </button>
     <div id={panel} aria-hidden={!open} className={'grid ' + (revealing ? '' : 'transition-[grid-template-rows,visibility] duration-200 motion-reduce:transition-none ') + (open ? 'visible grid-rows-[1fr]' : 'invisible grid-rows-[0fr]')}>
-      <div className="min-h-0 overflow-hidden">{open !== undefined && <ol className="mx-3 mb-2.5 space-y-2 border-l border-[var(--chat-card-border)] pl-3 pt-1">{Children.map(children, child => <li className="min-w-0">{child}</li>)}</ol>}</div>
+      <div className="min-h-0 overflow-hidden">{open !== undefined && <IndentContext.Provider value={level + 1}><ol className={'mb-2.5 space-y-2 pt-1 ' + (indent ? 'mx-3 border-l border-[var(--chat-card-border)] pl-3' : '')}>{Children.map(children, child => <li className="min-w-0">{child}</li>)}</ol></IndentContext.Provider>}</div>
     </div>
   </section>;
 }, sameActivityGroup);
@@ -835,10 +862,10 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
   items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
   const [limit, setLimit] = useState(WINDOW_STEP);
-  const { rows, turns, children, focus, parentIds, cwd } = useMemo(() => {
+  const { roots, rows, turns, children, focus, parentIds, cwd } = useMemo(() => {
     const { roots, childMap, parentIds, focus: curFocus } = chatTree(items);
     const rows = activityRuns(roots);
-    return { rows, turns: turnsByLastRow(rows), children: childMap, focus: curFocus, parentIds, cwd: items.find(it => it.cwd)?.cwd };
+    return { roots, rows, turns: turnsByLastRow(rows), children: childMap, focus: curFocus, parentIds, cwd: items.find(it => it.cwd)?.cwd };
   }, [items]);
   const rowProviders = useMemo(() => {
     const out: ProviderKind[] = []; let at = provider;
@@ -853,6 +880,9 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     return JSON.stringify(Array.from(path));
   }, [selection, parentIds]);
   const reveal = useMemo(() => (selection ? { selection, path: new Set<string>(JSON.parse(pathKey)) } : null), [selection, pathKey]);
+  // Same trick as `pathKey`: the set stays the same object while its ids do.
+  const foldKey = useMemo(() => JSON.stringify(foldedAgents(roots, children, { streaming: streaming ?? true, activeTurnId })), [roots, children, streaming, activeTurnId]);
+  const folded = useMemo(() => new Set<string>(JSON.parse(foldKey)), [foldKey]);
   const targetRow = reveal ? rows.findIndex(run => run.some(item => reveal.path.has(item.id))) : -1;
   useLayoutEffect(() => {
     if (targetRow >= 0) setLimit(n => Math.max(n, rows.length - targetRow));
@@ -866,7 +896,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     const current = activeTurnId && turn.id ? turn.id === activeTurnId : i === rows.length - 1;
     return streaming && (current || working(turn.items)) ? null : <ChangedFilesCard key={'files:' + turn.items[0].id} items={turn.items} descendants={children} provider={rowProviders[i]} ko={ko} cwd={cwd}/>;
   };
-  return <RevealContext.Provider value={reveal}><div>
+  return <RevealContext.Provider value={reveal}><FoldContext.Provider value={folded}><div>
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
     {visible.flatMap((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
@@ -874,5 +904,5 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
         gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>, changesAfter(i)];
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}
-  </div></RevealContext.Provider>;
+  </div></FoldContext.Provider></RevealContext.Provider>;
 });
