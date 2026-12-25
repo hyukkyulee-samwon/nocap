@@ -124,6 +124,7 @@ type Digest32 = [u8; 32];
 /// Reply of a queued prompt: `None` until it succeeds. Held locked while the prompt is being queued.
 type QueueOutcome = Arc<AsyncMutex<Option<String>>>;
 
+#[optimize(speed)]
 fn digest_parts(parts: &[&str]) -> Digest32 {
     let mut hash = Sha256::new();
     for part in parts {
@@ -240,11 +241,13 @@ async fn stopped(signal: Option<watch::Receiver<bool>>) {
     match signal { Some(mut rx) => drop(rx.wait_for(|v| *v).await), None => pending().await }
 }
 
+#[inline]
 async fn reject_origin(req: Request, next: Next) -> Response {
     if req.headers().get_all(header::ORIGIN).iter().any(|v| !v.is_empty()) { return error(StatusCode::FORBIDDEN, "origin forbidden"); }
     next.run(req).await
 }
 
+#[inline]
 async fn serve_request(req: Request, next: Next) -> Response {
     let shutdown = req.extensions().get::<watch::Receiver<bool>>().cloned();
     let mut res = tokio::select! { biased; () = stopped(shutdown) => unavailable(), res = next.run(req) => res };
@@ -252,7 +255,7 @@ async fn serve_request(req: Request, next: Next) -> Response {
     res
 }
 
-#[optimize(speed)]
+#[inline]
 async fn authenticate(State(s): S, mut req: Request, next: Next) -> Response {
     let mut values = req.headers().get_all(header::AUTHORIZATION).iter();
     let (Some(value), None) = (values.next().and_then(|v| v.to_str().ok()), values.next()) else { return unauthorized(); };
@@ -265,10 +268,12 @@ async fn authenticate(State(s): S, mut req: Request, next: Next) -> Response {
     tokio::select! { biased; () = revoked(&s.auth, &device_id, revocations) => unauthorized(), res = next.run(req) => res }
 }
 
+#[inline]
 async fn require_write(Extension(d): Device, req: Request, next: Next) -> Response {
     if !d.allow_write { return error(StatusCode::FORBIDDEN, "write access required"); }
     next.run(req).await
 }
+#[inline]
 async fn require_approvals(Extension(d): Device, req: Request, next: Next) -> Response {
     if !d.allow_approvals { return error(StatusCode::FORBIDDEN, "approval access required"); }
     next.run(req).await
@@ -296,6 +301,7 @@ fn pairing_source(peer: IpAddr, proxied: ProxiedBy, headers: &HeaderMap) -> IpAd
     }
 }
 
+#[inline]
 async fn limit_pairing(State(s): S, req: Request, next: Next) -> Response {
     let ext = req.extensions();
     let peer = ext.get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.0.ip());
@@ -357,6 +363,7 @@ async fn shared_threads(s: &GatewayState) -> Vec<HarnessThreadSummary> {
 
 #[optimize(speed)]
 fn if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
+    #[optimize(speed)]
     fn strip_weak(s: &str) -> &str {
         s.trim().trim_prefix("W/")
     }
@@ -373,6 +380,7 @@ struct EtagCapabilities<'a>(&'a [Value]);
 struct EtagCapability<'a>(&'a Value);
 
 impl Serialize for EtagPayload<'_> {
+    #[optimize(speed)]
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
         let mut map = serializer.serialize_map(Some(obj.len()))?;
@@ -387,12 +395,14 @@ impl Serialize for EtagPayload<'_> {
 }
 
 impl Serialize for EtagCapabilities<'_> {
+    #[optimize(speed)]
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         serializer.collect_seq(self.0.iter().map(EtagCapability))
     }
 }
 
 impl Serialize for EtagCapability<'_> {
+    #[optimize(speed)]
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
         // Probe timestamps advance every 30s even when nothing changed; exclude them so idle 60s polls hit 304.
