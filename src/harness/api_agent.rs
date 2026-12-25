@@ -362,7 +362,7 @@ impl Turn {
         });
     }
 
-    #[optimize(speed)]
+    #[inline]
     async fn run(
         &self, history: &mut Vec<Value>, mut history_owner: Option<String>, stopped: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -1212,15 +1212,16 @@ pub(crate) mod linux_sandbox {
         for line in info.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
             let mut field = line.split(|&b| b == b' ').nth(4).ok_or("invalid mountinfo")?;
             let mut path = Vec::new();
-            while let Some((&byte, rest)) = field.split_first() {
-                if byte == b'\\' {
-                    path.push(match rest.get(..3).ok_or("invalid mountinfo escape")? {
-                        b"040" => b' ', b"011" => b'\t', b"012" => b'\n', b"134" => b'\\',
-                        _ => return Err("invalid mountinfo escape".into()),
-                    });
-                    field = &rest[3..];
-                } else { path.push(byte); field = rest; }
+            while let Some((plain, escaped)) = field.split_once(|&b| b == b'\\') {
+                let (code, rest) = escaped.split_first_chunk::<3>().ok_or("invalid mountinfo escape")?;
+                path.extend_from_slice(plain);
+                path.push(match code {
+                    b"040" => b' ', b"011" => b'\t', b"012" => b'\n', b"134" => b'\\',
+                    _ => return Err("invalid mountinfo escape".into()),
+                });
+                field = rest;
             }
+            path.extend_from_slice(field);
             points.insert(PathBuf::from(std::ffi::OsString::from_vec(path)));
         }
         Ok(points)
@@ -1601,5 +1602,13 @@ mod tests {
         assert!(pat.matches(Path::new("src/remote/auth.rs")));
         assert!(pat.matches(Path::new("main.rs")));
         assert!(!pat.matches(Path::new("Cargo.toml")));
+    }
+
+    #[test]
+    fn mount_points_decode_each_escape_once_and_refuse_unknown_ones() {
+        let mounted = |path: &str| linux_sandbox::mount_points(format!("42 41 1:1 / {path} rw - ext4 fixture rw\n").as_bytes());
+        assert_eq!(mounted("/plain").unwrap(), HashSet::from(["/plain".into()]));
+        assert_eq!(mounted(r"/a\040b\011\012c\134040/end").unwrap(), HashSet::from(["/a b\t\nc\\040/end".into()]));
+        for path in [r"/unknown\041", r"/short\04", r"/bare\"] { assert!(mounted(path).is_err(), "{path}"); }
     }
 }
