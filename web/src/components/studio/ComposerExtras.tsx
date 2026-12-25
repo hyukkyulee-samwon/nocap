@@ -404,7 +404,7 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
           {sizeText && <span className="block font-mono-num text-[10px] leading-tight text-[var(--ink-muted)]">{sizeText}</span>}
         </span>
         {!c.path && <span role="status" aria-label={ko ? '업로드 중' : 'Uploading'}>…</span>}
-        <button type="button" aria-label={ko ? '첨부 제거' : 'Remove attachment'} onClick={() => remove(c.id)} className="shrink-0 rounded p-1 hover:bg-[var(--surface-hover)]"><X size={12}/></button>
+        <button type="button" aria-label={ko ? '첨부 제거' : 'Remove attachment'} disabled={locked} onClick={() => remove(c.id)} className="shrink-0 rounded p-1 hover:bg-[var(--surface-hover)]"><X size={12}/></button>
       </li>;
     })}</ul>,
   };

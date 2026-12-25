@@ -33,6 +33,7 @@ function writeQueue(key: string, items: QueuedTurn[] | undefined) {
   const next = { ...queues };
   if (items?.length) next[key] = items; else delete next[key];
   queues = next; queueListeners.forEach(fn => fn());
+  if (!openView) saveQueue(key);
 }
 export const queueBaseline = (t: HarnessThreadSummary): QueuedTurn['after'] => ({ epoch: t.epoch, seq: t.last_completed_seq ?? 0 });
 export const enqueueTurn = (key: string, item: Omit<QueuedTurn, 'id'>) => writeQueue(key, [...(queues[key] ?? []), { ...item, id: ++nextQueuedId }]);
@@ -106,20 +107,42 @@ function readStoredDrafts(): StoredDrafts {
   return out;
 }
 
-/** Applies only what changed here, and removes only what this window last saw, so two open windows do not erase each other's drafts. */
+/** Applies only the fields changed here, and clears only what this window last saw, so two open windows do not erase each other's drafts. */
 function writeStoredDrafts(prev: StoredDrafts, next: StoredDrafts) {
   const same = (a?: StoredDraft, b?: StoredDraft) => a?.text === b?.text && !!a?.private === !!b?.private && (a?.queued ?? '') === (b?.queued ?? '');
   const gone = Object.keys(prev).filter(k => !next[k]), changed = Object.entries(next).filter(([k, d]) => !same(prev[k], d));
   if (!gone.length && !changed.length) return;
   const disk = readStoredDrafts();
-  for (const k of gone) if (same(disk[k], prev[k])) delete disk[k];
-  for (const [k, d] of changed) { delete disk[k]; disk[k] = d; }
+  for (const k of [...gone, ...changed.map(([key]) => key)]) {
+    const p = prev[k], n = next[k], d = disk[k];
+    const typed = (n?.text ?? '') !== (p?.text ?? '') || !!n?.private !== !!p?.private, requeued = (n?.queued ?? '') !== (p?.queued ?? '');
+    const text = typed && (n?.text || (d?.text ?? '') === (p?.text ?? '')) ? n : d;
+    const queued = requeued && (n?.queued || (d?.queued ?? '') === (p?.queued ?? '')) ? n?.queued : d?.queued;
+    delete disk[k];
+    if (text?.text || queued) disk[k] = { text: text?.text ?? '', ...(text?.private ? { private: true } : {}), ...(queued ? { queued } : {}) };
+  }
   const entries = Object.entries(disk).slice(-MAX_DRAFTS);
   try { if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries))); else localStorage.removeItem(DRAFTS_KEY); } catch { /* storage full or blocked */ }
 }
 
+/** What this window last wrote or read. */
+let lastSaved: StoredDrafts = {};
+/** A queue that moves on while the Sessions view is closed: a prompt that went out must not come back as a draft. */
+function saveQueue(key: string) {
+  const waiting = queueText(queues[key]), { queued: _, ...kept } = lastSaved[key] ?? { text: '' };
+  const next = { ...lastSaved, [key]: { ...kept, ...(waiting ? { queued: waiting } : {}) } };
+  writeStoredDrafts(lastSaved, next); lastSaved = next;
+}
+
 /** False only until the first mount of this page load: after that the in-memory queues are the truth, not the stored copy. */
 let queuesAreCurrent = false;
+
+/** The stored drafts as this window's own last save: a prompt that only another window has queued is not this one's to clear. */
+function savedHere(): StoredDrafts {
+  const disk = readStoredDrafts();
+  if (queuesAreCurrent) for (const key of Object.keys(disk)) disk[key].queued = queueText(queues[key]);
+  return disk;
+}
 
 export function restoreDrafts(): { drafts: Record<string, string>; privateDrafts: Record<string, boolean> } {
   const drafts: Record<string, string> = {}, privateDrafts: Record<string, boolean> = {};
@@ -153,7 +176,7 @@ export function useDraftUpdater(setDraft: DraftUpdate): DraftUpdate {
 /** Saves drafts shortly after an edit, and immediately when the page or view goes away. Never writes while `paused`. */
 export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts: Record<string, boolean>, queued: QueuedTurns, paused: boolean) {
   const saved = useRef<StoredDrafts | null>(null), latest = useRef({ drafts, privateDrafts, queued, paused });
-  saved.current ??= readStoredDrafts();
+  saved.current ??= savedHere();
   useLayoutEffect(() => { latest.current = { drafts, privateDrafts, queued, paused }; });
   const flush = useCallback(() => {
     const now = latest.current; if (now.paused) return;
@@ -162,7 +185,7 @@ export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts
       const text = now.drafts[key]?.trim() ? now.drafts[key] : '', waiting = queueText(now.queued[key]);
       if (text || waiting) next[key] = { text, ...(now.privateDrafts[key] ? { private: true } : {}), ...(waiting ? { queued: waiting } : {}) };
     }
-    writeStoredDrafts(saved.current ?? {}, next); saved.current = next;
+    writeStoredDrafts(saved.current ?? {}, next); saved.current = lastSaved = next;
   }, []);
   useEffect(() => { if (paused) return; const t = window.setTimeout(flush, 300); return () => clearTimeout(t); }, [drafts, privateDrafts, queued, paused, flush]);
   useEffect(() => { queuesAreCurrent = true; window.addEventListener('pagehide', flush); return () => { window.removeEventListener('pagehide', flush); flush(); }; }, [flush]);

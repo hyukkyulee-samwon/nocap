@@ -1763,7 +1763,8 @@ const StudioComposer = memo(function StudioComposer({
   const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || /\[Attached (?:image|video|audio|document|file):/.test(draft)), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
-  const images = useComposerImages(ko, privacy, onNotice, continueDisabled); // its messages are fixed copy, so privacy mode need not mask them
+  // Only an archived chat's composer passes `continueDisabled`; sending from it opens the live chat in its place.
+  const images = useComposerImages(ko, privacy, onNotice, continueDisabled || (continueDisabled !== undefined && submitting)); // its messages are fixed copy, so privacy mode need not mask them
   const parsed = parseDraft(draft, provider, ko, nativeApi, images.hasImages, hiddenDraft, images.pending, submitting, settingsDisabled, canSend, active, steering);
   const liveSteering = active && steering, steer = liveSteering && parsed.needsTurn && !parsed.inline;
   const action = safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Steer', '방향 조정') : parsed.queue ? L(ko, 'Queue', '대기열 추가') : L(ko, 'Send', '전송');
