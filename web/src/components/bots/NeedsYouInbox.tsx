@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useImperativeHandle, useRef, useState, type FocusEvent, type Ref } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -9,6 +9,8 @@ import {
   Inbox,
   Loader2,
   RefreshCw,
+  Search,
+  X,
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
 import { Countdown, formatShortDate, providerMeta, RelativeTime } from '../../utils';
@@ -17,7 +19,13 @@ import { HardwareLed, SegmentedControl, ToneChip, type Tone } from '../Instrumen
 import { Input } from '../modalShared';
 import { maskBotName, maskBotPath, type NeedsYouAction, type NeedsYouItem, type NeedsYouStatus } from './botsTypes';
 
+export interface NeedsYouInboxHandle {
+  /** What Enter does on a card: toggle its diff preview or, when there is none to show, open the bot's runs. */
+  activateItem: (id: string) => void;
+}
+
 export interface NeedsYouInboxProps {
+  ref?: Ref<NeedsYouInboxHandle>;
   items: readonly NeedsYouItem[];
   filter: 'pending' | 'all';
   loading: boolean;
@@ -27,10 +35,70 @@ export interface NeedsYouInboxProps {
   highlightId?: string | null;
   busyKeys?: ReadonlySet<string>;
   botIndexById?: ReadonlyMap<string, number>;
+  /** `items` holds only the matches of a text search over `totalCount` items. */
+  hasActiveSearch?: boolean;
+  totalCount?: number;
+  onClearSearch?: () => void;
+  /** The card arrow keys continue from. `focusVisible` is false when a pointer put it there, which needs no ring. */
+  focusedId?: string | null;
+  focusVisible?: boolean;
+  onFocusItem?: (id: string, visible?: boolean) => void;
   onFilterChange: (filter: 'pending' | 'all') => void;
   onRefresh: () => void;
   onRespond: (item: NeedsYouItem, actionId: string, note: string) => Promise<void>;
   onOpenBotRuns?: (botId: string) => void;
+}
+
+/** Keyboard focus ring of the cards in both bots lists. */
+export const CARD_FOCUS_RING = 'ring-2 ring-[var(--signal)] ring-offset-2 ring-offset-[var(--bg)]';
+
+/** Whether a card itself, not a control inside it, took keyboard focus. */
+export const isCardFocusVisible = (e: FocusEvent<HTMLElement>) =>
+  e.target === e.currentTarget && e.currentTarget.matches(':focus-visible');
+
+/** Joins what a search may look at. NFC because macOS can hand out Korean paths decomposed. */
+export const foldSearchText = (parts: readonly (string | null | undefined)[]) =>
+  parts.filter(Boolean).join('\n').normalize('NFC').toLowerCase();
+
+const utf8 = new TextDecoder();
+
+/** File paths named by a diff's header lines, untracked files included. Git writes non-ASCII names as octal bytes. */
+function diffPaths(diff: string | null | undefined): string[] {
+  return (diff ?? '')
+    .split('\n')
+    .flatMap(line => /^(?:diff --git|---|\+\+\+|\?\?) (.+)$/.exec(line)?.[1] ?? [])
+    .filter(path => path !== '/dev/null')
+    .map(path =>
+      path.replace(/(?:\\[0-3][0-7]{2})+/g, bytes =>
+        utf8.decode(Uint8Array.from(bytes.split('\\').slice(1), octal => parseInt(octal, 8))),
+      ),
+    );
+}
+
+/** The text a card can be found by. Whatever the masks hide stays out of it. */
+export function needsYouSearchText(
+  item: NeedsYouItem,
+  botIndex: number,
+  lang: Lang,
+  privacy: boolean,
+  presentationMode: boolean,
+): string {
+  return foldSearchText([
+    maskBotName(item.bot_name, botIndex, presentationMode),
+    item.provider,
+    item.status,
+    needsYouStatusLabel(item.status, lang),
+    ...(privacy || presentationMode
+      ? []
+      : [
+          item.title,
+          item.summary,
+          item.worktree_branch,
+          item.worktree_path,
+          item.note,
+          ...diffPaths(item.diff_preview),
+        ]),
+  ]);
 }
 
 function statusChipTone(status: NeedsYouStatus): Tone {
@@ -113,6 +181,7 @@ function actionButtonClass(action: NeedsYouAction): { className: string; tone?: 
 }
 
 export const NeedsYouInbox = memo(function NeedsYouInbox({
+  ref,
   items,
   filter,
   loading,
@@ -122,6 +191,12 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
   highlightId,
   busyKeys,
   botIndexById,
+  hasActiveSearch = false,
+  totalCount = items.length,
+  onClearSearch,
+  focusedId,
+  focusVisible = true,
+  onFocusItem,
   onFilterChange,
   onRefresh,
   onRespond,
@@ -129,20 +204,32 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
 }: NeedsYouInboxProps) {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
+  const headingPrefix = useId();
   const txt = BOTS_TEXT[lang];
   const t = botsTr(lang);
   const ko = lang === 'ko';
   const blindMergeBlocked = privacy && !presentationMode;
 
+  const toggleDiff = (id: string) => setExpandedDiffs(p => ({ ...p, [id]: !(p[id] ?? true) }));
+  useImperativeHandle(ref, () => ({
+    activateItem: id => {
+      const item = items.find(i => i.id === id);
+      if (!item) return;
+      if (item.diff_preview && !privacy) toggleDiff(id);
+      else onOpenBotRuns?.(item.bot_id);
+    },
+  }), [items, onOpenBotRuns, privacy]);
+
   // Widen to the full history once per highlight, so a later manual switch back to "pending" sticks.
+  // An item that a search filtered out is not missing.
   const widenedFor = useRef<string | null>(null);
   const highlightMissing = highlightId != null && !items.some(i => i.id === highlightId);
   useEffect(() => {
     if (highlightId == null) { widenedFor.current = null; return; }
-    if (loading || filter !== 'pending' || !highlightMissing || widenedFor.current === highlightId) return;
+    if (loading || hasActiveSearch || filter !== 'pending' || !highlightMissing || widenedFor.current === highlightId) return;
     widenedFor.current = highlightId;
     onFilterChange('all');
-  }, [filter, highlightId, highlightMissing, loading, onFilterChange]);
+  }, [filter, hasActiveSearch, highlightId, highlightMissing, loading, onFilterChange]);
 
   // Reveal the highlighted card once, when it first appears; polling and re-renders never steal focus back.
   const highlightRef = useRef<HTMLElement | null>(null);
@@ -181,7 +268,26 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
         </button>
       </div>
 
-      {items.length === 0 ? (
+      {items.length === 0 && hasActiveSearch && totalCount > 0 ? (
+        <div className="bento-card space-y-3 px-6 py-12 text-center">
+          <div className="mx-auto flex size-9 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)]">
+            <Search className="h-4 w-4" aria-hidden />
+          </div>
+          <h3 className="text-sm font-bold text-[var(--ink)]">
+            {t('검색어와 일치하는 결정 항목이 없습니다', 'No Needs You items match your search')}
+          </h3>
+          {onClearSearch && (
+            <button
+              type="button"
+              onClick={onClearSearch}
+              className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden />
+              <span>{t('검색 지우기', 'Clear search')}</span>
+            </button>
+          )}
+        </div>
+      ) : items.length === 0 ? (
         <div className="bento-card space-y-2 px-6 py-12 text-center">
           <div className="mx-auto flex size-9 items-center justify-center rounded-[8px] border border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-muted)]">
             <Inbox className="h-4 w-4" aria-hidden />
@@ -197,6 +303,8 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
             const pMeta = providerMeta(item.provider);
             const isPending = item.status === 'pending';
             const isHighlighted = highlightId === item.id;
+            const isFocused = focusedId === item.id;
+            const headingId = `${headingPrefix}-${item.id}`;
             const note = notes[item.id] ?? '';
             const showDiff = expandedDiffs[item.id] ?? true;
             let itemBusy = false;
@@ -218,9 +326,16 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
               <article
                 key={item.id}
                 ref={isHighlighted ? highlightRef : undefined}
-                tabIndex={isHighlighted ? -1 : undefined}
+                data-ny-card-id={item.id}
+                tabIndex={isFocused || isHighlighted ? 0 : -1}
+                aria-labelledby={headingId}
                 data-active={isHighlighted ? 'true' : undefined}
-                className="bento-card min-w-0 space-y-3 p-4 outline-none"
+                onPointerDown={() => onFocusItem?.(item.id)}
+                onFocus={e => onFocusItem?.(item.id, isCardFocusVisible(e))}
+                // The highlight style is unlayered CSS with its own box-shadow, so there the ring has to be important.
+                className={`bento-card min-w-0 scroll-mt-20 scroll-mb-4 space-y-3 p-4 outline-none ${
+                  isFocused && focusVisible ? `${CARD_FOCUS_RING} ${isHighlighted ? 'ring-2!' : ''}` : ''
+                }`}
               >
                 {/* Header */}
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -250,7 +365,7 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                         </span>
                       )}
                     </div>
-                    <h3 className="min-w-0 break-words wrap-anywhere text-[13.5px] font-bold text-[var(--ink)]">
+                    <h3 id={headingId} className="min-w-0 break-words wrap-anywhere text-[13.5px] font-bold text-[var(--ink)]">
                       {privacy ? `${botLabel} — ${txt.tabNeedsYou}` : item.title}
                     </h3>
                   </div>
@@ -304,7 +419,8 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                   <div className="space-y-1.5">
                     <button
                       type="button"
-                      onClick={() => setExpandedDiffs(p => ({ ...p, [item.id]: !showDiff }))}
+                      aria-expanded={showDiff}
+                      onClick={() => toggleDiff(item.id)}
                       className="inline-flex cursor-pointer items-center gap-1.5 font-mono-num text-[11px] font-semibold text-[var(--ink-secondary)] hover:text-[var(--ink)]"
                     >
                       <FileDiff className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden />
