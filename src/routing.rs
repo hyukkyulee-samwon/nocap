@@ -477,7 +477,7 @@ fn candidate<'a>(
     }
 
     let mut rec = rec.clone();
-    if !pool.windows.is_empty() {
+    if !pool.windows.is_empty() && std::env::var_os("LANE20_MUT").is_none_or(|m| m != "gauges") { // LANE20
         (rec.session_remaining, rec.weekly_remaining) = pool.gauges();
     }
     let depleted = pool.has_depleted_window()
@@ -490,7 +490,7 @@ fn candidate<'a>(
     } else {
         rec.weekly_remaining.or(rec.session_remaining)
     };
-    if rec.protected_pct > 0.0 && model.is_some() {
+    if rec.protected_pct > 0.0 && model.is_some() && std::env::var_os("LANE20_MUT").is_none_or(|m| m != "eligible") { // LANE20
         rec.eligible_remaining_pct = remaining.map(|p| (p - rec.protected_pct).max(0.0));
     }
     let protected = rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0);
@@ -879,6 +879,40 @@ mod tests {
         );
         assert!(acc.windows.try_remove(0).is_some());
         assert!(!resolve_record_model_quota(&acc, None).is_known);
+    }
+
+    #[test]
+    fn every_returned_row_shows_the_requested_model_pool() {
+        let claude = |id: &str, weekly, opus| {
+            let mut acc = account(Claude, weekly);
+            acc.id = id.into();
+            acc.windows.push(window("seven_day_opus", "Opus Weekly", opus, 700));
+            acc
+        };
+        let store = PersistedStore {
+            accounts: vec![claude("a", 90.0, 0.0), claude("b", 80.0, 60.0), claude("c", 70.0, 45.0)],
+            protected_capacity: vec![ProtectedCapacityPolicy {
+                provider: Claude,
+                protected_pct: 20.0,
+                protected_until: None,
+                note: None,
+            }],
+            ..Default::default()
+        };
+        let mut dash = advisor::build_dashboard_at(&store, NewsSnapshot::default(), "en", now());
+        dash.recommendations.sort_by(|a, b| a.account_id.cmp(&b.account_id));
+        let shown =
+            |r: &BurnRecommendation| (r.account_id.clone(), r.weekly_remaining, r.eligible_remaining_pct);
+        let query = RoutingQuery { model: Some("opus".into()), ..Default::default() };
+
+        let plan = plan_execution(&dash, &query);
+        assert_eq!(plan.blocking_reason.as_deref(), Some("Protected capacity"));
+        assert_eq!(shown(plan.selected.as_ref().unwrap()), ("a".into(), Some(0.0), Some(0.0)));
+        assert_eq!(shown(plan.alternative.as_ref().unwrap()), ("b".into(), Some(60.0), Some(40.0)));
+        let next: Vec<_> = next_recommendations(&dash, &query, &plan).map(|r| shown(&r)).collect();
+        assert_eq!(next, [("b".into(), Some(60.0), Some(40.0)), ("c".into(), Some(45.0), Some(25.0))]);
+        // The ranked rows still describe the account-wide pool.
+        assert_eq!(shown(&dash.recommendations[1]), ("b".into(), Some(80.0), Some(60.0)));
     }
 
     #[test]
