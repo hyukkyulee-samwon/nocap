@@ -31,8 +31,10 @@ fn uses_acp_uncached(home: &Path, resume: Option<&str>) -> bool {
     resume.map_or_else(|| home.join(".gemini/antigravity").is_dir(), |sid| desktop_only_under(home, sid))
 }
 
-fn acp_cache() -> &'static Mutex<HashMap<(PathBuf, Option<String>), (bool, std::time::Instant)>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<String>), (bool, std::time::Instant)>>> = OnceLock::new();
+type AcpCacheMap = HashMap<(PathBuf, Option<String>), (bool, std::time::Instant)>;
+
+fn acp_cache() -> &'static Mutex<AcpCacheMap> {
+    static CACHE: OnceLock<Mutex<AcpCacheMap>> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
@@ -144,6 +146,7 @@ impl AntigravityManager {
         Ok(cmd)
     }
 
+    #[allow(dead_code)]
     pub(super) fn uses_acp(home: Option<&Path>, resume: Option<&str>) -> bool {
         let Some(h) = home else { return false };
         acp_cache_get(h, resume).unwrap_or_else(|| {
@@ -331,6 +334,7 @@ impl AntigravityManager {
         Some(send_ack(p, ack).await)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn steer_stream_turn(
         &self, m: &HarnessManager, id: &str, p: &Pipe, turn: &str, input: &str,
         cwd: Option<&str>, settings: &AntigravitySettings,
@@ -479,6 +483,7 @@ impl AcpStream {
         self.segment += 1;
     }
 
+    #[optimize(speed)]
     fn update(&mut self, turn: &str, u: &Value, emit: &mut impl FnMut(Payload)) {
         match u["sessionUpdate"].as_str() {
             Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => {
@@ -546,6 +551,7 @@ impl AcpStream {
     }
 }
 
+#[optimize(speed)]
 fn acp_frame(m: &HarnessManager, p: &Arc<Pipe>, id: &str, frame: Value, stream: &mut AcpStream) {
     let sessions = &m.inner.antigravity.acp;
     let Some(method) = frame.get("method") else {
@@ -635,6 +641,7 @@ struct StreamState {
     asides: HashMap<String, String>,
 }
 
+#[optimize(speed)]
 fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value, stream: &mut StreamState) {
     if v["event"] == "init" {
         if m.bind(id, p, string(v, "conversation_id")) && let Some(model) = string(&v["init"], "model") {
@@ -810,6 +817,7 @@ impl StreamState {
         upsert(emit, i);
     }
 
+    #[optimize(speed)]
     fn payloads(&mut self, turn: &str, run: &str, v: &Value, emit: &mut impl FnMut(Payload)) {
         if self.run != run {
             self.run.clear(); self.run.push_str(run);

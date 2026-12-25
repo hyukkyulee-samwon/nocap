@@ -66,6 +66,7 @@ pub(crate) fn nonempty(v: Option<&str>) -> Option<&str> { v.map(str::trim).filte
 pub(crate) fn str_at<'a>(obj: Option<&'a Value>, ptr: &str) -> Option<&'a str> { nonempty(obj?.pointer(ptr)?.as_str()) }
 pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> { DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc)) }
 
+#[optimize(speed)]
 pub(crate) fn jwt_claims(jwt: &str) -> Option<Value> {
     let mut parts = jwt.split('.');
     let (_, claims, _, None) = (parts.next()?, parts.next()?, parts.next()?, parts.next()) else { return None };
@@ -162,7 +163,7 @@ impl<V: Clone> FileStatCache<V> {
         if let Some(key) = stat {
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             g.retain(|(p, _, _)| p != path);
-            if g.len() >= 16 { g.remove(0); }
+            if g.len() >= 16 { drop(g.try_remove(0)); }
             g.push((path.to_path_buf(), key, val));
         }
         out
@@ -172,6 +173,7 @@ impl<V: Clone> FileStatCache<V> {
     }
 }
 
+#[optimize(speed)]
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -179,17 +181,19 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[optimize(speed)]
 pub(crate) fn decode_security_hex(bytes: &[u8]) -> Vec<u8> {
     let raw = bytes.trim_ascii();
     let hv = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     if !raw.is_empty() && raw.len().is_multiple_of(2) && raw.iter().all(|b| hv(*b).is_some()) {
-        let dec: Vec<u8> = raw.chunks_exact(2).filter_map(|p| Some((hv(p[0])? << 4) | hv(p[1])?)).collect();
+        let dec: Vec<u8> = raw.as_chunks::<2>().0.iter().filter_map(|&[hi, lo]| Some((hv(hi)? << 4) | hv(lo)?)).collect();
         let t = dec.trim_ascii();
         if t.starts_with(b"{") || t.starts_with(KEYRING_PREFIX.as_bytes()) { return dec; }
     }
     bytes.to_vec()
 }
 
+#[optimize(speed)]
 pub(crate) fn decode_keyring_json(bytes: &[u8]) -> Option<Value> {
     let norm = decode_security_hex(bytes);
     let raw = norm.trim_ascii();
@@ -233,9 +237,9 @@ mod keychain {
         #[cfg(test)]
         fn CFGetTypeID(cf: CFTypeRef) -> usize;
         #[cfg(test)]
-        fn CFDataGetTypeID() -> usize;
+        safe fn CFDataGetTypeID() -> usize;
         #[cfg(test)]
-        fn CFStringGetTypeID() -> usize;
+        safe fn CFStringGetTypeID() -> usize;
         fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, len: CFIndex) -> CFTypeRef;
         #[cfg(test)]
         fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
@@ -289,7 +293,10 @@ mod keychain {
     }
 
     #[cfg(test)]
-    fn has_type(r: CFTypeRef, id: unsafe extern "C" fn() -> usize) -> bool { !r.is_null() && unsafe { CFGetTypeID(r) == id() } }
+    fn check_type_id(r: CFTypeRef, id: impl FnOnce() -> usize) -> bool { !r.is_null() && unsafe { CFGetTypeID(r) } == id() }
+
+    #[cfg(test)]
+    fn has_type(r: CFTypeRef, id: extern "C" fn() -> usize) -> bool { check_type_id(r, id) }
 
     #[cfg(test)]
     fn data_bytes(r: CFTypeRef) -> Option<Vec<u8>> {
@@ -307,8 +314,9 @@ mod keychain {
         let cap = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(r), UTF8) }.checked_add(1)?;
         let mut buf = vec![0u8; usize::try_from(cap).ok()?];
         if unsafe { CFStringGetCString(r, buf.as_mut_ptr(), cap, UTF8) } == 0 { return None; }
-        buf.truncate(buf.iter().position(|&b| b == 0)?);
-        String::from_utf8(buf).ok()
+        let (head, _) = buf.split_once(|&b| b == 0)?;
+        let cstr = std::ffi::CStr::from_bytes_with_nul(&buf[..=head.len()]).ok()?;
+        Some(cstr.display().to_string())
     }
 
     fn query(svc: &Cf, acct: Option<&Cf>, extra: &[(CFTypeRef, CFTypeRef)]) -> Result<Cf, String> {
@@ -320,6 +328,7 @@ mod keychain {
 
     fn status(st: OSStatus) -> Result<(), String> { if st == 0 { Ok(()) } else { Err(format!("OSStatus {st}")) } }
 
+    #[optimize(size)]
     fn write_ffi(service: &str, account: &str, data: &[u8]) -> Result<(), String> {
         let (svc, acct, val) = (Cf::string(service)?, Cf::string(super::valid_keychain_account(account)?)?, Cf::data(data)?);
         let value_key = unsafe { kSecValueData };
@@ -333,13 +342,14 @@ mod keychain {
         }
     }
 
+    #[optimize(size)]
     fn parse_security_account(metadata: &[u8]) -> Option<String> {
         let value = std::str::from_utf8(metadata).ok()?
             .lines().find_map(|l| l.trim().strip_prefix("\"acct\"<blob>="))?.trim();
         if let Some(raw) = value.strip_prefix("0x") {
             let hex = raw.split_whitespace().next()?.as_bytes();
             if !hex.len().is_multiple_of(2) { return None; }
-            let bytes = hex.chunks_exact(2)
+            let bytes = hex.as_chunks::<2>().0.iter()
                 .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
                 .collect::<Option<Vec<_>>>()?;
             return String::from_utf8(bytes).ok();
@@ -366,8 +376,15 @@ mod keychain {
             .map_err(|e| format!("{what} Keychain {op} 실패 ({e})"))
     }
 
-    #[derive(Debug)]
     pub(crate) struct KeychainEntry { pub account: Option<String>, pub data: Vec<u8> }
+    impl std::fmt::Debug for KeychainEntry {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("KeychainEntry")
+                .field("account", &self.account)
+                .field_with("data", |f| write!(f, "<redacted {}B>", self.data.len()))
+                .finish()
+        }
+    }
 
     pub(crate) async fn keychain_read_generic(what: &str, service: &str, account: Option<&str>) -> Result<Option<Vec<u8>>, String> {
         let mut args = vec!["find-generic-password", "-s", service];
@@ -379,6 +396,7 @@ mod keychain {
         else { Err(format!("{what} Keychain 읽기 실패 ({})", out.status)) }
     }
 
+    #[optimize(size)]
     pub(crate) async fn keychain_find_generic(what: &str, service: &str, account: Option<&str>) -> Result<Option<KeychainEntry>, String> {
         let mut meta_args = vec!["find-generic-password", "-s", service];
         if let Some(a) = account { meta_args.extend(["-a", a]); }
@@ -391,6 +409,7 @@ mod keychain {
         Ok(Some(KeychainEntry { account: resolved, data }))
     }
 
+    #[optimize(size)]
     pub(crate) async fn keychain_write_generic(what: &str, service: &str, account: &str, data: &[u8]) -> Result<(), String> {
         if let Some(line) = security_write_line(service, account, data)? {
             let mut child = Command::new("/usr/bin/security")
@@ -517,7 +536,7 @@ impl<K: PartialEq, V: Clone> TtlCache<K, V> {
         let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = self.ttl;
         m.retain(|(k, at, _)| k != &key && at.elapsed() <= ttl);
-        if m.len() >= 64 { m.remove(0); }
+        if m.len() >= 64 { drop(m.try_remove(0)); }
         m.push((key, Instant::now(), val));
     }
 }
@@ -543,6 +562,7 @@ pub async fn sync_account_with_mode(client: &Client, account: &mut AccountRecord
     }
 }
 
+#[optimize(size)]
 pub async fn discover_local_accounts(client: &Client, include_keychain: bool) -> Vec<AccountRecord> {
     let (codex, agy, claude) = tokio::join!(
         async { let mut a = codex::discover_local()?; sync_account(client, &mut a).await; Some(a) },
@@ -670,5 +690,23 @@ mod tests {
             win("seven_day", "Weekly (7d)", 604_800, 0.0, Some(now + Duration::days(2))),
         ]);
         assert!(find_idle_5h_windows(&claude_empty, now).is_empty());
+    }
+
+    #[test]
+    fn ttl_cache_try_remove_evicts_oldest_and_security_hex_decodes_chunks() {
+        let cache = TtlCache::new(std::time::Duration::from_secs(60));
+        for i in 0..70usize {
+            cache.put(i, i * 10);
+        }
+        for evicted in 0..6usize {
+            assert_eq!(cache.get(&evicted), None);
+        }
+        for retained in 6..70usize {
+            assert_eq!(cache.get(&retained), Some(retained * 10));
+        }
+
+        let json_payload = br#"{"ok":true}"#;
+        let hex = encode_hex(json_payload);
+        assert_eq!(decode_security_hex(hex.as_bytes()), json_payload);
     }
 }

@@ -200,6 +200,7 @@ async fn serve_request(req: Request, next: Next) -> Response {
     res
 }
 
+#[optimize(speed)]
 async fn authenticate(State(s): S, mut req: Request, next: Next) -> Response {
     let mut values = req.headers().get_all(header::AUTHORIZATION).iter();
     let (Some(value), None) = (values.next().and_then(|v| v.to_str().ok()), values.next()) else { return unauthorized(); };
@@ -302,10 +303,10 @@ async fn shared_threads(s: &GatewayState) -> Vec<HarnessThreadSummary> {
     threads
 }
 
+#[optimize(speed)]
 fn if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
     fn strip_weak(s: &str) -> &str {
-        let t = s.trim();
-        t.strip_prefix("W/").unwrap_or(t)
+        s.trim().trim_prefix("W/")
     }
     let current = strip_weak(current_etag);
     headers.get_all(header::IF_NONE_MATCH).iter().any(|val| {
@@ -350,6 +351,8 @@ impl Serialize for EtagCapability<'_> {
 struct HashWriter(Sha256);
 
 impl std::io::Write for HashWriter {
+    #[inline]
+    #[optimize(speed)]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.0.update(buf);
         Ok(buf.len())
@@ -357,6 +360,7 @@ impl std::io::Write for HashWriter {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+#[optimize(speed)]
 fn bootstrap_etag(payload: &Value) -> String {
     let mut writer = HashWriter(Sha256::new());
     let _ = serde_json::to_writer(&mut writer, &EtagPayload(payload));
@@ -428,7 +432,7 @@ struct SearchSessionsParams {
 }
 
 async fn search_sessions(State(s): S, Query(p): Query<SearchSessionsParams>) -> Response {
-    let q: String = s.bridge.normalize_search_query(p.q.trim()).chars().take(200).collect();
+    let q: String = s.bridge.normalize_search_query(p.q.trim()).into_chars().take(200).collect();
     if q.is_empty() {
         return json(RemoteSessionSearchReply { query: String::new(), hits: Vec::new(), truncated: false });
     }
@@ -549,6 +553,7 @@ fn valid_attachment_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+#[optimize(speed)]
 fn percent_decode_utf8(input: &str) -> String {
     fn hex_val(b: u8) -> Option<u8> {
         match b {
@@ -798,7 +803,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&e1).unwrap());
         assert!(if_none_match(&h, &e2));
-        h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(e1.strip_prefix("W/").unwrap()).unwrap());
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(e1.trim_prefix("W/")).unwrap());
         assert!(if_none_match(&h, &e2));
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         assert!(if_none_match(&h, &e3));

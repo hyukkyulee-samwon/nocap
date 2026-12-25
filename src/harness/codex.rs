@@ -476,6 +476,7 @@ pub(super) fn restore_forked(m: &HarnessManager, id: &str, turns: &Value) { rest
 fn idle(m: &HarnessManager, p: &Pipe) -> bool {
     !m.threads().values().any(|t| t.generation == p.generation && t.state.snapshot.thread.active_turn_id.is_some())
 }
+#[optimize(speed)]
 fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
     if let Some(method) = v["method"].as_str() {
         if let Some(id) = v.get("id") { approval(m, p, id, method, &v["params"]); }
@@ -510,6 +511,7 @@ fn warning_text(v: &Value) -> Option<String> {
     let parts: Vec<String> = ["message", "summary", "details"].into_iter().filter_map(|k| string(v, k)).filter(|s| !s.trim().is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
+#[optimize(speed)]
 fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -> Option<Update> {
     let delta = || Some((string(v, "itemId")?, string(v, "delta")?));
     let running = |id: String, kind: ChatItemKind, native: Value| {

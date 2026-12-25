@@ -51,6 +51,7 @@ pub fn read_local_auth_credentials() -> Option<AccountCredentials> {
     })
 }
 
+#[optimize(size)]
 pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     let creds = account.credentials.as_ref().ok_or("Codex 계정에 저장된 인증 정보가 없습니다")?;
     let access_token = nonempty(creds.access_token.as_deref()).ok_or("Access token이 없어 전환할 수 없습니다")?;
@@ -98,6 +99,7 @@ fn codex_path(home: &std::path::Path) -> String {
     format!("{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin", home.display(), home.display())
 }
 
+#[optimize(size)]
 pub async fn restart_local_daemon() -> Result<bool, String> {
     let Some(home) = dirs::home_dir() else { return Ok(false) };
     if !home.join(".codex/app-server-daemon/daemon.pid").exists() && !home.join(".codex/app-server-control/app-server-control.sock").exists() {
@@ -351,6 +353,7 @@ fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
     })
 }
 
+#[optimize(speed)]
 fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
     if let Some(plan) = value.get("plan_type").and_then(Value::as_str) { account.plan = Some(plan.to_owned()); }
     let mut windows = Vec::new();
@@ -379,6 +382,7 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
     Ok(())
 }
 
+#[optimize(speed)]
 fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsageProfileStats> {
     let stats = value.get("stats")?.as_object()?;
     let peak_daily_tokens = stats.get("peak_daily_tokens").and_then(Value::as_u64);
@@ -415,6 +419,7 @@ fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsagePr
     })
 }
 
+#[optimize(speed)]
 fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
     let now = Utc::now();
     let Some(credits) = value.get("credits").and_then(Value::as_array) else { return vec![] };

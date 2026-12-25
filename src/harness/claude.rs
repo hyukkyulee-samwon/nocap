@@ -436,6 +436,8 @@ struct Stream {
     sub: HashMap<String, Blocks>,
     parent_turns: HashMap<String, String>,
 }
+type TurnResultContext = (Option<String>, Option<(Option<String>, bool)>);
+
 impl Stream {
     fn blocks(&mut self, parent: Option<&str>) -> &mut Blocks {
         match parent {
@@ -457,7 +459,7 @@ impl Stream {
     }
     fn resolve_context(
         &mut self, m: &HarnessManager, id: &str, parent: Option<&str>, need_turn: bool, need_result: bool,
-    ) -> Option<(Option<String>, Option<(Option<String>, bool)>)> {
+    ) -> Option<TurnResultContext> {
         let cached = need_turn.then(|| parent.and_then(|p| self.parent_turns.get(p).cloned())).flatten();
         let threads = m.threads();
         let r = threads.get(id).filter(|r| m.visible(r))?;
@@ -469,6 +471,7 @@ impl Stream {
         let res = need_result.then(|| (r.state.snapshot.thread.model.clone(), r.state.snapshot.thread.status == ThreadRunStatus::Stopping));
         Some((turn, res))
     }
+    #[optimize(speed)]
     fn frame(&mut self, m: &HarnessManager, p: &Arc<Pipe>, id: &str, v: &Value) {
         let Some(kind) = v["type"].as_str() else { return };
         if kind == "stream_event" {
@@ -568,6 +571,7 @@ impl Stream {
             _ => {}
         }
     }
+    #[optimize(speed)]
     fn partial(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
         let (e, b) = (&v["event"], &v["event"]["content_block"]);
         let index = e["index"].as_u64().unwrap_or_default();
@@ -599,6 +603,7 @@ impl Stream {
             _ => {}
         }
     }
+    #[optimize(speed)]
     fn assistant(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
         let msg = &v["message"];
         let native = string(msg, "id");
