@@ -189,6 +189,29 @@ async fn deleted_login_stays_deleted_until_the_user_signs_in_again() {
 }
 
 #[tokio::test]
+async fn a_manual_entry_on_the_same_email_does_not_keep_a_deleted_login_importable() {
+    let mut manual = account("manual", ProviderKind::Antigravity);
+    (manual.source, manual.credentials, manual.email) = (AccountSource::Manual, None, Some("g@example.test".into()));
+    let store = store_with(vec![manual, account("g", ProviderKind::Antigravity)]);
+    assert!(store.delete_account("g").await.unwrap());
+    assert!(store.is_removed_login(ProviderKind::Antigravity, None, Some("g@example.test")).await);
+    cleanup(&store);
+}
+
+#[tokio::test]
+async fn a_switch_that_ends_after_a_deletion_does_not_name_the_deleted_account() {
+    let store = store_with(vec![account("from", ProviderKind::Codex), account("other", ProviderKind::Codex)]);
+    let mut late = audit(ProviderKind::Codex, "switched", "manual", 0);
+    (late.to_account_id, late.to_label) = (Some("other".into()), Some("Other".into()));
+    assert!(store.delete_account("from").await.unwrap());
+    store.record_switch_audit(late).await.unwrap();
+    let kept = &store.snapshot().await.switch_audit[0];
+    assert_eq!((kept.from_account_id.as_deref(), kept.from_label.as_deref()), (None, None));
+    assert_eq!((kept.to_account_id.as_deref(), kept.to_label.as_deref()), (Some("other"), Some("Other")));
+    cleanup(&store);
+}
+
+#[tokio::test]
 async fn deleting_a_manual_entry_does_not_block_a_real_login() {
     let mut manual = account("manual", ProviderKind::Claude);
     (manual.source, manual.credentials) = (AccountSource::Manual, None);
@@ -323,6 +346,17 @@ fn an_elapsed_window_counts_as_refilled() {
     assert_eq!((w.effective_remaining_pct_at(now()), w.effective_remaining_pct_at(reset)), (None, Some(100.0)));
     w.resets_at = None;
     assert!(!w.is_elapsed_at(now()));
+}
+
+#[test]
+fn an_empty_account_whose_login_stopped_working_still_asks_for_failover() {
+    let mut acc = account("c", ProviderKind::Codex);
+    acc.windows = vec![weekly(0.0, -1)];
+    assert!(!is_account_depleted_for_failover_at(&acc, None, now()), "its week is over, so it refilled");
+    acc.last_error = Some("HTTP 401 Unauthorized".into());
+    assert!(is_account_depleted_for_failover_at(&acc, None, now()), "no sync can confirm the refill");
+    acc.last_error = Some("HTTP 429 Too Many Requests".into());
+    assert!(!is_account_depleted_for_failover_at(&acc, None, now()));
 }
 
 #[test]
@@ -467,7 +501,7 @@ fn a_failover_that_keeps_failing_takes_one_slot() {
 
 #[tokio::test]
 async fn switch_audit_is_capped_saved_and_summarized() {
-    let store = store_with(vec![]);
+    let store = store_with(vec![account("from", ProviderKind::Codex)]);
     assert_eq!(store.snapshot().await.auto_failover_status_summary(), AutoFailoverStatusSummary::default());
     for i in 0..70 { assert!(store.record_switch_audit(audit(ProviderKind::Codex, "switched", &format!("r{i}"), i)).await.unwrap()); }
     assert!(store.record_switch_audit(audit(ProviderKind::Claude, "skipped", "no candidate", 70)).await.unwrap());

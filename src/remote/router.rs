@@ -137,7 +137,7 @@ struct QueueReceipt { key: Digest32, request: Digest32, created: Instant, outcom
 
 /// Remembers recent queue commands (oldest first) so a retried request is not queued twice.
 #[derive(Default)]
-struct QueueReceipts(Mutex<VecDeque<QueueReceipt>>);
+pub(super) struct QueueReceipts(Mutex<VecDeque<QueueReceipt>>);
 
 impl QueueReceipts {
     /// Returns the shared outcome for this command, or `None` if its id already names a different request.
@@ -166,8 +166,13 @@ struct GatewayState { auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, pair
 type S = State<GatewayState>;
 type Device = Extension<AuthenticatedDevice>;
 
+#[cfg(test)]
 pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>) -> Router {
-    let state = GatewayState { auth, bridge, pairing: Arc::new(RateLimiter::new(5, 60, Duration::from_secs(60))), queue_receipts: Arc::default() };
+    build_remote_router_with_receipts(auth, bridge, Arc::default())
+}
+
+pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, queue_receipts: Arc<QueueReceipts>) -> Router {
+    let state = GatewayState { auth, bridge, pairing: Arc::new(RateLimiter::new(5, 60, Duration::from_secs(60))), queue_receipts };
     let writes = Router::new()
         .route("/api/remote/threads", post(create_thread))
         .route("/api/remote/threads/{id}/turns", post(send_turn))

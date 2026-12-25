@@ -250,17 +250,18 @@ impl Store {
             s.usage_ledger.remove(id);
             s.api_credit_vaults.remove(id);
             s.active_api_accounts.retain(|_, v| v != id);
+            // A manual entry holds no login: it neither keeps one importable nor has one to keep away.
+            let holds_login = |a: &AccountRecord| a.source != AccountSource::Manual || a.credentials.is_some();
             // An identity that another saved account still uses (a second workspace on the same email) stays importable.
             let ext_id = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()).map(|v| v.trim().to_owned());
             let email = |a: &AccountRecord| a.email.as_deref().map(|v| v.trim().to_ascii_lowercase());
             let unshared = |key: &dyn Fn(&AccountRecord) -> Option<String>| {
-                key(&gone).filter(|v| !s.accounts.iter().any(|a| a.provider == gone.provider && key(a).as_ref() == Some(v)))
+                key(&gone).filter(|v| !s.accounts.iter().any(|a| holds_login(a) && a.provider == gone.provider && key(a).as_ref() == Some(v)))
             };
             // A Codex login is its workspace id. Another workspace on the same email was not deleted.
             let by_id_only = gone.provider == ProviderKind::Codex && ext_id(&gone).is_some_and(|v| !v.is_empty());
             let (ext_id, email) = (unshared(&ext_id), if by_id_only { None } else { unshared(&email) });
-            // A manual entry holds no login, so there is nothing to keep discovery from finding.
-            if gone.source != AccountSource::Manual || gone.credentials.is_some() {
+            if holds_login(&gone) {
                 s.record_removed_login(gone.provider, ext_id.as_deref(), email.as_deref(), Utc::now());
             }
             // The switch history keeps the event but not whose account it was: labels are often the email.
@@ -276,8 +277,12 @@ impl Store {
         self.read_arc().is_removed_login(provider, external_id, email)
     }
 
-    pub async fn record_switch_audit(&self, record: AccountSwitchAuditRecord) -> Result<bool, String> {
+    pub async fn record_switch_audit(&self, mut record: AccountSwitchAuditRecord) -> Result<bool, String> {
         self.mutate_if(|s| {
+            // An account deleted while the switch was running must not be named again.
+            let gone = |id: &Option<String>| id.as_ref().is_some_and(|id| !s.accounts.iter().any(|a| a.id == *id));
+            if gone(&record.from_account_id) { (record.from_account_id, record.from_label) = (None, None); }
+            if gone(&record.to_account_id) { (record.to_account_id, record.to_label) = (None, None); }
             let changed = s.record_switch_audit(record);
             (changed, changed)
         }).await

@@ -3,7 +3,10 @@ pub mod auth;
 pub mod router;
 
 pub use auth::{AuthenticatedDevice, RemoteAuthStore};
-pub use router::{BridgeFuture, RemoteBridge, build_remote_router};
+pub use router::{BridgeFuture, RemoteBridge};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use router::build_remote_router;
 
 use axum::Extension;
 use chat_protocol::RemoteStatus;
@@ -1127,26 +1130,6 @@ async fn serve_tcp(listener: TcpListener, router: axum::Router, mut stopped: wat
         .with_graceful_shutdown(async move { let _ = stopped.wait_for(|v| *v).await; }).await
 }
 
-async fn serve_with_fallback(
-    primary: impl Future<Output = std::io::Result<()>>,
-    fallback: Option<impl Future<Output = std::io::Result<()>>>,
-) -> std::io::Result<()> {
-    let Some(direct) = fallback else { return primary.await };
-    tokio::try_join!(primary, direct)?;
-    Ok(())
-}
-
-async fn bind_tailscale_fallback(ts: &TailscaleInfo, port: u16) -> Option<(TcpListener, String)> {
-    let addr = SocketAddr::new(IpAddr::V4(ts.ipv4), port);
-    match TcpListener::bind(addr).await.and_then(|listener| Ok((listener.local_addr()?, listener))) {
-        Ok((bound, listener)) => Some((listener, format!("http://{bound}"))),
-        Err(err) => {
-            tracing::warn!("Tailscale fallback unavailable at {addr}, continuing with Cloudflare: {err}");
-            None
-        }
-    }
-}
-
 #[derive(Default)]
 struct EdgeState {
     last_verified: Option<SystemTime>,
@@ -1270,6 +1253,8 @@ type TunnelRotated = Arc<dyn Fn(&str, usize, bool) + Send + Sync>;
 
 pub struct RemoteGateway {
     pub auth: RemoteAuthStore,
+    // Detached queue requests can finish after their listener shuts down.
+    queue_receipts: Arc<router::QueueReceipts>,
     pub(crate) disable_generation: AsyncMutex<u64>,
     status: Arc<Mutex<RemoteStatus>>,
     tailscale: Arc<AsyncMutex<TailscaleCache>>,
@@ -1292,7 +1277,7 @@ impl RemoteGateway {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| quick_tunnel_url(s.trim()));
         Self {
-            auth, disable_generation: AsyncMutex::new(0),
+            auth, queue_receipts: Arc::default(), disable_generation: AsyncMutex::new(0),
             status: Arc::new(Mutex::new(RemoteStatus {
                 enabled: false, listening: false, port: 4748, bind_address: Ipv4Addr::LOCALHOST.to_string(),
                 tailscale_ip: None, tailscale_dns: None, tailscale_https_enabled: false, suggested_endpoint: None, tunnel_url: None,
@@ -1305,6 +1290,10 @@ impl RemoteGateway {
             #[cfg(test)] cloudflared_binary: None, #[cfg(test)] skip_external_cloudflare_probe: false,
             storage_error: Mutex::new(None), running: AsyncMutex::new(None), signals: Arc::default(),
         }
+    }
+
+    pub(crate) fn build_router(&self, bridge: Arc<dyn RemoteBridge>) -> axum::Router {
+        router::build_remote_router_with_receipts(self.auth.clone(), bridge, self.queue_receipts.clone())
     }
 
     pub fn is_enabled(&self) -> bool { self.status.lock().unwrap().enabled }
@@ -1499,13 +1488,7 @@ impl RemoteGateway {
         let sidecar = self.auth.sidecar_path(QUICK_TUNNEL_SIDECAR);
         let (shutdown, mut stopped) = watch::channel(false);
         let proxied = match mode { TunnelMode::None => router::ProxiedBy::Direct, TunnelMode::Cloudflare => router::ProxiedBy::Cloudflare, TunnelMode::TailscaleServe => router::ProxiedBy::TailscaleServe };
-        // Clone the base router so both transports share the pairing rate limiter.
-        let router = build_remote_router(self.auth.clone(), bridge).layer(Extension(stopped.clone()));
-        let (fallback, mut direct_endpoint) = if mode == TunnelMode::Cloudflare && let Some(ts) = &tailscale {
-            bind_tailscale_fallback(ts, port).await.unzip()
-        } else { (None, None) };
-        let fallback = fallback.map(|tcp| serve_tcp(tcp, router.clone().layer(Extension(router::ProxiedBy::Direct)), stopped.clone()));
-        let router = router.layer(Extension(proxied));
+        let router = self.build_router(bridge).layer(Extension(stopped.clone())).layer(Extension(proxied));
         #[cfg(test)]
         let (sidecar_exe, cf_bin, skip_probe) = (self.sidecar_binary.as_deref(), self.cloudflared_binary.clone(), self.skip_external_cloudflare_probe);
         #[cfg(not(test))]
@@ -1519,15 +1502,15 @@ impl RemoteGateway {
             let (h, url, adopted) = start_or_adopt_cloudflare_unix(&bin, &sock_path, sidecar_path, sidecar_exe).await.map_err(|e| fail(&e))?;
             let unix_router = router.layer(Extension(axum::extract::ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))));
             let server = std::future::IntoFuture::into_future(axum::serve(unix, unix_router).with_graceful_shutdown(async move { let _ = stopped.wait_for(|v| *v).await; }));
-            return self.finish_start(running, serve_with_fallback(server, fallback), shutdown, ManagedTunnel::Cloudflare(h), mode, port, format!("unix:{REMOTE_UNIX_SOCKET_NAME}"), Some(url), direct_endpoint, adopted || skip_probe).await;
+            return self.finish_start(running, server, shutdown, ManagedTunnel::Cloudflare(h), mode, port, format!("unix:{REMOTE_UNIX_SOCKET_NAME}"), Some(url), None, adopted || skip_probe).await;
         }
         let listener = TcpListener::bind(SocketAddr::new(ip, port)).await.map_err(|_| fail("remote listener bind failed"))?;
         let addr = listener.local_addr().map_err(|_| fail("remote listener address unavailable"))?;
         let (tunnel, url, adopted) = ManagedTunnel::start_tcp(mode, addr.port(), tailscale.as_ref(), sidecar.as_deref(), cf_bin).await.map_err(|e| fail(&e))?;
-        let server = serve_with_fallback(serve_tcp(listener, router, stopped), fallback);
-        if !ip.is_loopback() && tailscale.as_ref().is_some_and(|ts| ip == IpAddr::V4(ts.ipv4)) {
-            direct_endpoint = Some(format!("http://{addr}"));
-        }
+        let server = serve_tcp(listener, router, stopped);
+        // Plain HTTP only where the user chose the Tailscale address. As an automatic alternate, a phone that is
+        // off the tailnet would send its token unencrypted to whoever has that address on its own network.
+        let direct_endpoint = (!ip.is_loopback()).then(|| format!("http://{addr}"));
         self.finish_start(running, server, shutdown, tunnel, mode, addr.port(), ip.to_string(), url, direct_endpoint, adopted || skip_probe).await
     }
 
@@ -1697,19 +1680,16 @@ mod tunnel_tests {
     }
 
     #[tokio::test]
-    async fn edge_recycle_drains_both_listeners_and_preserves_desired_enabled() {
+    async fn edge_recycle_drains_the_listener_and_preserves_desired_enabled() {
         let gw = RemoteGateway::default();
         let (shutdown, stopped) = watch::channel(false);
         let drained = Arc::new(AtomicU32::new(0));
-        let listener = |mut rx: watch::Receiver<bool>| {
-            let drained = drained.clone();
-            async move {
-                drop(rx.wait_for(|v| *v).await.unwrap());
-                drained.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
+        let (mut rx, count) = (stopped, drained.clone());
+        let server = async move {
+            drop(rx.wait_for(|v| *v).await.unwrap());
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         };
-        let server = serve_with_fallback(listener(stopped.clone()), Some(listener(stopped)));
         let url = "https://fixture.trycloudflare.com";
         let direct = "http://100.64.1.2:4748";
         let s = gw.finish_start(gw.running.lock().await, server, shutdown.clone(), ManagedTunnel::None,
@@ -1746,7 +1726,7 @@ mod tunnel_tests {
         assert!(gw.is_enabled() && !*shutdown.borrow());
         assert_eq!(edge.check(&shutdown, std::future::ready(EdgeProbeOutcome::Failed)).await.unwrap_err(), TUNNEL_NOT_READY);
         timeout(Duration::from_secs(1), gw.signals.stopped.notified()).await.expect("recycle hung");
-        assert_eq!(drained.load(Ordering::Relaxed), 2);
+        assert_eq!(drained.load(Ordering::Relaxed), 1);
         let s = gw.status();
         assert!(s.desired_enabled && !s.enabled && !s.listening);
         assert!(s.alternate_endpoints.is_empty() && gw.advertised_endpoints().is_empty());

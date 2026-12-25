@@ -855,7 +855,7 @@ pub fn assemble_relay_prompt(
 
 pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: Provider) -> Result<(), String> {
     let target_kind = provider_kind(target);
-    if !dash.accounts.iter().any(|a| a.enabled && a.provider == target_kind) {
+    if !dash.accounts.iter().any(|a| (a.enabled || a.is_active_local) && a.provider == target_kind) {
         return Ok(());
     }
     let query = crate::routing::RoutingQuery {

@@ -1697,13 +1697,29 @@ impl BotManager {
                 let api_proxy_token = runner::requires_api_credit_proxy(&req.bot)
                     .then(|| inner.host.api_proxy_token())
                     .flatten();
-                runner::execute_bot_run_with_proxy_token(
+                let before = if api_proxy_token.is_some() {
+                    settled_credit_spend(&*inner.host, req.account_id.as_deref()).await
+                } else {
+                    None
+                };
+                let mut exec = runner::execute_bot_run_with_proxy_token(
                     req.clone(),
                     &bins,
                     cancel_rx,
                     api_proxy_token,
                 )
-                .await
+                .await;
+                // The proxy can settle tool calls even when the CLI exits without stdout.
+                if let Some((cycle, start)) = before
+                    && let Some((end_cycle, end)) =
+                        settled_credit_spend(&*inner.host, req.account_id.as_deref()).await
+                {
+                    // A new cycle starts from zero with its first request, which this run made.
+                    let spent = if cycle == end_cycle { end - start } else { end };
+                    let cost = &mut exec.record.est_cost_usd;
+                    if spent > 0.0 { *cost = Some(cost.unwrap_or_default().max(spent)); }
+                }
+                exec
             };
             // A panic must still finalize the run, or the bot would stay `Running` forever.
             let exec = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
@@ -2067,6 +2083,19 @@ impl BotManager {
         self.inner.bump_generation();
         Ok(())
     }
+}
+
+async fn settled_credit_spend(
+    host: &dyn BotHost,
+    account_id: Option<&str>,
+) -> Option<(Option<String>, f64)> {
+    let id = account_id?;
+    let store = host.store_snapshot().await;
+    let vault = store.api_credit_vaults.get(id)?;
+    if !vault.spent_usd.is_finite() || vault.spent_usd < 0.0 || !store.accounts.iter().any(|a| a.id == id) {
+        return None;
+    }
+    Some((vault.cycle_key.clone(), vault.spent_usd))
 }
 
 async fn finalize_bot_run(
@@ -2903,6 +2932,10 @@ mod tests {
             Box::pin(async { Vec::new() })
         }
 
+        fn api_proxy_token(&self) -> Option<String> {
+            Some("mock-proxy-token".to_owned())
+        }
+
         fn notify_bot_event(
             &self,
             _provider: Option<ProviderKind>,
@@ -3163,6 +3196,52 @@ mod tests {
             let mode = std::fs::metadata(&runs_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "bot_runs.json must have strict 0600 permissions");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_credit_run_without_stdout_charges_settled_spend() {
+        let tmp = TempDirGuard::new("credit-spend");
+        // A permanent error keeps retry backoff from masking the spend cap.
+        let bins = write_mock_cli(
+            tmp.path(),
+            "mock-fail.sh",
+            ": > started\nwhile [ ! -f settled ]; do sleep 0.01; done\necho unauthorized >&2\nexit 1",
+        );
+        let host = TestHost::with_healthy_codex();
+        Arc::make_mut(&mut *host.store.write().unwrap()).api_credit_vaults.insert(
+            "codex-1".to_owned(),
+            crate::models::ApiCreditVaultMeta {
+                cycle_key: Some("2026-12-01".to_owned()),
+                spent_usd: 4.0,
+                ..Default::default()
+            },
+        );
+        let mgr = BotManager::load(tmp.path().join("data"), host.clone()).with_bins(bins);
+        let mut req = sample_create_req(tmp.path().to_str().unwrap());
+        req.schedule.active_hours = None;
+        req.gate.trigger = QuotaTriggerMode::ExpiringApiCredit { within_days: 3, min_remaining_usd: 0.0 };
+        req.gate.max_daily_spend_usd = Some(1.0);
+        let id = mgr.create_bot(req).await.unwrap().spec.id;
+        let run = mgr.dispatch_run(&id, BotRunTrigger::Manual, true, true).await.unwrap();
+        assert!(matches!(run, DispatchRunOutcome::Started { .. }));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !tmp.path().join("started").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Arc::make_mut(&mut *host.store.write().unwrap()).api_credit_vaults
+                .get_mut("codex-1").unwrap().spent_usd = 5.25;
+            std::fs::write(tmp.path().join("settled"), "").unwrap();
+            while mgr.active_run_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+
+        let runs = mgr.list_runs(&id, 1).await.unwrap();
+        assert_eq!(runs.runs[0].outcome, BotRunOutcome::Failed);
+        assert_eq!(runs.runs[0].est_cost_usd, Some(1.25));
+        assert_eq!(mgr.get_bot(&id).await.unwrap().spend_today_usd, 1.25);
+        assert_eq!(mgr.dry_run(&id).await.unwrap().gate.deny_reason, Some(GateDenyReason::DailySpendCapReached));
     }
 
     #[tokio::test]

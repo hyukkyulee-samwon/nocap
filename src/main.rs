@@ -1791,6 +1791,8 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
         }
         let previous = snapshot.accounts.iter().find(|a| accounts_match(a, &acc));
         if startup && previous.is_some() { continue; }
+        // Known when this scan began and gone now: deleted meanwhile, which is the later decision.
+        if previous.is_none() && existing.accounts.iter().any(|a| accounts_match(a, &acc) || antigravity_discovery_conflicts(a, &acc)) { continue; }
         // A deleted account comes back only when the user asks for a scan or signs in again.
         if startup && previous.is_none() {
             let ext_id = acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
@@ -1801,7 +1803,7 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
             updated += 1;
             continue;
         }
-        let id = previous.map_or(&acc.id, |p| &p.id);
+        let (id, known) = (previous.map_or(&acc.id, |p| &p.id), previous.is_some());
         let lock = state.account_locks.lock_for_account(id).await;
         let _guard = lock.lock().await;
         let previous = if acc.provider == ProviderKind::Antigravity {
@@ -1811,6 +1813,7 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
         } else {
             state.store.account_by_id(id).await
         };
+        if known && previous.is_none() { continue; } // Deleted while this waited for its lock.
         if !initial_import && acc.provider == ProviderKind::Antigravity && acc.credentials.is_some() {
             if let Some(prev) = &previous && let Some(live) = acc.credentials.take() {
                 acc.credentials = prev.credentials.clone();
@@ -3727,23 +3730,35 @@ async fn run_auto_failover(state: &Arc<AppState>) {
             state.failover_suggested.lock().await.remove(&provider);
             continue;
         }
-        let Some(backup) = select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref(), &dash.protected_capacity, now) else {
+        let mut candidates = dash.accounts.clone();
+        let mut verified = Vec::new();
+        let backup = loop {
+            let Some(b) = select_failover_backup(provider, &candidates, cur, active_codex_aid.as_deref(), &dash.protected_capacity, now).cloned() else { break None };
+            // An elapsed window only counts as full until a sync says otherwise, so ask before switching to it.
+            if !auto || verified.contains(&b.id) || !b.windows.iter().any(|w| w.is_elapsed_at(now)) { break Some(b); }
+            let synced = sync_account_serialized(state, &b.id).await;
+            match synced.filter(|s| s.last_error.is_none() && s.last_synced_at.is_some_and(|t| t >= now)) {
+                Some(s) => {
+                    // Choose again: the fresh numbers may leave nothing above the protected reserve.
+                    for a in candidates.iter_mut().filter(|a| a.id == b.id) {
+                        a.session_5h_mode = Some(s.session_5h_mode());
+                        a.windows = s.windows.clone();
+                    }
+                    verified.push(b.id);
+                }
+                None => candidates.retain(|a| a.id != b.id),
+            }
+        };
+        let Some(backup) = backup else {
             if auto && first_failover_report(state, provider, format!("no_backup:{}", failover_suggestion_key(provider, cur, now)), now).await {
                 let from = Some((cur.id.clone(), cur.label.clone()));
                 record_switch_audit(state, provider, from, None, false, ("skipped", "auto_failover: no_backup".into())).await;
             }
             continue;
         };
-        let mut backup_windows = backup.windows.clone();
-        // An elapsed window only counts as full until a sync says otherwise, so ask before switching to it.
-        if auto && backup_windows.iter().any(|w| w.is_elapsed_at(now)) && let Some(synced) = sync_account_serialized(state, &backup.id).await {
-            // Empty after all: the next pass picks from the fresh numbers.
-            if routing::is_account_depleted_for_failover_at(&synced, None, now) { continue; }
-            backup_windows = synced.windows;
-        }
-        let backup_rem = failover_primary_windows(provider, &backup_windows).into_iter()
+        let backup_rem = failover_primary_windows(provider, &backup.windows).into_iter()
             .find(|w| is_aggregate_weekly_window(w))
-            .or_else(|| failover_primary_windows(provider, &backup_windows).into_iter().next())
+            .or_else(|| failover_primary_windows(provider, &backup.windows).into_iter().next())
             .and_then(|w| w.effective_remaining_pct_at(now)).map(|r| format!("{r:.0}% 남음")).unwrap_or_else(|| "여유 있음".into());
 
         if !auto {

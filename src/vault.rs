@@ -466,10 +466,12 @@ fn recover_corrupt_manifest(vault_dir: &Path, path: PathBuf) -> Arc<VaultManifes
     let mut manifest = rebuild_manifest_from_shards(vault_dir);
     manifest.auto_sync = !auto_sync_off;
     match quarantined {
-        Ok(_) => {
+        Ok(kept) => {
             tracing::warn!(sessions = manifest.sessions.len(), "vault manifest was corrupt; quarantined it and rebuilt the index from month shards");
             if let Err(e) = save_manifest_at(vault_dir, &manifest) {
                 tracing::warn!("rebuilt vault manifest could not be saved: {e}");
+                // Without any manifest the next load would forget an opt-out from archiving, so recover again then.
+                let _ = fs::rename(kept, &path);
             }
         }
         // Never write over bytes we failed to preserve.

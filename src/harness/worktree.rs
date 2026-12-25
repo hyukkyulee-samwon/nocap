@@ -689,6 +689,10 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch)
         });
         if added.is_none() {
+            // A checkout stopped halfway is already registered, and locked while it is being made.
+            if same_directory(&parent_dir, &parent) && real_directory(&path) {
+                git(&repo.root, &["worktree", "remove", "--force", "--force", &text(&path)], CHECKOUT_TIMEOUT);
+            }
             remove_res();
             release_branch();
             return Err(failed.into());
@@ -711,17 +715,17 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
 }
 
 pub fn remove_worktree(path: &str) -> Result<()> {
-    remove_worktree_with_branch_flag(path, "-d")
+    remove_worktree_with(path, "-d", &["--force"])
 }
 
 /// Force-removes a nocap-managed worktree AND force-deletes its `nocap/<slug>` branch (`git branch -D`),
 /// used when explicitly discarding, dismissing, expiring, or deleting unmerged bot worktrees.
 #[allow(dead_code)]
 pub fn remove_worktree_force(path: &str) -> Result<()> {
-    remove_worktree_with_branch_flag(path, "-D")
+    remove_worktree_with(path, "-D", &["--force"])
 }
 
-fn remove_worktree_with_branch_flag(path: &str, branch_delete_flag: &str) -> Result<()> {
+fn remove_worktree_with(path: &str, branch_delete_flag: &str, force: &[&str]) -> Result<()> {
     let path = expand(path).canonicalize().map_err(|_| "worktree_not_found")?;
     ensure_unforged_worktree_entry(&path)?;
     let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
@@ -731,7 +735,8 @@ fn remove_worktree_with_branch_flag(path: &str, branch_delete_flag: &str) -> Res
         .iter()
         .find(|w| w.is_nocap_managed && w.path == wanted)
         .ok_or("not_a_nocap_worktree")?;
-    retry_quick_failure(|| git(&repo.root, &["worktree", "remove", "--force", &wanted], CHECKOUT_TIMEOUT))
+    let args = [&["worktree", "remove"][..], force, &[wanted.as_str()]].concat();
+    retry_quick_failure(|| git(&repo.root, &args, CHECKOUT_TIMEOUT))
         .ok_or("worktree_remove_failed")?;
     if let Some(branch) = &entry.branch {
         let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, branch], QUERY_TIMEOUT);
@@ -847,7 +852,8 @@ pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
     let _ = git(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     Ok(managed_worktrees(&repo.root, active)?.into_iter()
-        .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0) && remove_worktree(&w.path).is_ok())
+        // Not forced: git checks again and keeps a checkout that someone wrote into since.
+        .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0) && remove_worktree_with(&w.path, "-d", &[]).is_ok())
         .map(|w| w.path)
         .collect())
 }

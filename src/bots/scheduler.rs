@@ -838,6 +838,14 @@ pub(crate) async fn run_tick_at(
     held.sort_by_key(|(_, rt, _, _)| rt.deferred_until);
 
     for planned in regular {
+        // A manual run while the bots before it were dispatched may have used up this slot or hold.
+        if matches!(planned.2, DueAction::Dispatch { .. })
+            && !mgr.get_bot(&planned.0.id).await.is_ok_and(|b| {
+                (b.next_run_at, b.deferred_until) == (planned.1.next_run_at, planned.1.deferred_until)
+            })
+        {
+            continue;
+        }
         apply_planned_action(mgr, planned, in_wake_grace, now).await;
     }
 

@@ -133,8 +133,9 @@ impl StagedUploads {
     }
 }
 
+#[derive(Clone)]
 struct AppRemoteBridge {
-    state: Weak<AppState>, harness: harness::HarnessManager, auth: remote::RemoteAuthStore, recent: RecentCache,
+    state: Weak<AppState>, harness: harness::HarnessManager, auth: remote::RemoteAuthStore, recent: Arc<RecentCache>,
     attachments: PathBuf, staged_uploads: Arc<StagedUploads>,
 }
 pub fn remote_bridge(state: &Arc<AppState>) -> Arc<dyn RemoteBridge> {
@@ -150,7 +151,7 @@ pub(crate) fn remote_bridge_with(
     attachments: PathBuf, staged_uploads: Arc<StagedUploads>,
 ) -> Arc<dyn RemoteBridge> {
     Arc::new(AppRemoteBridge {
-        state, harness: harness.remote_only(), auth, recent: RecentCache::default(), attachments, staged_uploads,
+        state, harness: harness.remote_only(), auth, recent: Arc::default(), attachments, staged_uploads,
     })
 }
 
@@ -170,6 +171,17 @@ impl AppRemoteBridge {
         if dev.allow_write && self.staged_uploads.contains(&dev.device_id, id, Instant::now()) { return true; }
         let (harness, id) = (self.harness.clone(), id.to_owned());
         tokio::task::spawn_blocking(move || thread_references_attachment(&harness, &id)).await.unwrap_or(false)
+    }
+    fn ws_attachment_resolver(&self, device_id: String) -> harness::ws::ResolveAttachment {
+        let bridge = Arc::new(self.clone());
+        Arc::new(move |id| {
+            let (bridge, dev) = (bridge.clone(), bridge.auth.device(&device_id));
+            Box::pin(async move {
+                let dev = dev?;
+                if !bridge.may_use_attachment(&dev, &id).await { return None; }
+                Some(bridge.attachments.join(id).to_string_lossy().into_owned())
+            })
+        })
     }
     async fn store_staged(
         &self, dev: AuthenticatedDevice,
@@ -952,9 +964,10 @@ impl RemoteBridge for AppRemoteBridge {
             } else {
                 harness::ws::WsHeartbeat::direct()
             };
+            let resolve = self.ws_attachment_resolver(dev.device_id.clone());
             harness::ws::serve_ws_with_heartbeat(socket, self.harness.clone(), self.cook_order(),
                 Some(harness::ws::WsDevice { id: dev.device_id, revocations: revoke_rx, scope: Box::new(scope) }),
-                Some(native_session_watcher()), shutdown, heartbeat).await;
+                Some(native_session_watcher()), shutdown, heartbeat, Some(resolve)).await;
         })
     }
 }
@@ -2952,7 +2965,12 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    struct NoBridge;
+    #[derive(Default)]
+    struct NoBridge {
+        queued: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
     impl RemoteBridge for NoBridge {
         fn advertised_endpoints(&self) -> Bf<'_, Vec<String>> {
             Box::pin(async { vec!["https://fixture.trycloudflare.com".into(), "http://100.64.1.2:4748".into()] })
@@ -2961,6 +2979,13 @@ mod tests {
         fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> { Box::pin(async { Vec::new() }) }
         fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async { Vec::new() }) }
         fn get_snapshot(&self, _: String) -> Bf<'_, Option<ThreadSnapshot>> { Box::pin(async { None }) }
+        fn queue_session_prompt(&self, _: AuthenticatedDevice, _: Provider, _: String, _: String) -> Bf<'_, Result<String, String>> {
+            Box::pin(async move {
+                let n = self.queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 { self.started.notify_one(); self.resume.notified().await; }
+                Ok(format!("queued {n}"))
+            })
+        }
         fn create_thread(&self, _: AuthenticatedDevice, _: Provider, _: Option<String>, _: Option<String>, _: Option<ProviderSettings>, _: Option<String>, _: String) -> Bf<'_, Result<HarnessThreadSummary, String>> { Box::pin(async { Err("unsupported".into()) }) }
         fn send_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: Option<ProviderSettings>, _: String) -> Bf<'_, Result<Option<String>, String>> { Box::pin(async { Err("unsupported".into()) }) }
         fn steer_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: String, _: String) -> Bf<'_, Result<(), String>> { Box::pin(async { Err("unsupported".into()) }) }
@@ -2993,7 +3018,7 @@ mod tests {
         use axum::{body::{Body, to_bytes}, extract::Request};
         let auth = remote::RemoteAuthStore::new();
         let phone = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, false, false).code, "Phone").unwrap();
-        let mut service = remote::build_remote_router(auth, Arc::new(NoBridge)).into_service::<Body>();
+        let mut service = remote::build_remote_router(auth, Arc::new(NoBridge::default())).into_service::<Body>();
         let req = Request::get("/api/remote/bootstrap")
             .header("authorization", format!("Bearer {}", phone.bearer_token)).body(Body::empty()).unwrap();
         async fn dispatch<S: axum::ServiceExt<Request>>(r: &mut S, req: Request) -> S::Response
@@ -3026,13 +3051,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_prompt_survives_gateway_router_restart() {
+        use axum::{Extension, body::{Body, to_bytes}, extract::Request};
+        async fn dispatch<S: axum::ServiceExt<Request>>(mut r: S, req: Request) -> S::Response
+        where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
+        let gw = remote::RemoteGateway::default();
+        let phone = gw.auth.redeem_invite(&gw.auth.create_invite("https://fixture.invalid", 60, true, false).code, "Phone").unwrap();
+        let bridge = Arc::new(NoBridge::default());
+        let send = |router: axum::Router| dispatch(router, Request::post("/api/remote/sessions/codex/s1/queue")
+            .header("authorization", format!("Bearer {}", phone.bearer_token)).header("content-type", "application/json")
+            .body(Body::from(r#"{"prompt":"hello","command_id":"c1"}"#)).unwrap());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let first = gw.build_router(bridge.clone()).layer(Extension(stopped));
+        let first = send(first);
+        tokio::pin!(first);
+        tokio::select! {
+            _ = bridge.started.notified() => stop.send_replace(true),
+            reply = &mut first => panic!("queue returned early: {}", reply.status()),
+        };
+        assert_eq!(first.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry = send(gw.build_router(bridge.clone()));
+        bridge.resume.notify_one();
+        let reply = retry.await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(reply.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body["message"], "queued 1");
+        assert_eq!(bridge.queued.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_ws_turn_rechecks_sharing_and_upload_owner() {
+        let dir = temp_dir();
+        let path = dir.join("threads.json");
+        let mut thread = search_thread("source", true, "photo");
+        thread.items[0].metadata = json!({"attachments": [{"id": "photo.png"}]});
+        std::fs::write(&path, json!({"version": 1, "threads": [thread]}).to_string()).unwrap();
+        let manager = harness::HarnessManager::with_binaries("unused", "unused", "unused").with_persistence(path);
+        let auth = remote::RemoteAuthStore::new();
+        let phone = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, true, false).code, "Phone").unwrap();
+        let bridge = AppRemoteBridge {
+            state: Weak::new(), harness: manager.remote_only(), auth, recent: Arc::default(),
+            attachments: dir.clone(), staged_uploads: Arc::default(),
+        };
+        let resolve = bridge.ws_attachment_resolver(phone.device_id.clone());
+        // A missing destination lets authorized IDs reach thread lookup without running a provider.
+        let send = || harness::ws::command(manager.with_remote_scope(true, false), WsClientMsg::SendTurn {
+            command_id: "c1".into(), thread_id: "missing".into(), prompt: "hi".into(), settings: None,
+            attachments: vec![AttachmentRef { path: "photo.png".into(), mime: None }],
+        }, Some(resolve.clone()));
+        let ack = |error: &str| WsServerMsg::CommandAck {
+            command_id: "c1".into(), ok: false, error: Some(error.into()), thread_id: Some("missing".into()), turn_id: None,
+        };
+        assert_eq!(send().await, ack("thread_not_found"));
+        manager.set_remote_shared("live-source", false).unwrap();
+        bridge.staged_uploads.record("other", "photo.png", Instant::now());
+        assert_eq!(send().await, ack("attachment_not_found"));
+        bridge.staged_uploads.record(&phone.device_id, "photo.png", Instant::now());
+        assert_eq!(send().await, ack("thread_not_found"));
+        manager.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn remote_http_turn_rejects_nonempty_attachments_before_dispatch() {
         use axum::{body::{Body, to_bytes}, extract::Request};
         async fn dispatch<S: axum::ServiceExt<Request>>(mut r: S, req: Request) -> S::Response
         where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
         let auth = remote::RemoteAuthStore::new();
         let phone = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, true, false).code, "Phone").unwrap();
-        let router = remote::build_remote_router(auth, Arc::new(NoBridge));
+        let router = remote::build_remote_router(auth, Arc::new(NoBridge::default()));
         for (att, expected) in [
             (None, StatusCode::CONFLICT), (Some(serde_json::json!(null)), StatusCode::CONFLICT),
             (Some(serde_json::json!([])), StatusCode::CONFLICT), (Some(serde_json::json!([{"id": "fixture"}])), StatusCode::BAD_REQUEST),
@@ -3095,7 +3182,7 @@ mod tests {
         // Read-only device can hit GET /api/remote/attachments/{id} (404 missing, not 403).
         let ro_auth = remote::RemoteAuthStore::new();
         let ro_phone = ro_auth.redeem_invite(&ro_auth.create_invite("https://fixture.invalid", 60, false, false).code, "RO").unwrap();
-        let ro_router = remote::build_remote_router(ro_auth, Arc::new(NoBridge));
+        let ro_router = remote::build_remote_router(ro_auth, Arc::new(NoBridge::default()));
         let ro_get = Request::get("/api/remote/attachments/123e4567-e89b-12d3-a456-426614174000-photo.png")
             .header("authorization", format!("Bearer {}", ro_phone.bearer_token))
             .body(Body::empty()).unwrap();
@@ -3111,7 +3198,7 @@ mod tests {
     async fn ensure_restarts_a_gateway_that_is_enabled_but_down() {
         let (dir, gw) = (temp_dir(), remote::RemoteGateway::new(remote::RemoteAuthStore::new()));
         let path = dir.join(remote::REMOTE_CONFIG_FILE);
-        let bridge = || -> Arc<dyn RemoteBridge> { Arc::new(NoBridge) };
+        let bridge = || -> Arc<dyn RemoteBridge> { Arc::new(NoBridge::default()) };
         let ensure = || ensure_remote(&gw, Some(&path), bridge);
         assert!(!ensure().await.unwrap().enabled && !ensure_remote(&gw, None, bridge).await.unwrap().enabled);
         let mut cfg = RemoteConfig { enabled: false, bind_addr: "127.0.0.1".into(), port: 0, tunnel: remote::TunnelMode::None.name().into() };

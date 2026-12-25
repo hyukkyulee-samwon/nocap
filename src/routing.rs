@@ -324,7 +324,12 @@ pub fn is_account_depleted_for_failover_at(
     requested_model: Option<&str>,
     now: DateTime<Utc>,
 ) -> bool {
-    resolve_record_model_quota_at(acc, requested_model, now).depleted
+    // No sync can confirm a refill for a login that stopped working, so its last known numbers stand.
+    if acc.last_error.as_deref().is_some_and(crate::models::is_auth_error) {
+        resolve_record_model_quota(acc, requested_model).depleted
+    } else {
+        resolve_record_model_quota_at(acc, requested_model, now).depleted
+    }
 }
 
 // Weekly percentage points, excluding hypothetical Banked Reset redemptions.

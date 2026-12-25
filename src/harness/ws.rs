@@ -96,6 +96,8 @@ pub struct WsDevice {
     pub scope: Box<dyn Fn() -> Option<RemoteScope> + Send + Sync>,
 }
 
+pub type ResolveAttachment = Arc<dyn Fn(String) -> futures_util::future::BoxFuture<'static, Option<String>> + Send + Sync>;
+
 #[derive(Debug)]
 enum Outgoing {
     Msg(WsServerMsg),
@@ -164,7 +166,7 @@ pub async fn serve_ws_with_shutdown(
     watcher: Option<SessionWatcher>,
     shutdown: Option<watch::Receiver<bool>>,
 ) {
-    serve_ws_with_heartbeat(socket, manager, cook_order, device, watcher, shutdown, WsHeartbeat::direct()).await;
+    serve_ws_with_heartbeat(socket, manager, cook_order, device, watcher, shutdown, WsHeartbeat::direct(), None).await;
 }
 
 pub async fn serve_ws_with_heartbeat(
@@ -175,6 +177,7 @@ pub async fn serve_ws_with_heartbeat(
     watcher: Option<SessionWatcher>,
     shutdown: Option<watch::Receiver<bool>>,
     heartbeat: WsHeartbeat,
+    resolve_attachment: Option<ResolveAttachment>,
 ) {
     let (device_id, mut revocations, scope) = match device {
         Some(d) => (Some(d.id), Some(d.revocations), Some(d.scope)),
@@ -315,7 +318,7 @@ pub async fn serve_ws_with_heartbeat(
                 }
                 Ok(cmd) => match slots.clone().try_acquire_owned() {
                     Ok(slot) => {
-                        let mut pending = Box::pin(command(acting(), cmd));
+                        let mut pending = Box::pin(command(acting(), cmd, resolve_attachment.clone()));
                         match std::future::poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx))).await {
                             Poll::Ready(ack) => replies.push(ack),
                             Poll::Pending => {
@@ -560,7 +563,7 @@ fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
     }
 }
 
-async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
+pub(crate) async fn command(m: HarnessManager, cmd: WsClientMsg, resolve_attachment: Option<ResolveAttachment>) -> WsServerMsg {
     let Some((command_id, tid)) = target(&cmd) else {
         return ws_err(None, "invalid_command", "Expected a mutation");
     };
@@ -570,26 +573,18 @@ async fn command(m: HarnessManager, cmd: WsClientMsg) -> WsServerMsg {
                 .await
                 .map(|t| (Some(t.thread_id), t.active_turn_id))
         }
-        WsClientMsg::SendTurn { thread_id, prompt, settings, mut attachments, .. } => {
-            if m.is_remote() && !attachments.is_empty() {
-                let root = std::env::temp_dir().join(ATTACHMENT_DIR);
+        WsClientMsg::SendTurn { thread_id, prompt, settings, mut attachments, .. } => async {
+            if m.is_remote() {
                 for a in &mut attachments {
-                    if !super::valid_attachment_id(&a.path) {
-                        return WsServerMsg::CommandAck {
-                            command_id,
-                            ok: false,
-                            error: Some("attachment_not_allowed".into()),
-                            thread_id: Some(thread_id),
-                            turn_id: None,
-                        };
-                    }
-                    a.path = root.join(&a.path).to_string_lossy().into_owned();
+                    if !super::valid_attachment_id(&a.path) { return Err("attachment_not_allowed".into()); }
+                    let resolve = resolve_attachment.as_ref().ok_or("attachment_not_found")?;
+                    a.path = resolve(std::mem::take(&mut a.path)).await.ok_or("attachment_not_found")?;
                 }
             }
             m.send_turn_with_attachments(&thread_id, &prompt, settings, &attachments, &command_id)
                 .await
                 .map(|t| (Some(t.thread_id), Some(t.turn_id)))
-        }
+        }.await,
         WsClientMsg::SteerTurn { thread_id, expected_turn_id, prompt, .. } => {
             m.steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id).await.map(|()| (tid.clone(), Some(expected_turn_id)))
         }
@@ -833,6 +828,7 @@ mod mobile_alert_tests {
                     settings: None,
                     attachments: vec![AttachmentRef { path: bad.into(), mime: None }],
                 },
+                None,
             ).await;
             assert_eq!(
                 reply,
@@ -846,7 +842,7 @@ mod mobile_alert_tests {
                 "bad id: {bad}"
             );
         }
-        // A valid bare ID passes the ID check and reaches thread lookup (thread_not_found instead of attachment_not_allowed).
+        // An authorized bare ID reaches thread lookup.
         let ok_id_reply = command(
             manager,
             WsClientMsg::SendTurn {
@@ -856,6 +852,7 @@ mod mobile_alert_tests {
                 settings: None,
                 attachments: vec![AttachmentRef { path: "123e4567-e89b-12d3-a456-426614174000-photo.png".into(), mime: None }],
             },
+            Some(Arc::new(|id| Box::pin(async move { Some(id) }))),
         ).await;
         assert!(matches!(ok_id_reply, WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "thread_not_found"));
     }

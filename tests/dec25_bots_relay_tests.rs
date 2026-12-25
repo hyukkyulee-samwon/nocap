@@ -1187,6 +1187,10 @@ fn relay_readiness_judges_the_active_login_not_a_healthy_backup() {
     store.accounts[0].enabled = false;
     let ready = |active| relay::check_target_dispatch_readiness(&claude_dashboard(&store, active), Provider::Claude);
     assert_eq!((ready(Some("a")), ready(Some("b"))), (err("target_not_ready"), Ok(())));
+    let mut only = store_of(vec![account("a", ProviderKind::Claude, 80.0, reset)]);
+    only.accounts[0].enabled = false;
+    let alone = |active| relay::check_target_dispatch_readiness(&claude_dashboard(&only, active), Provider::Claude);
+    assert_eq!((alone(Some("a")), alone(None)), (err("target_not_ready"), Ok(())), "no enabled account is no way around it");
     assert_eq!(check(0.0, 0.0, false, Some("b")), Ok(()));
     assert_eq!(check(0.0, 0.0, false, None), Ok(()), "no active login keeps the fallback");
 }
