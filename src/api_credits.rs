@@ -1330,16 +1330,43 @@ struct NativeRequest<'a> {
     payload: Value,
 }
 
+/// (5, 2) for `gpt-5.2-codex`, (6, 0) for `gpt-6-sol`, `None` for `gpt-4o`.
+fn gpt_version(model: &str) -> Option<(u32, u32)> {
+    let version = model.strip_prefix("gpt-")?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
 fn is_openai_reasoning_model(model: &str) -> bool {
-    (model.starts_with("gpt-5") && !model.contains("-chat"))
+    (gpt_version(model).is_some_and(|v| v >= (5, 0)) && !model.contains("-chat"))
         || model == "codex-mini"
         || model.starts_with("codex-mini-")
         || matches!(model.split('-').next(), Some("o1" | "o3" | "o4"))
 }
 
 fn supports_openai_xhigh(model: &str) -> bool {
-    model.starts_with("gpt-5.1-codex-max")
-        || model.strip_prefix("gpt-5.").and_then(|v| v.split('-').next()?.parse::<u32>().ok()).is_some_and(|m| m >= 2)
+    model.starts_with("gpt-5.1-codex-max") || gpt_version(model).is_some_and(|v| v >= (5, 2))
+}
+
+/// The closest level the Responses API takes for `model`. Not every model has `minimal`, but all have `low`.
+fn openai_effort<'a>(model: &str, effort: &'a str) -> Option<&'a str> {
+    match effort {
+        "minimal" => Some("low"),
+        "low" | "medium" | "high" => Some(effort),
+        "xhigh" | "max" | "ultra" | "persistent" => Some(if supports_openai_xhigh(model) { "xhigh" } else { "high" }),
+        _ => None,
+    }
+}
+
+fn gemini_thinking_budget(model: &str, effort: &str) -> Option<u32> {
+    match effort {
+        "minimal" => Some(512),
+        "low" => Some(1024),
+        "medium" => Some(8192),
+        "xhigh" | "max" | "ultra" | "persistent" if !model.contains("-flash") => Some(32768),
+        "high" | "xhigh" | "max" | "ultra" | "persistent" => Some(24576),
+        _ => None,
+    }
 }
 
 fn strip_openai_account_scoped_items(payload: &mut Value) {
@@ -1357,9 +1384,7 @@ fn sanitize_openai_responses_for_cross_account(payload: &mut Value) {
 impl NativeRequest<'_> {
     fn build(&self, client: &reqwest::Client, model: &str, key: &str, cross_account: bool) -> Result<(reqwest::Request, u64), String> {
         let mut payload = self.payload.clone();
-        let effort = self.effort.map(str::trim).filter(|s| {
-            matches!(*s, "low" | "medium" | "high" | "xhigh") || (self.provider == ProviderKind::Antigravity && *s == "max")
-        });
+        let effort = self.effort.map(str::trim);
         let request = if self.provider == ProviderKind::Codex {
             payload["model"] = json!(model);
             payload["stream"] = json!(true);
@@ -1371,8 +1396,7 @@ impl NativeRequest<'_> {
             if is_openai_reasoning_model(model) {
                 let inc = obj.entry("include").or_insert_with(|| json!([])).as_array_mut().ok_or("OpenAI include must be an array")?;
                 if !inc.iter().any(|v| v == ENCRYPTED) { inc.push(json!(ENCRYPTED)); }
-                if let Some(eff) = effort {
-                    let eff = if eff == "xhigh" && !supports_openai_xhigh(model) { "high" } else { eff };
+                if let Some(eff) = effort.and_then(|e| openai_effort(model, e)) {
                     obj.insert("reasoning".into(), json!({"effort": eff, "summary": "auto"}));
                 }
             } else {
@@ -1391,13 +1415,7 @@ impl NativeRequest<'_> {
                     .entry("generationConfig").or_insert_with(|| json!({})).as_object_mut().ok_or("Gemini generationConfig must be an object")?;
                 let thinking = cfg.entry("thinkingConfig").or_insert_with(|| json!({})).as_object_mut().ok_or("Gemini thinkingConfig must be an object")?;
                 thinking.entry("includeThoughts").or_insert(json!(true));
-                if let Some(eff) = effort {
-                    let budget = match eff {
-                        "low" => 1024,
-                        "medium" => 8192,
-                        "max" | "xhigh" if !model.contains("-flash") => 32768,
-                        _ => 24576,
-                    };
+                if let Some(budget) = effort.and_then(|e| gemini_thinking_budget(model, e)) {
                     thinking.remove("thinkingLevel");
                     thinking.insert("thinkingBudget".into(), json!(budget));
                 }
@@ -2594,7 +2612,9 @@ pub fn default_studio_model(provider: ProviderKind, verified: &[String]) -> Stri
     const DENY: &[&str] = &["-pro", "-tts", "-audio", "-image", "-live", "-realtime", "-search", "deep-research"];
     let preferred: &[&str] = match provider {
         ProviderKind::Codex => &["gpt-5.4", "gpt-5.2", "gpt-5", "gpt-4.1", "gpt-4o"],
-        ProviderKind::Claude => &["claude-sonnet-4-6", "claude-opus-4-6", "claude-sonnet-4-5", "claude-opus-4-5"],
+        ProviderKind::Claude => &[
+            "claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-4-6", "claude-opus-4-6", "claude-sonnet-4-5", "claude-opus-4-5",
+        ],
         ProviderKind::Antigravity => &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro-preview"],
     };
     let is_denied = |s: &str| { let l = s.to_ascii_lowercase(); DENY.iter().any(|d| l.contains(d)) };
@@ -2648,22 +2668,48 @@ fn estimate_image_cost_usd(body: &Value, quality: &str, size: &str, count: usize
     round_micro_usd(unit * if size == "1024x1024" { 1.0 } else { 1.5 } * count as f64)
 }
 
-pub fn estimate_cost_usd_usage(provider: ProviderKind, model: &str, usage: ApiUsage) -> f64 {
+/// USD per million tokens: input, output, cache read, 5-minute cache write.
+type Prices = (f64, f64, f64, f64);
+
+/// First match wins, so a version comes before the family it differs from.
+const CLAUDE_PRICES: &[(&[&str], Prices)] = &[
+    (&["fable-5-2"], (8.00, 40.0, 0.20, 10.0)), (&["fable-5-1"], (10.0, 50.0, 0.25, 12.5)), (&["fable-5"], (10.0, 50.0, 1.00, 12.5)),
+    (&["opus-5-5", "opus-5-6"], (4.00, 20.0, 0.20, 5.00)),
+    (&["opus-5", "opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "fable"], (5.00, 25.0, 0.50, 6.25)), (&["opus"], (15.0, 75.0, 1.50, 18.75)),
+    (&["sonnet-5-5", "sonnet-5-6"], (2.00, 10.0, 0.10, 2.50)), (&["sonnet-5"], (2.00, 10.0, 0.20, 2.50)),
+    (&["haiku-5"], (0.10, 0.50, 0.01, 0.125)), (&["haiku"], (1.00, 5.00, 0.10, 1.25)),
+];
+/// Haiku 5 once the prompt, cached parts included, is over [`HAIKU_5_LONG_PROMPT`] tokens.
+const HAIKU_5_LONG_PRICES: Prices = (0.50, 2.50, 0.05, 0.625);
+const HAIKU_5_LONG_PROMPT: u64 = 100_000;
+
+fn model_prices(provider: ProviderKind, model: &str, usage: ApiUsage) -> Prices {
     let m = model.to_ascii_lowercase();
-    let (in_per_m, out_per_m) = match provider {
-        ProviderKind::Codex => if m.contains("embedding") { (if m.contains("large") { 0.13 } else { 0.02 }, 0.0) }
-            else if m.contains("mini") || m.contains("nano") { (0.40, 1.60) } else if m.contains("-pro") { (15.0, 60.0) } else { (2.50, 10.0) },
-        ProviderKind::Claude => if m.contains("haiku") { (1.00, 5.00) }
-            else if ["opus-4-5", "opus-4-6", "opus-5", "fable"].iter().any(|k| m.contains(k)) { (5.00, 25.0) }
-            else if m.contains("opus") { (15.0, 75.0) } else { (3.00, 15.0) },
-        ProviderKind::Antigravity => if m.contains("embedding") { (0.15, 0.0) }
-            else if m.contains("flash") { (0.30, 2.50) } else { (1.25, 10.0) },
+    let cached_tenth = |input: f64, output: f64| (input, output, input * 0.1, input * 1.25);
+    match provider {
+        ProviderKind::Codex => if m.contains("embedding") { cached_tenth(if m.contains("large") { 0.13 } else { 0.02 }, 0.0) }
+            else if m.contains("astra") { (8.00, 40.0, 0.40, 10.0) } else if m.contains("sol") { (2.00, 10.0, 0.10, 2.50) }
+            else if m.contains("mini") || m.contains("nano") { cached_tenth(0.40, 1.60) }
+            else if m.contains("-pro") { cached_tenth(15.0, 60.0) } else { cached_tenth(2.50, 10.0) },
+        ProviderKind::Claude => {
+            let prompt = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens);
+            if m.contains("haiku-5") && prompt > HAIKU_5_LONG_PROMPT { return HAIKU_5_LONG_PRICES; }
+            CLAUDE_PRICES.iter().find(|(names, _)| names.iter().any(|n| m.contains(n))).map_or((3.00, 15.0, 0.30, 3.75), |(_, prices)| *prices)
+        }
+        ProviderKind::Antigravity => if m.contains("embedding") { cached_tenth(0.15, 0.0) }
+            else if m.contains("flash") { cached_tenth(0.30, 2.50) } else { cached_tenth(1.25, 10.0) },
+    }
+}
+
+pub fn estimate_cost_usd_usage(provider: ProviderKind, model: &str, usage: ApiUsage) -> f64 {
+    let (input, output, cache_read, cache_write) = model_prices(provider, model, usage);
+    let (uncached, written) = match provider {
+        ProviderKind::Claude => (usage.input_tokens, usage.cache_write_tokens),
+        // Their input count includes what was read from the cache, and writing to it is not reported.
+        ProviderKind::Codex | ProviderKind::Antigravity => (usage.input_tokens.saturating_sub(usage.cache_read_tokens), 0),
     };
-    let (uncached, cache_read, cache_write) = match provider {
-        ProviderKind::Claude => (usage.input_tokens as f64, usage.cache_read_tokens as f64, usage.cache_write_tokens as f64),
-        ProviderKind::Codex | ProviderKind::Antigravity => (usage.input_tokens.saturating_sub(usage.cache_read_tokens) as f64, usage.cache_read_tokens as f64, 0.0),
-    };
-    round_micro_usd((uncached * in_per_m + cache_read * (in_per_m * 0.1) + cache_write * (in_per_m * 1.25) + usage.output_tokens as f64 * out_per_m) / 1_000_000.0)
+    round_micro_usd((uncached as f64 * input + usage.output_tokens as f64 * output
+        + usage.cache_read_tokens as f64 * cache_read + written as f64 * cache_write) / 1_000_000.0)
 }
 
 pub fn extract_json_usage(v: &Value) -> ApiUsage {
@@ -3521,7 +3567,54 @@ mod tests {
             ApiUsage { input_tokens: 1_000_000, output_tokens: 0, cache_read_tokens: 1_000_000, cache_write_tokens: 1_000_000 },
         );
         assert!((anth_cost - 7.05).abs() < 0.001);
+        const M: u64 = 1_000_000;
+        for (provider, model, prices) in [
+            (ProviderKind::Claude, "claude-fable-5-2", [8.0, 40.0, 0.2, 10.0]), (ProviderKind::Claude, "claude-fable-5-1", [10.0, 50.0, 0.25, 12.5]),
+            (ProviderKind::Claude, "claude-fable-5", [10.0, 50.0, 1.0, 12.5]), (ProviderKind::Claude, "claude-opus-5-6", [4.0, 20.0, 0.2, 5.0]),
+            (ProviderKind::Claude, "claude-opus-5-5", [4.0, 20.0, 0.2, 5.0]), (ProviderKind::Claude, "claude-opus-5", [5.0, 25.0, 0.5, 6.25]),
+            (ProviderKind::Claude, "claude-opus-4-8", [5.0, 25.0, 0.5, 6.25]), (ProviderKind::Claude, "claude-opus-4-1", [15.0, 75.0, 1.5, 18.75]),
+            (ProviderKind::Claude, "claude-sonnet-5-6", [2.0, 10.0, 0.1, 2.5]), (ProviderKind::Claude, "claude-sonnet-5", [2.0, 10.0, 0.2, 2.5]),
+            (ProviderKind::Claude, "claude-sonnet-4-5", [3.0, 15.0, 0.3, 3.75]), (ProviderKind::Claude, "claude-haiku-4-5", [1.0, 5.0, 0.1, 1.25]),
+            (ProviderKind::Codex, "gpt-6.2-astra", [8.0, 40.0, 0.4, 0.0]), (ProviderKind::Codex, "gpt-6.1-sol", [2.0, 10.0, 0.1, 0.0]),
+            (ProviderKind::Codex, "gpt-5.4", [2.5, 10.0, 0.25, 0.0]), (ProviderKind::Antigravity, "gemini-2.5-flash", [0.3, 2.5, 0.03, 0.0]),
+        ] {
+            // Only Claude reports cache reads apart from the input.
+            let read_input = if provider == ProviderKind::Claude { 0 } else { M };
+            let usages = [
+                ApiUsage { input_tokens: M, ..Default::default() }, ApiUsage { output_tokens: M, ..Default::default() },
+                ApiUsage { input_tokens: read_input, cache_read_tokens: M, ..Default::default() }, ApiUsage { cache_write_tokens: M, ..Default::default() },
+            ];
+            assert_eq!(usages.map(|u| estimate_cost_usd_usage(provider, model, u)), prices, "{model}");
+        }
+        let haiku = |input, read, write| estimate_cost_usd_usage(ProviderKind::Claude, "claude-haiku-5-5",
+            ApiUsage { input_tokens: input, output_tokens: M, cache_read_tokens: read, cache_write_tokens: write });
+        assert_eq!((haiku(100_000, 0, 0), haiku(40_000, 40_000, 20_000)), (0.51, 0.5069));
+        assert_eq!((haiku(100_001, 0, 0), haiku(40_000, 40_000, 40_000)), (2.550001, 2.547), "the whole prompt counts");
+        let claude = |ids: &[&str]| default_studio_model(ProviderKind::Claude, &ids.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(claude(&["claude-opus-4-6", "claude-opus-5-6", "claude-sonnet-5-6"]), "claude-sonnet-5-6");
+        assert_eq!(claude(&["claude-sonnet-4-6", "claude-opus-5-6"]), "claude-opus-5-6");
+        assert_eq!(claude(&["claude-sonnet-4-6"]), "claude-sonnet-4-6");
         assert_eq!(extract_json_usage(&json!({"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":50,"thoughtsTokenCount":200}})).output_tokens, 250);
+    }
+
+    #[test]
+    fn efforts_follow_what_each_api_model_takes() {
+        for (model, reasons, xhigh) in [
+            ("gpt-5", true, false), ("gpt-5-mini", true, false), ("gpt-5.1", true, false), ("gpt-5.1-codex-max", true, true), ("gpt-5.2-codex", true, true),
+            ("gpt-6", true, true), ("gpt-6.2-astra", true, true), ("gpt-7-mini", true, true), ("o4-mini", true, false), ("codex-mini-latest", true, false),
+            ("gpt-5-chat-latest", false, false), ("gpt-4.1", false, false), ("gpt-4o", false, false), ("gpt-image-2", false, false), ("gpt-oss-120b", false, false),
+        ] {
+            assert_eq!((is_openai_reasoning_model(model), supports_openai_xhigh(model)), (reasons, xhigh), "{model}");
+        }
+        for (effort, astra, o4, pro, flash) in [
+            ("minimal", Some("low"), Some("low"), Some(512), Some(512)), ("low", Some("low"), Some("low"), Some(1024), Some(1024)),
+            ("high", Some("high"), Some("high"), Some(24576), Some(24576)), ("xhigh", Some("xhigh"), Some("high"), Some(32768), Some(24576)),
+            ("max", Some("xhigh"), Some("high"), Some(32768), Some(24576)), ("ultra", Some("xhigh"), Some("high"), Some(32768), Some(24576)),
+            ("persistent", Some("xhigh"), Some("high"), Some(32768), Some(24576)), ("invalid", None, None, None, None),
+        ] {
+            assert_eq!((openai_effort("gpt-6.2-astra", effort), openai_effort("o4-mini", effort)), (astra, o4), "{effort}");
+            assert_eq!((gemini_thinking_budget("gemini-3.1-pro-preview", effort), gemini_thinking_budget("gemini-2.5-flash", effort)), (pro, flash), "{effort}");
+        }
     }
 
     #[test]
