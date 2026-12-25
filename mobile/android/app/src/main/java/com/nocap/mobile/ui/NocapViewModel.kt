@@ -680,8 +680,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
                 if (hello && draftsFromOldPairing) {
                     draftsFromOldPairing = false
-                    val chats = next.threads.map { it.threadId } + next.recentSessions.map(::queueKey)
-                    drafts.retain(chats.toSet()::contains)
+                    val chats = (next.threads.map { it.threadId } + next.recentSessions.map(::queueKey)).toSet()
+                    drafts.retain { it in chats || it.startsWith("preview:") }
                 }
                 val latestQuotaAlert = next.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val priorQuotaAlert = prior.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
@@ -2634,6 +2634,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun toggleQuotasPrivacy() {
         val next = !quotasState.value.privacy
         alertPrefs.edit().putBoolean("quotasPrivacy", next).apply()
+        if (next) BankedResetReminderScheduler.clearPosted(nocapApp)
         quotasState.update { it.copy(privacy = next) }
     }
 

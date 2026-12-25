@@ -42,10 +42,24 @@ internal object SentTurnRules {
         items: List<ChatItem>, prompt: String, attachments: List<AttachmentRef>, sentAtMs: Long, knownItemIds: Set<String> = emptySet(),
     ): Boolean = items.asReversed().any { item ->
         isUserMessage(item) && item.id !in knownItemIds &&
-            item.text.trim() == prompt.trim() &&
+            matchesPrompt(item.text, prompt, attachments.size) &&
             // An upload keeps its id in the transcript, so another file under the same words is another message.
             AttachmentRules.parseAttachments(item.metadata).map { it.id }.sorted() == attachments.map { it.path }.sorted() &&
             GroupingText.millis(item.timestamp) >= sentAtMs - CLOCK_SKEW_MS
+    }
+
+    /** Codex prefixes one note per non-image attachment, including on attachment-only turns. */
+    private fun matchesPrompt(text: String, prompt: String, attachmentCount: Int): Boolean {
+        val expected = prompt.trim()
+        var remaining = text.trim()
+        if (remaining == expected) return true
+        repeat(attachmentCount) {
+            val line = remaining.substringBefore('\n').trimEnd()
+            if (!line.startsWith("[Attached ") || !line.endsWith(']')) return false
+            remaining = remaining.substringAfter('\n', "").trimStart()
+            if (remaining == expected) return true
+        }
+        return false
     }
 
     private fun isUserMessage(item: ChatItem) = item.role == "user" && item.kind == "message"
