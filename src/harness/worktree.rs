@@ -4,7 +4,7 @@
 
 use chat_protocol::{GitStatusInfo, GitWorktreeInfo};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::CString,
     fs,
     io::{self, Read, Write},
@@ -534,7 +534,7 @@ pub fn git_status(cwd: &str) -> GitStatusInfo {
     }
 }
 
-fn slug(hint: Option<&str>) -> String {
+fn slug_base(hint: Option<&str>) -> String {
     let mut base = String::new();
     for c in hint.unwrap_or_default().chars() {
         if base.len() == SLUG_MAX - SUFFIX_LEN - 1 {
@@ -546,9 +546,26 @@ fn slug(hint: Option<&str>) -> String {
             base.push('-');
         }
     }
-    let base = base.trim_end_matches('-');
-    let base = if base.is_empty() { "session" } else { base };
-    format!("{base}-{:08x}", rand::random::<u32>())
+    if base.ends_with('-') { base.pop(); }
+    if base.is_empty() { "session".into() } else { base }
+}
+
+fn slug(hint: Option<&str>) -> String {
+    format!("{}-{:08x}", slug_base(hint), rand::random::<u32>())
+}
+
+/// In-flight bots expose the creation hint but not the randomly assigned suffix.
+#[allow(dead_code)]
+pub(crate) fn worktrees_for_hint(cwd: &str, hint: &str) -> Vec<PathBuf> {
+    let Some(repo) = repo(&expand(cwd.trim())) else { return Vec::new() };
+    let parent = repo.root.join(WORKTREES_DIR);
+    let base = slug_base(Some(hint));
+    repo.worktrees.into_iter().map(|w| PathBuf::from(w.path)).filter(|path| {
+        path.parent() == Some(&parent) && path.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit_once('-')).is_some_and(|(name, suffix)| {
+                name == base && suffix.len() == SUFFIX_LEN && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }).collect()
 }
 
 fn exclude(common_dir: &Path) -> Result<()> {
@@ -691,7 +708,7 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
         if added.is_none() {
             // A checkout stopped halfway is already registered, and locked while it is being made.
             if same_directory(&parent_dir, &parent) && real_directory(&path) {
-                git(&repo.root, &["worktree", "remove", "--force", "--force", &text(&path)], CHECKOUT_TIMEOUT);
+                git(&repo.root, &["worktree", "remove", "--force", "--force", &format!("{WORKTREES_DIR}/{slug}")], CHECKOUT_TIMEOUT);
             }
             remove_res();
             release_branch();
@@ -718,6 +735,16 @@ pub fn remove_worktree(path: &str) -> Result<()> {
     remove_worktree_with(path, "-d", &["--force"])
 }
 
+pub(super) fn remove_unprotected_worktree(path: &str, protected: &HashSet<PathBuf>) -> Result<()> {
+    let path = expand(path).canonicalize().map_err(|_| "worktree_not_found")?;
+    if let Some(root) = path.ancestors().find(|p| p.parent().and_then(Path::file_name).is_some_and(|s| s == WORKTREES_DIR))
+        && protected.iter().any(|p| canonical(p).starts_with(root))
+    {
+        return Err("worktree_protected".into());
+    }
+    remove_worktree(&text(&path))
+}
+
 /// Force-removes a nocap-managed worktree AND force-deletes its `nocap/<slug>` branch (`git branch -D`),
 /// used when explicitly discarding, dismissing, expiring, or deleting unmerged bot worktrees.
 #[allow(dead_code)]
@@ -725,22 +752,57 @@ pub fn remove_worktree_force(path: &str) -> Result<()> {
     remove_worktree_with(path, "-D", &["--force"])
 }
 
+/// An agent may have switched branches. Only reattach a verified checkout when its
+/// original branch can follow HEAD without dropping commits or touching local files.
+fn managed_checkout(path: &Path, restore: bool) -> Result<(Repo, String)> {
+    const INVALID: &str = "not_a_nocap_worktree";
+    ensure_unforged_worktree_entry(path)?;
+    let mut repo = repo(path).ok_or(INVALID)?;
+    let root = &repo.toplevel;
+    let slug = root.file_name().and_then(|s| s.to_str()).ok_or(INVALID)?;
+    let branch = format!("{BRANCH_PREFIX}{slug}");
+    let index = repo.worktrees.iter().position(|w| Path::new(&w.path) == root).ok_or(INVALID)?;
+    if !repo.worktrees[index].is_nocap_managed {
+        if !restore || index == 0 || root.parent() != Some(&repo.root.join(WORKTREES_DIR))
+            || !real_directory(root) || !real_directory(&repo.root.join(WORKTREES_DIR))
+            || git_path(root, "--git-dir") != Some(repo.common_dir.join("worktrees").join(slug))
+            || repo.worktrees.iter().any(|w| w.branch.as_ref() == Some(&branch))
+        {
+            return Err(INVALID.into());
+        }
+        // A matching ref alone does not prove this was ever a nocap checkout.
+        let switched = format!("checkout: moving from {branch} to ");
+        if !git(root, &["reflog", "show", "--format=%gs", "HEAD"], QUERY_TIMEOUT)
+            .is_some_and(|log| log.lines().any(|s| s.starts_with(&switched)))
+        {
+            return Err(INVALID.into());
+        }
+        let reference = format!("refs/heads/{branch}");
+        let old = git(root, &["rev-parse", "--verify", &reference], QUERY_TIMEOUT).ok_or(INVALID)?;
+        let head = git(root, &["rev-parse", "--verify", "HEAD"], QUERY_TIMEOUT).ok_or(INVALID)?;
+        if old != head {
+            git(root, &["merge-base", "--is-ancestor", &old, &head], QUERY_TIMEOUT).ok_or(INVALID)?;
+            git(root, &["update-ref", &reference, &head, &old], QUERY_TIMEOUT).ok_or(INVALID)?;
+        }
+        git(root, &["symbolic-ref", "HEAD", &reference], QUERY_TIMEOUT).ok_or(INVALID)?;
+        invalidate_cache(&repo.common_dir);
+        repo.worktrees[index].branch = Some(branch.clone());
+        repo.worktrees[index].is_nocap_managed = true;
+    }
+    Ok((repo, branch))
+}
+
 fn remove_worktree_with(path: &str, branch_delete_flag: &str, force: &[&str]) -> Result<()> {
     let path = expand(path).canonicalize().map_err(|_| "worktree_not_found")?;
-    ensure_unforged_worktree_entry(&path)?;
-    let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
-    let wanted = text(&repo.toplevel);
-    let entry = repo
-        .worktrees
-        .iter()
-        .find(|w| w.is_nocap_managed && w.path == wanted)
-        .ok_or("not_a_nocap_worktree")?;
-    let args = [&["worktree", "remove"][..], force, &[wanted.as_str()]].concat();
+    // Automatic pruning must never repair or change a checkout that switched branches.
+    let (repo, branch) = managed_checkout(&path, !force.is_empty())?;
+    let slug = &branch[BRANCH_PREFIX.len()..];
+    // Git on macOS may precompose an absolute worktree path differently from realpath.
+    let relative = format!("{WORKTREES_DIR}/{slug}");
+    let args = [&["worktree", "remove"][..], force, &[relative.as_str()]].concat();
     retry_quick_failure(|| git(&repo.root, &args, CHECKOUT_TIMEOUT))
         .ok_or("worktree_remove_failed")?;
-    if let Some(branch) = &entry.branch {
-        let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, branch], QUERY_TIMEOUT);
-    }
+    let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, &branch], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     Ok(())
 }
@@ -787,12 +849,14 @@ fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Ve
     let active: Vec<_> = active.iter().map(|(p, id)| (canonical(p), id)).collect();
     Ok(repo.worktrees.iter().filter(|w| w.is_nocap_managed).map(|w| {
         let path = Path::new(&w.path);
-        let thread_id = active.iter().find(|(p, _)| p.starts_with(path)).map(|(_, id)| (*id).clone());
+        let mut owners = active.iter().filter(|(p, _)| p.starts_with(path)).peekable();
+        let orphan = owners.peek().is_none();
+        let thread_id = owners.find(|(_, id)| !id.is_empty()).map(|(_, id)| (*id).clone());
         ManagedWorktreeInfo {
             path: w.path.clone(),
             branch: w.branch.clone().unwrap_or_default(),
             dirty_files: usize::MAX,
-            orphan: thread_id.is_none(),
+            orphan,
             thread_id,
         }
     }).collect())
@@ -801,11 +865,7 @@ fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Ve
 /// Merges a clean nocap worktree's branch into `base` (default: the primary checkout's branch) where `base` is checked out.
 pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
     let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
-    ensure_unforged_worktree_entry(&path)?;
-    let repo = repo(&path).ok_or("not_a_nocap_worktree")?;
-    let wanted = text(&repo.toplevel);
-    let branch = repo.worktrees.iter().find(|w| w.is_nocap_managed && w.path == wanted)
-        .and_then(|w| w.branch.clone()).ok_or("not_a_nocap_worktree")?;
+    let (repo, branch) = managed_checkout(&path, true)?;
     let base = match base.map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => b.to_owned(),
         None => repo.worktrees.first().and_then(|w| w.branch.clone()).ok_or("base_branch_unknown")?,
@@ -853,9 +913,23 @@ pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
     invalidate_cache(&repo.common_dir);
     Ok(managed_worktrees(&repo.root, active)?.into_iter()
         // Not forced: git checks again and keeps a checkout that someone wrote into since.
-        .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0) && remove_worktree_with(&w.path, "-d", &[]).is_ok())
+        .filter(|w| w.orphan && dirty_count(Path::new(&w.path)) == Some(0))
+        .filter(|w| git(&repo.root, &["rev-list", "--count", &format!("HEAD..{}", w.branch)], QUERY_TIMEOUT).as_deref() == Some("0"))
+        .filter(|w| remove_worktree_with(&w.path, "-d", &[]).is_ok())
         .map(|w| w.path)
         .collect())
+}
+
+/// Seed a temporary repository directly from its staged fixture, without porcelain or hooks.
+#[cfg(test)]
+pub(crate) fn fixture_snapshot(dir: &Path, message: &str) {
+    let tree = git(dir, &["write-tree"], QUERY_TIMEOUT).unwrap();
+    let mut args = vec!["-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid", "commit-tree", &tree, "-m", message];
+    if git(dir, &["rev-parse", "--verify", "HEAD"], QUERY_TIMEOUT).is_some() {
+        args.extend(["-p", "HEAD"]);
+    }
+    let oid = git(dir, &args, QUERY_TIMEOUT).unwrap();
+    git(dir, &["update-ref", "HEAD", &oid], QUERY_TIMEOUT).unwrap();
 }
 
 #[cfg(test)]
@@ -882,10 +956,7 @@ mod tests {
             git(&self.0, args, CHECKOUT_TIMEOUT).unwrap_or_else(|| panic!("git {args:?}"))
         }
         fn commit(&self, msg: &str) {
-            self.git(&[
-                "-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid",
-                "-c", "commit.gpgsign=false", "commit", "--quiet", "--no-verify", "-m", msg,
-            ]);
+            fixture_snapshot(&self.0, msg);
         }
         fn path(&self) -> &str { self.0.to_str().unwrap() }
         fn exclude_count(&self) -> usize {
@@ -967,6 +1038,91 @@ mod tests {
         assert_eq!((t.git(&["branch", "--list", "nocap/*"]), t.git(&["status", "--porcelain"])), (String::new(), String::new()));
         assert_eq!(git_status(t.path()).worktrees.len(), 1);
         assert_eq!(remove_worktree(&wt.path).unwrap_err(), "worktree_not_found");
+    }
+
+    #[test]
+    fn remove_works_under_a_korean_repository_path() {
+        let mut t = Temp::repo();
+        let parent = Temp::new();
+        let nfd = icu_normalizer::DecomposingNormalizer::new_nfd().normalize("토큰 확인");
+        let korean = parent.0.join(nfd.as_ref());
+        fs::rename(&t.0, &korean).unwrap();
+        t.0 = korean;
+        let wt = create_worktree(t.path(), None).unwrap();
+        remove_worktree(&wt.path).unwrap();
+        assert!(!Path::new(&wt.path).exists());
+        assert!(t.git(&["branch", "--list", "nocap/*"]).is_empty());
+    }
+
+    #[test]
+    fn switched_agent_branch_is_reattached_for_merge_and_discard() {
+        let t = Temp::repo();
+        let wt = create_worktree(t.path(), Some("agent")).unwrap();
+        let inside = Temp(PathBuf::from(&wt.path));
+        inside.git(&["switch", "-c", "agent-topic"]);
+        fs::write(inside.0.join("feature.txt"), "feature\n").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("agent work");
+        let tip = inside.git(&["rev-parse", "HEAD"]);
+        let merged = merge_worktree_into_base(&inside.0, None).unwrap();
+        assert_eq!(merged.merged_branch, wt.branch.unwrap());
+        assert_eq!(inside.git(&["branch", "--show-current"]), merged.merged_branch);
+        assert_eq!(inside.git(&["rev-parse", "HEAD"]), tip);
+        assert!(t.0.join("feature.txt").is_file());
+        inside.git(&["switch", "agent-topic"]);
+        remove_worktree_force(&wt.path).unwrap();
+        assert!(!inside.0.exists());
+        assert_eq!(t.git(&["rev-parse", "agent-topic"]), tip);
+    }
+
+    #[test]
+    fn switched_branch_cannot_overwrite_divergent_work() {
+        let t = Temp::repo();
+        let wt = create_worktree(t.path(), None).unwrap();
+        let inside = Temp(PathBuf::from(&wt.path));
+        inside.commit("nocap work");
+        let tip = inside.git(&["rev-parse", "HEAD"]);
+        inside.git(&["switch", "-c", "unrelated", "HEAD~1"]);
+        inside.commit("other work");
+        assert!(merge_worktree_into_base(&inside.0, None).is_err());
+        assert!(remove_worktree_force(&wt.path).is_err());
+        assert_eq!(inside.git(&["branch", "--show-current"]), "unrelated");
+        assert_eq!(inside.git(&["rev-parse", &wt.branch.unwrap()]), tip);
+    }
+
+    #[tokio::test]
+    async fn protected_bot_paths_are_neither_orphans_nor_deletable() {
+        let t = Temp::repo();
+        let live = create_worktree(t.path(), Some("Running bot")).unwrap();
+        let pending = create_worktree(t.path(), Some("Review")).unwrap();
+        let orphan = create_worktree(t.path(), Some("Orphan")).unwrap();
+        let manager = super::super::HarnessManager::with_binaries("unused", "unused", "unused");
+        let (cwd, review) = (t.path().to_owned(), PathBuf::from(&pending.path));
+        manager.set_protected_worktrees_provider(std::sync::Arc::new(move || {
+            worktrees_for_hint(&cwd, "Running bot").into_iter().chain([review.clone()]).collect()
+        }));
+        let listed = manager.clone().list_managed_worktrees(&t.0).await.unwrap();
+        for wt in [live, pending] {
+            let entry = listed.iter().find(|w| w.path == wt.path).unwrap();
+            assert!(!entry.orphan && entry.thread_id.is_none());
+            let sub = Path::new(&wt.path).join("nested");
+            fs::create_dir(&sub).unwrap();
+            assert_eq!(manager.remove_unprotected_worktree(sub.to_str().unwrap()).unwrap_err(), "worktree_protected");
+            assert!(sub.is_dir());
+        }
+        assert_eq!(manager.prune_orphan_worktrees(&t.0).await.unwrap(), [orphan.path]);
+    }
+
+    #[test]
+    fn prune_keeps_clean_unmerged_work_until_merged() {
+        let t = Temp::repo();
+        let wt = create_worktree(t.path(), None).unwrap();
+        let inside = Temp(PathBuf::from(&wt.path));
+        inside.commit("unmerged");
+        assert!(prune_orphan_worktrees(&t.0, &HashMap::new()).unwrap().is_empty());
+        assert!(inside.0.is_dir());
+        merge_worktree_into_base(&inside.0, None).unwrap();
+        assert_eq!(prune_orphan_worktrees(&t.0, &HashMap::new()).unwrap(), [wt.path]);
     }
 
     #[test]
@@ -1126,6 +1282,7 @@ mod tests {
     #[test]
     fn foreign_branch_or_primary_repository_is_refused_before_deletion() {
         let (t, other) = (Temp::repo(), Temp::repo());
+        t.git(&["branch", "nocap/mine"]); // coincidental name, never checked out here
         for (owner, sl, branch) in [(&t, "mine", "personal"), (&other, "foreign", "nocap/foreign")] {
             let path = t.0.join(WORKTREES_DIR).join(sl);
             owner.git(&["worktree", "add", "--quiet", "-b", branch, path.to_str().unwrap(), "HEAD"]);

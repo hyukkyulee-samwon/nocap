@@ -1787,6 +1787,10 @@ pub mod desktop_harness {
         NAMES.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn attachment_display_name(id: &str) -> Option<String> {
+        display_names().by_id.get(id).cloned()
+    }
+
     fn save_private(dir: &FsPath, name: &str, bytes: &[u8]) -> io::Result<(PathBuf, String)> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
         unsafe extern "C" { fn geteuid() -> u32; }
@@ -1933,7 +1937,7 @@ pub mod desktop_harness {
     /// ASCII `filename` for old clients plus the RFC 5987 UTF-8 `filename*` that current ones prefer.
     fn content_disposition(kind: &str, id: &str) -> String {
         let ascii = strip_uuid_prefix(id);
-        let display = display_names().by_id.get(id).cloned();
+        let display = attachment_display_name(id);
         let mut out = format!("{kind}; filename=\"{}\"; filename*=UTF-8''", sanitize_disposition_name(ascii));
         for b in display.as_deref().unwrap_or(ascii).bytes() {
             if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) { out.push(char::from(b)); }
@@ -2146,6 +2150,40 @@ pub mod desktop_harness {
             fs::remove_dir_all(dir).unwrap();
         }
 
+        #[tokio::test]
+        async fn unicode_upload_names_reach_chat_metadata_notes_and_api_files() {
+            let dir = std::env::temp_dir().join(format!("nocap-upload-api-{}", Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let manager = harness::HarnessManager::with_binaries("unused", "unused", "unused");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            manager.set_native_api_runner(Arc::new(move |req, _| {
+                tx.send(req.payload).unwrap();
+                Box::pin(async { Err("fixture finished".into()) })
+            }));
+            let settings = ProviderSettings::Codex(CodexSettings { api_credit_account_id: Some("auto".into()), ..Default::default() });
+            let thread = manager.create_thread(Provider::Codex, Some(dir.display().to_string()), None, Some(settings), None, "create").await.unwrap();
+            let files = [("스크린샷.png", "image/png", PNG_BYTES), ("회의록.pdf", "application/pdf", PDF_BYTES), ("설명.txt", "text/plain", TXT_BYTES)];
+            let refs = files.map(|(name, mime, bytes)| {
+                let upload = store_upload_bytes(&attachments_dir(), name, mime, bytes).unwrap();
+                assert!(upload.id.unwrap().is_ascii());
+                AttachmentRef { path: upload.path, mime: None }
+            });
+            manager.send_turn_with_attachments(&thread.thread_id, "read", None, &refs, "send").await.unwrap();
+            let payload = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            let parts = &payload["input"][0]["content"];
+            assert_eq!(parts[1]["type"], "input_file");
+            assert_eq!(parts[1]["filename"], "회의록.pdf");
+            assert!(parts[2]["text"].as_str().unwrap().contains("설명.txt"));
+            let snap = manager.get_snapshot(&thread.thread_id).unwrap();
+            let user = snap.items.iter().find(|i| i.role == ChatRole::User).unwrap();
+            for (i, (name, _, _)) in files.iter().enumerate() {
+                assert_eq!(user.metadata["attachments"][i]["name"], *name);
+                fs::remove_file(&refs[i].path).unwrap();
+            }
+            manager.shutdown().await;
+            fs::remove_dir(dir).unwrap();
+        }
+
         #[test]
         fn raw_binary_upload_supports_universal_media_code_and_archives() {
             let dir = std::env::temp_dir().join(format!("nocap-upload-raw-{}", Uuid::new_v4()));
@@ -2280,6 +2318,7 @@ fn stored_create_error(err: String) -> Response {
 fn git_error(err: String) -> Response {
     err_json(match err.as_str() {
         "worktree_not_found" => StatusCode::NOT_FOUND,
+        "worktree_protected" => StatusCode::CONFLICT,
         "worktree_create_failed" | "worktree_remove_failed" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     }, err)
@@ -2304,8 +2343,8 @@ pub async fn post_harness_worktree(Json(req): Json<CreateWorktreeReq>) -> impl I
 }
 #[derive(Deserialize)]
 pub struct RemoveWorktreeReq { pub path: String }
-pub async fn delete_harness_worktree(Json(req): Json<RemoveWorktreeReq>) -> impl IntoResponse {
-    match git_task(move || harness::worktree::remove_worktree(&req.path)).await {
+pub async fn delete_harness_worktree(State(state): App, Json(req): Json<RemoveWorktreeReq>) -> impl IntoResponse {
+    match git_task(move || state.harness.remove_unprotected_worktree(&req.path)).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(err) => git_error(err),
     }
@@ -2393,7 +2432,24 @@ fn save_remote_disabled(path: &FsPath) {
     }
 }
 
+fn protected_bot_worktrees(bots: &crate::bots::BotManager) -> HashSet<PathBuf> {
+    // Only the runner knows the randomized checkout suffix until it publishes a Needs You item.
+    let (running, pending) = tokio::runtime::Handle::current().block_on(async {
+        let running = if bots.active_run_count() == 0 { Vec::new() } else { bots.snapshot_for_scheduler().await };
+        (running, bots.list_needs_you(false).await)
+    });
+    let mut paths: HashSet<_> = pending.items.into_iter().filter_map(|item| item.worktree_path.map(PathBuf::from)).collect();
+    for (spec, runtime) in running {
+        if runtime.active_run_id.is_some() && spec.permission_mode == crate::bots::BotPermissionMode::WorktreeWrite {
+            paths.extend(harness::worktree::worktrees_for_hint(&spec.cwd, &spec.name));
+        }
+    }
+    paths
+}
+
 pub fn spawn_remote_supervisor(state: &Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
+    let bots = Arc::clone(&state.bots);
+    state.harness.set_protected_worktrees_provider(Arc::new(move || protected_bot_worktrees(&bots)));
     desktop_harness::spawn_sweeper(state);
     let path = remote_config_path(state)?;
     let (gateway, weak) = (state.remote.clone(), Arc::downgrade(state));
@@ -2939,6 +2995,7 @@ mod tests {
             (git_error("not_a_git_repo".into()), StatusCode::BAD_REQUEST),
             (git_error("git_repo_has_no_commits".into()), StatusCode::BAD_REQUEST),
             (git_error("cwd_not_found".into()), StatusCode::BAD_REQUEST),
+            (git_error("worktree_protected".into()), StatusCode::CONFLICT),
             (git_error("worktree_create_failed".into()), StatusCode::INTERNAL_SERVER_ERROR),
             (stored_create_error("worktree_create_failed".into()), StatusCode::BAD_REQUEST),
             (stored_create_error("worktree_not_found".into()), StatusCode::NOT_FOUND),
@@ -3206,11 +3263,24 @@ mod tests {
         assert!(!ensure().await.unwrap().enabled);
         cfg.enabled = true;
         save_remote_config(&path, &cfg).unwrap();
-        let status = ensure().await.unwrap();
-        assert!(status.enabled && status.listening && ensure().await.unwrap().port == status.port);
-        gw.stop().await;
-        assert!(!gw.is_enabled() && RemoteConfig::load(&path) == Some(cfg) && ensure().await.unwrap().enabled);
-        gw.stop().await;
+        // When the OS forbids loopback listeners, both attempts must report the bind
+        // failure and retain the enabled configuration for the next retry.
+        let bind_denied = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        for _ in 0..2 {
+            if bind_denied {
+                assert_eq!(ensure().await.unwrap_err(), "remote listener bind failed");
+                let status = gw.status();
+                assert!(status.desired_enabled && !status.enabled && !status.listening);
+                assert_eq!(status.last_error.as_deref(), Some("remote listener bind failed"));
+            } else {
+                let status = ensure().await.unwrap();
+                assert!(status.enabled && status.listening && ensure().await.unwrap().port == status.port);
+            }
+            gw.stop().await;
+            assert!(!gw.is_enabled());
+            assert_eq!(RemoteConfig::load(&path).as_ref(), Some(&cfg));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3344,7 +3414,7 @@ mod tests {
         assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["init", "-b", "main"]).status().unwrap().success());
         std::fs::write(work_dir.join("README.md"), "ok\n").unwrap();
         assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["add", "."]).status().unwrap().success());
-        assert!(std::process::Command::new("/usr/bin/git").current_dir(&work_dir).args(["-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "init"]).status().unwrap().success());
+        harness::worktree::fixture_snapshot(&work_dir, "init");
 
         let fake_codex = dir.join("codex");
         std::fs::write(&fake_codex, "#!/bin/sh\necho ok\nexit 0\n").unwrap();
