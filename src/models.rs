@@ -82,7 +82,8 @@ pub(crate) fn is_rate_limit_error(e: &str) -> bool { let l = e.to_ascii_lowercas
 pub(crate) fn is_auth_error(error: &str) -> bool {
     if is_rate_limit_error(error) { return false; }
     let lower = error.to_ascii_lowercase();
-    !["시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error"].iter().any(|s| lower.contains(s))
+    !lower.contains("http 5")
+        && !["시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error"].iter().any(|s| lower.contains(s))
         && ["401", "403", "토큰", "refresh", "unauthorized"].iter().any(|s| lower.contains(s))
 }
 
@@ -842,6 +843,15 @@ impl PersistedStore {
 #[cfg(test)]
 mod session_mode_tests {
     use super::*;
+
+    #[test]
+    fn oauth_refresh_outages_are_not_login_rejections() {
+        for status in [500, 502, 503, 504] {
+            assert!(!is_auth_error(&format!("OAuth refresh failed (HTTP {status})")));
+            assert!(!is_auth_error(&format!("토큰 갱신 실패 (http {status})")));
+        }
+        assert!(is_auth_error("OAuth refresh failed (HTTP 401)"));
+    }
 
     fn mk_acc(provider: ProviderKind, source: AccountSource, plan: Option<&str>, krw: Option<f64>, has_5h: bool) -> AccountRecord {
         let mut windows = vec![QuotaWindow {
