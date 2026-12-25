@@ -128,7 +128,7 @@ fn compact_params(obj: &Value, keys: &[&str]) -> Value {
     for &k in keys {
         let Some(v) = map.get(k) else { continue };
         if let Some(s) = unquote_json_str(v) {
-            out.insert(k.to_owned(), Value::String(clip_chars(&s, 400)));
+            out.insert(k.to_owned(), Value::String(clip_string(s, 400)));
         } else if let Some(n) = v.as_u64() {
             out.insert(k.to_owned(), Value::Number(n.into()));
         } else if let Some(b) = v.as_bool() {
@@ -138,7 +138,7 @@ fn compact_params(obj: &Value, keys: &[&str]) -> Value {
         {
             let joined = arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
             if !joined.is_empty() {
-                out.insert(k.to_owned(), Value::String(clip_chars(&joined, 400)));
+                out.insert(k.to_owned(), Value::String(clip_string(joined, 400)));
             }
         }
     }
@@ -401,7 +401,7 @@ fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
             let status = normalize_plan_status(
                 entry.get("status").and_then(unquote_json_str).as_deref(),
             );
-            Some(PlanStep { step: clip_chars(&step, 240), status })
+            Some(PlanStep { step: clip_string(step, 240), status })
         })
         .collect()
 }
@@ -599,7 +599,7 @@ impl RichItemAcc {
                         turn_id,
                         role: ChatRole::Assistant,
                         kind: ChatItemKind::Reasoning,
-                        text: clip_chars(&thought, NATIVE_REASONING_MAX_CHARS),
+                        text: clip_string(thought, NATIVE_REASONING_MAX_CHARS),
                         title: Some("Thought".into()),
                         status: Some("completed".into()),
                         tool_name: None,
@@ -636,7 +636,7 @@ impl RichItemAcc {
                                         turn_id,
                                         role: ChatRole::Assistant,
                                         kind: ChatItemKind::Artifact,
-                                        text: clip_chars(&focus, 200),
+                                        text: clip_string(focus, 200),
                                         title: Some("focus".into()),
                                         status: Some("completed".into()),
                                         tool_name: Some("update_focus".into()),
@@ -682,7 +682,7 @@ impl RichItemAcc {
                                     title: summary.or_else(|| Some("run_command".into())),
                                     status: Some("in_progress".into()),
                                     tool_name: Some("run_command".into()),
-                                    command: cmd.map(|c| clip_chars(&c, 2000)),
+                                    command: cmd.map(|c| clip_string(c, 2000)),
                                     cwd: ag_arg_str(args, "Cwd"),
                                     diff: None,
                                     parent_tool_use_id: None,
@@ -760,8 +760,8 @@ impl RichItemAcc {
                                     turn_id,
                                     role: ChatRole::Assistant,
                                     kind: ChatItemKind::Subagent,
-                                    text: clip_chars(&prompt, 1600),
-                                    title: Some(clip_chars(&role, 120)),
+                                    text: clip_string(prompt, 1600),
+                                    title: Some(clip_string(role, 120)),
                                     status: Some("in_progress".into()),
                                     tool_name: Some(name.to_owned()),
                                     command: None,
@@ -836,9 +836,9 @@ impl RichItemAcc {
                             .and_then(value_to_output_text)
                             .or_else(|| obj.get("tool_result").and_then(value_to_output_text))
                     {
-                        let clipped = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                        let clipped = clip_string(out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
                         if item.kind == ChatItemKind::Subagent && !item.text.is_empty() {
-                            item.text = clip_chars(&format!("{}\n\n---\n{clipped}", item.text), NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                            item.text = clip_string(format!("{}\n\n---\n{clipped}", item.text), NATIVE_TOOL_OUTPUT_MAX_CHARS);
                         } else {
                             item.text = clipped;
                         }
@@ -854,7 +854,7 @@ impl RichItemAcc {
                         turn_id,
                         role: ChatRole::System,
                         kind: ChatItemKind::Error,
-                        text: clip_chars(&text, NATIVE_TOOL_OUTPUT_MAX_CHARS),
+                        text: clip_string(text, NATIVE_TOOL_OUTPUT_MAX_CHARS),
                         title: Some("Error".into()),
                         status: Some("failed".into()),
                         tool_name: None,
@@ -937,7 +937,7 @@ impl RichItemAcc {
                                 .and_then(value_to_output_text)
                                 .or_else(|| tool_use_result.and_then(value_to_output_text))
                         {
-                            item.text = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                            item.text = clip_string(out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
                         }
                     }
                 }
@@ -977,7 +977,7 @@ impl RichItemAcc {
                             turn_id,
                             role: ChatRole::Assistant,
                             kind: ChatItemKind::Reasoning,
-                            text: clip_chars(&thought, NATIVE_REASONING_MAX_CHARS),
+                            text: clip_string(thought, NATIVE_REASONING_MAX_CHARS),
                             title: Some("Thinking".into()),
                             status: Some("completed".into()),
                             tool_name: None,
@@ -1059,6 +1059,8 @@ impl RichItemAcc {
                                 }
                             });
                             let changes = fp.map(|p| vec![json!({ "path": p })]).unwrap_or_default();
+                            let mut meta = meta;
+                            meta["changes"] = Value::Array(changes);
                             ChatItem {
                                 id,
                                 turn_id,
@@ -1073,12 +1075,7 @@ impl RichItemAcc {
                                 diff,
                                 parent_tool_use_id: parent_tool_use_id.clone(),
                                 plan_steps: Vec::new(),
-                                metadata: json!({
-                                    "tool_use_id": tool_use_id,
-                                    "input": compact_in,
-                                    "tool_input": compact_in,
-                                    "changes": changes,
-                                }),
+                                metadata: meta,
                                 timestamp: ts.clone(),
                             }
                         }
@@ -1197,7 +1194,7 @@ impl RichItemAcc {
                         turn_id,
                         role: ChatRole::Assistant,
                         kind: ChatItemKind::Reasoning,
-                        text: clip_chars(&parts.join("\n\n"), NATIVE_REASONING_MAX_CHARS),
+                        text: clip_string(parts.join("\n\n"), NATIVE_REASONING_MAX_CHARS),
                         title: Some("Thought".into()),
                         status: Some("completed".into()),
                         tool_name: None,
@@ -1280,7 +1277,7 @@ impl RichItemAcc {
                         title: parsed_args.get("description").and_then(Value::as_str).map(|s| clip_chars(s, 120)),
                         status: Some("in_progress".into()),
                         tool_name: Some(name.to_owned()),
-                        command: cmd.map(|c| clip_chars(&c, 2000)),
+                        command: cmd.map(|c| clip_string(c, 2000)),
                         cwd,
                         diff: None,
                         parent_tool_use_id: None,
@@ -1355,7 +1352,7 @@ impl RichItemAcc {
                     title: None,
                     status: Some("in_progress".into()),
                     tool_name: Some("local_shell".into()),
-                    command: cmd.map(|c| clip_chars(&c, 2000)),
+                    command: cmd.map(|c| clip_string(c, 2000)),
                     cwd,
                     diff: None,
                     parent_tool_use_id: None,
@@ -1401,7 +1398,7 @@ impl RichItemAcc {
                     if let Some(out) = output
                         && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || failed)
                     {
-                        item.text = clip_chars(&out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
+                        item.text = clip_string(out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
                     }
                 }
             }
@@ -1461,6 +1458,13 @@ mod tests {
             }
         }
         assert_eq!(rendered, 13);
+    }
+
+    #[test]
+    fn claude_edit_metadata_keeps_inputs_and_changes() {
+        let mut acc = RichItemAcc::new("s".into(), "now".into());
+        acc.observe_claude_line(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Edit","input":{"file_path":"/a","old_string":"x","new_string":"y"}}]}}).to_string());
+        assert_eq!(acc.finish().0[0].metadata, json!({"tool_use_id":"t","input":{"file_path":"/a"},"tool_input":{"file_path":"/a"},"changes":[{"path":"/a"}]}));
     }
 
     #[test]
