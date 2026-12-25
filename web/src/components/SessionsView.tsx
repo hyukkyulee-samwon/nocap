@@ -24,7 +24,7 @@ import {
 } from './studio/ComposerExtras';
 import {
   dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, QueuedPromptStrip, queueReleased,
-  removeQueued, restoreDrafts, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
+  readQueues, removeQueued, restoreDrafts, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
 } from './studio/promptQueue';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
@@ -339,13 +339,13 @@ function RelayButton({ onClick, ko }: { onClick: () => void; ko: boolean }) {
   </button>;
 }
 
-function RelayNotice({ onClick, ko, others = [], onSwitch, disabled }: { onClick: () => void; ko: boolean; others?: ProviderKind[]; onSwitch?: (next: ProviderKind) => void; disabled?: boolean }) {
+function RelayNotice({ onClick, ko, others = [], onSwitch, disabled, stops }: { onClick: () => void; ko: boolean; others?: ProviderKind[]; onSwitch?: (next: ProviderKind) => void; disabled?: boolean; stops?: boolean }) {
   return <div className={warnBox + ' mt-2 flex flex-wrap items-center justify-between gap-2'}>
     {onSwitch && others.length ? L(ko, 'Usage limit reached. Carry this chat on with another CLI.', '사용 한도에 도달했습니다. 이 대화를 다른 CLI로 이어가세요.')
       : L(ko, 'Usage limit reached. Continue with another provider.', '사용 한도에 도달했습니다. 다른 제공자로 이어가세요.')}
     <span className="flex flex-wrap items-center gap-1.5">
       {onSwitch && others.map(id => <button key={id} type="button" disabled={disabled} onClick={() => onSwitch(id)} className="te-key inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-semibold disabled:cursor-default disabled:opacity-45">
-        <ProviderMark provider={id} size={13}/>{L(ko, `Continue with ${providerStyle[id].short}`, `${providerStyle[id].short}로 계속`)}
+        <ProviderMark provider={id} size={13}/>{stops ? L(ko, `Stop and continue with ${providerStyle[id].short}`, `중단하고 ${providerStyle[id].short}로 계속`) : L(ko, `Continue with ${providerStyle[id].short}`, `${providerStyle[id].short}로 계속`)}
       </button>)}
       <RelayButton onClick={onClick} ko={ko}/>
     </span>
@@ -411,9 +411,9 @@ const PaneViewport = ({ scroll, chrome, ko, contentRef, className = '', children
   {chrome.find.open && <ConversationSearch scope={scroll.viewport} focusNonce={chrome.find.nonce} onClose={chrome.closeFind} onReveal={scroll.unfollow} ko={ko}/>}
 </div>;
 
-const ProviderPills = ({ provider, accounts, privacy, ko, onActivateCodex, rate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivateCodex: (a: PublicAccount) => void; rate?: LiveRateLimit }) => (
+const ProviderPills = ({ provider, accounts, privacy, ko, onActivate, rate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void; rate?: LiveRateLimit }) => (
   <span className="flex flex-wrap items-center gap-1.5 empty:hidden">
-    {provider === 'codex' && <CodexAccountPill accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivateCodex}/>}
+    <AccountSwitchPill provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivate}/>
     {rate && <span title={rate.resets_at} className={headerPill + ' max-w-full ' + providerStyle[provider].pill}>{L(ko, 'Rate limit', '사용 제한')} · {[rate.status, rate.window_label, rate.utilization].filter(v => v != null && v !== '').join(' · ')}</span>}
   </span>
 );
@@ -447,7 +447,8 @@ interface Workspace {
   selection?: TapeSelection & { paneKey: string };
   selectEvent: (paneKey: string, id: string) => void;
   voice: ReturnType<typeof useVoice>; ko: boolean; privacy: boolean; onToast: (m: string) => void;
-  accounts: PublicAccount[]; onActivateCodex: (a: PublicAccount) => void; capabilities: ProviderCapabilities[]; connected: boolean;
+  accounts: PublicAccount[]; capabilities: ProviderCapabilities[]; connected: boolean;
+  onActivateCodex: (a: PublicAccount) => void; onActivateClaude: (a: PublicAccount) => void; onActivateAntigravity: (a: PublicAccount) => void;
   refreshStream: () => Promise<void>; rememberThread: (t: HarnessThreadSummary) => void; observedModels: string[];
   creditControlsFor: (s: ProviderSettings) => CreditControls; setArchiveLinks: React.Dispatch<React.SetStateAction<Record<string, HistoryBoundary & { threadId: string }>>>;
   archivedSettingsByKey: Record<string, ProviderSettings>; setArchivedSettingsByKey: React.Dispatch<React.SetStateAction<Record<string, ProviderSettings>>>;
@@ -456,6 +457,7 @@ interface Workspace {
   watchedTranscript: RemoteSessionTranscript | null;
   watchEnded: boolean;
 }
+const activateFor = (w: Workspace, p: ProviderKind) => ({ codex: w.onActivateCodex, claude: w.onActivateClaude, antigravity: w.onActivateAntigravity })[p];
 const CLOSED_FIND: FindState = { open: false, nonce: 0, pane: 'a', key: null };
 
 interface PaneOps {
@@ -847,7 +849,8 @@ export default function SessionsView({
     const lid = liveIdOf(key), t = lid ? stream.snapshotsById[lid]?.thread ?? threadById.get(lid) : linkedThreads.get(key);
     if (t) return { provider: t.provider, id: t.thread_id, liveId: t.thread_id as string | undefined, cwd: t.cwd, title: t.title, settings: t.settings, model: t.model ?? t.settings.model };
     const a = sessionByKey.get(key);
-    if (a) { const s = archivedSettingsByKey[key] ?? defaultSettingsFor(a.provider); return { provider: a.provider, id: a.id, liveId: undefined, cwd: a.cwd ?? undefined, title: a.title, settings: s, model: s.model ?? a.model ?? undefined }; }
+    // Settings staged for another CLI are for the next message only.
+    if (a) { const staged = archivedSettingsByKey[key], s = staged?.provider === a.provider ? staged : defaultSettingsFor(a.provider); return { provider: a.provider, id: a.id, liveId: undefined, cwd: a.cwd ?? undefined, title: a.title, settings: s, model: s.model ?? a.model ?? undefined }; }
   }
   type PaneSource = NonNullable<ReturnType<typeof sourceFor>>;
   const threadsRef = useRef(stream.threads);
@@ -901,11 +904,11 @@ export default function SessionsView({
   }), []);
   const workspace = useMemo<Workspace>(() => ({
     presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
-    voice, ko, privacy, onToast, accounts, onActivateCodex, capabilities: stream.capabilities, connected: stream.connected,
+    voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, migrateKey, queue: queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
-  }), [presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+  }), [presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusDiff = useMemo(() => (diffOpen && !sideVisible && !privacy ? turnDiff(focusSnapshot) : ''), [diffOpen, sideVisible, privacy, focusSnapshot]);
   const commentOnLine = useCallback(({ file, line, comment }: DiffLineComment) => {
@@ -921,6 +924,10 @@ export default function SessionsView({
   async function dispatchQueued(id: number) {
     const hit = findQueued(id), thread = hit && threadForKey(hit.key);
     if (!hit || !thread || hit.item.sending || dispatchingQueues.has(thread.thread_id)) return;
+    if (hit.item.plan && thread.settings.provider === 'codex') { // queued before the chat moved to Codex: sent as is, it would run for real
+      patchQueued(id, { held: true, forced: false });
+      onToast(L(ko, 'The queued /plan message is on hold: nocap cannot start plan mode in Codex.', '대기 중인 /plan 메시지를 보류했습니다. nocap에서는 Codex의 계획 모드를 시작할 수 없습니다.')); return;
+    }
     dispatchingQueues.add(thread.thread_id); patchQueued(id, { sending: true });
     try {
       let target = thread;
@@ -942,7 +949,7 @@ export default function SessionsView({
       queueToDraft(hit.key); onToast(L(ko, 'Live chat ended. Queued messages moved back to the composer.', '라이브 대화가 종료되어 대기 중이던 메시지를 입력창으로 옮겼습니다.')); return;
     }
     const cap = capFor(thread);
-    if (!isActiveThread(thread) || steerTurnId(thread, cap)) { patchQueued(id, { held: false }, true); await dispatchQueued(id); return; }
+    if (!isActiveThread(thread) || steerTurnId(thread, cap)) { patchQueued(id, { held: false, forced: !isActiveThread(thread) }, true); await dispatchQueued(id); return; } // forced: during a CLI switch it goes out right after
     patchQueued(id, { held: false, forced: true }, true); // goes out as soon as the thread is idle
     if (thread.status === 'stopping' || !thread.active_turn_id || !cap?.supports_interrupt) return;
     try { await interruptThread(command, thread, ko); void stream.refresh(); } catch (e) { patchQueued(id, { forced: false }); toastErr(e); }
@@ -1034,7 +1041,7 @@ export default function SessionsView({
       if (!argument && source.provider === 'claude' && !h?.threadId && !h?.exchanges.length) throw new Notice(L(ko, 'Usage: /btw <question>', '사용법: /btw <질문>'));
       setFocusedPane(pane); setDiffOpen(false); setSideKey(key); if (argument) await sendSide(key, argument); return;
     }
-    if (name === 'status') { onToast(statusLine(source.settings, source.model, source.liveId ? stream.snapshotsById[source.liveId]?.token_usage : undefined, ko)); return; }
+    if (name === 'status') { const shown = source.liveId ? source.settings : archivedSettingsByKey[key] ?? source.settings; onToast(statusLine(shown, shown.provider === source.provider ? source.model : shown.model, source.liveId ? stream.snapshotsById[source.liveId]?.token_usage : undefined, ko)); return; }
     if (name === 'copy' || name === 'export') {
       if (privacyRef.current) throw new Notice(L(ko, 'Turn off privacy mode and try again.', '프라이버시 모드를 끈 뒤 다시 시도해 주세요.'));
       const msgs = await transcriptOf(key);
@@ -1336,8 +1343,10 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const scroll = usePaneScroll(false), mounted = useRef(true), requested = useRef(0), applied = useRef(0), opened = useRef(false), painted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? defaultSettingsFor(provider), settings = linkedThread?.settings ?? archivedSettings;
-  const cap = capForSettings(capabilities.find(c => c.provider === provider), settings), linkedActive = !!linkedThread && isActiveThread(linkedThread), archiveCanSteer = !!steerTurnId(linkedThread, cap);
-  const agyDesktopOnly = !usesNativeApi(settings) && provider === 'antigravity' && summary.cli_resumable === false, safeCopy = provider === 'antigravity' && !cap?.available, canContinueInCli = !archiveCanSteer && agyDesktopOnly && !!cap?.available;
+  // `provider` is the CLI this session belongs to; `cli` is the one that answers next.
+  const cli = settings.provider, baseCap = capabilities.find(c => c.provider === provider), agyChat = provider === 'antigravity' && cli === 'antigravity';
+  const cap = capForSettings(capabilities.find(c => c.provider === cli), settings), linkedActive = !!linkedThread && isActiveThread(linkedThread), archiveCanSteer = !!steerTurnId(linkedThread, cap);
+  const agyDesktopOnly = !usesNativeApi(settings) && agyChat && summary.cli_resumable === false, safeCopy = agyChat && !cap?.available, canContinueInCli = !archiveCanSteer && agyDesktopOnly && !!cap?.available;
   const loadDetail = useCallback(async (fg: boolean) => {
     if (fg) setLoadingDetail(true);
     const seq = ++requested.current;
@@ -1381,13 +1390,49 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     const t = await command(body, command_id => createSessionThread({ ...body, command_id })), lk = 'live:' + t.thread_id;
     rememberThread(t); rememberThreadArchive(t.thread_id, paneKey); workspace.migrateKey(paneKey, lk, prompt ? draft : undefined); navigate(paneKey, lk);
   };
+  /** The open chat is busy: the message waits there as a draft. */
+  const parkDraft = (thread: HarnessThreadSummary, msgs: SessionMessage[], turn: ComposedTurn) => {
+    setDraft(p => (p === draft ? flattenTurn(turn).trim() : p)); enterLive(thread, msgs);
+    onToast(L(ko, 'Turn running. Draft moved to live chat.', '현재 턴이 끝나면 보낼 수 있습니다. 초안은 라이브 대화에 있습니다.')); return false;
+  };
+  /** Sends to the CLI picked for a chat that is not open. It opens on its own CLI first, so both keep their session in one chat. */
+  const sendToPickedCli = async (turn: ComposedTurn, s: ProviderSettings): Promise<boolean> => {
+    if (detailIsLive) throw new Notice(L(ko, 'Wait for the running turn to finish, then send.', '실행 중인 턴이 끝난 뒤 보내 주세요.'));
+    const source = detail ?? await api.getSessionDetail(provider, sessionId), msgs = withAttachments(source.messages, source.items);
+    const findOpen = async () => (await api.getHarnessThreads()).find(x => isThreadOf(x, summary));
+    let t = await findOpen();
+    if (!t && summary.resume_id && baseCap?.available && !s.api_credit_account_id && !(provider === 'antigravity' && summary.cli_resumable === false)) {
+      const body: CreateHarnessThreadRequest = { provider, cwd: summary.cwd ?? undefined, settings: defaultSettingsFor(provider, summary.model, baseCap), resume_id: summary.resume_id };
+      try { t = await command(body, command_id => createSessionThread({ ...body, command_id })); }
+      catch (e) {
+        if (errorMessage(e).includes('thread_already_open')) { t = await findOpen(); if (!t) throw e; }
+        else if (!(e instanceof HttpError) || e.status >= 500) throw e; // it may have opened after all: a retry finds it
+      } // refused: nothing was opened, so hand the transcript over below
+    }
+    if (t) {
+      if (isActiveThread(t) || (t.pending_approval_count ?? 0) > 0) return parkDraft(t, msgs, turn);
+      const tid = t.thread_id;
+      workspace.setArchiveLinks(p => ({ ...p, [paneKey]: { threadId: tid } })); rememberThread(t); // a retry goes to this thread
+      // Settings changed in the composer are what the user saw when sending, so they win over what this CLI last ran with here.
+      const edited = JSON.stringify(s) !== JSON.stringify(defaultSettingsFor(s.provider)), moves = t.provider !== s.provider;
+      if (moves) { t = await moveToCli(t, s.provider, ko, edited ? { ...s, api_credit_account_id: undefined } : undefined); rememberThread(t); }
+      // API credit billing is turned on by itself, never as part of a switch.
+      if (edited && (!moves || s.api_credit_account_id)) { t = await api.updateHarnessSettings(tid, s); rememberThread(t); }
+      const firstNewTurn = await sendToThread(command, t, cap, turn, ko, true);
+      setDraft(p => (p === draft ? '' : p)); enterLive(t, msgs, { firstNewTurn }); return true;
+    }
+    const prompt = flattenTurn(turn).trim(), body: CreateHarnessThreadRequest = { provider: s.provider, cwd: summary.cwd ?? undefined, continue_from: { provider, session_id: sessionId }, settings: s, initial_prompt: prompt };
+    const started = await command(body, command_id => createSessionThread({ ...body, command_id }));
+    setDraft(p => (p === draft ? '' : p)); enterLive(started, msgs, { firstNewTurn: started.active_turn_id, initialPrompt: prompt }); return true;
+  };
   const handleOpenApp = async (turn?: ComposedTurn, s = linkedThread?.settings ?? archivedSettings): Promise<boolean> => {
     const trimmed = turn?.prompt.trim() ?? '', hasAtt = !!turn?.attachments?.length, hasTurn = !!trimmed || hasAtt;
-    const direct = usesNativeApi(s) || provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
+    const direct = usesNativeApi(s) || s.provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
     if (launching) return false;
     setLaunching(true);
     setSendLimited(false);
     try {
+      if (turn && hasTurn && !linkedThread && s.provider !== provider) return await sendToPickedCli(turn, s);
       if (turn && hasTurn && canContinueInCli) { await continueInCli(flattenTurn(turn), s); return true; }
       if (turn && hasTurn && (direct || (archiveCanSteer && cap?.available))) {
         const source = detail ?? await api.getSessionDetail(provider, sessionId), msgs = withAttachments(source.messages, source.items); let thread = linkedThread;
@@ -1401,11 +1446,12 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
           } catch (err) {
             if (!(err instanceof Error) || !err.message.includes('thread_already_open')) throw err;
             thread = (await api.getHarnessThreads()).find(t => isThreadOf(t, summary));
-            if (!thread || thread.settings.api_credit_account_id !== s.api_credit_account_id) throw err;
+            if (!thread || thread.provider !== s.provider || thread.settings.api_credit_account_id !== s.api_credit_account_id) throw err;
           }
         }
         const steerable = !!steerTurnId(thread, cap);
-        if (isActiveThread(thread) && !steerable) { setDraft(p => (p === draft ? flattenTurn(turn).trim() : p)); enterLive(thread, msgs); onToast(L(ko, 'Turn running. Draft moved to live chat.', '현재 턴이 끝나면 보낼 수 있습니다. 초안은 라이브 대화에 있습니다.')); return false; }
+        if (isActiveThread(thread) && !steerable) return parkDraft(thread, msgs, turn);
+        refuseWhileMoving(thread.thread_id, ko);
         const firstNewTurn = await sendToThread(command, thread, cap, turn, ko, true);
         setDraft(p => (p === draft ? '' : p)); enterLive(thread, msgs, { firstNewTurn }, steerable); return true;
       }
@@ -1427,12 +1473,27 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       window.setTimeout(() => { if (mounted.current) void loadDetail(false); }, 500);
     } catch { onToast(L(ko, 'Failed to stop run', '중단 요청 실패')); } finally { if (mounted.current) setStopping(false); }
   };
+  const cliLocked = launching || stopping || workspace.presentationMode || (linkedThread ? linkedActive || (linkedThread.pending_approval_count ?? 0) > 0 : detailIsLive);
+  const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== cli && capabilities.find(c => c.provider === id)?.available);
+  const switchCli = (next: ProviderKind) => void (async () => {
+    if (next === cli || cliLocked) return;
+    if (!linkedThread) { // Only staged: sending does the switch, so a pick never starts a turn.
+      workspace.setArchivedSettingsByKey(p => { if (next !== provider) return { ...p, [paneKey]: defaultSettingsFor(next) }; const rest = { ...p }; delete rest[paneKey]; return rest; });
+      setSendLimited(false);
+      if (next !== provider) onToast(L(ko, `Your next message continues this chat in ${providerStyle[next].short}.`, `다음 메시지부터 ${providerStyle[next].short}에서 이 대화를 이어갑니다.`));
+      return;
+    }
+    setLaunching(true);
+    try { rememberThread(await moveToCli(linkedThread, next, ko)); if (mounted.current) setSendLimited(false); }
+    catch (e) { onToast(failText(e, ko, privacyRef.current)); }
+    finally { if (mounted.current) setLaunching(false); }
+  })();
   const archiveRate = useMemo(() => {
-    if (provider !== 'claude') return undefined;
+    if (cli !== 'claude') return undefined;
     const acc = accounts.filter(a => a.enabled && a.provider === 'claude').sort((a, b) => b.burn_score - a.burn_score)[0]; if (!acc) return undefined;
     const wk = resolveSession5hMode(acc) === 'weekly_only', w = acc.windows.find(x => (wk ? isAggregateWeeklyWindow(x) : is5hSessionWindow(x)) && x.remaining_percent != null);
     return w?.remaining_percent != null ? { status: maskIdentity(acc.label, privacy), window_label: `${wk ? L(ko, 'Wk', '주간') : L(ko, '5h remaining', '5시간 잔여')} ${Math.round(w.remaining_percent)}%`, resets_at: w.resets_at ?? undefined } : undefined;
-  }, [provider, accounts, privacy, ko]);
+  }, [cli, accounts, privacy, ko]);
   const activeWriter = !!detail?.last_run_error && (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') || detail.last_run_error.includes('already has an active writer'));
   const detailMessages = useMemo(() => (detail ? withAttachments(detail.messages, detail.items) : []), [detail]);
   const messages = useMemo(() => {
@@ -1459,7 +1520,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       title={workspace.agentLabels.get(paneKey) ?? (privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title))} cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at}
       status={<><ClaudeProfilePill session={summary} privacy={privacy} ko={ko} variant="row"/>
         {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detailMessages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
-      {!settings.api_credit_account_id && <ProviderPills provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={provider === 'claude' ? archiveRate : undefined}/>}
+      {!settings.api_credit_account_id && <ProviderPills provider={cli} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, cli)} rate={archiveRate}/>}
       <TranscriptTools chrome={chrome} ko={ko}/>
       {messages.length > 0 && <>
         <ToolBtn label={L(ko, 'Copy as Markdown', 'Markdown 복사')} onClick={async () => { const md = sessionMd(); if (!md) return; try { await navigator.clipboard.writeText(md); onToast(L(ko, 'Copied as Markdown.', '대화를 Markdown으로 복사했습니다.')); } catch { onToast(L(ko, 'Copy failed', '복사 실패')); } }}><FileText size={14}/></ToolBtn>
@@ -1488,13 +1549,14 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
             {!settings.api_credit_account_id && !privacy && provider === 'codex' && activeWriter && <button type="button" onClick={() => void openNativeWithToast({ provider: 'codex', prompt: draft, resumeId: summary.resume_id, cwd: summary.cwd, ko, privacyRef, onToast }).catch(() => onToast(L(ko, 'Failed to open Codex', 'Codex 열기 실패')))} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold"><ArrowUpRight className="h-3 w-3"/>{L(ko, 'Open Thread in Codex', 'Codex 해당 스레드 열기')}</button>}
           </div>}
         </div>}
-      {limited && <RelayNotice onClick={relay} ko={ko}/>}
+      {(cli === provider ? limited : sendLimited) && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={cliLocked}/>}
     </PaneViewport>
     {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
       <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
-    <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? summary.model} cap={cap} allowModelInput={!linkedThread}
+    <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? (cli === provider ? summary.model : undefined)} cap={cap} allowModelInput={!linkedThread}
+      cliPicker={<CliPicker provider={cli} capabilities={linkedThread ? capabilities : capabilities.filter(c => c.provider !== provider) /* its own CLI can always be picked back */} disabled={cliLocked} ko={ko} onSwitch={switchCli}/>}
       billingDisabled={linkedActive || effectiveActiveRun || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
       onContinueInCli={canContinueInCli ? () => { if (!launching) { setLaunching(true); void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(() => { if (mounted.current) setLaunching(false); }); } } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
@@ -1594,12 +1656,12 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const limited = sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
     /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? '');
   const needsYou = !!thread && (pendingApprovals.length > 0 || thread.status === 'needs_approval');
-  const switchLocked = active || busy || needsYou || !connected || !synchronized;
+  const stopsTurn = active && !!thread?.active_turn_id && !workspace.presentationMode && (thread.status === 'stopping' || !!cap?.supports_interrupt);
+  const switchLocked = workspace.presentationMode || busy || needsYou || !connected || !synchronized || (active && !stopsTurn);
   const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== thread?.provider && capabilities.find(c => c.provider === id)?.available);
   const switchCli = (next: ProviderKind) => void perform(async () => {
     if (!thread || next === thread.provider) return;
-    // A CLI that was here before comes back with the settings it had.
-    rememberThread(await api.switchHarnessCli(threadId, next, usedCli(thread, next) ? undefined : defaultSettingsFor(next)));
+    rememberThread(await moveToCli(thread, next, ko, undefined, active ? () => stopTurn(command, thread, ko) : undefined));
     setSendLimited(false);
   }, false); // The stream brings the rest; a refresh asks every CLI first, which takes seconds.
   const shareLbl = thread?.remote_shared ? L(ko, 'Visible on paired phones — click to hide', '휴대전화에 공유 중 — 눌러서 숨기기') : L(ko, 'Hidden from paired phones — click to share', '휴대전화에서 숨김 — 눌러서 공유');
@@ -1611,7 +1673,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         <span className="hidden @[480px]:inline">{!connected ? L(ko, 'Reconnecting', '재연결 중') : isInterrupted ? L(ko, 'Interrupted', '중단됨') : statusLabel(thread.status, ko)}</span>
       </span>}>
       {thread && <>
-        {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={privacy ? undefined : snapshot?.rate_limit}/>}
+        {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, thread.provider)} rate={privacy ? undefined : snapshot?.rate_limit}/>}
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected} title={shareLbl} aria-label={shareLbl} onClick={() => void perform(async () => { rememberThread(await api.setThreadRemoteShared(threadId, !thread.remote_shared)); })} className={paneTool + ' aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]'}>
           <Smartphone size={13} aria-hidden="true"/><span className="font-mono-num text-[10.5px]">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
@@ -1647,7 +1709,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
           )}
           {!privacy && thread?.last_error && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
-      {limited && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked}/>}
+      {limited && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked} stops={stopsTurn}/>}
     </PaneViewport>
     {pendingApprovals.length > 0 && <div className="max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1"><div className={'mx-auto space-y-2 ' + readingWidth(chrome.wide)}>
       {pendingApprovals.map((a, i) => <TapeAnchor key={a.approval_id + ':' + a.revision} selected={a.approval_id === selection?.id ? selection : undefined}>
@@ -1661,11 +1723,12 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     </div></div>}
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
     {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
-      cliPicker={<CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} ko={ko} onSwitch={switchCli}/>}
+      cliPicker={<span className="inline-flex flex-wrap items-center gap-1.5"><CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} ko={ko} onSwitch={switchCli}/>
+        {stopsTurn && !needsYou && <span className="text-[11px] text-[var(--ink-muted)]">{L(ko, 'Switching stops this turn', '바꾸면 이 턴이 중단됩니다')}</span>}</span>}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)} onSettingsChange={async next => { rememberThread(await api.updateHarnessSettings(threadId, next)); }}
       tokenUsage={snapshot?.token_usage} canSend={ready && !busy} active={active} steering={canSteer}
       onSend={async turn => !canSend ? false : perform(async () => {
-        setSendLimited(false);
+        refuseWhileMoving(threadId, ko); setSendLimited(false);
         try { await sendToThread(command, thread, cap, turn, ko); }
         catch (e) {
           setSendLimited(quotaError(errorMessage(e)) || (e instanceof HttpError && e.status === 429));
@@ -1677,10 +1740,10 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   </section>;
 });
 
-function CodexAccountPill({ accounts, privacy, ko, onActivate }: { accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void }) {
-  const codex = accounts.filter(a => a.provider === 'codex' && a.enabled), cur = codex.find(a => a.is_active_local), others = codex.filter(a => a !== cur && a.has_credentials);
+function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void }) {
+  const own = accounts.filter(a => a.provider === provider && a.enabled), cur = own.find(a => a.is_active_local), others = own.filter(a => a !== cur && a.has_credentials);
   if (!cur && !others.length) return null;
-  const name = L(ko, 'Switch Codex account', 'Codex 계정 전환');
+  const name = L(ko, `Switch ${providerStyle[provider].short} account`, `${providerStyle[provider].short} 계정 전환`);
   return <label title={name} className={headerPill + ' relative inline-flex focus-within:ring-2 focus-within:ring-current ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
     <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="max-w-32 truncate">{cur ? maskIdentity(cur.label, privacy) : L(ko, 'Choose account', '계정 선택')}</span>
     {others.length > 0 && <><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-60"/>
@@ -1711,6 +1774,33 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, thread: Ha
 async function interruptThread(command: ReturnType<typeof useCommandId>, t: HarnessThreadSummary, ko: boolean) {
   const res = await command(['interrupt', t.thread_id, t.active_turn_id], command_id => api.interruptHarnessTurn(t.thread_id, { turn_id: t.active_turn_id, command_id }));
   if (!res.ok) throw Error(L(ko, 'Interrupt failed', '중단 실패'));
+}
+/** Stops the running turn and waits for its end: the interrupt is acknowledged before the turn is over. */
+async function stopTurn(command: ReturnType<typeof useCommandId>, t: HarnessThreadSummary, ko: boolean) {
+  const turn = t.active_turn_id; if (!turn) return;
+  if (t.status !== 'stopping') await interruptThread(command, t, ko).catch(e => { if (!/no_active_turn|turn_mismatch/.test(errorMessage(e))) throw e; }); // it ended by itself
+  for (const until = Date.now() + 20_000; ; await new Promise(r => setTimeout(r, 250))) {
+    const list = await api.getHarnessThreads().catch(() => undefined), now = list?.find(x => x.thread_id === t.thread_id); // a failed poll is tried again
+    if (list && !now) throw Error('thread_not_found');
+    if (now?.active_turn_id && now.active_turn_id !== turn) throw new Notice(L(ko, 'Another turn started, so the CLI was not switched.', '다른 턴이 시작되어 CLI를 전환하지 않았습니다.'));
+    if (now && !now.active_turn_id && !now.pending_approval_count) return;
+    if (Date.now() >= until) throw new Notice(L(ko, 'The turn is still stopping. Switch again once it ends.', '턴을 아직 중단하는 중입니다. 끝나면 다시 전환해 주세요.'));
+  }
+}
+/** A pane reopened during a switch still shows the old CLI, but a message sent now would reach the new one. */
+function refuseWhileMoving(threadId: string, ko: boolean) {
+  if (dispatchingQueues.has(threadId)) throw new Notice(L(ko, 'Please try again in a moment.', '잠시 후 다시 시도하세요.'));
+}
+/** Hands an open chat to another CLI. One that was here before comes back with the settings it had, unless `settings` says otherwise. */
+async function moveToCli(t: HarnessThreadSummary, next: ProviderKind, ko: boolean, settings?: ProviderSettings, stop?: () => Promise<void>) {
+  refuseWhileMoving(t.thread_id, ko);
+  dispatchingQueues.add(t.thread_id); // no queued turn may start on the old CLI in between
+  try { await stop?.(); return await api.switchHarnessCli(t.thread_id, next, settings ?? (usedCli(t, next) ? undefined : defaultSettingsFor(next))); }
+  finally {
+    dispatchingQueues.delete(t.thread_id);
+    // Touching any entry makes SessionsView look at every queue again, so a turn held back here still goes out.
+    window.setTimeout(() => { const head = Object.values(readQueues())[0]?.[0]; if (head) patchQueued(head.id, {}); }, 0);
+  }
 }
 
 const composerCommands: Record<ProviderKind, Record<string, LocalCommand | 'plan'>> = {
