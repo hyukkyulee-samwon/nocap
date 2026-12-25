@@ -123,7 +123,7 @@ data class QuotasUiState(
     val error: String? = null,
     val notifySessionDone: Boolean = true,
     val notifyQuotaReset: Boolean = true,
-    val backgroundKeepAlive: Boolean = true,
+    val backgroundKeepAlive: Boolean = false,
     val notificationPermissionGranted: Boolean = true,
     val togglingNotifications: Boolean = false,
     val notifyBankedResetReminder: Boolean = true,
@@ -2820,7 +2820,7 @@ private fun AlertSettingsDialog(
 
 private fun canScheduleExactAlarms(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-        runCatching { context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() }.getOrNull() != false
+        runCatching { context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() }.getOrNull() == true
 
 /**
  * Interval picker for the reminder alarms. The on/off switch belongs to the caller.

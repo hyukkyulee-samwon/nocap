@@ -31,6 +31,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_APPROVAL_ID = "approval_id"
+        const val EXTRA_BOT_ID = "bot_id"
+        const val EXTRA_NEEDS_YOU_ID = "needs_you_id"
     }
 
     private val studio by lazy { ViewModelProvider(this)[NocapViewModel::class.java] }
@@ -162,7 +164,13 @@ class MainActivity : ComponentActivity() {
             val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri)
             when {
                 thread != null -> studio.openThreadLink(thread)
-                targetTab == "bots" -> studio.openHomeTab(3)
+                targetTab == "bots" -> {
+                    studio.openHomeTab(3)
+                    studio.bots.focusDeepLink(
+                        botId = intent.getStringExtra(EXTRA_BOT_ID),
+                        needsYouId = intent.getStringExtra(EXTRA_NEEDS_YOU_ID),
+                    )
+                }
                 targetTab == "quotas" -> studio.openHomeTab(2)
                 targetTab == "inbox" -> studio.openHomeTab(0)
                 viewUri != null && intent.data?.host == "pair" -> {

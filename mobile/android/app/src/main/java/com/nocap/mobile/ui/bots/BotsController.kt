@@ -87,6 +87,9 @@ data class BotsUiState(
     val selectedSheetBotId: String? = null,
     val selectedSheetTab: BotSheetTab = BotSheetTab.Gate,
     val focusedNeedsYouId: String? = null,
+    val focusedBotId: String? = null,
+    /** Changes with every deep link, so following the same one again scrolls again. */
+    val focusToken: Int = 0,
 ) {
     val bots: List<RemoteBotSummary> get() = snapshot?.bots.orEmpty()
     val pendingNeedsYou: List<RemoteNeedsYouItem> get() = snapshot?.pendingItems.orEmpty()
@@ -130,6 +133,15 @@ internal fun touchBoundedRunsCache(
     return putBoundedRunsCache(current, botId, existing)
 }
 
+/**
+ * Whether a refused decision may mean the list is out of date. The native client drops the HTTP status, so a
+ * 409 Conflict is recognised by elimination: anything but a scope, sign-in or connection failure.
+ */
+internal fun respondFailureNeedsRefresh(error: String?): Boolean = error !in setOf(
+    "write access required", "approval access required", "access denied", "auth_revoked", "unauthorized",
+    "mac_unreachable", "tls_verification_failed",
+)
+
 /** Keeps the previous instances of unchanged rows, so a poll that changed nothing recomposes no card. */
 private fun <T : Any> reuseUnchanged(previous: List<T>?, next: List<T>, id: (T) -> String): List<T> {
     if (previous.isNullOrEmpty()) return next
@@ -143,6 +155,8 @@ class BotsController(
     private val transport: BotsTransport = NativeBotsTransport,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val activePollIntervalMs: Long = ACTIVE_RUN_POLL_INTERVAL_MS,
+    /** Called with every complete list of pending decisions, and the time it was requested. */
+    private val onPendingNeedsYou: (ids: Set<String>, asOfMs: Long) -> Unit = { _, _ -> },
 ) {
     private val mutableUi = MutableStateFlow(BotsUiState())
     val ui: StateFlow<BotsUiState> = mutableUi.asStateFlow()
@@ -152,10 +166,11 @@ class BotsController(
 
     private var credentials: BotsCredentials? = null
     private var generation: Long = 0L
-    private var lastFetchedAtMs: Long = 0L
     private var fetchJob: Job? = null
     private var tabActive: Boolean = false
     private var activePollJob: Job? = null
+    /** A bot whose run history was asked for before the Mac was reachable. */
+    private var runsWantedForBotId: String? = null
 
     fun setTabActive(active: Boolean) {
         if (tabActive == active) return
@@ -207,8 +222,11 @@ class BotsController(
             fetchJob?.cancel()
             activePollJob?.cancel()
             activePollJob = null
-            lastFetchedAtMs = 0L
-            mutableUi.value = BotsUiState()
+            // The first pairing seen has nothing to clear, and a tapped notification may already have set the focus.
+            if (prevCreds != null) {
+                runsWantedForBotId = null
+                mutableUi.value = BotsUiState()
+            }
         }
         syncActiveRunPolling()
     }
@@ -217,12 +235,36 @@ class BotsController(
         mutableUi.update { it.copy(subTab = tab) }
     }
 
+    /**
+     * Points the screen at a decision, or at a bot and its runs. Works before the list has loaded: the focus
+     * waits for the matching card, and is dropped once a loaded list turns out not to have it.
+     */
     fun focusDeepLink(botId: String? = null, needsYouId: String? = null) {
-        when {
-            !needsYouId.isNullOrBlank() -> mutableUi.update {
-                it.copy(subTab = BotsSubTab.NeedsYou, focusedNeedsYouId = needsYouId)
-            }
-            !botId.isNullOrBlank() -> openBotSheet(botId, BotSheetTab.Runs)
+        val decision = needsYouId?.takeIf { it.isNotBlank() }
+        val bot = botId?.takeIf { it.isNotBlank() }
+        if (decision == null && bot == null) return
+        mutableUi.update {
+            it.copy(
+                subTab = if (decision != null) BotsSubTab.NeedsYou else BotsSubTab.Bots,
+                focusedNeedsYouId = decision,
+                focusedBotId = bot.takeIf { decision == null },
+                focusToken = it.focusToken + 1,
+                selectedSheetBotId = null,
+            )
+        }
+        if (decision == null && bot != null) {
+            openBotSheet(bot, BotSheetTab.Runs)
+            runsWantedForBotId = bot.takeUnless { permissions.canFetchRuns && credentials != null }
+        } else {
+            runsWantedForBotId = null
+        }
+        refresh(force = true)
+    }
+
+    /** Ends the highlight of the deep link numbered [token], unless a newer one has replaced it. */
+    fun clearFocus(token: Int) {
+        mutableUi.update {
+            if (it.focusToken == token) it.copy(focusedNeedsYouId = null, focusedBotId = null) else it
         }
     }
 
@@ -230,12 +272,9 @@ class BotsController(
         mutableUi.update { it.copy(error = null, notice = null) }
     }
 
-    fun onTabVisible(staleAfterMs: Long = 20_000L) {
-        if (!permissions.canFetchBots) return
-        val stale = System.currentTimeMillis() - lastFetchedAtMs > staleAfterMs
-        if (mutableUi.value.snapshot == null || stale) {
-            refresh(force = false)
-        }
+    /** Opening the tab always asks again: a decision may have been made on the Mac a moment ago. */
+    fun onTabVisible() {
+        refresh(force = false)
     }
 
     fun openBotSheet(botId: String, tab: BotSheetTab = BotSheetTab.Gate) {
@@ -275,17 +314,19 @@ class BotsController(
         mutableUi.update { it.copy(selectedSheetBotId = null) }
     }
 
-    fun refresh(force: Boolean = true): Boolean {
+    /** [keepError] leaves the banner up when the refresh is itself the reaction to that error. */
+    fun refresh(force: Boolean = true, keepError: Boolean = false): Boolean {
         if (!permissions.canFetchBots) return false
         val creds = credentials ?: return false
         if (!force && fetchJob?.isActive == true) return false
         val gen = generation
+        val requestedAtMs = System.currentTimeMillis()
         fetchJob?.cancel()
         mutableUi.update {
             it.copy(
                 loading = it.snapshot == null,
                 refreshing = it.snapshot != null,
-                error = null,
+                error = it.error.takeIf { keepError },
             )
         }
         fetchJob = scope.launch {
@@ -297,7 +338,6 @@ class BotsController(
             }
             if (gen != generation) return@launch
             if (reply.ok && reply.snapshot != null) {
-                lastFetchedAtMs = System.currentTimeMillis()
                 val previous = mutableUi.value.snapshot
                 val sanitized = reply.snapshot.copy(
                     bots = reuseUnchanged(previous?.bots, reply.snapshot.bots) { it.id },
@@ -312,8 +352,17 @@ class BotsController(
                         refreshing = false,
                         snapshot = sanitized,
                         subTab = autoTab,
-                        error = null,
+                        error = cur.error.takeIf { keepError },
+                        focusedNeedsYouId = cur.focusedNeedsYouId?.takeIf { id -> sanitized.needsYou.any { it.id == id } },
+                        focusedBotId = cur.focusedBotId?.takeIf { id -> sanitized.bots.any { it.id == id } },
                     )
+                }
+                // The Mac may send fewer items than it counts. A missing one is only resolved if the list is whole.
+                val pendingIds = sanitized.pendingItems.mapTo(HashSet()) { it.id }
+                if (pendingIds.size >= sanitized.pendingNeedsYouCount) onPendingNeedsYou(pendingIds, requestedAtMs)
+                runsWantedForBotId?.let {
+                    runsWantedForBotId = null
+                    if (mutableUi.value.selectedSheetBotId == it) loadBotRuns(it)
                 }
             } else {
                 mutableUi.update {
@@ -586,6 +635,7 @@ class BotsController(
                         error = reply.error ?: "invalid_response",
                     )
                 }
+                if (respondFailureNeedsRefresh(reply.error)) refresh(force = true, keepError = true)
             }
         }
         return true
@@ -603,8 +653,8 @@ class BotsController(
 }
 
 /**
- * Remembers and keeps a `BotsController` synchronized with the active paired Mac link
- * and live 3-way `(online, allowWrite, allowApprovals)` permissions without mutating `NocapViewModel`.
+ * Keeps the view model's `BotsController` synchronized with the active paired Mac link
+ * and live 3-way `(online, allowWrite, allowApprovals)` permissions, and refreshes it on returning to the foreground.
  */
 @Composable
 fun rememberBotsController(
@@ -612,8 +662,7 @@ fun rememberBotsController(
     state: MobileUiState,
     session: SessionUi,
 ): BotsController {
-    val scope = rememberCoroutineScope()
-    val controller = remember(studio) { BotsController(scope) }
+    val controller = studio.bots
     val paired by studio.deviceState.collectAsStateWithLifecycle()
     val online = state.connection.status == "connected"
     val allowWrite = session.effectiveAllowWrite(state)

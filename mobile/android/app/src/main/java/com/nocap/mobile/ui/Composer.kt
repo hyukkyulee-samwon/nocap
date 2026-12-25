@@ -234,26 +234,30 @@ internal fun Composer(
     val canDictate = usable && (idle || canSteer) && !voiceInputPaused && !recordingMemo
     val provider = thread.provider
     val action = remember(value.text, provider) { ComposerRules.dispatch(value.text, provider) }
+    val owner = "composer:${thread.threadId}"
+    val command = studio.commandFor(owner)
+    // Whether the last message arrived is still being worked out. Its text may yet come back to the field.
+    val settlingLastSend = command?.awaitingSnapshot == true
     fun canSubmitFor(text: String, current: ChatCommand = ComposerRules.dispatch(text, provider)) = when (current) {
         // Another provider's side command is explained above the field, never sent.
         is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
-        ChatCommand.Send -> usable && when {
+        ChatCommand.Send -> usable && !settlingLastSend && when {
             canSteer -> !hasUploading && ComposerRules.canSubmit(text)
             idle -> ComposerRules.canSubmit(text, hasReadyAttachments = readyAttachments.isNotEmpty(), hasUploading = hasUploading)
             else -> false
         }
     }
-    val owner = "composer:${thread.threadId}"
-    val command = studio.commandFor(owner)
     // The text on its way to the Mac. The field is cleared as it leaves, and gets it back if the send does not go through.
+    // Its attachments wait in the view model, which outlives this composition.
     var pendingDraft by rememberSaveable(thread.threadId) { mutableStateOf<String?>(null) }
-    var pendingSentAttachments by remember(thread.threadId) { mutableStateOf<List<PendingAttachment>>(emptyList()) }
     LaunchedEffect(command) {
+        if (command != null && (command.ack == null || command.awaitingSnapshot)) return@LaunchedEffect
         val draft = pendingDraft
-        val sentAtts = pendingSentAttachments
+        val sentAtts = studio.takeSentAttachments(thread.threadId)
+        pendingDraft = null
         fun restore() {
             if (draft != null && draft.isNotEmpty()) {
                 // Anything typed while waiting is kept, below what failed to send.
@@ -266,22 +270,21 @@ internal fun Composer(
         }
         if (command == null) {
             // Forgotten before any answer came, by a disconnect or an app restart.
-            pendingDraft = null
-            pendingSentAttachments = emptyList()
             restore()
             return@LaunchedEffect
         }
-        val ack = command.ack ?: return@LaunchedEffect
-        pendingDraft = null
-        pendingSentAttachments = emptyList()
-        if (!ack.ok) restore() else {
-            val sent = when (val message = command.message) {
+        if (command.ack?.ok != true) restore() else {
+            val message = command.message
+            val sent = when (message) {
                 is WsClientMsg.SendTurn -> message.prompt
                 is WsClientMsg.SteerTurn -> message.prompt
                 else -> null
             }
-            // A send that timed out had its text put back; a late ack means it was delivered after all.
-            if (draft == null && ComposerRules.promptForSend(value.text) == sent) value = TextFieldValue()
+            // A send that timed out had its draft put back; a late ack means it was delivered after all.
+            if (draft == null && ComposerRules.promptForSend(value.text) == sent) {
+                value = TextFieldValue()
+                if (message is WsClientMsg.SendTurn) studio.dropDeliveredAttachments(thread.threadId, message.attachments)
+            }
             studio.consumeCommand(owner, command.id)
         }
     }
@@ -305,7 +308,7 @@ internal fun Composer(
             if (canSteer && turn != null) onSteerQueued(turn)
             // Clears even mid-composition: the composing syllable was part of what was sent.
             pendingDraft = draft
-            pendingSentAttachments = sendingAttachments
+            studio.holdSentAttachments(thread.threadId, sendingAttachments)
             if (sendingAttachments.isNotEmpty()) {
                 studio.clearPendingAttachments(thread.threadId)
             }

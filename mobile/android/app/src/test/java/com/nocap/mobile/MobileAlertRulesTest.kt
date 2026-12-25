@@ -116,7 +116,7 @@ class MobileAlertRulesTest {
             paired.copy(seenIds = listOf("earlier")), AlertCursor("mac", 18uL), history, settings, now, null, 100,
         )
         assertEquals(listOf(fresh), posted)
-        assertEquals(AlertPrefsState("mac", 18uL, listOf("earlier", stale.id, fresh.id)), state)
+        assertEquals(AlertPrefsState("mac", 18uL, listOf("earlier", stale.id, fresh.id), "10;11-14"), state)
     }
 
     @Test fun categoryPreferencesMuteApprovalsWithSessionsAndLeaveQuotasIndependent() {

@@ -29,7 +29,13 @@ data class AlertPrefsState(
     val streamId: String? = null,
     val committedSeq: ULong = 0uL,
     val seenIds: List<String> = emptyList(),
-)
+    /** An encoded [AlertSeqWindow]. Null right after pairing, and in cursors saved by older versions. */
+    val seqWindow: String? = null,
+) {
+    /** Without a readable window, everything up to [committedSeq] counts as handled. */
+    internal val window: AlertSeqWindow
+        get() = AlertSeqWindow.decode(seqWindow) ?: AlertSeqWindow.startingAt(committedSeq)
+}
 
 data class MobileAlertSettings(
     val notifySessionDone: Boolean = true,
@@ -71,7 +77,10 @@ object MobileAlertRules {
             return AlertPrefsState(seedStream, seedSeq, recentAlerts.takeLast(64).map { it.id }) to emptyList()
         }
 
-        val candidates = recentAlerts.filter { it.streamId == prev.streamId && it.seq > prev.committedSeq }
+        // The head is not a cutoff: it can run ahead of alerts that are still on their way.
+        val window = prev.window
+        val candidates = recentAlerts.filter { it.streamId == prev.streamId && window.isNew(it.seq) }
+            .distinctBy { it.seq }
             .sortedBy { it.seq }
         val committed = maxOf(prev.committedSeq, alertHead?.seq ?: 0uL, candidates.lastOrNull()?.seq ?: 0uL)
         val seen = prev.seenIds.toCollection(LinkedHashSet())
@@ -94,7 +103,33 @@ object MobileAlertRules {
                 MobileAlertCategory.QuotaReset -> settings.notifyQuotaReset
             }
         }
-        return AlertPrefsState(prev.streamId, committed, seen.toList().takeLast(128)) to toPost
+        // Always saved, even when nothing was new: committedSeq moves with the head and cannot serve as the floor.
+        val handled = window.plus(candidates.map { it.seq }).encode()
+        return AlertPrefsState(prev.streamId, committed, seen.toList().takeLast(128), handled) to toPost
+    }
+
+    private const val NEEDS_YOU_TAG = "needs_you/"
+
+    /** One notification per decision, so it can be found again once the decision is made elsewhere. */
+    internal fun notificationTag(alert: MobileAlert): String {
+        val needsYouId = alert.target.needsYouId?.takeIf { alert.target.kind == "bots" && it.isNotBlank() }
+        return if (needsYouId != null) NEEDS_YOU_TAG + needsYouId else "alert/${alert.streamId}/${alert.seq}"
+    }
+
+    /** Distinct per alert and target, so one notification's extras never replace another's. */
+    internal fun tapRequestCode(alert: MobileAlert): Int =
+        listOf(alert.streamId, alert.seq, alert.target.kind, alert.target.botId, alert.target.needsYouId).hashCode()
+
+    /**
+     * The needs-you notifications to take down, from the [active] tags and their post times. One posted after
+     * [asOfMs], when the pending list was requested, may be for a decision that list does not know yet.
+     */
+    internal fun resolvedNeedsYouTags(
+        active: List<Pair<String?, Long>>, pendingIds: Set<String>, asOfMs: Long,
+    ): List<String> = active.mapNotNull { (tag, postedAtMs) ->
+        tag?.takeIf {
+            it.startsWith(NEEDS_YOU_TAG) && postedAtMs < asOfMs && it.removePrefix(NEEDS_YOU_TAG) !in pendingIds
+        }
     }
 }
 
@@ -111,6 +146,7 @@ class MobileAlertNotifier(context: Context) {
         private const val QUOTA_RESETS = "nocap_quota_resets"
         private const val CONNECTION_ALERTS = "nocap_connection_alerts"
         private const val REPAIR_ID = 2
+        private const val ALERT_ID = 1000
         private const val KEEP_ALIVE = "backgroundKeepAlive"
         private const val BATTERY_MIGRATED_V2 = "batteryModeMigratedV2"
         private const val PENDING_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -220,10 +256,24 @@ class MobileAlertNotifier(context: Context) {
                     putExtra(MainActivity.EXTRA_THREAD_ID, alert.target.threadId)
                     putExtra(MainActivity.EXTRA_APPROVAL_ID, alert.target.approvalId)
                 }
-                "quotas", "inbox", "bots" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                "quotas", "inbox" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                "bots" -> {
+                    putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                    putExtra(MainActivity.EXTRA_BOT_ID, alert.target.botId)
+                    putExtra(MainActivity.EXTRA_NEEDS_YOU_ID, alert.target.needsYouId)
+                }
             }
         }
-        return PendingIntent.getActivity(context, 0, intent, PENDING_FLAGS)
+        return PendingIntent.getActivity(context, MobileAlertRules.tapRequestCode(alert), intent, PENDING_FLAGS)
+    }
+
+    /** Takes down notifications for decisions the Mac no longer listed as pending when asked at [asOfMs]. */
+    internal fun retractResolvedNeedsYou(pendingIds: Set<String>, asOfMs: Long) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val active = runCatching { manager.activeNotifications }.getOrNull().orEmpty()
+            .filter { it.id == ALERT_ID }
+            .map { it.tag to it.postTime }
+        for (tag in MobileAlertRules.resolvedNeedsYouTags(active, pendingIds, asOfMs)) manager.cancel(tag, ALERT_ID)
     }
 
     private fun post(alert: MobileAlert) {
@@ -246,7 +296,7 @@ class MobileAlertNotifier(context: Context) {
             .setOnlyAlertOnce(true)
             .setContentIntent(tapIntent(alert))
             .build()
-        NotificationManagerCompat.from(context).notify("alert/${alert.streamId}/${alert.seq}", 1000, notification)
+        NotificationManagerCompat.from(context).notify(MobileAlertRules.notificationTag(alert), ALERT_ID, notification)
     }
 
     private fun openAppIntent(): PendingIntent {
