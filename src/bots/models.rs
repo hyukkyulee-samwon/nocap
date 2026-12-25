@@ -1698,10 +1698,12 @@ mod tests {
         assert_eq!(persisted_back.bots.len(), 1);
         assert_eq!(persisted_back.needs_you.len(), 1);
         assert!(persisted_back.runtime["b1"].active_worktree_path.is_none());
-        let mut active = BotRuntimeState::default();
-        active.active_worktree_path = Some("/repo/.nocap-worktrees/fixture".into());
-        active.active_worktree_gitfile = Some("gitdir: private".into());
-        active.active_worktree_provider = Some(ProviderKind::Claude);
+        let active = BotRuntimeState {
+            active_worktree_path: Some("/repo/.nocap-worktrees/fixture".into()),
+            active_worktree_gitfile: Some("gitdir: private".into()),
+            active_worktree_provider: Some(ProviderKind::Claude),
+            ..Default::default()
+        };
         let saved = serde_json::to_value(&active).unwrap();
         assert_eq!(saved["active_worktree_provider"], "claude");
         let view = serde_json::to_value(active.to_view(BotSpec::default(), 0)).unwrap();

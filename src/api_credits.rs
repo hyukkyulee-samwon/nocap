@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 pub const KEYCHAIN_SERVICE: &str = "nocap-api-credit-key";
 pub const ADMIN_KEYCHAIN_SERVICE: &str = "nocap-api-credit-admin-key";
+#[allow(dead_code)]
 pub const LOCAL_PROXY_OPENAI_BASE: &str = "http://127.0.0.1:4747/v1";
+#[allow(dead_code)]
 pub const LOCAL_PROXY_ANTHROPIC_BASE: &str = "http://127.0.0.1:4747/v1/anthropic";
 
 const MAX_RECENT_CALLS: usize = 40;
@@ -54,7 +56,6 @@ fn shared_http_client() -> reqwest::Client { HTTP_CLIENT.get_or_init(|| build_ht
 fn shared_proxy_http_client() -> reqwest::Client { PROXY_HTTP_CLIENT.get_or_init(|| build_http_client(300)).clone() }
 fn cached_host_iana_tz() -> Option<&'static str> { HOST_IANA_TZ.get_or_init(perks::detect_host_iana_tz).as_deref() }
 
-#[allow(dead_code)]
 pub fn server_port() -> u16 {
     static PORT: OnceLock<u16> = OnceLock::new();
     *PORT.get_or_init(|| {
@@ -65,6 +66,9 @@ pub fn server_port() -> u16 {
             .unwrap_or(4747)
     })
 }
+
+pub fn local_proxy_openai_base() -> String { format!("http://127.0.0.1:{}/v1", server_port()) }
+pub fn local_proxy_anthropic_base() -> String { format!("http://127.0.0.1:{}/v1/anthropic", server_port()) }
 
 struct ProviderMeta {
     perk_id: &'static str,
@@ -600,7 +604,7 @@ impl ApiCreditsManager {
         }
         for c in candidates {
             if let Ok(Some(_)) = self.load_key(&c.account_id).await {
-                return Ok((c.account_id, self.mint_session_proxy_token(thread_id, selector), LOCAL_PROXY_ANTHROPIC_BASE.to_owned()));
+                return Ok((c.account_id, self.mint_session_proxy_token(thread_id, selector), local_proxy_anthropic_base()));
             }
         }
         Err("macOS Keychain에서 Claude API 키를 읽지 못했습니다. 키를 다시 등록해 주세요.".into())
@@ -2253,8 +2257,8 @@ pub fn build_status_response(store: &PersistedStore, recent_calls: Vec<RecentApi
     }
     ApiCreditsStatusResponse {
         active_api_accounts: store.active_api_accounts.clone(),
-        proxy_openai_base_url: LOCAL_PROXY_OPENAI_BASE.into(),
-        proxy_anthropic_base_url: LOCAL_PROXY_ANTHROPIC_BASE.into(),
+        proxy_openai_base_url: local_proxy_openai_base(),
+        proxy_anthropic_base_url: local_proxy_anthropic_base(),
         proxy_token: proxy_token.to_owned(),
         total_monthly_allowance_usd: total_monthly, total_ready_allowance_usd: total_ready,
         total_spent_usd: total_spent, total_remaining_ready_usd: total_rem_ready,
@@ -4227,6 +4231,18 @@ mod tests {
                 assert_eq!(extract_json_usage(&partial_json_usage(&reply.as_bytes()[..cut])), expected, "cut at byte {cut}");
             }
         }
+    }
+
+    #[test]
+    fn status_response_proxy_urls_follow_server_port() {
+        let port = server_port();
+        let expected_oai = format!("http://127.0.0.1:{port}/v1");
+        let expected_ant = format!("http://127.0.0.1:{port}/v1/anthropic");
+        assert_eq!(local_proxy_openai_base(), expected_oai);
+        assert_eq!(local_proxy_anthropic_base(), expected_ant);
+        let status = build_status_response(&PersistedStore::default(), vec![], "nocap_local_synthetic", Utc::now());
+        assert_eq!(status.proxy_openai_base_url, expected_oai);
+        assert_eq!(status.proxy_anthropic_base_url, expected_ant);
     }
 
     #[test]
