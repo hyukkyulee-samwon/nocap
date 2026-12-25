@@ -825,7 +825,7 @@ pub fn backoff_duration(consecutive_failures: u32) -> chrono::Duration {
 /// 1. Expires stale `Needs You` inbox items (`mgr.expire_needs_you(now)`).
 /// 2. Evaluates all bots via [`plan_due_action`], dispatching at most one `Scheduled` or `CatchUp`
 ///    run per due bot and preserving `next_run_at` on `ConcurrencyLimited` or post-wake `StaleQuota`.
-/// 3. Wakes runs held for a quota reset, oldest first, at most
+/// 3. Wakes admitted holds before overdue retries, oldest first in each group, at most
 ///    [`MAX_DEFERRED_WAKES_PER_WINDOW`] per rolling [`DEFERRED_WAKE_WINDOW`].
 #[allow(dead_code, reason = "the scheduler loop also needs the throttle delay")]
 pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
@@ -862,7 +862,10 @@ pub(crate) async fn run_tick_at(
         let action = deferred_wake_action(&bot, &rt, now);
         held.push((bot, rt, action, false));
     }
-    held.sort_by_key(|(_, rt, _, _)| rt.deferred_until);
+    // Give already admitted runs the limited wake slots before stale retries.
+    held.sort_by_key(|(_, rt, _, _)| {
+        (rt.deferred_until.is_some_and(|at| at <= now), rt.deferred_until)
+    });
 
     for planned in regular {
         // A manual run while the bots before it were dispatched may have used up this slot or hold.
@@ -892,7 +895,7 @@ pub(crate) async fn run_tick_at(
         }
         apply_planned_action(mgr, planned, in_wake_grace, now).await;
     }
-    None
+    mgr.has_quota_signal().then_some(DEFERRED_WAKE_WINDOW)
 }
 
 async fn apply_planned_action(
@@ -937,6 +940,7 @@ async fn apply_planned_action(
                 .await
             {
                 Ok(crate::bots::DispatchRunOutcome::ConcurrencyLimited) => {
+                    mgr.keep_quota_signal();
                     // Preserve `rt.next_run_at <= now` so the next tick retries once a slot frees.
                     // When `catch_up_missed == false`, refresh `next_run_at` to `now` so a multi-minute
                     // global concurrency wait (> 120s) is not mistaken for a missed sleep slot and dropped.

@@ -476,6 +476,13 @@ pub struct BotRuntimeState {
     pub last_gate_denial: Option<GateDenyReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
+    /// Durable recovery information, captured before the CLI can edit its checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_gitfile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_provider: Option<ProviderKind>,
     pub runs_today: u32,
     pub spend_today_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -961,15 +968,8 @@ pub trait BotHost: Send + Sync + 'static {
     /// Withdraws a previously surfaced "Needs You" prompt that can no longer be acted on.
     fn retract_needs_you(&self, _item_id: &str) {}
 
-    /// Account ids that are the live local CLI login (the principal a spawned CLI actually bills).
-    /// Disabled accounts are included: the CLI would still bill them.
-    fn active_local_account_ids(&self, store: &PersistedStore) -> std::collections::HashSet<String> {
-        crate::advisor::build_dashboard(store, crate::models::NewsSnapshot::default(), "en")
-            .accounts
-            .into_iter()
-            .filter(|a| a.is_active_local)
-            .map(|a| a.id)
-            .collect()
+    fn local_logins(&self, store: &PersistedStore) -> super::gate::LocalLogins {
+        super::gate::local_logins(store)
     }
 
     /// Bearer token for nocap's local API credit proxy, when one has been provisioned.
@@ -1697,6 +1697,15 @@ mod tests {
         assert_eq!(persisted_back.schema_version, BOTS_SCHEMA_VERSION);
         assert_eq!(persisted_back.bots.len(), 1);
         assert_eq!(persisted_back.needs_you.len(), 1);
+        assert!(persisted_back.runtime["b1"].active_worktree_path.is_none());
+        let mut active = BotRuntimeState::default();
+        active.active_worktree_path = Some("/repo/.nocap-worktrees/fixture".into());
+        active.active_worktree_gitfile = Some("gitdir: private".into());
+        active.active_worktree_provider = Some(ProviderKind::Claude);
+        let saved = serde_json::to_value(&active).unwrap();
+        assert_eq!(saved["active_worktree_provider"], "claude");
+        let view = serde_json::to_value(active.to_view(BotSpec::default(), 0)).unwrap();
+        assert!(view.get("active_worktree_gitfile").is_none());
     }
 
     #[test]

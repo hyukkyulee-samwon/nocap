@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-const CODEX_SCRUB_ENV: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"];
+const CODEX_SCRUB_ENV: &[&str] = &["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
 const CLAUDE_SCRUB_ENV: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -29,7 +29,9 @@ const CLAUDE_SCRUB_ENV: &[&str] = &[
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
@@ -201,28 +203,14 @@ pub(crate) fn requires_api_credit_proxy(bot: &BotSpec) -> bool {
     matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
 }
 
-#[allow(dead_code, reason = "BotManager supplies the host's proxy token explicitly")]
-pub async fn execute_bot_run(
+#[cfg(test)]
+async fn execute_bot_run(
     req: RunRequest,
     bins: &RunnerBins,
     cancel_rx: watch::Receiver<bool>,
-) -> RunExecution {
-    let token = requires_api_credit_proxy(&req.bot)
-        .then(crate::api_credits::read_persisted_proxy_token)
-        .flatten();
-    execute_bot_run_with_proxy_token(req, bins, cancel_rx, token).await
-}
-
-/// Runs a bot with an explicit local API credit proxy token. The token is only used for
-/// `ExpiringApiCredit` runs, which refuse to start without one.
-pub async fn execute_bot_run_with_proxy_token(
-    req: RunRequest,
-    bins: &RunnerBins,
-    cancel_rx: watch::Receiver<bool>,
-    api_proxy_token: Option<String>,
 ) -> RunExecution {
     let timeout = Duration::from_secs(req.bot.clamped_timeout_secs());
-    execute_bot_run_inner(req, bins, cancel_rx, timeout, api_proxy_token).await
+    execute_bot_run_inner(req, bins, cancel_rx, timeout, None, None).await
 }
 
 #[cfg(test)]
@@ -232,7 +220,7 @@ async fn execute_bot_run_with_timeout(
     cancel_rx: watch::Receiver<bool>,
     timeout_dur: Duration,
 ) -> RunExecution {
-    execute_bot_run_inner(req, bins, cancel_rx, timeout_dur, None).await
+    execute_bot_run_inner(req, bins, cancel_rx, timeout_dur, None, None).await
 }
 
 type ProxyEnv = (String, Vec<(&'static str, String)>);
@@ -257,20 +245,15 @@ fn api_credit_proxy_env(
             "API credit proxy token is unavailable; {REFUSAL}."
         ));
     };
+    let base = format!("http://127.0.0.1:{}/v1", crate::server_port());
     let env = match provider {
         ProviderKind::Claude => vec![
-            (
-                "ANTHROPIC_BASE_URL",
-                crate::api_credits::LOCAL_PROXY_ANTHROPIC_BASE.to_owned(),
-            ),
+            ("ANTHROPIC_BASE_URL", format!("{base}/anthropic")),
             ("ANTHROPIC_API_KEY", token.to_owned()),
         ],
         // `CODEX_API_KEY` outranks a stored ChatGPT login in `codex exec`.
         _ => vec![
-            (
-                "OPENAI_BASE_URL",
-                crate::api_credits::LOCAL_PROXY_OPENAI_BASE.to_owned(),
-            ),
+            ("OPENAI_BASE_URL", base),
             ("OPENAI_API_KEY", token.to_owned()),
             ("CODEX_API_KEY", token.to_owned()),
         ],
@@ -296,12 +279,13 @@ fn scrub_proxy_token(text: &str, token: Option<&str>) -> String {
     out
 }
 
-async fn execute_bot_run_inner(
+pub(super) async fn execute_bot_run_inner(
     req: RunRequest,
     bins: &RunnerBins,
     mut cancel_rx: watch::Receiver<bool>,
     timeout_dur: Duration,
-    api_proxy_token: Option<String>,
+    api_proxy_token: Option<crate::api_credits::BotRunToken>,
+    manager: Option<&super::BotManagerInner>,
 ) -> RunExecution {
     let started_at = Utc::now();
     let started_mono = Instant::now();
@@ -320,7 +304,7 @@ async fn execute_bot_run_inner(
 
     // API credit runs either go through the local proxy or do not run at all.
     let (proxy_token, proxy_env) = if requires_api_credit_proxy(&req.bot) {
-        match api_credit_proxy_env(req.provider, api_proxy_token.as_deref()) {
+        match api_credit_proxy_env(req.provider, api_proxy_token.as_ref().map(|t| t.as_str())) {
             Ok((token, env)) => (Some(token), env),
             Err(reason) => {
                 return finish_early(
@@ -337,7 +321,8 @@ async fn execute_bot_run_inner(
         (None, Vec::new())
     };
 
-    let canon_cwd = match validate_and_canonicalize_bot_cwd(&req.bot.cwd, None) {
+    let extra_store_dir = manager.and_then(super::BotManagerInner::extra_store_dir);
+    let canon_cwd = match validate_and_canonicalize_bot_cwd(&req.bot.cwd, extra_store_dir) {
         Ok(path) => path,
         Err(reason) => {
             return finish_early(
@@ -418,6 +403,16 @@ async fn execute_bot_run_inner(
         None
     };
 
+    if let (Some(manager), Some(wt)) = (manager, &worktree_ctx)
+        && let Err(err) = manager.record_active_worktree(&req, &wt.wt_root, &wt.expected_gitfile).await
+    {
+        cleanup_worktree_verified_async(wt.wt_root.clone(), Some(wt.expected_gitfile.clone())).await;
+        return finish_early(
+            &req, started_at, started_mono, BotRunOutcome::Failed,
+            format!("Cannot persist active worktree: {err}"), true,
+        );
+    }
+
     let effective_cwd = worktree_ctx
         .as_ref()
         .map_or(cwd_str.as_str(), |wt| wt.exec_cwd.as_str());
@@ -430,6 +425,11 @@ async fn execute_bot_run_inner(
     );
 
     let mut cmd = Command::new(&resolved_bin);
+    // Override a custom config.toml provider as well as the environment.
+    if let Some((_, url)) = proxy_env.iter().find(|(key, _)| *key == "OPENAI_BASE_URL") {
+        cmd.args(["-c", r#"model_provider="openai""#, "-c"])
+            .arg(format!(r#"openai_base_url="{url}""#));
+    }
     cmd.args(&args)
         .current_dir(effective_cwd)
         .stdin(Stdio::null())
@@ -447,6 +447,19 @@ async fn execute_bot_run_inner(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    // Worktree creation and persistence can outlast a local account switch.
+    if let Some(manager) = manager
+        && !requires_api_credit_proxy(&req.bot)
+        && !manager.principal_still_matches(&req).await
+    {
+        if let Some(wt) = worktree_ctx {
+            cleanup_worktree_verified_async(wt.wt_root, Some(wt.expected_gitfile)).await;
+        }
+        return finish_early(
+            &req, started_at, started_mono, BotRunOutcome::Failed,
+            "Local CLI login changed before launch. Run the gate again.".to_owned(), false,
+        );
+    }
     let spawn_result = cmd.spawn();
     let mut child = match spawn_result {
         Ok(c) => c,
@@ -601,6 +614,7 @@ async fn execute_bot_run_inner(
         guard.kill_now();
     }
 
+    drop(api_proxy_token);
     let token = proxy_token.as_deref();
     let stdout_text = scrub_proxy_token(&String::from_utf8_lossy(&stdout_bytes), token);
     let stderr_text = scrub_proxy_token(&String::from_utf8_lossy(&stderr_bytes), token);
@@ -867,7 +881,7 @@ fn finish_early(
     }
 }
 
-fn worktree_needs_you_actions() -> Vec<NeedsYouAction> {
+pub(super) fn worktree_needs_you_actions() -> Vec<NeedsYouAction> {
     vec![
         NeedsYouAction {
             id: "merge_worktree".to_owned(),
@@ -970,10 +984,25 @@ fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> b
             && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
 }
 
+// APFS firmlinks can expose the same home under two absolute prefixes.
+fn cwd_components(path: &Path) -> impl Iterator<Item = std::path::Component<'_>> {
+    let parts = path.components();
+    #[cfg(target_os = "macos")]
+    {
+        let mut tail = parts.clone();
+        if Path::new("/System/Volumes/Data").components()
+            .all(|r| tail.next().is_some_and(|p| same_component(p, r)))
+        {
+            return Some(std::path::Component::RootDir).into_iter().chain(tail);
+        }
+    }
+    None.into_iter().chain(parts)
+}
+
 /// `path` equals `root` or lies inside it.
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let mut comps = path.components();
-    root.components()
+    let mut comps = cwd_components(path);
+    cwd_components(root)
         .all(|r| comps.next().is_some_and(|p| same_component(p, r)))
 }
 
@@ -1102,6 +1131,22 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
         .any(|dir| paths_equal(&canon_cwd, &canonicalize_with_existing_ancestor(dir)))
     {
         return Err(TCC_CWD_MESSAGE.to_owned());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let ancestors: Vec<_> = canon_cwd.ancestors().filter_map(identity).collect();
+        if forbidden_roots.iter().filter_map(|root| identity(root)).any(|id| ancestors.contains(&id)) {
+            return Err(FORBIDDEN_CWD_MESSAGE.to_owned());
+        }
+        // Exact-only folders must still allow project subdirectories.
+        if let Some(cwd) = ancestors.first()
+            && exact_forbidden.iter().filter_map(|dir| identity(dir)).any(|id| id == *cwd)
+        {
+            return Err(TCC_CWD_MESSAGE.to_owned());
+        }
     }
 
     // Defense in depth: reject any directory (or child of a directory) that houses nocap's store.json + bots.json.
@@ -1368,23 +1413,11 @@ fn estimate_run_cost_usd(
     prompt: &str,
     stdout_total_bytes: usize,
 ) -> f64 {
-    const FALLBACK_INPUT_USD_PER_M: f64 = 5.0;
-    const FALLBACK_OUTPUT_USD_PER_M: f64 = 25.0;
-
-    let model = model.unwrap_or_default();
-    let usage = crate::api_credits::ApiUsage {
-        input_tokens: (prompt.len() as u64).div_ceil(4).max(1),
-        output_tokens: (stdout_total_bytes as u64).div_ceil(4),
-        ..Default::default()
-    };
-    let cost = crate::api_credits::estimate_cost_usd_usage(provider, model, usage);
-    if cost.is_finite() && cost > 0.0 {
-        return cost;
-    }
-    // Sub-micro-dollar runs round to zero upstream; price them without rounding.
-    (usage.input_tokens as f64 * FALLBACK_INPUT_USD_PER_M
-        + usage.output_tokens as f64 * FALLBACK_OUTPUT_USD_PER_M)
-        / 1_000_000.0
+    let input = (prompt.len() as u64).div_ceil(4).max(1);
+    let output = (stdout_total_bytes as u64).div_ceil(4);
+    crate::analytics::estimate_cost_usd(
+        provider, model.unwrap_or_default(), [input, output, 0, 0], 1.0, false,
+    )
 }
 
 fn build_run_summary(
@@ -1537,34 +1570,34 @@ fn git_bin() -> &'static str {
 }
 
 pub(crate) const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
-    ":(top,exclude,glob)**/.env*",
-    ":(top,exclude,glob)**/*.pem",
-    ":(top,exclude,glob)**/*.key",
-    ":(top,exclude,glob)**/*.p12",
-    ":(top,exclude,glob)**/*.pfx",
-    ":(top,exclude,glob)**/*.keystore",
-    ":(top,exclude,glob)**/*.jks",
-    ":(top,exclude,glob)**/id_rsa",
-    ":(top,exclude,glob)**/id_rsa.*",
-    ":(top,exclude,glob)**/id_dsa",
-    ":(top,exclude,glob)**/id_ecdsa",
-    ":(top,exclude,glob)**/id_ecdsa.*",
-    ":(top,exclude,glob)**/id_ed25519",
-    ":(top,exclude,glob)**/id_ed25519.*",
-    ":(top,exclude,glob)**/.netrc",
-    ":(top,exclude,glob)**/_netrc",
-    ":(top,exclude,glob)**/.npmrc",
-    ":(top,exclude,glob)**/.pypirc",
-    ":(top,exclude,glob)**/.git-credentials",
-    ":(top,exclude,glob)**/store.json",
-    ":(top,exclude,glob)**/bots.json",
-    ":(top,exclude,glob)**/bot_runs.json",
-    ":(top,exclude,glob)**/.codex/**",
-    ":(top,exclude,glob)**/.claude/**",
-    ":(top,exclude,glob)**/.gemini/**",
-    ":(top,exclude,glob)**/.ssh/**",
-    ":(top,exclude,glob)**/.aws/**",
-    ":(top,exclude,glob)**/.gnupg/**",
+    ":(top,exclude,glob,icase)**/.env*",
+    ":(top,exclude,glob,icase)**/*.pem",
+    ":(top,exclude,glob,icase)**/*.key",
+    ":(top,exclude,glob,icase)**/*.p12",
+    ":(top,exclude,glob,icase)**/*.pfx",
+    ":(top,exclude,glob,icase)**/*.keystore",
+    ":(top,exclude,glob,icase)**/*.jks",
+    ":(top,exclude,glob,icase)**/id_rsa",
+    ":(top,exclude,glob,icase)**/id_rsa.*",
+    ":(top,exclude,glob,icase)**/id_dsa",
+    ":(top,exclude,glob,icase)**/id_ecdsa",
+    ":(top,exclude,glob,icase)**/id_ecdsa.*",
+    ":(top,exclude,glob,icase)**/id_ed25519",
+    ":(top,exclude,glob,icase)**/id_ed25519.*",
+    ":(top,exclude,glob,icase)**/.netrc",
+    ":(top,exclude,glob,icase)**/_netrc",
+    ":(top,exclude,glob,icase)**/.npmrc",
+    ":(top,exclude,glob,icase)**/.pypirc",
+    ":(top,exclude,glob,icase)**/.git-credentials",
+    ":(top,exclude,glob,icase)**/store.json",
+    ":(top,exclude,glob,icase)**/bots.json",
+    ":(top,exclude,glob,icase)**/bot_runs.json",
+    ":(top,exclude,glob,icase)**/.codex/**",
+    ":(top,exclude,glob,icase)**/.claude/**",
+    ":(top,exclude,glob,icase)**/.gemini/**",
+    ":(top,exclude,glob,icase)**/.ssh/**",
+    ":(top,exclude,glob,icase)**/.aws/**",
+    ":(top,exclude,glob,icase)**/.gnupg/**",
 ];
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
@@ -1689,13 +1722,13 @@ pub(crate) enum VerifiedWorktreeState {
     Verified(PathBuf),
     Missing,
     TamperedAndPurged,
-    /// Git itself failed while checking the trusted base repo, so nothing was proven or purged.
+    /// I/O or git failed during verification. Nothing was proven or purged.
     Unverifiable(String),
 }
 
-fn read_gitfile_exact(wt_root: &Path) -> Option<Vec<u8>> {
-    let bytes = read_regular_file_bounded(wt_root, ".git", MAX_GITFILE_BYTES + 1)?;
-    (bytes.len() <= MAX_GITFILE_BYTES).then_some(bytes)
+fn read_gitfile_exact(wt_root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    Ok(try_read_regular_file_bounded(wt_root, ".git", MAX_GITFILE_BYTES + 1)?
+        .filter(|bytes| bytes.len() <= MAX_GITFILE_BYTES))
 }
 
 /// Resolves `<base_repo>/.nocap-worktrees/<slug>` without invoking `git` inside `wt_path`.
@@ -1731,7 +1764,7 @@ fn resolve_nocap_worktree_entry(wt_path: &Path) -> Option<(PathBuf, PathBuf, Str
     Some((entry, base_repo, slug))
 }
 
-/// `Ok(false)` means the gitfile is wrong; `Err` means git failed in the trusted base repo.
+/// Only a structural mismatch warrants purging. Preserve the checkout on I/O errors.
 fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> Result<bool, String> {
     let Some(raw_target) = gitfile_str
         .strip_prefix("gitdir: ")
@@ -1740,11 +1773,11 @@ fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> Result<
     else {
         return Ok(false);
     };
-    let Ok(canon_wt) = wt_root.canonicalize() else {
-        return Ok(false);
-    };
-    let Ok(resolved_gitdir) = canon_wt.join(raw_target).canonicalize() else {
-        return Ok(false);
+    let canon_wt = wt_root.canonicalize().map_err(|e| e.to_string())?;
+    let resolved_gitdir = match canon_wt.join(raw_target).canonicalize() {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
     };
     // A legitimate linked worktree gitdir lives in `<common_dir>/worktrees/<slug>` OUTSIDE `wt_root`.
     if resolved_gitdir.starts_with(&canon_wt) {
@@ -1758,22 +1791,21 @@ fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> Result<
     {
         return Ok(false);
     }
-    if let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) {
+    if canon_wt.parent().and_then(Path::file_name) == Some(worktree::WORKTREES_DIR.as_ref()) {
+        let (entry, base_repo, slug) = resolve_nocap_worktree_entry(&canon_wt)
+            .ok_or("cannot verify worktree parent")?;
         if entry != canon_wt || resolved_gitdir.file_name().and_then(|n| n.to_str()) != Some(slug.as_str()) {
             return Ok(false);
         }
         let Some(wt_common_dir) = resolved_gitdir
             .parent()
             .and_then(|p| p.parent())
-            .and_then(|p| p.canonicalize().ok())
         else {
             return Ok(false);
         };
         // Query `--git-common-dir` exclusively in the trusted `base_repo` (NEVER in `wt_root`).
         let base_common_raw = run_git_checked(&base_repo, &["rev-parse", "--git-common-dir"])?;
-        let Ok(base_common_dir) = base_repo.join(base_common_raw.trim()).canonicalize() else {
-            return Ok(false);
-        };
+        let base_common_dir = base_repo.join(base_common_raw.trim()).canonicalize().map_err(|e| e.to_string())?;
         if wt_common_dir != base_common_dir {
             return Ok(false);
         }
@@ -1787,7 +1819,7 @@ pub(crate) fn capture_worktree_gitfile(wt_root: &Path) -> Option<String> {
     if !std::fs::symlink_metadata(&entry).is_ok_and(|m| m.file_type().is_dir()) {
         return None;
     }
-    let bytes = read_gitfile_exact(&entry)?;
+    let bytes = read_gitfile_exact(&entry).ok()??;
     let text = String::from_utf8(bytes).ok()?;
     verify_gitfile_target_structure(&entry, &text)
         .unwrap_or(false)
@@ -1814,32 +1846,43 @@ pub(crate) fn purge_tampered_nocap_worktree(wt_path: &Path) -> bool {
     true
 }
 
-/// Verifies `<wt_path>/.git` via `read_regular_file_bounded` against `expected_gitfile` (exact byte match
+/// Verifies `<wt_path>/.git` via `try_read_regular_file_bounded` against `expected_gitfile` (exact byte match
 /// when provided, plus structural `<common_dir>/worktrees/<slug>` target validation).
 /// On mismatch, NEVER runs host `git` inside `wt_path` and purges if inside `.nocap-worktrees/`.
 pub(crate) fn verify_or_purge_worktree(
     wt_path: &Path,
     expected_gitfile: Option<&str>,
 ) -> VerifiedWorktreeState {
+    verify_worktree_with_reader(wt_path, expected_gitfile, read_gitfile_exact)
+}
+
+fn verify_worktree_with_reader(
+    wt_path: &Path,
+    expected_gitfile: Option<&str>,
+    read_gitfile: impl FnOnce(&Path) -> std::io::Result<Option<Vec<u8>>>,
+) -> VerifiedWorktreeState {
     let lmeta = match std::fs::symlink_metadata(wt_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VerifiedWorktreeState::Missing,
-        Err(_) => {
-            let _ = purge_tampered_nocap_worktree(wt_path);
-            return VerifiedWorktreeState::TamperedAndPurged;
-        }
+        Err(e) => return VerifiedWorktreeState::Unverifiable(e.to_string()),
     };
     if !lmeta.file_type().is_dir() {
         let _ = purge_tampered_nocap_worktree(wt_path);
         return VerifiedWorktreeState::TamperedAndPurged;
     }
-    let Ok(canon_wt) = wt_path.canonicalize() else {
-        let _ = purge_tampered_nocap_worktree(wt_path);
-        return VerifiedWorktreeState::TamperedAndPurged;
+    let canon_wt = match wt_path.canonicalize() {
+        Ok(path) => path,
+        Err(e) => return VerifiedWorktreeState::Unverifiable(e.to_string()),
     };
-    let Some(bytes) = read_gitfile_exact(&canon_wt) else {
-        let _ = purge_tampered_nocap_worktree(wt_path);
-        return VerifiedWorktreeState::TamperedAndPurged;
+    let bytes = match read_gitfile(&canon_wt) {
+        Ok(Some(bytes)) => bytes,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return VerifiedWorktreeState::Unverifiable(format!("cannot read .git: {e}"));
+        }
+        _ => {
+            let _ = purge_tampered_nocap_worktree(wt_path);
+            return VerifiedWorktreeState::TamperedAndPurged;
+        }
     };
     if let Some(expected) = expected_gitfile
         && bytes.as_slice() != expected.as_bytes()
@@ -1882,10 +1925,11 @@ fn remove_verified_worktree_if_clean(
         VerifiedWorktreeState::Unverifiable(_) => return CleanWorktreeRemoval::Preserved,
         VerifiedWorktreeState::Verified(p) => p,
     };
-    let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) else {
+    let Some((_, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) else {
         return CleanWorktreeRemoval::Preserved;
     };
-    if run_git_sync(&base_repo, &["worktree", "remove", &entry.to_string_lossy()]).is_none() {
+    let relative = format!("{}/{slug}", worktree::WORKTREES_DIR);
+    if run_git_sync(&base_repo, &["worktree", "remove", &relative]).is_none() {
         return CleanWorktreeRemoval::Preserved;
     }
     let branch = format!("nocap/{slug}");
@@ -1915,13 +1959,13 @@ pub(crate) fn remove_verified_worktree_force(
 }
 
 /// Verifies `<wt_path>/.git` exact bytes and auto-stages & commits non-sensitive dirty edits
-/// so 1-click `merge_worktree` succeeds cleanly on uncommitted `WorktreeWrite` runs.
+/// and merges the resulting HEAD without discarding excluded edits on a failed merge.
 #[optimize(size)]
-pub(crate) fn stage_and_commit_verified_worktree_for_merge(
+pub(super) fn merge_verified_worktree_into_base(
     wt_path: &Path,
     expected_gitfile: Option<&str>,
     run_id: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let canon_wt = match verify_or_purge_worktree(wt_path, expected_gitfile) {
         VerifiedWorktreeState::Missing => return Err("worktree_not_found".to_owned()),
         VerifiedWorktreeState::TamperedAndPurged => {
@@ -1942,7 +1986,19 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
     )
     .ok_or_else(|| "worktree_dirty: git status failed".to_owned())?;
     if status_out.lines().all(|l| l.trim().is_empty()) {
-        return Ok(());
+        return worktree::merge_worktree_into_base(&canon_wt, None).map(|out| out.message);
+    }
+
+    let (_, base_repo, slug) = resolve_nocap_worktree_entry(&canon_wt).ok_or("not_a_nocap_worktree")?;
+    let branch = format!("nocap/{slug}");
+    if run_git_checked(&canon_wt, &["symbolic-ref", "--short", "HEAD"])?.trim() != branch {
+        return Err("not_a_nocap_worktree".to_owned());
+    }
+    // Reject a dirty base before changing even the bot's index. The harness checks again at merge.
+    if !run_git_checked(&base_repo, &["status", "--porcelain", "--untracked-files=all"])
+        .map_err(|_| "base_dirty: git status failed")?.trim().is_empty()
+    {
+        return Err("base_dirty: commit or stash changes in the base checkout first".to_owned());
     }
 
     let mut add_args = vec!["add", "-A", "--", "."];
@@ -1950,7 +2006,9 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
     run_git_sync(&canon_wt, &add_args)
         .ok_or_else(|| "worktree_autocommit_failed: git add failed".to_owned())?;
 
-    let staged = run_git_sync(&canon_wt, &["diff", "--cached", "--name-only"])
+    let mut diff_args = vec!["diff", "--cached", "--name-only", "--", "."];
+    diff_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+    let staged = run_git_sync(&canon_wt, &diff_args)
         .ok_or_else(|| "worktree_autocommit_failed: git diff --cached failed".to_owned())?;
     let has_staged = staged.lines().any(|l| !l.trim().is_empty());
 
@@ -1965,25 +2023,16 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
         } else {
             format!("nocap bot {clean_run_id}")
         };
-        run_git_sync(
-            &canon_wt,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "user.name=nocap-bot",
-                "-c",
-                "user.email=bot@nocap.local",
-                "commit",
-                "--no-verify",
-                "--quiet",
-                "-m",
-                &commit_msg,
-            ],
-        )
-        .ok_or_else(|| "worktree_autocommit_failed: git commit failed".to_owned())?;
+        // A CLI may already have staged a sensitive path. Restrict the commit too.
+        let mut commit_args = vec![
+            "-c", "commit.gpgsign=false",
+            "-c", "user.name=nocap-bot",
+            "-c", "user.email=bot@nocap.local",
+            "commit", "--only", "--no-verify", "--quiet", "-m", &commit_msg, "--", ".",
+        ];
+        commit_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+        run_git_sync(&canon_wt, &commit_args)
+            .ok_or_else(|| "worktree_autocommit_failed: git commit failed".to_owned())?;
     }
 
     let remaining = run_git_sync(
@@ -1991,32 +2040,24 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
         &["status", "--porcelain", "--untracked-files=all"],
     )
     .ok_or_else(|| "worktree_dirty: git status failed after commit".to_owned())?;
-    if remaining.lines().any(|l| !l.trim().is_empty()) {
-        // Any remaining dirty entries are excluded sensitive files. Only clean them from the
-        // ephemeral worktree if safe commits exist to merge; otherwise reject so we never report
-        // a no-op merge on sensitive-only changes.
-        let has_ahead_commit = has_staged
-            || resolve_nocap_worktree_entry(&canon_wt)
-                .and_then(|(_, base_repo, slug)| {
-                    let branch = format!("nocap/{slug}");
-                    run_git_sync(
-                        &base_repo,
-                        &["rev-list", "--count", &format!("HEAD..{branch}")],
-                    )
-                })
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .is_some_and(|n| n > 0);
-        if !has_ahead_commit {
-            return Err(
-                "worktree_sensitive_only: worktree contains only excluded sensitive files; nothing safe to merge"
-                    .to_owned(),
-            );
-        }
-        let _ = run_git_sync(&canon_wt, &["reset", "--hard", "HEAD"]);
-        let _ = run_git_sync(&canon_wt, &["clean", "-fdx"]);
+    if remaining.trim().is_empty() {
+        return worktree::merge_worktree_into_base(&canon_wt, None).map(|out| out.message);
+    }
+    let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--", "."];
+    status_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
+    if !run_git_checked(&canon_wt, &status_args)?.trim().is_empty() {
+        return Err("worktree_dirty: new edits appeared during merge".to_owned());
+    }
+    if !has_staged && run_git_checked(&base_repo, &["rev-list", "--count", &format!("HEAD..{branch}")])?.trim() == "0" {
+        return Err("worktree_sensitive_only: nothing safe to merge".to_owned());
     }
 
-    Ok(())
+    // The harness requires a clean source. Merge a clean checkout of this HEAD
+    // and leave the original intact until the entire merge has succeeded.
+    let clean = create_worktree(canon_wt.to_str().ok_or("worktree_not_found")?, Some("bot-merge"))?;
+    let result = worktree::merge_worktree_into_base(Path::new(&clean.path), None);
+    let _ = remove_worktree_force(&clean.path);
+    result.map(|out| out.message)
 }
 
 #[cfg(test)]
@@ -2306,20 +2347,27 @@ pub(crate) fn unix_open_nofollow_nonblock_flags() -> i32 {
 }
 
 fn read_regular_file_bounded(wt_root: &Path, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    try_read_regular_file_bounded(wt_root, rel, max_bytes).ok().flatten()
+}
+
+/// Invalid structure is distinct from an OS error. Only the former proves tampering.
+fn try_read_regular_file_bounded(
+    wt_root: &Path, rel: &str, max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     if !is_safe_untracked_rel(rel) || is_sensitive_rel_path(rel) {
-        return None;
+        return Ok(None);
     }
-    let canon_root = wt_root.canonicalize().ok()?;
+    let canon_root = wt_root.canonicalize()?;
     let target = wt_root.join(rel);
     // Reject symlinks, FIFOs, sockets, device nodes, and directories BEFORE opening.
-    let lmeta = std::fs::symlink_metadata(&target).ok()?;
+    let lmeta = std::fs::symlink_metadata(&target)?;
     if !lmeta.file_type().is_file() {
-        return None;
+        return Ok(None);
     }
-    let canon_target = target.canonicalize().ok()?;
+    let canon_target = target.canonicalize()?;
     if !canon_target.starts_with(&canon_root) {
-        return None;
+        return Ok(None);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -2328,21 +2376,21 @@ fn read_regular_file_bounded(wt_root: &Path, rel: &str, max_bytes: usize) -> Opt
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(unix_open_nofollow_nonblock_flags());
     }
-    let file = opts.open(&target).ok()?;
-    let fmeta = file.metadata().ok()?;
+    let file = opts.open(&target)?;
+    let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
-        return None;
+        return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if (fmeta.dev(), fmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
-            return None;
+            return Ok(None);
         }
     }
     let mut out = Vec::new();
-    file.take(max_bytes as u64).read_to_end(&mut out).ok()?;
-    Some(out)
+    file.take(max_bytes as u64).read_to_end(&mut out)?;
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -2531,6 +2579,49 @@ mod tests {
         assert!(agy_wt.contains(&"accept-edits".to_owned()));
         assert!(!agy_wt.contains(&"--sandbox".to_owned()));
         assert!(!agy_wt.contains(&"--model".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn credit_run_pins_codex_config_and_keeps_token_out_of_output() {
+        let dir = TempDir::new("credit-cli");
+        let cli = dir.write_script("mock.sh", r#"#!/bin/sh
+test "$OPENAI_API_KEY" = "$CODEX_API_KEY" || exit 1
+case "$CODEX_API_KEY" in nocap_bot_*) ;; *) exit 1 ;; esac
+printf '%s\n' "$@" "$OPENAI_BASE_URL" "$CODEX_API_KEY"
+"#);
+        let mut req = make_req(ProviderKind::Codex, dir.path_str(), "run");
+        req.bot.gate.trigger = QuotaTriggerMode::ExpiringApiCredit { within_days: 1, min_remaining_usd: 0.0 };
+        let token = crate::api_credits::mint_bot_run_token("synthetic", "acc-1").unwrap();
+        let raw = token.as_str().to_owned();
+        let (_tx, rx) = watch::channel(false);
+        let exec = execute_bot_run_inner(req, &bins_with(cli), rx, Duration::from_secs(5), Some(token), None).await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::Success);
+        let base = format!("http://127.0.0.1:{}/v1", crate::server_port());
+        let output = exec.record.output_redacted;
+        assert!(output.contains(&format!("-c\nmodel_provider=\"openai\"\n-c\nopenai_base_url=\"{base}\"")));
+        assert!(output.lines().any(|line| line == base));
+        assert!(!output.contains(&raw));
+        assert!(crate::api_credits::ApiCreditsManager::with_proxy_token("synthetic".into())
+            .authenticate_proxy_token(&raw).is_none());
+        assert!(api_credit_proxy_env(ProviderKind::Codex, None).is_err());
+        assert!(scrubbed_env_vars(ProviderKind::Codex).contains(&"CODEX_ACCESS_TOKEN"));
+        for var in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"] {
+            assert!(scrubbed_env_vars(ProviderKind::Claude).contains(&var));
+        }
+        assert_eq!(estimate_run_cost_usd(ProviderKind::Codex, Some("spark"), "hello", 7),
+            crate::analytics::estimate_cost_usd(ProviderKind::Codex, "spark", [2, 2, 0, 0], 1.0, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firmlink_aliases_compare_by_components_in_both_directions() {
+        let home = Path::new("/Users/example");
+        let alias = Path::new("/System/Volumes/Data/Users/example");
+        assert!(paths_equal(&alias.join("Desktop"), &home.join("Desktop")));
+        assert!(paths_overlap(&alias.join(".ssh/key"), &home.join(".ssh")));
+        assert!(paths_overlap(&home.join(".AWS/config"), &alias.join(".aws")));
+        assert!(!paths_equal(&alias.join("Desktop/project"), &home.join("Desktop")));
+        assert!(!paths_equal(home, Path::new("/System/Volumes/Database/Users/example")));
     }
 
     #[tokio::test]
@@ -3000,7 +3091,7 @@ echo "done"
     #[tokio::test]
     async fn p1_fail_closed_worktree_inspection_preserves_dirty_worktree_on_git_query_failure() {
         let dir = TempDir::new("p1-fail-closed-inspect");
-        let repo = dir.path().join("repo");
+        let repo = dir.path().join("한글 프로젝트");
         fs::create_dir_all(&repo).unwrap();
         assert!(run_git_sync(&repo, &["init", "--quiet"]).is_some());
         fs::write(repo.join("README.md"), "base\n").unwrap();
@@ -3030,6 +3121,14 @@ echo "done"
         let wt_root = PathBuf::from(wt.worktree_root.as_deref().unwrap());
         let expected_gitfile = capture_worktree_gitfile(&wt_root).unwrap();
         fs::write(wt_root.join("PRECIOUS.txt"), "do not delete me\n").unwrap();
+
+        for errno in [5, 24] { // EIO, EMFILE
+            let state = verify_worktree_with_reader(&wt_root, Some(&expected_gitfile), |_| {
+                Err(std::io::Error::from_raw_os_error(errno))
+            });
+            assert!(matches!(state, VerifiedWorktreeState::Unverifiable(_)));
+            assert!(wt_root.join("PRECIOUS.txt").exists());
+        }
 
         // 1. Simulated `git status` failure -> explicit inspection error, no fabricated changes.
         let status_fail = inspect_worktree_changes_with(
