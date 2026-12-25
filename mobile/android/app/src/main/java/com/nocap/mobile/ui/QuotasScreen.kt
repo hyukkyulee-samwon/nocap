@@ -627,6 +627,7 @@ fun QuotasScreen(
     onSendTestBankedResetReminder: () -> Boolean = { false },
     onToggleBankedReminderMinute: ((Int) -> Unit)? = null,
     onAddBankedReminderMinute: ((Int) -> Unit)? = null,
+    linkVersion: Int = 0,
 ) {
     val quotas = ui.quotas
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -686,8 +687,8 @@ fun QuotasScreen(
     }
 
     val write = canWrite && online
-    var showAlertSheet by rememberSaveable { mutableStateOf(false) }
-    var showPaceLegend by rememberSaveable { mutableStateOf(false) }
+    var showAlertSheet by rememberSaveable(linkVersion) { mutableStateOf(false) }
+    var showPaceLegend by rememberSaveable(linkVersion) { mutableStateOf(false) }
     var expandedAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var jumpRequestSeq by rememberSaveable { mutableIntStateOf(0) }
     var focusedAccountFilter by rememberSaveable { mutableStateOf<Provider?>(null) }
