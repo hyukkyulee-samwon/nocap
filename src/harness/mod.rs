@@ -394,9 +394,11 @@ fn compact_runs(text: &str) -> String {
 
 fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> { messages_in(&snapshot.items) }
 
+/// The messages in `items`, without a subagent's text, which is not part of the conversation with the user.
 fn messages_in(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = (bool, &str)> {
     items.iter()
-        .filter(|i| i.kind == ChatItemKind::Message && matches!(i.role, ChatRole::User | ChatRole::Assistant) && !i.text.trim().is_empty())
+        .filter(|i| i.kind == ChatItemKind::Message && i.parent_tool_use_id.is_none())
+        .filter(|i| matches!(i.role, ChatRole::User | ChatRole::Assistant) && !i.text.trim().is_empty())
         .map(|i| (i.role == ChatRole::User, i.text.as_str()))
 }
 
@@ -2103,7 +2105,7 @@ impl HarnessManager {
         self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
         let (cx, cl, agy) = tokio::join!(
-            self.inner.codex.probe(self),
+            self.inner.codex.probe_with_force(self, force),
             self.inner.claude.probe(self.inner.workspace_home.clone(), force),
             self.inner.antigravity.probe(self.inner.workspace_home.clone()),
         );
@@ -2750,7 +2752,11 @@ impl HarnessManager {
         self.revoke_claude_api_session(id);
         if current.provider == Provider::Codex {
             self.threads_mut().remove(id);
-            if let Some(pipe) = pipe { codex::stop_if_retired(self, &pipe); }
+            self.schedule_persist(); // Not only after the wait for a Codex that may be silent.
+            if let Some(pipe) = pipe {
+                codex::stop_if_retired(self, &pipe);
+                if let Some(native) = &current.native_resume_id { self.inner.codex.unsubscribe_thread(self, &pipe, native).await; }
+            }
         } else if let Some(pipe) = pipe {
             let (m, tid) = (self.clone(), id.to_owned());
             let _ = tokio::spawn(async move { pipe.close().await; m.threads_mut().remove(&tid); }).await;
@@ -2811,7 +2817,10 @@ impl HarnessManager {
                 tokio::time::sleep(REAP_INTERVAL).await;
                 let Some(inner) = owner.upgrade() else { return };
                 if inner.closed.load(Ordering::Acquire) { return; }
-                HarnessManager::local(inner).reap_idle(IDLE_TIMEOUT);
+                let m = HarnessManager::local(inner);
+                m.reap_idle(IDLE_TIMEOUT);
+                // The longer limit, as one app-server serves every chat and nothing tracks whether it still has background work.
+                m.inner.codex.reap_if_idle(&m, BACKGROUND_IDLE_TIMEOUT).await;
             }
         });
     }
@@ -3330,6 +3339,7 @@ impl HarnessManager {
             parent.settings.clone(), string(&forked, "model").or_else(|| parent.model.clone()), !ephemeral && parent.remote_shared,
         );
         self.insert(child.clone(), pipe.generation.clone())?;
+        if ephemeral { self.inner.codex.note_ephemeral(&child_id); }
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
         if !ephemeral { codex::restore_forked(self, &child_id, &forked["thread"]["turns"]); }
         {
@@ -3445,21 +3455,24 @@ impl HarnessManager {
             }
             if m.try_handle_inline_slash(&tid, &thread, &input, false, true).await?.is_some() { return Ok(Receipt::Done); }
             let pipe = m.pipe(&tid)?;
+            // As in `outgoing`: a CLI only takes a slash command that comes first.
+            let trimmed = input.trim_start();
+            let said: &str = if trimmed.starts_with('/') { trimmed } else { &input };
             if let ProviderSettings::Antigravity(settings) = &thread.settings {
                 let agy = &m.inner.antigravity;
                 if agy.is_acp(&pipe) {
-                    agy.steer_acp_turn(&m, &tid, &pipe, &turn, &input).await?;
+                    agy.steer_acp_turn(&m, &tid, &pipe, &turn, said).await?;
                 } else {
-                    agy.steer_stream_turn(&m, &tid, &pipe, &turn, &input, thread.cwd.as_deref(), settings).await?;
+                    agy.steer_stream_turn(&m, &tid, &pipe, &turn, said, thread.cwd.as_deref(), settings).await?;
                 }
                 return Ok(Receipt::Done);
             }
             for denial in m.withdraw_steer_approvals(&tid, &turn)? { pipe.send(denial).await?; }
             if thread.provider == Provider::Claude {
                 m.publish_event(&tid, Some(&turn), Self::steer_item(&turn, &input));
-                pipe.send(claude_user(&input, &[])?).await?;
+                pipe.send(claude_user(said, &[])?).await?;
             } else {
-                codex::call(&pipe, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,"input":[{"type":"text","text":input}]})).await?;
+                codex::call(&pipe, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,"input":[{"type":"text","text":said}]})).await?;
             }
             Ok(Receipt::Done)
         }).await.map(|_| ())

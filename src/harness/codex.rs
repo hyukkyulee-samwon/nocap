@@ -14,7 +14,7 @@ const MODELS_CACHE_VERSION: u32 = 1;
 const MODELS_TTL_SECS: i64 = 6 * 3600;
 /// An unchanged model list is written again only after this long, which moves its expiry on.
 const MODELS_REWRITE_SECS: i64 = 3600;
-const UNSUBSCRIBE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(2) };
+const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 const APPROVAL_POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
 const SANDBOX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 
@@ -169,11 +169,9 @@ impl CodexSupervisor {
         }
     }
     /// Marks a side thread, whose `app-server` stays up for as long as the thread is open.
-    #[allow(dead_code, reason = "called by HarnessManager::fork once the reaper is wired")]
     pub(super) fn note_ephemeral(&self, id: &str) { lock(&self.ephemeral).insert(id.to_owned()); }
     /// Lets Codex unload a thread nocap no longer shows. Does nothing while a chat still uses it, and never fails: at
     /// worst the thread stays loaded until the `app-server` goes.
-    #[allow(dead_code, reason = "called by HarnessManager::discard once wired")]
     pub(super) async fn unsubscribe_thread(&self, m: &HarnessManager, p: &Pipe, native_id: &str) {
         // A chat being created may be resuming this very thread, and is not in `threads` until that is done.
         let Ok(_creating) = m.inner.codex_create.try_lock() else { return };
@@ -195,16 +193,17 @@ impl CodexSupervisor {
         let threads = m.threads();
         let mut ephemeral = lock(&self.ephemeral);
         ephemeral.retain(|id| threads.contains_key(id));
-        !threads.iter().filter(|(_, r)| r.generation == p.generation).any(|(id, r)| {
+        // Even one that another CLI carries on for now, as it may come back.
+        if !ephemeral.is_empty() { return false; }
+        !threads.values().filter(|r| r.generation == p.generation).any(|r| {
             let s = &r.state.snapshot;
             // With a preamble waiting, the items may all come from another CLI.
             let started = r.last_started.is_some() || (r.preamble.is_none() && s.items.iter().any(|i| i.turn_id.is_some()));
-            s.thread.active_turn_id.is_some() || !started || ephemeral.contains(id)
+            s.thread.active_turn_id.is_some() || !started
         })
     }
     /// Stops an `app-server` that has been quiet for `max_idle`. The next request spawns one and resumes its thread.
     /// Never waits for `lifecycle`: whoever holds it is using the `app-server`.
-    #[allow(dead_code, reason = "called by HarnessManager::start_reaper once wired")]
     pub(super) async fn reap_if_idle(&self, m: &HarnessManager, max_idle: Duration) -> bool {
         let Ok(_exclusive) = self.lifecycle.try_write() else { return false };
         let Some(p) = self.live() else { return false };
@@ -267,9 +266,6 @@ impl CodexSupervisor {
         Ok(models)
     }
     fn effort(&self, model: Option<&str>, wanted: Option<&str>) -> Option<String> { resolve_effort(&lock(&self.catalog), model, wanted) }
-    /// [`Self::probe_with_force`], always live: `probe_capabilities_fresh` promises that, and its caller does not yet
-    /// pass on whether it was asked to.
-    pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities { self.probe_with_force(m, true).await }
     /// Without `force`, saved models answer while no `app-server` runs.
     ///
     /// Callers hold a `lifecycle` read guard and run [`Self::retire_if_updated`] beforehand (without a guard).
@@ -1073,12 +1069,8 @@ mod tests {
         id
     }
     fn manager() -> HarnessManager { HarnessManager::with_binaries("no-codex", "no-claude", "no-agy") }
+    async fn probe(m: &HarnessManager) -> ProviderCapabilities { probe_with(m, true).await }
     /// Mirrors `refresh_capabilities`: retire a stale app-server exclusively, then probe under a read guard.
-    async fn probe(m: &HarnessManager) -> ProviderCapabilities {
-        m.inner.codex.retire_if_updated(m).await;
-        let _guard = m.inner.codex.lifecycle.read().await;
-        m.inner.codex.probe(m).await
-    }
     async fn probe_with(m: &HarnessManager, force: bool) -> ProviderCapabilities {
         m.inner.codex.retire_if_updated(m).await;
         let _guard = m.inner.codex.lifecycle.read().await;
@@ -1149,6 +1141,7 @@ while IFS= read -r line; do
     *'"model/list"'*) r='{models}' ;;
     *'"thread/start"'*) r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
     *'"thread/resume"'*) r='{{"thread":{{"id":"native"}}}}' ;;
+    *'"thread/fork"'*) r='{{"thread":{{"id":"side"}}}}' ;;
     *'"turn/start"'*)
       cat "$root/echo" 2>/dev/null
       [ -f "$root/refuse" ] && printf '{{"id":%s,"error":{{"code":-1,"message":"refused"}}}}\n' "$id" && continue
@@ -1547,6 +1540,10 @@ done
         codex.note_ephemeral(&id);
         assert!(!reap().await, "a side thread lives in memory only");
         lock(&codex.ephemeral).clear();
+        let away = open_thread(&f.m, CodexSettings::default());
+        codex.note_ephemeral(&away);
+        assert!(!reap().await, "a side thread left for another CLI may be returned to");
+        lock(&codex.ephemeral).clear();
         assert!(free());
 
         let guard = codex.lifecycle.read().await;
@@ -1623,6 +1620,25 @@ done
         assert!(lock(&p.pending).is_empty() && p.alive(), "a silent Codex costs nothing but the wait");
         std::fs::remove_file(f.dir.join("mute")).unwrap();
         call(&p, "skills/list", json!({})).await.unwrap();
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_side_thread_unsubscribes_it_and_keeps_the_app_server() {
+        let f = FakeCodex::new();
+        let codex = &f.m.inner.codex;
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        let side = f.m.run_thread_command(&id, "side", None).await.unwrap().thread.unwrap();
+        assert_eq!(side.thread_id, "side");
+        assert!(lock(&codex.ephemeral).contains("side"));
+
+        f.m.close_thread("side").await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while f.sent("thread/unsubscribe").is_empty() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        assert_eq!(f.sent("thread/unsubscribe"), [json!({"threadId":"side"})]);
+        assert!(!lock(&codex.ephemeral).contains("side"));
+        assert!(p.alive(), "the parent still uses the app-server");
         f.m.shutdown().await;
     }
 
