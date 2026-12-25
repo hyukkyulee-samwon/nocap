@@ -484,10 +484,32 @@ fn parse_rate_limit(info: &Value, previous: Option<&LiveRateLimit>) -> Option<Li
     })
 }
 
+/// Most subagent (and, separately, helper) streams remembered at once; the one quiet the longest goes first.
+const MAX_LANES: usize = 1024;
+
+/// Whose message a frame continues. Helpers have an agent ID but no tool call to nest under.
+#[derive(Clone, Copy)]
+enum Lane<'a> { Main, Call(&'a str), Helper(&'a str) }
+impl<'a> Lane<'a> {
+    fn of(parent: Option<&'a str>, agent: &'a Value) -> Self {
+        match parent {
+            Some(p) => Self::Call(p),
+            None if agent.is_null() => Self::Main,
+            None => Self::Helper(agent.as_str().unwrap_or_default()),
+        }
+    }
+    fn parent(self) -> Option<&'a str> { if let Self::Call(p) = self { Some(p) } else { None } }
+}
+
 #[derive(Default)]
 struct Stream {
     main: Blocks,
-    sub: HashMap<String, Blocks>,
+    /// By tool call, with the `clock` of the last use. Only `MAX_LANES` ends an entry: background agents keep
+    /// streaming after their `tool_result` and the turn's `result`, and losing one mid-message splits or overwrites its items.
+    sub: HashMap<String, (u64, Blocks)>,
+    /// The same, by agent ID.
+    helpers: HashMap<String, (u64, Blocks)>,
+    clock: u64,
     parent_turns: HashMap<String, String>,
     /// The model `init` last named: the configured one, repeated every turn.
     announced: Option<String>,
@@ -497,14 +519,23 @@ struct Stream {
 type TurnResultContext = (Option<String>, Option<(Option<String>, bool)>);
 
 impl Stream {
-    fn blocks(&mut self, parent: Option<&str>) -> &mut Blocks {
-        match parent {
-            None => &mut self.main,
-            Some(p) => {
-                if !self.sub.contains_key(p) { self.sub.insert(p.to_owned(), Blocks::default()); }
-                self.sub.get_mut(p).unwrap()
+    fn blocks(&mut self, lane: Lane<'_>) -> &mut Blocks {
+        let (lanes, key) = match lane {
+            Lane::Main => return &mut self.main,
+            Lane::Call(id) => (&mut self.sub, id),
+            Lane::Helper(id) => (&mut self.helpers, id),
+        };
+        self.clock += 1;
+        if !lanes.contains_key(key) {
+            if lanes.len() >= MAX_LANES {
+                let oldest = lanes.iter().min_by_key(|(_, (used, _))| *used).map(|(k, _)| k.clone());
+                if let Some(k) = oldest { lanes.remove(&k); }
             }
+            lanes.insert(key.to_owned(), Default::default());
         }
+        let (used, blocks) = lanes.get_mut(key).unwrap();
+        *used = self.clock;
+        blocks
     }
     fn cache_turn(&mut self, id: &str, turn: &str) {
         if self.parent_turns.len() > 1024 { self.parent_turns.clear(); }
@@ -589,12 +620,14 @@ impl Stream {
                 publish_completed(m, id, turn, v, ChatItemKind::Artifact, Some("compact_boundary"), "Conversation compacted".into());
             }
             "stream_event" => {
-                if parent.is_none() && v["event"]["type"] == "message_start" { self.answered_by(m, p, id, &v["event"]["message"], true); }
-                self.partial(m, id, turn, parent, v);
+                let lane = Lane::of(parent, &v["agent_id"]);
+                if matches!(lane, Lane::Main) && v["event"]["type"] == "message_start" { self.answered_by(m, p, id, &v["event"]["message"], true); }
+                self.partial(m, id, turn, lane, v);
             }
             "assistant" => {
-                if parent.is_none() && v["agent_id"].is_null() { self.answered_by(m, p, id, &v["message"], false); }
-                self.assistant(m, id, turn, parent, v);
+                let lane = Lane::of(parent, &v["agent_id"]);
+                if matches!(lane, Lane::Main) { self.answered_by(m, p, id, &v["message"], false); }
+                self.assistant(m, id, turn, lane, v);
             }
             "user" => {
                 for b in array(&v["message"]["content"]).filter(|b| b["type"] == "tool_result") {
@@ -648,17 +681,17 @@ impl Stream {
         record_model(m, p, id, name, same);
     }
     #[optimize(speed)]
-    fn partial(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
+    fn partial(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, lane: Lane<'_>, v: &Value) {
         let (e, b) = (&v["event"], &v["event"]["content_block"]);
         let index = e["index"].as_u64().unwrap_or_default();
         match e["type"].as_str() {
             Some("message_start") => {
                 let native = string(&e["message"], "id");
-                *self.blocks(parent) = Blocks { message: native.clone().unwrap_or_else(uid), native, ..Default::default() };
+                *self.blocks(lane) = Blocks { message: native.clone().unwrap_or_else(uid), native, ..Default::default() };
             }
             Some("content_block_start") => {
-                let bid = { let s = self.blocks(parent); s.uncommitted.push_back(index); s.block_id(index, b) };
-                let i = self.make_block(bid, turn, parent, b);
+                let bid = { let s = self.blocks(lane); s.uncommitted.push_back(index); s.block_id(index, b) };
+                let i = self.make_block(bid, turn, lane.parent(), b);
                 if !empty_artifact(&i) { m.publish_event(id, turn, Payload::ItemUpserted { item: i }); }
             }
             Some("content_block_delta") => {
@@ -669,7 +702,7 @@ impl Stream {
                     _ => return,
                 };
                 let item_id = {
-                    let s = self.blocks(parent);
+                    let s = self.blocks(lane);
                     if !s.ids.contains_key(&index) { s.uncommitted.push_back(index); }
                     s.block_id(index, b)
                 };
@@ -680,11 +713,11 @@ impl Stream {
         }
     }
     #[optimize(speed)]
-    fn assistant(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
+    fn assistant(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, lane: Lane<'_>, v: &Value) {
         let msg = &v["message"];
         let native = string(msg, "id");
         {
-            let s = self.blocks(parent);
+            let s = self.blocks(lane);
             if s.ids.is_empty() || s.native.is_some() && s.native != native {
                 *s = Blocks { message: native.clone().unwrap_or_else(uid), ..Default::default() };
             }
@@ -695,11 +728,11 @@ impl Stream {
         let mut header = Some(assistant_header(v));
         for (idx, b) in blocks.iter().enumerate() {
             let bid = {
-                let s = self.blocks(parent);
+                let s = self.blocks(lane);
                 let index = if single { s.single_index(v["uuid"].as_str(), b) } else { idx as u64 };
                 s.block_id(index, b)
             };
-            let mut i = self.make_block(bid, turn, parent, b);
+            let mut i = self.make_block(bid, turn, lane.parent(), b);
             if empty_artifact(&i) { continue; }
             i.status = Some("completed".into());
             let mut meta = if single { header.take().unwrap() } else { header.as_ref().unwrap().clone() };
@@ -707,7 +740,7 @@ impl Stream {
             i.metadata = meta;
             m.publish_event(id, turn, Payload::ItemUpserted { item: i });
         }
-        if !single { self.blocks(parent).uncommitted.clear(); }
+        if !single { self.blocks(lane).uncommitted.clear(); }
     }
 }
 /// Does nothing if the thread already has the model or has moved on to another process.
@@ -1400,6 +1433,83 @@ done
             assert_eq!(done.thread.settings, ProviderSettings::Claude(picked), "{case}");
             m.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_helper_does_not_disturb_the_answer_in_progress() {
+        const OPUS: &str = "claude-opus-5-6";
+        let stream = |event: Value| emit(json!({"type":"stream_event","parent_tool_use_id":null,"event":event}));
+        let last = |agent: Option<&str>, id: &str, model: &str, block: Value| {
+            emit(json!({"type":"assistant","parent_tool_use_id":null,"agent_id":agent,"message":{"id":id,"model":model,"content":[block]}}))
+        };
+        let body = [
+            initialized(json!({})), "read -r _\n".into(), init(HAIKU), starts(None, "m1", SONNET),
+            stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})),
+            stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm"}})),
+            last(None, "m1", SONNET, json!({"type":"thinking","thinking":"Hm"})),
+            stream(json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
+            stream(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}})),
+            emit(json!({"type":"stream_event","parent_tool_use_id":null,"agent_id":"a1","event":{"type":"message_start","message":{"id":"h1","model":OPUS}}})),
+            last(Some("a1"), "h1", OPUS, json!({"type":"text","text":"ok"})),
+            stream(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}})),
+            last(None, "m1", SONNET, json!({"type":"text","text":"Hello"})),
+            ends(), "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let picked = ClaudeSettings { model: Some("haiku".into()), ..Default::default() };
+        let id = cli.create_with(&m, picked, Some("hi"), "create").await.unwrap().thread_id;
+        let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert_eq!(done.items.iter().filter(|i| i.role != ChatRole::User).map(|i| (i.id.as_str(), i.kind, i.text.as_str())).collect::<Vec<_>>(), [
+            ("m1:0", ChatItemKind::Reasoning, "Hm"), ("m1:1", ChatItemKind::Message, "Hello"), ("h1:0", ChatItemKind::Message, "ok"),
+        ]);
+        assert_eq!(models_shown(&m, &id), ["haiku", HAIKU, SONNET]);
+        m.shutdown().await;
+    }
+
+    #[test]
+    fn quiet_subagent_streams_are_dropped_before_live_ones() {
+        let mut s = Stream::default();
+        s.blocks(Lane::Call("live")).message = "s1".into();
+        for n in 0..3 * MAX_LANES {
+            s.blocks(Lane::Call(&format!("t{n}")));
+            assert_eq!(s.blocks(Lane::Call("live")).message, "s1", "after t{n}");
+        }
+        assert_eq!(s.sub.len(), MAX_LANES);
+        assert!(!s.sub.contains_key("t0") && s.sub.contains_key(&format!("t{}", 3 * MAX_LANES - 1)), "the oldest goes first");
+        s.blocks(Lane::Helper("live")).message = "h1".into();
+        assert_eq!(s.blocks(Lane::Call("live")).message, "s1");
+        assert_eq!(s.blocks(Lane::Helper("live")).message, "h1");
+        assert_eq!((s.sub.len(), s.helpers.len(), s.main.message.as_str()), (MAX_LANES, 1, ""));
+    }
+
+    #[tokio::test]
+    async fn a_subagent_message_cut_by_the_result_stays_one_item() {
+        let delta = |text: &str| {
+            emit(json!({"type":"stream_event","parent_tool_use_id":"t1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}}))
+        };
+        let body = [
+            initialized(json!({})), "read -r _\n".into(), init(HAIKU),
+            emit(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":HAIKU,"content":[{"type":"tool_use","id":"t1","name":"Agent","input":{}}]}})),
+            starts(Some("t1"), "s1", HAIKU), delta("o"),
+            emit(json!({"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"in the background"}]}})),
+            // The rest comes during the second turn, whose end shows that all of it has been read.
+            ends(), "read -r _\n".into(), delta("k"), says(Some("t1"), "s1", HAIKU), ends(), "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let idle = |s: &ThreadSnapshot| s.thread.active_turn_id.is_none();
+        let id = cli.create(&m, Some("1")).await.unwrap();
+        let cut = until(&m, &id, idle).await;
+        assert_eq!(cut.items.iter().find(|i| i.id == "s1:0").map(|i| i.text.as_str()), Some("o"));
+        let turn = cut.items[0].turn_id.as_deref();
+        let second = m.send_turn(&id, "2", None, "2").await.unwrap().turn_id;
+        assert_ne!(turn, Some(second.as_str()));
+        let done = until(&m, &id, idle).await;
+        assert_eq!(done.items.iter().filter(|i| i.role != ChatRole::User)
+            .map(|i| (i.id.as_str(), i.turn_id.as_deref(), i.parent_tool_use_id.as_deref(), i.text.as_str())).collect::<Vec<_>>(),
+            [("t1", turn, None, "in the background"), ("s1:0", turn, Some("t1"), "ok")]);
+        m.shutdown().await;
     }
 
     /// Reports the model and cost of every turn `m` bills to API credit.
