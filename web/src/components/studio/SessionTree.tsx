@@ -63,8 +63,8 @@ export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessTh
 
 export function countChats(sessions: SessionSummary[], linked: Map<string, HarnessThreadSummary>, threads: HarnessThreadSummary[]) {
   const c: Record<ProviderFilter, number> = { all: 0, antigravity: 0, claude: 0, codex: 0 }, paired = new Set<string>();
-  for (const t of linked.values()) paired.add(t.thread_id);
-  for (const s of sessions) c[s.provider]++;
+  for (const t of linked.values()) if (!t.cli_sessions?.length) paired.add(t.thread_id);
+  for (const s of sessions) if (!linked.get(`${s.provider}:${s.id}`)?.cli_sessions?.length) c[s.provider]++;
   for (const t of threads) if (!paired.has(t.thread_id)) c[t.provider]++;
   c.all = c.antigravity + c.claude + c.codex; return c;
 }

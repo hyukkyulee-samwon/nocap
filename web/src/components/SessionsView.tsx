@@ -16,8 +16,8 @@ import { useCommandId, useHarnessStream, type StudioSnapshot } from './studio/us
 import { CloseButton, ModalShell, useEscape } from './modalShared';
 import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
-import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { itemDiff, parseAttachments, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
+import ChatItemRenderer, { cliSwitch, itemDiff, parseAttachments, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
 import {
   ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, inferAttachmentKind, isComposerSendKey, SendKeyToggle, sendKeyLabel, sideCommandFor,
   useComposerGuard, useComposerImages, useComposerPicker, useComposerSendKey, type ComposedTurn,
@@ -326,7 +326,7 @@ const quotaError = (message?: string | null) => !!message && /rate[ _-]?limit|qu
 function latestQuotaError(items: ChatItem[]) {
   for (let i = items.length - 1; i >= 0; i--) {
     const it = items[i];
-    if (it.kind === 'message') return false;
+    if (it.kind === 'message' || cliSwitch(it)) return false;
     if (it.kind === 'error') return quotaError(it.title) || quotaError(it.text);
   }
   return false;
@@ -339,10 +339,16 @@ function RelayButton({ onClick, ko }: { onClick: () => void; ko: boolean }) {
   </button>;
 }
 
-function RelayNotice({ onClick, ko }: { onClick: () => void; ko: boolean }) {
-  return <div className={warnBox + ' mt-2 flex items-center justify-between gap-2'}>
-    {L(ko, 'Usage limit reached. Continue with another provider.', '사용 한도에 도달했습니다. 다른 제공자로 이어가세요.')}
-    <RelayButton onClick={onClick} ko={ko}/>
+function RelayNotice({ onClick, ko, others = [], onSwitch, disabled }: { onClick: () => void; ko: boolean; others?: ProviderKind[]; onSwitch?: (next: ProviderKind) => void; disabled?: boolean }) {
+  return <div className={warnBox + ' mt-2 flex flex-wrap items-center justify-between gap-2'}>
+    {onSwitch && others.length ? L(ko, 'Usage limit reached. Carry this chat on with another CLI.', '사용 한도에 도달했습니다. 이 대화를 다른 CLI로 이어가세요.')
+      : L(ko, 'Usage limit reached. Continue with another provider.', '사용 한도에 도달했습니다. 다른 제공자로 이어가세요.')}
+    <span className="flex flex-wrap items-center gap-1.5">
+      {onSwitch && others.map(id => <button key={id} type="button" disabled={disabled} onClick={() => onSwitch(id)} className="te-key inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-semibold disabled:cursor-default disabled:opacity-45">
+        <ProviderMark provider={id} size={13}/>{L(ko, `Continue with ${providerStyle[id].short}`, `${providerStyle[id].short}로 계속`)}
+      </button>)}
+      <RelayButton onClick={onClick} ko={ko}/>
+    </span>
   </div>;
 }
 
@@ -706,11 +712,11 @@ export default function SessionsView({
   }, [stream.indexLoaded, threadById, sessionByKey, setPrimaryKey, setSecondaryKey]);
   const linkedThreads = useMemo(() => {
     const byNat = new Map<string, HarnessThreadSummary>(), map = new Map<string, HarnessThreadSummary>();
-    for (const t of stream.threads) { byNat.set(`${t.provider}:${t.thread_id}`, t); if (t.native_resume_id) byNat.set(`${t.provider}:${t.native_resume_id}`, t); }
+    for (const t of stream.threads) { byNat.set(`${t.provider}:${t.thread_id}`, t); if (t.native_resume_id) byNat.set(`${t.provider}:${t.native_resume_id}`, t); for (const c of t.cli_sessions ?? []) if (c.native_resume_id) byNat.set(`${c.provider}:${c.native_resume_id}`, t); }
     for (const s of knownSessions) {
       const k = sessionKey(s), lid = archiveLinks[k]?.threadId;
       const t = (lid && threadById.get(lid)) ?? (s.resume_id ? byNat.get(`${s.provider}:${s.resume_id}`) : undefined) ?? byNat.get(`${s.provider}:${s.id}`);
-      if (t && t.provider === s.provider) map.set(k, t);
+      if (t && usedCli(t, s.provider)) map.set(k, t);
     }
     return map;
   }, [knownSessions, archiveLinks, stream.threads, threadById]);
@@ -776,7 +782,8 @@ export default function SessionsView({
     if (compactNeedle.length >= 2 && folded.some(f => f.replace(/\s+/g, '').includes(compactNeedle))) return true;
     return false;
   }, [needle, compactNeedle]);
-  const mergedSessions = useMemo(() => (extraSearchSessions.length ? [...sessions, ...extraSearchSessions] : sessions), [sessions, extraSearchSessions]);
+  // A chat that several CLIs took turns on is one row, not one for each CLI's own session.
+  const mergedSessions = useMemo(() => (extraSearchSessions.length ? [...sessions, ...extraSearchSessions] : sessions).filter(s => !linkedThreads.get(sessionKey(s))?.cli_sessions?.length), [sessions, extraSearchSessions, linkedThreads]);
   const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || matchesLocal(privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]))), [mergedSessions, needle, privacy, deepBySession, matchesLocal]);
   const sideThreadIds = useMemo(() => new Set(Object.values(sideSessions).flatMap(s => (s.threadId ? [s.threadId] : []))), [sideSessions]);
   const sidebarThreads = useMemo(() => {
@@ -1050,7 +1057,9 @@ export default function SessionsView({
     if (name === 'worktree' && !source.cwd) throw new Notice(L(ko, 'No folder to cut a worktree from.', 'Worktree를 만들 작업 폴더가 없습니다.'));
     pendingBranches.current.add(key);
     try {
-      const thread = (name === 'fork' && source.provider === 'codex' && source.liveId ? (await api.runThreadCommand(source.liveId, 'fork').catch(e => { if (!unsupported(e)) throw e; }))?.thread : undefined)
+      // Codex can only copy its own session, which is not the whole chat once other CLIs took part.
+      const shared = !!source.liveId && !!threadForKey('live:' + source.liveId)?.cli_sessions?.length;
+      const thread = (name === 'fork' && source.provider === 'codex' && source.liveId && !shared ? (await api.runThreadCommand(source.liveId, 'fork').catch(e => { if (!unsupported(e)) throw e; }))?.thread : undefined)
         ?? await createSeeded('branch', key, source, { create_worktree: name === 'worktree' || undefined, continue_from: name === 'fork' ? { provider: source.provider, session_id: source.id } : undefined });
       stream.remember(thread); const now = panes.current;
       if ((pane === 'a' ? now.primaryKey : now.secondaryKey) === key && (pane === 'a' || now.splitOpen)) place(pane, 'live:' + thread.thread_id, undefined, false);
@@ -1571,10 +1580,10 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     const obs = new ResizeObserver(() => { if (scroll.follow.current) el.scrollTop = el.scrollHeight; else scroll.onScroll(); });
     obs.observe(body); obs.observe(el); return () => obs.disconnect();
   }, [scroll.viewport, scroll.follow, scroll.onScroll]);
-  async function perform(action: () => Promise<void>) {
+  async function perform(action: () => Promise<void>, refresh = true) {
     if (pending.current) return false;
     pending.current = true; setBusy(true);
-    try { await action(); await refreshStream(); return true; }
+    try { await action(); if (refresh) await refreshStream(); return true; }
     catch (e) { onToast(failText(e, ko, privacyRef.current)); return false; }
     finally { pending.current = false; setBusy(false); }
   }
@@ -1585,6 +1594,14 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const limited = sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
     /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? '');
   const needsYou = !!thread && (pendingApprovals.length > 0 || thread.status === 'needs_approval');
+  const switchLocked = active || busy || needsYou || !connected || !synchronized;
+  const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== thread?.provider && capabilities.find(c => c.provider === id)?.available);
+  const switchCli = (next: ProviderKind) => void perform(async () => {
+    if (!thread || next === thread.provider) return;
+    // A CLI that was here before comes back with the settings it had.
+    rememberThread(await api.switchHarnessCli(threadId, next, usedCli(thread, next) ? undefined : defaultSettingsFor(next)));
+    setSendLimited(false);
+  }, false); // The stream brings the rest; a refresh asks every CLI first, which takes seconds.
   const shareLbl = thread?.remote_shared ? L(ko, 'Visible on paired phones — click to hide', '휴대전화에 공유 중 — 눌러서 숨기기') : L(ko, 'Hidden from paired phones — click to share', '휴대전화에서 숨김 — 눌러서 공유');
   return <section data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col overflow-y-auto">
     <PaneHeader onRelay={relay} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} nativeApi={usesNativeApi(thread?.settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
@@ -1606,7 +1623,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       presentationMode={privacy} onSelectItem={selectItem}/>
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} contentRef={content} className="space-y-5 py-6">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
-      {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={thread.provider} ko={ko}/>}
+      {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={timeline.items.map(cliSwitch).find(Boolean)?.from ?? thread.provider} ko={ko}/>}
       {!snapshot ? <p role="status" hidden={!!streamError || (!privacy && !!timeline.prior.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">{connected ? L(ko, 'Loading conversation…', '대화 불러오는 중…') : L(ko, 'Connecting…', '연결 중…')}</p>
         : <>
           {privacy ? <AnonymousTimeline items={timeline.items} selected={selection}/>
@@ -1630,7 +1647,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
           )}
           {!privacy && thread?.last_error && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
-      {limited && <RelayNotice onClick={relay} ko={ko}/>}
+      {limited && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked}/>}
     </PaneViewport>
     {pendingApprovals.length > 0 && <div className="max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1"><div className={'mx-auto space-y-2 ' + readingWidth(chrome.wide)}>
       {pendingApprovals.map((a, i) => <TapeAnchor key={a.approval_id + ':' + a.revision} selected={a.approval_id === selection?.id ? selection : undefined}>
@@ -1644,6 +1661,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     </div></div>}
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
     {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
+      cliPicker={<CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} ko={ko} onSwitch={switchCli}/>}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)} onSettingsChange={async next => { rememberThread(await api.updateHarnessSettings(threadId, next)); }}
       tokenUsage={snapshot?.token_usage} canSend={ready && !busy} active={active} steering={canSteer}
       onSend={async turn => !canSend ? false : perform(async () => {
@@ -1675,7 +1693,9 @@ function CodexAccountPill({ accounts, privacy, ko, onActivate }: { accounts: Pub
 
 const statusLabels: Record<ThreadRunStatus, [string, string]> = { idle: ['Ready', '준비됨'], running: ['Streaming', '스트리밍 중'], stopping: ['Stopping', '중단 중'], needs_approval: ['Needs approval', '승인 필요'], error: ['Failed', '실패'] };
 const statusLabel = (s: ThreadRunStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
-const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => t.provider === s.provider && (t.thread_id === lid || [s.resume_id, s.id].some(id => !!id && (t.thread_id === id || t.native_resume_id === id)));
+const usedCli = (t: HarnessThreadSummary, provider: ProviderKind) => t.provider === provider || !!t.cli_sessions?.some(c => c.provider === provider);
+const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => usedCli(t, s.provider) && (t.thread_id === lid || [s.resume_id, s.id].some(id => !!id && (t.thread_id === id ||
+  (t.provider === s.provider && t.native_resume_id === id) || !!t.cli_sessions?.some(c => c.provider === s.provider && c.native_resume_id === id))));
 
 async function sendToThread(command: ReturnType<typeof useCommandId>, thread: HarnessThreadSummary, cap: ProviderCapabilities | undefined, turn: ComposedTurn, ko: boolean, allowFallback = thread.provider === 'antigravity') {
   requireApiWorkspace(thread.settings, thread.cwd); const id = thread.thread_id;
@@ -1736,13 +1756,14 @@ function VoiceWaveform({ voice }: { voice: Workspace['voice'] }) {
 
 const StudioComposer = memo(function StudioComposer({
   workspace, chrome, paneKey, queued, activeTurnId, settings, runningModel, cap, allowModelInput, billingDisabled, draft, setDraft, cwd, projectLabel,
-  safeCopy, desktopOnly, onContinueInCli, continueDisabled, settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, tokenUsage,
+  safeCopy, desktopOnly, onContinueInCli, continueDisabled, settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, tokenUsage, cliPicker,
 }: {
   workspace: Workspace; chrome: PaneChrome; paneKey: string; queued?: QueuedTurn[]; settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities;
   allowModelInput?: boolean; billingDisabled: boolean; activeTurnId?: string | null; draft: string; setDraft: (v: React.SetStateAction<string>) => void;
   cwd?: string | null; projectLabel?: string | null; safeCopy?: boolean; desktopOnly?: boolean; onContinueInCli?: () => void; continueDisabled?: boolean;
   settingsDisabled: boolean; onSettingsChange: (s: ProviderSettings) => Promise<void>; tokenUsage?: TurnTokenUsage;
   canSend: boolean; active: boolean; steering: boolean; onSend: (t: ComposedTurn, s?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
+  cliPicker?: React.ReactNode;
 }) {
   const composer = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(chrome.split);
@@ -1843,6 +1864,7 @@ const StudioComposer = memo(function StudioComposer({
       <div className="mt-1.5 flex items-end gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
           {!compact && extras}
+          {cliPicker}
           <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}{sendKeyTool}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
           {!compact && location}
         </div>

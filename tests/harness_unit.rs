@@ -2612,9 +2612,9 @@ async fn continue_from_carries_a_bounded_preamble_into_a_fresh_chat() {
     let text = sent["message"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with(INTRO) && text.ends_with(CARRY_ON), "{text}");
     assert!(text.contains("Title: 지난 대화\nFolder: /past/project\n"));
-    // The newest turns are kept, each clipped, and the whole stays near 6 KB.
+    // The first request and the newest turns are kept, each clipped, and the whole stays near 6 KB.
     assert!(text.contains("[Assistant]\n마지막 답변") && text.contains("[Assistant]\nturn-29. "));
-    assert!(!text.contains("turn-0. ") && !text.contains(&long));
+    assert!(text.contains("[User]\nturn-0. ") && !text.contains("turn-1. ") && !text.contains(&long));
     assert!(text.len() < 7 * 1024, "{}", text.len());
     // The transcript shows the earlier conversation and what was asked, not the preamble.
     let items = m.get_snapshot(&t.thread_id).unwrap().items;
@@ -4004,5 +4004,200 @@ async fn claude_api_credit_mode_switches_cleanly_on_idle_and_revokes_session() {
     // Closing the thread revokes its ephemeral session proxy token.
     m.close_thread(&id).await.unwrap();
     assert!(revoked.lock().unwrap().contains(&id));
+    m.shutdown().await;
+}
+
+/// CLIs that answer every message at once and keep their session, for chats that move between them.
+const CODEX_ECHO: &str = r#"
+t, n = 'cx-1', 0
+for r in frames():
+    method, params = r.get('method'), r.get('params', {})
+    if method == 'initialize': emit(dict(id=r['id'],result={}))
+    elif method in ('thread/start','thread/resume'):
+        if method == 'thread/resume' and (root/'codex.forgot').exists():
+            emit(dict(id=r['id'],error=dict(code=-32600,message='no rollout found for thread id '+params['threadId'])))
+            continue
+        if (root/'codex.forgot').exists(): t = 'cx-2'
+        emit(dict(id=r['id'],result=dict(thread=dict(id=t),model='m')))
+    elif method == 'turn/start':
+        assert params['threadId'] == t, params['threadId']
+        n += 1
+        turn, text = f'{os.getpid()}-{n}', params['input'][0]['text']
+        note = lambda m, **p: emit(dict(method=m,params=dict(threadId=t,**p)))
+        emit(dict(id=r['id'],result=dict(turn=dict(id=turn,status='inProgress'))))
+        note('turn/started',turn=dict(id=turn))
+        note('item/completed',turnId=turn,item=dict(id=turn+'u',type='userMessage',content=[dict(type='text',text=text)]))
+        if text.endswith('hold'): continue
+        note('item/completed',turnId=turn,item=dict(id=turn+'a',type='agentMessage',text='codex: '+text.splitlines()[-1]))
+        note('turn/completed',turn=dict(id=turn,status='completed'))
+    elif method == 'turn/interrupt':
+        emit(dict(id=r['id'],result={}))
+        note('turn/completed',turn=dict(id=turn,status='interrupted'))
+"#;
+const CLAUDE_ECHO: &str = r#"
+if sys.argv[1:]==['--version']: print('fixture 1.0'); sys.exit(0)
+resumed = [a for a in sys.argv if a.startswith('--resume=')]
+with (root/'claude.argv').open('a') as launches: launches.write(json.dumps(resumed) + '\n')
+if (root/'claude.broken').exists() or (resumed and (root/'claude.forgot').exists()):
+    sys.stderr.write('No conversation found with session ID'); sys.exit(1)
+session, n = ('cl-2' if (root/'claude.forgot').exists() else 'cl-1'), 0
+for r in frames():
+    if r['type'] == 'control_request':
+        emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
+    elif r['type'] == 'user':
+        n += 1
+        emit(dict(type='system',subtype='init',session_id=session,model='sonnet'))
+        text = 'claude: ' + r['message']['content'][0]['text'].splitlines()[-1]
+        emit(dict(type='assistant',message=dict(id=f'{os.getpid()}-{n}',content=[dict(type='text',text=text)])))
+        emit(dict(type='result',subtype='success',is_error=False,result=text,usage=dict(input_tokens=6,output_tokens=2)))
+"#;
+fn switching(f: &Fixture) -> HarnessManager {
+    f.install("codex", CODEX_ECHO);
+    f.install("claude", CLAUDE_ECHO);
+    f.install("agy", AGY_LOOSE);
+    f.manager()
+}
+async fn say(m: &HarnessManager, id: &str, text: &str) -> ThreadSnapshot {
+    m.send_turn(id, text, None, &Uuid::new_v4().to_string()).await.unwrap();
+    until(m, id, |s| s.thread.active_turn_id.is_none()).await
+}
+async fn switch(m: &HarnessManager, id: &str, to: Provider) -> HarnessThreadSummary {
+    m.switch_cli(id, to, None, &Uuid::new_v4().to_string()).await.unwrap()
+}
+/// What each CLI was sent, in order.
+fn told(f: &Fixture, p: Provider) -> Vec<String> {
+    let text = |v: &Value| match p {
+        Provider::Codex => (v["method"] == "turn/start").then(|| v["params"]["input"][0]["text"].clone()),
+        Provider::Claude => (v["type"] == "user").then(|| v["message"]["content"][0]["text"].clone()),
+        Provider::Antigravity => Some(v["message"]["content"].clone()),
+    };
+    let name = match p { Provider::Codex => "codex", Provider::Claude => "claude", Provider::Antigravity => "agy" };
+    log(f, name).iter().filter_map(text).map(|t| t.as_str().unwrap().to_owned()).collect()
+}
+fn launches(f: &Fixture, name: &str) -> Vec<String> {
+    fs::read_to_string(f.0.join(format!("{name}.argv"))).unwrap().lines().map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn a_chat_moves_between_clis_and_each_resumes_its_own_session() {
+    const NEW: &str = "You are taking over this chat from another assistant.";
+    const BACK: &str = "Another assistant carried this chat on since your last turn.";
+    let f = Fixture::new();
+    let m = switching(&f);
+    let id = create(&m, &f, Provider::Antigravity).await;
+    say(&m, &id, "first ask").await;
+
+    // Only the switch itself changes the CLI, and only on this computer.
+    let to_codex = ProviderSettings::default_for(Provider::Codex);
+    assert_eq!(m.update_settings(&id, to_codex.clone()).await.unwrap_err(), "settings_provider_mismatch");
+    assert_eq!(m.send_turn(&id, "x", Some(to_codex.clone()), "stale").await.unwrap_err(), "settings_provider_mismatch");
+    assert_eq!(m.with_remote_scope(true, true).switch_cli(&id, Provider::Codex, None, "phone").await.unwrap_err(), "forbidden");
+    assert_eq!(m.switch_cli(&id, Provider::Claude, Some(to_codex), "mixed").await.unwrap_err(), "settings_provider_mismatch");
+    let paid = ProviderSettings::Codex(CodexSettings { api_credit_account_id: Some("auto".into()), ..Default::default() });
+    assert_eq!(m.switch_cli(&id, Provider::Codex, Some(paid), "paid").await.unwrap_err(), "unsupported_in_api_mode");
+
+    // A CLI that is new to the chat is told all of it, once, and the chat shows only what was typed.
+    let t = switch(&m, &id, Provider::Codex).await;
+    assert_eq!((t.thread_id.as_str(), t.provider, t.native_resume_id.as_deref()), (id.as_str(), Provider::Codex, None));
+    let snap = say(&m, &id, "second ask").await;
+    say(&m, &id, "third ask").await;
+    let sent = told(&f, Provider::Codex);
+    assert!(sent[0].starts_with(NEW) && sent[0].ends_with("\n\nsecond ask"), "{}", sent[0]);
+    assert!(sent[0].contains("[User]\nfirst ask\n\n[Assistant]\nok\n--- end"), "{}", sent[0]);
+    assert_eq!(sent[1], "third ask");
+    assert_eq!((snap.thread.thread_id.as_str(), snap.thread.native_resume_id.as_deref()), (id.as_str(), Some("cx-1")));
+    let shown: Vec<_> = snap.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(shown, ["first ask", "ok", "Google Antigravity → OpenAI Codex", "second ask", "codex: second ask"]);
+    let left: Vec<_> = snap.thread.cli_sessions.iter().map(|s| (s.provider, s.native_resume_id.as_deref())).collect();
+    assert_eq!(left, [(Provider::Antigravity, Some("agy-authoritative"))]);
+
+    // The session a CLI left in the chat still belongs to the chat.
+    assert!(m.has_native_session(Provider::Antigravity, "agy-authoritative", None));
+    let twice = m.create_thread(Provider::Antigravity, f.cwd(), Some("agy-authoritative".into()), None, None, "twice").await;
+    assert_eq!(twice.unwrap_err(), "thread_already_open");
+    m.set_remote_shared(&id, false).unwrap();
+    assert!(!m.with_remote_scope(true, true).may_resume(Provider::Antigravity, "agy-authoritative"));
+
+    // Back on Antigravity: its own session, and only what it missed.
+    let t = switch(&m, &id, Provider::Antigravity).await;
+    assert_eq!(t.native_resume_id.as_deref(), Some("agy-authoritative"));
+    say(&m, &id, "fourth ask").await;
+    assert!(launches(&f, "agy").last().unwrap().contains("--conversation=agy-authoritative"));
+    let sent = told(&f, Provider::Antigravity);
+    let missed = sent.last().unwrap();
+    assert!(missed.starts_with(BACK) && missed.ends_with("\n\nfourth ask"), "{missed}");
+    assert!(missed.contains("second ask") && missed.contains("codex: third ask") && !missed.contains("first ask"), "{missed}");
+
+    // And back on Codex, whose session ID is not the chat's.
+    switch(&m, &id, Provider::Codex).await;
+    say(&m, &id, "fifth ask").await;
+    let sent = told(&f, Provider::Codex);
+    let missed = sent.last().unwrap();
+    assert!(missed.starts_with(BACK) && missed.contains("fourth ask") && !missed.contains("third ask"), "{missed}");
+    assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == "cx-1"));
+
+    // A detour in which nothing was said leaves one marker and nothing to hand over.
+    switch(&m, &id, Provider::Claude).await;
+    let before = m.get_snapshot(&id).unwrap().items.len();
+    switch(&m, &id, Provider::Codex).await;
+    let snap = m.get_snapshot(&id).unwrap();
+    assert_eq!(snap.items.len(), before);
+    assert_eq!(snap.items.last().unwrap().metadata, json!({"type":"cli_switch","from":"codex","to":"codex"}));
+    say(&m, &id, "sixth ask").await;
+    assert_eq!(told(&f, Provider::Codex).last().unwrap(), "sixth ask");
+
+    m.send_turn(&id, "hold", None, "hold").await.unwrap();
+    assert_eq!(m.switch_cli(&id, Provider::Claude, None, "busy").await.unwrap_err(), "turn_active");
+    m.interrupt_turn(&id, None, "stop").await.unwrap();
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_handover_survives_a_restart_and_a_deleted_session() {
+    let f = Fixture::new();
+    let store = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&store);
+    let id = create(&m, &f, Provider::Claude).await;
+    say(&m, &id, "first ask").await;
+    switch(&m, &id, Provider::Codex).await;
+    say(&m, &id, "second ask").await;
+    switch(&m, &id, Provider::Claude).await;
+    m.flush_persistence().await.unwrap();
+    m.shutdown().await;
+
+    // Nothing was said since the switch, so Claude still has to be told what it missed.
+    let m = switching(&f).with_persistence(&store);
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("cl-1"));
+    say(&m, &id, "third ask").await;
+    let sent = told(&f, Provider::Claude);
+    let missed = sent.last().unwrap();
+    assert!(missed.contains("codex: second ask") && !missed.contains("first ask") && missed.ends_with("\n\nthird ask"), "{missed}");
+    assert_eq!(launches(&f, "claude").last().unwrap(), r#"["--resume=cl-1"]"#);
+
+    // A CLI that cannot start at all keeps its session for the next try.
+    switch(&m, &id, Provider::Codex).await;
+    say(&m, &id, "fourth ask").await;
+    switch(&m, &id, Provider::Claude).await;
+    fs::write(f.0.join("claude.broken"), []).unwrap();
+    assert!(m.send_turn(&id, "fifth ask", None, "broken").await.is_err());
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("cl-1"));
+    fs::remove_file(f.0.join("claude.broken")).unwrap();
+
+    // One whose session is gone starts over with the whole chat.
+    fs::write(f.0.join("claude.forgot"), []).unwrap();
+    let snap = say(&m, &id, "fifth ask").await;
+    let sent = told(&f, Provider::Claude);
+    let all = sent.last().unwrap();
+    assert!(["first ask", "codex: second ask", "codex: fourth ask"].iter().all(|said| all.contains(said)), "{all}");
+    assert_eq!(snap.thread.native_resume_id.as_deref(), Some("cl-2"));
+    assert!(snap.thread.cli_sessions.iter().all(|s| s.provider == Provider::Codex));
+
+    m.shutdown().await;
+    let m = switching(&f).with_persistence(&store);
+    fs::write(f.0.join("codex.forgot"), []).unwrap();
+    switch(&m, &id, Provider::Codex).await;
+    let snap = say(&m, &id, "sixth ask").await;
+    assert_eq!(snap.thread.native_resume_id.as_deref(), Some("cx-2"));
+    assert!(told(&f, Provider::Codex).last().unwrap().contains("first ask"));
     m.shutdown().await;
 }

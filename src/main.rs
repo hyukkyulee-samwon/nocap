@@ -1031,6 +1031,7 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/harness/threads/{id}/recover", post(chat_api::post_harness_thread_recover))
         .route("/harness/threads/{id}/recovery/dismiss", post(chat_api::post_harness_thread_recovery_dismiss))
         .route("/harness/threads/{id}/settings", patch(chat_api::patch_harness_settings))
+        .route("/harness/threads/{id}/switch", post(chat_api::post_harness_switch))
         .route("/harness/approvals/{approval_id}", post(chat_api::post_harness_approval))
         .route("/remote/status", get(chat_api::get_remote_status))
         .route("/remote/isolation", get(get_local_isolation))

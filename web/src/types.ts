@@ -406,12 +406,15 @@ export interface ThreadCommandResponse { ok: boolean; kind: string; thread?: Har
 export interface WorkspaceFileEntry { path: string; is_dir: boolean; }
 export interface AttachmentUploadResponse { id?: string; path: string; name: string; mime?: string; size: number; kind?: AttachmentKind; }
 export interface ApiCreditRouteInfo { turn_id: string; account_id: string; account_label: string; failovers: number; }
+/** The session one CLI keeps in a chat that several CLIs take turns on. */
+export interface CliSession { provider: ProviderKind; native_resume_id?: string; settings: ProviderSettings; model?: string; seen_item_id?: string; }
 export interface HarnessThreadSummary {
   thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; status: ThreadRunStatus;
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
   last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
   parent_thread_id?: string | null;
   interrupted_reason?: 'interrupted_by_restart' | 'transport_closed' | string | null;
+  cli_sessions?: CliSession[];
 }
 export interface PlanStep { step: string; status: string; }
 export interface ChatItem {

@@ -474,6 +474,8 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
   const { kind, text, title } = item;
   if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} attachments={parseAttachments(item.metadata)} timestamp={item.timestamp} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
   if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
+  const switched = cliSwitch(item);
+  if (switched) return <Divider>{L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`)}</Divider>;
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
   if (kind === 'error') return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]"><strong><TriangleAlert size={14} className="mr-2 inline"/>{title || L(ko, 'Error', '오류')}</strong><p className="whitespace-pre-wrap break-words">{text}</p></section>;
   return <WorkStep streaming={streaming} item={item} provider={provider} ko={ko}>{children}</WorkStep>;
@@ -482,8 +484,15 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
 const isPrompt = (it: ChatItem) => it.kind === 'message' && it.role === 'user';
 const isFocus = (it: ChatItem) => it.kind === 'artifact' && (it.title === 'focus' || rec(it.metadata)?.focus === true);
 const isCompactBoundary = (it: ChatItem) => it.kind === 'artifact' && it.title === 'compact_boundary';
-const isBreak = (it: ChatItem) => isPrompt(it) || isCompactBoundary(it);
-const isHiddenArtifact = (it: ChatItem) => (it.kind === 'artifact' && !isCompactBoundary(it) && !it.text?.trim()) || (it.kind === 'reasoning' && !it.text?.trim()) || (it.kind === 'plan' && !it.plan_steps?.length && !it.text?.trim());
+/** Where another CLI took the chat over. Everything before it, back to the previous switch, came from `from`. */
+export function cliSwitch(it: ChatItem): { from: ProviderKind; to: ProviderKind } | undefined {
+  const m = it.kind === 'artifact' && it.title === 'cli_switch' ? rec(it.metadata) : undefined, known = (v: unknown): v is ProviderKind => typeof v === 'string' && Object.hasOwn(providerNames, v);
+  return m && known(m.from) && known(m.to) ? { from: m.from, to: m.to } : undefined;
+}
+const isBreak = (it: ChatItem) => isPrompt(it) || isCompactBoundary(it) || !!cliSwitch(it);
+/** Switched away and back with nothing said in between. */
+const isIdleSwitch = (it: ChatItem) => { const s = cliSwitch(it); return !!s && s.from === s.to; };
+const isHiddenArtifact = (it: ChatItem) => isIdleSwitch(it) || (it.kind === 'artifact' && !isCompactBoundary(it) && !it.text?.trim()) || (it.kind === 'reasoning' && !it.text?.trim()) || (it.kind === 'plan' && !it.plan_steps?.length && !it.text?.trim());
 const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_change', 'diff', 'tool_call', 'subagent']);
 
 function activityRuns(items: ChatItem[]) {
@@ -555,7 +564,9 @@ function sameDescendants(id: string, a: Map<string, ChatItem[]>, b: Map<string, 
   return true;
 }
 
-const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, redacted, lead, live, streaming, gap, activeTurnId }: {
+const RunRow = memo(function RunRow({ run, childrenMap, provider, skin, ko, redacted, lead, live, streaming, gap, activeTurnId }: {
+  /** Set when another CLI than the one that has the chat now said this. */
+  skin?: ProviderKind;
   run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; redacted?: boolean; lead: boolean; live: boolean; streaming: boolean; gap: string; activeTurnId?: string;
 }) {
   const stepStreaming = (it: ChatItem) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
@@ -572,9 +583,9 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, redacted, 
     </ActivityGroup>;
   };
   const block = renderRun(run, false, lead, live);
-  return <div className={gap}>{run[0].kind === 'message' || isCompactBoundary(run[0]) ? block : <AssistantRow provider={provider} lead={lead} streaming={live}>{block}</AssistantRow>}</div>;
+  return <div className={gap} data-provider-skin={skin}>{run[0].kind === 'message' || isCompactBoundary(run[0]) || cliSwitch(run[0]) ? block : <AssistantRow provider={provider} lead={lead} streaming={live}>{block}</AssistantRow>}</div>;
 }, (a, b) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
-  a.activeTurnId === b.activeTurnId && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
+  a.activeTurnId === b.activeTurnId && a.skin === b.skin && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
 export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection }: {
   selection?: TapeSelection;
@@ -599,6 +610,11 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     }
     return { rows: activityRuns(roots), children: childMap, focus: curFocus, parentIds };
   }, [items]);
+  const rowProviders = useMemo(() => {
+    const out: ProviderKind[] = []; let at = provider;
+    for (let i = rows.length - 1; i >= 0; i--) { out[i] = at; at = cliSwitch(rows[i][0])?.from ?? at; }
+    return out;
+  }, [rows, provider]);
   const reveal = useMemo(() => {
     if (!selection) return null;
     const path = new Set<string>();
@@ -616,7 +632,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
     {visible.map((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
-      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
+      return <RunRow key={it.id} run={run} childrenMap={children} provider={rowProviders[i]} skin={rowProviders[i] === provider ? undefined : rowProviders[i]} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
         gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>;
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}

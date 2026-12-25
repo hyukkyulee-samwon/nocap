@@ -352,6 +352,9 @@ async fn search_with_disk(
         if let Some(rid) = t.native_resume_id.as_deref() {
             live_by_twin.entry((t.provider, rid)).or_insert(t);
         }
+        for left in &t.cli_sessions {
+            if let Some(rid) = left.native_resume_id.as_deref() { live_by_twin.entry((left.provider, rid)).or_insert(t); }
+        }
     }
 
     // 2. Apply visibility before the per-provider cutoff. Recheck it at merge time
@@ -2378,6 +2381,12 @@ pub struct UpdateSettingsReq { pub settings: ProviderSettings }
 pub async fn patch_harness_settings(State(state): App, Path(id): Path<String>, Json(r): Json<UpdateSettingsReq>) -> impl IntoResponse {
     harness_json(state.harness.update_settings(&id, r.settings).await, StatusCode::BAD_REQUEST)
 }
+#[derive(Deserialize)]
+pub struct SwitchCliReq { pub provider: Provider, pub settings: Option<ProviderSettings>, pub command_id: Option<String> }
+pub async fn post_harness_switch(State(state): App, Path(id): Path<String>, Json(r): Json<SwitchCliReq>) -> impl IntoResponse {
+    let command_id = r.command_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    harness_json(state.harness.switch_cli(&id, r.provider, r.settings, &command_id).await, StatusCode::BAD_REQUEST)
+}
 pub async fn post_harness_approval(State(state): App, Path(id): Path<String>, Json(res): Json<ApprovalResolution>) -> impl IntoResponse {
     harness_ack(state.harness.resolve_approval(&id, res), StatusCode::BAD_REQUEST)
 }
@@ -2587,7 +2596,7 @@ mod tests {
             settings: ProviderSettings::default_for(provider), pending_approval_count: 0, epoch: "fixture".into(),
             last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
             model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
-            interrupted_reason: None,
+            interrupted_reason: None, cli_sessions: vec![],
         };
         let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
         ThreadSnapshot {

@@ -134,6 +134,7 @@ export const api = {
   steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'>) => request<{ ok: boolean }>(`${tp(id)}/steer`, post(body)),
   interruptHarnessTurn: (id: string, body: CommandBody<'interrupt_turn'>) => request<{ ok: boolean }>(`${tp(id)}/interrupt`, post(body)),
   updateHarnessSettings: (id: string, settings: ProviderSettings) => request<HarnessThreadSummary>(`${tp(id)}/settings`, patch({ settings })),
+  switchHarnessCli: (id: string, provider: ProviderKind, settings?: ProviderSettings) => request<HarnessThreadSummary>(`${tp(id)}/switch`, post({ provider, settings }), SLOW),
   setThreadRemoteShared: (threadId: string, shared: boolean) => request<HarnessThreadSummary>(`${tp(threadId)}/share`, patch({ remote_shared: shared })),
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) => request<{ ok: boolean }>(`/api/harness/approvals/${enc(id)}`, post(resolution)),
   getGitStatus: (cwd: string) => request<GitStatusInfo>(`/api/harness/git-status?cwd=${enc(cwd)}`),

@@ -15,7 +15,10 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
   const items = () => (cow && next.items === snap.items ? (next.items = snap.items.slice()) : next.items);
   const put = (item: ChatItem) => { const arr = items(), pos = index.get(item.id); if (pos === undefined) { index.set(item.id, arr.length); arr.push(item); } else arr[pos] = item; };
   switch (p.kind) {
-    case 'thread_updated': next.thread = { ...p.thread, last_seq: ev.seq }; break;
+    case 'thread_updated':
+      // These describe the CLI that had the chat before.
+      if (p.thread.provider !== snap.thread.provider) { delete next.token_usage; delete next.rate_limit; next.latest_plan = []; next.latest_diff = null; }
+      next.thread = { ...p.thread, last_seq: ev.seq }; break;
     case 'turn_started':
       next.latest_diff = null; next.latest_plan = [];
       Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined, ...(p.model ? { model: p.model } : {}) });
@@ -126,11 +129,13 @@ const apiCreditRouteEq = (a: HarnessThreadSummary['api_credit_route'], b: Harnes
   a === b || (a == null && b == null) ||
   (!!a && !!b && a.turn_id === b.turn_id && a.account_id === b.account_id && a.account_label === b.account_label && a.failovers === b.failovers);
 
+const cliSessionsKey = (t: HarnessThreadSummary) => (t.cli_sessions ?? []).map(s => `${s.provider}:${s.native_resume_id ?? ''}`).join();
 const threadMetaEq = (a: HarnessThreadSummary, b: HarnessThreadSummary) =>
   a.epoch === b.epoch && a.status === b.status && a.title === b.title && a.model === b.model && a.active_turn_id === b.active_turn_id &&
   a.pending_approval_count === b.pending_approval_count && a.last_completed_seq === b.last_completed_seq && a.last_error === b.last_error &&
   a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && (a.parent_thread_id ?? null) === (b.parent_thread_id ?? null) &&
-  (a.interrupted_reason ?? null) === (b.interrupted_reason ?? null) && settingsEq(a.settings, b.settings) && apiCreditRouteEq(a.api_credit_route, b.api_credit_route);
+  (a.interrupted_reason ?? null) === (b.interrupted_reason ?? null) && settingsEq(a.settings, b.settings) && apiCreditRouteEq(a.api_credit_route, b.api_credit_route) &&
+  cliSessionsKey(a) === cliSessionsKey(b);
 
 const DELTA_RESYNC_MS = 1000;
 
