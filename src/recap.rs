@@ -950,47 +950,57 @@ fn build_human_msg_event(
 // Streaming Line Reader (Plain + Pure-Rust Zstd)
 // ============================================================================
 
-fn for_each_line<R: BufRead>(mut reader: R, mut on_line: impl FnMut(&str)) {
+/// Feeds every complete line to `on_line`, stopping at the first read error and returning it.
+/// Lines delivered before the error are intact, so callers may keep them.
+pub(crate) fn for_each_line_checked<R: BufRead>(mut reader: R, mut on_line: impl FnMut(&str)) -> io::Result<()> {
     let mut buf = Vec::with_capacity(8192);
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                    buf.pop();
-                }
-                if buf.is_empty() {
-                    continue;
-                }
-                match std::str::from_utf8(&buf) {
-                    Ok(s) => on_line(s),
-                    Err(_) => {
-                        let lossy = String::from_utf8_lossy(&buf);
-                        on_line(&lossy);
-                    }
-                }
-            }
-            Err(_) => break,
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            return Ok(());
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        match std::str::from_utf8(&buf) {
+            Ok(s) => on_line(s),
+            Err(_) => on_line(&String::from_utf8_lossy(&buf)),
         }
     }
 }
 
-pub(crate) fn read_transcript_lines(path: &Path, is_zst: bool, on_line: impl FnMut(&str)) -> io::Result<()> {
+/// Streams transcript lines and reports mid-stream I/O, zstd decode, and zstd checksum failures.
+/// Damaged zstd data is always reported as `InvalidData`.
+pub(crate) fn read_transcript_lines_checked(path: &Path, is_zst: bool, on_line: impl FnMut(&str)) -> io::Result<()> {
     let file = File::open(path)?;
-    if is_zst {
-        let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(
-            256 * 1024,
-            file,
-        ))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd init: {e}")))?;
-        let reader = BufReader::with_capacity(256 * 1024, decoder);
-        for_each_line(reader, on_line);
-    } else {
-        let reader = BufReader::with_capacity(256 * 1024, file);
-        for_each_line(reader, on_line);
+    if !is_zst {
+        return for_each_line_checked(BufReader::with_capacity(256 * 1024, file), on_line);
+    }
+    let corrupt = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(256 * 1024, file))
+        .map_err(|e| corrupt(&format!("zstd init: {e}")))?;
+    for_each_line_checked(BufReader::with_capacity(256 * 1024, &mut decoder), on_line)
+        .map_err(|e| corrupt(&format!("zstd decode: {e}")))?;
+    // ruzstd reads the frame checksum but leaves comparing it to the caller.
+    let expected = decoder.decoder.get_checksum_from_data();
+    if expected.is_some() && expected != decoder.decoder.get_calculated_checksum() {
+        return Err(corrupt("zstd checksum mismatch"));
     }
     Ok(())
+}
+
+/// Best-effort variant for live summaries: keeps what was readable and only fails if nothing was.
+pub(crate) fn read_transcript_lines(path: &Path, is_zst: bool, on_line: impl FnMut(&str)) -> io::Result<()> {
+    let mut read_any = false;
+    let mut on_line = on_line;
+    let result = read_transcript_lines_checked(path, is_zst, |line| {
+        read_any = true;
+        on_line(line);
+    });
+    if read_any { Ok(()) } else { result }
 }
 
 pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {

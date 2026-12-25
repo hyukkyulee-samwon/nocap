@@ -344,6 +344,21 @@ impl ContentField<'_> {
         }
     }
 
+    /// True when the first text the user "said" is Claude's own `[Request interrupted …]` marker.
+    fn starts_with_request_interrupted(&self) -> bool {
+        let interrupted = |t: &str| t.trim_start().starts_with("[Request interrupted");
+        match self {
+            Self::S(s) => interrupted(s),
+            Self::A(items) => items.iter().find_map(|item| match item {
+                ContentItem::B(b) if OptStr::get(&b.kind).is_none_or(|k| k == "text") => {
+                    OptStr::get(&b.text).filter(|t| clean_content_piece(t, true).is_some())
+                }
+                _ => None,
+            }).is_some_and(interrupted),
+            Self::X(_) => false,
+        }
+    }
+
     fn is_thinking_only(&self) -> bool {
         matches!(self, Self::A(items) if !items.is_empty()
             && items.iter().all(|i| matches!(i, ContentItem::B(b) if OptStr::get(&b.kind) == Some("thinking"))))
@@ -364,6 +379,16 @@ struct CodexPayload<'a> {
     #[serde(borrow, default)] role: Option<OptStr<'a>>,
     #[serde(borrow, default)] content: Option<ContentField<'a>>,
     #[serde(borrow, default)] message: Option<OptStr<'a>>,
+    #[serde(default, alias = "willRetry")] will_retry: Option<Value>,
+}
+
+impl CodexPayload<'_> {
+    /// Whether an `error` event announces a transport retry rather than the end of the turn.
+    fn error_is_retrying(&self) -> bool {
+        self.will_retry.as_ref().and_then(Value::as_bool) == Some(true)
+            || OptStr::get(&self.message).map(str::trim_start)
+                .is_some_and(|m| m.starts_with("Reconnecting") || m.starts_with("Retrying"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -412,6 +437,47 @@ struct TranscriptRow<'a> {
     #[serde(borrow, default)] message: Option<ClaudeMsgBody<'a>>,
     #[serde(borrow, default)] content: Option<ContentField<'a>>,
     #[serde(borrow, default)] tool_calls: Option<Vec<AgToolCallSummary<'a>>>,
+    #[serde(borrow, default)] level: Option<OptStr<'a>>,
+    #[serde(rename = "isError", alias = "is_error", default)] is_error: Option<Value>,
+    #[serde(rename = "retryInMs", alias = "retry_in_ms", default)] retry_in_ms: Option<Value>,
+    #[serde(rename = "retryAttempt", alias = "retry_attempt", default)] retry_attempt: Option<Value>,
+    #[serde(rename = "maxRetries", alias = "max_retries", default)] max_retries: Option<Value>,
+}
+
+impl TranscriptRow<'_> {
+    fn is_claude_meta_or_sidechain(&self) -> bool {
+        [&self.is_meta, &self.is_sidechain].iter().any(|f| f.as_ref().and_then(Value::as_bool) == Some(true))
+    }
+
+    fn claude_content(&self) -> Option<&ContentField<'_>> {
+        self.message.as_ref().and_then(|m| m.content.as_ref()).or(self.content.as_ref())
+    }
+
+    /// A Claude `system` error with no retry left: the turn ended without a completion row.
+    fn is_terminal_claude_error(&self) -> bool {
+        let subtype = OptStr::get(&self.subtype).unwrap_or("");
+        if matches!(subtype, "stop_hook_summary" | "turn_duration") { return false; }
+        let is_error = subtype == "abort" || subtype.starts_with("error") || subtype.ends_with("_error")
+            || OptStr::get(&self.level) == Some("error")
+            || self.is_error.as_ref().and_then(Value::as_bool) == Some(true);
+        let count = |v: &Option<Value>| v.as_ref().and_then(Value::as_u64);
+        let retrying = self.retry_in_ms.as_ref().is_some_and(Value::is_number)
+            && count(&self.retry_attempt).zip(count(&self.max_retries)).is_none_or(|(attempt, max)| attempt < max);
+        is_error && !retrying
+    }
+
+    /// Rows that end a turn without completing it, so older rows must not be read as current activity.
+    fn aborts_turn(&self, provider: ProviderKind) -> bool {
+        match (provider, OptStr::get(&self.kind)) {
+            (ProviderKind::Claude, _) if self.is_claude_meta_or_sidechain() => false,
+            (ProviderKind::Claude, Some("system")) => self.is_terminal_claude_error(),
+            (ProviderKind::Claude, Some("user")) => self.claude_content().is_some_and(ContentField::starts_with_request_interrupted),
+            (ProviderKind::Codex, Some("event_msg")) => self.payload.as_ref()
+                .is_some_and(|p| OptStr::get(&p.kind) == Some("error") && !p.error_is_retrying()),
+            (ProviderKind::Antigravity, Some("ERROR_MESSAGE")) => true,
+            _ => false,
+        }
+    }
 }
 
 fn unquote_cow(raw: &str) -> Cow<'_, str> {
@@ -581,7 +647,7 @@ fn parse_claude_work(tail: &str, mtime: DateTime<Utc>) -> ClaudeWork {
     let mut work = ClaudeWork::default();
     for line in tail.lines() {
         let launches = line.contains("toolUseResult")
-            && quoted_spans(line).any(|s| matches!(s, "isAsync" | "async_launched" | "backgroundTaskId" | "backgroundOutputPath"));
+            && quoted_spans(line).any(|s| matches!(s.trim(), "isAsync" | "async_launched" | "backgroundTaskId" | "backgroundOutputPath"));
         if !launches && !line.contains("<task-notification>") { continue; }
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
         if val_str(&obj, "type") == Some("assistant") || obj.pointer("/message/role").and_then(Value::as_str) == Some("assistant") { continue; }
@@ -636,13 +702,20 @@ fn codex_command_preview(cmd: &Value) -> Option<String> {
 fn extract_live_activity(provider: ProviderKind, tail: &str) -> Option<String> {
     for line in tail.lines().rev().take(60) {
         let relevant = match provider {
-            ProviderKind::Antigravity => line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\""),
+            ProviderKind::Antigravity => line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"") || line.contains("\"ERROR_MESSAGE\""),
             ProviderKind::Claude => line.contains("\"assistant\"") || line.contains("\"user\"") || line.contains("\"system\""),
             ProviderKind::Codex => line.contains("\"payload\""),
         };
         if !relevant { continue; }
         let Ok(obj) = serde_json::from_str::<Value>(line) else { continue };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let may_abort = match kind {
+            "ERROR_MESSAGE" | "system" => true,
+            "user" => line.contains("[Request interrupted"),
+            "event_msg" => obj.pointer("/payload/type").and_then(Value::as_str) == Some("error"),
+            _ => false,
+        };
+        if may_abort && serde_json::from_str::<TranscriptRow<'_>>(line).is_ok_and(|row| row.aborts_turn(provider)) { break; }
         match provider {
             ProviderKind::Antigravity => {
                 if kind == "USER_INPUT" && !obj.get("source").and_then(Value::as_str).is_some_and(|s| s != "USER_EXPLICIT") { break; }
@@ -726,10 +799,10 @@ fn turn_event_from_row(provider: ProviderKind, row: &TranscriptRow<'_>, mtime: D
     let ts_raw = OptStr::get(&row.timestamp).or_else(|| OptStr::get(&row.created_at));
     let mut completed = false;
     let window = match provider {
-        ProviderKind::Claude if row.is_meta.as_ref().and_then(Value::as_bool) == Some(true)
-            || row.is_sidechain.as_ref().and_then(Value::as_bool) == Some(true)
-            || (kind == "user" && row.message.as_ref().and_then(|m| m.content.as_ref()).or(row.content.as_ref())
-                .is_some_and(claude_notification_content)) => return None,
+        ProviderKind::Claude if row.is_claude_meta_or_sidechain()
+            || (kind == "user" && row.claude_content().is_some_and(claude_notification_content)) => return None,
+        // Stops the reverse scan: neither completed nor live, instead of pinning the session "active".
+        ProviderKind::Claude | ProviderKind::Codex if row.aborts_turn(provider) => None,
         ProviderKind::Claude => match kind {
             "system" if matches!(OptStr::get(&row.subtype), Some("stop_hook_summary" | "turn_duration")) => { completed = true; None }
             "assistant" => {
@@ -753,7 +826,7 @@ fn turn_event_from_row(provider: ProviderKind, row: &TranscriptRow<'_>, mtime: D
                     completed = phase == Some("final_answer");
                     (!completed).then_some(LIVE_ACTIVITY_SECS)
                 }
-                ("event_msg", "user_message" | "agent_reasoning")
+                ("event_msg", "user_message" | "agent_reasoning" | "error")
                 | ("response_item", "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" | "reasoning") => Some(LIVE_ACTIVITY_SECS),
                 _ => return None,
             }
