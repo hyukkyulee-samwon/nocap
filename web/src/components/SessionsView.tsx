@@ -24,7 +24,7 @@ import {
 } from './studio/ComposerExtras';
 import {
   dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, QueuedPromptStrip, queueReleased,
-  removeQueued, restoreDrafts, takeQueueText, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
+  removeQueued, restoreDrafts, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
 } from './studio/promptQueue';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
@@ -636,11 +636,11 @@ export default function SessionsView({
   const topRemaining = showWeekly ? L(ko, `${pct} weekly`, `주간 ${pct}`) : `5h ${pct}`, quotaHint = topMode === 'unlimited' ? topRemaining + L(ko, ' (no 5h limit)', ' (5h 제한 없음)') : topRemaining;
   const needle = presentationMode ? '' : fold(normalizedQuery), searching = needle.length > 0;
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({}), [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
-  const setDraftFor = useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => {
+  const setDraftFor = useDraftUpdater(useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => {
     const cur = p[k] ?? '', next = typeof u === 'function' ? u(cur) : u; if (next === cur) return p;
     const rest = { ...p }; delete rest[k]; if (next) rest[k] = next; // most recently edited last: the saved copy keeps the newest
     return rest;
-  }), []);
+  }), []));
   const voice = useVoice({ ko, onError: onToast, onLiveDraft: d => { if (focusKey) setDraftFor(focusKey, d); } });
   const { commitForImmediateSend } = voice;
   useLayoutEffect(() => () => { commitForImmediateSend(); }, [focusKey, privacy, commitForImmediateSend]);
@@ -1763,7 +1763,7 @@ const StudioComposer = memo(function StudioComposer({
   const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || /\[Attached (?:image|video|audio|document|file):/.test(draft)), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
-  const images = useComposerImages(ko, privacy, onNotice); // its messages are fixed copy, so privacy mode need not mask them
+  const images = useComposerImages(ko, privacy, onNotice, continueDisabled); // its messages are fixed copy, so privacy mode need not mask them
   const parsed = parseDraft(draft, provider, ko, nativeApi, images.hasImages, hiddenDraft, images.pending, submitting, settingsDisabled, canSend, active, steering);
   const liveSteering = active && steering, steer = liveSteering && parsed.needsTurn && !parsed.inline;
   const action = safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Steer', '방향 조정') : parsed.queue ? L(ko, 'Queue', '대기열 추가') : L(ko, 'Send', '전송');

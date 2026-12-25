@@ -45,10 +45,10 @@ export function patchQueued(id: number, patch: Partial<QueuedTurn>, toFront = fa
   const item = { ...hit.item, ...patch }, items = queues[hit.key];
   writeQueue(hit.key, toFront ? [item, ...items.filter(q => q.id !== id)] : items.map(q => (q.id === id ? item : q)));
 }
-/** Drops an entry. With `after`, the rest of its queue now waits for the turn that entry just started. */
+/** Drops an entry. With `after`, the rest of its queue now waits for the turn that entry just started. Entries on hold stay on hold. */
 export function removeQueued(id: number, after?: QueuedTurn['after']) {
   const hit = findQueued(id); if (!hit) return undefined;
-  writeQueue(hit.key, queues[hit.key].filter(q => q.id !== id).map(q => (after ? { ...q, after, held: false } : q)));
+  writeQueue(hit.key, queues[hit.key].filter(q => q.id !== id).map(q => (after ? { ...q, after } : q)));
   return hit.item;
 }
 export function migrateQueue(from: string, to: string) {
@@ -106,13 +106,13 @@ function readStoredDrafts(): StoredDrafts {
   return out;
 }
 
-/** Applies only what changed here, so two open windows do not erase each other's drafts. */
+/** Applies only what changed here, and removes only what this window last saw, so two open windows do not erase each other's drafts. */
 function writeStoredDrafts(prev: StoredDrafts, next: StoredDrafts) {
   const same = (a?: StoredDraft, b?: StoredDraft) => a?.text === b?.text && !!a?.private === !!b?.private && (a?.queued ?? '') === (b?.queued ?? '');
   const gone = Object.keys(prev).filter(k => !next[k]), changed = Object.entries(next).filter(([k, d]) => !same(prev[k], d));
   if (!gone.length && !changed.length) return;
   const disk = readStoredDrafts();
-  for (const k of gone) delete disk[k];
+  for (const k of gone) if (same(disk[k], prev[k])) delete disk[k];
   for (const [k, d] of changed) { delete disk[k]; disk[k] = d; }
   const entries = Object.entries(disk).slice(-MAX_DRAFTS);
   try { if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries))); else localStorage.removeItem(DRAFTS_KEY); } catch { /* storage full or blocked */ }
@@ -131,6 +131,23 @@ export function restoreDrafts(): { drafts: Record<string, string>; privateDrafts
     if (d.private || lost) privateDrafts[key] = true;
   }
   return { drafts, privateDrafts };
+}
+
+type DraftUpdate = (key: string, update: React.SetStateAction<string>) => void;
+/** The open Sessions view's setter. */
+let openView: DraftUpdate | null = null;
+/** Updates a draft from a send that may finish after its view is gone: goes to the view open now, else to the saved copy. */
+const updateDraft: DraftUpdate = (key, update) => {
+  if (openView) { openView(key, update); return; }
+  const prev = readStoredDrafts(), cur = prev[key]?.text ?? '', text = typeof update === 'function' ? update(cur) : update;
+  if (text === cur) return;
+  const next = { ...prev }, kept = { ...prev[key], text };
+  if (text || kept.queued) next[key] = kept; else delete next[key];
+  writeStoredDrafts(prev, next);
+};
+export function useDraftUpdater(setDraft: DraftUpdate): DraftUpdate {
+  useLayoutEffect(() => { openView = setDraft; return () => { if (openView === setDraft) openView = null; }; }, [setDraft]);
+  return updateDraft;
 }
 
 /** Saves drafts shortly after an edit, and immediately when the page or view goes away. Never writes while `paused`. */
