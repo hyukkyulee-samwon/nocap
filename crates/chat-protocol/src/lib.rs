@@ -923,6 +923,30 @@ impl OrderedThreadState {
         ApplyOutcome::Applied(applied)
     }
 
+    /// [`Self::apply_event`] for an event the caller keeps, such as one in a replay ring.
+    /// A contiguous delta to a known item is merged without cloning the event.
+    #[optimize(speed)]
+    pub fn apply_event_ref(&mut self, event: &HarnessEvent) -> ApplyOutcome {
+        use HarnessEventPayload as P;
+        let snap = &mut self.snapshot;
+        if let P::TextDelta { item_id, delta } | P::ReasoningDelta { item_id, delta }
+            | P::CommandOutputDelta { item_id, delta } = &event.payload
+            && self.gap_buffer.is_empty()
+            && snap.seq.checked_add(1) == Some(event.seq)
+            && event.thread_id == snap.thread.thread_id
+            && event.epoch == snap.epoch
+            && let Some(item) = find_item(&mut snap.items, item_id)
+        {
+            item.text.push_str(delta);
+            item.timestamp.clone_from(&event.timestamp);
+            snap.seq = event.seq;
+            snap.thread.last_seq = event.seq;
+            snap.thread.updated_at.clone_from(&event.timestamp);
+            return ApplyOutcome::Applied(1);
+        }
+        self.apply_event(event.clone())
+    }
+
     #[optimize(speed)]
     fn apply_contiguous(&mut self, event: HarnessEvent) {
         use HarnessEventPayload as P;
@@ -956,14 +980,15 @@ impl OrderedThreadState {
                 }
             }
             P::TurnCompleted { turn_id, status, error } => {
-                snap.pending_approvals.retain(|a| a.turn_id.as_deref() != Some(&turn_id));
+                let superseded = thread.active_turn_id.as_ref().is_some_and(|id| *id != turn_id);
+                // Work no turn claimed ends with the running turn, but not on a late completion of an older one.
+                let ends = |id: Option<&str>| id.map_or(!superseded, |id| id == turn_id);
+                snap.pending_approvals.retain(|a| !ends(a.turn_id.as_deref()));
                 thread.pending_approval_count = snap.pending_approvals.len();
                 let failed = status == "failed";
                 let terminal = if failed || status == "interrupted" { status.as_str() } else { "completed" };
-                let superseded = thread.active_turn_id.as_ref().is_some_and(|id| *id != turn_id);
                 for item in &mut snap.items {
-                    // Work no turn claimed ends with the running turn, but not on a late completion of an older one.
-                    if item.turn_id.as_deref().map_or(!superseded, |id| id == turn_id) {
+                    if ends(item.turn_id.as_deref()) {
                         if item.status.as_deref().is_some_and(is_in_progress) {
                             item.status = Some(terminal.into());
                         }
@@ -975,6 +1000,9 @@ impl OrderedThreadState {
                     }
                 }
                 if superseded {
+                    if snap.pending_approvals.is_empty() && thread.status == ThreadRunStatus::NeedsApproval {
+                        thread.status = ThreadRunStatus::Running;
+                    }
                     return;
                 }
                 for step in &mut snap.latest_plan {
@@ -1203,6 +1231,142 @@ mod tests {
         assert_eq!(orphan(&state), "in_progress");
         apply(&mut state, P::TurnCompleted { turn_id: "new".into(), status: "failed".into(), error: Some("codex_system_error".into()) });
         assert_eq!((orphan(&state).as_str(), state.snapshot.thread.active_turn_id.as_deref()), ("failed", None));
+    }
+
+    /// Applies `payload` as the next event in order, with no turn on the event itself.
+    fn apply_next(state: &mut OrderedThreadState, payload: HarnessEventPayload) {
+        let mut ev = delta_event("t", "epoch", state.last_seq() + 1, "");
+        (ev.turn_id, ev.payload) = (None, payload);
+        assert_eq!(state.apply_event(ev), ApplyOutcome::Applied(1));
+    }
+
+    fn start(state: &mut OrderedThreadState, turn: &str) {
+        apply_next(state, HarnessEventPayload::TurnStarted { turn_id: turn.into(), model: None });
+    }
+
+    fn complete(state: &mut OrderedThreadState, turn: &str, status: &str) {
+        apply_next(state, HarnessEventPayload::TurnCompleted { turn_id: turn.into(), status: status.into(), error: None });
+    }
+
+    fn open_approval(state: &mut OrderedThreadState, id: &str, turn: Option<&str>) {
+        let approval: ApprovalRequest = from_value(json!({
+            "approval_id": id, "thread_id": "t", "turn_id": turn, "provider": "codex",
+            "kind": "permissions", "title": "Approve", "revision": 1, "created_at": ""
+        })).unwrap();
+        assert_eq!(approval.turn_id.as_deref(), turn);
+        apply_next(state, HarnessEventPayload::ApprovalOpened { approval });
+    }
+
+    /// Open approvals, the count the summary reports, thread status and active turn.
+    fn approval_state(state: &OrderedThreadState) -> (usize, usize, ThreadRunStatus, Option<&str>) {
+        let t = &state.snapshot.thread;
+        (state.snapshot.pending_approvals.len(), t.pending_approval_count, t.status, t.active_turn_id.as_deref())
+    }
+
+    #[test]
+    fn unclaimed_approvals_end_with_the_running_turn_but_not_with_an_older_one() {
+        for (turn_status, expected) in [
+            ("completed", ThreadRunStatus::Idle), ("interrupted", ThreadRunStatus::Idle), ("failed", ThreadRunStatus::Error),
+        ] {
+            let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+            start(&mut state, "new");
+            open_approval(&mut state, "orphan", None);
+            complete(&mut state, "old", turn_status);
+            assert_eq!(approval_state(&state), (1, 1, ThreadRunStatus::NeedsApproval, Some("new")));
+            complete(&mut state, "new", turn_status);
+            assert_eq!(approval_state(&state), (0, 0, expected, None));
+        }
+    }
+
+    #[test]
+    fn late_completion_that_ends_the_last_approval_returns_the_thread_to_running() {
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        start(&mut state, "old");
+        open_approval(&mut state, "old-ap", Some("old"));
+        start(&mut state, "new");
+        open_approval(&mut state, "new-ap", Some("new"));
+        apply_next(&mut state, HarnessEventPayload::ApprovalResolved { approval_id: "new-ap".into(), decision: "accept".into() });
+        assert_eq!(approval_state(&state), (1, 1, ThreadRunStatus::NeedsApproval, Some("new")));
+        complete(&mut state, "old", "completed");
+        assert_eq!(approval_state(&state), (0, 0, ThreadRunStatus::Running, Some("new")));
+    }
+
+    #[test]
+    fn unclaimed_approval_opened_between_turns_stays_open_until_a_later_turn_completes() {
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        start(&mut state, "first");
+        complete(&mut state, "first", "completed");
+        open_approval(&mut state, "orphan", None);
+        assert_eq!(approval_state(&state), (1, 1, ThreadRunStatus::NeedsApproval, None));
+        start(&mut state, "second");
+        let (open, count, _, active) = approval_state(&state);
+        assert_eq!((open, count, active), (1, 1, Some("second")));
+        complete(&mut state, "second", "completed");
+        assert_eq!(approval_state(&state), (0, 0, ThreadRunStatus::Idle, None));
+    }
+
+    #[test]
+    fn apply_event_ref_matches_apply_event() {
+        use ApplyOutcome::{Applied, BufferedOutOfOrder, DuplicateIgnored, NeedsResync};
+        use HarnessEventPayload as P;
+        // Applies `ev` both ways, and requires the same outcome, snapshot and gap buffer length.
+        fn both(owned: &mut OrderedThreadState, by_ref: &mut OrderedThreadState, ev: HarnessEvent) -> ApplyOutcome {
+            let outcome = by_ref.apply_event_ref(&ev);
+            assert_eq!(outcome, owned.apply_event(ev));
+            assert_eq!(by_ref.snapshot, owned.snapshot);
+            assert_eq!(by_ref.buffered_gap_len(), owned.buffered_gap_len());
+            outcome
+        }
+        let event = |seq: u64, payload: P| HarnessEvent {
+            timestamp: format!("2026-12-05T00:01:{seq:02}Z"), payload, ..delta_event("t1", "ep1", seq, "")
+        };
+        let text = |delta: &str| P::TextDelta { item_id: "m".into(), delta: delta.into() };
+        let reasoning = |delta: &str| P::ReasoningDelta { item_id: "r".into(), delta: delta.into() };
+        let output = |delta: &str| P::CommandOutputDelta { item_id: "c".into(), delta: delta.into() };
+
+        let mut owned = OrderedThreadState::from_snapshot(empty_snapshot("t1", "ep1"));
+        let mut by_ref = owned.clone();
+        for (ev, expected, buffered) in [
+            // The first delta of each kind creates its item, the second one extends it.
+            (event(1, text("a")), Applied(1), 0),
+            (event(2, text("b")), Applied(1), 0),
+            (event(3, reasoning("x")), Applied(1), 0),
+            (event(4, reasoning("y")), Applied(1), 0),
+            (event(5, output("1")), Applied(1), 0),
+            (event(6, output("2")), Applied(1), 0),
+            (event(6, output("duplicate")), DuplicateIgnored, 0),
+            (event(9, text("e")), BufferedOutOfOrder, 1),
+            (event(9, text("duplicate")), DuplicateIgnored, 1),
+            (event(8, text("d")), BufferedOutOfOrder, 2),
+            (event(7, text("c")), Applied(3), 0),
+            (event(10, P::DiffUpdated { diff: "diff".into() }), Applied(1), 0),
+            (HarnessEvent { thread_id: "other".into(), ..event(11, text("foreign")) }, DuplicateIgnored, 0),
+            (event(13, text("lost")), BufferedOutOfOrder, 1),
+            (HarnessEvent { epoch: "ep2".into(), ..event(11, text("stale")) }, NeedsResync, 0),
+            (HarnessEvent { epoch: "ep2".into(), ..event(11, text("stale, no gap")) }, NeedsResync, 0),
+            (event(11, text("f")), Applied(1), 0),
+        ] {
+            let seq = ev.seq;
+            assert_eq!((both(&mut owned, &mut by_ref, ev), by_ref.buffered_gap_len()), (expected, buffered), "event {seq}");
+        }
+        let snap = &by_ref.snapshot;
+        let items: Vec<_> = snap.items.iter().map(|i| (i.id.as_str(), i.kind, i.text.as_str(), i.timestamp.as_str())).collect();
+        assert_eq!(items, [
+            ("m", ChatItemKind::Message, "abcdef", "2026-12-05T00:01:11Z"),
+            ("r", ChatItemKind::Reasoning, "xy", "2026-12-05T00:01:04Z"),
+            ("c", ChatItemKind::Command, "12", "2026-12-05T00:01:06Z"),
+        ]);
+        assert_eq!((snap.seq, snap.thread.last_seq, snap.thread.updated_at.as_str()), (11, 11, "2026-12-05T00:01:11Z"));
+        assert_eq!(snap.latest_diff.as_deref(), Some("diff"));
+
+        // No event can follow the last sequence number, not even one that wrapped to 0.
+        for state in [&mut owned, &mut by_ref] {
+            state.snapshot.seq = u64::MAX;
+        }
+        for seq in [u64::MAX, 0] {
+            assert_eq!(both(&mut owned, &mut by_ref, event(seq, text("late"))), DuplicateIgnored);
+        }
+        assert_eq!((by_ref.last_seq(), by_ref.snapshot.items[0].text.as_str()), (u64::MAX, "abcdef"));
     }
 
     #[test]
