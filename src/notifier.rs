@@ -716,6 +716,11 @@ fn coalesce_alerts(alerts: Vec<(String, String)>) -> Vec<(String, String)> {
     out
 }
 
+/// Drops notifications for `action` that no client has fetched yet. The history entry stays.
+pub fn retract_pending_notifications(action: &str) {
+    pending_queue().lock().unwrap_or_else(|e| e.into_inner()).items.retain(|n| n.action != action);
+}
+
 pub fn drain_pending_notifications() -> Vec<PendingNotification> {
     pending_queue().lock().unwrap_or_else(|e| e.into_inner()).items.drain(..).collect()
 }
