@@ -8,7 +8,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use chat_protocol::*;
-use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::{SerializeMap, Serializer}};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -375,41 +375,6 @@ fn if_none_match(headers: &HeaderMap, current_etag: &str) -> bool {
     })
 }
 
-struct EtagPayload<'a>(&'a Value);
-struct EtagCapabilities<'a>(&'a [Value]);
-struct EtagCapability<'a>(&'a Value);
-
-impl Serialize for EtagPayload<'_> {
-    #[optimize(speed)]
-    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
-        let mut map = serializer.serialize_map(Some(obj.len()))?;
-        for (key, value) in obj {
-            match value {
-                Value::Array(caps) if key.as_str() == "capabilities" => map.serialize_entry(key, &EtagCapabilities(caps))?,
-                _ => map.serialize_entry(key, value)?,
-            }
-        }
-        map.end()
-    }
-}
-
-impl Serialize for EtagCapabilities<'_> {
-    #[optimize(speed)]
-    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        serializer.collect_seq(self.0.iter().map(EtagCapability))
-    }
-}
-
-impl Serialize for EtagCapability<'_> {
-    #[optimize(speed)]
-    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        let Some(obj) = self.0.as_object() else { return self.0.serialize(serializer) };
-        // Probe timestamps advance every 30s even when nothing changed; exclude them so idle 60s polls hit 304.
-        serializer.collect_map(obj.iter().filter(|(key, _)| key.as_str() != "observed_at"))
-    }
-}
-
 struct HashWriter(Sha256);
 
 impl std::io::Write for HashWriter {
@@ -422,10 +387,33 @@ impl std::io::Write for HashWriter {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
+/// Built field by field from the grant, so a field added to `AuthenticatedDevice` later does not reach the phone by itself.
+#[derive(Serialize)]
+struct BootstrapDevice { allow_approvals: bool, allow_write: bool, device_id: String }
+
+/// Serialized straight from the bridge's projections. A `serde_json::Value` of it would copy every key and string of
+/// every thread, CLI session, alert and slash command again on each poll.
+#[derive(Serialize)]
+struct Bootstrap {
+    alert_head: AlertCursor,
+    capabilities: Vec<ProviderCapabilities>,
+    cook_order: Vec<CookOrderProjection>,
+    device: BootstrapDevice,
+    endpoints: Vec<String>,
+    recent_alerts: Vec<MobileAlert>,
+    recent_cwds: Vec<RecentWorkspace>,
+    recent_sessions: Vec<RemoteRecentSession>,
+    threads: Vec<HarnessThreadSummary>,
+}
+
+/// Covers every field except `observed_at`. Probe timestamps advance every 30s even when nothing changed, and idle
+/// 60s polls must still hit 304.
 #[optimize(speed)]
-fn bootstrap_etag(payload: &Value) -> String {
+fn bootstrap_etag(payload: &mut Bootstrap) -> String {
+    let observed: Vec<String> = payload.capabilities.iter_mut().map(|c| std::mem::take(&mut c.observed_at)).collect();
     let mut writer = HashWriter(Sha256::new());
-    let _ = serde_json::to_writer(&mut writer, &EtagPayload(payload));
+    let _ = serde_json::to_writer(&mut writer, &*payload);
+    for (cap, at) in payload.capabilities.iter_mut().zip(observed) { cap.observed_at = at; }
     format!("W/\"{:x}\"", writer.0.finalize())
 }
 
@@ -442,19 +430,13 @@ async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -
         _ => true,
     });
     if let Some(last) = recent_alerts.last() { alert_head.seq = alert_head.seq.max(last.seq); }
-    let payload = json!({
-        "capabilities": capabilities, "cook_order": cook_order, "threads": threads,
-        "recent_sessions": recent_sessions, "recent_cwds": recent_cwds,
-        "alert_head": alert_head, "recent_alerts": recent_alerts, "endpoints": endpoints,
-        "device": { "device_id": device.device_id, "allow_write": device.allow_write, "allow_approvals": device.allow_approvals },
-    });
-    let etag = bootstrap_etag(&payload);
-    let mut res = if if_none_match(&headers, &etag) {
-        StatusCode::NOT_MODIFIED.into_response()
-    } else {
-        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    let mut payload = Bootstrap {
+        alert_head, capabilities, cook_order,
+        device: BootstrapDevice { allow_approvals: device.allow_approvals, allow_write: device.allow_write, device_id: device.device_id },
+        endpoints, recent_alerts, recent_cwds, recent_sessions, threads,
     };
+    let etag = bootstrap_etag(&mut payload);
+    let mut res = if if_none_match(&headers, &etag) { StatusCode::NOT_MODIFIED.into_response() } else { json(payload) };
     if let Ok(etag) = HeaderValue::from_str(&etag) { res.headers_mut().insert(header::ETAG, etag); }
     // The payload is per device. Naming Accept-Encoding here also keeps CompressionLayer from adding its own Vary.
     res.headers_mut().insert(header::VARY, HeaderValue::from_static("Authorization, Accept-Encoding"));
@@ -871,25 +853,40 @@ async fn chat(
 mod tests {
     use super::*;
 
+    fn parse<T: DeserializeOwned>(v: Value) -> T { serde_json::from_value(v).unwrap() }
+
+    /// A read-only phone and one shared chat that moved from Codex to Claude.
+    fn payload() -> Bootstrap {
+        Bootstrap {
+            alert_head: AlertCursor { stream_id: "s1".into(), seq: 1 },
+            capabilities: vec![parse(json!({
+                "provider": "claude", "available": true, "surface": "claude_stream_json", "supports_streaming": true,
+                "supports_steer": true, "supports_interrupt": true, "supports_approvals": true, "supports_live_settings": true,
+                "observed_at": "2026-12-23T01:00:00Z",
+            }))],
+            cook_order: Vec::new(),
+            device: BootstrapDevice { allow_approvals: false, allow_write: false, device_id: "phone".into() },
+            endpoints: Vec::new(),
+            recent_alerts: Vec::new(),
+            recent_cwds: Vec::new(),
+            recent_sessions: Vec::new(),
+            threads: vec![parse(json!({
+                "thread_id": "t1", "provider": "claude", "title": "chat", "status": "running", "settings": { "provider": "claude" },
+                "epoch": "e1", "last_seq": 7, "updated_at": "now", "remote_shared": true,
+                "cli_sessions": [{ "provider": "codex", "settings": { "provider": "codex" }, "seen_item_id": "i1" }],
+            }))],
+        }
+    }
+
     #[test]
     fn bootstrap_etag_ignores_observed_at_and_matches_weak_or_strong_headers() {
-        let p1 = json!({
-            "capabilities": [{ "provider": "claude", "available": true, "observed_at": "2026-12-23T01:00:00Z" }],
-            "threads": []
-        });
-        let p2 = json!({
-            "capabilities": [{ "provider": "claude", "available": true, "observed_at": "2026-12-23T01:01:00Z" }],
-            "threads": []
-        });
-        let p3 = json!({
-            "capabilities": [{ "provider": "claude", "available": false, "observed_at": "2026-12-23T01:01:00Z" }],
-            "threads": []
-        });
-        let e1 = bootstrap_etag(&p1);
-        let e2 = bootstrap_etag(&p2);
-        let e3 = bootstrap_etag(&p3);
+        let (mut p1, mut p2, mut p3) = (payload(), payload(), payload());
+        p2.capabilities[0].observed_at = "2026-12-23T01:01:00Z".into();
+        p3.capabilities[0].available = false;
+        let (e1, e2, e3) = (bootstrap_etag(&mut p1), bootstrap_etag(&mut p2), bootstrap_etag(&mut p3));
         assert_eq!(e1, e2);
         assert_ne!(e1, e3);
+        assert_eq!(p2.capabilities[0].observed_at, "2026-12-23T01:01:00Z", "the body still carries the probe time");
 
         let mut h = HeaderMap::new();
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&e1).unwrap());
@@ -898,5 +895,52 @@ mod tests {
         assert!(if_none_match(&h, &e2));
         h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
         assert!(if_none_match(&h, &e3));
+    }
+
+    #[test]
+    fn bootstrap_etag_changes_with_every_section() {
+        let changes: &[fn(&mut Bootstrap)] = &[
+            |p| p.threads[0].last_seq += 1,
+            |p| p.threads[0].cli_sessions[0].seen_item_id = Some("i2".into()),
+            |p| p.threads[0].cli_sessions.clear(),
+            |p| p.threads.clear(),
+            |p| p.capabilities[0].cli_version = Some("2.0.0".into()),
+            |p| p.cook_order.push(parse(json!({
+                "rank": 1, "account_id": "a1", "provider": "claude", "label": "", "tier_label": "", "urgency": "", "headline": "",
+            }))),
+            |p| p.recent_sessions.push(parse(json!({ "id": "n1", "provider": "claude", "title": "", "resume_id": "r1" }))),
+            |p| p.recent_cwds.push(parse(json!({ "path": "/work", "provider": "claude" }))),
+            |p| p.recent_alerts.push(parse(json!({
+                "stream_id": "s1", "seq": 1, "id": "a1", "created_at_ms": 0, "category": "quota_reset",
+                "title": "", "body": "", "target": { "kind": "quotas" },
+            }))),
+            |p| p.alert_head.seq += 1,
+            |p| p.endpoints.push("https://fixture.invalid".into()),
+            |p| p.device.allow_write = true,
+            |p| p.device.allow_approvals = true,
+            |p| p.device.device_id = "tablet".into(),
+        ];
+        let mut seen = std::collections::HashSet::from([bootstrap_etag(&mut payload())]);
+        for (i, change) in changes.iter().enumerate() {
+            let mut p = payload();
+            change(&mut p);
+            assert!(seen.insert(bootstrap_etag(&mut p)), "change {i} did not produce a new ETag");
+        }
+    }
+
+    #[test]
+    fn bootstrap_body_keeps_its_wire_shape() {
+        let body: Value = serde_json::from_str(&serde_json::to_string(&payload()).unwrap()).unwrap();
+        let sections: Vec<_> = body.as_object().unwrap().keys().collect();
+        assert_eq!(sections, [
+            "alert_head", "capabilities", "cook_order", "device", "endpoints", "recent_alerts", "recent_cwds", "recent_sessions", "threads",
+        ]);
+        assert_eq!(body["device"], json!({ "device_id": "phone", "allow_write": false, "allow_approvals": false }));
+        // The CLI this chat left stays listed, and unset options stay absent instead of turning into null.
+        assert_eq!(body["threads"], json!([{
+            "thread_id": "t1", "provider": "claude", "title": "chat", "status": "running", "settings": { "provider": "claude" },
+            "pending_approval_count": 0, "epoch": "e1", "last_seq": 7, "updated_at": "now", "remote_shared": true,
+            "cli_sessions": [{ "provider": "codex", "settings": { "provider": "codex" }, "seen_item_id": "i1" }],
+        }]));
     }
 }
