@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, U
 
 use super::models::{
     ActiveHours, BotRunTrigger, BotRuntimeState, BotSchedule, BotScheduleKind, BotSpec, BotStatus,
-    is_within_active_hours, resolve_tz_offset,
+    is_within_active_hours, resolve_tz_offset, saturating_add_utc,
 };
 
 /// Tokio scheduler polling cadence in seconds.
@@ -88,14 +88,16 @@ impl CronSchedule {
     #[allow(dead_code)]
     #[optimize(speed)]
     pub fn matches(&self, dt_utc: DateTime<Utc>, tz: &str) -> bool {
-        let offset = resolve_tz_offset(tz, dt_utc);
-        let local = dt_utc.with_timezone(&offset).naive_local();
+        let Some(local) = local_time_at(dt_utc, resolve_tz_offset(tz, dt_utc)) else {
+            return false;
+        };
         let min_ok = (self.min & (1u64 << local.minute())) != 0;
         let hour_ok = (self.hour & (1u32 << local.hour())) != 0;
         let month_ok = (self.month & (1u16 << local.month())) != 0;
         min_ok && hour_ok && month_ok && self.day_matches(local.date())
     }
 
+    #[optimize(speed)]
     fn day_matches(&self, date: NaiveDate) -> bool {
         let dom_ok = (self.dom & (1u32 << date.day())) != 0;
         let dow_idx = date.weekday().num_days_from_sunday();
@@ -146,6 +148,7 @@ impl FieldKind {
 ///
 /// Supports `*`, `*/n`, `a-b`, `a-b/n`, `a/n`, comma-separated lists `a,b,c`,
 /// 3-letter month/weekday aliases (`JAN..DEC`, `SUN..SAT`), and Sunday as `0` or `7`.
+#[optimize(speed)]
 pub fn parse_cron(expr: &str) -> Result<CronSchedule, String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
@@ -201,6 +204,7 @@ fn has_any_valid_month_day(month_mask: u16, dom_mask: u32) -> bool {
     false
 }
 
+#[optimize(speed)]
 fn parse_field_u64(raw: &str, kind: FieldKind) -> Result<u64, String> {
     if raw.is_empty() {
         return Err(format!("empty {} field in cron expression", kind.label()));
@@ -348,10 +352,17 @@ fn parse_named_atom(token: &str, kind: FieldKind, allow_sunday_as_seven: bool) -
     }
 }
 
+/// Wall-clock time of `at_utc` in `offset`, or `None` where the offset leaves chrono's range (which
+/// is where `naive_local()` panics).
+fn local_time_at(at_utc: DateTime<Utc>, offset: chrono::FixedOffset) -> Option<NaiveDateTime> {
+    at_utc.naive_utc().checked_add_offset(offset)
+}
+
 /// Computes the earliest timestamp strictly after `after_utc` matching `cron` in timezone `tz`.
 ///
 /// Uses bitmask calendar jumps across month/day/hour/minute rather than linear minute scans,
-/// and validates timezone offsets across DST transitions.
+/// and validates timezone offsets across DST transitions. A search that runs into either end of
+/// chrono's range yields `None`.
 #[optimize(speed)]
 pub fn next_cron_after(
     cron: &CronSchedule,
@@ -363,11 +374,11 @@ pub fn next_cron_after(
     }
 
     let mut current_utc = next_utc_minute_after(after_utc)?;
-    let max_utc = current_utc + chrono::Duration::days(CRON_MAX_SEARCH_DAYS);
+    let max_utc = saturating_add_utc(current_utc, chrono::Duration::days(CRON_MAX_SEARCH_DAYS));
 
     while current_utc <= max_utc {
         let offset = resolve_tz_offset(tz, current_utc);
-        let mut local_dt = current_utc.with_timezone(&offset).naive_local();
+        let mut local_dt = local_time_at(current_utc, offset)?;
         if local_dt.second() != 0 || local_dt.nanosecond() != 0 {
             local_dt = local_dt
                 .with_second(0)?
@@ -449,7 +460,7 @@ pub fn next_cron_after(
             }
         }
 
-        current_utc += chrono::Duration::minutes(1);
+        current_utc = current_utc.checked_add_signed(chrono::Duration::minutes(1))?;
     }
 
     None
@@ -461,6 +472,7 @@ fn next_utc_minute_after(after_utc: DateTime<Utc>) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(next_min_ts, 0)
 }
 
+#[optimize(speed)]
 fn advance_utc_monotonic(
     current_utc: DateTime<Utc>,
     offset: chrono::FixedOffset,
@@ -489,14 +501,15 @@ fn advance_utc_monotonic(
     if next_utc > current_utc {
         Some(next_utc)
     } else {
-        Some(current_utc + chrono::Duration::minutes(1))
+        current_utc.checked_add_signed(chrono::Duration::minutes(1))
     }
 }
 
 /// Computes the next scheduled execution time strictly after `from_utc` for `schedule`,
 /// honoring `timezone` and `active_hours` (if configured).
 ///
-/// Returns `Ok(None)` for `ManualOnly` schedules (or if `Cron` + `ActiveHours` have zero overlap).
+/// Returns `Ok(None)` for `ManualOnly` schedules, if `Cron` + `ActiveHours` have zero overlap, or if
+/// the next run would lie past the last timestamp chrono can represent.
 pub fn compute_next_run(
     schedule: &BotSchedule,
     from_utc: DateTime<Utc>,
@@ -505,6 +518,7 @@ pub fn compute_next_run(
 }
 
 /// Alias for [`compute_next_run`]: computes the earliest scheduled run strictly after `after_utc`.
+#[optimize(speed)]
 pub fn next_run_after(
     schedule: &BotSchedule,
     after_utc: DateTime<Utc>,
@@ -522,7 +536,10 @@ pub fn next_run_after(
             if *every_mins == 0 {
                 return Err("interval schedule every_mins must be >= 1".to_owned());
             }
-            let candidate = after_utc + chrono::Duration::minutes(i64::from(*every_mins));
+            let interval = chrono::Duration::minutes(i64::from(*every_mins));
+            let Some(candidate) = after_utc.checked_add_signed(interval) else {
+                return Ok(None);
+            };
             let Some(ah) = active else {
                 return Ok(Some(candidate));
             };
@@ -544,7 +561,8 @@ pub fn next_run_after(
                 return Ok(None);
             }
 
-            let max_utc = after_utc + chrono::Duration::days(CRON_MAX_SEARCH_DAYS);
+            let max_utc =
+                saturating_add_utc(after_utc, chrono::Duration::days(CRON_MAX_SEARCH_DAYS));
             let mut cursor = after_utc;
             while cursor <= max_utc {
                 let Some(candidate) = next_cron_after(&cron, cursor, tz) else {
@@ -558,7 +576,7 @@ pub fn next_run_after(
                 let Some(window_start) = next_active_window_start_after(candidate, &ah, tz) else {
                     return Ok(None);
                 };
-                let pre_window = window_start - chrono::Duration::seconds(1);
+                let pre_window = saturating_add_utc(window_start, chrono::Duration::seconds(-1));
                 cursor = if pre_window > cursor {
                     pre_window
                 } else {
@@ -571,19 +589,21 @@ pub fn next_run_after(
 }
 
 /// Finds the earliest local hour boundary strictly after `after_utc` where `active` holds.
+#[optimize(speed)]
 fn next_active_window_start_after(
     after_utc: DateTime<Utc>,
     active: &ActiveHours,
     tz: &str,
 ) -> Option<DateTime<Utc>> {
     let offset = resolve_tz_offset(tz, after_utc);
-    let local_now = after_utc.with_timezone(&offset).naive_local();
+    let local_now = local_time_at(after_utc, offset)?;
     let local_hour_floor = local_now
         .date()
         .and_hms_opt(local_now.hour(), 0, 0)?;
 
     for step_hours in 1i64..=48 {
-        let target_local = local_hour_floor + chrono::Duration::hours(step_hours);
+        let target_local =
+            local_hour_floor.checked_add_signed(chrono::Duration::hours(step_hours))?;
         let approx_utc = offset
             .from_local_datetime(&target_local)
             .single()?
@@ -625,23 +645,27 @@ fn is_bot_currently_running(rt: &BotRuntimeState) -> bool {
     rt.active_run_id.is_some() || rt.status == BotStatus::Running
 }
 
+/// Latest `backoff_until` the retry ladder can legitimately produce at `now`.
+fn max_backoff_until(now: DateTime<Utc>) -> DateTime<Utc> {
+    saturating_add_utc(now, chrono::Duration::minutes(MAX_BACKOFF_MINS))
+}
+
 /// Clamps `backoff_until` to `<= now + 60m` so backward clock jumps / NTP steps cannot freeze
 /// retry dispatch beyond the maximum backoff ladder window.
 pub fn clamp_backoff_until(
     backoff_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let max_until = now + chrono::Duration::minutes(MAX_BACKOFF_MINS);
-    backoff_until.map(|until| until.min(max_until))
+    backoff_until.map(|until| until.min(max_backoff_until(now)))
 }
 
 fn is_active_unskewed_backoff(backoff_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    let max_until = now + chrono::Duration::minutes(MAX_BACKOFF_MINS);
-    backoff_until.is_some_and(|until| now < until && until <= max_until)
+    backoff_until.is_some_and(|until| now < until && until <= max_backoff_until(now))
 }
 
 /// Evaluates whether a due bot should fire as `Scheduled` (`delay <= 120s`), collapse a sleep/restart
 /// backlog into **at most 1** `CatchUp` run (`delay > 120s && catch_up_missed`), or skip (`None`).
+#[optimize(speed)]
 pub fn plan_catch_up(
     bot: &BotSpec,
     rt: &BotRuntimeState,
@@ -716,6 +740,7 @@ pub(crate) fn deferred_wake_action(
 ///   false post-run catch-up.
 /// - Transient-failure backoff (`backoff_until > now`) holds dispatch until the window elapses.
 /// - Runs held for a quota reset (`deferred_until`) wake once that time passes, for any schedule kind.
+#[optimize(speed)]
 pub fn plan_due_action(bot: &BotSpec, rt: &BotRuntimeState, now: DateTime<Utc>) -> DueAction {
     if !bot.enabled {
         return DueAction::NotDue;
@@ -1585,5 +1610,96 @@ mod tests {
                 next_run_at: Some(utc(2026, 12, 20, 12, 0, 0)),
             }
         );
+    }
+
+    #[test]
+    fn planner_survives_clocks_at_both_ends_of_chronos_range() {
+        let hour = chrono::Duration::hours(1);
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        let clocks = [first, first + hour, last - hour, last];
+        let cron = |expr: &str| BotScheduleKind::Cron {
+            expr: expr.to_owned(),
+        };
+        let kinds = [
+            BotScheduleKind::ManualOnly,
+            BotScheduleKind::Interval { every_mins: 1 },
+            BotScheduleKind::Interval {
+                every_mins: u32::MAX,
+            },
+            cron("* * * * *"),
+            cron("30 2 29 2 *"),
+        ];
+        let active_hours = [
+            None,
+            Some(ActiveHours {
+                start_hour: 9,
+                end_hour: 17,
+            }),
+            Some(ActiveHours {
+                start_hour: 22,
+                end_hour: 6,
+            }),
+        ];
+        for timezone in ["local", "UTC", "+14:00", "-12:00", "America/New_York", "Asia/Seoul"] {
+            for (kind, active_hours) in kinds.iter().flat_map(|k| active_hours.map(|a| (k, a))) {
+                let bot = make_bot(BotSchedule {
+                    schedule: kind.clone(),
+                    active_hours,
+                    timezone: timezone.to_owned(),
+                    catch_up_missed: true,
+                });
+                for now in clocks {
+                    let next = compute_next_run(&bot.schedule, now).expect("valid schedule");
+                    assert!(
+                        next.is_none_or(|at| at > now),
+                        "{:?} at {now}: {next:?}",
+                        bot.schedule
+                    );
+                    for stored in clocks {
+                        for held in [None, Some(stored)] {
+                            let rt = BotRuntimeState {
+                                next_run_at: Some(stored),
+                                backoff_until: Some(stored),
+                                deferred_until: held,
+                                ..BotRuntimeState::default()
+                            };
+                            if let DueAction::Dispatch { next_run_at, .. } =
+                                plan_due_action(&bot, &rt, now)
+                            {
+                                assert!(next_run_at.is_none_or(|at| at > now));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dates_past_chronos_range_mean_no_run_rather_than_a_panic() {
+        let last = DateTime::<Utc>::MAX_UTC;
+        let minute = chrono::Duration::minutes(1);
+        let every = |every_mins| BotSchedule {
+            schedule: BotScheduleKind::Interval { every_mins },
+            timezone: "UTC".to_owned(),
+            ..BotSchedule::default()
+        };
+        assert_eq!(compute_next_run(&every(1), last), Ok(None));
+        assert_eq!(compute_next_run(&every(u32::MAX), last - minute), Ok(None));
+        let now = utc(2026, 12, 20, 10, 0, 0);
+        assert_eq!(
+            compute_next_run(&every(u32::MAX), now),
+            Ok(Some(now + chrono::Duration::minutes(i64::from(u32::MAX))))
+        );
+
+        // Where the local clock has already run past the last representable day, nothing matches.
+        let always = parse_cron("* * * * *").expect("valid cron");
+        assert!(always.matches(last, "UTC"));
+        assert!(!always.matches(last, "+14:00"));
+        assert_eq!(next_cron_after(&always, last, "UTC"), None);
+
+        assert_eq!(clamp_backoff_until(Some(last), last), Some(last));
+        assert!(is_active_unskewed_backoff(Some(last), last - minute));
+        assert!(!is_active_unskewed_backoff(Some(last), last));
     }
 }
