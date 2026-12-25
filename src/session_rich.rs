@@ -1427,3 +1427,51 @@ impl RichItemAcc {
         (self.items, self.latest_plan)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_prefix_check_skips_exactly_the_rows_that_render_nothing() {
+        const FIELDS: &str = r#""message":"hi","role":"assistant","content":"hi","text":"hi","name":"exec_command","call_id":"call","arguments":{"cmd":"ls"},"action":{"query":"docs"},"output":"done""#;
+        let render = |rows: &[&str]| {
+            let mut acc = RichItemAcc::new("s".into(), "now".into());
+            for row in rows { acc.observe_codex_line(row); }
+            acc.finish()
+        };
+        // An open tool call, so that rows which only update an earlier item change something too.
+        let open_call = format!(r#"{{"type":"response_item","payload":{{"type":"function_call",{FIELDS}}}}}"#);
+        let mut rendered = 0;
+        for kind in ["event_msg", "response_item", "session_meta", "turn_context", "compacted"] {
+            for ptype in [
+                "user_message", "agent_message", "agent_reasoning", "task_complete", "turn_aborted",
+                "message", "reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call",
+                "function_call_output", "custom_tool_call_output", "token_count", "task_started", "ghost_snapshot",
+            ] {
+                // The layout Codex writes, and one with the same content that the prefix check has to leave to the parser.
+                let canonical = format!(r#"{{"timestamp":"t","type":"{kind}","payload":{{"type":"{ptype}",{FIELDS}}}}}"#);
+                let reordered = format!(r#"{{"type":"{kind}","timestamp":"t","payload":{{"type":"{ptype}",{FIELDS}}}}}"#);
+                assert!(!codex_line_is_unrendered(&reordered));
+                let parsed = render(&[&open_call, &reordered]);
+                assert_eq!(render(&[&open_call, &canonical]), parsed, "{kind} {ptype}");
+                let changes_something = parsed != render(&[&open_call]);
+                assert_eq!(codex_line_is_unrendered(&canonical), !changes_something, "{kind} {ptype}");
+                rendered += usize::from(changes_something);
+            }
+        }
+        assert_eq!(rendered, 13);
+    }
+
+    #[test]
+    fn hunks_drop_only_the_newline_that_ends_the_last_line() {
+        for (old, new, hunk) in [
+            ("a\n", "b\n", "@@ -1,1 +1,1 @@\n-a\n+b"),
+            ("a\n\n", "", "@@ -1,2 +0,0 @@\n-a\n-"),
+            ("", "\n", "@@ -0,0 +1,1 @@\n+"),
+            ("a", "a\n", "@@ -1,1 +1,1 @@\n-a\n\\ No newline at end of file\n+a"),
+        ] {
+            assert_eq!(build_unified_diff("f", [(old, new)]).unwrap(), format!("--- f\n+++ f\n{hunk}"));
+        }
+    }
+}
