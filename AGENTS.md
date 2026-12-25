@@ -107,6 +107,28 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
    ```
    Exposes `nocap_cook_order`, `nocap_status`, and `nocap_refresh`.
 
+## 5. Development Handoff & Hard Invariants (For Coding Agents)
+When continuing feature or performance work on `nocap`:
+
+1. **Zero-Injection Anti-Harness Hard Rule (NEVER VIOLATE)**:
+   - `nocap` combines **T3 Code** (seamless in-session CLI/model/account switching), **Herd** (multi-agent fleet sidebar, split panes, `⌘K` Command Deck), and **Orca** (parallel Git worktrees, inline diff review, Quota-Gated Bots) **with 0% wrapper prompt injection**.
+   - Never pass `--system-prompt`, `--append-system-prompt`, `developerInstructions`, `additionalContext`, `SOUL.md`, `--mcp-config`, or wrapper MCP tools into Claude, Codex, Antigravity, or Bots. Enforced permanently by `tests/zero_injection_anti_harness_guard.rs` and `.github/workflows/ci.yml`.
+2. **Crate Structure & Verification Commands**:
+   - `nocap` is a `[[bin]]` crate (`src/main.rs`, no `[lib]` target), plus workspace member `crates/chat-protocol` and standalone `mobile/rust-core`. Use `--bin nocap` (not `--lib`) for unit tests:
+     ```bash
+     (cd web && bun run test && bun run build)
+     cargo clippy --all-targets -- -D warnings
+     cargo test -p chat-protocol
+     (cd mobile/rust-core && cargo test)
+     cargo test --bin nocap
+     cargo test --test zero_injection_anti_harness_guard --test cli_switch_efficiency_invariants --test harness_unit --test p0_p1_p2_invariants
+     ./macos/build-app.sh   # Rebuilds web + release binary, signs nocap.app, and syncs /Applications/nocap.app
+     ```
+3. **Key Architecture Map**:
+   - **Multi-CLI Harness & Resource Lifecycle**: `src/harness/{mod,claude,codex,antigravity,worktree,ws}.rs` (`codex-models-cache.json` + `claude-models-cache.json`, `unsubscribe_thread`, idle `app-server` & pipe reaping, bounded 1024-LRU subagent stream state, subagent-filtered cross-CLI handovers, jittered `.git/*.lock` worktree retries).
+   - **Quota-Gated Bots**: `src/bots/{mod,runner,gate,store}.rs` & `web/src/components/bots/*` (`ProtectedCapacity` reserve enforcement, bounded stdout/stderr + cut-PEM redaction, double-click-guarded `Needs You` triage).
+   - **Web Studio & Active-First Quota UI**: `web/src/components/SessionsView.tsx` (direct archive CLI switch, 1-click interrupt-and-switch, 3-provider account switcher), `web/src/components/studio/{ChatItemRenderer,useHarnessStream,SessionTree,DiffDrawer,ApprovalCard}.tsx` (`O(1)` subagent delta rendering), and `web/src/components/ThreeChannelMixer.tsx` + `src/mcp.rs` (active signed-in account `%` shown first).
+
 ## Security Rules for Agents
 - Never read, print, or upload `~/Library/Application Support/nocap/store.json`.
 - Never ask users to paste raw API tokens or cookies into chat; always use the local discovery or OAuth endpoints above.
