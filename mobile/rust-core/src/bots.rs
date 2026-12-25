@@ -8,7 +8,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::{runtime::{Builder, Runtime}, time::sleep};
 use url::Url;
-use crate::validate_endpoint_url;
+use crate::{
+    client::{BodyError, path_failure, read_bounded_body, rejected_at_edge},
+    validate_endpoint_url,
+};
 
 const BOTS_GET_TIMEOUT: Duration = Duration::from_secs(20);
 const BOTS_MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -558,27 +561,11 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-async fn read_bounded_response_bytes(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        return Err("response_too_large".into());
-    }
-    let cap = resp
-        .content_length()
-        .map(|l| (l as usize).min(max_bytes))
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| classify_transport_err(&e))? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("response_too_large".into());
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+async fn read_bounded_response_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    read_bounded_body(resp, max_bytes).await.map_err(|error| match error {
+        BodyError::TooLarge => "response_too_large".into(),
+        BodyError::Transport(error) => classify_transport_err(&error).into(),
+    })
 }
 
 async fn send_request_once(
@@ -606,6 +593,8 @@ async fn send_request_once(
     builder.send().await
 }
 
+/// Tries the candidates in order, one at a time. A GET moves on after any path failure. A mutation
+/// carries no command id, so it moves on only when the Mac provably never received it.
 async fn request_across_candidates(
     bases: &[String],
     auth: &HeaderValue,
@@ -618,12 +607,13 @@ async fn request_across_candidates(
 ) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
     let client = bots_http_client()?;
     let mut last_err = "mac_unreachable".to_owned();
+    let mut path_answer = None;
     for base in bases {
         let url = build_remote_url(base, segments, query)?;
         let mut resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
         if retry_transient_get
             && method == reqwest::Method::GET
-            && matches!(&resp_res, Ok(r) if matches!(r.status().as_u16(), 502 | 503 | 504 | 530))
+            && matches!(&resp_res, Ok(r) if path_failure(r.status()))
         {
             sleep(Duration::from_millis(250)).await;
             resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
@@ -632,7 +622,12 @@ async fn request_across_candidates(
             Ok(resp) => {
                 let status = resp.status();
                 let bytes = read_bounded_response_bytes(resp, MAX_REMOTE_HTTP_BODY_BYTES).await?;
-                return Ok((base.clone(), status, bytes));
+                let try_next = if method == reqwest::Method::GET { path_failure(status) } else { rejected_at_edge(status, &bytes) };
+                let answer = (base.clone(), status, bytes);
+                if !try_next {
+                    return Ok(answer);
+                }
+                path_answer.get_or_insert(answer);
             }
             Err(err) => {
                 if http_certificate_rejected(&err) {
@@ -646,7 +641,7 @@ async fn request_across_candidates(
             }
         }
     }
-    Err(last_err)
+    path_answer.ok_or(last_err)
 }
 
 pub fn fetch_remote_bots(endpoint: &str, bearer: &str) -> String {
@@ -1545,5 +1540,54 @@ mod tests {
             serde_json::from_str(&fetch_remote_bots(&candidates_post_drop, "ncp_dev.secret")).unwrap();
         assert_eq!(get_failover["ok"], true);
         assert!(second_rx.recv().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_tunnels_fail_over_without_repeating_a_mutation_that_may_have_arrived() {
+        let (good, mut good_rx) = spawn_mock_server(|req| {
+            if req.request_line.starts_with("GET ") {
+                http_json("200 OK", &json!({ "bots": [], "needs_you": [], "active_run_count": 0 }))
+            } else {
+                http_json("200 OK", &json!({ "ok": true, "started": true, "run_id": "only-run" }))
+            }
+        })
+        .await;
+        let list = |first: &str| -> Value {
+            serde_json::from_str(&fetch_remote_bots(&format!("{first}\n{good}"), "ncp_dev.secret")).unwrap()
+        };
+        let run = |first: &str| -> Value {
+            serde_json::from_str(&trigger_remote_bot_run(&format!("{first}\n{good}"), "ncp_dev.secret", "bot-1")).unwrap()
+        };
+
+        for status in ["530 Origin DNS Error", "502 Bad Gateway", "503 Unavailable", "504 Timeout"] {
+            let (bad, _) = spawn_mock_server(move |_| http_json(status, &json!({ "code": 1033 }))).await;
+            assert_eq!(list(&bad)["ok"], true, "{status}");
+            assert!(good_rx.try_recv().is_ok());
+            // Only a 530 that names the missing tunnel proves that the Mac never saw the POST.
+            let started = run(&bad);
+            if status.starts_with("530") {
+                assert_eq!(started["run_id"], "only-run");
+                assert!(good_rx.try_recv().is_ok());
+            } else {
+                assert_eq!(started["error"], format!("http_{}", &status[..3]));
+            }
+            assert!(good_rx.try_recv().is_err());
+        }
+        let (unexplained, _) = spawn_mock_server(|_| http_json("530 Origin DNS Error", &json!({}))).await;
+        assert_eq!(run(&unexplained)["error"], "http_530");
+        assert!(good_rx.try_recv().is_err());
+
+        // With no path left, the first answer explains the failure.
+        let refused = format!("http://{}", Listener::bind().await.addr());
+        let lone: Value =
+            serde_json::from_str(&fetch_remote_bots(&format!("{unexplained}\n{refused}"), "ncp_dev.secret")).unwrap();
+        assert_eq!(lone["error"], "http_530");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_replies_are_refused() {
+        let (big, _) = spawn_mock_server(|_| http_json("200 OK", &json!({ "bots": ["x".repeat(MAX_REMOTE_HTTP_BODY_BYTES)] }))).await;
+        let reply: Value = serde_json::from_str(&fetch_remote_bots(&big, "ncp_dev.secret")).unwrap();
+        assert_eq!(reply, json!({ "ok": false, "error": "response_too_large" }));
     }
 }
