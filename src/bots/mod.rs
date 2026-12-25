@@ -301,6 +301,16 @@ fn is_deferrable_denial(reason: GateDenyReason) -> bool {
     )
 }
 
+/// Denials that hold even with `bypass_gate`: the bot is off, or its quota is gone or reserved.
+fn is_hard_denial(reason: GateDenyReason) -> bool {
+    matches!(
+        reason,
+        GateDenyReason::BotDisabled
+            | GateDenyReason::QuotaDepletedOrBankedTrap
+            | GateDenyReason::BelowProtectedCapacity
+    )
+}
+
 /// What a denial does to a bot's held run.
 #[derive(Clone, Copy)]
 enum DeferralUpdate {
@@ -1643,16 +1653,10 @@ impl BotManager {
         };
 
         // Hard safety invariants: NEVER bypass BotDisabled, QuotaDepletedOrBankedTrap,
-        // or BelowProtectedCapacity even when `bypass_gate == true`.
-        let non_bypassable_denial = !spec_snapshot.enabled
-            || matches!(
-                gate_decision.deny_reason,
-                Some(
-                    GateDenyReason::BotDisabled
-                        | GateDenyReason::QuotaDepletedOrBankedTrap
-                        | GateDenyReason::BelowProtectedCapacity
-                )
-            );
+        // or BelowProtectedCapacity even when `bypass_gate == true`. Another reason can outrank these
+        // in the summary, so `resolve_execution_target` checks each account's own denial too.
+        let non_bypassable_denial =
+            !spec_snapshot.enabled || gate_decision.deny_reason.is_some_and(is_hard_denial);
 
         if non_bypassable_denial || (!bypass_gate && !gate_decision.admitted) {
             let defer_stale_wake = !bypass_gate
@@ -1684,17 +1688,14 @@ impl BotManager {
         let Some((provider, account_id, account_label)) =
             resolve_execution_target(&spec_snapshot, &gate_decision, &store, &logins)
         else {
-            let fallback_reason = if gate_decision
-                .candidates
-                .iter()
-                .any(|c| c.deny_reason == Some(GateDenyReason::QuotaDepletedOrBankedTrap))
-            {
-                GateDenyReason::QuotaDepletedOrBankedTrap
-            } else {
-                gate_decision
-                    .deny_reason
-                    .unwrap_or(GateDenyReason::NoMatchingAccounts)
-            };
+            let fallback_reason = [
+                GateDenyReason::QuotaDepletedOrBankedTrap,
+                GateDenyReason::BelowProtectedCapacity,
+            ]
+            .into_iter()
+            .find(|&reason| gate_decision.candidates.iter().any(|c| c.deny_reason == Some(reason)))
+            .or(gate_decision.deny_reason)
+            .unwrap_or(GateDenyReason::NoMatchingAccounts);
             let denied_gate = GateDecision::deny(
                 fallback_reason,
                 gate_decision.candidates.clone(),
@@ -2604,6 +2605,10 @@ fn resolve_execution_target(
             && (spec.gate.allow_manual_accounts || acc.source != crate::models::AccountSource::Manual)
             && !gate::is_inactive_principal(spec, acc, logins)
             && !crate::routing::is_account_depleted_for_failover(acc, req_model)
+            && !gate_decision
+                .candidates
+                .iter()
+                .any(|c| c.account_id == acc.id && c.deny_reason.is_some_and(is_hard_denial))
     };
 
     if gate_decision.admitted
@@ -2638,7 +2643,6 @@ fn resolve_execution_target(
     if let Some(best) = gate_decision
         .candidates
         .iter()
-        .filter(|c| c.deny_reason != Some(GateDenyReason::QuotaDepletedOrBankedTrap))
         .filter(|c| {
             store
                 .accounts
@@ -4160,6 +4164,67 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
             .await
             .unwrap();
         assert!(matches!(out_claude, DispatchRunOutcome::Denied { .. }));
+    }
+
+    #[tokio::test]
+    async fn bypass_gate_refuses_a_protected_account_behind_a_softer_denial() {
+        let tmp = TempDirGuard::new("bypass-protected");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let bins = write_mock_cli(tmp.path(), "mock-ok.sh", "echo ok");
+        let host = TestHost::with_healthy_codex();
+        let mut store = (**host.store.read().unwrap()).clone();
+        // 85% left, so a 90% reserve covers all of it.
+        store.protected_capacity = vec![crate::models::ProtectedCapacityPolicy {
+            provider: ProviderKind::Codex,
+            protected_pct: 90.0,
+            protected_until: None,
+            note: None,
+        }];
+        // Not protected, but short on its 5h session, and with less left than the protected account.
+        let mut busy = store.accounts[0].clone();
+        busy.id = "claude-busy".to_owned();
+        busy.provider = ProviderKind::Claude;
+        for (window, remaining) in busy.windows.iter_mut().zip([70.0, 15.0]) {
+            window.remaining_percent = Some(remaining);
+            window.used_percent = Some(100.0 - remaining);
+        }
+        store.accounts.push(busy);
+        *host.store.write().unwrap() = Arc::new(store);
+        let mgr = BotManager::load(tmp.path().join("data"), host).with_bins(bins);
+        let mut req = sample_create_req(repo.to_str().unwrap());
+        req.schedule.active_hours = None;
+        req.gate.max_runs_per_day = 1;
+
+        // 1. The daily run cap outranks the reserve in the summary.
+        req.provider = Some(ProviderKind::Codex);
+        let capped = mgr.create_bot(req.clone()).await.unwrap().spec.id;
+        {
+            let now = Utc::now();
+            let mut state = mgr.inner.state.lock().await;
+            let rt = state.bots_file.runtime.entry(capped.clone()).or_default();
+            rt.reset_daily_if_needed("UTC", now);
+            rt.runs_today = 1;
+        }
+        assert_eq!(mgr.dry_run(&capped).await.unwrap().gate.deny_reason, Some(GateDenyReason::DailyRunCapReached));
+        let run = mgr.dispatch_run(&capped, BotRunTrigger::Manual, true, true).await.unwrap();
+        assert!(matches!(run, DispatchRunOutcome::Denied { ref gate }
+            if gate.deny_reason == Some(GateDenyReason::BelowProtectedCapacity)));
+
+        // 2. So does another account's low 5h session. Only that account may be forced.
+        req.provider = None;
+        let mixed = mgr.create_bot(req).await.unwrap().spec.id;
+        let gate = mgr.dry_run(&mixed).await.unwrap().gate;
+        assert_eq!(gate.deny_reason, Some(GateDenyReason::Session5hHeadroomLow));
+        let run = mgr.dispatch_run(&mixed, BotRunTrigger::Manual, true, true).await.unwrap();
+        assert!(matches!(run, DispatchRunOutcome::Started { .. }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while mgr.active_run_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let record = mgr.list_runs(&mixed, 1).await.unwrap().runs.remove(0);
+        assert_eq!(record.account_id.as_deref(), Some("claude-busy"));
     }
 
     #[tokio::test]
