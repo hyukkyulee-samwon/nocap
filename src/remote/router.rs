@@ -504,7 +504,20 @@ fn queue_response(result: Result<String, String>) -> Response {
         Ok(message) => json(json!({ "ok": true, "message": message })),
         Err(e) if e == "not_found" => error(StatusCode::NOT_FOUND, "session not found"),
         Err(e) if e == "unsupported" => error(StatusCode::BAD_REQUEST, "unsupported"),
-        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+        Err(e) => {
+            let (code, message) = queue_failure(&e);
+            (StatusCode::CONFLICT, Json(json!({ "ok": false, "code": code, "error": message }))).into_response()
+        }
+    }
+}
+
+/// The code and message a phone may see for a failed queue command. The reasons matched here are the fixed ones from
+/// `sessions::queue_codex_prompt_for_session`. Any other reason can be Codex's stderr, with local paths or credentials.
+fn queue_failure(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "codex CLI is not installed on this Mac" => ("codex_not_installed", "The Codex CLI is not installed on this Mac."),
+        "codex queue timed out" => ("queue_timed_out", "Codex did not confirm the message in time."),
+        _ => ("queue_failed", "Could not queue the message to Codex."),
     }
 }
 
@@ -942,5 +955,29 @@ mod tests {
             "pending_approval_count": 0, "epoch": "e1", "last_seq": 7, "updated_at": "now", "remote_shared": true,
             "cli_sessions": [{ "provider": "codex", "settings": { "provider": "codex" }, "seen_item_id": "i1" }],
         }]));
+    }
+
+    #[tokio::test]
+    async fn queue_replies_never_carry_codex_error_text() {
+        let failed = |code: &str, message: &str| json!({ "ok": false, "code": code, "error": message });
+        let generic = failed("queue_failed", "Could not queue the message to Codex.");
+        let cases = [
+            (Ok("queued"), StatusCode::OK, json!({ "ok": true, "message": "queued" })),
+            (Err("not_found"), StatusCode::NOT_FOUND, json!({ "error": "session not found" })),
+            (Err("unsupported"), StatusCode::BAD_REQUEST, json!({ "error": "unsupported" })),
+            (Err("codex CLI is not installed on this Mac"), StatusCode::CONFLICT,
+                failed("codex_not_installed", "The Codex CLI is not installed on this Mac.")),
+            (Err("codex queue timed out"), StatusCode::CONFLICT,
+                failed("queue_timed_out", "Codex did not confirm the message in time.")),
+            // Whole-body equality below shows that nothing of the reason gets through.
+            (Err("Error: cannot read /Users/x/.codex token=abc"), StatusCode::CONFLICT, generic.clone()),
+            (Err("codex queue spawn failed: /Users/x/bin/codex"), StatusCode::CONFLICT, generic),
+        ];
+        for (result, status, body) in cases {
+            let res = queue_response(result.map(str::to_owned).map_err(str::to_owned));
+            assert_eq!(res.status(), status, "{result:?}");
+            let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body, "{result:?}");
+        }
     }
 }
