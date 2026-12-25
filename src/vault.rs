@@ -384,7 +384,15 @@ fn month_shard_path(vault_dir: &Path, month: &str) -> PathBuf {
 }
 
 pub fn load_manifest_at(vault_dir: &Path) -> VaultManifest {
-    Arc::unwrap_or_clone(load_manifest_shared(vault_dir))
+    Arc::unwrap_or_clone(manifest_or_paused(vault_dir))
+}
+
+/// The scheduler and status endpoint cannot return I/O errors. Never persist this fallback.
+fn manifest_or_paused(vault_dir: &Path) -> Arc<VaultManifest> {
+    load_manifest_shared(vault_dir).unwrap_or_else(|e| {
+        tracing::warn!("vault manifest unavailable; skipping auto-sync: {e}");
+        Arc::new(VaultManifest { auto_sync: false, ..VaultManifest::default() })
+    })
 }
 
 /// Modification time and length, used to tell whether a cached manifest is still current.
@@ -415,7 +423,7 @@ fn read_manifest_file(path: &Path) -> io::Result<Option<VaultManifest>> {
     }
 }
 
-fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
+fn load_manifest_shared(vault_dir: &Path) -> io::Result<Arc<VaultManifest>> {
     let path = manifest_path(vault_dir);
     // Stamp is taken before reading, so a concurrent rewrite can only cause a later re-read.
     let stamp = manifest_stamp(&path);
@@ -425,59 +433,60 @@ fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
             && cached.stamp == stamp
             && cached.path == path
         {
-            return Arc::clone(&cached.manifest);
+            return Ok(Arc::clone(&cached.manifest));
         }
     }
     match read_manifest_file(&path) {
         Ok(Some(manifest)) => {
             let manifest = Arc::new(manifest);
             cache_manifest(path, stamp, &manifest);
-            manifest
+            Ok(manifest)
         }
         Ok(None) => {
             // A recovery in progress has moved the damaged file away and is about to save its replacement,
             // settings included. Wait for it rather than starting over with the defaults.
             let _guard = MANIFEST_RECOVERY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(Some(manifest)) = read_manifest_file(&path) { return Arc::new(manifest); }
+            if let Some(manifest) = read_manifest_file(&path)? { return Ok(Arc::new(manifest)); }
             // Still none, but shards on disk means an earlier recovery could not save one. The next sync
             // writes it; saving here could overwrite a sync that is still in progress.
-            Arc::new(rebuild_manifest_from_shards(vault_dir))
+            Ok(Arc::new(rebuild_manifest_from_shards(vault_dir)))
         }
-        Err(_) => recover_corrupt_manifest(vault_dir, path),
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
+            recover_corrupt_manifest(vault_dir, path)
+        }
+        Err(e) => Err(e),
     }
 }
 
 /// Quarantines a damaged `manifest.json` and rebuilds the session index from the month shards.
-fn recover_corrupt_manifest(vault_dir: &Path, path: PathBuf) -> Arc<VaultManifest> {
+fn recover_corrupt_manifest(vault_dir: &Path, path: PathBuf) -> io::Result<Arc<VaultManifest>> {
     let _guard = MANIFEST_RECOVERY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Another thread may have finished recovery (or a sync may have saved) while we waited.
     let stamp = manifest_stamp(&path);
-    if let Ok(Some(manifest)) = read_manifest_file(&path) {
-        let manifest = Arc::new(manifest);
-        cache_manifest(path, stamp, &manifest);
-        return manifest;
+    match read_manifest_file(&path) {
+        Ok(Some(manifest)) => {
+            let manifest = Arc::new(manifest);
+            cache_manifest(path, stamp, &manifest);
+            return Ok(manifest);
+        }
+        Ok(None) => return Ok(Arc::new(rebuild_manifest_from_shards(vault_dir))),
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {}
+        Err(e) => return Err(e),
     }
     // Settings precede the bulky maps, so an opt-out usually survives truncation; keep honoring it.
-    let auto_sync_off = fs::read(&path).is_ok_and(|raw| {
-        let head = String::from_utf8_lossy(&raw[..raw.len().min(512)]).replace(char::is_whitespace, "");
-        head.contains("\"auto_sync\":false")
-    });
-    let quarantined = quarantine_corrupt_file(&path);
+    let mut head = Vec::new();
+    File::open(&path)?.take(512).read_to_end(&mut head)?;
+    let auto_sync_off = String::from_utf8_lossy(&head).replace(char::is_whitespace, "").contains("\"auto_sync\":false");
+    let kept = quarantine_corrupt_file(&path)?;
     let mut manifest = rebuild_manifest_from_shards(vault_dir);
     manifest.auto_sync = !auto_sync_off;
-    match quarantined {
-        Ok(kept) => {
-            tracing::warn!(sessions = manifest.sessions.len(), "vault manifest was corrupt; quarantined it and rebuilt the index from month shards");
-            if let Err(e) = save_manifest_at(vault_dir, &manifest) {
-                tracing::warn!("rebuilt vault manifest could not be saved: {e}");
-                // Without any manifest the next load would forget an opt-out from archiving, so recover again then.
-                let _ = fs::rename(kept, &path);
-            }
-        }
-        // Never write over bytes we failed to preserve.
-        Err(e) => tracing::warn!("corrupt vault manifest could not be quarantined: {e}"),
+    tracing::warn!(sessions = manifest.sessions.len(), "vault manifest was corrupt; quarantined it and rebuilt the index from month shards");
+    if let Err(e) = save_manifest_at(vault_dir, &manifest) {
+        // Without any manifest the next load would forget an opt-out from archiving, so recover again then.
+        let _ = fs::rename(kept, &path);
+        return Err(e);
     }
-    Arc::new(manifest)
+    Ok(Arc::new(manifest))
 }
 
 fn rebuild_manifest_from_shards(vault_dir: &Path) -> VaultManifest {
@@ -588,27 +597,17 @@ fn salvage_month_shard(vault_dir: &Path, month: &str) -> (Vec<VaultSessionRecord
     (records, read.err().or(bad_line))
 }
 
-fn read_month_shard(vault_dir: &Path, month: &str) -> io::Result<Vec<VaultSessionRecord>> {
-    match salvage_month_shard(vault_dir, month) {
-        (records, None) => Ok(records),
-        (_, Some(e)) => Err(e),
-    }
-}
-
 /// Reads a shard that is about to be rewritten. A damaged shard is moved aside first, and whatever
 /// still decodes is carried over; the returned path is where the damaged original now lives.
 fn read_month_shard_for_merge(
     vault_dir: &Path,
     month: &str,
 ) -> io::Result<(Vec<VaultSessionRecord>, Option<PathBuf>)> {
-    let err = match read_month_shard(vault_dir, month) {
-        Ok(records) => return Ok((records, None)),
-        Err(e) => e,
-    };
+    let (salvaged, damage) = salvage_month_shard(vault_dir, month);
+    let Some(err) = damage else { return Ok((salvaged, None)); };
     if !matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
         return Err(err);
     }
-    let (salvaged, _) = salvage_month_shard(vault_dir, month);
     let quarantined = quarantine_corrupt_file(&month_shard_path(vault_dir, month))?;
     tracing::warn!(month, salvaged = salvaged.len(), "vault month shard was corrupt; quarantined it: {err}");
     Ok((salvaged, Some(quarantined)))
@@ -1832,7 +1831,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     let started = Instant::now();
     ensure_private_dir(vault_dir)?;
 
-    let mut manifest = load_manifest_at(vault_dir);
+    let mut manifest = Arc::unwrap_or_clone(load_manifest_shared(vault_dir)?);
     let redact_secrets = manifest.redact_secrets;
 
     let mut discovered = discover_local_transcripts(home);
@@ -2002,12 +2001,12 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                 shard_map.insert(key, ex.record);
                 shard_changed = true;
             } else if let Some(existing) = shard_map.get(&key) {
-                // A rebuilt manifest does not know where its sessions came from; relink the source.
+                // A transcript can move to archived_sessions without changing its turns.
                 let meta = manifest
                     .sessions
                     .entry(key)
                     .or_insert_with(|| meta_from_record(existing));
-                if meta.source_paths.is_empty() {
+                if !meta.source_paths.contains(&ex.source_path) {
                     meta.source_paths.push(ex.source_path);
                     meta.raw_bytes = meta.raw_bytes.max(ex.raw_bytes);
                 }
@@ -2081,7 +2080,7 @@ pub fn get_vault_status() -> VaultStatusResponse {
 }
 
 pub fn get_vault_status_at(vault_dir: &Path) -> VaultStatusResponse {
-    let manifest = load_manifest_shared(vault_dir);
+    let manifest = manifest_or_paused(vault_dir);
     build_status_response(vault_dir, &manifest)
 }
 
@@ -2102,7 +2101,7 @@ pub fn update_vault_settings_at(
 ) -> io::Result<VaultStatusResponse> {
     let _guard = vault_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     ensure_private_dir(vault_dir)?;
-    let mut manifest = load_manifest_at(vault_dir);
+    let mut manifest = Arc::unwrap_or_clone(load_manifest_shared(vault_dir)?);
     if let Some(v) = auto_sync {
         manifest.auto_sync = v;
     }
@@ -2241,7 +2240,7 @@ pub fn get_vault_session_at(
     vault_dir: &Path,
     session_key: &str,
 ) -> io::Result<Option<VaultSessionRecord>> {
-    let manifest = load_manifest_shared(vault_dir);
+    let manifest = load_manifest_shared(vault_dir)?;
     let Some(meta) = manifest.sessions.get(session_key) else {
         return Ok(None);
     };
@@ -2366,7 +2365,7 @@ pub fn search_vault_at(
     limit: usize,
 ) -> io::Result<VaultSearchResponse> {
     let started = Instant::now();
-    let manifest = load_manifest_shared(vault_dir);
+    let manifest = load_manifest_shared(vault_dir)?;
     let trimmed = crate::sessions::compose_hangul(query.trim());
     let limit = limit.clamp(1, 100);
     if trimmed.is_empty() {
@@ -2490,7 +2489,7 @@ pub fn export_vault_to_dir(
     format: VaultExportFormat,
 ) -> io::Result<VaultExportResult> {
     let started = Instant::now();
-    let manifest = load_manifest_shared(vault_dir);
+    let manifest = load_manifest_shared(vault_dir)?;
     fs::create_dir_all(out_dir)?;
 
     let out_path = out_dir.join(format.filename());
@@ -2628,6 +2627,74 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn manifest_io_errors_pause_sync_without_quarantining_or_overwriting() {
+        let dir = temp_test_dir("manifest-io");
+        let path = manifest_path(&dir);
+        fs::create_dir(&path).unwrap(); // A repeatable OS read error even as root.
+        let kind = fs::read_to_string(&path).unwrap_err().kind();
+        assert_eq!(load_manifest_shared(&dir).unwrap_err().kind(), kind);
+        assert_eq!(recover_corrupt_manifest(&dir, path.clone()).unwrap_err().kind(), kind);
+        assert!(!load_manifest_at(&dir).auto_sync);
+        assert!(!get_vault_status_at(&dir).auto_sync);
+        assert_eq!(sync_vault_in(&dir, &dir, false).unwrap_err().kind(), kind);
+        assert_eq!(update_vault_settings_at(&dir, Some(true), None, None).unwrap_err().kind(), kind);
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, r#"{"schema_version":1,"auto_sync":false,"sessions":"#).unwrap();
+        assert!(!load_manifest_shared(&dir).unwrap().auto_sync);
+        assert!(!read_manifest_file(&path).unwrap().unwrap().auto_sync);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moved_codex_transcript_relinks_without_rewriting_the_shard() {
+        let home = temp_test_dir("moved");
+        let dir = home.join("vault");
+        let original = home.join(".codex/sessions/rollout-moved.jsonl");
+        let archived = home.join(".codex/archived_sessions/rollout-moved.jsonl");
+        for file in [&original, &archived] { fs::create_dir_all(file.parent().unwrap()).unwrap(); }
+        let transcript = concat!(
+            r#"{"timestamp":"2026-10-05T08:00:00Z","type":"session_meta","payload":{"id":"moved"}}"#, "\n",
+            r#"{"timestamp":"2026-10-05T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello"}}"#, "\n"
+        );
+        fs::write(&original, transcript).unwrap();
+        assert_eq!(sync_vault_in(&home, &dir, false).unwrap().new_sessions, 1);
+        fs::rename(&original, &archived).unwrap();
+        fs::write(&archived, format!("{transcript}\n")).unwrap();
+        let sync = sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!((sync.months_written, sync.status.preserved_after_deletion), (0, 0));
+        let manifest = load_manifest_at(&dir);
+        let meta = &manifest.sessions["codex:moved"];
+        assert_eq!(meta.source_paths, [original.to_str().unwrap(), archived.to_str().unwrap()]);
+        assert_eq!(meta.raw_bytes, fs::metadata(&archived).unwrap().len());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shard_salvage_keeps_complete_records_before_a_broken_block() {
+        let dir = temp_test_dir("salvage");
+        let month = "2026-11";
+        fs::create_dir_all(months_dir(&dir)).unwrap();
+        let record = serde_json::json!({
+            "v":1, "session_key":"codex:kept", "provider":"codex", "month":month,
+            "started_at":Utc::now(), "ended_at":Utc::now(), "user_turns":0,
+            "assistant_turns":0, "tool_calls":0, "turns":[]
+        });
+        let raw = format!("{record}\n{record}"); // The second record lacks a line terminator.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 4, 0]; // with checksum
+        frame.extend_from_slice(&((raw.len() as u32) << 3).to_le_bytes()[..3]);
+        frame.extend_from_slice(raw.as_bytes());
+        frame.extend_from_slice(&[9, 0, 0]); // truncated final block
+        fs::write(month_shard_path(&dir, month), &frame).unwrap();
+        let (records, kept) = read_month_shard_for_merge(&dir, month).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].session_key, "codex:kept");
+        assert_eq!(fs::read(kept.unwrap()).unwrap(), frame);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

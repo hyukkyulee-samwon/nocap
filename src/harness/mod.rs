@@ -200,6 +200,18 @@ mod host {
     mod notifier {
         pub fn enqueue_notification(_: &str, _: &str, _: &str) {}
     }
+    #[allow(dead_code)]
+    mod chat_api {
+        pub mod desktop_harness {
+            pub fn attachment_display_name(_: &str) -> Option<String> { None }
+        }
+    }
+
+    pub(super) fn attachment_display_name(id: &str) -> Option<String> {
+        #[allow(unused_imports)]
+        use crate::*;
+        chat_api::desktop_harness::attachment_display_name(id)
+    }
 
     fn rollout_stem(dir: &std::path::Path, id: &str, depth: usize) -> Option<String> {
         std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
@@ -747,7 +759,7 @@ fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Attachment>
         let size = meta.len();
         if size > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
         let id = path.file_name().and_then(|n| n.to_str()).ok_or("attachment_not_allowed")?.to_owned();
-        let name = strip_uuid_prefix(&id);
+        let name = host::attachment_display_name(&id).unwrap_or_else(|| strip_uuid_prefix(&id));
         Ok(Attachment {
             id,
             path: path.into_os_string().into_string().map_err(|_| "attachment_not_allowed")?,
@@ -1499,6 +1511,7 @@ pub type ClaudeApiKeyResolver = Arc<
 >;
 pub type ClaudeApiSpendHook = Arc<dyn Fn(String, String, u64, u64, f64) + Send + Sync>;
 pub type ClaudeApiRevokeHook = Arc<dyn Fn(String) + Send + Sync>;
+type ProtectedWorktreesProvider = Arc<dyn Fn() -> HashSet<PathBuf> + Send + Sync>;
 
 struct Inner {
     mobile_alerts: Arc<mobile_alerts::MobileAlertBus>,
@@ -1509,6 +1522,7 @@ struct Inner {
     claude: ClaudeManager,
     antigravity: AntigravityManager,
     threads: RwLock<HashMap<String, ThreadRuntime>>,
+    protected_worktrees: RwLock<Option<ProtectedWorktreesProvider>>,
     publication: Mutex<()>,
     approvals: ApprovalRegistry,
     global_commands: Mutex<Commands>,
@@ -1576,6 +1590,7 @@ impl HarnessManager {
             claude: ClaudeManager::new(claude_bin.into()),
             antigravity: AntigravityManager::new(agy_bin.into()),
             threads: RwLock::default(),
+            protected_worktrees: RwLock::default(),
             publication: Mutex::default(),
             approvals: ApprovalRegistry::default(),
             global_commands: Mutex::default(),
@@ -1744,17 +1759,36 @@ impl HarnessManager {
         }).count()
     }
 
+    /// Called on a blocking worker, without holding the harness locks.
+    #[allow(dead_code)]
+    pub fn set_protected_worktrees_provider(&self, provider: ProtectedWorktreesProvider) {
+        *self.inner.protected_worktrees.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    fn protected_worktrees(&self) -> HashSet<PathBuf> {
+        let provider = self.inner.protected_worktrees.read().unwrap_or_else(|e| e.into_inner()).clone();
+        provider.map_or_else(HashSet::new, |paths| paths())
+    }
+
     fn active_worktree_map(&self) -> HashMap<PathBuf, String> {
-        self.threads().values()
+        let mut active: HashMap<_, _> = self.threads().values()
             .filter(|r| !r.closing)
             .filter_map(|r| r.state.snapshot.thread.cwd.as_deref().map(|c| (PathBuf::from(c), r.state.snapshot.thread.thread_id.clone())))
-            .collect()
+            .collect();
+        // An empty id reserves the path without inventing a chat thread for a bot.
+        for path in self.protected_worktrees() { active.entry(path).or_default(); }
+        active
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_unprotected_worktree(&self, path: &str) -> Result<()> {
+        worktree::remove_unprotected_worktree(path, &self.protected_worktrees())
     }
 
     #[allow(dead_code)]
     pub async fn list_managed_worktrees(&self, repo_root: &Path) -> Result<Vec<worktree::ManagedWorktreeInfo>> {
-        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
-        tokio::task::spawn_blocking(move || worktree::list_managed_worktrees(&root, &active))
+        let (root, manager) = (repo_root.to_path_buf(), self.clone());
+        tokio::task::spawn_blocking(move || worktree::list_managed_worktrees(&root, &manager.active_worktree_map()))
             .await
             .map_err(|_| "worktree_task_failed")?
     }
@@ -1769,8 +1803,8 @@ impl HarnessManager {
 
     #[allow(dead_code)]
     pub async fn prune_orphan_worktrees(&self, repo_root: &Path) -> Result<Vec<String>> {
-        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
-        tokio::task::spawn_blocking(move || worktree::prune_orphan_worktrees(&root, &active))
+        let (root, manager) = (repo_root.to_path_buf(), self.clone());
+        tokio::task::spawn_blocking(move || worktree::prune_orphan_worktrees(&root, &manager.active_worktree_map()))
             .await
             .map_err(|_| "worktree_task_failed")?
     }
@@ -2615,23 +2649,23 @@ impl HarnessManager {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r) && r.state.snapshot.epoch == epoch).ok_or("thread_not_found")?;
             r.closing = true;
-            if let Some(pipe) = lock(&self.inner.children).get(&r.generation) {
+            let pipe = lock(&self.inner.children).get(&r.generation).cloned();
+            if let Some(pipe) = &pipe {
                 lock(&pipe.codex_aliases).remove(id);
             }
             if let Some(cancel) = r.native_cancel.take() { cancel.send_replace(true); }
             r.native_history = Default::default();
-            if r.state.snapshot.thread.provider == Provider::Codex {
-                None
-            } else {
-                lock(&self.inner.children).get(&r.generation).cloned()
-            }
+            pipe
         };
         lock(&self.inner.approvals.pending).retain(|_, a| {
             if a.thread == id { a.cancelled.store(true, Ordering::Release); }
             a.thread != id
         });
         self.revoke_claude_api_session(id);
-        if let Some(pipe) = pipe {
+        if current.provider == Provider::Codex {
+            self.threads_mut().remove(id);
+            if let Some(pipe) = pipe { codex::stop_if_retired(self, &pipe); }
+        } else if let Some(pipe) = pipe {
             let (m, tid) = (self.clone(), id.to_owned());
             let _ = tokio::spawn(async move { pipe.close().await; m.threads_mut().remove(&tid); }).await;
         } else {
@@ -3099,6 +3133,9 @@ impl HarnessManager {
     }
 
     async fn codex_pipe(&self, id: &str, cwd: Option<&str>, settings: &CodexSettings) -> Result<Arc<Pipe>> {
+        if self.summary(id)?.active_turn_id.is_some() && let Ok(pipe) = self.pipe(id) {
+            return Ok(pipe);
+        }
         let pipe = self.inner.codex.connection(self).await?;
         if !self.belongs(id, &pipe) {
             let previous = self.generation(id)?;
@@ -3143,6 +3180,7 @@ impl HarnessManager {
         self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
         let pipe = self.codex_pipe(id, cwd, settings).await?;
+        if command == "side" && pipe.retired.load(Ordering::Acquire) { return Err("turn_in_progress".into()); }
         match command {
             "compact" => {
                 codex::call(&pipe, "thread/compact/start", json!({"threadId":id})).await?;
