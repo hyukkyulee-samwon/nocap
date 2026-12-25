@@ -40,6 +40,15 @@ struct ClaudeProbeState {
     last_attempt: Option<Instant>,
     probed_at_unix: Option<u64>,
     probed_version: Option<String>,
+    /// The last `--version` answer and the file that gave it, if [`names_version`] holds for them.
+    installed: Option<(BinaryFingerprint, String)>,
+}
+
+/// Whether `path` contains the version number `version` starts with, as `…/versions/2.1.358` does. Updating such an
+/// install changes the path. Any other file may be a shim that stays the same while the CLI behind it is updated.
+fn names_version(path: &Path, version: &str) -> bool {
+    version.split_whitespace().next()
+        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()) && path.iter().any(|part| part == n))
 }
 
 fn unix_now() -> u64 {
@@ -108,15 +117,7 @@ impl ClaudeManager {
     }
     pub(super) async fn probe(&self, home: Option<PathBuf>, force: bool) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
-        let out = timeout(
-            Duration::from_secs(5),
-            cli_command(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output(),
-        ).await;
-        let version = match out {
-            Ok(Ok(v)) if v.status.success() => Ok(String::from_utf8_lossy(&v.stdout).trim().to_owned()),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("cli_missing"),
-            _ => Err("version_probe_failed"),
-        };
+        let version = self.cli_version(force).await;
         if let Ok(v) = &version && self.wants_probe(Some(v), force) {
             self.probe_initialize(Some(v), force).await;
         }
@@ -131,6 +132,28 @@ impl ClaudeManager {
         cap.permission_modes = PERMISSION_MODES.map(String::from).to_vec();
         if manual_supported(cap.cli_version.as_deref()) { cap.permission_modes.insert(1, "manual".into()); }
         cap
+    }
+    /// The installed CLI's version. An unforced call reuses the last answer while the same file is installed.
+    async fn cli_version(&self, force: bool) -> std::result::Result<String, &'static str> {
+        // Read before the spawn: if an update lands meanwhile, the stored file no longer matches and is asked again.
+        let binary = binary_fingerprint(&self.bin);
+        let known = lock(&self.probe_state).installed.as_ref()
+            .filter(|(file, _)| !force && Some(file) == binary.as_ref())
+            .map(|(_, v)| v.clone());
+        if let Some(v) = known { return Ok(v); }
+        let out = timeout(
+            Duration::from_secs(5),
+            cli_command(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output(),
+        ).await;
+        let version = match out {
+            Ok(Ok(v)) if v.status.success() => Ok(String::from_utf8_lossy(&v.stdout).trim().to_owned()),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("cli_missing"),
+            _ => Err("version_probe_failed"),
+        };
+        lock(&self.probe_state).installed = version.as_ref().ok().zip(binary)
+            .filter(|(v, file)| names_version(&file.path, v))
+            .map(|(v, file)| (file, v.clone()));
+        version
     }
     /// Whether the advertised catalog is missing, stale, or from another CLI version — without
     /// re-spawning more than once per [`PROBE_RETRY_BACKOFF`] for the same version.
@@ -466,6 +489,10 @@ struct Stream {
     main: Blocks,
     sub: HashMap<String, Blocks>,
     parent_turns: HashMap<String, String>,
+    /// The model `init` last named: the configured one, repeated every turn.
+    announced: Option<String>,
+    /// The model of the latest top-level answer in this turn.
+    answering: Option<String>,
 }
 type TurnResultContext = (Option<String>, Option<(Option<String>, bool)>);
 
@@ -529,9 +556,9 @@ impl Stream {
                 }
             }
             "system" if v["subtype"] == "init" => {
-                if m.bind(id, p, string(v, "session_id")) {
-                    let model = string(v, "model");
-                    m.modify_summary(id, |s| if model.is_some() { s.model = model; });
+                if m.bind(id, p, string(v, "session_id")) && let Some(model) = string(v, "model") && self.announced.as_ref() != Some(&model) {
+                    record_model(m, p, id, &model, |known| known == model);
+                    self.announced = Some(model);
                 }
                 if let Some(mut cmds) = v["slash_commands"].as_array()
                     .and_then(|a| a.iter().map(|c| c.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>())
@@ -561,8 +588,14 @@ impl Stream {
             "system" if v["subtype"] == "compact_boundary" => {
                 publish_completed(m, id, turn, v, ChatItemKind::Artifact, Some("compact_boundary"), "Conversation compacted".into());
             }
-            "stream_event" => self.partial(m, id, turn, parent, v),
-            "assistant" => self.assistant(m, id, turn, parent, v),
+            "stream_event" => {
+                if parent.is_none() && v["event"]["type"] == "message_start" { self.answered_by(m, p, id, &v["event"]["message"], true); }
+                self.partial(m, id, turn, parent, v);
+            }
+            "assistant" => {
+                if parent.is_none() && v["agent_id"].is_null() { self.answered_by(m, p, id, &v["message"], false); }
+                self.assistant(m, id, turn, parent, v);
+            }
             "user" => {
                 for b in array(&v["message"]["content"]).filter(|b| b["type"] == "tool_result") {
                     let Some(tool) = b["tool_use_id"].as_str() else { continue };
@@ -586,11 +619,12 @@ impl Stream {
                 })
             }),
             "result" => {
+                let answered = self.answering.take();
                 if let Some(turn) = turn {
                     let (model, stopping) = res_meta.unwrap_or((None, false));
                     let mut u = usage(&v["usage"]);
                     u.total_cost_usd = v["total_cost_usd"].as_f64();
-                    m.record_claude_api_turn_spend(id, model.as_deref().unwrap_or("claude"), u.input_tokens, u.output_tokens, u.total_cost_usd);
+                    m.record_claude_api_turn_spend(id, answered.or(model).as_deref().unwrap_or("claude"), u.input_tokens, u.output_tokens, u.total_cost_usd);
                     m.publish_event(id, Some(turn), Payload::TokenUsageUpdated { usage: u });
                     let is_err = v["is_error"] == true || v["subtype"].as_str().is_some_and(|s| s.starts_with("error"));
                     let (status, error) = if stopping || v["stop_reason"] == "interrupted" { ("interrupted", None) }
@@ -601,6 +635,17 @@ impl Stream {
             }
             _ => {}
         }
+    }
+    fn answered_by(&mut self, m: &HarnessManager, p: &Pipe, id: &str, message: &Value, starts: bool) {
+        // `<synthetic>` marks text the CLI wrote itself, such as an API error.
+        let Some(model) = message["model"].as_str().filter(|n| valid_cli_value(n) && *n != "<synthetic>") else { return };
+        // `assistant` repeats its `message_start`, and can arrive after the user has picked another model.
+        if !starts && self.answering.as_deref() == Some(model) { return; }
+        self.answering = Some(model.to_owned());
+        // Answers leave out the context tag: `claude-opus-5-6[1m]` answers as `claude-opus-5-6`.
+        let same = |known: &str| known.split_once('[').map_or(known, |(base, _)| base) == model;
+        let name = self.announced.as_deref().filter(|&a| same(a)).unwrap_or(model);
+        record_model(m, p, id, name, same);
     }
     #[optimize(speed)]
     fn partial(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
@@ -664,6 +709,16 @@ impl Stream {
         }
         if !single { self.blocks(parent).uncommitted.clear(); }
     }
+}
+/// Does nothing if the thread already has the model or has moved on to another process.
+fn record_model(m: &HarnessManager, p: &Pipe, id: &str, model: &str, same: impl Fn(&str) -> bool) {
+    m.publish(id, None, |r| {
+        let thread = &r.state.snapshot.thread;
+        if r.generation != p.generation || thread.model.as_deref().is_some_and(same) { return None; }
+        let mut thread = thread.clone();
+        (thread.model, thread.updated_at) = (Some(model.to_owned()), now());
+        Some(Payload::ThreadUpdated { thread })
+    });
 }
 fn publish_completed(m: &HarnessManager, id: &str, turn: Option<&str>, v: &Value, kind: ChatItemKind, title: Option<&str>, text: String) {
     let mut i = item(string(v, "uuid").unwrap_or_else(uid), turn, kind, v.clone());
@@ -818,7 +873,7 @@ mod tests {
     use std::fs;
 
     fn script(version: &str, body: &str) -> String {
-        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '{version}'; exit 0; fi\n{body}")
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo asked >> \"$0.versions\"; echo '{version}'; exit 0; fi\n{body}")
     }
     struct Cli(PathBuf);
     impl Cli {
@@ -1277,6 +1332,143 @@ done
         m.shutdown().await;
     }
 
+    const HAIKU: &str = "claude-haiku-5-5";
+    const SONNET: &str = "claude-sonnet-5-6";
+    fn init(model: &str) -> String { emit(json!({"type":"system","subtype":"init","session_id":"native-1","model":model})) }
+    fn starts(parent: Option<&str>, id: &str, model: &str) -> String {
+        emit(json!({"type":"stream_event","parent_tool_use_id":parent,"event":{"type":"message_start","message":{"id":id,"model":model}}}))
+    }
+    fn says(parent: Option<&str>, id: &str, model: &str) -> String {
+        emit(json!({"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"model":model,"content":[{"type":"text","text":"ok"}]}}))
+    }
+    fn ends() -> String { emit(json!({"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.02})) }
+    /// Every model the thread has shown, in order, without repeats.
+    fn models_shown(m: &HarnessManager, id: &str) -> Vec<String> {
+        let ReplayResult::Events(events) = m.replay_since(id, None, 0) else { panic!("expected replay") };
+        let mut shown: Vec<String> = events.into_iter().filter_map(|e| match e.payload {
+            Payload::ThreadUpdated { thread } => thread.model,
+            Payload::TurnStarted { model, .. } => model,
+            _ => None,
+        }).collect();
+        shown.dedup();
+        shown
+    }
+
+    #[tokio::test]
+    async fn plan_mode_shows_the_model_that_answers() {
+        let turn = |id: &str| ["read -r _\n".into(), init(HAIKU), starts(None, id, SONNET), says(None, id, SONNET), ends()].concat();
+        let cli = Cli::new("fixture", &[initialized(json!({})), turn("m1"), turn("m2"), turn("m3"), "cat >/dev/null\n".into()].concat());
+        let m = cli.manager();
+        let picked = ClaudeSettings { model: Some("haiku".into()), permission_mode: Some("plan".into()), ..Default::default() };
+        let id = cli.create_with(&m, picked.clone(), Some("1"), "create").await.unwrap().thread_id;
+        let first = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await.thread.last_completed_seq.unwrap();
+        for prompt in ["2", "3"] {
+            m.send_turn(&id, prompt, None, prompt).await.unwrap();
+            until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        }
+        assert_eq!(models_shown(&m, &id), ["haiku", HAIKU, SONNET]);
+        let ReplayResult::Events(later) = m.replay_since(&id, None, first) else { panic!("expected replay") };
+        assert!(!later.iter().any(|e| matches!(e.payload, Payload::ThreadUpdated { .. })), "later turns change nothing");
+        assert_eq!(m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Claude(picked));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_top_level_answers_name_the_model() {
+        const OPUS: &str = "claude-opus-5-6";
+        const TAGGED: &str = "claude-opus-5-6[1m]";
+        let helper = emit(json!({"type":"assistant","parent_tool_use_id":null,"agent_id":"a1","message":{"id":"h1","model":OPUS,"content":[{"type":"text","text":"ok"}]}}));
+        for (case, pick, frames, expected) in [
+            ("subagents and text of the CLI's own", "haiku", vec![
+                init(HAIKU), starts(None, "m1", SONNET), says(None, "m1", SONNET), starts(Some("t1"), "s1", OPUS), says(Some("t1"), "s1", OPUS),
+                helper, says(None, "m2", "<synthetic>"), says(None, "m3", ""),
+            ], vec!["haiku", HAIKU, SONNET]),
+            ("not streamed", "haiku", vec![init(HAIKU), says(None, "m1", SONNET)], vec!["haiku", HAIKU, SONNET]),
+            ("two models in one turn", "haiku", vec![
+                init(HAIKU), starts(None, "m1", SONNET), says(None, "m1", SONNET), starts(None, "m2", HAIKU), says(None, "m2", HAIKU),
+            ], vec!["haiku", HAIKU, SONNET, HAIKU]),
+            ("context tag", TAGGED, vec![
+                init(TAGGED), starts(None, "m1", OPUS), starts(None, "m2", HAIKU), starts(None, "m3", OPUS),
+            ], vec![TAGGED, HAIKU, TAGGED]),
+        ] {
+            let cli = Cli::new("fixture", &[initialized(json!({})), "read -r _\n".into(), frames.concat(), ends(), "cat >/dev/null\n".into()].concat());
+            let m = cli.manager();
+            let picked = ClaudeSettings { model: Some(pick.into()), ..Default::default() };
+            let id = cli.create_with(&m, picked.clone(), Some("hi"), "create").await.unwrap().thread_id;
+            let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+            assert_eq!(models_shown(&m, &id), expected, "{case}");
+            assert_eq!(done.thread.settings, ProviderSettings::Claude(picked), "{case}");
+            m.shutdown().await;
+        }
+    }
+
+    /// Reports the model and cost of every turn `m` bills to API credit.
+    fn spending(m: &HarnessManager) -> mpsc::UnboundedReceiver<(String, f64)> {
+        let (tx, spent) = mpsc::unbounded_channel();
+        m.set_claude_api_hooks(
+            Arc::new(|_, account_id| Box::pin(async move {
+                Ok(ClaudeApiLaunchEnv { account_id, api_key_or_token: "fixture".into(), base_url: None, tracked_by_proxy: false })
+            })),
+            Arc::new(move |_, model, _, _, cost| { let _ = tx.send((model, cost)); }),
+            Arc::new(|_| {}),
+        );
+        spent
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_does_not_undo_a_switch() {
+        let body = [
+            initialized(json!({})), "read -r _\n".into(), init(HAIKU), starts(None, "m1", HAIKU), "read -r _\n".into(),
+            emit(json!({"type":"control_response","response":{"subtype":"success","request_id":"c2","response":{"model":SONNET}}})),
+            "while [ ! -f \"${0%/*}/go\" ]; do sleep 0.02; done\n".into(), says(None, "m1", HAIKU), ends(),
+            "read -r _\n".into(), says(None, "m2", HAIKU), ends(), "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let mut spent = spending(&m);
+        let pick = |model: &str| ClaudeSettings { model: Some(model.into()), api_credit_account_id: Some("account".into()), ..Default::default() };
+        let idle = |s: &ThreadSnapshot| s.thread.active_turn_id.is_none();
+        let id = cli.create_with(&m, pick("haiku"), Some("hi"), "create").await.unwrap().thread_id;
+        m.update_settings(&id, ProviderSettings::Claude(pick("sonnet"))).await.unwrap();
+        fs::write(cli.0.join("go"), "").unwrap();
+        let done = until(&m, &id, idle).await.thread;
+        assert_eq!((done.model.as_deref(), done.settings), (Some(SONNET), ProviderSettings::Claude(pick("sonnet"))));
+        assert_eq!(spent.try_recv().unwrap(), (HAIKU.to_owned(), 0.02), "the turn is billed to the model that ran it");
+        m.send_turn(&id, "again", None, "again").await.unwrap();
+        assert_eq!(until(&m, &id, idle).await.thread.model.as_deref(), Some(HAIKU), "an answer of the next turn is not late");
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn api_spend_names_the_model_that_answered() {
+        let turn = [init(HAIKU), starts(None, "m1", SONNET), says(None, "m1", SONNET), ends()].concat();
+        let cli = Cli::new("fixture", &[initialized(json!({})), "read -r _\n".into(), turn, "cat >/dev/null\n".into()].concat());
+        let m = cli.manager();
+        let mut spent = spending(&m);
+        let picked = ClaudeSettings {
+            model: Some("haiku".into()), permission_mode: Some("plan".into()), api_credit_account_id: Some("account".into()), ..Default::default()
+        };
+        let id = cli.create_with(&m, picked.clone(), Some("hi"), "create").await.unwrap().thread_id;
+        assert_eq!(timeout(Duration::from_secs(5), spent.recv()).await.unwrap(), Some((SONNET.to_owned(), 0.02)));
+        assert_eq!(m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Claude(picked));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_replaced_process_no_longer_names_the_model() {
+        let cli = Cli::new("fixture", &[initialized(json!({})), "read -r _\n".into(), starts(None, "late", SONNET)].concat());
+        let m = cli.manager();
+        let picked = ClaudeSettings { model: Some("haiku".into()), ..Default::default() };
+        let id = cli.create_with(&m, picked.clone(), None, "create").await.unwrap().thread_id;
+        let old = m.pipe(&id).unwrap();
+        m.inner.claude.launch(&m, &id, cli.0.to_str(), None, &picked).await.unwrap();
+        old.send(json!({"fixture":"exit"})).await.unwrap();
+        gone(&old).await;
+        let left = m.get_snapshot(&id).unwrap().thread;
+        assert_eq!((left.model.as_deref(), left.settings), (Some("haiku"), ProviderSettings::Claude(picked)));
+        m.shutdown().await;
+    }
+
     #[tokio::test]
     async fn initialize_fills_commands_and_keeps_an_explicit_mode() {
         let cli = Cli::new("fixture 1.0", &(initialized(json!({"current_permission_mode":"auto","commands":[{"name":"help"},"fixture-command"]})) + "cat > /dev/null\n"));
@@ -1326,6 +1518,16 @@ done
 
     const FAILING_INIT: &str = "echo spawned >> \"$0.count\"\nexit 1\n";
     fn spawn_count(cli: &Cli) -> usize { fs::read_to_string(cli.0.join("claude.count")).map_or(0, |s| s.lines().count()) }
+    fn version_count(cli: &Cli) -> usize { fs::read_to_string(cli.0.join("claude.versions")).map_or(0, |s| s.lines().count()) }
+    /// `claude` as the native installer leaves it: a symlink to `versions/<number>`.
+    fn install(cli: &Cli, number: &str) {
+        let (file, link) = (cli.0.join("versions").join(number), cli.0.join("claude"));
+        fs::create_dir_all(cli.0.join("versions")).unwrap();
+        fs::write(&file, script(&format!("{number} (Claude Code)"), FAILING_INIT)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+    }
 
     #[tokio::test]
     async fn probe_proactively_discovers_models_without_launching_thread() {
@@ -1372,6 +1574,76 @@ done
         fs::write(cli.0.join("claude"), script("2.1.401 (Claude Code)", FAILING_INIT)).unwrap();
         claude.probe(None, false).await;
         assert_eq!(spawn_count(&cli), 4, "a new CLI version is probed immediately");
+        m.shutdown().await;
+    }
+
+    #[test]
+    fn only_a_versioned_path_names_its_version() {
+        let path = Path::new("/Users/me/.local/share/claude/versions/2.1.358");
+        assert!(names_version(path, "2.1.358 (Claude Code)"));
+        for other in ["2.1.35 (Claude Code)", "claude 2.1.358", ""] { assert!(!names_version(path, other), "{other:?}"); }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_cli_is_asked_for_its_version_once() {
+        let cli = Cli::new("fixture", "");
+        install(&cli, "2.1.400");
+        let m = cli.manager();
+        for (force, asked) in [(false, 1), (false, 1), (true, 2), (false, 2)] {
+            let cap = m.inner.claude.probe(None, force).await;
+            assert_eq!((cap.cli_version.as_deref(), version_count(&cli)), (Some("2.1.400 (Claude Code)"), asked), "force: {force}");
+        }
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_updated_or_missing_cli_is_asked_again() {
+        let cli = Cli::new("fixture", "");
+        install(&cli, "2.1.401");
+        install(&cli, "2.1.400");
+        let (file, m) = (cli.0.join("versions/2.1.400"), cli.manager());
+        let probe = async || {
+            let cap = m.inner.claude.probe(None, false).await;
+            (cap.cli_version.or(cap.unavailable_reason).unwrap(), version_count(&cli))
+        };
+        let said = |number: &str, asked: usize| (format!("{number} (Claude Code)"), asked);
+
+        let updating = |how: &str| script("2.1.400 (Claude Code)", FAILING_INIT).replace("echo asked", &format!("{how}; echo asked"));
+        fs::write(&file, updating("ln -sf versions/2.1.401 \"$0\"")).unwrap();
+        assert_eq!(probe().await, said("2.1.400", 1), "updated while it answers");
+        assert_eq!(probe().await, said("2.1.401", 2));
+        assert_eq!(probe().await, said("2.1.401", 2));
+
+        install(&cli, "2.1.400");
+        assert_eq!(probe().await, said("2.1.400", 3));
+        fs::write(&file, script("2.1.402 (Claude Code)", FAILING_INIT)).unwrap();
+        assert_eq!(probe().await, said("2.1.402", 4), "overwritten in place");
+        fs::remove_file(cli.0.join("claude")).unwrap();
+        assert_eq!(probe().await, ("cli_missing".into(), 4));
+        install(&cli, "2.1.400");
+        assert_eq!(probe().await, said("2.1.400", 5));
+
+        fs::rename(cli.0.join("claude"), cli.0.join("away")).unwrap();
+        assert_eq!(probe().await, ("cli_missing".into(), 5));
+        fs::rename(cli.0.join("away"), cli.0.join("claude")).unwrap();
+        assert_eq!(probe().await, said("2.1.400", 6), "a failure clears the stored answer");
+        fs::write(&file, updating("cp \"${0%/*}/versions/2.1.401\" \"$0\"")).unwrap();
+        assert_eq!(probe().await, said("2.1.400", 7), "overwritten while it answers");
+        assert_eq!(probe().await, said("2.1.401", 8));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrapper_is_asked_every_time() {
+        let cli = Cli::new("fixture", "");
+        fs::write(cli.0.join("claude"), "#!/bin/sh\nexec \"${0%/*}/real\" \"$@\"\n").unwrap();
+        let (real, m) = (cli.0.join("real"), cli.manager());
+        for version in ["2.1.400 (Claude Code)", "2.1.401 (Claude Code)"] {
+            fs::write(&real, script(version, FAILING_INIT)).unwrap();
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(m.inner.claude.probe(None, false).await.cli_version.as_deref(), Some(version));
+        }
+        assert_eq!(lines(&cli, "real.versions").len(), 2);
         m.shutdown().await;
     }
 
