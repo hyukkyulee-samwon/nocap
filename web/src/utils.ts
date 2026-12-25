@@ -210,15 +210,20 @@ export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 
   return k ? `${Math.floor(hrs / 24)}일 전` : `${Math.floor(hrs / 24)}d ago`;
 }
 
+const ALIAS_WORDS = ['work', 'personal', 'studio', 'dev', 'main', 'team', 'lab', 'ops', 'home', 'desk', 'pixel', 'cloud', 'north', 'river', 'maple', 'orbit'];
+const ALIAS_RE = new RegExp(`^(?:Account #\\d\\d|(?:${ALIAS_WORDS.join('|')})\\d\\d@example\\.com)$`);
+const pad2 = (n: number) => String(n).padStart(2, '0');
 /** Deterministic placeholder that leaks zero characters of the real email/label. */
 export function maskIdentity(text: string | null | undefined, privacy: boolean): string {
   if (!text) return '';
-  if (!privacy) return text;
+  if (!privacy || ALIAS_RE.test(text)) return text; // masking twice keeps the same alias
   let hash = 0;
   for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  hash = Math.imul(hash ^ (hash >>> 16), 0x45d9f3b);
+  hash = (hash ^ (hash >>> 16)) >>> 0;
   return text.includes('@')
-    ? ['work', 'personal', 'studio', 'dev', 'main'][hash % 5] + '@example.com'
-    : `Account #${(hash % 5) + 1}`;
+    ? `${ALIAS_WORDS[hash % 16]}${pad2((hash >>> 4) % 100)}@example.com`
+    : `Account #${pad2((hash % 32) + 1)}`;
 }
 
 export function formatTokens(tokens: number | null | undefined): string {
