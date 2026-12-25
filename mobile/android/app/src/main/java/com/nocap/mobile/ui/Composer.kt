@@ -252,7 +252,7 @@ internal fun Composer(
         is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
-        is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
+        is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle && !settlingLastSend && attachmentsReady)
         ChatCommand.Send -> usable && !settlingLastSend && attachmentsReady && when {
             canSteer -> ComposerRules.canSubmit(text)
             idle -> ComposerRules.canSubmit(text, hasReadyAttachments = attachments.isNotEmpty())
@@ -265,8 +265,11 @@ internal fun Composer(
         val current = ComposerRules.dispatch(typed, provider)
         if (!canSubmitFor(typed, current)) return
         if (current != ChatCommand.Send) {
+            val planned = current is ChatCommand.Plan && current.prompt.isNotBlank()
+            val files = attachments
             if (onLocalCommand(current)) {
-                value = TextFieldValue()
+                // A prompt sent in plan mode is a message like any other: it comes back if it does not arrive.
+                if (planned) studio.draftSent(thread.threadId, typed, files) else value = TextFieldValue()
                 manualPalette = null
             }
             return

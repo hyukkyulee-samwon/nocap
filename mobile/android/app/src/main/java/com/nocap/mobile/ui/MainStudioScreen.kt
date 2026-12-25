@@ -593,7 +593,9 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     onSteerQueued = {}, onLocalCommand = { action ->
                                         when (action) {
                                             is ChatCommand.SideChat -> studio.openSideChat(thread, action.question)
-                                            is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings) { p, s -> sendTurn(p, s) }
+                                            is ChatCommand.Plan -> action.submitPlan(settings, ::editSettings) { p, s ->
+                                                sendTurn(p, s, draft.attachments.mapNotNull { it.toRef() })
+                                            }
                                             ChatCommand.Fork -> studio.forkThread(thread)
                                             ChatCommand.Diff -> {
                                                 showDiff = true

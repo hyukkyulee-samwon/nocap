@@ -149,6 +149,22 @@ class DraftStoreTest {
         assertEquals("/review the tests", draft.text)
     }
 
+    @Test fun aLateConfirmationLeavesOnlyWhatWasWrittenSince() {
+        val photo = attachment("photo")
+        val refs = listOfNotNull(photo.toRef())
+        for (words in listOf("fix it", "")) {
+            val draft = open()["a"]
+            draft.text = words
+            draft.attachments = listOf(photo)
+            draft.send(turn(words, photo))
+            draft.text = "next"
+            draft.restoreSent()
+            draft.delivered(words, refs)
+            assertEquals("next", draft.text)
+            assertEquals(emptyList<PendingAttachment>(), draft.attachments)
+        }
+    }
+
     @Test fun aQueuedPromptKeepsItsIdUntilTheMacTookItOrItChanged() {
         var ids = 0
         val newId = { "id-${++ids}" }
@@ -162,7 +178,7 @@ class DraftStoreTest {
         assertEquals("id-1", next["p"].queueId("ship it", newId))
         assertEquals("id-2", next["p"].queueId("ship it now", newId))
         next["p"].text = " ship it now\n"
-        next["p"].queueAccepted("ship it now")
+        next["p"].queueAccepted("ship it now", "id-2")
         assertEquals("", next["p"].text)
         // The same words again are a new message.
         assertEquals("id-3", next["p"].queueId("ship it now", newId))
@@ -171,8 +187,22 @@ class DraftStoreTest {
     @Test fun aDraftWrittenWhileItWasBeingQueuedIsKept() {
         val draft = open()["p"]
         draft.text = "something else"
-        draft.queueAccepted("ship it")
+        draft.queueAccepted("ship it", "id-1")
         assertEquals("something else", draft.text)
+    }
+
+    @Test fun aLateAnswerDoesNotForgetTheIdOfANewerPrompt() {
+        var ids = 0
+        val newId = { "id-${++ids}" }
+        val draft = open()["p"]
+        draft.text = "first"
+        assertEquals("id-1", draft.queueId("first", newId))
+        draft.text = "second"
+        assertEquals("id-2", draft.queueId("second", newId))
+        draft.queueAccepted("first", "id-1")
+        assertEquals("second", draft.text)
+        // Its own answer was lost, so the retry must go out under the same id.
+        assertEquals("id-2", draft.queueId("second", newId))
     }
 
     @Test fun oldAndUnreadableDraftsAreLeftOutWithoutTheOthers() {

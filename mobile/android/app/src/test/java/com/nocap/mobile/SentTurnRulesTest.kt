@@ -33,7 +33,7 @@ class SentTurnRulesTest {
     )
 
     private fun delivered(vararg items: ChatItem, prompt: String = "Fix it", attachments: Int = 0, known: Set<String> = emptySet()) =
-        SentTurnRules.wasDelivered(items.toList(), prompt, attachments, sentAt, known)
+        SentTurnRules.wasDelivered(items.toList(), prompt, (1..attachments).map { AttachmentRef("att_$it.png") }, sentAt, known)
 
     @Test fun findsTheTurnBehindTheReplyItAlreadyStarted() {
         assertTrue(delivered(
@@ -51,7 +51,13 @@ class SentTurnRulesTest {
         assertNull(WsClientMsg.CloseThread("c", "t").userTurn)
     }
 
-    @Test fun textAndAttachmentCountMustBothMatch() {
+    @Test fun theSameWordsWithAnotherFileAreAnotherMessage() {
+        val other = listOf(message("new", "Fix it", attachments = 1))
+        assertTrue(SentTurnRules.wasDelivered(other, "Fix it", listOf(AttachmentRef("att_1.png", "image/png")), sentAt))
+        assertFalse(SentTurnRules.wasDelivered(other, "Fix it", listOf(AttachmentRef("att_9.png", "image/png")), sentAt))
+    }
+
+    @Test fun textAndAttachmentsMustBothMatch() {
         assertFalse(delivered())
         assertFalse(delivered(message("new", "Fix it now")))
         assertFalse(delivered(message("reply", "Fix it", role = "assistant")))
