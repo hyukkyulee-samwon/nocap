@@ -144,15 +144,6 @@ impl AntigravityManager {
         Ok(cmd)
     }
 
-    pub(super) fn uses_acp(home: Option<&Path>, resume: Option<&str>) -> bool {
-        let Some(h) = home else { return false };
-        acp_cache_get(h, resume).unwrap_or_else(|| {
-            let v = uses_acp_uncached(h, resume);
-            acp_cache_put(h.to_path_buf(), resume.map(str::to_owned), v);
-            v
-        })
-    }
-
     async fn uses_acp_async(home: Option<&Path>, resume: Option<&str>) -> bool {
         let Some(h) = home else { return false };
         if let Some(v) = acp_cache_get(h, resume) { return v; }
