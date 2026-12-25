@@ -731,8 +731,11 @@ export default function SessionsView({
     if (canon(other) === canon(key)) (pane === 'a' ? setSecondaryKey : setPrimaryKey)(canon(target) === canon(key) ? null : target);
     (pane === 'a' ? setPrimaryKey : setSecondaryKey)(key); if (pane === 'b') setSplitOpen(true); if (focusPane) setFocusedPane(pane);
   }, [setPrimaryKey, setSecondaryKey, setSplitOpen, migrateKey]);
+  const reopenAfterLoad = useRef(false);
   function reopenClosedSession() {
-    if (presentationMode || loading) return;
+    if (presentationMode) return;
+    // Which closed chats still exist is only known once the list has loaded; asking earlier would drop them all.
+    if (loading || !didInitialSelectRef.current) { reopenAfterLoad.current = true; return; }
     const now = panes.current, canon = (k: string) => { const t = linkedThreads.get(k); return t ? 'live:' + t.thread_id : k; };
     const open = new Set([now.primaryKey, now.splitOpen ? now.secondaryKey : null].flatMap(k => (k ? [canon(k)] : [])));
     const hit = popClosedPane(({ key: closed, pane }) => {
@@ -743,6 +746,10 @@ export default function SessionsView({
     if (!hit) { onToast(L(ko, 'No recently closed chats.', '최근에 닫은 대화가 없습니다.')); return; }
     place(!now.primaryKey ? 'a' : hit.pane === 'b' && !now.splitOpen ? 'b' : now.focus, hit.key, hit.archiveKey);
   }
+  useEffect(() => {
+    if (!reopenAfterLoad.current || loading || !didInitialSelectRef.current) return;
+    reopenAfterLoad.current = false; shortcuts.current.reopen();
+  }, [loading, sessions]);
   useLayoutEffect(() => {
     if (!primaryKey || !secondaryKey) return;
     if (primaryKey === secondaryKey) { setSecondaryKey(null); return; }
