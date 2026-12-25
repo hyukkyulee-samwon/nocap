@@ -527,6 +527,7 @@ impl Source {
             .filter(|i| {
                 self.messages.is_empty()
                     && i.kind == ChatItemKind::Message
+                    && i.parent_tool_use_id.is_none()
                     && matches!(i.role, ChatRole::User | ChatRole::Assistant)
             })
             .map(|i| (i.role, i.text.as_str()));
@@ -1271,6 +1272,25 @@ while read -r _; do :; done
         assert!(contents[3].contains("[failed exit=1] cargo test") && contents[3].contains("[completed] lint"));
         assert_eq!(contents[4].lines().count(), 6);
         assert!(contents[4].starts_with("Assistant: Step 2") && contents[4].contains("Last response"));
+    }
+
+    #[test]
+    fn subagent_messages_leave_the_preview_unchanged() {
+        let sections = |snap: ThreadSnapshot| {
+            build_preview(Source::from_snapshot(snap), GitState::default(), &dashboard(), None).sections
+        };
+        let mut snap = snapshot();
+        for n in 0..50 {
+            let item = ChatItem {
+                id: format!("sub-{n}"),
+                role: if n % 2 == 0 { ChatRole::User } else { ChatRole::Assistant },
+                text: format!("Subagent text {n}"),
+                parent_tool_use_id: Some("agent".into()),
+                ..snap.items[0].clone()
+            };
+            snap.items.push(item);
+        }
+        assert_eq!(sections(snap), sections(snapshot()));
     }
 
     #[test]
