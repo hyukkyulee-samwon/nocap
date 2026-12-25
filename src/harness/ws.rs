@@ -104,9 +104,16 @@ pub type ResolveAttachment = Arc<dyn Fn(String) -> futures_util::future::BoxFutu
 
 #[derive(Debug)]
 enum Outgoing {
-    Msg(WsServerMsg),
-    Watch { generation: u64, resume_id: Option<String>, msg: WsServerMsg },
+    // Boxed because a `WsServerMsg` takes 840 bytes and every queued delta would need a slot that large.
+    Msg(Box<WsServerMsg>),
+    Watch { generation: u64, resume_id: Option<String>, msg: Box<WsServerMsg> },
     Wire { thread_id: Arc<str>, frame: Utf8Bytes },
+}
+
+/// A message about `thread_id`, serialized by the sending task. The writer still checks that the thread is visible.
+fn thread_frame(thread_id: &Arc<str>, msg: &WsServerMsg) -> Option<Outgoing> {
+    let frame = serde_json::to_string(msg).ok()?.into();
+    Some(Outgoing::Wire { thread_id: thread_id.clone(), frame })
 }
 
 #[inline]
@@ -136,7 +143,7 @@ fn thread_gone(id: String) -> WsServerMsg {
 /// `session_not_found` names no session, so clients apply it to whichever one they watch. Always tagged with its watch, so
 /// the writer drops it once the client has moved on.
 fn watch_failed(generation: u64, reason: &str) -> Outgoing {
-    Outgoing::Watch { generation, resume_id: None, msg: ws_err(None, "session_not_found", reason) }
+    Outgoing::Watch { generation, resume_id: None, msg: Box::new(ws_err(None, "session_not_found", reason)) }
 }
 
 #[allow(dead_code)]
@@ -206,7 +213,7 @@ pub async fn serve_ws_with_heartbeat(
     let mut alerts = device_id.as_ref().map(|_| manager.mobile_alerts().subscribe());
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
-    let (control_tx, mut control_rx) = mpsc::channel::<WsServerMsg>(8);
+    let (control_tx, mut control_rx) = mpsc::channel::<Box<WsServerMsg>>(8);
     let heard = Mutex::new(LastHeard::now());
     let watch_generation = Arc::new(AtomicU64::new(0));
 
@@ -228,13 +235,13 @@ pub async fn serve_ws_with_heartbeat(
 
     let read = async {
         let mut tasks = JoinSet::new();
-        let hello = |capabilities, order: &[CookOrderProjection]| WsServerMsg::Hello {
+        let hello = |capabilities, order: &[CookOrderProjection]| Box::new(WsServerMsg::Hello {
             v: PROTOCOL_VERSION,
             epoch: view.inner.epoch.clone(),
             capabilities,
             cook_order: order.to_vec(),
             threads: view.list_threads(),
-        };
+        });
         let (complete, mut probe) = oneshot::channel();
         let pm = view.clone();
         tasks.spawn(async move { let _ = complete.send(pm.probe_capabilities().await); });
@@ -258,13 +265,13 @@ pub async fn serve_ws_with_heartbeat(
                 ready = &mut cook_order, if awaiting_order => {
                     awaiting_order = false;
                     order = ready;
-                    if control_tx.send(WsServerMsg::CookOrderUpdated { cook_order: order.clone() }).await.is_err() { break; }
+                    if control_tx.send(Box::new(WsServerMsg::CookOrderUpdated { cook_order: order.clone() })).await.is_err() { break; }
                     continue;
                 }
                 res = async { alerts.as_mut().unwrap().recv().await }, if alerts.is_some() => {
                     match res {
                         Ok(alert) => {
-                            if tx.send(Outgoing::Msg(WsServerMsg::MobileAlert { alert })).await.is_err() { break; }
+                            if tx.send(Outgoing::Msg(Box::new(WsServerMsg::MobileAlert { alert }))).await.is_err() { break; }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -340,7 +347,7 @@ pub async fn serve_ws_with_heartbeat(
                                 let tx = tx.clone();
                                 tasks.spawn(async move {
                                     let _slot = slot;
-                                    let _ = tx.send(Outgoing::Msg(pending.await)).await;
+                                    let _ = tx.send(Outgoing::Msg(Box::new(pending.await))).await;
                                 });
                             }
                         }
@@ -355,7 +362,7 @@ pub async fn serve_ws_with_heartbeat(
                 Err(_) => replies.push(ws_err(None, "invalid_message", "Invalid client message")),
             }
             for msg in replies {
-                if control_tx.send(msg).await.is_err() { break 'socket; }
+                if control_tx.send(Box::new(msg)).await.is_err() { break 'socket; }
             }
         }
     };
@@ -400,7 +407,7 @@ pub async fn serve_ws_with_heartbeat(
                 }
                 Some(Outgoing::Msg(mut msg)) => {
                     if view.is_remote() {
-                        let id = match &mut msg {
+                        let id = match &mut *msg {
                             WsServerMsg::Hello { threads, .. } => { *threads = view.list_threads(); None }
                             WsServerMsg::MobileAlert { alert } => {
                                 if !view.alert_visible(alert) || scope.as_ref().and_then(|s| s()).is_none() {
@@ -408,6 +415,7 @@ pub async fn serve_ws_with_heartbeat(
                                 }
                                 None
                             }
+                            // `stream` sends these three as `Wire`. Any other sender still has to pass the check.
                             WsServerMsg::Snapshot { snapshot } => Some(&snapshot.thread.thread_id),
                             WsServerMsg::HistoryExpired { thread_id, .. } => Some(&*thread_id),
                             WsServerMsg::Event { event } => Some(&event.thread_id),
@@ -459,9 +467,10 @@ pub async fn serve_ws_with_heartbeat(
 async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: SubscribeTarget) {
     let id = target.thread_id;
     let Some(mut live) = m.subscribe_wire(&id) else {
-        let _ = tx.send(Outgoing::Msg(thread_gone(id))).await;
+        let _ = tx.send(Outgoing::Msg(Box::new(thread_gone(id)))).await;
         return;
     };
+    let thread_id: Arc<str> = Arc::from(id.as_str());
     let mut cursor = target.after_seq;
     let mut epoch = target.epoch;
     'sub: loop {
@@ -470,21 +479,23 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
             ReplayResult::NotFound => break,
             ReplayResult::Events(events) if resuming => {
                 for event in events {
-                    epoch = Some(event.epoch.clone());
+                    if epoch.as_ref() != Some(&event.epoch) { epoch = Some(event.epoch.clone()); }
                     cursor = event.seq;
-                    if tx.send(Outgoing::Msg(WsServerMsg::Event { event })).await.is_err() { return; }
+                    let Some(frame) = thread_frame(&thread_id, &WsServerMsg::Event { event }) else { return };
+                    if tx.send(frame).await.is_err() { return; }
                 }
             }
             other => {
-                if let ReplayResult::HistoryExpired { epoch, earliest_seq } = other
-                    && tx.send(Outgoing::Msg(WsServerMsg::HistoryExpired { thread_id: id.clone(), epoch, earliest_seq })).await.is_err()
-                {
-                    return;
+                if let ReplayResult::HistoryExpired { epoch, earliest_seq } = other {
+                    let expired = thread_frame(&thread_id, &WsServerMsg::HistoryExpired { thread_id: id.clone(), epoch, earliest_seq });
+                    let Some(frame) = expired else { return };
+                    if tx.send(frame).await.is_err() { return; }
                 }
                 let Some(snapshot) = m.get_snapshot(&id) else { break };
                 epoch = Some(snapshot.epoch.clone());
                 cursor = snapshot.seq;
-                if tx.send(Outgoing::Msg(WsServerMsg::Snapshot { snapshot })).await.is_err() { return; }
+                let Some(frame) = thread_frame(&thread_id, &WsServerMsg::Snapshot { snapshot }) else { return };
+                if tx.send(frame).await.is_err() { return; }
             }
         }
         loop {
@@ -501,7 +512,7 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
             }
         }
     }
-    let _ = tx.send(Outgoing::Msg(thread_gone(id))).await;
+    let _ = tx.send(Outgoing::Msg(Box::new(thread_gone(id)))).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -572,7 +583,7 @@ async fn watch_session(
         }
         last_sent = Some(transcript);
         if active_generation.load(Ordering::Acquire) != generation { return; }
-        if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
+        if tx.send(Outgoing::Watch { generation, resume_id, msg: Box::new(msg) }).await.is_err() { return; }
     }
 }
 
@@ -767,6 +778,11 @@ mod mobile_alert_tests {
         }
     }
 
+    /// The generation and message of a watch frame, or whatever arrived instead.
+    fn watched(out: Option<Outgoing>) -> std::result::Result<(u64, WsServerMsg), Option<Outgoing>> {
+        match out { Some(Outgoing::Watch { generation, msg, .. }) => Ok((generation, *msg)), other => Err(other) }
+    }
+
     #[tokio::test]
     async fn watch_session_retries_consecutive_misses_and_resets_budget_on_success() {
         let manager = HarnessManager::with_binaries("unused", "unused", "unused");
@@ -789,10 +805,10 @@ mod mobile_alert_tests {
         let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12, active_gen, false));
         for revision in [1, 2] {
             let frame = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
-            assert!(matches!(frame, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::SessionSnapshot { transcript }, .. }) if transcript.revision == revision));
+            assert!(matches!(watched(frame), Ok((12, WsServerMsg::SessionSnapshot { transcript })) if transcript.revision == revision));
         }
         let error = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
-        assert!(matches!(error, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::Error { code, .. }, .. }) if code == "session_not_found"));
+        assert!(matches!(watched(error), Ok((12, WsServerMsg::Error { code, .. })) if code == "session_not_found"));
         watch.await.unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 12);
     }
@@ -985,8 +1001,8 @@ mod mobile_alert_tests {
         let active_gen = Arc::new(AtomicU64::new(9));
         let watch = tokio::spawn(watch_session(manager.clone(), tx, watcher, Provider::Claude, "sess-delta".into(), 9, active_gen, true));
 
-        let first = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
-        let Some(Outgoing::Watch { generation: 9, msg: WsServerMsg::SessionSnapshot { transcript: base }, .. }) = first else {
+        let first = watched(timeout(Duration::from_secs(3), rx.recv()).await.unwrap());
+        let Ok((9, WsServerMsg::SessionSnapshot { transcript: base })) = first else {
             panic!("expected initial SessionSnapshot, got {first:?}");
         };
         assert_eq!((base.revision, base.items.len()), (1, 2));
@@ -1000,8 +1016,8 @@ mod mobile_alert_tests {
         // Append one item: must send compact SessionDelta reconstructing exact transcript.
         step.store(2, Ordering::SeqCst);
         stamp_ver.store(3, Ordering::SeqCst);
-        let second = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
-        let Some(Outgoing::Watch { generation: 9, msg: WsServerMsg::SessionDelta { delta }, .. }) = second else {
+        let second = watched(timeout(Duration::from_secs(3), rx.recv()).await.unwrap());
+        let Ok((9, WsServerMsg::SessionDelta { delta })) = second else {
             panic!("expected SessionDelta, got {second:?}");
         };
         assert_eq!((delta.base_revision, delta.base_item_count, delta.drop_prefix, delta.keep_len, delta.items.len()), (1, 2, 0, 2, 1));
@@ -1028,9 +1044,9 @@ mod mobile_alert_tests {
         let remote_active_gen = Arc::new(AtomicU64::new(9));
         let remote_watch = tokio::spawn(watch_session(manager.remote_only(), tx, watcher, Provider::Claude, "sess-hidden".into(), 9, remote_active_gen, true));
         let share = |shared: bool| manager.modify_summary("hidden", |t| t.remote_shared = shared);
-        let mut next = async || match timeout(Duration::from_secs(5), frames.recv()).await {
-            Ok(Some(Outgoing::Watch { msg: WsServerMsg::SessionSnapshot { transcript }, .. })) => ("snapshot", transcript.items.len()),
-            Ok(Some(Outgoing::Watch { msg: WsServerMsg::SessionDelta { delta }, .. })) => ("delta", delta.items.len()),
+        let mut next = async || match timeout(Duration::from_secs(5), frames.recv()).await.map(watched) {
+            Ok(Ok((_, WsServerMsg::SessionSnapshot { transcript }))) => ("snapshot", transcript.items.len()),
+            Ok(Ok((_, WsServerMsg::SessionDelta { delta }))) => ("delta", delta.items.len()),
             other => panic!("unexpected frame {other:?}"),
         };
         assert_eq!(next().await, ("snapshot", 1));
@@ -1058,5 +1074,45 @@ mod mobile_alert_tests {
         assert!(watch_frame_visible(&remote_view, 9, 9, Some("sess-delta"), &WsServerMsg::SessionDelta { delta }));
 
         watch.abort();
+    }
+
+    #[tokio::test]
+    async fn a_subscription_sends_the_same_bytes_live_and_replayed() {
+        assert!(size_of::<Outgoing>() <= 64, "box large messages, or every queued delta pays for them");
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        let chat: HarnessThreadSummary = serde_json::from_value(json!({
+            "thread_id": "chat", "native_resume_id": "native-id", "epoch": "epoch",
+            "provider": "claude", "title": "t", "status": "idle",
+            "settings": ProviderSettings::default_for(Provider::Claude),
+            "pending_approval_count": 0, "last_seq": 0, "updated_at": "now", "remote_shared": true
+        })).unwrap();
+        manager.insert(chat, "fixture".into()).unwrap();
+        manager.threads_mut().get_mut("chat").unwrap().ready = true;
+        let say = |text: &str| {
+            manager.publish_event("chat", Some("turn"), HarnessEventPayload::TextDelta { item_id: "item".into(), delta: text.into() });
+        };
+        let snapshot = || serde_json::to_string(&WsServerMsg::Snapshot { snapshot: manager.get_snapshot("chat").unwrap() }).unwrap();
+        let subscribe = |epoch: Option<&str>, after_seq: u64| {
+            let (tx, rx) = mpsc::channel(8);
+            let target = SubscribeTarget { thread_id: "chat".into(), epoch: epoch.map(Into::into), after_seq };
+            tokio::spawn(stream(manager.clone(), tx, target));
+            rx
+        };
+        let next = async |rx: &mut mpsc::Receiver<Outgoing>| match timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(Outgoing::Wire { thread_id, frame })) if &*thread_id == "chat" => frame.to_string(),
+            other => panic!("expected a serialized frame, got {other:?}"),
+        };
+
+        say("one");
+        let mut live = subscribe(None, 0);
+        assert_eq!(next(&mut live).await, snapshot());
+        say("two");
+        let sent_live = next(&mut live).await;
+        let mut replayed = subscribe(Some("epoch"), 1);
+        assert_eq!(next(&mut replayed).await, sent_live);
+
+        let mut expired = subscribe(Some("old"), 1);
+        assert_eq!(next(&mut expired).await, r#"{"op":"history_expired","thread_id":"chat","epoch":"epoch","earliest_seq":1}"#);
+        assert_eq!(next(&mut expired).await, snapshot());
     }
 }
