@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain
 import { api, type RelayPreviewRequest } from './api';
 import type { BotsNavigation } from './components/bots/botsTypes';
 import { CloseButton, isModalOpen, modalBody, modalHeader, ModalShell, useEscape } from './components/modalShared';
-import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, resolveSession5hMode } from './utils';
+import { hasAccountWeeklyRoom, is5hSessionWindow, maskIdentity, providerAccent, providerMeta, resolveSession5hMode } from './utils';
 import type { SessionsNavigation } from './components/SessionsView';
 import { TEXT, tr, type Lang } from './i18n';
 import { countryLabel, type PerkActionTarget } from './perksMeta';
@@ -137,6 +137,18 @@ function useStoredState<T>(key: string, read: (raw: string | null) => T, seriali
   const [val, setVal] = useState<T>(() => read(localStorage.getItem(key)));
   useEffect(() => { localStorage.setItem(key, serialize(val)); }, [key, val, serialize]);
   return [val, setVal] as const;
+}
+
+/** `setInterval` that holds no live timer while the tab is hidden. Callers own their catch-up on return. */
+function visibleInterval(tick: () => void, ms: number): () => void {
+  let id: number | undefined;
+  const sync = () => {
+    if (document.hidden) { window.clearInterval(id); id = undefined; }
+    else id ??= window.setInterval(tick, ms);
+  };
+  sync();
+  document.addEventListener('visibilitychange', sync);
+  return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', sync); };
 }
 
 const idStr = (s: string) => s;
@@ -533,18 +545,28 @@ export default function App() {
     }
   }, [lang]);
 
+  const pollThreads = view === 'quotas' || cmdkOpen;
   useEffect(() => {
-    if (view !== 'quotas') return;
+    if (!pollThreads) return;
     let alive = true;
+    let lastStart = 0;
     const refresh = () => {
-      if (document.hidden) return;
+      // `focus` and `visibilitychange` fire together on return: one fetch covers both.
+      if (document.hidden || Date.now() - lastStart < 1_000) return;
+      lastStart = Date.now();
       void api.getHarnessThreads().then(threads => { if (alive) setRelayThreads(prev => reuseIfUnchanged(prev, threads)); }).catch(() => {});
     };
     refresh();
-    const id = window.setInterval(refresh, 15000);
+    const stopPoll = visibleInterval(refresh, 15_000);
     window.addEventListener('focus', refresh);
-    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', refresh); };
-  }, [view]);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      alive = false;
+      stopPoll();
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [pollThreads]);
 
   const onOpenRelay = useCallback((source: RelayPreviewRequest) => setRelaySource(source), []);
   const openAdvisorRelay = useCallback((source?: ProviderKind | RelayPreviewRequest) => {
@@ -644,9 +666,9 @@ export default function App() {
   useEffect(() => {
     const tick = () => { if (document.visibilityState !== 'hidden') void loadDashboard(); };
     const onVis = () => { if (Date.now() - refs.current.lastFetch >= Math.min(8_000, pollMs)) tick(); };
-    const id = window.setInterval(tick, pollMs);
+    const stopPoll = visibleInterval(tick, pollMs);
     document.addEventListener('visibilitychange', onVis);
-    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', onVis); };
+    return () => { stopPoll(); document.removeEventListener('visibilitychange', onVis); };
   }, [loadDashboard, pollMs]);
 
   // Remote badge poll (visibility-aware)
@@ -662,9 +684,9 @@ export default function App() {
       } catch { if (!cancelled) setRemoteBadge(null); }
     };
     void check();
-    const id = window.setInterval(check, 30_000);
+    const stopPoll = visibleInterval(check, 30_000);
     document.addEventListener('visibilitychange', check);
-    return () => { cancelled = true; window.clearInterval(id); document.removeEventListener('visibilitychange', check); };
+    return () => { cancelled = true; stopPoll(); document.removeEventListener('visibilitychange', check); };
   }, [pairingOpen]);
 
   // Mount-once metadata: browsers, setup status, update check
@@ -1303,8 +1325,10 @@ export default function App() {
     return null;
   }, [data?.accounts]);
 
-  const botsNeedsYou = botsCounts?.pendingNeedsYou ?? data?.bots_pending_needs_you ?? 0;
-  const botsRunning = botsCounts?.activeRuns ?? data?.bots_active_runs ?? 0;
+  // BotsView reports counts only while open; elsewhere its last report would mask the polled dashboard value.
+  const liveBotsCounts = view === 'bots' ? botsCounts : null;
+  const botsNeedsYou = liveBotsCounts?.pendingNeedsYou ?? data?.bots_pending_needs_you ?? 0;
+  const botsRunning = liveBotsCounts?.activeRuns ?? data?.bots_active_runs ?? 0;
   const botsNavBadge = useMemo(() => (
     botsNeedsYou > 0 ? { kind: 'signal' as const, text: String(botsNeedsYou) }
       : botsRunning > 0 ? { kind: 'text' as const, text: String(botsRunning) }
@@ -1332,6 +1356,21 @@ export default function App() {
       { id: 'v-api', group: t('뷰 전환', 'Views'), label: `03 · ${t('API 스튜디오', 'API Studio')}`, detail: apiNavBadge ? apiNavBadge.text : undefined, icon: <KeyRound className="h-3.5 w-3.5" />, onRun: () => setView('api') },
       { id: 'v-bots', group: t('뷰 전환', 'Views'), label: `04 · ${t('쿼터 게이트 봇', 'Quota-Gated Bots')}`, detail: botsNavBadge ? botsNavBadge.text : undefined, icon: <Bot className="h-3.5 w-3.5" />, onRun: () => setView('bots') },
     ];
+    const agentsGroup = t('에이전트', 'Agents');
+    if (!presentationMode) {
+      items.push({
+        id: 'ag-new', group: agentsGroup, label: t('새 에이전트 대화', 'New Agent Chat'),
+        detail: t('02 통합 세션에서 새 대화 양식 열기', 'Opens the launch form in 02 Sessions'),
+        icon: <Terminal className="h-3.5 w-3.5" />,
+        onRun: () => { setSessionsNavigation({ kind: 'new' }); setView('sessions'); },
+      });
+    }
+    items.push({
+      id: 'ag-needs-you', group: agentsGroup, label: t('승인 대기 중인 봇', 'Bots Waiting on You'),
+      detail: botsNeedsYou > 0 ? t(`${botsNeedsYou}건 대기 중`, `${botsNeedsYou} waiting`) : t('대기 없음', 'None waiting'), accent: botsNeedsYou > 0,
+      icon: <Bot className="h-3.5 w-3.5" />,
+      onRun: () => { setBotsNav({ tab: 'needs_you', targetId: null, seq: ++refs.current.handoffSeq }); setView('bots'); },
+    });
     const topAcc = topRecId ? data?.accounts.find(a => a.id === topRecId) : undefined;
     if (topAcc && !topAcc.is_active_local && topAcc.has_credentials) {
       items.push({
@@ -1345,10 +1384,28 @@ export default function App() {
         onRun: () => handleActivateProvider(topAcc),
       });
     }
+    const shownTopId = items.some(it => it.id === 'act-top') ? topRecId : undefined;
+    const rankOf = (a: PublicAccount) => rankByAccountId.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+    const switchItems: CommandItem[] = presentationMode ? [] : (data?.accounts ?? EMPTY_ACCOUNTS)
+      .filter(a => a.enabled && a.has_credentials && !a.is_active_local && a.id !== shownTopId)
+      .sort((a, b) => rankOf(a) - rankOf(b))
+      .map(a => {
+        const rank = rankByAccountId.get(a.id);
+        return {
+          id: `switch-${a.id}`,
+          group: t('계정 전환', 'Switch Account'),
+          label: maskIdentity(a.label, privacy),
+          detail: `${a.provider_name} · ${a.token_estimate.tier_label}${rank ? ` · #${rank}` : ''}`,
+          disabled: Boolean(activatingId),
+          icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+          onRun: () => handleActivateProvider(a),
+        };
+      });
     items.push(
       { id: 'act-refresh', group: t('빠른 실행', 'Quick Actions'), label: txt.refresh, detail: refreshingAll ? t('동기화 중...', 'Syncing...') : t('모든 계정·쿼터·피드 동기화', 'Sync all accounts, quotas & feeds'), disabled: refreshingAll, icon: <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? 'animate-spin' : ''}`} />, onRun: () => void handleRefreshAll() },
       { id: 'act-add', group: t('빠른 실행', 'Quick Actions'), label: txt.addAccount, detail: t('OAuth 또는 수동 계정 연결', 'Connect account via OAuth or manual'), icon: <Plus className="h-3.5 w-3.5" />, onRun: openAddAccount },
       { id: 'act-discover', group: t('빠른 실행', 'Quick Actions'), label: txt.discover, detail: discovering ? t('감지 중...', 'Scanning...') : t('로컬 CLI / 앱 로그인 자동 감지', 'Auto-discover local CLI & app logins'), disabled: discovering, icon: <Radar className={`h-3.5 w-3.5 ${discovering ? 'animate-spin' : ''}`} />, onRun: () => void handleDiscover() },
+      ...switchItems,
       { id: 'act-vault', group: t('도구 & 리포트', 'Tools & Reports'), label: t('개인 AI 볼트 열기', 'Open Personal AI Vault'), detail: t('로컬 Zstd 대화 보관함 검색', 'Search archived conversations'), icon: <Brain className="h-3.5 w-3.5" />, onRun: () => setVaultOpen(true) },
       { id: 'act-recap', group: t('도구 & 리포트', 'Tools & Reports'), label: t('AI 결산 리포트 열기', 'Open AI Recap'), detail: t('통합 사용량 & 본전 카드', 'Unified usage & value card'), accent: true, icon: <Sparkles className="h-3.5 w-3.5" />, onRun: () => setRecapOpen(true) },
       { id: 'act-notif', group: t('도구 & 리포트', 'Tools & Reports'), label: t('알림 기록 열기', 'Notification History'), detail: unreadNotifs > 0 ? t(`읽지 않음 ${unreadNotifs}건`, `${unreadNotifs} unread`) : undefined, icon: <Bell className="h-3.5 w-3.5" />, onRun: () => setNotifHistoryOpen(true) },
@@ -1358,8 +1415,30 @@ export default function App() {
       { id: 'act-privacy', group: t('환경 설정', 'Preferences'), label: privacyMask ? t('프라이버시 마스킹 끄기', 'Disable Privacy Mask') : t('프라이버시 마스킹 켜기', 'Enable Privacy Mask'), icon: privacyMask ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />, onRun: () => setPrivacy(p => !p) },
       { id: 'act-lang', group: t('환경 설정', 'Preferences'), label: lang === 'ko' ? 'Switch Language → English' : '언어 전환 → 한국어', onRun: () => setLang(l => (l === 'ko' ? 'en' : 'ko')) },
     );
+    // Last on purpose: the deck highlights by position, so rows that come and go with polling must not sit above others.
+    if (!presentationMode) {
+      const needsApproval = (th: HarnessThreadSummary) => th.pending_approval_count > 0 || th.status === 'needs_approval';
+      // Pick the six latest, then order by id: the API sorts by activity, which reshuffles on every agent event.
+      const agentThreads = [
+        ...relayThreads.filter(needsApproval),
+        ...relayThreads.filter(th => !needsApproval(th) && th.status === 'running'),
+      ].slice(0, 6).sort((a, b) => Number(needsApproval(b)) - Number(needsApproval(a)) || a.thread_id.localeCompare(b.thread_id));
+      for (const th of agentThreads) {
+        const { name } = providerMeta(th.provider);
+        const waiting = needsApproval(th);
+        items.push({
+          id: `ag-thread-${th.thread_id}`, group: t('진행 중인 에이전트', 'Live Agents'),
+          // Titles can quote prompts or paths, so privacy shows only the provider.
+          label: (!privacy && th.title.trim()) || t(`${name} 대화`, `${name} chat`),
+          detail: `${name} · ${waiting ? t('승인 필요', 'needs approval') : t('실행 중', 'running')}`,
+          accent: waiting,
+          icon: <Terminal className="h-3.5 w-3.5" />,
+          onRun: () => { setSessionsNavigation({ kind: 'thread', threadId: th.thread_id }); setView('sessions'); },
+        });
+      }
+    }
     return items;
-  }, [lang, counts.all, apiNavBadge, botsNavBadge, topRecId, data?.accounts, privacy, privacyMask, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
+  }, [lang, counts.all, apiNavBadge, botsNavBadge, botsNeedsYou, relayThreads, rankByAccountId, topRecId, data?.accounts, privacy, privacyMask, presentationMode, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
 
   // The projection already contains aliases. Avoid hashing them again in legacy cards.
   const maskDashboardLabels = privacyMask && !presentationMode;
@@ -1878,6 +1957,7 @@ export default function App() {
                 {t('취소', 'Cancel')}
               </button>
               <button type="button" autoFocus disabled={confirmBusy}
+                onKeyDown={e => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }}
                 onClick={async () => {
                   const action = confirmDialog.onConfirm;
                   setConfirmBusy(true);
