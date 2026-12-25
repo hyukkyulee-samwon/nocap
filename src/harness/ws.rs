@@ -133,6 +133,11 @@ fn ws_err(thread_id: Option<String>, code: &str, msg: &str) -> WsServerMsg {
 fn thread_gone(id: String) -> WsServerMsg {
     ws_err(Some(id), "thread_not_found", "Thread not found or no longer shared")
 }
+/// `session_not_found` names no session, so clients apply it to whichever one they watch. Always tagged with its watch, so
+/// the writer drops it once the client has moved on.
+fn watch_failed(generation: u64, reason: &str) -> Outgoing {
+    Outgoing::Watch { generation, resume_id: None, msg: ws_err(None, "session_not_found", reason) }
+}
 
 #[allow(dead_code)]
 pub async fn handle_harness_ws(
@@ -203,7 +208,7 @@ pub async fn serve_ws_with_heartbeat(
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<WsServerMsg>(8);
     let heard = Mutex::new(LastHeard::now());
-    let watch_generation = AtomicU64::new(0);
+    let watch_generation = Arc::new(AtomicU64::new(0));
 
     let revoked = async {
         let (Some(rev), Some(dev)) = (revocations.as_mut(), &device_id) else {
@@ -285,15 +290,15 @@ pub async fn serve_ws_with_heartbeat(
                     if session_watch.as_ref().is_some_and(|(p, id, _)| *p == provider && *id == session_id)
                         && let Some((_, _, handle)) = session_watch.take()
                     {
-                        watch_generation.fetch_add(1, Ordering::Relaxed);
+                        watch_generation.fetch_add(1, Ordering::AcqRel);
                         handle.abort();
                     }
                 }
                 Ok(WsClientMsg::WatchSession { provider, session_id, supports_delta }) => {
-                    let generation = watch_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    let generation = watch_generation.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some((_, _, handle)) = session_watch.take() { handle.abort(); }
-                    if session_id.is_empty() || session_id.len() > MAX_THREAD_ID {
-                        replies.push(ws_err(None, "session_not_found", "Invalid session id"));
+                    let rejected = if session_id.is_empty() || session_id.len() > MAX_THREAD_ID {
+                        Some("Invalid session id")
                     } else if let Some(w) = watcher.clone() {
                         let handle = tasks.spawn(watch_session(
                             view.clone(),
@@ -302,12 +307,15 @@ pub async fn serve_ws_with_heartbeat(
                             provider,
                             session_id.clone(),
                             generation,
+                            watch_generation.clone(),
                             supports_delta,
                         ));
                         session_watch = Some((provider, session_id, handle));
+                        None
                     } else {
-                        replies.push(ws_err(None, "session_not_found", "Session watching unavailable"));
-                    }
+                        Some("Session watching unavailable")
+                    };
+                    if let Some(reason) = rejected && tx.send(watch_failed(generation, reason)).await.is_err() { break; }
                 }
                 Ok(WsClientMsg::Subscribe { targets }) => {
                     for target in targets {
@@ -384,7 +392,7 @@ pub async fn serve_ws_with_heartbeat(
                     Message::Text(frame)
                 }
                 Some(Outgoing::Watch { generation, resume_id, msg }) => {
-                    if !watch_frame_visible(&view, watch_generation.load(Ordering::Relaxed), generation, resume_id.as_deref(), &msg) {
+                    if !watch_frame_visible(&view, watch_generation.load(Ordering::Acquire), generation, resume_id.as_deref(), &msg) {
                         continue;
                     }
                     let Ok(data) = serde_json::to_string(&msg) else { break };
@@ -447,7 +455,7 @@ pub async fn serve_ws_with_heartbeat(
     .await;
 }
 
-#[optimize(speed)]
+#[inline]
 async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: SubscribeTarget) {
     let id = target.thread_id;
     let Some(mut live) = m.subscribe_wire(&id) else {
@@ -496,6 +504,7 @@ async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: Subscribe
     let _ = tx.send(Outgoing::Msg(thread_gone(id))).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn watch_session(
     view: HarnessManager,
     tx: mpsc::Sender<Outgoing>,
@@ -503,6 +512,7 @@ async fn watch_session(
     provider: Provider,
     session_id: String,
     generation: u64,
+    active_generation: Arc<AtomicU64>,
     supports_delta: bool,
 ) {
     let mut last_stamp = None;
@@ -519,10 +529,12 @@ async fn watch_session(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        if active_generation.load(Ordering::Acquire) != generation { return; }
         ticks_since_refresh = ticks_since_refresh.saturating_add(1);
         let stamp_fn = watcher.stamp.clone();
         let sid = session_id.clone();
         let Ok(stamp) = tokio::task::spawn_blocking(move || stamp_fn(provider, &sid)).await else { return };
+        if active_generation.load(Ordering::Acquire) != generation { return; }
         let changed = stamp != last_stamp;
         let refresh_due = last_was_active && ticks_since_refresh >= recheck_ticks;
         if last_sent.is_some() && misses == 0 && !changed && !refresh_due { continue; }
@@ -531,11 +543,12 @@ async fn watch_session(
         let v = view.clone();
         let sid = session_id.clone();
         let Ok(result) = tokio::task::spawn_blocking(move || load(&v, provider, &sid, v.is_remote())).await else { return };
+        if active_generation.load(Ordering::Acquire) != generation { return; }
         let Some(WatchedTranscript { transcript, resume_id }) = result else {
             misses += 1;
             if misses <= WATCH_MISS_TOLERANCE { continue; }
-            let msg = ws_err(None, "session_not_found", "Session not found or no longer shared");
-            let _ = tx.send(Outgoing::Watch { generation, resume_id: None, msg }).await;
+            if active_generation.load(Ordering::Acquire) != generation { return; }
+            let _ = tx.send(watch_failed(generation, "Session not found or no longer shared")).await;
             return;
         };
         misses = 0;
@@ -553,6 +566,7 @@ async fn watch_session(
             WsServerMsg::SessionSnapshot { transcript: transcript.clone() }
         };
         last_sent = Some(transcript);
+        if active_generation.load(Ordering::Acquire) != generation { return; }
         if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
     }
 }
@@ -766,7 +780,8 @@ mod mobile_alert_tests {
             }),
         };
         let (tx, mut rx) = mpsc::channel(4);
-        let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12, false));
+        let active_gen = Arc::new(AtomicU64::new(12));
+        let watch = tokio::spawn(watch_session(manager, tx, watcher, Provider::Claude, "fixture".into(), 12, active_gen, false));
         for revision in [1, 2] {
             let frame = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
             assert!(matches!(frame, Some(Outgoing::Watch { generation: 12, msg: WsServerMsg::SessionSnapshot { transcript }, .. }) if transcript.revision == revision));
@@ -777,37 +792,98 @@ mod mobile_alert_tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 12);
     }
 
-    #[tokio::test]
-    async fn watch_session_pushes_initial_and_live_session_snapshots() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+    type Client = tokio_tungstenite::WebSocketStream<DuplexStream>;
+
+    async fn next(s: &mut Client) -> WsServerMsg {
+        let f = timeout(Duration::from_secs(3), s.next()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(f.to_text().unwrap()).unwrap()
+    }
+
+    async fn send(s: &mut Client, cmd: WsClientMsg) {
+        let data = serde_json::to_string(&cmd).unwrap();
+        s.send(tokio_tungstenite::tungstenite::Message::Text(data.into())).await.unwrap();
+    }
+
+    /// A greeted client. The server's writer stalls while more than 8 KiB wait for the client to read.
+    async fn watch_client(watcher: SessionWatcher) -> (Client, tokio::task::JoinHandle<()>) {
         let manager = HarnessManager::with_binaries("unused", "unused", "unused");
         *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
-        let rev = Arc::new(AtomicU64::new(1));
-        let rev_stamp = rev.clone();
-        let rev_load = rev.clone();
-        let watcher = SessionWatcher {
-            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, rev_stamp.load(Ordering::SeqCst)))),
-            load: Arc::new(move |_, p, id, _| Some(fixture_transcript(p, id, rev_load.load(Ordering::SeqCst)))),
-        };
-        let app = Router::new().route("/ws/chat", get({
-            let m = manager.clone();
-            move |upgrade: WebSocketUpgrade| {
-                let (m, w) = (m.clone(), watcher.clone());
-                async move { upgrade.on_upgrade(move |ws| serve_ws_with_watcher(ws, m, std::future::ready(vec![]), None, Some(w))) }
-            }
+        let app = Router::new().route("/ws/chat", get(move |upgrade: WebSocketUpgrade| {
+            let (m, w) = (manager.clone(), watcher.clone());
+            async move { upgrade.on_upgrade(move |ws| serve_ws_with_watcher(ws, m, std::future::ready(vec![]), None, Some(w))) }
         }));
         let (client, server) = tokio::io::duplex(8192);
         let serving = tokio::spawn(async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() });
         let (mut socket, _) = tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client).await.unwrap();
-        let next = async |s: &mut tokio_tungstenite::WebSocketStream<DuplexStream>| -> WsServerMsg {
-            let f = timeout(Duration::from_secs(3), s.next()).await.unwrap().unwrap().unwrap();
-            serde_json::from_str(f.to_text().unwrap()).unwrap()
-        };
         assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
-        let send = async |s: &mut tokio_tungstenite::WebSocketStream<DuplexStream>, cmd: WsClientMsg| {
-            let data = serde_json::to_string(&cmd).unwrap();
-            s.send(tokio_tungstenite::tungstenite::Message::Text(data.into())).await.unwrap();
+        (socket, serving)
+    }
+
+    /// Clients apply `session_not_found` to whichever session they watch when it arrives, so switching must silence the
+    /// session left behind whether its failing load is still running or its error already waits behind a slow socket.
+    #[tokio::test]
+    async fn rapid_rewatch_never_reports_the_previous_session_as_missing() {
+        // The first load of `a` succeeds; this many later, the miss tolerance is used up.
+        const LAST_LOAD: u64 = WATCH_MISS_TOLERANCE as u64 + 1;
+        let watch = |id: &str| WsClientMsg::WatchSession { provider: Provider::Claude, session_id: id.into(), supports_delta: false };
+        let answer = async |s: &mut Client| match next(s).await {
+            WsServerMsg::SessionSnapshot { transcript } => transcript.id,
+            WsServerMsg::Error { code, .. } => code,
+            other => panic!("unexpected {other:?}"),
         };
+        let loaded = async |loads: &AtomicU64, count: u64| {
+            let reached = async { while loads.load(Ordering::SeqCst) < count { tokio::time::sleep(Duration::from_millis(5)).await; } };
+            timeout(Duration::from_secs(5), reached).await.unwrap();
+            // Let the watch task act on a load that has just returned.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let switch = async |load_in_flight: bool| {
+            let (a_loads, b_loads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let (a, b, stamps) = (a_loads.clone(), b_loads.clone(), a_loads.clone());
+            let (mut socket, serving) = watch_client(SessionWatcher {
+                // Each load changes the stamp, so `a` is loaded again on every poll.
+                stamp: Arc::new(move |_, id| Some(fixture_stamp(id, stamps.load(Ordering::SeqCst)))),
+                load: Arc::new(move |_, provider, id, _| {
+                    let mut found = fixture_transcript(provider, id, 1);
+                    if id == "b" { b.fetch_add(1, Ordering::SeqCst); return Some(found); }
+                    // Too large to finish sending until the client reads, which stalls every later frame.
+                    found.transcript.title = "a".repeat(64 * 1024);
+                    let load = a.fetch_add(1, Ordering::SeqCst);
+                    let give_up = Instant::now() + Duration::from_secs(5);
+                    while load_in_flight && load == LAST_LOAD && b.load(Ordering::SeqCst) == 0 && Instant::now() < give_up {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    (load == 0).then_some(found)
+                }),
+            })
+            .await;
+            send(&mut socket, watch("a")).await;
+            loaded(&a_loads, LAST_LOAD + 1).await;
+            send(&mut socket, watch("b")).await;
+            loaded(&b_loads, 1).await;
+            assert_eq!(answer(&mut socket).await, "a", "sent before the switch");
+            assert_eq!(answer(&mut socket).await, "b", "load in flight: {load_in_flight}");
+
+            // An id rejected without a load is superseded the same way, but still reported to a client that stays on it.
+            for id in ["", "b"] { send(&mut socket, watch(id)).await; }
+            assert_eq!(answer(&mut socket).await, "b", "rejected id");
+            send(&mut socket, watch("")).await;
+            assert_eq!(answer(&mut socket).await, "session_not_found");
+            serving.abort();
+        };
+        tokio::join!(switch(false), switch(true));
+    }
+
+    #[tokio::test]
+    async fn watch_session_pushes_initial_and_live_session_snapshots() {
+        let rev = Arc::new(AtomicU64::new(1));
+        let rev_stamp = rev.clone();
+        let rev_load = rev.clone();
+        let (mut socket, serving) = watch_client(SessionWatcher {
+            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, rev_stamp.load(Ordering::SeqCst)))),
+            load: Arc::new(move |_, p, id, _| Some(fixture_transcript(p, id, rev_load.load(Ordering::SeqCst)))),
+        })
+        .await;
         let provider = Provider::Antigravity;
         for id in ["conv-1", "conv-2"] {
             send(&mut socket, WsClientMsg::WatchSession { provider, session_id: id.into(), supports_delta: false }).await;
@@ -901,7 +977,8 @@ mod mobile_alert_tests {
             }),
         };
         let (tx, mut rx) = mpsc::channel(8);
-        let watch = tokio::spawn(watch_session(manager.clone(), tx, watcher, Provider::Claude, "sess-delta".into(), 9, true));
+        let active_gen = Arc::new(AtomicU64::new(9));
+        let watch = tokio::spawn(watch_session(manager.clone(), tx, watcher, Provider::Claude, "sess-delta".into(), 9, active_gen, true));
 
         let first = timeout(Duration::from_secs(3), rx.recv()).await.unwrap();
         let Some(Outgoing::Watch { generation: 9, msg: WsServerMsg::SessionSnapshot { transcript: base }, .. }) = first else {

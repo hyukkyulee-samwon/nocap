@@ -134,7 +134,7 @@ struct Manifest {
 
 fn manifest(text: &str) -> Manifest {
     let mut out = Manifest::default();
-    let mut lines = text.trim_start_matches('\u{feff}').lines().peekable();
+    let mut lines = text.trim_prefix('\u{feff}').lines().peekable();
     if lines.peek().map(|s| s.trim_end()) == Some("---") {
         lines.next();
         let mut header = lines.by_ref().take_while(|s| !matches!(s.trim_end(), "---" | "...")).peekable();
