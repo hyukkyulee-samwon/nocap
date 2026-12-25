@@ -616,6 +616,12 @@ func resolvedNotificationDrainInterval(isSystemAsleep: Bool, isScreenAsleep: Boo
     return isUIVisible ? 3.0 : 5.0
 }
 
+func resolvedUIVisibility(isPopoverShown: Bool, isWindowVisible: Bool, isMiniaturized: Bool, isOccluded: Bool,
+                          keepAwakeForBankedRedeem: Bool) -> Bool {
+    // A covered window keeps the active cadence while a banked redeem is close: polling is also how a dead daemon gets restarted.
+    isPopoverShown || (isWindowVisible && !isMiniaturized && (!isOccluded || keepAwakeForBankedRedeem))
+}
+
 func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
                          isUIVisible: Bool, isKeepAwakeNeeded: Bool, keepAwakeForBankedRedeem: Bool,
                          hasArmedBankedRedeem: Bool = false,
@@ -722,7 +728,8 @@ final class RadarStore: ObservableObject {
         // Active bot runs hold keep-awake; pending Needs You items and interrupted threads never hold keep-awake.
         return (remote?.desired_enabled ?? remote?.enabled ?? rememberedRemote) || hasActiveTurn || hasActiveBotRun || keepAwakeForBankedRedeem
     }
-    func startPolling(cadence: PollCadence = .active) { setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
+    private(set) var hasStartedPolling = false
+    func startPolling(cadence: PollCadence = .active) { hasStartedPolling = true; setPollingCadence(cadence, immediateIfStale: true); fetchSetupStatus(); fetchUpdateStatus() }
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
     private func pollTick() { lastPollDate = Date(); refresh(forceBackend: false); refreshKeepAwakeSignals() }
     func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity(); fetchBotActivity() }
@@ -2778,7 +2785,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private static let apiCreditPairedKey = "nocap.apiCreditWebSyncPairedAccounts", pageZoomKey = "nocap.pageZoom", windowAutosave = "nocap.main", emptyJSONArray = Data("[]".utf8)
 
     private var canUseUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
-    private var isUIVisible: Bool { popover?.isShown == true || (mainWindow?.isVisible == true && mainWindow?.isMiniaturized != true) }
+    private var isUIVisible: Bool {
+        resolvedUIVisibility(isPopoverShown: popover?.isShown == true, isWindowVisible: mainWindow?.isVisible == true,
+                             isMiniaturized: mainWindow?.isMiniaturized == true,
+                             isOccluded: mainWindow?.occlusionState.contains(.visible) != true,
+                             keepAwakeForBankedRedeem: store.isKeepAwakeForBankedRedeem)
+    }
     private var isSuspended: Bool { isSystemAsleep || isScreenAsleep || isSessionLocked }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -3463,6 +3475,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func windowDidBecomeKey(_ n: Notification) { refreshNotificationAuthStatus() }
     func windowDidMiniaturize(_ n: Notification) { refreshAdaptivePolling() }
     func windowDidDeminiaturize(_ n: Notification) { refreshAdaptivePolling(immediateIfStale: true) }
+    func windowDidChangeOcclusionState(_ n: Notification) {
+        // Before startPolling runs, an early poll would make it skip its own as "fresh".
+        guard store.hasStartedPolling else { refreshAdaptivePolling(); return }
+        refreshAdaptivePolling(immediateIfStale: true); drainPendingNotifications()
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         activeSyncs.values.forEach { $0.cancel() }; webDelegate.stopVoice(); sender.orderOut(nil); refreshAdaptivePolling(); return false
     }
@@ -4002,6 +4019,15 @@ private func testNativeShell() throws {
     precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false) == 0)
     precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: false, isUIVisible: true) == 3)
     precondition(resolvedNotificationDrainInterval(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: false, isUIVisible: false) == 5)
+    precondition(resolvedUIVisibility(isPopoverShown: false, isWindowVisible: true, isMiniaturized: false, isOccluded: false, keepAwakeForBankedRedeem: false))
+    precondition(!resolvedUIVisibility(isPopoverShown: false, isWindowVisible: true, isMiniaturized: false, isOccluded: true, keepAwakeForBankedRedeem: false))
+    precondition(!resolvedUIVisibility(isPopoverShown: false, isWindowVisible: true, isMiniaturized: true, isOccluded: false, keepAwakeForBankedRedeem: false))
+    precondition(!resolvedUIVisibility(isPopoverShown: false, isWindowVisible: false, isMiniaturized: false, isOccluded: false, keepAwakeForBankedRedeem: false))
+    precondition(resolvedUIVisibility(isPopoverShown: true, isWindowVisible: false, isMiniaturized: false, isOccluded: true, keepAwakeForBankedRedeem: false))
+    // A close banked redeem keeps a covered window active, but does not change closed or minimized windows.
+    precondition(resolvedUIVisibility(isPopoverShown: false, isWindowVisible: true, isMiniaturized: false, isOccluded: true, keepAwakeForBankedRedeem: true))
+    precondition(!resolvedUIVisibility(isPopoverShown: false, isWindowVisible: true, isMiniaturized: true, isOccluded: true, keepAwakeForBankedRedeem: true))
+    precondition(!resolvedUIVisibility(isPopoverShown: false, isWindowVisible: false, isMiniaturized: false, isOccluded: true, keepAwakeForBankedRedeem: true))
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: true).interval == 60)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: true, keepAwakeForBankedRedeem: false).interval == 120)
