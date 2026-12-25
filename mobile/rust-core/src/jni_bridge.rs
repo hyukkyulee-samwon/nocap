@@ -54,7 +54,10 @@ fn to_jstr(env: &JNIEnv, value: &str) -> jstring { env.new_string(value).map(JSt
 #[optimize(size)]
 pub(crate) fn format_jni_symbol(class: &CStr, method: &CStr, sig: &CStr) -> String {
     let raw_class = format!("{}", class.display());
-    let clean_class = raw_class.trim_prefix('L').trim_suffix(';');
+    let clean_class = raw_class
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(&raw_class);
     format!("{clean_class}::{}{}", method.display(), sig.display())
 }
 

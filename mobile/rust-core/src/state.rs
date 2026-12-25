@@ -529,8 +529,12 @@ impl MobileStateStore {
                     inner.awaiting_snapshot.retain(|id| heads.contains_key(id));
                     inner.gap_buffered.retain(|id| heads.contains_key(id));
                     inner.ordered.retain(|id, st| heads.get(id).is_some_and(|t| t.epoch == st.epoch()));
+                    if inner.ui.epoch.is_none() {
+                        inner.discovered.clear();
+                    } else {
+                        inner.discovered.retain(|id| heads.contains_key(id));
+                    }
                 }
-                inner.discovered.clear();
                 inner.grace_evict_on_next_poll.clear();
                 inner.ui.selected_thread_id = inner.ui.selected_thread_id.take().filter(|id| threads.iter().any(|t| &t.thread_id == id));
                 (inner.ui.epoch, inner.ui.capabilities, inner.ui.cook_order, inner.ui.threads) = (Some(epoch), capabilities, cook_order, threads);
