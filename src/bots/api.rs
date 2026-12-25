@@ -11,12 +11,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
     BotManager,
     models::{
-        BotError, BotRunTrigger, CreateBotRequest, DispatchRunOutcome, GateDecision,
+        BotError, CreateBotRequest, DispatchRunOutcome, GateDecision,
         MAX_RUN_HISTORY_PER_BOT, RespondNeedsYouRequest, RunNowRequest, UpdateBotRequest,
     },
     templates,
@@ -66,6 +67,9 @@ struct RunDeniedBody {
     started: bool,
     status: &'static str,
     gate: GateDecision,
+    /// Set when the run was held for the next quota reset (`defer_until_reset`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deferred_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,7 +365,16 @@ pub fn parse_optional_json<T: DeserializeOwned + Default>(body: &[u8]) -> Result
 /// Maps `DispatchRunOutcome` to HTTP status codes (`202` started, `200` gate-denied, `409` running)
 /// while preserving wire compatibility for both `{ ok, started, gate, run_id }` clients and
 /// `DispatchRunOutcome` tagged-enum deserializers.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn map_dispatch_outcome(outcome: DispatchRunOutcome) -> (StatusCode, serde_json::Value) {
+    map_run_outcome(outcome, None)
+}
+
+/// [`map_dispatch_outcome`] plus the wake time of a denied run that was held for a quota reset.
+fn map_run_outcome(
+    outcome: DispatchRunOutcome,
+    deferred_until: Option<DateTime<Utc>>,
+) -> (StatusCode, serde_json::Value) {
     match outcome {
         DispatchRunOutcome::Started { run_id, gate } => (
             StatusCode::ACCEPTED,
@@ -383,6 +396,7 @@ pub fn map_dispatch_outcome(outcome: DispatchRunOutcome) -> (StatusCode, serde_j
                 started: false,
                 status: "denied",
                 gate,
+                deferred_until,
             })
             .unwrap_or_else(
                 |_| serde_json::json!({ "ok": false, "started": false, "status": "denied" }),
@@ -577,17 +591,9 @@ async fn run_bot(State(mgr): MgrState, Path(raw_id): Path<String>, body: Bytes) 
         Ok(r) => r,
         Err(err) => return bot_error_response(err),
     };
-    match mgr
-        .dispatch_run(
-            &id,
-            BotRunTrigger::Manual,
-            req.bypass_schedule,
-            req.bypass_gate,
-        )
-        .await
-    {
-        Ok(outcome) => {
-            let (status, payload) = map_dispatch_outcome(outcome);
+    match mgr.run_now(&id, &req).await {
+        Ok((outcome, deferred_until)) => {
+            let (status, payload) = map_run_outcome(outcome, deferred_until);
             (status, Json(payload)).into_response()
         }
         Err(err) => bot_error_response(err),
@@ -790,6 +796,18 @@ mod tests {
         assert_eq!(json["ok"], false);
         assert_eq!(json["started"], false);
         assert_eq!(json["gate"]["deny_reason"], "quota_depleted_or_banked_trap");
+        assert!(json.get("deferred_until").is_none(), "absent unless the run is held");
+        let parsed: DispatchRunOutcome = serde_json::from_value(json).unwrap();
+        assert!(matches!(parsed, DispatchRunOutcome::Denied { gate } if gate == deny_gate));
+
+        let (status, json) = map_run_outcome(
+            DispatchRunOutcome::Denied {
+                gate: deny_gate.clone(),
+            },
+            Some(now),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["deferred_until"], serde_json::json!(now));
         let parsed: DispatchRunOutcome = serde_json::from_value(json).unwrap();
         assert!(matches!(parsed, DispatchRunOutcome::Denied { gate } if gate == deny_gate));
 

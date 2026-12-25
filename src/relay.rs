@@ -32,6 +32,7 @@ struct CachedPreview {
     preview: RemoteRelayPreview,
     remote_scoped: bool,
     created_at: Instant,
+    failed_launches: u32,
 }
 
 fn preview_cache() -> &'static StdMutex<HashMap<String, CachedPreview>> {
@@ -63,8 +64,9 @@ struct InFlightLaunchGuard {
 }
 
 impl InFlightLaunchGuard {
+    // The preview stays cached until its TTL so an identical retry can still be validated and
+    // answered from `LaunchEntry::Done`; any other request for it is refused there.
     fn succeed(mut self, dedupe_key: String, thread_id: &str) {
-        consume_cached_preview(&self.pid);
         {
             let now = Instant::now();
             let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -88,6 +90,8 @@ impl InFlightLaunchGuard {
                     .map(|(k, _)| k);
                 let Some(oldest) = oldest else { break };
                 guard.remove(&oldest);
+                // Without its `Done` entry the preview could be launched a second time.
+                preview_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&oldest);
             }
             guard.insert(
                 self.pid.clone(),
@@ -104,6 +108,7 @@ impl InFlightLaunchGuard {
     }
 
     fn fail(mut self, err: &str) {
+        note_failed_launch(&self.pid);
         {
             let mut guard = launched_cache().lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.pid);
@@ -126,13 +131,14 @@ impl Drop for InFlightLaunchGuard {
     }
 }
 
-fn launch_key(pid: &str, req: &RemoteRelayExecuteReq, prompt: &str) -> String {
+fn launch_key(pid: &str, req: &RemoteRelayExecuteReq, shared: bool, prompt: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     pid.hash(&mut h);
     req.target_provider.as_str().hash(&mut h);
     req.cwd.hash(&mut h);
     req.create_worktree.hash(&mut h);
+    shared.hash(&mut h);
     prompt.hash(&mut h);
     format!("{pid}:{:016x}", h.finish())
 }
@@ -147,7 +153,7 @@ fn cache_preview(mut preview: RemoteRelayPreview, remote_scoped: bool) -> Remote
         let Some(oldest) = guard.iter().min_by_key(|(_, v)| v.created_at).map(|(k, _)| k.clone()) else { break };
         guard.remove(&oldest);
     }
-    guard.insert(id, CachedPreview { preview: preview.clone(), remote_scoped, created_at: now });
+    guard.insert(id, CachedPreview { preview: preview.clone(), remote_scoped, created_at: now, failed_launches: 0 });
     preview
 }
 
@@ -162,9 +168,22 @@ fn peek_cached_preview(id: &str, remote_caller: bool) -> Option<RemoteRelayPrevi
     Some(entry.preview.clone())
 }
 
-fn consume_cached_preview(id: &str) {
+fn note_failed_launch(id: &str) {
     let mut guard = preview_cache().lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(id);
+    if let Some(entry) = guard.get_mut(id) {
+        entry.failed_launches += 1;
+    }
+}
+
+/// Deterministic per launch, so a caller that lost the reply (or whose request was dropped while the
+/// thread was starting) re-attaches instead of starting a second one. The harness also remembers
+/// failures by command id, so a launch that is known to have failed gets a fresh one.
+fn relay_command_id(pid: &str, dedupe_key: &str) -> String {
+    let guard = preview_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(pid).map_or(0, |entry| entry.failed_launches) {
+        0 => format!("relay:{dedupe_key}"),
+        n => format!("relay:{dedupe_key}:retry{n}"),
+    }
 }
 
 #[derive(Default)]
@@ -839,13 +858,46 @@ pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: 
     if !dash.accounts.iter().any(|a| a.enabled && a.provider == target_kind) {
         return Ok(());
     }
-    let plan = crate::routing::plan_execution(
-        dash,
-        &crate::routing::RoutingQuery {
-            provider: Some(target_kind),
-            ..Default::default()
-        },
-    );
+    let query = crate::routing::RoutingQuery {
+        provider: Some(target_kind),
+        ..Default::default()
+    };
+    let is_active = |a: &crate::models::PublicAccount| {
+        a.enabled && a.provider == target_kind && a.is_active_local
+    };
+    if dash.accounts.iter().any(is_active) {
+        // The spawned CLI uses the active local login, so a healthy inactive backup is no help.
+        let mut active = dash.clone();
+        active.accounts.retain(is_active);
+        let plan = crate::routing::plan_execution(&active, &query);
+        if plan.ready_to_launch || plan.alternative.is_some() {
+            return Ok(());
+        }
+        let Some((rec, acc)) = plan
+            .selected
+            .as_ref()
+            .and_then(|r| active.accounts.iter().find(|a| a.id == r.account_id).map(|a| (r, a)))
+        else {
+            return Err("target_not_ready".into());
+        };
+        // Routing reports an empty account with a reserve as protected, which would hide that it
+        // is out of quota (and any banked reset that could refill it).
+        let reason = if crate::routing::resolve_model_quota(acc, None).depleted {
+            let can_redeem = rec.banked_count > 0
+                && (acc.banked_resets.is_empty()
+                    || acc.banked_resets.iter().any(|b| {
+                        b.usable_now != Some(false)
+                            && b.effective_expires_at.or(b.expires_at).is_none_or(|exp| exp > dash.generated_at)
+                    }));
+            if can_redeem { "target_banked_reset_required" } else { "target_not_ready" }
+        } else if rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0) {
+            "target_protected_capacity"
+        } else {
+            "target_not_ready"
+        };
+        return Err(reason.into());
+    }
+    let plan = crate::routing::plan_execution(dash, &query);
     if !plan.ready_to_launch && plan.alternative.is_none() {
         if plan.blocking_reason.as_deref() == Some("Protected capacity")
             || plan
@@ -911,7 +963,6 @@ pub async fn execute_relay_handoff(
     if req.target_provider == preview.source_provider {
         return Err("same_provider".into());
     }
-    check_target_dispatch_readiness(dash, req.target_provider)?;
     let shared = if harness.is_remote() {
         if !preview.preserve_remote_shared {
             return Err("thread_not_found".into());
@@ -921,7 +972,7 @@ pub async fn execute_relay_handoff(
         req.preserve_remote_shared.unwrap_or(preview.preserve_remote_shared)
     };
     let prompt = assemble_relay_prompt(&preview, &req.included_section_ids, req.custom_prompt.as_deref());
-    let dedupe_key = launch_key(pid, req, &prompt);
+    let dedupe_key = launch_key(pid, req, shared, &prompt);
     enum LaunchSlot {
         AlreadyDone(Result<String, String>),
         WaitForInFlight {
@@ -957,6 +1008,8 @@ pub async fn execute_relay_handoff(
                 rx: rx.clone(),
             },
             None => {
+                // Only a new launch needs quota; a retry of a finished one just wants its reply.
+                check_target_dispatch_readiness(dash, req.target_provider)?;
                 let (tx, rx) = watch::channel(None);
                 guard.insert(
                     pid.to_owned(),
@@ -1013,7 +1066,7 @@ pub async fn execute_relay_handoff(
                 continue_from: None,
                 settings: None,
                 initial_prompt: Some(prompt),
-                command_id: None,
+                command_id: Some(relay_command_id(pid, &dedupe_key)),
                 create_worktree: req.create_worktree,
             },
             preview.source_thread_id,
@@ -1728,7 +1781,7 @@ while read -r _; do :; done
     }
 
     #[tokio::test]
-    async fn execute_consumes_preview_id_on_success_and_deduplicates_concurrent_launches() {
+    async fn execute_replays_identical_launches_and_refuses_changed_ones() {
         let dir = Fixture::new();
         let harness = dir.harness(snapshot());
         let dash = dashboard();
@@ -1762,12 +1815,43 @@ while read -r _; do :; done
             "must spawn only 1 relay child thread alongside source"
         );
 
-        // Once succeeded, `preview_id` is consumed from `preview_cache`: subsequent reuse fails closed.
-        let reuse_err = execute_relay_handoff(&harness, &dash, &exec_req, false)
-            .await
-            .unwrap_err();
-        assert_eq!(reuse_err, "preview_expired");
+        // A retry after a lost reply replays the same thread, even if the quota is gone by then.
+        let account = serde_json::from_value(json!({
+            "id": "empty", "provider": "claude", "source": "manual", "enabled": true, "label": "Empty",
+            "windows": [{"id": "seven_day", "label": "Weekly", "window_seconds": 604800, "remaining_percent": 0.0}]
+        }))
+        .unwrap();
+        let store = PersistedStore { accounts: vec![account], ..Default::default() };
+        let depleted = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+        assert!(check_target_dispatch_readiness(&depleted, Provider::Claude).is_err());
+        let replay = execute_relay_handoff(&harness, &depleted, &exec_req, false).await.unwrap();
+        assert_eq!(replay.thread_id, rep1.thread_id);
         assert_eq!(harness.list_threads().len(), 2);
+
+        // Any other request on the launched preview is refused.
+        let mutations: [fn(&mut RemoteRelayExecuteReq); 4] = [
+            |r| r.custom_prompt = Some("Something else".into()),
+            |r| r.included_section_ids = vec!["plan".into()],
+            |r| r.target_provider = Provider::Antigravity,
+            |r| r.preserve_remote_shared = Some(true),
+        ];
+        for mutate in mutations {
+            let mut other = exec_req.clone();
+            mutate(&mut other);
+            assert_eq!(execute_relay_handoff(&harness, &dash, &other, false).await.unwrap_err(), "preview_expired");
+        }
+        assert_eq!(harness.list_threads().len(), 2);
+
+        // The command id is deterministic, so even without the launch cache the harness re-attaches.
+        launched_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+        let reattached = execute_relay_handoff(&harness, &dash, &exec_req, false).await.unwrap();
+        assert_eq!(reattached.thread_id, rep1.thread_id);
+        assert_eq!(harness.list_threads().len(), 2);
+
+        // A launch known to have failed must not replay the harness's remembered failure.
+        assert_eq!(relay_command_id(&pid, "key"), "relay:key");
+        note_failed_launch(&pid);
+        assert_eq!(relay_command_id(&pid, "key"), "relay:key:retry1");
 
         harness.shutdown().await;
     }

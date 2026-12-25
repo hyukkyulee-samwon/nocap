@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 
@@ -21,6 +22,37 @@ pub const MAX_BACKOFF_MINS: i64 = 60;
 /// Post-wake / startup grace window (2 minutes) during which a due `Scheduled` or `CatchUp` run
 /// denied solely by `StaleQuota` preserves its due `next_run_at` while background quota sync refreshes.
 pub const WAKE_STALE_QUOTA_GRACE_SECS: i64 = 120;
+
+/// Settling time after a quota reset before a held run is retried, so the post-reset sync can land.
+pub const DEFERRED_WAKE_BUFFER_SECS: i64 = 15;
+
+/// At most this many held runs are woken in any rolling [`DEFERRED_WAKE_WINDOW`].
+pub const MAX_DEFERRED_WAKES_PER_WINDOW: usize = 2;
+pub const DEFERRED_WAKE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Rolling-window pacer that keeps a quota reset from releasing every held bot at once.
+#[derive(Debug, Default)]
+pub(crate) struct WakePacer {
+    wakes: VecDeque<Instant>,
+}
+
+impl WakePacer {
+    /// Claims a wake slot at `at`, or reports how long until one frees up.
+    pub(crate) fn try_acquire(&mut self, at: Instant) -> Result<(), Duration> {
+        let age = |wake: &Instant| at.saturating_duration_since(*wake);
+        while self.wakes.front().is_some_and(|w| age(w) >= DEFERRED_WAKE_WINDOW) {
+            self.wakes.pop_front();
+        }
+        if self.wakes.len() < MAX_DEFERRED_WAKES_PER_WINDOW {
+            self.wakes.push_back(at);
+            return Ok(());
+        }
+        Err(self
+            .wakes
+            .front()
+            .map_or(DEFERRED_WAKE_WINDOW, |w| DEFERRED_WAKE_WINDOW - age(w)))
+    }
+}
 
 /// Inter-tick wall-clock jump (3 minutes, >> 15s cadence) indicating system sleep/wake.
 pub const WAKE_GAP_DETECT_SECS: i64 = 180;
@@ -647,15 +679,56 @@ pub fn plan_catch_up(
     }
 }
 
+/// Whether a held run could start at `now`, quota aside. Outside active hours it simply stays held.
+pub(crate) fn can_wake_deferred(bot: &BotSpec, rt: &BotRuntimeState, now: DateTime<Utc>) -> bool {
+    bot.enabled
+        && rt.deferred_until.is_some()
+        && !is_bot_currently_running(rt)
+        && !is_active_unskewed_backoff(rt.backoff_until, now)
+        && is_within_active_hours(
+            bot.schedule.active_hours.as_ref(),
+            &bot.schedule.timezone,
+            now,
+        )
+}
+
+/// Dispatches a held run as a catch-up, leaving a still-upcoming regular slot untouched.
+pub(crate) fn deferred_wake_action(
+    bot: &BotSpec,
+    rt: &BotRuntimeState,
+    now: DateTime<Utc>,
+) -> DueAction {
+    DueAction::Dispatch {
+        trigger: BotRunTrigger::CatchUp,
+        next_run_at: rt
+            .next_run_at
+            .filter(|&next| next > now)
+            .or_else(|| compute_next_run(&bot.schedule, now).ok().flatten()),
+    }
+}
+
 /// Plans the full scheduler state transition for `(bot, rt)` at `now`, ensuring:
 /// - Missed multi-hour backlogs collapse into **at most 1** `CatchUp` run with `next_run_at` immediately
 ///   advanced strictly past `now`.
 /// - Overlapping slots while a bot is already running are skipped cleanly without triggering a
 ///   false post-run catch-up.
 /// - Transient-failure backoff (`backoff_until > now`) holds dispatch until the window elapses.
+/// - Runs held for a quota reset (`deferred_until`) wake once that time passes, for any schedule kind.
 pub fn plan_due_action(bot: &BotSpec, rt: &BotRuntimeState, now: DateTime<Utc>) -> DueAction {
     if !bot.enabled {
         return DueAction::NotDue;
+    }
+
+    if let Some(def_at) = rt.deferred_until
+        && can_wake_deferred(bot, rt, now)
+    {
+        if def_at <= now {
+            return deferred_wake_action(bot, rt, now);
+        }
+        // Hold for the reset unless a regular slot comes first.
+        if rt.next_run_at.is_none_or(|due| due >= def_at) {
+            return DueAction::NotDue;
+        }
     }
 
     if matches!(bot.schedule.schedule, BotScheduleKind::ManualOnly) {
@@ -725,70 +798,127 @@ pub fn backoff_duration(consecutive_failures: u32) -> chrono::Duration {
 /// 1. Expires stale `Needs You` inbox items (`mgr.expire_needs_you(now)`).
 /// 2. Evaluates all bots via [`plan_due_action`], dispatching at most one `Scheduled` or `CatchUp`
 ///    run per due bot and preserving `next_run_at` on `ConcurrencyLimited` or post-wake `StaleQuota`.
+/// 3. Wakes runs held for a quota reset, oldest first, at most
+///    [`MAX_DEFERRED_WAKES_PER_WINDOW`] per rolling [`DEFERRED_WAKE_WINDOW`].
+#[allow(dead_code, reason = "the scheduler loop also needs the throttle delay")]
 pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
+    let _ = run_tick_at(mgr, now, Instant::now()).await;
+}
+
+/// [`run_tick`] with an explicit monotonic time for the wake pacer. Returns how long until the next
+/// held run may be woken when some were left waiting.
+pub(crate) async fn run_tick_at(
+    mgr: &Arc<crate::bots::BotManager>,
+    now: DateTime<Utc>,
+    mono_now: Instant,
+) -> Option<Duration> {
     let in_wake_grace = mgr.note_scheduler_tick(now);
     let _ = mgr.expire_needs_you(now).await;
 
-    for (bot, mut rt, action, backoff_clamped) in mgr.plan_scheduler_tick_at(now).await {
-        match action {
-            DueAction::NotDue => {
-                if backoff_clamped
-                    && let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await
-                {
+    let is_deferred_wake = |rt: &BotRuntimeState, action: &DueAction| {
+        rt.deferred_until.is_some_and(|at| at <= now) && matches!(action, DueAction::Dispatch { .. })
+    };
+    let (mut held, regular): (Vec<_>, Vec<_>) = mgr
+        .plan_scheduler_tick_at(now)
+        .await
+        .into_iter()
+        .partition(|(_, rt, action, _)| is_deferred_wake(rt, action));
+
+    // Quota may have come back before the held wake time (early sync, banked reset, account switch).
+    for (bot, rt) in mgr.deferred_runs_admitted_early(now).await {
+        // A regular slot firing this very tick already covers the held run.
+        if regular.iter().any(|(b, _, action, _)| {
+            b.id == bot.id && matches!(action, DueAction::Dispatch { .. })
+        }) {
+            continue;
+        }
+        let action = deferred_wake_action(&bot, &rt, now);
+        held.push((bot, rt, action, false));
+    }
+    held.sort_by_key(|(_, rt, _, _)| rt.deferred_until);
+
+    for planned in regular {
+        apply_planned_action(mgr, planned, in_wake_grace, now).await;
+    }
+
+    for planned in held {
+        if !mgr.has_free_run_slot() {
+            mgr.keep_quota_signal();
+            return Some(DEFERRED_WAKE_WINDOW);
+        }
+        if let Err(wait) = mgr.try_acquire_deferred_wake(mono_now) {
+            mgr.keep_quota_signal();
+            return Some(wait);
+        }
+        apply_planned_action(mgr, planned, in_wake_grace, now).await;
+    }
+    None
+}
+
+async fn apply_planned_action(
+    mgr: &Arc<crate::bots::BotManager>,
+    (bot, mut rt, action, backoff_clamped): (BotSpec, BotRuntimeState, DueAction, bool),
+    in_wake_grace: bool,
+    now: DateTime<Utc>,
+) {
+    match action {
+        DueAction::NotDue => {
+            if backoff_clamped
+                && let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await
+            {
+                tracing::warn!(
+                    bot_id = %bot.id,
+                    error = %err,
+                    "failed to persist clamped backoff_until in scheduler tick"
+                );
+            }
+        }
+        DueAction::AdvanceOnly { next_run_at } => {
+            if rt.next_run_at != next_run_at || backoff_clamped {
+                rt.next_run_at = next_run_at;
+                if let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await {
                     tracing::warn!(
                         bot_id = %bot.id,
                         error = %err,
-                        "failed to persist clamped backoff_until in scheduler tick"
+                        "failed to persist updated next_run_at in scheduler tick"
                     );
                 }
             }
-            DueAction::AdvanceOnly { next_run_at } => {
-                if rt.next_run_at != next_run_at || backoff_clamped {
-                    rt.next_run_at = next_run_at;
-                    if let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await {
-                        tracing::warn!(
-                            bot_id = %bot.id,
-                            error = %err,
-                            "failed to persist updated next_run_at in scheduler tick"
-                        );
-                    }
-                }
+        }
+        DueAction::Dispatch {
+            trigger,
+            next_run_at,
+        } => {
+            if backoff_clamped {
+                let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt.clone(), now).await;
             }
-            DueAction::Dispatch {
-                trigger,
-                next_run_at,
-            } => {
-                if backoff_clamped {
-                    let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt.clone(), now).await;
-                }
-                match mgr
-                    .dispatch_scheduled_run_at(&bot.id, trigger, next_run_at, in_wake_grace, now)
-                    .await
-                {
-                    Ok(crate::bots::DispatchRunOutcome::ConcurrencyLimited) => {
-                        // Preserve `rt.next_run_at <= now` so the next tick retries once a slot frees.
-                        // When `catch_up_missed == false`, refresh `next_run_at` to `now` so a multi-minute
-                        // global concurrency wait (> 120s) is not mistaken for a missed sleep slot and dropped.
-                        if !bot.schedule.catch_up_missed
-                            && rt.next_run_at.is_some_and(|due| due < now)
-                        {
-                            rt.next_run_at = Some(now);
-                            let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
-                        }
-                    }
-                    Ok(crate::bots::DispatchRunOutcome::AlreadyRunning { .. }) => {
-                        rt.next_run_at = next_run_at;
+            match mgr
+                .dispatch_scheduled_run_at(&bot.id, trigger, next_run_at, in_wake_grace, now)
+                .await
+            {
+                Ok(crate::bots::DispatchRunOutcome::ConcurrencyLimited) => {
+                    // Preserve `rt.next_run_at <= now` so the next tick retries once a slot frees.
+                    // When `catch_up_missed == false`, refresh `next_run_at` to `now` so a multi-minute
+                    // global concurrency wait (> 120s) is not mistaken for a missed sleep slot and dropped.
+                    if !bot.schedule.catch_up_missed
+                        && rt.next_run_at.is_some_and(|due| due < now)
+                    {
+                        rt.next_run_at = Some(now);
                         let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            bot_id = %bot.id,
-                            ?trigger,
-                            error = %err,
-                            "scheduled bot dispatch returned error"
-                        );
-                    }
+                }
+                Ok(crate::bots::DispatchRunOutcome::AlreadyRunning { .. }) => {
+                    rt.next_run_at = next_run_at;
+                    let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        ?trigger,
+                        error = %err,
+                        "scheduled bot dispatch returned error"
+                    );
                 }
             }
         }
@@ -805,24 +935,36 @@ pub fn spawn_scheduler(mgr: Arc<crate::bots::BotManager>) -> tokio::task::JoinHa
         }
         let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let wake = mgr.quota_wake_notifier();
+        // Set while the pacer is holding back runs that are otherwise ready to go.
+        let mut next_held_wake: Option<tokio::time::Instant> = None;
 
         loop {
+            let held_wake = async {
+                match next_held_wake {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 changed = cancel_rx.changed() => {
                     match changed {
                         Ok(()) if *cancel_rx.borrow() => break,
                         Err(_) => break,
-                        Ok(()) => {}
+                        Ok(()) => continue,
                     }
                 }
-                _ = ticker.tick() => {
-                    if *cancel_rx.borrow() {
-                        break;
-                    }
-                    run_tick(&mgr, Utc::now()).await;
-                }
+                _ = wake.notified() => mgr.keep_quota_signal(),
+                _ = held_wake => {}
+                _ = ticker.tick() => {}
             }
+            if *cancel_rx.borrow() {
+                break;
+            }
+            next_held_wake = run_tick_at(&mgr, Utc::now(), Instant::now())
+                .await
+                .map(|wait| tokio::time::Instant::now() + wait);
         }
     })
 }
@@ -847,6 +989,72 @@ mod tests {
             schedule,
             ..BotSpec::default()
         }
+    }
+
+    #[test]
+    fn wake_pacer_admits_two_per_rolling_window() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut pacer = WakePacer::default();
+        assert_eq!(pacer.try_acquire(at(0)), Ok(()));
+        assert_eq!(pacer.try_acquire(at(4_000)), Ok(()));
+        assert_eq!(pacer.try_acquire(at(4_000)), Err(Duration::from_secs(6)));
+        assert_eq!(pacer.try_acquire(at(9_999)), Err(Duration::from_millis(1)));
+        // Rolling, not fixed: only the first wake has aged out.
+        assert_eq!(pacer.try_acquire(at(10_000)), Ok(()));
+        assert_eq!(pacer.try_acquire(at(10_000)), Err(Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn held_runs_wake_once_due_for_every_schedule_kind_and_respect_backoff_and_hours() {
+        let now = utc(2026, 12, 20, 10, 0, 20);
+        let next = utc(2026, 12, 20, 12, 0, 0);
+        let schedule = |schedule, active_hours| BotSchedule {
+            schedule,
+            active_hours,
+            timezone: "UTC".to_owned(),
+            catch_up_missed: true,
+        };
+        let cron = || BotScheduleKind::Cron {
+            expr: "0 */2 * * *".to_owned(),
+        };
+        let held = |until| BotRuntimeState {
+            next_run_at: Some(next),
+            deferred_until: Some(until),
+            ..Default::default()
+        };
+        let wake = |next_run_at| DueAction::Dispatch {
+            trigger: BotRunTrigger::CatchUp,
+            next_run_at,
+        };
+
+        // The regular slot stays where it is.
+        let bot = make_bot(schedule(cron(), None));
+        assert_eq!(plan_due_action(&bot, &held(now), now), wake(Some(next)));
+        let later = now + chrono::Duration::seconds(1);
+        assert_eq!(plan_due_action(&bot, &held(later), now), DueAction::NotDue);
+
+        let manual = make_bot(schedule(BotScheduleKind::ManualOnly, None));
+        let mut rt = held(now);
+        rt.next_run_at = None;
+        assert_eq!(plan_due_action(&manual, &rt, now), wake(None));
+
+        let mut backing_off = held(now);
+        backing_off.backoff_until = Some(now + chrono::Duration::minutes(5));
+        assert_eq!(plan_due_action(&bot, &backing_off, now), DueAction::NotDue);
+
+        let hours = ActiveHours {
+            start_hour: 11,
+            end_hour: 20,
+        };
+        let daytime = make_bot(schedule(cron(), Some(hours)));
+        assert_eq!(plan_due_action(&daytime, &held(now), now), DueAction::NotDue);
+        let opened = utc(2026, 12, 20, 11, 0, 0);
+        assert_eq!(plan_due_action(&daytime, &held(now), opened), wake(Some(next)));
+
+        let mut disabled = bot;
+        disabled.enabled = false;
+        assert_eq!(plan_due_action(&disabled, &held(now), now), DueAction::NotDue);
     }
 
     #[test]

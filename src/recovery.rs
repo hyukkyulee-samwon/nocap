@@ -195,29 +195,52 @@ async fn git_cmd(
         if with_excludes {
             cmd.args(GIT_EXCLUDE_PATHSPECS);
         }
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let mut bytes = Vec::new();
-        child.stdout.take()?.take(limit as u64).read_to_end(&mut bytes).await.ok()?;
-        if bytes.len() == limit {
-            let _ = child.kill().await;
-            match bytes.iter().rposition(|&b| b == b'\n') {
-                Some(pos) => bytes.truncate(pos + 1),
-                None => bytes.clear(),
-            }
-        } else if !child.wait().await.ok()?.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        collect_git_output(cmd, limit).await
     })
     .await
     .ok()
     .flatten()
+}
+
+fn killed_by_signal(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            tracing::warn!(signal, "git was killed by a signal; ignoring its output");
+            return true;
+        }
+    }
+    let _ = status;
+    false
+}
+
+/// Runs a prepared git command, keeping at most `limit` bytes of whole lines. The child is always
+/// reaped, and output from a failed or signal-killed git is discarded.
+pub(crate) async fn collect_git_output(mut cmd: Command, limit: usize) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    child.stdout.take()?.take(limit as u64).read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() == limit {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => bytes.truncate(pos + 1),
+            None => bytes.clear(),
+        }
+    } else {
+        let status = child.wait().await.ok()?;
+        if killed_by_signal(&status) || !status.success() {
+            return None;
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn inspect_git_workspace(
