@@ -71,7 +71,14 @@ struct TRNeedsYouItem: Decodable, Identifiable, Equatable {
         return nativeDisplayText(combined, maskEmails: true)
     }
 }
+struct TRBotSpecSummary: Decodable { let enabled: Bool? }
+struct TRBotSummary: Decodable {
+    let spec: TRBotSpecSummary?
+    let next_run_at: String?
+    var isScheduled: Bool { spec?.enabled != false && next_run_at != nil }
+}
 struct TRBotsListResponse: Decodable {
+    let bots: [TRBotSummary]?
     let active_run_count, pending_needs_you_count: Int?
     let pending_items: [TRNeedsYouItem]?
 }
@@ -194,6 +201,13 @@ struct TRWindow: Decodable {
 
     var isProvider5hWindow: Bool { isPrimary5hWindow && id != "manual-session" }
     var isAggregateWeeklyWindow: Bool { !isScopedSecondaryWindow && !isPrimary5hWindow && hasWeeklyCadence }
+    func isResetElapsed(at now: Date) -> Bool {
+        guard let dt = parseISO8601Date(resets_at) else { return false }
+        return dt <= now
+    }
+    func effectiveRemainingPercent(at now: Date) -> Double? {
+        isResetElapsed(at: now) ? 100.0 : remaining_percent
+    }
 }
 
 struct TRAccount: Decodable, Identifiable {
@@ -322,10 +336,10 @@ func formatShortDurationHours(_ hrs: Double, omitZeroHours: Bool = true) -> Stri
     return (omitZeroHours && h == 0) ? "\(max(1, m))m" : "\(h)h\(m)m"
 }
 
-func primaryWindowPercent(_ acc: TRAccount) -> Double? {
-    if let weekly = acc.aggregateWeeklyWindow { return weekly.remaining_percent }
+func primaryWindowPercent(_ acc: TRAccount, now: Date = Date()) -> Double? {
+    if let weekly = acc.aggregateWeeklyWindow { return weekly.effectiveRemainingPercent(at: now) }
     guard !acc.isWeeklyOnly else { return nil }
-    return (acc.sessionWindow ?? acc.windows.first { !$0.isScopedSecondaryWindow })?.remaining_percent
+    return (acc.sessionWindow ?? acc.windows.first { !$0.isScopedSecondaryWindow })?.effectiveRemainingPercent(at: now)
 }
 
 // Declaration order is the physical channel order in both the status item and the mixer.
@@ -350,8 +364,8 @@ private enum MixerChannel: String, CaseIterable {
         dash.accounts.filter { $0.provider == rawValue }
     }
 
-    func remaining(in dash: TRDashboard) -> Double? {
-        meanPercent(accounts(in: dash).filter(\.enabled).compactMap(primaryWindowPercent))
+    func remaining(in dash: TRDashboard, now: Date = Date()) -> Double? {
+        meanPercent(accounts(in: dash).filter(\.enabled).compactMap { primaryWindowPercent($0, now: now) })
     }
 }
 
@@ -382,34 +396,39 @@ private struct Recovery {
     }
 }
 
-func computeOverallRemainingPercent(_ dash: TRDashboard) -> Int? {
+func computeOverallRemainingPercent(_ dash: TRDashboard, now: Date = Date()) -> Int? {
     var totalRem = 0.0, totalCap = 0.0
     for acc in dash.accounts where acc.enabled {
         if let rem = acc.token_estimate.remaining_weekly_tokens, acc.token_estimate.weekly_capacity_tokens > 0 {
-            totalRem += Double(rem); totalCap += Double(acc.token_estimate.weekly_capacity_tokens)
+            let cap = Double(acc.token_estimate.weekly_capacity_tokens)
+            let effectiveRem = (acc.aggregateWeeklyWindow?.isResetElapsed(at: now) == true) ? cap : Double(rem)
+            totalRem += effectiveRem; totalCap += cap
         }
     }
     if totalCap > 0 { return Int(((totalRem / totalCap) * 100.0).rounded().clamped(to: 0...100)) }
-    let pcts = dash.accounts.filter(\.enabled).compactMap(primaryWindowPercent)
+    let pcts = dash.accounts.filter(\.enabled).compactMap { primaryWindowPercent($0, now: now) }
     return pcts.isEmpty ? nil : Int((pcts.reduce(0, +) / Double(pcts.count)).rounded().clamped(to: 0...100))
 }
 
-func formatMenuBarTitle(_ dash: TRDashboard) -> String {
+func formatMenuBarTitle(_ dash: TRDashboard, now: Date = Date()) -> String {
     let prefix = (dash.service_status ?? []).contains { $0.indicator != "none" && $0.indicator != "unknown" } ? "⚠ " : ""
     switch dash.menu_bar_mode ?? "overall" {
     case "icon": return ""
     case "providers":
         let parts: [String] = MixerChannel.allCases.compactMap { channel in
-            channel.remaining(in: dash).map { "\(providerShortCode(channel.rawValue))\(Int($0.rounded()))" }
+            channel.remaining(in: dash, now: now).map { "\(providerShortCode(channel.rawValue))\(Int($0.rounded()))" }
         }
         if !parts.isEmpty { return prefix + parts.joined(separator: " ") }
     case "top", "cook_first":
-        if let top = dash.recommendations.first(where: \.isEligible),
-           let pct = top.weekly_remaining ?? dash.accounts.first(where: { $0.id == top.account_id }).flatMap(primaryWindowPercent) {
-            return "\(prefix)#1 \(Int(pct.rounded()))%"
+        if let top = dash.recommendations.first(where: \.isEligible) {
+            let acct = dash.accounts.first(where: { $0.id == top.account_id })
+            let resetElapsed = acct?.aggregateWeeklyWindow?.isResetElapsed(at: now) == true
+                || (acct?.aggregateWeeklyWindow == nil && acct?.sessionWindow?.isResetElapsed(at: now) == true)
+            if let pct = (resetElapsed ? nil : top.weekly_remaining) ?? acct.flatMap({ primaryWindowPercent($0, now: now) }) {
+                return "\(prefix)#1 \(Int(pct.rounded()))%"
+            }
         }
     case "urgent_reset":
-        let now = Date()
         enum P: Int { case usableWeekly, weeklyRecovery, session, scopedWeekly }
         var best: (P, Double, String)?
         func take(_ p: P, _ h: Double, _ tag: String) { if best.map({ ($0.0.rawValue, $0.1) > (p.rawValue, h) }) ?? true { best = (p, h, tag) } }
@@ -427,7 +446,7 @@ func formatMenuBarTitle(_ dash: TRDashboard) -> String {
         if let b = best { return "\(prefix)\(b.2.isEmpty ? "" : "\(b.2) ")\(formatShortDurationHours(b.1, omitZeroHours: false))" }
     default: break
     }
-    return computeOverallRemainingPercent(dash).map { "\(prefix)\($0)%" } ?? "\(prefix)--%"
+    return computeOverallRemainingPercent(dash, now: now).map { "\(prefix)\($0)%" } ?? "\(prefix)--%"
 }
 
 func quotaBarColor(_ pct: Double?) -> Color {
@@ -569,10 +588,13 @@ func resolvedNotificationDrainInterval(isSystemAsleep: Bool, isScreenAsleep: Boo
 
 func resolvedPollCadence(isSystemAsleep: Bool, isScreenAsleep: Bool, isSessionLocked: Bool,
                          isUIVisible: Bool, isKeepAwakeNeeded: Bool, keepAwakeForBankedRedeem: Bool,
-                         hasArmedBankedRedeem: Bool = false) -> RadarStore.PollCadence {
+                         hasArmedBankedRedeem: Bool = false,
+                         hasScheduledBots: Bool = false) -> RadarStore.PollCadence {
     if isSystemAsleep { return .paused }
     if isScreenAsleep || isSessionLocked {
-        return keepAwakeForBankedRedeem ? .background : ((isKeepAwakeNeeded || hasArmedBankedRedeem) ? .idleKeepAwake : .paused)
+        if keepAwakeForBankedRedeem { return .background }
+        // Active runs are part of isKeepAwakeNeeded. Scheduled bots need polling too, or a run that starts now is never noticed.
+        return (isKeepAwakeNeeded || hasArmedBankedRedeem || hasScheduledBots) ? .idleKeepAwake : .paused
     }
     return isUIVisible ? .active : .background
 }
@@ -637,6 +659,7 @@ final class RadarStore: ObservableObject {
     @Published private(set) var interruptedThreads: [InterruptedThread] = []
     @Published private(set) var runningAgentCount = 0
     @Published private(set) var activeBotRunCount = 0
+    @Published private(set) var hasScheduledBots = false
     @Published private(set) var needsYouItems: [TRNeedsYouItem] = []
     @Published private(set) var needsYouCount = 0
     @Published private(set) var activityUnavailable = false
@@ -658,7 +681,7 @@ final class RadarStore: ObservableObject {
     private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
     private var lastKnownDesiredRemote = false, lastKnownDesiredRemoteAt: Date?
     private let desiredRemoteFailureTTL: TimeInterval = 600
-    private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?
+    private var lastKeepAwake: Bool?, lastBankedKeepAwake: Bool?, lastArmedBankedRedeem: Bool?, lastHasScheduledBots: Bool?
     private var remoteFailures = 0, activityFailures = 0, botsFailures = 0, needsYouFailures = 0, dashboardFailures = 0
 
     var isKeepAwakeForBankedRedeem: Bool { keepAwakeForBankedRedeem }
@@ -673,10 +696,17 @@ final class RadarStore: ObservableObject {
     func stopPolling() { timer?.invalidate(); timer = nil; cadence = .paused }
     private func pollTick() { lastPollDate = Date(); refresh(forceBackend: false); refreshKeepAwakeSignals() }
     func refreshKeepAwakeSignals() { fetchRemoteStatus(); fetchThreadActivity(); fetchBotActivity() }
+    fileprivate func hasElapsedQuotaWindow(at now: Date = Date()) -> Bool {
+        dashboard?.accounts.contains { acc in
+            acc.enabled && acc.windows.contains { $0.isResetElapsed(at: now) }
+        } ?? false
+    }
     private func publishKeepAwake() {
         let n = isKeepAwakeNeeded
-        if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem || lastArmedBankedRedeem != hasArmedBankedRedeem {
-            lastKeepAwake = n; lastBankedKeepAwake = keepAwakeForBankedRedeem; lastArmedBankedRedeem = hasArmedBankedRedeem
+        if lastKeepAwake != n || lastBankedKeepAwake != keepAwakeForBankedRedeem
+            || lastArmedBankedRedeem != hasArmedBankedRedeem || lastHasScheduledBots != hasScheduledBots {
+            lastKeepAwake = n; lastBankedKeepAwake = keepAwakeForBankedRedeem
+            lastArmedBankedRedeem = hasArmedBankedRedeem; lastHasScheduledBots = hasScheduledBots
             onKeepAwakeChange?(n)
         }
     }
@@ -819,6 +849,7 @@ final class RadarStore: ObservableObject {
         }
     }
 
+    // hasScheduledBots stays set: the schedule outlives a daemon restart, and locked-screen polling has to resume after one.
     fileprivate func clearActiveBotRunsForDaemonDown(notifyStatus: Bool = true) {
         cache.invalidate("bots")
         let changed = activeBotRunCount != 0
@@ -848,6 +879,10 @@ final class RadarStore: ObservableObject {
         if activeBotRunCount != nextActive {
             activeBotRunCount = nextActive
             statusChanged = true
+        }
+        if let bots = response.bots {
+            let scheduled = bots.contains(where: \.isScheduled)
+            if hasScheduledBots != scheduled { hasScheduledBots = scheduled }
         }
         if let inline = response.pending_items {
             let pending = inline.filter { $0.isPending && !$0.id.isEmpty }
@@ -1100,7 +1135,7 @@ final class RadarStore: ObservableObject {
                         self.dashboardFailures = 0
                         let recovered = self.errorText != nil
                         if recovered { self.errorText = nil }
-                        if recovered || self.dashboard?.menu_bar_mode == "urgent_reset" { self.onStatusChange?() }
+                        if recovered || self.dashboard?.menu_bar_mode == "urgent_reset" || self.hasElapsedQuotaWindow() { self.onStatusChange?() }
                     case .updated(let decoded):
                         self.applyDashboard(decoded)
                     case .failed(let error):
@@ -1150,10 +1185,10 @@ private struct MenuBarGauge: Equatable {
         return hasApprovals != other.hasApprovals || hasInterrupted != other.hasInterrupted || levels != other.levels
     }
 
-    init(dashboard: TRDashboard?, hasApprovals: Bool, hasInterrupted: Bool = false) {
+    init(dashboard: TRDashboard?, hasApprovals: Bool, hasInterrupted: Bool = false, now: Date = Date()) {
         self.hasApprovals = hasApprovals
         self.hasInterrupted = hasInterrupted
-        percentages = MixerChannel.allCases.map { channel in dashboard.flatMap(channel.remaining) }
+        percentages = MixerChannel.allCases.map { channel in dashboard.flatMap { channel.remaining(in: $0, now: now) } }
     }
 
     var summary: String {
@@ -1213,21 +1248,24 @@ private struct SegmentedMeter: View {
     var now: Date?
 
     var body: some View {
-        let pct = percent.map { Int($0.clamped(to: 0...100).rounded()) }
-        let value = pct.map { "\($0)%" } ?? "—"
-        let lit = litSegments(percent, count: 16)
+        let isResetting = if let reset, let now { reset <= now } else { false }
+        let effective = isResetting ? 100.0 : percent
+        let pct = effective.map { Int($0.clamped(to: 0...100).rounded()) }
+        let value = isResetting ? "RST" : (pct.map { "\($0)%" } ?? "—")
+        let lit = litSegments(effective, count: 16)
+        let barColor = isResetting ? NocapPalette.green.opacity(0.65) : quotaBarColor(effective)
         HStack(spacing: 6) {
             Text(label).foregroundStyle(.secondary).frame(width: 16, alignment: .leading)
             HStack(spacing: 2) {
                 ForEach(0..<16, id: \.self) { step in
-                    Rectangle().fill(step < lit ? quotaBarColor(percent) : Color.primary.opacity(0.11))
+                    Rectangle().fill(step < lit ? barColor : Color.primary.opacity(0.11))
                 }
             }.frame(height: 7)
-            Text(value).frame(width: 34, alignment: .trailing)
+            Text(value).foregroundStyle(isResetting ? NocapPalette.green : Color.primary).frame(width: 34, alignment: .trailing)
             if let now {
                 let hours = reset.map { $0.timeIntervalSince(now) / 3600 } ?? 0
-                Text(hours > 0 ? formatShortDurationHours(hours) : "—")
-                    .foregroundStyle(.secondary).frame(width: 49, alignment: .trailing)
+                Text(isResetting ? "reset" : (hours > 0 ? formatShortDurationHours(hours) : "—"))
+                    .foregroundStyle(isResetting ? NocapPalette.green : .secondary).frame(width: 49, alignment: .trailing)
             }
         }
         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -1300,6 +1338,7 @@ private struct AccountPopoverRow: View {
 private struct ChannelHeader: View {
     let channel: MixerChannel
     let accounts: [TRAccount]
+    let now: Date
     let isNext, expanded: Bool
     let toggle: () -> Void
 
@@ -1322,8 +1361,8 @@ private struct ChannelHeader: View {
                     }
                 }.frame(width: 62, alignment: .leading)
                 VStack(spacing: 6) {
-                    SegmentedMeter(label: "5H", percent: meanPercent(enabled.compactMap { $0.sessionWindow?.remaining_percent }))
-                    SegmentedMeter(label: "7D", percent: meanPercent(enabled.compactMap { $0.aggregateWeeklyWindow?.remaining_percent }))
+                    SegmentedMeter(label: "5H", percent: meanPercent(enabled.compactMap { $0.sessionWindow?.effectiveRemainingPercent(at: now) }))
+                    SegmentedMeter(label: "7D", percent: meanPercent(enabled.compactMap { $0.aggregateWeeklyWindow?.effectiveRemainingPercent(at: now) }))
                 }
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).frame(width: 10)
@@ -1650,8 +1689,10 @@ struct MenuBarPopoverView: View {
         return HStack(spacing: 6) {
             NocapLogoBadge()
             Text("nocap").font(.system(size: 14, weight: .bold)).lineLimit(1).fixedSize()
-            if let percent = store.dashboard.flatMap(computeOverallRemainingPercent) {
-                Text("\(percent)%").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            TimelineView(.everyMinute) { context in
+                if let percent = store.dashboard.flatMap({ computeOverallRemainingPercent($0, now: context.date) }) {
+                    Text("\(percent)%").font(.system(size: 11, weight: .medium, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                }
             }
             Spacer(minLength: 0)
             if store.activeBotRunCount > 0 || store.needsYouCount > 0 {
@@ -1744,7 +1785,7 @@ struct MenuBarPopoverView: View {
             ForEach(MixerChannel.allCases, id: \.self) { channel in
                 let accounts = channel.accounts(in: dash)
                 let isNext = best?.provider == channel.rawValue
-                ChannelHeader(channel: channel, accounts: accounts, isNext: isNext, expanded: expanded == channel) {
+                ChannelHeader(channel: channel, accounts: accounts, now: now, isNext: isNext, expanded: expanded == channel) {
                     expanded = expanded == channel ? nil : channel
                 }
                 if expanded == channel {
@@ -2645,10 +2686,14 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 // MARK: - AppDelegate
 
 enum PendingWebAction: Equatable {
-    case openThread(String), switchAccount(String), newChat, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
+    case openThread(String), switchAccount(String), newChat, reopenClosedSession, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
     case bots(tab: String, id: String?)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
+        if case .reopenClosedSession = self {
+            // The listener lives in the lazily mounted sessions view; until its pane grid exists, return false so the queue retries.
+            return "(() => { if (typeof window.__nocapOpenView !== 'function') return false; window.__nocapOpenView('sessions'); if (!document.querySelector('.ws-split-grid')) return false; window.dispatchEvent(new CustomEvent('nocap:reopen-closed-session')); return true; })()"
+        }
         if case .bots(let tab, let id) = self {
             let idArg = id.flatMap { $0.isEmpty ? nil : lit($0) } ?? "undefined"
             return "typeof window.__nocapOpenBots === 'function' ? (window.__nocapOpenBots(\(lit(tab)), \(idArg)), true) : (typeof window.__nocapOpenView === 'function' ? (window.__nocapOpenView('bots'), true) : false)"
@@ -2661,7 +2706,7 @@ enum PendingWebAction: Equatable {
         case .sessions: ("__nocapOpenView", "'sessions'")
         case .notifications: ("__nocapOpenNotifications", "")
         case .settings(let t, let c): ("__nocapOpenSettings", "\(lit(t)), \(c)")
-        case .bots: ("", "")
+        case .bots, .reopenClosedSession: ("", "")
         }
         return "typeof window.\(h) === 'function' ? (window.\(h)(\(a)), true) : false"
     }
@@ -2795,7 +2840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         resolvedPollCadence(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep, isSessionLocked: isSessionLocked,
                             isUIVisible: isUIVisible, isKeepAwakeNeeded: store.isKeepAwakeNeeded,
                             keepAwakeForBankedRedeem: store.isKeepAwakeForBankedRedeem,
-                            hasArmedBankedRedeem: store.isArmedBankedRedeem)
+                            hasArmedBankedRedeem: store.isArmedBankedRedeem,
+                            hasScheduledBots: store.hasScheduledBots)
     }
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
@@ -3256,7 +3302,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         m.addItem(menu("Edit", [it("Undo", Selector(("undo:")), "z"), it("Redo", Selector(("redo:")), "z", [.command, .shift]), sep,
                                 it("Cut", #selector(NSText.cut(_:)), "x"), it("Copy", #selector(NSText.copy(_:)), "c"),
                                 it("Paste", #selector(NSText.paste(_:)), "v"), it("Select All", #selector(NSText.selectAll(_:)), "a")]))
-        m.addItem(menu("View", [it("New Chat", #selector(newChatFromMenu), "n"), sep, it("Reload", #selector(reloadWebView), "r"), sep,
+        m.addItem(menu("View", [it("New Chat", #selector(newChatFromMenu), "n"),
+                                it("Reopen Closed Session", #selector(reopenClosedSessionFromMenu), "T", [.command, .shift]), sep,
+                                it("Reload", #selector(reloadWebView), "r"), sep,
                                 it("Actual Size", #selector(zoomActualSize), "0"), it("Zoom In", #selector(zoomIn), "+"),
                                 it("Zoom In", #selector(zoomIn), "=", hidden: true), it("Zoom Out", #selector(zoomOut), "-"), sep,
                                 it("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.control, .command])]))
@@ -3266,6 +3314,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     @objc private func reloadWebView() { guard let wv = webView else { openDashboardWindow(); return }; if wv.url.map(NocapEndpoint.isLocalURL) != true { webDelegate.loadDashboard(in: wv) } else { wv.reload() } }
     @objc private func newChatFromMenu() { enqueueWebAction(.newChat) }
+    // WebKit offers ⌘⇧T to the page first and only forwards it here when the page did not call preventDefault(), so it runs once.
+    @objc private func reopenClosedSessionFromMenu() {
+        if let e = NSApp.currentEvent, e.type == .keyDown, e.isARepeat { return }
+        enqueueWebAction(.reopenClosedSession)
+    }
     @objc private func zoomIn() { setPageZoom((webView?.pageZoom ?? 1.0) * 1.1) }
     @objc private func zoomOut() { setPageZoom((webView?.pageZoom ?? 1.0) / 1.1) }
     @objc private func zoomActualSize() { setPageZoom(1.0) }
@@ -3284,7 +3337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func updateStatusBar() {
         guard let button = statusItem.button else { return }
         let dashboard = store.errorText == nil ? store.dashboard : nil
-        let title = store.menuBarMode == "icon" ? "" : dashboard.map(formatMenuBarTitle) ?? "--%"
+        let title = store.menuBarMode == "icon" ? "" : dashboard.map { formatMenuBarTitle($0) } ?? "--%"
         let approvals = store.pendingApprovalCount
         let interrupted = store.interruptedCount
         let botsRunning = store.activeBotRunCount
@@ -3620,27 +3673,48 @@ private func testMixer() throws {
     let disabled = fixture.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#)
     let disabledDash = try decoder.decode(TRDashboard.self, from: Data(disabled.utf8))
     precondition(disabledDash.accounts.filter(\.canSwitch).map(\.provider) == ["codex"])
+    let now = parseISO8601Date("2026-01-01T00:00:00Z")!
     let recommended = #"[{"provider":"claude","account_id":"l","label":"L","tier_label":"Pro","headline":"Next"}]"#
     for (mode, title) in [("icon", ""), ("top", "#1 60%"), ("cook_first", "#1 60%"), ("providers", "C100 L60 A20"), ("overall", "60%")] {
         let json = fixture.replacingOccurrences(of: #""recommendations":[]"#, with: #""menu_bar_mode":"\#(mode)","recommendations":\#(recommended)"#)
         let model = try decoder.decode(TRDashboard.self, from: Data(json.utf8))
-        precondition(formatMenuBarTitle(model) == title)
+        precondition(formatMenuBarTitle(model, now: now) == title)
     }
-    let gauge = MenuBarGauge(dashboard: dash, hasApprovals: true)
+    let gauge = MenuBarGauge(dashboard: dash, hasApprovals: true, now: now)
     precondition(gauge.levels == [5, 3, 1] && gauge.image().isTemplate && gauge.image().size == NSSize(width: 18, height: 16))
-    let interruptedGauge = MenuBarGauge(dashboard: dash, hasApprovals: false, hasInterrupted: true)
-    let bothGauge = MenuBarGauge(dashboard: dash, hasApprovals: true, hasInterrupted: true)
+    let interruptedGauge = MenuBarGauge(dashboard: dash, hasApprovals: false, hasInterrupted: true, now: now)
+    let bothGauge = MenuBarGauge(dashboard: dash, hasApprovals: true, hasInterrupted: true, now: now)
     precondition(interruptedGauge != gauge && bothGauge != gauge && bothGauge != interruptedGauge)
     precondition(interruptedGauge.image().isTemplate && bothGauge.image().size == NSSize(width: 18, height: 16))
     precondition(statusBarSummary(channels: gauge.summary, approvals: 0, interrupted: 2) == "nocap · \(gauge.summary) · 2 interrupted")
     precondition(statusBarSummary(channels: gauge.summary, approvals: 1, interrupted: 1) == "nocap · \(gauge.summary) · 1 awaiting approval · 1 interrupted")
     precondition(statusBarSummary(channels: gauge.summary, approvals: 0, interrupted: 0, botsRunning: 1, needsYou: 2)
         == "nocap · \(gauge.summary) · 1 bot running · 2 needs you")
-    let needsYouGauge = MenuBarGauge(dashboard: dash, hasApprovals: 0 > 0 || 2 > 0, hasInterrupted: false)
+    let needsYouGauge = MenuBarGauge(dashboard: dash, hasApprovals: 0 > 0 || 2 > 0, hasInterrupted: false, now: now)
     precondition(needsYouGauge == gauge && needsYouGauge.hasApprovals)
-    let now = parseISO8601Date("2026-01-01T00:00:00Z")!
     precondition(Recovery.upcoming(disabledDash.accounts, now: now).isEmpty)
     precondition(Recovery.upcoming(dash.accounts, now: now).map(\.label) == ["7D 30m", "5H 6h0m"])
+
+    // View-only quota-reset expiry gauge drop (#69550): depleted 0% window drops alarm state once resets_at <= now.
+    let resetExpiryFixture = #"""
+    {"menu_bar_mode":"providers","recommendations":[{"provider":"claude","account_id":"l","label":"L","tier_label":"Pro","headline":"Next","weekly_remaining":0}],
+     "accounts":[{"id":"l","provider":"claude","label":"L","enabled":true,"has_credentials":true,
+      "token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":100,"remaining_weekly_tokens":0},"banked_resets":[],
+      "windows":[{"id":"seven_day","label":"7D","remaining_percent":0,"resets_at":"2026-01-01T06:00:00Z"}]}]}
+    """#
+    let resetDash = try decoder.decode(TRDashboard.self, from: Data(resetExpiryFixture.utf8))
+    let beforeExpiry = parseISO8601Date("2026-01-01T05:59:59Z")!
+    let atExpiry = parseISO8601Date("2026-01-01T06:00:00Z")!
+    precondition(!resetDash.accounts[0].windows[0].isResetElapsed(at: beforeExpiry))
+    precondition(resetDash.accounts[0].windows[0].effectiveRemainingPercent(at: beforeExpiry) == 0)
+    precondition(formatMenuBarTitle(resetDash, now: beforeExpiry) == "L0")
+    precondition(computeOverallRemainingPercent(resetDash, now: beforeExpiry) == 0)
+    precondition(MenuBarGauge(dashboard: resetDash, hasApprovals: false, now: beforeExpiry).levels == [0, 0, 0])
+    precondition(resetDash.accounts[0].windows[0].isResetElapsed(at: atExpiry))
+    precondition(resetDash.accounts[0].windows[0].effectiveRemainingPercent(at: atExpiry) == 100)
+    precondition(formatMenuBarTitle(resetDash, now: atExpiry) == "L100")
+    precondition(computeOverallRemainingPercent(resetDash, now: atExpiry) == 100)
+    precondition(MenuBarGauge(dashboard: resetDash, hasApprovals: false, now: atExpiry).levels == [0, 5, 0])
     for channel in MixerChannel.allCases {
         let target = channel.accounts(in: dash)[0]
         let url = NocapEndpoint.api("accounts/\(target.id)/\(channel.activationRoute)")
@@ -3787,6 +3861,8 @@ private func testNativeShell() throws {
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:") == nil)
     precondition(AppDelegate.switchAccountID(fromAction: "open_dashboard") == nil)
     precondition(PendingWebAction.switchAccount("claude-bak").script.contains("__nocapSwitchAccount"))
+    let reopenScript = PendingWebAction.reopenClosedSession.script
+    precondition(reopenScript.contains("nocap:reopen-closed-session") && reopenScript.contains("__nocapOpenView('sessions')"))
     let botsFleetScript = PendingWebAction.bots(tab: "bots", id: nil).script
     precondition(botsFleetScript.contains(#"window.__nocapOpenBots("bots", undefined)"#) && botsFleetScript.contains("window.__nocapOpenView('bots')"))
     let botsNeedsYouScript = PendingWebAction.bots(tab: "needs_you", id: "ny-42").script
@@ -3902,6 +3978,25 @@ private func testNativeShell() throws {
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: true).interval == 120)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: true).interval == 120)
     precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasArmedBankedRedeem: false).interval == nil)
+    // Scheduled bots keep the 120s locked-screen poll going without holding the Mac awake.
+    precondition(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: false, isSessionLocked: true, isUIVisible: false, isKeepAwakeNeeded: false, keepAwakeForBankedRedeem: false, hasScheduledBots: true).interval == 120)
+    let scheduledBotsPayload = try JSONDecoder().decode(
+        TRBotsListResponse.self,
+        from: Data(#"{"bots":[{"spec":{"enabled":true},"status":"idle","next_run_at":"2026-12-25T12:00:00Z"}],"active_run_count":0,"pending_needs_you_count":0}"#.utf8)
+    )
+    let schedStore = RadarStore()
+    var schedEvents = 0
+    schedStore.onKeepAwakeChange = { _ in schedEvents += 1 }
+    schedStore.applyBotsOutcome(.updated(scheduledBotsPayload))
+    precondition(schedStore.hasScheduledBots && !schedStore.isKeepAwakeNeeded && schedEvents == 1)
+    schedStore.applyBotsOutcome(.failed(URLError(.cannotConnectToHost)))
+    precondition(schedStore.hasScheduledBots && schedEvents == 1)
+    let disabledBotsPayload = try JSONDecoder().decode(
+        TRBotsListResponse.self,
+        from: Data(#"{"bots":[{"spec":{"enabled":false},"status":"paused","next_run_at":"2026-12-25T12:00:00Z"},{"spec":{"enabled":true},"status":"idle","next_run_at":null}],"active_run_count":0,"pending_needs_you_count":0}"#.utf8)
+    )
+    schedStore.applyBotsOutcome(.updated(disabledBotsPayload))
+    precondition(!schedStore.hasScheduledBots && schedEvents == 2)
 }
 try testNativeShell()
 #else
