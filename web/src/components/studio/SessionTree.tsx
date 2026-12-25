@@ -82,17 +82,26 @@ const rowBtn = `flex w-full items-center gap-1.5 rounded-[6px] border border-tra
 const actBtn = 'cursor-pointer rounded-[5px] p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 const hoverBar = 'opacity-0 transition-opacity focus-visible:opacity-100 [@media(hover:none)]:opacity-100 pointer-events-none group-hover/row:pointer-events-auto group-focus-within/row:pointer-events-auto [@media(hover:none)]:pointer-events-auto absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-[5px] border border-[var(--border)] bg-[var(--bg)] px-0.5 shadow-xs group-focus-within/row:opacity-100 group-hover/row:opacity-100';
 
-interface ActionsRef { onOpen: (r: ChatRow) => void; onOpenSplit?: (r: ChatRow) => void; onOpenNative: (s: SessionSummary) => void; onRemoveWorktree?: (root: string) => void; rowByKey: Map<string, ChatRow>; }
-interface RowProps { row: ChatRow; status: AgentStatus; timeLabel: string; selected: boolean; split: boolean; hasSplit: boolean; cleanupRoot: string | null; projectLabel?: string; inbox?: boolean; ko: boolean; privacy: boolean; actionsRef: RefObject<ActionsRef>; }
+// CLIs this chat ran on before its current one, in the order it last left them. One with no session was only passed through.
+const relayOf = (t?: HarnessThreadSummary) => (t?.cli_sessions ?? []).filter(s => s.native_resume_id && s.provider !== t?.provider).map(s => s.provider);
+const relayText = (from: ProviderKind[], to: ProviderKind, ko: boolean) => { const n = from.map(p => providerStyle[p].short), last = n.pop(); return `${ko ? 'CLI 전환' : 'CLI switch'}: ${last} → ${providerStyle[to].short}${n.length ? ` (${ko ? '이전' : 'earlier'}: ${n.join(', ')})` : ''}`; };
+type Pane = 'main' | 'split';
+const PaneMark = ({ pane, ko, className }: { pane: Pane; ko: boolean; className: string }) => { const l = pane === 'split' ? (ko ? '분할 창에 열림' : 'Open in split pane') : (ko ? '기본 창에 열림' : 'Open in main pane');
+  return <span role="img" aria-label={l} title={l} className={'h-[9px] w-[11px] shrink-0 gap-px ' + className}>{(['main', 'split'] as const).map(p => <span key={p} className={'flex-1 rounded-[1.5px] border border-[var(--ink-secondary)] ' + (p === pane ? 'bg-[var(--ink-secondary)]' : '')}/>)}</span>; };
 
-const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, selected, split, hasSplit, cleanupRoot, projectLabel, inbox, ko, privacy, actionsRef }: RowProps) {
+interface ActionsRef { onOpen: (r: ChatRow) => void; onOpenSplit?: (r: ChatRow) => void; onOpenNative: (s: SessionSummary) => void; onRemoveWorktree?: (root: string) => void; rowByKey: Map<string, ChatRow>; }
+interface RowProps { row: ChatRow; status: AgentStatus; timeLabel: string; selected: boolean; pane?: Pane; hasSplit: boolean; cleanupRoot: string | null; projectLabel?: string; inbox?: boolean; ko: boolean; privacy: boolean; actionsRef: RefObject<ActionsRef>; }
+
+const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, selected, pane, hasSplit, cleanupRoot, projectLabel, inbox, ko, privacy, actionsRef }: RowProps) {
   const name = providerStyle[row.provider].short, title = privacy ? (ko ? `${name} 대화` : `${name} chat`) : row.title || (ko ? '새 대화' : 'New chat');
   const wt = inbox ? null : detectWorktree(row.cwd), session = inbox ? undefined : row.session, hasActions = hasSplit || !!session || !!cleanupRoot;
   const latest = () => actionsRef.current.rowByKey.get(row.key) ?? row;
   const onClick = (e: MouseEvent) => (e.altKey && actionsRef.current.onOpenSplit ? actionsRef.current.onOpenSplit : actionsRef.current.onOpen)(latest());
-  const rm = ko ? '워크트리 정리' : 'Remove worktree', sp = ko ? '분할 창에서 열기 (⌥+클릭)' : 'Open in split pane (⌥+Click)', nat = ko ? `${name} 앱에서 열기` : `Open in ${name}`;
-  return <li className="group/row relative">
-    <button type="button" aria-current={selected ? 'true' : undefined} data-split={split || undefined} onClick={onClick} title={privacy ? undefined : title} className={rowBtn}>
+  const relay = relayOf(row.thread), relayLbl = row.thread && relay.length > 0 ? relayText(relay, row.thread.provider, ko) : '', tight = projectLabel || wt ? 'hidden @[240px]:flex' : 'flex';
+  const rm = ko ? '워크트리 정리' : 'Remove worktree', nat = ko ? `${name} 앱에서 열기` : `Open in ${name}`;
+  const sp = (pane === 'split' ? (ko ? '분할 창으로 이동' : 'Go to split pane') : pane === 'main' ? (ko ? '분할 창으로 옮기기 · 서로 바꿈' : 'Move to split pane · swaps panes') : (ko ? '분할 창에서 열기' : 'Open in split pane')) + (ko ? ' (⌥+클릭)' : ' (⌥+Click)');
+  return <li className="group/row relative @container">
+    <button type="button" aria-current={selected ? 'true' : undefined} data-split={pane === 'split' || undefined} onClick={onClick} title={privacy ? undefined : title} className={rowBtn}>
       <span className="flex w-2 shrink-0 justify-center"><StatusDot status={status} ko={ko}/></span>
       <ProviderMark provider={row.provider} size={13} className="text-[var(--ink)]"/>
       <span className="min-w-0 flex-1">
@@ -106,12 +115,13 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
           </span>
         )}
       </span>
+      {relayLbl && <span role="img" aria-label={relayLbl} title={relayLbl} className={'shrink-0 items-center gap-0.5 text-[var(--ink-secondary)] ' + tight}>{relay.map(p => <ProviderMark key={p} provider={p} size={11}/>)}</span>}
       {projectLabel && <span className={pill + ' max-w-[34%]'}>{projectLabel}</span>}
       {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? 'worktree' : wt.slug}</span></span>}
       {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}>{ko ? 'Mac 앱' : 'Mac app'}</span>}
       {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row"/>}
       {row.approvals > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{row.approvals}</span>}
-      {split && <Columns2 size={11} aria-label={ko ? '분할 창에 열림' : 'Open in split pane'} className="shrink-0 text-[var(--ink-muted)]"/>}
+      {pane && <PaneMark pane={pane} ko={ko} className={pane === 'main' ? tight : 'flex'}/>}
       <time dateTime={row.updatedAt} className={'shrink-0 font-mono-num text-[10.5px] font-normal text-[var(--ink-muted)] ' + (hasActions ? 'group-focus-within/row:invisible group-hover/row:invisible' : '')}>{timeLabel}</time>
     </button>
     {hasActions && <span className={hoverBar}>
@@ -120,11 +130,11 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
       {session && <button type="button" onClick={() => { const s = latest().session; if (s) actionsRef.current.onOpenNative(s); }} title={nat} aria-label={nat} className={actBtn}><ArrowUpRight size={13}/></button>}
     </span>}
   </li>;
-}, (a, b) => a.status === b.status && a.timeLabel === b.timeLabel && a.selected === b.selected && a.split === b.split && a.hasSplit === b.hasSplit && a.cleanupRoot === b.cleanupRoot &&
+}, (a, b) => a.status === b.status && a.timeLabel === b.timeLabel && a.selected === b.selected && a.pane === b.pane && a.hasSplit === b.hasSplit && a.cleanupRoot === b.cleanupRoot &&
   a.projectLabel === b.projectLabel && a.inbox === b.inbox && a.ko === b.ko && a.privacy === b.privacy && a.row.key === b.row.key && a.row.title === b.row.title && a.row.provider === b.row.provider &&
   a.row.state === b.row.state && a.row.approvals === b.row.approvals && a.row.cwd === b.row.cwd && Boolean(a.row.session) === Boolean(b.row.session) && Boolean(a.row.thread) === Boolean(b.row.thread) &&
   a.row.session?.cli_resumable === b.row.session?.cli_resumable && a.row.session?.profile_label === b.row.session?.profile_label &&
-  a.row.matchSnippet === b.row.matchSnippet && a.row.matchRole === b.row.matchRole);
+  a.row.matchSnippet === b.row.matchSnippet && a.row.matchRole === b.row.matchRole && relayOf(a.row.thread).join() === relayOf(b.row.thread).join());
 
 interface Group { key: string; name: string; pathHint?: string; cwd: string | null; root: string | null; status: AgentStatus; needsYouCount: number; latest: number; rows: ChatRow[]; recent: ChatRow[]; archived: ChatRow[]; }
 
@@ -185,7 +195,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
   const inboxSecs: [AgentStatus, ChatRow[]][] = [['needs_you', index.inbox.needsYou], ['working', index.inbox.working], ['done', index.inbox.done]];
   const inboxTotal = index.inbox.needsYou.length + index.inbox.working.length + index.inbox.done.length;
   const renderRow = (row: ChatRow, status: AgentStatus, inbox?: boolean, projectLabel?: string) => (
-    <WorkspaceRow key={row.key} row={row} status={status} timeLabel={formatRelativeTime(row.time || row.updatedAt, ko, now)} selected={selectedKeys.has(row.key)} split={splitKeys.has(row.key)}
+    <WorkspaceRow key={row.key} row={row} status={status} timeLabel={formatRelativeTime(row.time || row.updatedAt, ko, now)} selected={selectedKeys.has(row.key)} pane={splitKeys.has(row.key) ? 'split' : splitKeys.size > 0 && selectedKeys.has(row.key) ? 'main' : undefined}
       hasSplit={hasSplit} cleanupRoot={inbox ? null : index.cleanupByKey.get(row.key) ?? null} projectLabel={projectLabel} inbox={inbox} ko={ko} privacy={privacy} actionsRef={actionsRef}/>
   );
   const activeTabCls = 'te-key-primary flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] px-1 py-1 text-[11px] font-semibold';
