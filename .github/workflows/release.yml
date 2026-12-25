@@ -139,6 +139,9 @@ jobs:
     runs-on: macos-15
     permissions:
       contents: read
+    env:
+      # The runner's default Xcode has no macOS 26 SDK, which the speech code needs to compile.
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
     steps:
       - name: Checkout immutable commit
         uses: actions/checkout@v4
@@ -190,6 +193,8 @@ jobs:
           set -euo pipefail
           ditto -c -k --sequesterRsrc --keepParent nocap.app nocap-macos-arm64.zip
           shasum -a 256 nocap-macos-arm64.zip > nocap-macos-arm64.zip.sha256
+          # The updater up to v1.9.3 verifies a download only if it finds a file of this name.
+          cp nocap-macos-arm64.zip.sha256 SHA256SUMS
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -198,6 +203,7 @@ jobs:
           path: |
             nocap-macos-arm64.zip
             nocap-macos-arm64.zip.sha256
+            SHA256SUMS
           if-no-files-found: error
           retention-days: 7
 
@@ -223,6 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c nocap-macos-arm64.zip.sha256
+          cmp nocap-macos-arm64.zip.sha256 SHA256SUMS
 
       - name: Publish immutable release asset
         id: publish
@@ -307,6 +314,10 @@ jobs:
               MISSING_ASSETS+=("nocap-macos-arm64.zip.sha256")
             fi
 
+            if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not any(a["name"]=="SHA256SUMS" for a in d.get("assets",[])))' "$TMP_REL"; then
+              MISSING_ASSETS+=("SHA256SUMS")
+            fi
+
             if [ "${#MISSING_ASSETS[@]}" -gt 0 ]; then
               gh release upload "$TAG" "${MISSING_ASSETS[@]}"
             fi
@@ -315,6 +326,7 @@ jobs:
               "$TAG"
               "nocap-macos-arm64.zip"
               "nocap-macos-arm64.zip.sha256"
+              "SHA256SUMS"
               "--title" "nocap $TAG"
               "--generate-notes"
               "--verify-tag"
