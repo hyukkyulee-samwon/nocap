@@ -206,6 +206,8 @@ data class ThreadRecoveryState(
     @SerialName("dismissed_marker") val dismissedMarker: String? = null,
     @SerialName("loaded_marker") val loadedMarker: String? = null,
     @SerialName("last_command_id") val lastCommandId: String? = null,
+    /** The prompt sent with [lastCommandId], while it is unknown whether the Mac received it. */
+    @SerialName("unconfirmed_prompt") val unconfirmedPrompt: String? = null,
     val error: String? = null,
     @SerialName("allow_write") val allowWrite: Boolean = true,
     val offline: Boolean = false,

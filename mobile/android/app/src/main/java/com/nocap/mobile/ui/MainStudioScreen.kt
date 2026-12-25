@@ -323,8 +323,9 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val showApproval = thread != null && (showApprovals || review != null) && snapshot != null &&
         (approvals.isNotEmpty() || thread.pendingApprovalCount == 0uL || submittedApproval != null)
     // Don't pause just because approval is pending: only an actual sheet covers the chat.
-    val approvalSheetVisible = showApproval && (ApprovalChoices(approvals, null, submittedApproval, approvalAck).remaining.isNotEmpty() ||
-        (submittedApproval != null && approvalAck?.ok != true))
+    val approvalsUpToDate = thread != null && SentTurnRules.currentSnapshot(state, thread.threadId) != null
+    val approvalSheetVisible = showApproval &&
+        !ApprovalChoices(approvals, null, submittedApproval, approvalAck).finished(approvalsUpToDate)
     val sideSheetVisible = side != null && !side.returning
     val goHome: () -> Unit = {
         studio.showHome()
@@ -630,7 +631,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
                 // Sheets opened from a chat belong to it, so they wear its skin too.
                 if (switcher) SessionSwitcher(state, session, studio, skin) { switcher = false }
-                if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff, studio::executeRelayHandoff)
+                if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff, studio::continueRelayHandoff)
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 if (showApproval) {
                     key(thread?.threadId, review, studio.linkVersion) {
@@ -638,7 +639,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             showApprovals = false
                             studio.closeApproval()
                         }, submitted = submittedApproval, ack = approvalAck, skin = skin, initialApprovalId = review?.approvalId,
-                            workspace = thread?.cwd, onResolve = studio::resolveApproval)
+                            workspace = thread?.cwd, upToDate = approvalsUpToDate, onResolve = studio::resolveApproval)
                     }
                 }
             }

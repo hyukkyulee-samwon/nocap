@@ -1,0 +1,40 @@
+package com.nocap.mobile.ui
+
+import com.nocap.mobile.core.AttachmentRules
+import com.nocap.mobile.core.ChatItem
+import com.nocap.mobile.core.MobileUiState
+import com.nocap.mobile.core.ThreadSnapshot
+
+/** Works out from the Mac's own transcript whether a turn whose acknowledgement was lost got there. */
+internal object SentTurnRules {
+    /** Allowance for the phone's clock running ahead of the Mac's. */
+    const val CLOCK_SKEW_MS = 30_000L
+
+    /**
+     * [threadId]'s snapshot once it has caught up with the thread index the Mac sent on reconnecting.
+     * Until then the snapshot can be the one cached before the connection dropped.
+     */
+    fun currentSnapshot(state: MobileUiState, threadId: String): ThreadSnapshot? {
+        if (state.connection.status != "connected") return null
+        val head = state.threads.find { it.threadId == threadId } ?: return null
+        return state.activeSnapshot?.takeIf {
+            it.thread.threadId == threadId && it.epoch == head.epoch && it.seq >= head.lastSeq
+        }
+    }
+
+    /** The user messages already there when a turn is sent, so an earlier identical prompt is not mistaken for it. */
+    fun userMessageIds(state: MobileUiState, threadId: String): Set<String> =
+        state.activeSnapshot?.takeIf { it.thread.threadId == threadId }?.items.orEmpty()
+            .filter(::isUserMessage).mapTo(HashSet()) { it.id }
+
+    fun wasDelivered(
+        items: List<ChatItem>, prompt: String, attachmentCount: Int, sentAtMs: Long, knownItemIds: Set<String> = emptySet(),
+    ): Boolean = items.asReversed().any { item ->
+        isUserMessage(item) && item.id !in knownItemIds &&
+            item.text.trim() == prompt.trim() &&
+            AttachmentRules.parseAttachments(item.metadata).size == attachmentCount &&
+            GroupingText.millis(item.timestamp) >= sentAtMs - CLOCK_SKEW_MS
+    }
+
+    private fun isUserMessage(item: ChatItem) = item.role == "user" && item.kind == "message"
+}

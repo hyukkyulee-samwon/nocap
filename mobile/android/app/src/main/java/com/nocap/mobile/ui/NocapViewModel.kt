@@ -33,6 +33,7 @@ import com.nocap.mobile.NocapApplication
 import com.nocap.mobile.NocapConnectionService
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import com.nocap.mobile.ui.bots.BotsController
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -48,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -140,8 +142,14 @@ internal fun networkRecovery(
 
 internal data class TrackedCommand(
     val id: String, val message: WsClientMsg, val ack: CommandAckState? = null, val uncertain: Boolean = false,
+    val sentAtMs: Long = 0L,
+    /** For a turn: the user messages the chat already had when it was first sent. */
+    val knownItemIds: Set<String> = emptySet(),
+    /** An unconfirmed turn that the chat's next snapshot will show to be delivered or lost. */
+    val awaitingSnapshot: Boolean = false,
 )
 
+@Serializable
 data class PendingAttachment(
     val localId: String,
     val name: String,
@@ -454,6 +462,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val pendingAttachmentsMap = mutableStateMapOf<String, List<PendingAttachment>>()
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
+    private var snapshotTimeout: Job? = null
+    /** Held here so a notification tap can aim it before the Bots tab is on screen. */
+    internal val bots = BotsController(viewModelScope, onPendingNeedsYou = nocapApp.alertNotifier::retractResolvedNeedsYou)
     internal var relay by mutableStateOf<RelayHandoffState?>(null)
         private set
     private var relayJob: Job? = null
@@ -494,10 +505,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val stopBgCallback: () -> Unit = {
         quotasState.update { it.copy(backgroundKeepAlive = false) }
     }
+    private val commandPendingProbe: () -> Boolean = { commandPending }
 
     init {
         runtime.ensureHandle()
         nocapApp.onStopBackgroundRequested = stopBgCallback
+        runtime.commandPending = commandPendingProbe
         viewModelScope.launch {
             runtime.unreadable.collect { id ->
                 if (id == handle) report(text(R.string.vm_state_unreadable))
@@ -622,6 +635,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     }
                 }
                 if (!connected || prior.epoch != next.epoch) markUnconfirmed()
+                settleSentTurns(next)
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
@@ -849,9 +863,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         clearSessionWatches()
         runtime.retireHandle()
         ackTimeout?.cancel()
+        snapshotTimeout?.cancel()
         activeOwner = null
         commands.clear()
         pendingAttachmentsMap.clear()
+        saved.remove<String>(KEY_SENT_ATTACHMENTS)
+        bots.syncEnvironment(BotPermissions(online = false, allowWrite = false, allowApprovals = false), null)
         submittedApproval = null
         readPositions = null
         cancelNavigation()
@@ -1190,7 +1207,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
         val (owner, command) = commands.entries.find { it.value.id == ack.commandId } ?: return null
-        finish(owner, command.copy(ack = ack, uncertain = false))
+        finish(owner, command.copy(ack = ack, uncertain = false, awaitingSnapshot = false))
         if (command.uncertain && session.value.error == command.ack?.error) clearError()
         return command.message
     }
@@ -1208,16 +1225,67 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val owner = activeOwner ?: return
         val pending = commands.getValue(owner)
         val error = text(R.string.vm_unconfirmed)
-        finish(owner, pending.copy(ack = CommandAckState(pending.id, false, error), uncertain = true))
+        finish(owner, pending.copy(
+            ack = CommandAckState(pending.id, false, error), uncertain = true,
+            awaitingSnapshot = pending.message is WsClientMsg.SendTurn,
+        ))
         report(error)
     }
 
+    /**
+     * Looks for unconfirmed turns in the transcript the Mac sent since. A delivered one counts as acknowledged.
+     * One that is missing goes back to the composer, but stays unconfirmed in case it shows up later.
+     */
+    private fun settleSentTurns(ui: MobileUiState) {
+        for ((owner, command) in commands.toMap()) {
+            val message = command.message as? WsClientMsg.SendTurn ?: continue
+            if (!command.uncertain) continue
+            val snapshot = SentTurnRules.currentSnapshot(ui, message.threadId)
+            if (snapshot == null) {
+                if (command.awaitingSnapshot && canLoadSnapshot(ui, message.threadId)) startSnapshotTimeout()
+            } else if (SentTurnRules.wasDelivered(
+                    snapshot.items, message.prompt, message.attachments.size, command.sentAtMs, command.knownItemIds,
+                )) {
+                commands[owner] = command.copy(
+                    ack = CommandAckState(command.id, true, threadId = message.threadId),
+                    uncertain = false, awaitingSnapshot = false,
+                )
+                if (session.value.error == command.ack?.error) clearError()
+            } else if (command.awaitingSnapshot) {
+                commands[owner] = command.copy(awaitingSnapshot = false)
+            }
+        }
+    }
+
+    /** Only the selected chat is streamed, so another one's snapshot will not come until it is opened. */
+    private fun canLoadSnapshot(ui: MobileUiState, threadId: String) =
+        ui.connection.status == "connected" && ui.selectedThreadId == threadId
+
+    /** Gives the text back if the snapshot never comes, instead of holding on to it. */
+    private fun startSnapshotTimeout() {
+        if (snapshotTimeout?.isActive == true) return
+        snapshotTimeout = viewModelScope.launch {
+            delay(SNAPSHOT_TIMEOUT_MS)
+            for ((owner, command) in commands.toMap()) {
+                val message = command.message as? WsClientMsg.SendTurn ?: continue
+                if (command.awaitingSnapshot && canLoadSnapshot(state.value, message.threadId)) {
+                    commands[owner] = command.copy(awaitingSnapshot = false)
+                }
+            }
+        }
+    }
+
     private fun submit(owner: String, build: (String) -> WsClientMsg): Boolean {
-        if (commandPending) return false
         val prior = commands[owner]
+        if (commandPending || prior?.awaitingSnapshot == true) return false
         val id = if (prior?.uncertain == true && build(prior.id) == prior.message) prior.id else commandId()
         val message = build(id)
         val uiState = state.value
+        // A retry under the same id may already have been delivered the first time, so it keeps that attempt's marks.
+        val tracked = prior?.takeIf { it.id == id }?.copy(ack = null, uncertain = false) ?: TrackedCommand(
+            id, message, sentAtMs = System.currentTimeMillis(),
+            knownItemIds = if (message is WsClientMsg.SendTurn) SentTurnRules.userMessageIds(uiState, message.threadId) else emptySet(),
+        )
         val pairing = session.value
         val effectiveAllowWrite = pairing.effectiveAllowWrite(uiState)
         val effectiveAllowApprovals = pairing.effectiveAllowApprovals(uiState)
@@ -1229,18 +1297,21 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             else -> null
         }
         if (error != null) {
-            commands[owner] = TrackedCommand(id, message, CommandAckState(id, false, error), uncertain = prior?.id == id)
+            commands[owner] = tracked.copy(ack = CommandAckState(id, false, error), uncertain = prior?.id == id)
             report(error)
             return false
         }
         clearError()
         dismissedProblem = null
-        commands[owner] = TrackedCommand(id, message)
+        commands[owner] = tracked
         activeOwner = owner
         if (owner == CREATE) createNavigation.commandId = id
         ackTimeout = viewModelScope.launch {
             delay(60_000)
-            if (commands[owner]?.id == id && activeOwner == owner) markUnconfirmed()
+            if (commands[owner]?.id == id && activeOwner == owner) {
+                markUnconfirmed()
+                settleSentTurns(state.value)
+            }
         }
         return true
     }
@@ -1558,6 +1629,31 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (restored.isNotEmpty()) {
             pendingAttachmentsMap[threadId] = restored + existing
         }
+    }
+
+    /** Attachments already on the Mac whose turn turned out to be delivered must not go out again. */
+    internal fun dropDeliveredAttachments(threadId: String, delivered: List<AttachmentRef>) {
+        val current = pendingAttachmentsMap[threadId] ?: return
+        val next = current.filterNot { it.toRef() in delivered }
+        if (next.isEmpty()) pendingAttachmentsMap.remove(threadId) else pendingAttachmentsMap[threadId] = next
+    }
+
+    private fun sentAttachments(): Map<String, List<PendingAttachment>> = saved.get<String>(KEY_SENT_ATTACHMENTS)?.let {
+        runCatching { WireJson.decodeFromString<Map<String, List<PendingAttachment>>>(it) }.getOrNull()
+    }.orEmpty()
+
+    /** Keeps the attachments of the turn on its way, across recomposition, rotation and process death. */
+    internal fun holdSentAttachments(threadId: String, items: List<PendingAttachment>) {
+        val held = sentAttachments()
+        val next = if (items.isEmpty()) held - threadId else held + (threadId to items)
+        if (next == held) return
+        if (next.isEmpty()) saved.remove<String>(KEY_SENT_ATTACHMENTS) else saved[KEY_SENT_ATTACHMENTS] = WireJson.encodeToString(next)
+    }
+
+    internal fun takeSentAttachments(threadId: String): List<PendingAttachment> {
+        val items = sentAttachments()[threadId].orEmpty()
+        holdSentAttachments(threadId, emptyList())
+        return items
     }
 
     private fun updatePendingAttachment(
@@ -1889,7 +1985,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    internal fun executeRelayHandoff(request: RemoteRelayExecuteReq) {
+    /** Launches the previewed handoff. A retry sends the same preview id, so the Mac does not start a second chat. */
+    internal fun continueRelayHandoff(request: RemoteRelayExecuteReq) {
         val current = relay ?: return
         val preview = current.preview ?: return
         if (commandPending || current.completed || request.sourceThreadId != current.source.sourceThreadId ||
@@ -2081,14 +2178,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     )
                 }
             } finally {
-                recoveryJobs.remove(threadId)
+                recoveryJobs.remove(threadId, coroutineContext.job)
             }
         }
     }
 
     /**
      * Explicit 1-click user action (`POST /api/remote/threads/{id}/recover`).
-     * NEVER called automatically; strictly gated on `canWrite` and always mints a fresh UUID `commandId`.
+     * NEVER called automatically; strictly gated on `canWrite`. Mints a fresh UUID `commandId`, except to repeat
+     * a request whose answer was lost.
      */
     fun recoverThread(threadId: String, customPrompt: String? = null) {
         val ui = state.value
@@ -2111,7 +2209,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val req = RecoveryRules.buildRecoverRequest(
             customPrompt = customPrompt,
             suggestedPrompt = current.context?.suggestedResumePrompt,
-            commandId = commandId(),
+            commandId = RecoveryRules.retryCommandId(current, customPrompt) ?: commandId(),
         )
         recoveryJobs.remove(threadId)?.cancel()
         val executing = current.copy(
@@ -2119,6 +2217,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             resuming = true,
             dismissing = false,
             lastCommandId = req.commandId,
+            unconfirmedPrompt = null,
             error = null,
         )
         recoveryStates[threadId] = executing
@@ -2139,8 +2238,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     return@launch
                 }
                 if (reply.error == "https_required") {
+                    // Nothing was sent, so an earlier lost request is still the one to repeat.
                     recoveryStates[threadId] = executing.copy(
                         resuming = false,
+                        lastCommandId = current.lastCommandId,
+                        unconfirmedPrompt = current.unconfirmedPrompt,
                         error = text(R.string.recovery_requires_https),
                     )
                     return@launch
@@ -2148,11 +2250,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val decoded = reply.json?.let { runCatching { RecoveryRules.decodeRecoverReply(it) }.getOrNull() }
                 if (reply.error != null || decoded?.ok == false) {
                     val rawErr = decoded?.error ?: decoded?.message ?: reply.error
+                    val lost = RecoveryRules.isUnconfirmed(rawErr)
                     val err = rawErr?.let { code ->
-                        if (code.startsWith("http_")) text(R.string.command_declined)
+                        if (lost) text(R.string.vm_unconfirmed)
+                        else if (code.startsWith("http_")) text(R.string.command_declined)
                         else RecoveryRules.errorResId(code)?.let(::text) ?: code
                     } ?: text(R.string.command_declined)
-                    recoveryStates[threadId] = executing.copy(resuming = false, error = err)
+                    recoveryStates[threadId] = executing.copy(
+                        resuming = false, unconfirmedPrompt = req.prompt.takeIf { lost }, error = err,
+                    )
                     return@launch
                 }
                 clearError()
@@ -2169,11 +2275,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (isActive) {
                     recoveryStates[threadId] = executing.copy(
                         resuming = false,
+                        unconfirmedPrompt = req.prompt,
                         error = text(R.string.vm_unconfirmed),
                     )
                 }
             } finally {
-                recoveryJobs.remove(threadId)
+                recoveryJobs.remove(threadId, coroutineContext.job)
             }
         }
     }
@@ -2256,7 +2363,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     )
                 }
             } finally {
-                recoveryJobs.remove(threadId)
+                recoveryJobs.remove(threadId, coroutineContext.job)
             }
         }
     }
@@ -2289,12 +2396,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         if (code.startsWith("http_")) text(R.string.command_declined)
                         else RecoveryRules.errorResId(code)?.let(::text) ?: code
                     }
-                    relay = loading.copy(executing = false, error = formatted ?: text(R.string.command_declined))
+                    val stale = loading.executing && RelayHandoffState.isStalePreview(reply.error)
+                    val lost = loading.executing && RecoveryRules.isUnconfirmed(reply.error)
+                    relay = loading.copy(
+                        executing = false, previewStale = stale, unconfirmed = loading.unconfirmed || lost,
+                        // The Mac drops a preview once it has launched, so after a lost answer this likely means it did.
+                        error = if (lost || (stale && loading.unconfirmed)) text(R.string.relay_unconfirmed)
+                            else formatted ?: text(R.string.command_declined),
+                    )
                 } else accept(reply.json)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                if (isActive) relay = loading.copy(executing = false,
+                if (isActive) relay = loading.copy(executing = false, unconfirmed = loading.unconfirmed || loading.executing,
                     error = text(if (loading.executing) R.string.relay_unconfirmed else R.string.relay_load_failed))
             }
         }
@@ -2651,16 +2765,36 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             val contentIntent = PendingIntent.getActivity(
                 nocapApp, 0, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val notification = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+            val prefix = if (korean) "[테스트] " else "[Test] "
+            val builder = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
                 .setSmallIcon(R.drawable.ic_nocap)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setVisibility(
+                    if (privacy) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE,
+                )
                 .setAutoCancel(true)
+                .setTimeoutAfter(15 * 60_000L)
                 .setContentIntent(contentIntent)
-                .build()
-            manager.notify(TEST_REMINDER_TAG, TEST_REMINDER_ID, notification)
+            if (!privacy) {
+                val publicTarget = target.copy(creditLabel = "", skipReason = null)
+                val (pubRawTitle, pubBody) = BankedResetReminderRules.buildNotificationCopy(
+                    publicTarget, sampleLead, previewNowMs, korean, privacy = true,
+                )
+                val publicNotification = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+                    .setSmallIcon(R.drawable.ic_nocap)
+                    .setContentTitle(prefix + pubRawTitle)
+                    .setContentText(pubBody)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(pubBody))
+                    .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .build()
+                builder.setPublicVersion(publicNotification)
+            }
+            manager.notify(TEST_REMINDER_TAG, TEST_REMINDER_ID, builder.build())
         }.isSuccess
     }
 
@@ -2701,6 +2835,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
             nocapApp.onStopBackgroundRequested = null
         }
+        if (runtime.commandPending === commandPendingProbe) runtime.commandPending = null
         val keepAliveActive = sessionState.value.paired && nocapApp.alertNotifier.settings.backgroundKeepAlive
         if (!keepAliveActive) {
             runtime.retireHandle()
@@ -2721,6 +2856,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_SELECTED = "selected_thread"
         const val KEY_HOME = "home"
         const val KEY_HOME_TAB_VERSION = "home_tab_version"
+        const val KEY_SENT_ATTACHMENTS = "sent_attachments"
+        const val SNAPSHOT_TIMEOUT_MS = 10_000L
         const val SEARCH_CACHE_TTL_MS = 15_000L
         // Kept outside the "banked_reset_reminder/" tags, which BankedResetReminderScheduler cancels.
         const val TEST_REMINDER_TAG = "banked_reset_reminder_test"

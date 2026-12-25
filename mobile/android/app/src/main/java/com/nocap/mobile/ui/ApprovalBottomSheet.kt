@@ -32,7 +32,7 @@ private val standardDecisions = listOf("accept", "accept_session", "decline", "c
 private val PrettyInput = Json { prettyPrint = true }
 
 internal class ApprovalChoices(
-    approvals: List<ApprovalRequest>, selected: String?, submitted: ApprovalRequest?, ack: CommandAckState?,
+    approvals: List<ApprovalRequest>, selected: String?, private val submitted: ApprovalRequest?, private val ack: CommandAckState?,
 ) {
     private val resolved = submitted?.approvalId?.takeIf { ack?.ok == true }
     val remaining = approvals.filterNot { it.approvalId == resolved }
@@ -44,6 +44,13 @@ internal class ApprovalChoices(
         else -> null
     }
     val rejected = submitted?.takeIf { ack?.ok == false }
+
+    /**
+     * Nothing is left to decide. [upToDate] says the empty list is the Mac's latest, so an answer that failed or
+     * was never confirmed no longer matters. One still on its way keeps the sheet open.
+     */
+    fun finished(upToDate: Boolean): Boolean =
+        remaining.isEmpty() && (submitted == null || ack?.ok == true || (ack != null && upToDate))
 }
 
 internal fun UserInputQuestion.wireAnswers(chosen: List<String>): List<String> =
@@ -64,7 +71,7 @@ internal fun ApprovalRequest.wireAnswers(
 internal fun ApprovalBottomSheet(
     approvals: List<ApprovalRequest>, allowApprovals: Boolean, enabled: Boolean, onDismiss: () -> Unit,
     submitted: ApprovalRequest?, ack: CommandAckState?, skin: ProviderChatSkin? = null,
-    initialApprovalId: String? = null, workspace: String? = null,
+    initialApprovalId: String? = null, workspace: String? = null, upToDate: Boolean = false,
     onResolve: (ApprovalRequest, String, Map<String, List<String>>?) -> Unit,
 ) {
     var selected by remember(initialApprovalId) { mutableStateOf(initialApprovalId) }
@@ -74,7 +81,7 @@ internal fun ApprovalBottomSheet(
     val revisions = remember { mutableMapOf<String, ULong>() }
     val choices = ApprovalChoices(approvals, selected, submitted, ack)
     val request = choices.request
-    if (choices.remaining.isEmpty() && (submitted == null || ack?.ok == true)) {
+    if (choices.finished(upToDate)) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
