@@ -55,6 +55,55 @@ export interface BotEditorSeed {
   bot?: BotView;
   template?: BotTemplate;
   defaultCwd?: string;
+  /** Edits restored on top of the seed (Undo after a discard). The seed itself stays the baseline, so they still count as unsaved. */
+  draft?: Partial<BotDraftForm>;
+}
+
+/** Every raw form control value, exactly as typed. */
+export interface BotDraftForm {
+  name: string;
+  description: string;
+  templateId: string | null;
+  enabled: boolean;
+  providerRoute: ProviderRoute;
+  accountId: string;
+  model: string;
+  cwd: string;
+  prompt: string;
+  permissionMode: BotPermissionMode;
+  worktreeWriteConfirmed: boolean;
+  schedTab: SchedTab;
+  cronExpr: string;
+  everyMins: string;
+  useActiveHours: boolean;
+  startHour: number;
+  endHour: number;
+  timezone: string;
+  catchUpMissed: boolean;
+  minSurplus: string;
+  safetyMargin: string;
+  headroom5h: string;
+  maxAgeMins: string;
+  maxRunsPerDay: string;
+  maxDailySpend: string;
+  triggerTab: TriggerTab;
+  withinHours: string;
+  withinDays: string;
+  minRemUsd: string;
+  allowManual: boolean;
+  timeoutSecs: string;
+  notifySuccess: boolean;
+  notifyNeedsYou: boolean;
+}
+
+export interface BotDraftSnapshot {
+  seed: BotEditorSeed;
+  name: string;
+  description: string;
+  cwd: string;
+  prompt: string;
+  /** The remaining controls, so Undo restores the whole form and not just the text fields. */
+  form?: BotDraftForm;
 }
 
 export interface BotEditorModalProps {
@@ -67,6 +116,8 @@ export interface BotEditorModalProps {
   onClose: () => void;
   onSaveCreate: (req: CreateBotRequest) => Promise<void>;
   onSaveUpdate: (id: string, req: UpdateBotRequest) => Promise<void>;
+  /** Receives unsaved edits the user chose to throw away, so the caller can offer Undo. */
+  onDiscardDraft?: (snapshot: BotDraftSnapshot) => void;
 }
 
 type ProviderRoute = 'auto' | ProviderKind;
@@ -90,6 +141,56 @@ function normalizeTriggerTab(trigger: QuotaTriggerMode | { kind: string }): Trig
   return 'schedule_only';
 }
 
+/** Form values for a seed. Branches a bot does not use get their defaults, never values left over from the previous bot. */
+function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
+  const s = seed.mode === 'edit' ? seed.bot?.spec : undefined;
+  const tpl = s ? undefined : seed.template;
+  const sched = s?.schedule ?? tpl?.default_schedule ?? defaultBotSchedule();
+  const g = s?.gate ?? tpl?.default_gate ?? defaultQuotaGatePolicy();
+  const sk = sched.schedule;
+  const permissionMode = s?.permission_mode ?? tpl?.default_permission ?? 'read_only';
+  return {
+    name: s ? s.name : tpl ? (ko ? tpl.name_ko : tpl.name_en) : '',
+    description: s ? (s.description ?? '') : tpl ? (ko ? tpl.summary_ko : tpl.summary_en) : '',
+    templateId: (s ? s.template_id : tpl?.id) ?? null,
+    enabled: s?.enabled ?? true,
+    providerRoute: s?.provider ?? 'auto',
+    accountId: s?.account_id ?? '',
+    model: s?.model ?? '',
+    cwd: s ? s.cwd : (seed.defaultCwd ?? ''),
+    prompt: s ? s.prompt : tpl ? (ko ? tpl.prompt_ko : tpl.prompt_en) : '',
+    permissionMode,
+    worktreeWriteConfirmed: Boolean(s) && permissionMode === 'worktree_write',
+    schedTab: sk.kind,
+    cronExpr: sk.kind === 'cron' ? sk.expr : '0 9 * * 1-5',
+    everyMins: sk.kind === 'interval' ? String(sk.every_mins) : '180',
+    useActiveHours: Boolean(sched.active_hours),
+    startHour: sched.active_hours?.start_hour ?? 9,
+    endHour: sched.active_hours?.end_hour ?? 22,
+    timezone: sched.timezone || 'local',
+    catchUpMissed: sched.catch_up_missed,
+    minSurplus: String(g.min_surplus_pct),
+    safetyMargin: String(g.safety_margin_pct),
+    headroom5h: String(g.require_5h_headroom_pct),
+    maxAgeMins: String(Math.max(1, Math.round(g.max_quota_age_secs / 60))),
+    maxRunsPerDay: String(g.max_runs_per_day),
+    maxDailySpend: g.max_daily_spend_usd != null ? String(g.max_daily_spend_usd) : '',
+    triggerTab: normalizeTriggerTab(g.trigger),
+    withinHours: g.trigger.kind === 'expiring_banked_reset' ? String(g.trigger.within_hours) : '24',
+    withinDays: g.trigger.kind === 'expiring_api_credit' ? String(g.trigger.within_days) : '7',
+    minRemUsd: g.trigger.kind === 'expiring_api_credit' ? String(g.trigger.min_remaining_usd) : '5',
+    allowManual: g.allow_manual_accounts,
+    timeoutSecs: String(s?.timeout_secs ?? 300),
+    notifySuccess: s?.notify_on_success ?? false,
+    notifyNeedsYou: s?.notify_on_needs_you ?? true,
+  };
+}
+
+function formsDiffer(a: BotDraftForm, b: BotDraftForm): boolean {
+  const norm = (v: unknown) => (typeof v === 'string' ? v.trim() : v);
+  return (Object.keys(b) as (keyof BotDraftForm)[]).some(k => norm(a[k]) !== norm(b[k]));
+}
+
 export function BotEditorModal({
   open,
   seed,
@@ -100,6 +201,7 @@ export function BotEditorModal({
   onClose,
   onSaveCreate,
   onSaveUpdate,
+  onDiscardDraft,
 }: BotEditorModalProps) {
   const txt = BOTS_TEXT[lang];
   const t = botsTr(lang);
@@ -158,6 +260,10 @@ export function BotEditorModal({
   const koRef = useRef(ko);
   koRef.current = ko;
 
+  // Unsaved-edit guard: the form as hydrated, and whether the discard question is on screen.
+  const baselineRef = useRef<BotDraftForm | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
   // Hydrate form whenever `open` + `seed` changes (excluding `ko` so language switches never wipe user edits)
   useEffect(() => {
     if (!open || !seed) return;
@@ -167,97 +273,77 @@ export function BotEditorModal({
     setSimError(null);
     setFormError(null);
     setCwdFocused(false);
+    setConfirmDiscard(false);
 
-    if (seed.mode === 'edit' && seed.bot) {
-      const s = seed.bot.spec;
-      setName(s.name);
-      setDescription(s.description ?? '');
-      setTemplateId(s.template_id ?? null);
-      setEnabled(s.enabled);
-      setProviderRoute(s.provider ?? 'auto');
-      setAccountId(s.account_id ?? '');
-      setModel(s.model ?? '');
-      setCwd(s.cwd);
-      setPrompt(s.prompt);
-      setPermissionMode(s.permission_mode);
-      setWorktreeWriteConfirmed(s.permission_mode === 'worktree_write');
+    const baseline = formFromSeed(seed, koRef.current);
+    baselineRef.current = baseline;
+    const f: BotDraftForm = { ...baseline, ...seed.draft };
 
-      const sk = s.schedule.schedule;
-      setSchedTab(sk.kind);
-      if (sk.kind === 'cron') setCronExpr(sk.expr);
-      if (sk.kind === 'interval') setEveryMins(String(sk.every_mins));
-      setUseActiveHours(Boolean(s.schedule.active_hours));
-      setStartHour(s.schedule.active_hours?.start_hour ?? 9);
-      setEndHour(s.schedule.active_hours?.end_hour ?? 22);
-      setTimezone(s.schedule.timezone || 'local');
-      setCatchUpMissed(s.schedule.catch_up_missed);
+    setName(f.name);
+    setDescription(f.description);
+    setTemplateId(f.templateId);
+    setEnabled(f.enabled);
+    setProviderRoute(f.providerRoute);
+    setAccountId(f.accountId);
+    setModel(f.model);
+    setCwd(f.cwd);
+    setPrompt(f.prompt);
+    setPermissionMode(f.permissionMode);
+    setWorktreeWriteConfirmed(f.worktreeWriteConfirmed);
 
-      const g = s.gate;
-      setMinSurplus(String(g.min_surplus_pct));
-      setSafetyMargin(String(g.safety_margin_pct));
-      setHeadroom5h(String(g.require_5h_headroom_pct));
-      setMaxAgeMins(String(Math.max(1, Math.round(g.max_quota_age_secs / 60))));
-      setMaxRunsPerDay(String(g.max_runs_per_day));
-      setMaxDailySpend(g.max_daily_spend_usd != null ? String(g.max_daily_spend_usd) : '');
-      setTriggerTab(normalizeTriggerTab(g.trigger));
-      if (g.trigger.kind === 'expiring_banked_reset') setWithinHours(String(g.trigger.within_hours));
-      if (g.trigger.kind === 'expiring_api_credit') {
-        setWithinDays(String(g.trigger.within_days));
-        setMinRemUsd(String(g.trigger.min_remaining_usd));
-      }
-      setAllowManual(g.allow_manual_accounts);
+    setSchedTab(f.schedTab);
+    setCronExpr(f.cronExpr);
+    setEveryMins(f.everyMins);
+    setUseActiveHours(f.useActiveHours);
+    setStartHour(f.startHour);
+    setEndHour(f.endHour);
+    setTimezone(f.timezone);
+    setCatchUpMissed(f.catchUpMissed);
 
-      setTimeoutSecs(String(s.timeout_secs));
-      setNotifySuccess(s.notify_on_success);
-      setNotifyNeedsYou(s.notify_on_needs_you);
-      return;
-    }
+    setMinSurplus(f.minSurplus);
+    setSafetyMargin(f.safetyMargin);
+    setHeadroom5h(f.headroom5h);
+    setMaxAgeMins(f.maxAgeMins);
+    setMaxRunsPerDay(f.maxRunsPerDay);
+    setMaxDailySpend(f.maxDailySpend);
+    setTriggerTab(f.triggerTab);
+    setWithinHours(f.withinHours);
+    setWithinDays(f.withinDays);
+    setMinRemUsd(f.minRemUsd);
+    setAllowManual(f.allowManual);
 
-    const initialKo = koRef.current;
-    const tpl = seed.template;
-    const sched = tpl?.default_schedule ?? defaultBotSchedule();
-    const gate = tpl?.default_gate ?? defaultQuotaGatePolicy();
-
-    setName(tpl ? (initialKo ? tpl.name_ko : tpl.name_en) : '');
-    setDescription(tpl ? (initialKo ? tpl.summary_ko : tpl.summary_en) : '');
-    setTemplateId(tpl?.id ?? null);
-    setEnabled(true);
-    setProviderRoute('auto');
-    setAccountId('');
-    setModel('');
-    setCwd(seed.defaultCwd ?? '');
-    setPrompt(tpl ? (initialKo ? tpl.prompt_ko : tpl.prompt_en) : '');
-    setPermissionMode(tpl?.default_permission ?? 'read_only');
-    setWorktreeWriteConfirmed(false);
-
-    const sk = sched.schedule;
-    setSchedTab(sk.kind);
-    setCronExpr(sk.kind === 'cron' ? sk.expr : '0 9 * * 1-5');
-    setEveryMins(sk.kind === 'interval' ? String(sk.every_mins) : '180');
-    setUseActiveHours(Boolean(sched.active_hours));
-    setStartHour(sched.active_hours?.start_hour ?? 9);
-    setEndHour(sched.active_hours?.end_hour ?? 22);
-    setTimezone(sched.timezone || 'local');
-    setCatchUpMissed(sched.catch_up_missed);
-
-    setMinSurplus(String(gate.min_surplus_pct));
-    setSafetyMargin(String(gate.safety_margin_pct));
-    setHeadroom5h(String(gate.require_5h_headroom_pct));
-    setMaxAgeMins(String(Math.max(1, Math.round(gate.max_quota_age_secs / 60))));
-    setMaxRunsPerDay(String(gate.max_runs_per_day));
-    setMaxDailySpend(gate.max_daily_spend_usd != null ? String(gate.max_daily_spend_usd) : '');
-    setTriggerTab(normalizeTriggerTab(gate.trigger));
-    setWithinHours('24');
-    setWithinDays('7');
-    setMinRemUsd('5');
-    setAllowManual(gate.allow_manual_accounts);
-
-    setTimeoutSecs('300');
-    setNotifySuccess(false);
-    setNotifyNeedsYou(true);
+    setTimeoutSecs(f.timeoutSecs);
+    setNotifySuccess(f.notifySuccess);
+    setNotifyNeedsYou(f.notifyNeedsYou);
   }, [open, seed]);
 
-  useEscape(open, onClose, () => saving);
+  const discardDraft = () => {
+    if (saving || !seed) return;
+    const form = currentForm();
+    const { draft: _restored, ...origin } = seed;
+    onDiscardDraft?.({ seed: origin, name, description, cwd, prompt, form });
+    onClose();
+  };
+
+  /** Every dismissal path runs through here. Unsaved edits ask first; only a second Esc answers for the user. */
+  const requestClose = (viaEscape = false) => {
+    if (saving) return;
+    const baseline = baselineRef.current;
+    if (!baseline || !formsDiffer(currentForm(), baseline)) onClose();
+    else if (confirmDiscard && viaEscape) discardDraft();
+    else setConfirmDiscard(true);
+  };
+
+  function currentForm(): BotDraftForm {
+    return {
+      name, description, templateId, enabled, providerRoute, accountId, model, cwd, prompt, permissionMode, worktreeWriteConfirmed,
+      schedTab, cronExpr, everyMins, useActiveHours, startHour, endHour, timezone, catchUpMissed,
+      minSurplus, safetyMargin, headroom5h, maxAgeMins, maxRunsPerDay, maxDailySpend, triggerTab, withinHours, withinDays, minRemUsd, allowManual,
+      timeoutSecs, notifySuccess, notifyNeedsYou,
+    };
+  }
+
+  useEscape(open, () => requestClose(true), () => saving);
 
   const matchingAccounts = useMemo(
     () => accounts.filter(a => providerRoute === 'auto' || a.provider === providerRoute),
@@ -268,6 +354,9 @@ export function BotEditorModal({
   useEffect(() => {
     if (!accountId) return;
     if (providerRoute !== 'auto' && !accounts.some(a => a.id === accountId && a.provider === providerRoute)) {
+      // An account that disappeared is not a user edit, so it must not make the form look unsaved.
+      const base = baselineRef.current;
+      if (base && base.accountId === accountId && base.providerRoute === providerRoute) baselineRef.current = { ...base, accountId: '' };
       setAccountId('');
     }
   }, [accountId, accounts, providerRoute]);
@@ -372,6 +461,9 @@ export function BotEditorModal({
     withinHours,
   ]);
 
+  // Resuming to edit answers the discard question with "keep editing".
+  useEffect(() => { setConfirmDiscard(false); }, [draftRequest, worktreeWriteConfirmed]);
+
   const runSimulation = useCallback(
     async (req: CreateBotRequest) => {
       simAbortRef.current?.abort();
@@ -451,7 +543,8 @@ export function BotEditorModal({
         const updatePayload: UpdateBotRequest = {
           name: payload.name,
           description: payload.description ?? null,
-          enabled: payload.enabled,
+          // Sent only when changed here: the bot may have been paused from Android or Telegram while this modal was open.
+          ...(payload.enabled !== seed.bot.spec.enabled ? { enabled: payload.enabled } : {}),
           provider: payload.provider ?? null,
           account_id: payload.account_id ?? null,
           model: payload.model ?? null,
@@ -481,7 +574,7 @@ export function BotEditorModal({
     <ModalShell
       framed
       labelledBy="bot-editor-title"
-      onClose={onClose}
+      onClose={() => requestClose()}
       canClose={() => !saving}
       className="max-w-5xl"
     >
@@ -492,8 +585,35 @@ export function BotEditorModal({
           {isEdit ? txt.editorEditTitle : txt.editorNewTitle}
         </h2>
         <ToneChip tone="muted">{txt.zeroInjectionBadge}</ToneChip>
-        <CloseButton onClick={onClose} label={txt.btnClose} disabled={saving} />
+        <CloseButton onClick={() => requestClose()} label={txt.btnClose} disabled={saving} />
       </header>
+
+      {confirmDiscard && (
+        <div role="alert" className="shrink-0 px-5 pt-3">
+          <Notice tone="warn" className="flex flex-wrap items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
+            <span className="min-w-0 flex-1 font-semibold">
+              {t('저장하지 않은 변경 사항이 있습니다.', 'You have unsaved changes.')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setConfirmDiscard(false)}
+              className="te-key-primary cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold"
+            >
+              {t('계속 편집', 'Keep editing')}
+            </button>
+            <button
+              type="button"
+              data-tone="danger"
+              onClick={discardDraft}
+              title="Esc"
+              className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold"
+            >
+              {t('변경 사항 버리기', 'Discard changes')}
+            </button>
+          </Notice>
+        </div>
+      )}
 
       <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className={`${modalBody} grid grid-cols-1 gap-5 lg:grid-cols-12`}>
@@ -1075,7 +1195,7 @@ export function BotEditorModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => requestClose()}
               disabled={saving}
               className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold text-[var(--ink-secondary)] disabled:opacity-45"
             >

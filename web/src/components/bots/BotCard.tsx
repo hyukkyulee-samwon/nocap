@@ -33,6 +33,7 @@ import {
 } from '../../botsI18n';
 import { HardwareLed, LedMeter, ToneChip, type Tone } from '../InstrumentPrimitives';
 import {
+  botDeferredUntil,
   formatAgeSecs,
   formatScheduleSummary,
   maskBotName,
@@ -199,6 +200,7 @@ export const BotCard = memo(function BotCard({
   const pinnedProvider = spec.provider ?? null;
   const pMeta = pinnedProvider ? providerMeta(pinnedProvider) : null;
   const anyBusy = busyAction !== null;
+  const deferredUntil = botDeferredUntil(bot);
 
   return (
     <article
@@ -217,6 +219,13 @@ export const BotCard = memo(function BotCard({
               <ToneChip tone={statusChipTone(bot.status)}>
                 {botStatusLabel(bot.status, lang)}
               </ToneChip>
+              {deferredUntil && (
+                <ToneChip tone="signal" title={formatShortDate(deferredUntil, lang, true)}>
+                  <Clock className="h-3 w-3 shrink-0" aria-hidden />
+                  <span>{t('쿼터 리셋 대기열', 'Queued for quota reset')}</span>
+                  <span><Countdown iso={deferredUntil} lang={lang} /></span>
+                </ToneChip>
+              )}
               {bot.pending_needs_you_count > 0 && (
                 <button
                   type="button"

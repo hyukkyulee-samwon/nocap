@@ -56,15 +56,31 @@ const LISTS = {
   agyModes: ['auto', 'accept-edits', 'plan', 'default'], claudeModes: ['auto', 'bypassPermissions', 'dontAsk', 'acceptEdits', 'plan', 'default'],
   sandbox: ['danger-full-access', 'workspace-write', 'read-only'], approval: ['never', 'on-request', 'untrusted'],
   apiSandbox: ['read-only', 'workspace-write'], apiApproval: ['on-request', 'untrusted', 'never'],
-  efforts: ['low', 'medium', 'high', 'max', 'ultra'], stdEfforts: ['low', 'medium', 'high'], xhighEfforts: ['low', 'medium', 'high', 'xhigh'],
+  efforts: ['low', 'medium', 'high', 'xhigh', 'max'], stdEfforts: ['low', 'medium', 'high'], xhighEfforts: ['low', 'medium', 'high', 'xhigh'],
 };
 const EFFORT_IN_ID = /-(?:low|medium|high|xhigh)$/;
-const CLAUDE_MODELS = new Map([['claude-fable-5-2', 'Fable 5.2'], ['claude-opus-5-5', 'Opus 5.5'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']]);
-const CLAUDE_ALIASES = new Map([['fable', 'claude-fable-5-2'], ['opus', 'claude-opus-5-5']]);
+const CLAUDE_MODELS = new Map([['claude-fable-5-2', 'Fable 5.2'], ['claude-opus-5-6', 'Opus 5.6'], ['claude-sonnet-5-6', 'Sonnet 5.6'], ['haiku', 'Haiku']]);
+const CLAUDE_ALIASES = new Map([['fable', 'claude-fable-5-2'], ['opus', 'claude-opus-5-6'], ['sonnet', 'claude-sonnet-5-6']]);
+/** Highest to lowest; the same order the backend uses to clamp a saved effort to what the model supports. */
+const EFFORT_LADDER = ['persistent', 'ultra', 'max', 'xhigh', 'high', 'medium', 'low', 'minimal'];
+/** The effort a saved preference resolves to: itself, the nearest lower one, else the lowest one supported. */
+function effectiveEffort(saved: string, supported: readonly string[], fallback?: string | null): string | undefined {
+  if (!supported.length) return undefined;
+  if (supported.includes(saved)) return saved;
+  const rank = EFFORT_LADDER.indexOf(saved);
+  if (rank < 0) return fallback ?? undefined;
+  return EFFORT_LADDER.slice(rank + 1).find(e => supported.includes(e))
+    ?? EFFORT_LADDER.slice(0, rank).reverse().find(e => supported.includes(e))
+    ?? fallback ?? undefined;
+}
 // Frozen alias → versioned-ID rewrites only apply when the Mac has not advertised a live catalog that
 // already lists the alias itself (so `opus` stays `opus` and tracks whatever Opus the CLI now resolves).
-const canonicalModel = (provider: ProviderKind, id: string, live?: readonly ModelOption[]) =>
-  (provider === 'claude' && !live?.some(m => m.id === id) && CLAUDE_ALIASES.get(id)) || id;
+// A catalog that lists only some other version of that family wins over the frozen ID.
+const canonicalModel = (provider: ProviderKind, id: string, live?: readonly ModelOption[]) => {
+  const frozen = provider === 'claude' && !live?.some(m => m.id === id) ? CLAUDE_ALIASES.get(id) : undefined;
+  if (!frozen || live?.some(m => m.id === frozen)) return frozen ?? id;
+  return live?.find(m => m.id.startsWith(`claude-${id}-`))?.id ?? frozen;
+};
 function claudeModelName(id: string, advertised: string) {
   if (advertised && advertised !== id) return advertised;
   const known = CLAUDE_MODELS.get(id); if (known) return known;
@@ -138,7 +154,7 @@ const EMPTY_STR: string[] = [], EMPTY_MODELS: ModelOption[] = [], EMPTY_CHOICES:
 const apiEfforts = (provider: ProviderKind, model?: string) => {
   if (provider !== 'codex' || !model) return EMPTY_STR;
   const id = model.replace(/-\d{4}-\d{2}-\d{2}$/, '');
-  return XHIGH_MODELS.has(id) ? LISTS.xhighEfforts : STD_EFFORT_MODELS.has(id) ? LISTS.stdEfforts : EMPTY_STR;
+  return XHIGH_MODELS.has(id) || /^gpt-6(?:[.-]|$)/.test(id) ?LISTS.xhighEfforts : STD_EFFORT_MODELS.has(id) ? LISTS.stdEfforts : EMPTY_STR;
 };
 const BILLING_HINTS: Record<ProviderKind, [string, string]> = {
   codex: ['OpenAI Responses API with monthly API credits & auto-failover.', 'OpenAI Responses API (월간 무료 API 크레딧 우선 소진 + 자동 페일오버)'],
@@ -166,7 +182,7 @@ export default memo(function ProviderControlsBar({
     if (!id) return undefined;
     const hit = cat.find(m => m.id === id) ?? cat.find(m => canonical(m.id) === id);
     if (hit || provider !== 'claude') return hit;
-    // A running thread reports the resolved ID (claude-opus-5-5) while the live catalog lists the alias (opus).
+    // A running thread reports the resolved ID (claude-opus-5-6) while the live catalog lists the alias (opus).
     const name = claudeModelName(id, '');
     return name === id ? undefined : cat.find(m => claudeModelName(m.id, m.display_name) === name);
   };
@@ -205,16 +221,10 @@ export default memo(function ProviderControlsBar({
       const apiSet = new Set([...CREDIT_MODELS[provider], ...(apiModelsForAccount?.(selector ?? '') ?? apiModelChoices)].map(canonical));
       if (!(selector ? apiSet.has(id) || (provider === 'claude' && cliOk) : cliOk)) delete next.model;
     }
-    if (selector && provider !== 'claude' && next.effort && !apiEfforts(provider, next.model).includes(next.effort)) delete next.effort;
-    if (selector === undefined && next.effort) {
-      const id = next.model ? canonical(next.model) : runningId, opt = id ? advertised(id, cliModels) : cliModels.find(m => m.is_default);
-      if (!effortsFor(opt, id, false).includes(next.effort)) delete next.effort;
-    }
-    onChange(next);
+    onChange(next); // The saved effort is a preference: it stays, and is only clamped for the models that need it.
   }
   function changeModel(nextModel?: string) {
     const next = { ...settings, model: nextModel }, eff = nextModel ?? runningId, opt = eff ? advertised(eff) : defaultModel;
-    if (next.effort && !effortsFor(opt, eff).includes(next.effort)) delete next.effort;
     if (next.provider === 'codex' && !opt?.service_tiers.some(tier => tier.id === next.service_tier)) delete next.service_tier;
     onChange(next);
   }
@@ -226,9 +236,19 @@ export default memo(function ProviderControlsBar({
   const modelFallback = runningLabel ?? (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model');
   const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : 'auto';
   const glyph = (icon: LucideIcon) => (agy ? icon : undefined);
+  const savedEffort = settings.effort, effortName = t('추론 강도', 'Reasoning effort'), effortIds = optLists.effort.map(c => c.id);
+  const clampedEffort = !!savedEffort && effortIds.length > 0 && !effortIds.includes(savedEffort);
+  const usedEffort = clampedEffort ? effectiveEffort(savedEffort, effortIds, selected?.default_effort) : undefined;
+  const effortHint = !savedEffort ? undefined
+    : clampedEffort ? t(`저장된 '${label(savedEffort)}' 설정은 유지되며, 이 모델에서는 지원되는 강도로 자동 조정됩니다.`, `Your saved ${label(savedEffort)} preference is kept; this model uses the closest effort it supports.`)
+    : t(`이 모델은 추론 강도를 사용하지 않습니다. 저장된 '${label(savedEffort)}' 설정은 유지됩니다.`, `This model does not use reasoning effort. Your saved ${label(savedEffort)} preference is kept.`);
   const secondary = <>
     <fieldset disabled={disabled || !cap?.available} aria-label={t('실행 설정', 'Execution settings')} className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
-      {optLists.effort.length > 0 && <Select variant={provider} icon={glyph(Brain)} name={t('추론 강도', 'Reasoning effort')} choices={optLists.effort} fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : t('자동 강도', 'Auto effort')} value={settings.effort} advertisedOnly unavailable={unavailable} onChange={effort => onChange({ ...settings, effort })}/>}
+      {optLists.effort.length > 0 && <Select variant={provider} icon={glyph(Brain)} name={effortName} hint={clampedEffort ? effortHint : undefined} choices={optLists.effort} fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : t('자동 강도', 'Auto effort')} value={savedEffort} advertisedOnly
+        unavailable={usedEffort ? label(usedEffort) + t(' (자동 조정)', ' (clamped)') : t('자동 강도', 'Auto effort')} onChange={effort => onChange({ ...settings, effort })}/>}
+      {!optLists.effort.length && savedEffort && <span title={effortHint} aria-label={`${effortName} · ${effortHint}`} className="inline-flex cursor-default items-center gap-1 px-2 py-1 text-[11px] leading-5 text-[var(--ink-muted)]">
+        <Brain size={12} aria-hidden="true" className="shrink-0 opacity-60"/>{t('강도 미사용', 'Effort unused')}
+      </span>}
       {provider === 'codex' && <>
         {!nativeApi && optLists.speed.length > 0 && <Select variant={provider} icon={Zap} name={t('속도', 'Speed')} value={settings.service_tier} advertisedOnly unavailable={unavailable} fallback={resolved(t('표준', 'Standard'))} choices={optLists.speed} onChange={service_tier => onChange({ ...settings, service_tier })}/>}
         <Select variant={provider} allowEmpty={false} icon={Shield} name={t('샌드박스', 'Sandbox')} value={settings.sandbox_mode ?? defSandbox} fallback={label(defSandbox)} advertisedOnly={apiMode} unavailable={unavailable} choices={optLists.sandbox} onChange={sandbox_mode => onChange({ ...settings, sandbox_mode: sandbox_mode ?? defSandbox })}/>

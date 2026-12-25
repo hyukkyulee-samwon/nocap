@@ -1,9 +1,9 @@
 import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import { AudioLines, Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, Download, FileText, Film, Globe, Image as ImageIcon, ListChecks, Paperclip, Pencil, Search, Terminal, TriangleAlert, Wrench, X, type LucideIcon } from 'lucide-react';
+import { AudioLines, Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, Download, FileText, Film, Globe, Image as ImageIcon, ListChecks, Paperclip, Pencil, Search, Terminal, TriangleAlert, Wrench, type LucideIcon } from 'lucide-react';
 import { attachmentUrl } from '../../api';
 import type { AttachmentKind, ChatAttachmentMeta, ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
+import { BrokenImage, ImageLightbox } from '../ImageLightbox';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { attachmentKindLabel, formatAttachmentSize, inferAttachmentKind } from './ComposerExtras';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
@@ -106,40 +106,18 @@ function attachmentDisplayName(a: ChatAttachmentMeta, ko: boolean) {
   return a.name || a.path?.split(/[/\\]/).filter(Boolean).pop() || attachmentKindLabel(a.kind ?? 'file', ko);
 }
 
-function ImageLightbox({ src, name, ko, onClose }: { src: string; name: string; ko: boolean; onClose: () => void }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={name} onClick={onClose}
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/85 p-4 backdrop-blur-sm">
-      <div className="flex w-full max-w-5xl items-center justify-between gap-2 text-white" onClick={e => e.stopPropagation()}>
-        <span className="min-w-0 truncate text-xs font-medium text-white/90">{name}</span>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <a href={src} download={name} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-white/15 px-2.5 text-xs font-medium text-white transition-colors hover:bg-white/25">
-            <Download size={13} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}
-          </a>
-          <button type="button" onClick={onClose} aria-label={L(ko, 'Close preview', '미리보기 닫기')}
-            className="inline-flex size-8 cursor-pointer items-center justify-center rounded-md bg-white/15 text-white transition-colors hover:bg-white/25">
-            <X size={16} aria-hidden="true"/>
-          </button>
-        </div>
-      </div>
-      <img src={src} alt={name} onClick={e => e.stopPropagation()}
-        className="max-h-[82vh] max-w-[92vw] rounded-lg object-contain shadow-2xl"/>
-    </div>,
-    document.body,
-  );
-}
+export { ImageLightbox };
 
 const downloadBtnCls = 'inline-flex h-7 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 
 export const MessageAttachments = memo(function MessageAttachments({ attachments, ko, redacted, alignEnd }: {
   attachments: ChatAttachmentMeta[]; ko: boolean; redacted?: boolean; alignEnd?: boolean;
 }) {
-  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(null);
+  const [lightbox, setLightbox] = useState<string | null>(null), [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const gallery = useMemo(() => attachments.flatMap(a => {
+    const src = a.id && (a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)) === 'image' ? attachmentUrl(a.id) : undefined;
+    return src && !failed.has(src) ? [{ src, name: attachmentDisplayName(a, ko) }] : [];
+  }), [attachments, failed, ko]);
   if (!attachments.length) return null;
   const wrap = 'flex min-w-0 flex-wrap gap-2 ' + (alignEnd ? 'justify-end' : 'justify-start');
   if (redacted) {
@@ -159,10 +137,11 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
       const Icon = attachmentIcon(kind), name = attachmentDisplayName(a, ko), sizeText = formatAttachmentSize(a.size);
       const url = a.id ? attachmentUrl(a.id) : undefined, key = a.id ?? a.path ?? `${kind}-${idx}`;
       if (kind === 'image' && url) {
+        if (failed.has(url)) return <BrokenImage key={key} name={name} ko={ko}/>;
         return <figure key={key} className="group/att relative max-w-[260px] overflow-hidden rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]">
-          <button type="button" onClick={() => setLightbox({ src: url, name })} title={L(ko, 'Click to expand', '클릭하여 확대')}
+          <button type="button" onClick={() => setLightbox(url)} title={L(ko, 'Click to expand', '클릭하여 확대')}
             className="block cursor-zoom-in focus-visible:outline focus-visible:outline-1">
-            <img src={url} alt={name} loading="lazy" className="max-h-56 max-w-[260px] object-cover"/>
+            <img src={url} alt={name} loading="lazy" onError={() => setFailed(prev => new Set(prev).add(url))} className="max-h-56 max-w-[260px] object-cover"/>
           </button>
           <figcaption className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-[var(--ink-secondary)]">
             <span className="min-w-0 flex-1 truncate">{name}</span>
@@ -207,7 +186,7 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
         {url && <a href={url} download={name} className={downloadBtnCls}><Download size={12} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}</a>}
       </div>;
     })}</div>
-    {lightbox && <ImageLightbox src={lightbox.src} name={lightbox.name} ko={ko} onClose={() => setLightbox(null)}/>}
+    {lightbox && <ImageLightbox items={gallery} initialIndex={Math.max(0, gallery.findIndex(g => g.src === lightbox))} ko={ko} onClose={() => setLightbox(null)}/>}
   </>;
 });
 
@@ -264,7 +243,7 @@ export const Transcript = memo(function Transcript({ messages, provider, ko, red
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(messages.length)}/>}
     {slice.map((m, idx) => {
       const i = start + idx, live = streaming && i === messages.length - 1 && m.role === 'assistant';
-      return <ChatMessage key={i} messageId={String(i)} archived role={m.role} text={m.text} timestamp={m.timestamp} provider={provider} ko={ko} redacted={redacted} lead={i === 0 || messages[i - 1].role === 'user'} streaming={live} incomplete={live}/>;
+      return <ChatMessage key={i} messageId={String(i)} archived role={m.role} text={m.text} attachments={m.attachments} timestamp={m.timestamp} provider={provider} ko={ko} redacted={redacted} lead={i === 0 || messages[i - 1].role === 'user'} streaming={live} incomplete={live}/>;
     })}
   </>;
 });
@@ -289,8 +268,8 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
     const it = items[i];
     if (it.kind !== 'message' || (endOfReplay < 0 && Date.parse(it.timestamp) > cutoff)) continue;
     const text = it.text.trim();
-    if (!text && parseAttachments(it.metadata).length) continue;
-    for (let j = end - 1; j >= 0; j--) if (priorTexts[j] === text && prior[j].role === it.role) { matched.set(j, it.id); end = j; break; }
+    const bare = !text && parseAttachments(it.metadata).length > 0; // attachments without text match only their own kind
+    for (let j = end - 1; j >= 0; j--) if (priorTexts[j] === text && prior[j].role === it.role && (!bare || prior[j].attachments?.length)) { matched.set(j, it.id); end = j; break; }
   }
   let count = prior.length;
   while (matched.has(count - 1)) count--;

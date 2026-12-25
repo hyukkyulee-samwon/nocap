@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
-import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
+import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, ProviderSettings, RemoteSessionDelta, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
 
+const noIds: string[] = [];
 export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
 const IMMEDIATE = new Set<HarnessEvent['payload']['kind']>(['turn_started', 'turn_completed', 'approval_opened', 'approval_resolved', 'thread_updated', 'error']);
 const DELTAS = new Set<HarnessEvent['payload']['kind']>(['text_delta', 'reasoning_delta', 'command_output_delta']);
@@ -25,16 +26,19 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
       const settlePlan = (steps: PlanStep[]) => steps.some(s => running.test(s.status))
         ? steps.map(s => running.test(s.status) ? { ...s, status: terminal } : s)
         : steps;
+      // Items and approvals without a turn id belong to whichever turn is active, so they settle with it.
+      const finishingActive = !thread.active_turn_id || thread.active_turn_id === p.turn_id;
+      const settles = (turnId: string | null | undefined) => turnId === p.turn_id || (finishingActive && turnId == null);
       for (let i = 0; i < arr.length; i++) {
         const item = arr[i];
-        if (item.turn_id !== p.turn_id) continue;
+        if (!settles(item.turn_id)) continue;
         const status = running.test(item.status ?? '') ? terminal : item.status;
         const plan = item.plan_steps && settlePlan(item.plan_steps);
         if (status !== item.status || plan !== item.plan_steps) arr[i] = { ...item, status, plan_steps: plan };
       }
-      next.pending_approvals = next.pending_approvals.filter(a => a.turn_id !== p.turn_id);
+      next.pending_approvals = next.pending_approvals.filter(a => !settles(a.turn_id));
       thread.pending_approval_count = next.pending_approvals.length;
-      if (!thread.active_turn_id || thread.active_turn_id === p.turn_id) {
+      if (finishingActive) {
         next.latest_plan = settlePlan(next.latest_plan);
         delete thread.active_turn_id;
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
@@ -107,10 +111,46 @@ interface Link { send(msg: WsClientMsg): void; ready(): boolean; close(): void; 
 const offline: Link = { send() {}, ready: () => false, close() {} };
 interface ThreadSinks { snapshot(v: StudioSnapshot | null): void; synchronized(v: boolean): void; error(v: string): void; remember(t: HarnessThreadSummary, reset?: boolean, silent?: boolean): void; missing(id: string): void; }
 
+type LooseSettings = Partial<Record<'provider' | 'model' | 'effort' | 'service_tier' | 'approval_policy' | 'sandbox_mode' | 'permission_mode' | 'mode' | 'api_credit_account_id', string>> & { allowed_tools?: string[] };
+const listEq = (a: readonly string[] = noIds, b: readonly string[] = noIds) => a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
+/** Polled summaries are fresh JSON every time, so nested values are compared by field instead of by reference. */
+const settingsEq = (x: ProviderSettings, y: ProviderSettings) => {
+  if (x === y) return true;
+  if (!x || !y) return false;
+  const a: LooseSettings = x, b: LooseSettings = y;
+  return a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.service_tier === b.service_tier &&
+    a.approval_policy === b.approval_policy && a.sandbox_mode === b.sandbox_mode && a.permission_mode === b.permission_mode &&
+    a.mode === b.mode && a.api_credit_account_id === b.api_credit_account_id && listEq(a.allowed_tools, b.allowed_tools);
+};
+const apiCreditRouteEq = (a: HarnessThreadSummary['api_credit_route'], b: HarnessThreadSummary['api_credit_route']) =>
+  a === b || (a == null && b == null) ||
+  (!!a && !!b && a.turn_id === b.turn_id && a.account_id === b.account_id && a.account_label === b.account_label && a.failovers === b.failovers);
+
 const threadMetaEq = (a: HarnessThreadSummary, b: HarnessThreadSummary) =>
   a.epoch === b.epoch && a.status === b.status && a.title === b.title && a.model === b.model && a.active_turn_id === b.active_turn_id &&
   a.pending_approval_count === b.pending_approval_count && a.last_completed_seq === b.last_completed_seq && a.last_error === b.last_error &&
-  a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && a.settings === b.settings && a.api_credit_route === b.api_credit_route;
+  a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && (a.parent_thread_id ?? null) === (b.parent_thread_id ?? null) &&
+  (a.interrupted_reason ?? null) === (b.interrupted_reason ?? null) && settingsEq(a.settings, b.settings) && apiCreditRouteEq(a.api_credit_route, b.api_credit_route);
+
+const DELTA_RESYNC_MS = 1000;
+
+/**
+ * Applies a `session_delta` onto the transcript it was computed against. Returns `null` when the baseline does not match.
+ * The backend omits fields holding their serde default, so a missing field means that default, never the previous value.
+ */
+export function applySessionDelta(prev: RemoteSessionTranscript | null, delta: RemoteSessionDelta): RemoteSessionTranscript | null {
+  if (!prev || prev.id !== delta.id || prev.provider !== delta.provider) return null;
+  const drop = delta.drop_prefix ?? 0, keep = delta.keep_len ?? 0;
+  if ((prev.revision ?? 0) !== (delta.base_revision ?? 0) || prev.items.length !== (delta.base_item_count ?? 0)) return null;
+  if (!(drop >= 0) || !(keep >= 0) || drop + keep > prev.items.length) return null;
+  return {
+    id: delta.id, provider: delta.provider, title: delta.title, cwd: delta.cwd ?? null, project: delta.project ?? null,
+    cli_resumable: delta.cli_resumable ?? true, status: delta.status ?? '',
+    turn_completed: delta.turn_completed ?? false, active_run: delta.active_run ?? false,
+    live_activity: delta.live_activity ?? null, updated_at: delta.updated_at ?? null, revision: delta.revision ?? 0,
+    latest_plan: delta.latest_plan ?? [], items: [...prev.items.slice(drop, drop + keep), ...(delta.items ?? [])],
+  };
+}
 
 function openThread(threadId: string, link: { current: Link }, sinks: ThreadSinks) {
   let disposed = false, threadEpoch: string | undefined, current: StudioSnapshot | null = null, itemIndex = new Map<string, number>();
@@ -199,7 +239,8 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
       const head = list.find(t => t.thread_id === threadId); if (!head) { sinks.missing(threadId); return; }
       if (!current || !synced || head.epoch !== current.epoch || head.last_seq < current.seq) void sync();
       else if (head.last_seq > current.seq) {
-        if (!(synced && link.current.ready() && (head.status === 'running' || current.thread.status === 'running'))) void sync();
+        // Only a turn that is still streaming may catch up by itself; a finished one syncs right away.
+        if (!(synced && link.current.ready() && head.status === 'running')) { clearTimeout(lagTimer); lagTimer = undefined; void sync(); }
         else if (lagTimer === undefined) { const { epoch, last_seq } = head; lagTimer = window.setTimeout(() => { lagTimer = undefined; if (!disposed && current?.epoch === epoch && current.seq < last_seq) void sync(); }, 2500); }
       } else sinks.remember(current.thread, false, true);
     },
@@ -216,7 +257,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   };
 }
 
-const noIds: string[] = [], liveKey = (id: string) => 'live:' + id;
+const liveKey = (id: string) => 'live:' + id;
 const without = <T,>(rec: Record<string, T>, ids: string[]) => {
   if (!ids.some(id => id in rec)) return rec;
   const next = { ...rec }; for (const id of ids) delete next[id]; return next;
@@ -240,6 +281,22 @@ export function useHarnessStream(
   const refreshRef = useRef<() => Promise<void>>(async () => {}), refresh = useCallback(() => refreshRef.current(), []);
   const linkRef = useRef<Link>(offline), sessionsRef = useRef(new Map<string, ReturnType<typeof openThread>>()), missingRef = useRef(missingHandler);
   const watchTargetRef = useRef<WatchedSessionTarget | null>(null), sentWatchRef = useRef<WatchedSessionTarget | null>(null);
+  /** Synchronous mirror of `watchedTranscript`: deltas arriving within one render must chain onto each other. */
+  const watchedTranscriptRef = useRef<RemoteSessionTranscript | null>(null), resync = useRef<{ at: number; pending: boolean; timer?: number }>({ at: -Infinity, pending: false });
+  const commitWatched = useCallback((next: RemoteSessionTranscript | null) => { watchedTranscriptRef.current = next; setWatchedTranscript(next); }, []);
+  const endResync = useCallback(() => { clearTimeout(resync.current.timer); resync.current = { at: resync.current.at, pending: false }; }, []);
+  /** A missed delta: re-watching makes the backend restart with a full `session_snapshot`. At most one request per second. */
+  const requestResync = useCallback(() => {
+    const r = resync.current; r.pending = true;
+    if (r.timer !== undefined) return;
+    r.timer = window.setTimeout(() => {
+      r.timer = undefined;
+      const wt = watchTargetRef.current;
+      if (!wt || !r.pending || !linkRef.current.ready()) return;
+      r.at = performance.now(); sentWatchRef.current = wt;
+      linkRef.current.send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId, supports_delta: true });
+    }, Math.max(0, r.at + DELTA_RESYNC_MS - performance.now()));
+  }, []);
   useLayoutEffect(() => { missingRef.current = missingHandler; }, [missingHandler]);
   const listVersion = useRef(0), indexRef = useRef(new Map<string, HarnessThreadSummary>());
   const replaceIndex = useCallback((list: HarnessThreadSummary[]) => {
@@ -285,24 +342,30 @@ export function useHarnessStream(
         if (msg.op === 'hello') {
           if (msg.v !== 1) { setConnectionError('Unsupported chat protocol v' + msg.v); ws.close(); return; }
           const changed = serverEpoch !== undefined && serverEpoch !== msg.epoch;
-          if (changed) { setWatchedTranscript(null); setWatchEnded(false); }
+          if (changed) { commitWatched(null); setWatchEnded(false); }
+          endResync();
           serverEpoch = msg.epoch; retry = 0; ++listVersion.current; ++capsVer; greeted = true;
           setCapabilities(msg.capabilities); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
           for (const s of Array.from(sessions.values())) s.hello(msg.threads, changed);
           const wt = watchTargetRef.current;
-          if (wt) { setWatchEnded(false); sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId }); }
+          if (wt) { setWatchEnded(false); sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId, supports_delta: true }); }
         } else if (msg.op === 'snapshot') sessions.get(msg.snapshot.thread.thread_id)?.snapshot(msg.snapshot);
         else if (msg.op === 'session_snapshot') {
           const tr = msg.transcript, wt = watchTargetRef.current;
           if (wt && wt.provider === tr.provider && wt.sessionId === tr.id) {
             setWatchEnded(false);
-            setWatchedTranscript(prev => {
-              if (prev && prev.provider === tr.provider && prev.id === tr.id && (prev.revision ?? 0) > (tr.revision ?? 0)) return prev;
-              return tr;
-            });
+            const prev = watchedTranscriptRef.current;
+            // A resync replaces the baseline unconditionally; otherwise an older snapshot never rolls the view back.
+            if (resync.current.pending || !prev || prev.provider !== tr.provider || prev.id !== tr.id || (prev.revision ?? 0) <= (tr.revision ?? 0)) commitWatched(tr);
+            endResync();
           }
-        }
-        else if (msg.op === 'event') {
+        } else if (msg.op === 'session_delta') {
+          const wt = watchTargetRef.current;
+          if (wt && wt.provider === msg.delta.provider && wt.sessionId === msg.delta.id) {
+            const next = applySessionDelta(watchedTranscriptRef.current, msg.delta);
+            if (next) { endResync(); setWatchEnded(false); commitWatched(next); } else requestResync();
+          }
+        } else if (msg.op === 'event') {
           const s = sessions.get(msg.event.thread_id);
           if (s) s.receive(msg.event); else if (msg.event.payload.kind === 'thread_updated') noteThread({ ...msg.event.payload.thread, last_seq: msg.event.seq });
         } else if (msg.op === 'history_expired') sessions.get(msg.thread_id)?.expired(msg.epoch);
@@ -334,7 +397,7 @@ export function useHarnessStream(
       socket?.close(); linkRef.current = offline; refreshRef.current = async () => {};
       if (window.__nocapReconnect === reconnectNow) delete window.__nocapReconnect;
     };
-  }, [noteThread, replaceIndex]);
+  }, [noteThread, replaceIndex, commitWatched, endResync, requestResync]);
   useEffect(() => {
     const sessions = sessionsRef.current, wanted = new Set(openIds), closed: string[] = [];
     for (const [id, s] of sessions) if (!wanted.has(id)) { s.dispose(); sessions.delete(id); closed.push(id); }
@@ -360,13 +423,14 @@ export function useHarnessStream(
       if (linkRef.current.ready()) linkRef.current.send({ op: 'unwatch_session', provider: prev.provider, session_id: prev.sessionId });
       sentWatchRef.current = null;
     }
-    setWatchedTranscript(cur => (next && cur && cur.provider === next.provider && cur.id === next.sessionId ? cur : null));
+    const cur = watchedTranscriptRef.current;
+    if (!next || !cur || cur.provider !== next.provider || cur.id !== next.sessionId) { endResync(); if (cur) commitWatched(null); }
     if (next && linkRef.current.ready() && (!sentWatchRef.current || sentWatchRef.current.provider !== next.provider || sentWatchRef.current.sessionId !== next.sessionId)) {
       sentWatchRef.current = next;
-      linkRef.current.send({ op: 'watch_session', provider: next.provider, session_id: next.sessionId });
+      linkRef.current.send({ op: 'watch_session', provider: next.provider, session_id: next.sessionId, supports_delta: true });
     }
-  }, [watchProvider, watchId]);
-  useEffect(() => () => { const s = sessionsRef.current, ids = Array.from(s.keys()); for (const x of s.values()) x.dispose(); s.clear(); if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids }); const w = sentWatchRef.current; if (w) { linkRef.current.send({ op: 'unwatch_session', provider: w.provider, session_id: w.sessionId }); sentWatchRef.current = null; } }, []);
+  }, [watchProvider, watchId, commitWatched, endResync]);
+  useEffect(() => () => { clearTimeout(resync.current.timer); const s = sessionsRef.current, ids = Array.from(s.keys()); for (const x of s.values()) x.dispose(); s.clear(); if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids }); const w = sentWatchRef.current; if (w) { linkRef.current.send({ op: 'unwatch_session', provider: w.provider, session_id: w.sessionId }); sentWatchRef.current = null; } }, []);
   useEffect(() => { setConnectionError(''); }, [openKey]);
   const lastSeenSeq = useRef(new Map<string, { epoch: string; seq: number }>()), [unreadDoneIds, setUnread] = useState<Set<string>>(() => new Set());
   useLayoutEffect(() => {
