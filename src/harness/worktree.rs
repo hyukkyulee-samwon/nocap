@@ -4,6 +4,7 @@
 
 use chat_protocol::{GitStatusInfo, GitWorktreeInfo};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ffi::CString,
     fs,
@@ -24,7 +25,10 @@ use std::{
 
 pub const WORKTREES_DIR: &str = ".nocap-worktrees";
 const BRANCH_PREFIX: &str = "nocap/";
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Generous, because a machine busy with many bots can keep even a trivial git waiting for seconds.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+/// Status is polled and can say "unknown", so it gives up sooner.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(60);
 const STATUS_PARALLELISM: usize = 4;
 const SLUG_MAX: usize = 32;
@@ -35,14 +39,20 @@ const CONTENDED_RETRIES: usize = 7;
 const QUICK_FAILURE: Duration = Duration::from_secs(1);
 const QUICK_WAITS_MS: [u64; 4] = [10, 30, 90, 270];
 const RETRY_BUDGET: Duration = Duration::from_secs(3);
+/// Git gave no answer, which says nothing about the folder.
+const GIT_UNAVAILABLE: &str = "git_unavailable";
 
 type Result<T> = std::result::Result<T, String>;
 type GitResult<T> = std::result::Result<T, GitFail>;
 
 #[derive(Debug)]
 enum GitFail {
-    /// Another git process was in the way; the same command can succeed a moment later.
+    /// Another git process was in the way, or the system had no room for a new one; the same command can
+    /// succeed a moment later.
     Contended,
+    /// Git could not be started, ran out of time, or its output could not be read.
+    Unavailable,
+    /// Git ran and said no.
     Failed,
 }
 
@@ -147,9 +157,37 @@ fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
     git_try(dir, args, limit).ok()
 }
 
-/// `git`, tried again while another process holds a lock it needs.
+/// `git_try`, tried again while another process holds a lock it needs.
+fn git_answer(dir: &Path, args: &[&str], limit: Duration) -> GitResult<String> {
+    retry_contended(|| git_try(dir, args, limit), |e| matches!(e, GitFail::Contended))
+}
+
 fn git_retry(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
-    retry_with(false, thread::sleep, || git_try(dir, args, limit)).ok()
+    git_answer(dir, args, limit).ok()
+}
+
+/// Repeats `run` while it fails for a reason `contended` accepts, and returns its last error otherwise.
+pub(crate) fn retry_contended<T, E>(
+    mut run: impl FnMut() -> std::result::Result<T, E>,
+    contended: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    let mut last = None;
+    let done = retry_with(false, thread::sleep, || {
+        run().map_err(|e| {
+            let fail = if contended(&e) { GitFail::Contended } else { GitFail::Failed };
+            last = Some(e);
+            fail
+        })
+    });
+    done.map_err(|_| last.expect("a failed run leaves its error"))
+}
+
+/// Whether a process could not be started only because the system is out of processes or file
+/// descriptors. Nothing ran, so trying again is always safe.
+pub(crate) fn spawn_contended(e: &io::Error) -> bool {
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    e.kind() == io::ErrorKind::WouldBlock || matches!(e.raw_os_error(), Some(ENFILE | EMFILE))
 }
 
 /// For the `git worktree` commands: they read the metadata of every checkout and die on one that is just
@@ -177,7 +215,7 @@ fn retry_with<T>(quick: bool, mut sleep: impl FnMut(Duration), mut run: impl FnM
             GitFail::Failed if quick && began.elapsed() <= QUICK_FAILURE => {
                 QUICK_WAITS_MS.get(retries).copied().map(Duration::from_millis)
             }
-            GitFail::Failed => None,
+            GitFail::Failed | GitFail::Unavailable => None,
         };
         let Some(wait) = wait.filter(|w| started.elapsed() + *w <= RETRY_BUDGET) else { return Err(fail) };
         sleep(wait);
@@ -187,7 +225,7 @@ fn retry_with<T>(quick: bool, mut sleep: impl FnMut(Duration), mut run: impl FnM
 
 /// Whether a failed git only met another git process at work. "cannot lock ref" alone does not count:
 /// it also reports name conflicts and stale expected values, which no retry can fix.
-fn is_transient(stderr: &str) -> bool {
+pub(crate) fn is_transient(stderr: &str) -> bool {
     stderr.lines().any(|l| {
         (l.contains("Unable to create '") && l.contains(".lock': File exists"))
             || (l.contains("could not lock config file ") && l.ends_with(": File exists"))
@@ -198,11 +236,13 @@ fn is_transient(stderr: &str) -> bool {
 
 fn run_git(mut cmd: Command, limit: Duration) -> GitResult<String> {
     let deadline = Instant::now() + limit;
-    let mut child = cmd.spawn().map_err(|_| GitFail::Failed)?;
-    let Some((status, out, err)) = collect_output(&mut child, deadline) else {
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| if spawn_contended(&e) { GitFail::Contended } else { GitFail::Unavailable })?;
+    let Some((status, out, err)) = collect_output_capped(&mut child, deadline, usize::MAX) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(GitFail::Failed);
+        return Err(GitFail::Unavailable);
     };
     if status.success() {
         Ok(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']).to_owned())
@@ -213,8 +253,13 @@ fn run_git(mut cmd: Command, limit: Duration) -> GitResult<String> {
     }
 }
 
-/// Exit status, stdout and the tail of stderr, or `None` past the deadline or on an I/O error.
-fn collect_output(child: &mut Child, deadline: Instant) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+/// Exit status, the first `cap` bytes of stdout and the tail of stderr, or `None` past the deadline or on
+/// an I/O error. Stdout is read to its end either way, so a full pipe never blocks the child.
+pub(crate) fn collect_output_capped(
+    child: &mut Child,
+    deadline: Instant,
+    cap: usize,
+) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let (mut stdout, mut stderr) = (child.stdout.take()?, child.stderr.take()?);
     let mut fds = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| PollFd { fd, events: POLLIN, revents: 0 });
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -243,8 +288,11 @@ fn collect_output(child: &mut Child, deadline: Instant) -> Option<(ExitStatus, V
             }
             continue;
         }
-        if fds[0].revents != 0 && !read_some(&mut stdout, &mut buf, &mut out)? {
-            fds[0].fd = -1;
+        if fds[0].revents != 0 {
+            if !read_some(&mut stdout, &mut buf, &mut out)? {
+                fds[0].fd = -1;
+            }
+            out.truncate(cap);
         }
         if fds[1].revents != 0 {
             if !read_some(&mut stderr, &mut buf, &mut err)? {
@@ -468,7 +516,32 @@ fn head_branch_from_file(git_dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn repo(cwd: &Path) -> Option<Repo> {
+/// The repository around `cwd`. `GIT_UNAVAILABLE` means git could not tell, not that there is none.
+fn repo(cwd: &Path) -> Result<Repo> {
+    repo_within(cwd, QUERY_TIMEOUT)
+}
+
+fn repo_within(cwd: &Path, limit: Duration) -> Result<Repo> {
+    let unsure = Cell::new(false);
+    find_repo(cwd, limit, &unsure).ok_or_else(|| {
+        let why = if unsure.get() { GIT_UNAVAILABLE } else { "not_a_git_repo" };
+        why.to_owned()
+    })
+}
+
+/// Sets `unsure` when a query got no answer, so that `None` does not prove there is no repository.
+fn find_repo(cwd: &Path, limit: Duration, unsure: &Cell<bool>) -> Option<Repo> {
+    let ask = |dir: &Path, args: &[&str]| -> Option<String> {
+        let answer = git_answer(dir, args, limit);
+        if matches!(answer, Err(GitFail::Contended | GitFail::Unavailable)) {
+            unsure.set(true);
+        }
+        answer.ok()
+    };
+    let ask_path = |dir: &Path, flag: &str| -> Option<PathBuf> {
+        dir.join(ask(dir, &["rev-parse", flag])?).canonicalize().ok()
+    };
+
     let canon_cwd = cwd.canonicalize().ok()?;
     let dot_git = find_non_bare_dot_git(&canon_cwd)?;
     if let Some(hit) = {
@@ -480,10 +553,9 @@ fn repo(cwd: &Path) -> Option<Repo> {
         return Some(hit.1);
     }
 
-    let info = git(
+    let info = ask(
         &canon_cwd,
         &["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir", "--is-bare-repository"],
-        QUERY_TIMEOUT,
     )?;
     let mut lines = info.lines();
     let toplevel = canon_cwd.join(lines.next()?).canonicalize().ok()?;
@@ -494,7 +566,11 @@ fn repo(cwd: &Path) -> Option<Repo> {
     }
 
     let wt_dir = common_dir.join("worktrees");
-    let has_linked = fs::read_dir(&wt_dir).is_ok_and(|mut rd| rd.next().is_some());
+    // Only a missing folder proves there are none; for any other error, ask git.
+    let has_linked = match fs::read_dir(&wt_dir) {
+        Ok(mut rd) => rd.next().is_some(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
     let (root, worktrees) = if git_dir == common_dir && !has_linked {
         let path = text(&toplevel);
         let wt = GitWorktreeInfo {
@@ -505,7 +581,10 @@ fn repo(cwd: &Path) -> Option<Repo> {
         };
         (toplevel.clone(), vec![wt])
     } else {
-        let listing = retry_quick_failure(|| git_try(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_TIMEOUT)).ok()?;
+        // This is a repository, git just said so. No failure from here on can mean otherwise.
+        let listing = retry_quick_failure(|| git_try(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], limit))
+            .inspect_err(|_| unsure.set(true))
+            .ok()?;
         let mut entries = listing.split("\0\0").filter(|r| !r.is_empty());
         let main = entries.next()?;
         if main.split('\0').any(|f| f == "bare") {
@@ -518,13 +597,13 @@ fn repo(cwd: &Path) -> Option<Repo> {
             let primary = |cand: &Path| -> Option<PathBuf> {
                 let p = cand.canonicalize().ok()?;
                 (p.join(".git").exists()
-                    && git_path(&p, "--git-dir")? == common_dir
-                    && git_path(&p, "--show-toplevel")? == p)
+                    && ask_path(&p, "--git-dir")? == common_dir
+                    && ask_path(&p, "--show-toplevel")? == p)
                     .then_some(p)
             };
             primary(listed)
                 .or_else(|| {
-                    let cfg = git(&canon_cwd, &["config", "--path", "--get", "core.worktree"], QUERY_TIMEOUT)?;
+                    let cfg = ask(&canon_cwd, &["config", "--path", "--get", "core.worktree"])?;
                     primary(&common_dir.join(cfg))
                 })
                 .or_else(|| toplevel.ancestors().skip(1).find_map(primary))?
@@ -583,11 +662,18 @@ fn not_a_repo() -> GitStatusInfo {
 #[optimize(size)]
 pub fn git_status(cwd: &str) -> GitStatusInfo {
     let cwd = expand(cwd);
-    let Some(repo) = repo(&cwd) else { return not_a_repo() };
+    let repo = match repo(&cwd) {
+        Ok(repo) => repo,
+        // There is a `.git` here; only its state is unknown.
+        Err(e) if e == GIT_UNAVAILABLE => {
+            return GitStatusInfo { is_git_repo: true, dirty_files_known: Some(false), ..not_a_repo() };
+        }
+        Err(_) => return not_a_repo(),
+    };
     let (branch, has_commits, dirty_files, dirty_files_known) = match git(
         &cwd,
         &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-        QUERY_TIMEOUT,
+        STATUS_TIMEOUT,
     ) {
         Some(out) => {
             let (mut branch, mut has_commits, mut dirty) = (None, false, 0usize);
@@ -605,10 +691,10 @@ pub fn git_status(cwd: &str) -> GitStatusInfo {
             (branch, has_commits, dirty, true)
         }
         None => {
-            let branch = git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], QUERY_TIMEOUT)
-                .or_else(|| git(&cwd, &["symbolic-ref", "--short", "HEAD"], QUERY_TIMEOUT))
+            let branch = git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], STATUS_TIMEOUT)
+                .or_else(|| git(&cwd, &["symbolic-ref", "--short", "HEAD"], STATUS_TIMEOUT))
                 .filter(|b| !b.is_empty() && b != "HEAD");
-            let has_commits = git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], QUERY_TIMEOUT).is_some();
+            let has_commits = git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], STATUS_TIMEOUT).is_some();
             (branch, has_commits, 0, false)
         }
     };
@@ -647,7 +733,7 @@ fn slug(hint: Option<&str>) -> String {
 /// In-flight bots expose the creation hint but not the randomly assigned suffix.
 #[allow(dead_code)]
 pub(crate) fn worktrees_for_hint(cwd: &str, hint: &str) -> Vec<PathBuf> {
-    let Some(repo) = repo(&expand(cwd.trim())) else { return Vec::new() };
+    let Ok(repo) = repo(&expand(cwd.trim())) else { return Vec::new() };
     let parent = repo.root.join(WORKTREES_DIR);
     let base = slug_base(Some(hint));
     repo.worktrees.into_iter().map(|w| PathBuf::from(w.path)).filter(|path| {
@@ -745,12 +831,17 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
     if !cwd.is_dir() {
         return Err("cwd_not_found".into());
     }
-    let repo = repo(&cwd).ok_or("not_a_git_repo")?;
-    let head = git(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], QUERY_TIMEOUT)
-        .filter(|s| !s.is_empty())
-        .ok_or("git_repo_has_no_commits")?;
+    let repo = repo(&cwd)?;
+    let head = match git_answer(&cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], QUERY_TIMEOUT) {
+        Ok(head) if !head.is_empty() => head,
+        Err(GitFail::Contended | GitFail::Unavailable) => return Err(GIT_UNAVAILABLE.into()),
+        _ => return Err("git_repo_has_no_commits".into()),
+    };
     let failed = "worktree_create_failed";
-    let prefix = git(&cwd, &["rev-parse", "--show-prefix"], QUERY_TIMEOUT).ok_or(failed)?;
+    let prefix = git_answer(&cwd, &["rev-parse", "--show-prefix"], QUERY_TIMEOUT).map_err(|e| match e {
+        GitFail::Contended | GitFail::Unavailable => GIT_UNAVAILABLE,
+        GitFail::Failed => failed,
+    })?;
     let parent = repo.root.join(WORKTREES_DIR);
     ensure_directory(&parent)?;
     let parent_dir = fs::OpenOptions::new()
@@ -850,7 +941,7 @@ pub fn remove_worktree_force(path: &str) -> Result<()> {
 fn managed_checkout(path: &Path, restore: bool) -> Result<(Repo, String)> {
     const INVALID: &str = "not_a_nocap_worktree";
     ensure_unforged_worktree_entry(path)?;
-    let mut repo = repo(path).ok_or(INVALID)?;
+    let mut repo = repo(path).map_err(|e| if e == GIT_UNAVAILABLE { e } else { INVALID.into() })?;
     let root = &repo.toplevel;
     let slug = root.file_name().and_then(|s| s.to_str()).ok_or(INVALID)?;
     let branch = format!("{BRANCH_PREFIX}{slug}");
@@ -939,7 +1030,7 @@ pub fn list_managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> 
 
 /// The listing without per-checkout `git status`; `dirty_files` stays at the unknown marker `usize::MAX`.
 fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<ManagedWorktreeInfo>> {
-    let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
+    let repo = repo(&expand(&text(cwd)))?;
     let active: Vec<_> = active.iter().map(|(p, id)| (canonical(p), id)).collect();
     Ok(repo.worktrees.iter().filter(|w| w.is_nocap_managed).map(|w| {
         let path = Path::new(&w.path);
@@ -1005,7 +1096,7 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
 /// Removes clean nocap worktrees no live thread uses; dirty or unknown-status ones are kept, as are unmerged branches.
 #[optimize(size)]
 pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<String>> {
-    let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
+    let repo = repo(&expand(&text(cwd)))?;
     let _ = git_retry(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     Ok(managed_worktrees(&repo.root, active)?.into_iter()
@@ -1141,8 +1232,43 @@ mod tests {
         let started = Instant::now();
         assert_eq!(run_git(sh("sleep 15 >/dev/null & echo done"), limit).unwrap(), "done");
         assert!(matches!(run_git(sh(&format!("sleep 15 >/dev/null & {LOCKED}")), limit), Err(GitFail::Contended)));
-        assert!(matches!(run_git(sh("exec sleep 15"), Duration::from_millis(100)), Err(GitFail::Failed)));
+        assert!(matches!(run_git(sh("exec sleep 15"), Duration::from_millis(100)), Err(GitFail::Unavailable)));
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn capped_output_keeps_its_head_and_never_blocks_the_child() {
+        let mut child = sh(r"head -c 1048576 /dev/zero | tr '\0' x; echo done >&2").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (status, out, err) = collect_output_capped(&mut child, deadline, 10).unwrap();
+        assert!(status.success());
+        assert_eq!((out.as_slice(), err.as_slice()), (&b"xxxxxxxxxx"[..], &b"done\n"[..]));
+    }
+
+    #[test]
+    fn contention_is_retried_and_the_last_error_survives() {
+        let mut runs = 0;
+        let done: std::result::Result<(), i32> = retry_contended(
+            || {
+                runs += 1;
+                Err(runs)
+            },
+            |n| *n < 3,
+        );
+        assert_eq!(done, Err(3));
+        for (errno, contended) in [(23, true), (24, true), (2, false), (13, false)] {
+            assert_eq!(spawn_contended(&io::Error::from_raw_os_error(errno)), contended, "{errno}");
+        }
+        assert!(spawn_contended(&io::ErrorKind::WouldBlock.into()));
+        assert!(matches!(run_git(Command::new("/nonexistent/git"), QUERY_TIMEOUT), Err(GitFail::Unavailable)));
+    }
+
+    #[test]
+    fn a_git_without_an_answer_does_not_disprove_the_repo() {
+        let (t, plain) = (Temp::repo(), Temp::new());
+        assert_eq!(repo_within(&t.0, Duration::ZERO).err().as_deref(), Some(GIT_UNAVAILABLE));
+        assert_eq!(repo_within(&plain.0, Duration::ZERO).err().as_deref(), Some("not_a_git_repo"));
+        assert!(repo_within(&t.0, QUERY_TIMEOUT).is_ok());
     }
 
     #[test]
