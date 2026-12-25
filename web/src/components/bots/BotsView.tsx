@@ -16,11 +16,11 @@ import {
 import type { Lang } from '../../i18n';
 import { HttpError } from '../../api';
 import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
-import { providerAccent } from '../../utils';
+import { isAggregateWeeklyWindow, providerAccent } from '../../utils';
 import { botOutcomeLabel, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
 import { isModalOpen, ModalShell, Notice, useEscape, useLatest } from '../modalShared';
-import { BotCard } from './BotCard';
+import { BotCard, type BotCardAccount } from './BotCard';
 import { BotEditorModal, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
 import { botsApi } from './botsApi';
@@ -67,6 +67,13 @@ const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditabl
 const INTERACTIVE = `button, a, summary, [role="button"], ${EDITABLE}`;
 const LIST_KEYS = new Set(['ArrowDown', 'ArrowUp', 'Enter', 'Escape']);
 const SEARCH_KEYCAPS = ['⌘F', '↑↓', '↵'];
+const RESPONSE_TOASTS: Record<string, [ko: string, en: string]> = {
+  merge_worktree: ['변경 사항이 기준 브랜치에 반영되었습니다. (민감 파일 제외)', 'Changes are in your base branch, except sensitive files.'],
+  discard_worktree: ['변경 사항을 폐기했습니다.', 'Discarded.'],
+  acknowledge: ['확인 처리했습니다.', 'Acknowledged.'],
+  dismiss: ['항목을 닫았습니다.', 'Dismissed.'],
+  snooze_4h: ['4시간 더 보관합니다.', 'Kept for 4 more hours.'],
+};
 
 /** The text a bot can be found by. Whatever the masks hide stays out of it. */
 function botSearchText(bot: BotView, index: number, lang: Lang, privacy: boolean, presentationMode: boolean): string {
@@ -152,6 +159,11 @@ export function BotsView({
   countsCbRef.current = onCountsChange;
   const fleetReqSeqRef = useRef(0);
   const needsYouInFlightRef = useRef<Set<string>>(new Set());
+  const cardAccountsRef = useRef<BotCardAccount[]>([]);
+  const cardAccounts = useMemo(() => (cardAccountsRef.current = reuseUnchanged<BotCardAccount>(cardAccountsRef.current, accounts.map(a => ({
+    id: a.id, label: a.label, provider: a.provider, source: a.source, enabled: a.enabled, is_active_local: a.is_active_local,
+    remaining_pct: (a.windows.find(isAggregateWeeklyWindow) ?? a.windows[0])?.remaining_percent ?? null,
+  })), a => a.id)), [accounts]);
 
   const safeErr = useCallback(
     (e: unknown, fallback: string) =>
@@ -491,12 +503,8 @@ export function BotsView({
           note: note.trim() || null,
         });
         // The server's message is English only, and a merge names the bot's branch.
-        onToast(
-          (lang === 'en' && !privacyRef.current && res.message) ||
-            (actionId === 'snooze_4h'
-              ? t('4시간 더 보관합니다.', 'Kept for 4 more hours.')
-              : t('결정 항목을 처리했습니다.', 'Decision applied.')),
-        );
+        const [ko, en] = RESPONSE_TOASTS[actionId] ?? ['결정 항목을 처리했습니다.', 'Decision applied.'];
+        onToast((lang === 'en' && !privacyRef.current && res.message) || t(ko, en));
         await loadFleet(true);
       } catch (e) {
         // Every refusal is a 409, also those that leave the item pending, so the message decides.
@@ -1076,7 +1084,7 @@ export function BotsView({
                       lang={lang}
                       privacy={privacy}
                       presentationMode={presentationMode}
-                      accounts={accounts}
+                      accounts={cardAccounts}
                       protectedCapacity={protectedCapacity}
                       dryRunResult={dryRunMap[b.spec.id] ?? null}
                       busyAction={cardBusy[b.spec.id] ?? null}
