@@ -48,18 +48,17 @@ interface Props {
 const EMPTY_COUNTS: NotificationCategoryCounts = { quota: 0, session: 0, system: 0 };
 const EMPTY_LABELS: string[] = [];
 
-function maskNotificationText(text: string, privacy: boolean, accountLabels: string[] = EMPTY_LABELS): string {
-  if (!privacy || !text) return text;
-  let masked = text;
-  for (const label of accountLabels) {
-    if (label && masked.includes(label)) {
-      masked = masked.split(label).join(maskIdentity(label, true));
-    }
-  }
-  // Mask email addresses and local user paths without mangling normal prose.
-  return masked
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '•••@example.com')
-    .replace(/\/(?:Users|home)\/[^\s"')]+/g, '~/•••');
+const HOME_SRC = String.raw`/(?:Users|home)/[^\s"')]+`;
+const EMAIL_SRC = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`;
+/** Masks in one pass, so an inserted placeholder is never matched again. */
+function notificationTextMasker(privacy: boolean, labels: string[]): (text: string) => string {
+  if (!privacy) return text => text;
+  const names = [...new Set(labels)].filter(l => l.trim()).sort((a, b) => b.length - a.length);
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The lookahead keeps the label a@b.co from matching inside a@b.com.
+  const pattern = new RegExp([HOME_SRC, ...names.filter(n => n.includes('@')).map(n => esc(n) + String.raw`(?![A-Za-z0-9-]|\.[A-Za-z0-9])`),
+    EMAIL_SRC, ...names.filter(n => !n.includes('@')).map(esc)].join('|'), 'g');
+  return text => text.replace(pattern, m => (/^\/(?:Users|home)\//.test(m) ? '~/•••' : maskIdentity(m, true)));
 }
 
 const clockFormat = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -115,6 +114,10 @@ function actionHint(item: NotificationHistoryItem, ko: boolean): string | null {
   }
   if (item.action === 'open_sessions') return ko ? '통합 세션 보기' : 'Open Sessions';
   if (item.action === 'open_update') return ko ? '업데이트 확인' : 'Check update';
+  const a = item.action;
+  if (a === 'bot_needs_you' || a.startsWith('bot_needs_you:')) return ko ? '결정 대기함 열기' : 'Open Needs You';
+  if (/^bot_run_done:\s*[^\s:]/.test(a)) return ko ? '실행 기록 보기' : 'View runs';
+  if (a === 'open_bots' || a === 'bot_run_done' || a.startsWith('bot_run_done:')) return ko ? '봇 보기' : 'Open Bots';
   return null;
 }
 
@@ -435,10 +438,14 @@ export default function NotificationHistoryPanel({
     ...item, title: item.category.toUpperCase(), body: '',
   })) : items), [items, presentationMode]);
 
-  const maskedText = useMemo(() => new Map(visibleItems.map((item) => [item, {
-    title: maskNotificationText(item.title, privacy, accountLabels),
-    body: maskNotificationText(item.body, privacy, accountLabels),
-  }] as const)), [visibleItems, privacy, accountLabels]);
+  const maskedText = useMemo(() => {
+    const mask = notificationTextMasker(privacy, accountLabels);
+    // Bot bodies carry the run summary, which the Needs You inbox hides in privacy mode too.
+    return new Map(visibleItems.map((item) => [item, {
+      title: mask(item.title),
+      body: privacy && /^bot_(?:needs_you|run_done)/.test(item.action) ? '' : mask(item.body),
+    }] as const));
+  }, [visibleItems, privacy, accountLabels]);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();

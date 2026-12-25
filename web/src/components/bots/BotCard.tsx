@@ -17,7 +17,6 @@ import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../..
 import {
   Countdown,
   formatShortDate,
-  isAggregateWeeklyWindow,
   maskIdentity,
   providerMeta,
   RelativeTime,
@@ -45,13 +44,16 @@ import {
   type DryRunResponse,
 } from './botsTypes';
 
+/** Everything the card reads from an account. A new read must be added here and in BotsView. */
+export type BotCardAccount = Pick<PublicAccount, 'id' | 'label' | 'provider' | 'source' | 'enabled' | 'is_active_local'> & { remaining_pct: number | null };
+
 export interface BotCardProps {
   bot: BotView;
   index: number;
   lang: Lang;
   privacy: boolean;
   presentationMode: boolean;
-  accounts: PublicAccount[];
+  accounts: BotCardAccount[];
   protectedCapacity?: ProtectedCapacityPolicy[];
   dryRunResult?: DryRunResponse | null;
   busyAction?: 'run' | 'dry_run' | 'toggle' | 'delete' | null;
@@ -224,6 +226,11 @@ export const BotCard = memo(function BotCard({
 
   // Derive live gauge preview from either latest dryRunResult or matching dashboard accounts
   const meterState = useMemo(() => {
+    const accountName = (id: string, label: string) => {
+      if (!presentationMode) return maskIdentity(label, privacy);
+      const i = accounts.findIndex(a => a.id === id);
+      return i < 0 ? 'AGENT' : `AGENT ${String(i + 1).padStart(2, '0')}`;
+    };
     if (dryRunResult && dryRunResult.candidates.length > 0) {
       const chosen =
         dryRunResult.candidates.find(c => c.account_id === dryRunResult.selected_account_id) ??
@@ -233,7 +240,7 @@ export const BotCard = memo(function BotCard({
       const floor = chosen.protected_pct + chosen.safety_margin_pct;
       return {
         provider: chosen.provider,
-        accountLabel: maskIdentity(chosen.label, privacy),
+        accountLabel: accountName(chosen.account_id, chosen.label),
         remainingPct: chosen.remaining_pct,
         floorPct: floor,
         admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
@@ -255,6 +262,7 @@ export const BotCard = memo(function BotCard({
     });
 
     let best: {
+      id: string;
       provider: ProviderKind;
       label: string;
       rem: number | null;
@@ -263,12 +271,11 @@ export const BotCard = memo(function BotCard({
     } | null = null;
 
     for (const acc of candidates) {
-      const weekly = acc.windows.find(isAggregateWeeklyWindow) ?? acc.windows[0];
-      const rem = weekly?.remaining_percent ?? null;
+      const rem = acc.remaining_pct;
       const prot = activeProtectedPct(protectedCapacity, acc.provider);
       const surplus = rem !== null ? rem - prot - spec.gate.safety_margin_pct : null;
       if (!best || (surplus ?? -999) > (best.surplus ?? -999)) {
-        best = { provider: acc.provider, label: acc.label, rem, prot, surplus };
+        best = { id: acc.id, provider: acc.provider, label: acc.label, rem, prot, surplus };
       }
     }
 
@@ -278,14 +285,14 @@ export const BotCard = memo(function BotCard({
 
     return {
       provider: best?.provider ?? spec.provider ?? undefined,
-      accountLabel: best ? maskIdentity(best.label, privacy) : null,
+      accountLabel: best ? accountName(best.id, best.label) : null,
       remainingPct: best?.rem ?? null,
       floorPct: floor,
       admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
       surplusPct: best?.surplus ?? null,
       ageSecs: null as number | null,
     };
-  }, [accounts, dryRunResult, privacy, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
+  }, [accounts, dryRunResult, presentationMode, privacy, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
 
   const displayName = maskBotName(spec.name, index, presentationMode);
   const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);
