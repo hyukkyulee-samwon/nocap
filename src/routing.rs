@@ -477,7 +477,7 @@ fn candidate<'a>(
     }
 
     let mut rec = rec.clone();
-    if !pool.windows.is_empty() && std::env::var_os("LANE20_MUT").is_none_or(|m| m != "gauges") { // LANE20
+    if !pool.windows.is_empty() {
         (rec.session_remaining, rec.weekly_remaining) = pool.gauges();
     }
     let depleted = pool.has_depleted_window()
@@ -490,7 +490,7 @@ fn candidate<'a>(
     } else {
         rec.weekly_remaining.or(rec.session_remaining)
     };
-    if rec.protected_pct > 0.0 && model.is_some() && std::env::var_os("LANE20_MUT").is_none_or(|m| m != "eligible") { // LANE20
+    if rec.protected_pct > 0.0 && model.is_some() {
         rec.eligible_remaining_pct = remaining.map(|p| (p - rec.protected_pct).max(0.0));
     }
     let protected = rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0);

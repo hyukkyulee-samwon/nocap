@@ -347,10 +347,15 @@ fn format_status_bar(dash: &DashboardResponse, query: &RoutingQuery) -> String {
         return "[nocap: no match]".into();
     }
     let top = plan.selected.as_ref().map(|r| (r.provider.as_str(), r.weekly_remaining.or(r.session_remaining), r.subscription_cutoff_risk));
+    // Prefer the signed-in account, so the bar moves with live use. Otherwise show the fullest one.
     let mut bar = render_status_bar(top, |provider| {
         dash.accounts.iter().filter(|a| a.enabled && a.provider == provider)
-            .filter_map(|a| routing::resolve_model_quota(a, query.model.as_deref()).remaining_pct)
-            .max_by(f64::total_cmp)
+            .filter_map(|a| {
+                let quota = routing::resolve_model_quota_at(a, query.model.as_deref(), dash.generated_at);
+                quota.remaining_pct.map(|pct| (a.is_active_local && !quota.depleted, pct))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+            .map(|(_, pct)| pct)
     });
     if plan.fallback_used { bar.push_str(" · fallback"); }
     if top.is_some() && !plan.ready_to_launch {
@@ -401,8 +406,6 @@ fn parse_routing_args(args: &[String], task: Option<String>) -> Result<(RoutingQ
     Ok((query, (!prompt.is_empty()).then(|| prompt.join(" "))))
 }
 
-fn l20_mut(name: &str) -> bool { std::env::var_os("LANE20_MUT").is_some_and(|m| m == name) } // LANE20 TEMPORARY
-
 /// A daemon row decoded into its Serialize-only model. Private, because identity and perk fields are dropped.
 struct Wire<T>(T);
 
@@ -415,7 +418,6 @@ fn present<'de, T: serde::Deserialize<'de>, E: serde::de::Error>(value: Option<T
 // incomplete snapshot fails closed. Unlisted fields (perks, timeline, identity) are skipped without allocating.
 macro_rules! wire {
     (@take $field:ident) => { present($field)? };
-    (@take $field:ident as lax) => { if l20_mut("default") { $field.unwrap_or_default() } else { present($field)? } }; // LANE20
     (@take $field:ident as row) => { present::<Wire<_>, _>($field)?.0 };
     (@take $field:ident as maybe) => { present::<Option<Wire<_>>, _>($field)?.map(|w| w.0) };
     (@take $field:ident as rows) => { present::<Vec<Wire<_>>, _>($field)?.into_iter().map(|w| w.0).collect() };
@@ -431,7 +433,6 @@ macro_rules! wire {
                         while let Some(key) = map.next_key::<&str>()? {
                             match key {
                                 $(stringify!($field) => $field = Some(map.next_value()?),)+
-                                _ if l20_mut("strict") => return Err(serde::de::Error::unknown_field(key, &[])), // LANE20
                                 _ => { map.next_value::<serde::de::IgnoredAny>()?; }
                             }
                         }
@@ -467,7 +468,7 @@ wire!(TokenEstimate { burn_plan: None }
     expiring_banked_7d_value_usd, daily_burn_target_usd, actual_7d_tokens, estimation_source, burn_pace as maybe);
 wire!(BurnPace {} avg_daily_tokens, required_daily_tokens, projected_waste_tokens, projected_days_to_empty, status, daily_history);
 wire!(BurnRecommendation { email: None }
-    rank, account_id, provider, provider_name, label, tier_label, native_app_note, task_tags, score as lax,
+    rank, account_id, provider, provider_name, label, tier_label, native_app_note, task_tags, score,
     urgency, headline, action_tip, reasons, session_remaining, session_5h_mode, weekly_remaining,
     remaining_weekly_tokens, total_available_tokens, remaining_weekly_value_usd, total_available_value_usd,
     banked_count, earliest_banked_expiry_hours, renewal_days_left, auto_renew, subscription_cutoff_risk,
@@ -480,82 +481,19 @@ fn read_dashboard<'de>(snapshot: impl serde::Deserializer<'de>) -> Option<Dashbo
     let Wire(Snapshot { generated_at, news, summary, accounts, recommendations }) = serde::Deserialize::deserialize(snapshot).ok()?;
     let mut dash = advisor::build_dashboard_at(&PersistedStore::default(), news, "en", generated_at);
     (dash.summary, dash.accounts, dash.recommendations) = (summary, accounts, recommendations);
-    if l20_mut("identity") { dash.accounts[0].email = Some("leak".into()); } // LANE20
     Some(dash)
 }
 
 fn decode_dashboard(body: &[u8]) -> Result<DashboardResponse, &'static str> {
-    if l20_mut("utf8") { // LANE20
-        let mut de = serde_json::Deserializer::from_slice(body);
-        return match read_dashboard(&mut de) {
-            Some(dash) if de.end().is_ok() => Ok(dash),
-            _ if serde_json::from_slice::<Value>(body).is_ok() => Err("Incomplete dashboard response"),
-            _ => Err("Invalid dashboard response"),
-        };
-    }
     // Skipped fields are not decoded, so check the encoding of the whole body first.
     let text = std::str::from_utf8(body).map_err(|_| "Invalid dashboard response")?;
     let mut de = serde_json::Deserializer::from_str(text);
     match read_dashboard(&mut de) {
-        Some(dash) if de.end().is_ok() || l20_mut("end") => Ok(dash),
+        Some(dash) if de.end().is_ok() => Ok(dash),
         // Error path only: tell a well-formed snapshot that lacks a field from malformed JSON.
-        _ if !l20_mut("silent") && serde_json::from_str::<Value>(text).is_ok() => Err("Incomplete dashboard response"),
+        _ if serde_json::from_str::<Value>(text).is_ok() => Err("Incomplete dashboard response"),
         _ => Err("Invalid dashboard response"),
     }
-}
-
-// LANE20 TEMPORARY copy of the old decoder.
-// The dashboard models are Serialize-only. Project the daemon's public snapshot
-// into the types used by the planner, preserving its ranking and generation time.
-// Missing required fields fail closed. The CLI never needs vault or perk data.
-#[cfg(test)]
-fn old_routing_dashboard(value: &Value) -> Option<DashboardResponse> {
-    macro_rules! read_fields {
-        ($ty:ident, $row:ident, { $($custom:ident: $expr:expr),* }, $($field:ident),+ $(,)?) => {
-            $ty {
-                $($custom: $expr,)*
-                $($field: serde::Deserialize::deserialize(&$row[stringify!($field)]).ok()?,)+
-            }
-        }
-    }
-    let at = serde::Deserialize::deserialize(&value["generated_at"]).ok()?;
-    let news = serde::Deserialize::deserialize(&value["news"]).ok()?;
-    let mut dash = advisor::build_dashboard_at(&PersistedStore::default(), news, "en", at);
-    let s = &value["summary"];
-    dash.summary = read_fields!(DashboardSummary, s, {},
-        total_accounts, total_banked_resets, expiring_banked_resets_72h, expiring_banked_resets_7d,
-        upcoming_renewals_7d, ending_subscriptions_7d, ending_subscriptions_14d, total_remaining_tokens,
-        total_banked_tokens, total_available_tokens, total_remaining_weekly_value_usd,
-        total_available_value_usd, monthly_cost_krw, monthly_cost_usd);
-    for a in value["accounts"].as_array()? {
-        let est = &a["token_estimate"];
-        let burn_pace = match &est["burn_pace"] {
-            Value::Null => None,
-            pace => Some(read_fields!(BurnPace, pace, {}, avg_daily_tokens, required_daily_tokens,
-                projected_waste_tokens, projected_days_to_empty, status, daily_history)),
-        };
-        let token_estimate = read_fields!(TokenEstimate, est, { burn_pace: burn_pace, burn_plan: None },
-            tier_label, effective_monthly_usd, price_inferred, weekly_capacity_tokens, remaining_weekly_tokens,
-            banked_reset_tokens, total_available_tokens, remaining_weekly_value_usd, banked_reset_value_usd,
-            total_available_value_usd, expiring_banked_7d_count, expiring_banked_7d_tokens,
-            expiring_banked_7d_value_usd, daily_burn_target_usd, actual_7d_tokens, estimation_source);
-        dash.accounts.push(read_fields!(PublicAccount, a, {
-            token_estimate: token_estimate, perks: AccountPerksSummary::default(), api_credit_vault: None,
-            email: None, external_account_id: None
-        }, id, provider, provider_name, source, label, plan, native_app_note, preferred_browser, task_tags,
-            next_renewal_iso, renewal_days_left, billing, banked_resets, earliest_banked_expiry_hours, windows,
-            session_5h_mode, extra_credits_balance, last_synced_at, last_error, has_credentials,
-            is_active_local, is_active_api_credit, enabled, burn_score, burn_reasons));
-    }
-    for r in value["recommendations"].as_array()? {
-        dash.recommendations.push(read_fields!(BurnRecommendation, r, { email: None },
-            rank, account_id, provider, provider_name, label, tier_label, native_app_note, task_tags, score,
-            urgency, headline, action_tip, reasons, session_remaining, session_5h_mode, weekly_remaining,
-            remaining_weekly_tokens, total_available_tokens, remaining_weekly_value_usd, total_available_value_usd,
-            banked_count, earliest_banked_expiry_hours, renewal_days_left, auto_renew, subscription_cutoff_risk,
-            surviving_banked_count, protected_pct, eligible_remaining_pct, policy_note));
-    }
-    Some(dash)
 }
 
 #[cfg(test)]
@@ -1041,6 +979,14 @@ async fn switch_cli(query: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::File::open(dir).map_err(|e| e.to_string())?;
+    lock.try_lock().map_err(|e| format!("오프라인 전환 잠금 실패 ({e})"))?;
+    Ok(lock)
+}
+
 async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &str) -> Result<(), String> {
     match request_switch(loopback_http(), provider, id).await {
         Ok(res) => { if let Some(note) = res.daemon_note { println!("{note}"); } return Ok(()); }
@@ -1049,10 +995,8 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
     }
     #[cfg(unix)]
     let _offline_lock = tokio::task::spawn_blocking(|| -> Result<std::fs::File, String> {
-        let dir = dirs::config_dir().ok_or("설정 디렉터리를 찾을 수 없습니다")?.join("nocap");
-        let lock = std::fs::File::open(dir).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|e| format!("오프라인 전환 잠금 실패 ({e})"))?;
-        Ok(lock)
+        let history = crate::store::history_archive_path();
+        lock_data_dir(history.parent().ok_or("설정 디렉터리를 찾을 수 없습니다")?)
     }).await.map_err(|e| e.to_string())??;
     let store = tokio::task::spawn_blocking(Store::load).await.map_err(|e| e.to_string())?;
     let snapshot = store.snapshot().await;
@@ -1232,6 +1176,11 @@ fn rpc_err(id: Value, code: i32, msg: impl Into<String>) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg.into() } })
 }
 
+/// `arguments` is optional, so `null` means the same as leaving it out.
+fn tool_args(params: &Value) -> Value {
+    params.get("arguments").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))
+}
+
 async fn handle_mcp_request(req: Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let Some(method) = req.get("method").and_then(Value::as_str) else {
@@ -1251,7 +1200,7 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
             let params = req.get("params").unwrap_or(&Value::Null);
             let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            let args_obj = || params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args_obj = || tool_args(params);
             let lang = args.get("lang").and_then(Value::as_str).unwrap_or("en");
             let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
             let res = match tool_name {
@@ -1718,6 +1667,7 @@ mod tests {
         for ptr in ["/accounts/0/plan", "/accounts/0/session_5h_mode", "/accounts/0/token_estimate/burn_pace", "/recommendations/0/policy_note"] {
             for to in [None, Some(Value::Null)] { assert_eq!(edited(ptr, to), None, "{ptr}"); }
         }
+        assert_eq!(edited("/accounts/0/plan", Some(json!(1))), incomplete);
         // Another daemon version may change or drop data the CLI never reads.
         for ptr in ["/timeline", "/promo_events", "/added_later", "/accounts/0/perks", "/accounts/0/email"] {
             for to in [None, Some(json!([1, "x"]))] { assert_eq!(edited(ptr, to), None, "{ptr}"); }
@@ -1731,174 +1681,73 @@ mod tests {
         }
     }
 
-    // ---- LANE20 TEMPORARY: differential test, removed before hand-off ----
-    fn old_decode(body: &[u8]) -> Result<DashboardResponse, String> {
-        let value = serde_json::from_slice::<Value>(body).map_err(|_| "Invalid dashboard response")?;
-        old_routing_dashboard(&value).ok_or_else(|| "Incomplete dashboard response".into())
-    }
-
-    fn l20_set(v: &mut Value, ptr: &str, fields: Value) {
-        let row = v.pointer_mut(ptr).unwrap().as_object_mut().unwrap();
-        for (k, val) in fields.as_object().unwrap() { row.insert(k.clone(), val.clone()); }
-    }
-
-    // plain: the module fixture. pace: plus `burn_pace`. rich: every field of every row present and non-null.
-    fn l20_fixture(provider: ProviderKind, kind: &str) -> (Value, String) {
-        let mut dash = dashboard(provider);
-        if kind != "plain" {
-            dash.accounts[0].token_estimate.burn_pace = Some(BurnPace {
-                avg_daily_tokens: 100, required_daily_tokens: 80, projected_waste_tokens: 3, projected_days_to_empty: Some(2.5),
-                status: "on_track".into(), daily_history: vec![DailyTokenBucket { date: "2035-01-01".into(), tokens: 7 }],
-            });
-        }
-        let mut v = json!(&dash);
-        // Declaration order, exactly as the daemon sends it.
-        if kind != "rich" { return (v, serde_json::to_string(&dash).unwrap()); }
-        let at = "2035-01-02T03:04:05Z";
-        l20_set(&mut v, "", json!({
-            "news": {"fetched_at": at, "codex_forecast": {"updated_at": "u", "prob_24h": 10, "prob_48h": 20, "last_reset_at": "l",
-                "age_days": 1.5, "recent_median_days": 2.5, "accelerating": true, "state": "s", "time_window_label": "t",
-                "context_summary": "c", "official_signal": "o"},
-                "feed_items": [{"id": "f", "source": "s", "provider": "codex", "author": "a", "title": "t", "text": "banked reset \"q\" \\ 안\n",
-                    "url": "u", "published_at": "p", "kind": "k", "is_reset_signal": true}],
-                "upcoming_resets": [{"id": "u", "provider": provider, "author": "a", "summary": "s", "url": "u", "target_at": at,
-                    "end_at": "2035-01-03T00:00:00Z", "announced_at": at, "confidence": 5, "signal_type": "official"}],
-                "fetch_error": "e"},
-            "promo_events": [{"id": "p", "provider": "claude", "title": "t", "description": "d", "event_type": "e", "starts_at": at,
-                "expires_at": at, "url": "u", "active": true}],
-            "service_status": [{"provider": "codex", "name": "n", "indicator": "none", "description": "d", "url": "u", "updated_at": at}],
-            "default_country": "KR", "active_api_accounts": {"claude": "id \"x\""}, "bots_active_runs": 1, "bots_pending_needs_you": 2,
-            "protected_capacity": [{"provider": "claude", "protected_pct": 20.0, "protected_until": at, "note": "n"}],
-        }));
-        l20_set(&mut v, "/accounts/0", json!({
-            "email": "private@example.invalid", "external_account_id": "ext", "plan": "Max", "native_app_note": "note", "preferred_browser": "firefox",
-            "task_tags": ["coding", "writing"], "next_renewal_iso": "2035-01-10", "earliest_banked_expiry_hours": 12.25,
-            "billing": {"renewal_day": 3, "next_renewal_date": "2035-01-10", "monthly_cost": 200.5, "currency": "USD", "plan_name": "Max",
-                "custom_weekly_tokens": 9, "auto_renew": true, "renewal_source": "manual", "extra_credits_is_prepaid": true,
-                "manual_promo_credits_usd": 2.0, "manual_promo_credits_expires_at": "2035-01-10", "country": "KR"},
-            "banked_resets": [{"id": "g", "label": "Banked A", "expires_at": at, "source": "manual", "grant_id": "gid", "usable_now": true,
-                "use_requires_limit": false, "effective_expires_at": at, "cutoff_by_subscription": true, "survival_policy": "s", "clears": ["w"]}],
-            "windows": [{"id": "seven_day", "label": "Weekly (7d) \"a\"", "remaining_percent": 80, "used_percent": 20.5, "window_seconds": 604800,
-                "resets_at": at, "extra_note": "n"}, {"id": "five_hour", "label": "Session (5h)", "remaining_percent": 33.3, "used_percent": null,
-                "window_seconds": 18000, "resets_at": null, "extra_note": null}],
-            "session_5h_mode": "capped", "extra_credits_balance": -0.0, "last_synced_at": at, "last_error": "HTTP 401 \u{1F600}", "has_credentials": true,
-            "is_active_local": true, "is_active_api_credit": true, "burn_score": 1e-7, "burn_reasons": ["r1", "r2"],
-            "perks": {"tier_key": "k", "tier_ambiguous": false, "tier_hint": "h", "effective_country": "KR", "country_source": "s",
-                "catalog_updated": "c", "available_count": 1, "caveat_count": 0, "unavailable_count": 0, "unclaimed_action_count": 1,
-                "monthly_api_credit_usd": 1.0, "expiring_monthly_credit_usd": 2.0, "items": [{"id": "p", "title": "t \"x\"", "claimed": false}]},
-            "api_credit_vault": {"has_key": true, "key_hint": "h", "verified_models": ["m"]},
-        }));
-        l20_set(&mut v, "/accounts/0/token_estimate", json!({
-            "tier_label": "Max", "effective_monthly_usd": 200.0, "price_inferred": true, "weekly_capacity_tokens": 18446744073709551615u64,
-            "remaining_weekly_tokens": 5, "banked_reset_tokens": 6, "total_available_tokens": 7, "remaining_weekly_value_usd": 0.1,
-            "banked_reset_value_usd": 0.2, "total_available_value_usd": 0.30000000000000004, "expiring_banked_7d_count": 1,
-            "expiring_banked_7d_tokens": 2, "expiring_banked_7d_value_usd": 3.5, "daily_burn_target_usd": 4.5, "actual_7d_tokens": 8,
-            "estimation_source": "e", "burn_plan": {"deadline_at": at, "must_burn_usd": 1.0, "banked_included": 1},
-        }));
-        l20_set(&mut v, "/recommendations/0", json!({
-            "email": "private@example.invalid", "native_app_note": "note", "task_tags": ["coding"], "score": 99.5, "urgency": "u", "headline": "h",
-            "action_tip": "a", "reasons": ["r"], "session_remaining": 33.3, "session_5h_mode": "weekly_only", "remaining_weekly_tokens": 1,
-            "total_available_tokens": 2, "remaining_weekly_value_usd": 3.5, "total_available_value_usd": 4.5, "earliest_banked_expiry_hours": 5.5,
-            "auto_renew": true, "protected_pct": 20.0, "eligible_remaining_pct": 30.0, "policy_note": "p",
-        }));
-        for (ptr, fields) in [("/accounts/0", 30), ("/accounts/0/token_estimate", 18), ("/recommendations/0", 30), ("/summary", 14)] {
-            let row = v.pointer(ptr).unwrap().as_object().unwrap();
-            assert_eq!(row.len(), fields, "{ptr}");
-            assert!(row.values().all(|x| !x.is_null()), "{ptr}");
-        }
-        let text = v.to_string();
-        (v, text)
-    }
-
-    fn l20_paths(v: &Value, at: String, out: &mut Vec<String>) {
-        out.push(at.clone());
-        match v {
-            Value::Object(m) => for (k, c) in m { l20_paths(c, format!("{at}/{}", k.replace('~', "~0").replace('/', "~1")), out); },
-            Value::Array(a) => for (i, c) in a.iter().enumerate() { l20_paths(c, format!("{at}/{i}"), out); },
-            _ => {}
-        }
-    }
-
-    fn l20_compare(body: &[u8]) -> Result<&'static str, String> {
-        let (old, new) = (old_decode(body), decode_dashboard(body).map_err(str::to_owned));
-        match (&old, &new) {
-            (Ok(a), Ok(b)) if format!("{a:?}") == format!("{b:?}") => Ok("same Ok"),
-            (Err(a), Err(b)) if a == b => Ok(if a.starts_with("Incomplete") { "same Incomplete" } else { "same Invalid" }),
-            _ => Err(format!("old={:?} new={:?}", old.map(|_| "ok"), new.map(|_| "ok"))),
-        }
-    }
-
-    fn l20_run(provider: ProviderKind) {
-        let wrong = [json!(null), json!(true), json!(-1), json!(0), json!(1.5), json!(u64::MAX), json!("x"), json!("codex"),
-            json!("2035-01-02T03:04:05Z"), json!([]), json!({}), json!([1, "x"]), json!({"x": 1})];
-        let (mut tally, mut bad) = (std::collections::BTreeMap::<(&str, &str, &str), usize>::new(), Vec::new());
-        for kind in ["plain", "pace", "rich"] {
-            let (base, text) = l20_fixture(provider, kind);
-            let mut check = |group: &'static str, what: &dyn Fn() -> String, body: &[u8]| match l20_compare(body) {
-                Ok(outcome) => *tally.entry((kind, group, outcome)).or_default() += 1,
-                Err(e) => { *tally.entry((kind, group, "MISMATCH")).or_default() += 1; bad.push(format!("{kind} {group} {}: {e}", what())); }
-            };
-            assert_eq!(l20_compare(text.as_bytes()), Ok("same Ok"), "{kind} base");
-            let mut paths = Vec::new();
-            l20_paths(&base, String::new(), &mut paths);
-            for ptr in &paths {
-                if let Some((parent, key)) = ptr.rsplit_once('/') {
-                    let mut v = base.clone();
-                    match v.pointer_mut(parent).unwrap() {
-                        Value::Object(m) => { m.remove(&key.replace("~1", "/").replace("~0", "~")).unwrap(); }
-                        Value::Array(a) => { a.remove(key.parse().unwrap()); }
-                        _ => unreachable!(),
-                    }
-                    check("delete", &|| ptr.clone(), v.to_string().as_bytes());
-                }
-                for to in &wrong {
-                    let mut v = base.clone();
-                    *v.pointer_mut(ptr).unwrap() = to.clone();
-                    check(if to.is_null() { "null" } else { "wrong type" }, &|| format!("{ptr} -> {to}"), v.to_string().as_bytes());
-                }
-                if base.pointer(ptr).unwrap().is_object() {
-                    let mut v = base.clone();
-                    v.pointer_mut(ptr).unwrap()["added_later"] = json!({"a": [1, null, "x"]});
-                    check("extra key", &|| ptr.clone(), v.to_string().as_bytes());
-                }
-            }
-            for cut in 0..text.len() { check("truncated", &|| cut.to_string(), &text.as_bytes()[..cut]); }
-        }
-        let total: usize = tally.values().sum();
-        println!("L20 {provider:?}: {total} cases, {} mismatches", bad.len());
-        for (k, n) in &tally { println!("L20   {k:?}: {n}"); }
-        assert!(bad.is_empty(), "{:#?}", &bad[..bad.len().min(20)]);
-    }
-
-    #[test] fn l20_diff_codex() { l20_run(ProviderKind::Codex); }
-    #[test] fn l20_diff_claude() { l20_run(ProviderKind::Claude); }
-    #[test] fn l20_diff_antigravity() { l20_run(ProviderKind::Antigravity); }
-
-    // Inputs the daemon's own serialiser cannot produce, where skipping differs from decoding. Printed, not asserted.
     #[test]
-    fn l20_probe_edges() {
-        let (_, text) = l20_fixture(ProviderKind::Claude, "rich");
-        let swap = |from: &str, to: &str| { assert!(text.contains(from), "{from}"); text.replacen(from, to, 1) };
-        let deep = format!("{{\"added_later\":{}1{},", "[".repeat(200), "]".repeat(200));
-        for (name, body) in [
-            ("lone surrogate in a skipped string", swap("\"private@example.invalid\"", "\"\\ud800\"")),
-            ("lone surrogate in a decoded string", swap("\"Session (5h)\"", "\"\\ud800\"")),
-            ("1e999 in a skipped field", swap("{", "{\"added_later\":1e999,")),
-            ("1e999 in a decoded field", swap("\"score\":99.5", "\"score\":1e999")),
-            ("200 nested arrays in a skipped field", swap("{", &deep)),
-            ("unknown row key that needs an escape", swap("{", "{\"a\\nb\":1,")),
-            ("known row key spelled with an escape", swap("\"generated_at\"", "\"generated_\\u0061t\"")),
-            ("repeated row key, both well typed", swap("\"enabled\":true", "\"enabled\":false,\"enabled\":true")),
-            ("repeated row key, first mistyped", swap("\"enabled\":true", "\"enabled\":\"x\",\"enabled\":true")),
-            ("repeated key inside a window", swap("\"id\":\"five_hour\"", "\"id\":\"a\",\"id\":\"five_hour\"")),
-            ("leading BOM", format!("\u{feff}{text}")),
-            ("surrounding whitespace", format!(" \n{text}\t\r\n ")),
-            ("two documents", format!("{text}{text}")),
-        ] {
-            println!("L20 edge {name}: {:?}", l20_compare(body.as_bytes()));
+    fn dashboard_decoding_keeps_every_planner_field() {
+        let mut want = json!(&dashboard(ProviderKind::Codex));
+        for (ptr, fields) in [
+            ("/accounts/0", json!({"plan": "Max", "preferred_browser": "firefox", "next_renewal_iso": "2035-01-10", "earliest_banked_expiry_hours": 12.5,
+                "session_5h_mode": "capped", "last_synced_at": "2035-01-01T12:00:00Z", "last_error": "HTTP 401", "has_credentials": true,
+                "is_active_local": true, "is_active_api_credit": true, "burn_score": 9.5, "burn_reasons": ["r"]})),
+            ("/accounts/0/token_estimate", json!({"remaining_weekly_tokens": 5, "total_available_tokens": 7, "remaining_weekly_value_usd": 1.5,
+                "total_available_value_usd": 2.5, "daily_burn_target_usd": 3.5, "actual_7d_tokens": 8, "burn_pace": {"avg_daily_tokens": 1,
+                "required_daily_tokens": 2, "projected_waste_tokens": 3, "projected_days_to_empty": 2.5, "status": "s",
+                "daily_history": [{"date": "2035-01-01", "tokens": 7}]}})),
+            ("/recommendations/0", json!({"session_remaining": 33.5, "session_5h_mode": "capped", "remaining_weekly_tokens": 1,
+                "total_available_tokens": 2, "remaining_weekly_value_usd": 3.5, "total_available_value_usd": 4.5,
+                "earliest_banked_expiry_hours": 5.5, "eligible_remaining_pct": 30.5, "policy_note": "p"})),
+        ] { want.pointer_mut(ptr).unwrap().as_object_mut().unwrap().extend(fields.as_object().unwrap().clone()); }
+        let got = json!(&decode_dashboard(want.to_string().as_bytes()).unwrap());
+        for part in ["accounts", "recommendations"] {
+            for (key, value) in want[part][0].as_object().unwrap() {
+                if ["perks", "api_credit_vault", "email", "external_account_id"].contains(&key.as_str()) { continue; }
+                assert!(!value.is_null(), "{part}.{key} needs a fixture value");
+                assert_eq!(&got[part][0][key], value, "{part}.{key}");
+            }
         }
     }
-    // ---- LANE20 TEMPORARY END ----
+
+    #[test]
+    fn status_bar_prefers_the_active_account_until_it_is_empty() {
+        let claude = |id: &str, pct: f64, active: bool| {
+            let mut acc = dashboard(ProviderKind::Claude).accounts.remove(0);
+            (acc.id, acc.is_active_local) = (id.into(), active);
+            acc.windows = serde_json::from_value(json!([{"id": "seven_day", "label": "Weekly (7d)", "remaining_percent": pct, "window_seconds": 604800}])).unwrap();
+            acc
+        };
+        let check = |rows: Vec<PublicAccount>, shown: u32| {
+            let mut dash = dashboard(ProviderKind::Codex);
+            dash.accounts.extend(rows);
+            assert_eq!(format_status_bar_text(&dash, None), format!("[#1 CDX 50% · CLD {shown}%]"));
+        };
+        for (pct, shown) in [(40.0, 40), (35.0, 35), (1.0, 95)] { check(vec![claude("backup", 95.0, false), claude("active", pct, true)], shown); }
+        check(vec![claude("a", 40.0, false), claude("b", 60.0, false)], 60);
+        let mut disabled = claude("off", 80.0, true);
+        disabled.enabled = false;
+        check(vec![disabled, claude("on", 40.0, false)], 40);
+        let mut elapsed = claude("elapsed", 5.0, true);
+        elapsed.windows[0].resets_at = Some(timestamp(1)); // The snapshot's own time, not the wall clock.
+        check(vec![elapsed], 100);
+    }
+
+    #[test]
+    fn null_tool_arguments_mean_no_arguments() {
+        for params in [json!(null), json!({}), json!({"arguments": null})] {
+            assert_eq!(tool_args(&params), json!({}));
+            assert!(serde_json::from_value::<RoutingQuery>(tool_args(&params)).is_ok());
+        }
+        assert_eq!(tool_args(&json!({"arguments": {"lang": "ko"}})), json!({"lang": "ko"}));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_lock_creates_the_data_dir_and_is_exclusive() {
+        let root = std::env::temp_dir().join(format!("nocap-lock-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("nested");
+        let held = lock_data_dir(&dir).unwrap();
+        assert!(lock_data_dir(&dir).is_err());
+        drop(held);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn status_bars_use_aggregate_weekly_and_omit_scoped_only_accounts() {
