@@ -236,6 +236,10 @@ impl NotificationHistoryStore {
                 }
             }
         }
+        let swept = sweep_stale_history_tmp(&path, HISTORY_TMP_ORPHAN_AGE);
+        if swept > 0 {
+            tracing::info!("Removed {swept} stale notification_history.json temp file(s)");
+        }
         Self {
             path: Some(path),
             inner: Arc::new(StdMutex::new(NotificationHistoryInner { items, write_seq: 0 })),
@@ -533,6 +537,52 @@ impl NotificationHistoryStore {
         }
         Ok((deleted, total, unread, counts))
     }
+}
+
+/// Far longer than any write takes, so another live process never loses a temp file it is still using.
+const HISTORY_TMP_ORPHAN_AGE: StdDuration = StdDuration::from_secs(24 * 3600);
+
+/// Deletes temp files that a crashed process left beside `path`, and returns how many were removed.
+/// Only regular files named the way `store::write_json_atomic_0600` names them are considered.
+fn sweep_stale_history_tmp(path: &std::path::Path, min_age: StdDuration) -> usize {
+    let prefix = path.with_extension("json.");
+    let (Some(dir), Some(prefix)) = (
+        path.parent(),
+        prefix.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_foreign_tmp = name
+            .to_str()
+            .and_then(|name| {
+                name.strip_prefix(prefix)?
+                    .strip_suffix(".tmp")?
+                    .split_once('.')
+            })
+            .is_some_and(|(pid, id)| {
+                pid.parse::<u32>().is_ok_and(|pid| pid != std::process::id())
+                    && id.len() == 32
+                    && uuid::Uuid::try_parse(id).is_ok()
+            });
+        // `DirEntry::metadata` does not follow symlinks, so `is_file` rejects them too.
+        if is_foreign_tmp
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age >= min_age)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn persist_history_snapshot(
@@ -2165,6 +2215,79 @@ mod tests {
         assert_eq!(failed_store.unread_count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_tmp_sweep_removes_only_old_foreign_orphans() {
+        let dir = std::env::temp_dir().join(format!("nocap-notif-sweep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notification_history.json");
+        let now = std::time::SystemTime::now();
+        let old = now - HISTORY_TMP_ORPHAN_AGE - StdDuration::from_secs(60);
+        let create = |name: &str, modified: std::time::SystemTime| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        let own_pid = std::process::id();
+        let foreign_pid = own_pid.wrapping_add(1);
+        let id = uuid::Uuid::new_v4().simple();
+        let fresh_id = uuid::Uuid::new_v4().simple();
+
+        let orphan = format!("notification_history.json.{foreign_pid}.{id}.tmp");
+        let fresh = format!("notification_history.json.{foreign_pid}.{fresh_id}.tmp");
+        let kept_old = [
+            format!("notification_history.json.{own_pid}.{id}.tmp"),
+            format!("notification_history.json.{foreign_pid}.not-a-uuid.tmp"),
+            format!("store.json.{foreign_pid}.{id}.tmp"),
+            "notification_history.json.corrupt.1700000000.bak".to_owned(),
+        ];
+        create(&fresh, now);
+        for name in &kept_old {
+            create(name, old);
+        }
+
+        create(&orphan, old);
+        assert_eq!(sweep_stale_history_tmp(&path, HISTORY_TMP_ORPHAN_AGE), 1);
+        assert!(!dir.join(&orphan).exists());
+
+        // Loading the store runs the same sweep.
+        create(&orphan, old);
+        let _store = NotificationHistoryStore::load_at(path);
+        assert!(!dir.join(&orphan).exists());
+
+        for name in kept_old.iter().chain([&fresh]) {
+            assert!(dir.join(name).exists(), "{name} must be kept");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn history_tmp_sweep_skips_directories_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("nocap-notif-sweep-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("notification_history.json");
+        let foreign_pid = std::process::id().wrapping_add(1);
+        let tmp_path = || {
+            let id = uuid::Uuid::new_v4().simple();
+            dir.join(format!("notification_history.json.{foreign_pid}.{id}.tmp"))
+        };
+        let subdir = tmp_path();
+        std::fs::create_dir_all(&subdir).unwrap();
+        #[cfg(unix)]
+        let (target, link) = (dir.join("target.json"), tmp_path());
+        #[cfg(unix)]
+        {
+            std::fs::write(&target, "keep me").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+
+        assert_eq!(sweep_stale_history_tmp(&path, StdDuration::ZERO), 0);
+        assert!(subdir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
