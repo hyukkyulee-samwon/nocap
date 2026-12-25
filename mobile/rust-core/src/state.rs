@@ -202,6 +202,8 @@ struct Inner {
     awaiting_snapshot: HashSet<String>,
     gap_buffered: HashSet<String>,
     discovered: HashSet<String>,
+    // Kept through one poll that did not list them. The next poll without them, 200 or 304, evicts them.
+    grace_evict_on_next_poll: HashSet<String>,
     watch_target: Option<(Provider, String)>,
     watch_version: u64,
     needs_watch_resync: bool,
@@ -319,6 +321,7 @@ impl Inner {
         self.awaiting_snapshot.remove(id);
         self.gap_buffered.remove(id);
         self.discovered.remove(id);
+        self.grace_evict_on_next_poll.remove(id);
         if self.ui.selected_thread_id.as_deref() == Some(id) { self.ui.selected_thread_id = None; }
         self.threads_dirty = true;
         self.cwds_dirty = true;
@@ -469,6 +472,15 @@ impl MobileStateStore {
         if changed || clear_perms { inner.bump(); }
     }
 
+    /// Publishes the path that won a parallel dial, keeping the selected thread and replay cursors.
+    pub(crate) fn set_active_endpoint(&self, endpoint: &str) {
+        let mut inner = self.lock();
+        if inner.ui.endpoint.as_deref() != Some(endpoint) {
+            inner.ui.endpoint = Some(endpoint.into());
+            inner.bump();
+        }
+    }
+
     pub fn apply_server_msg(&self, msg: WsServerMsg) -> Vec<SubscribeTarget> {
         let mut inner = self.lock();
         match msg {
@@ -489,6 +501,7 @@ impl MobileStateStore {
                     inner.ordered.retain(|id, st| heads.get(id).is_some_and(|t| t.epoch == st.epoch()));
                 }
                 inner.discovered.clear();
+                inner.grace_evict_on_next_poll.clear();
                 inner.ui.selected_thread_id = inner.ui.selected_thread_id.take().filter(|id| threads.iter().any(|t| &t.thread_id == id));
                 (inner.ui.epoch, inner.ui.capabilities, inner.ui.cook_order, inner.ui.threads) = (Some(epoch), capabilities, cook_order, threads);
                 (inner.ui.connection, inner.ui.last_error) = (ConnectionStatus::Connected, None);
@@ -532,6 +545,8 @@ impl MobileStateStore {
                     return Vec::new();
                 }
                 let Some(key) = inner.admitted_session_key(delta.provider, &delta.id, delta.revision, delta.updated_at.as_deref()) else {
+                    // A poll has already reported a newer revision than this delta reaches.
+                    inner.needs_watch_resync = true;
                     return Vec::new();
                 };
                 let Some(mut transcript) = inner.ui.watched_session.take() else { return Vec::new() };
@@ -609,12 +624,18 @@ impl MobileStateStore {
                 .filter(|t| t.epoch == polled.epoch && t.last_seq > polled.last_seq);
             threads.push(live.cloned().unwrap_or(polled));
         }
-        let mut gone = Vec::new();
+        let (mut gone, mut grace) = (Vec::new(), HashSet::new());
         for local in &inner.ui.threads {
             if seen_ids.contains(&local.thread_id) { continue; }
-            if discovered.contains(&local.thread_id) { threads.push(local.clone()); } else { gone.push(local.thread_id.clone()); }
+            if discovered.contains(&local.thread_id) {
+                threads.push(local.clone());
+                grace.insert(local.thread_id.clone());
+            } else {
+                gone.push(local.thread_id.clone());
+            }
         }
         for id in &gone { inner.forget(id); }
+        inner.grace_evict_on_next_poll = grace;
         let pending_total = sort_thread_summaries(&mut threads);
         let (allow_write, allow_approvals) = bootstrap.device.map(|d| (d.allow_write, d.allow_approvals)).unzip();
         let head = bootstrap.alert_head.as_ref();
@@ -638,6 +659,17 @@ impl MobileStateStore {
             return (true, endpoints);
         }
         (false, endpoints)
+    }
+
+    /// A 304 repeats the previous thread list, so it ages threads missing from that list exactly like
+    /// an identical 200 would. Returns whether any thread was evicted.
+    pub(crate) fn note_bootstrap_unchanged(&self) -> bool {
+        let mut inner = self.lock();
+        let discovered = std::mem::take(&mut inner.discovered);
+        let expired = std::mem::replace(&mut inner.grace_evict_on_next_poll, discovered);
+        for id in &expired { inner.forget(id); }
+        if !expired.is_empty() { inner.bump(); }
+        !expired.is_empty()
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -672,6 +704,10 @@ impl MobileStateStore {
 
     pub(crate) fn take_watch_resync(&self) -> bool {
         std::mem::take(&mut self.lock().needs_watch_resync)
+    }
+
+    pub(crate) fn watched_revision(&self) -> Option<u64> {
+        self.lock().ui.watched_session.as_ref().map(|w| w.revision)
     }
 
     pub fn watched_target(&self) -> Option<(Provider, String)> {
@@ -1235,6 +1271,61 @@ mod tests {
         store.apply_server_msg(completed("resume", 2));
         store.set_connection(ConnectionStatus::AuthRevoked);
         assert!(store.lock().accepted_sessions.is_empty());
+    }
+
+    #[test]
+    fn a_304_ends_the_grace_of_threads_missing_from_the_last_list() {
+        let ghost_store = || {
+            let store = MobileStateStore::default();
+            store.apply_server_msg(hello(vec![snapshot("old").thread]));
+            store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("ghost") });
+            store.select_thread(Some("ghost".into()));
+            store.apply_bootstrap(bootstrap(&["old"]));
+            assert_eq!(ids(&view(&store)), ["ghost", "old"]);
+            store
+        };
+        // 200 -> 304 behaves like 200 -> 200.
+        let store = ghost_store();
+        let version = store.version();
+        assert!(store.note_bootstrap_unchanged() && store.version() == version + 1);
+        assert!(ids(&view(&store)) == ["old"] && view(&store)["selected_thread_id"].is_null() && store.subscriptions_for_reconnect().is_empty());
+        assert!(!store.note_bootstrap_unchanged() && store.version() == version + 1);
+
+        // A thread first seen after the last 200 also gets exactly one poll of grace.
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("late") });
+        assert!(!store.note_bootstrap_unchanged());
+        assert_eq!(ids(&view(&store)), ["late", "old"]);
+        assert!(store.note_bootstrap_unchanged());
+        assert_eq!(ids(&view(&store)), ["old"]);
+
+        // Being listed by a later 200 or by a new Hello makes the thread permanent again.
+        let store = ghost_store();
+        store.apply_bootstrap(bootstrap(&["old", "ghost"]));
+        assert!(!store.note_bootstrap_unchanged());
+        let store = ghost_store();
+        store.apply_server_msg(hello(vec![snapshot("old").thread, snapshot("ghost").thread]));
+        assert!(!store.note_bootstrap_unchanged());
+        assert_eq!(ids(&view(&store)), ["ghost", "old"]);
+    }
+
+    #[test]
+    fn a_polled_revision_ahead_of_a_delta_requests_a_fresh_snapshot() {
+        let store = MobileStateStore::default();
+        watch(&store, "resume");
+        store.apply_server_msg(completed("resume", 20));
+        let delta: WsServerMsg = serde_json::from_value(json!({"op": "session_delta", "delta": {
+            "provider": "claude", "id": "resume", "title": "Fixture", "status": "recent", "updated_at": ENDED,
+            "revision": 21, "base_revision": 20, "base_item_count": 0, "drop_prefix": 0, "keep_len": 0, "items": []
+        }})).unwrap();
+        store.apply_bootstrap(active_poll(22, LATER));
+        let row = view(&store)["recent_sessions"][0].clone();
+        store.apply_server_msg(delta);
+        assert_eq!(store.watched_revision(), Some(20));
+        assert!(store.take_watch_resync(), "a dropped delta must not leave the transcript behind");
+        assert_eq!(view(&store)["recent_sessions"][0], row);
+        store.apply_server_msg(completed("resume", 22));
+        assert_eq!(store.watched_revision(), Some(22));
+        assert!(!store.take_watch_resync());
     }
 
     #[test]
