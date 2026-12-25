@@ -576,12 +576,209 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, ko, redacted, 
 }, (a, b) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
+/* ── Changed files: the summary card that closes a finished turn ── */
+
+/** What one item did to one file. `body` is the patch without its file headers; it is empty when only the path is known. */
+interface FileEdit { path: string; from?: string; body: string[]; added: number; removed: number; }
+interface ChangedFile { key: string; path: string; title: string; added: number; removed: number; diff: string; }
+
+const editTools = new Set(Object.keys(toolIcons).filter(name => toolIcons[name] === Pencil));
+const pathKeys = ['file_path', 'filePath', 'notebook_path', 'path', 'Path', 'TargetFile'];
+const patchStart = /^(?:diff --git |@@ -\d|--- .*\r?\n\+\+\+ |\*\*\* (?:Add|Update|Delete) File: )/m, applyHeader = /^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/;
+const gitHeader = /^diff --git ("(?:\\.|[^"\\])*"|.+?) ("(?:\\.|[^"\\])*"|b\/.*|\S+)$/, hunkHeader = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+const gitEscapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }, utf8 = new TextDecoder(), noPaths: ReadonlySet<string> = new Set();
+
+const tidy = (p: string) => p.trim().normalize('NFC').replace(/\/(?:\.?\/)+/g, '/').replace(/^(?:\.\/)+/, '');
+const isAbsolute = (p: string) => /^(?:[/~]|[A-Za-z]:[\\/])/.test(p);
+const endsWithPath = (long: string, tail: string) => long === tail || long.endsWith('/' + tail.replace(/^\//, ''));
+/** Two spellings of one item's file: relative and absolute, or (Antigravity's headers) without the leading slash. */
+const samePath = (a: string, b: string) => endsWithPath(a, b) || endsWithPath(b, a);
+const pathOf = (v: JsonValue | undefined) => { const o = rec(v); return o && pathKeys.map(k => str(o[k])).find(Boolean); };
+/** `apply_patch` takes the patch itself as input: a bare string, or a field of it. */
+const patchText = (v: JsonValue | undefined): string => typeof v === 'string' ? (patchStart.test(v) ? v : '') : v && typeof v === 'object' ? Object.values(v).map(patchText).find(Boolean) ?? '' : '';
+
+/** Git quotes unusual paths and writes their bytes in octal. */
+const headerPath = (raw: string) => {
+  const p = raw.split('\t', 1)[0];
+  return p.length > 1 && p.startsWith('"') && p.endsWith('"')
+    ? p.slice(1, -1).replace(/(?:\\[0-3][0-7]{2})+|\\(.)/g, (bytes, ch?: string) => (ch ? gitEscapes[ch] ?? ch : utf8.decode(Uint8Array.from(bytes.split('\\').slice(1), o => parseInt(o, 8))))) : p;
+};
+/** `a/` and `b/` are git's own prefixes, unless the tool reported a path that really starts that way. */
+function pairPaths(a: string, b: string, known: ReadonlySet<string>) {
+  const none = '/dev/null', git = (a === none || a.startsWith('a/')) && (b === none || b.startsWith('b/'));
+  const clean = (p: string) => (p === none ? '' : git && !known.has(tidy(p)) ? tidy(p.slice(2)) : tidy(p));
+  const from = clean(a); return { path: clean(b) || from, from: from || undefined };
+}
+
+/** Splits a patch by file and counts its changed lines. Reads git diffs, bare `---`/`+++` pairs, `apply_patch` text and a lone unnamed hunk. */
+function parsePatch(text: string, known: ReadonlySet<string>): FileEdit[] {
+  const files: FileEdit[] = [], lines = text.split(/\r?\n/); if (lines.at(-1) === '') lines.pop();
+  let cur: FileEdit | undefined, awaitsPair = false, applying = false, oldLeft = 0, newLeft = 0;
+  const open = (path = '', from?: string) => { const f: FileEdit = { path, from, body: [], added: 0, removed: 0 }; files.push(f); awaitsPair = applying = false; oldLeft = newLeft = 0; return f; };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i], sign = line[0], hunk = hunkHeader.exec(line);
+    if (line.startsWith('*** ')) { // Other markers (`*** End Patch`, `*** End of File`) only frame the patch.
+      const [, verb, path] = applyHeader.exec(line) ?? [];
+      if (verb === 'Move to') { if (cur) { cur.from = cur.path; cur.path = tidy(path); } }
+      else if (verb) { cur = open(tidy(path)); applying = true; }
+      continue;
+    }
+    if (line.startsWith('diff ')) {
+      const g = gitHeader.exec(line), pair = g ? pairPaths(headerPath(g[1]), headerPath(g[2]), known) : undefined;
+      cur = open(pair?.path, pair?.from); awaitsPair = true; continue;
+    }
+    if (!applying && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+      const { path, from } = pairPaths(headerPath(line.slice(4)), headerPath(lines[i + 1].slice(4)), known);
+      // Inside a hunk these are a removed "-- " and an added "++ " line. Archived Codex hunks carry made-up counts, so a reported path still wins.
+      if ((!oldLeft && !newLeft) || known.has(path)) {
+        if (cur && awaitsPair) { cur.path = path; cur.from = from; awaitsPair = false; } else cur = open(path, from);
+        i++; continue;
+      }
+    }
+    const file = cur ??= open();
+    if (hunk) { oldLeft = +(hunk[1] ?? 1); newLeft = +(hunk[2] ?? 1); }
+    else if (sign === '+') { file.added++; if (newLeft) newLeft--; }
+    else if (sign === '-') { file.removed++; if (oldLeft) oldLeft--; }
+    else if (sign === ' ' || !line) { // An empty context line may have lost its leading space.
+      if (!line && !applying && !oldLeft && !newLeft) continue;
+      if (oldLeft) oldLeft--; if (newLeft) newLeft--;
+    } // Anything else, such as "\ No newline at end of file", is a note and not a line of the file.
+    if (hunk || (sign && '+- '.includes(sign))) awaitsPair = false;
+    file.body.push(line || ' ');
+  }
+  return files;
+}
+
+/** An added or deleted file may arrive as its plain content, which is a one-sided hunk without the signs. */
+function contentPatch(text: string, sign: '+' | '-') {
+  const lines = text.split(/\r?\n/); if (lines.at(-1) === '') lines.pop();
+  if (lines.every(l => !l || l[0] === sign || l[0] === '\\' || /^(?:diff |index |--- |\+\+\+ |@@ |new file |deleted file )/.test(l))) return text;
+  return [sign === '+' ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`, ...lines.map(l => sign + l)].join('\n');
+}
+
+function readEdits(item: ChatItem): FileEdit[] {
+  const { kind, title = '' } = item, tool = item.tool_name ?? '', call = kind === 'tool_call';
+  if (!call && kind !== 'file_change' && kind !== 'diff') return [];
+  const meta = rec(item.metadata), result = rec(meta?.tool_use_result);
+  const inputs = [meta?.tool_input, rec(meta?.block)?.input, meta?.input, rec(meta?.tool_info)?.parameters];
+  // Without a diff, the text of a file change is usually the tool's plain output.
+  let patch = call || kind === 'diff' || item.diff != null || patchStart.test(item.text) ? itemDiff(item) : '';
+  if (call && !patch) {
+    if (!editTools.has(tool)) return [];
+    if (tool === 'apply_patch') patch = inputs.map(patchText).find(Boolean) ?? '';
+    else if (result?.type === 'create') patch = contentPatch(str(result.content) ?? '', '+'); // Claude reports a new file without hunks.
+  }
+  const changes = (Array.isArray(meta?.changes) ? meta.changes : []).map(c => rec(c)).filter(c => !!c);
+  if (changes.some(c => typeof c.diff === 'string')) return changes.flatMap(c => { // Codex: `item.diff` is these patches joined.
+    const how = rec(c.kind), type = str(how?.type) ?? str(c.kind), path = str(how?.move_path) ?? str(how?.movePath) ?? str(c.path), text = str(c.diff) ?? '';
+    if (!path) return [];
+    const parts = parsePatch(type === 'add' ? contentPatch(text, '+') : type === 'delete' ? contentPatch(text, '-') : text, noPaths);
+    return { path: tidy(path), body: parts.flatMap(p => p.body), added: parts.reduce((n, p) => n + p.added, 0), removed: parts.reduce((n, p) => n + p.removed, 0) };
+  });
+  const listed = changes.flatMap(c => str(c.path) ?? []), only = listed.length ? undefined : [result, meta, ...inputs].map(pathOf).find(Boolean);
+  const known = Array.from(new Set((only ? [only] : listed).map(tidy)));
+  // An Antigravity edit may carry its path in the title alone.
+  const names = known.length || call || !/^(?:\/.+|[^\s…]*[./][^\s…]*)$/.test(title) ? known : [tidy(title)], unseen = new Set(known), edits: FileEdit[] = [];
+  const reported = (p: string) => { const near = names.filter(n => samePath(n, p)); return near.includes(p) ? p : near.length === 1 ? near[0] : undefined; };
+  for (const edit of parsePatch(patch, new Set(names))) {
+    const own = edit.path ? reported(edit.path) : names[0], path = own && own.length > edit.path.length ? own : edit.path; if (!path) continue;
+    edits.push({ ...edit, path });
+    for (const p of [own, edit.from && reported(edit.from)]) if (p) unseen.delete(p);
+  }
+  for (const path of edits.length ? unseen : names) edits.push({ path, body: [], added: 0, removed: 0 });
+  return edits;
+}
+const editCache = new WeakMap<ChatItem, FileEdit[]>();
+function itemEdits(item: ChatItem) {
+  let edits = editCache.get(item);
+  if (!edits) editCache.set(item, edits = readEdits(item));
+  return edits;
+}
+
+/** Every file the items and their nested steps changed, in first-seen order, one entry per file however its path was written. */
+function changedFiles(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, cwd?: string): ChangedFile[] {
+  const edits: (FileEdit & { cwd?: string })[] = [], cwds = new Set<string>(), dir = (p?: string) => (p ? tidy(p).replace(/\/+$/, '') : '') || undefined;
+  const visit = (it: ChatItem) => {
+    const own = dir(it.cwd), phase = phaseOf(it.status); if (own) cwds.add(own);
+    if (phase !== 'failed' && phase !== 'stopped' && phase !== 'skipped' && !isAutoDenied(it, provider)) for (const e of itemEdits(it)) edits.push({ ...e, cwd: own });
+    descendants.get(it.id)?.forEach(visit);
+  };
+  items.forEach(visit);
+  if (!edits.length) return [];
+  const fallback = dir(cwd); if (!cwds.size && fallback) cwds.add(fallback);
+  const absolute = new Set(edits.map(e => e.path).filter(isAbsolute)), inside = (d: string) => Array.from(absolute).filter(p => p.startsWith(d + '/')).length;
+  // Commands may run in subfolders: the workspace is the folder that holds the most edits, the outermost one on a tie.
+  const roots = Array.from(cwds).sort((a, b) => inside(b) - inside(a) || a.length - b.length), root = roots[0], files = new Map<string, ChangedFile>();
+  for (const e of edits) {
+    const spots = isAbsolute(e.path) ? [] : (e.cwd ? [e.cwd, ...roots] : roots).map(d => `${d}/${e.path}`), key = spots.find(p => absolute.has(p)) ?? spots[0] ?? e.path;
+    const path = root && key.startsWith(root + '/') ? key.slice(root.length + 1) : key;
+    let f = files.get(key); if (!f) files.set(key, f = { key, path, title: absolute.has(key) ? key : path, added: 0, removed: 0, diff: '' });
+    f.added += e.added; f.removed += e.removed;
+    // Each patch gets its own git header, which makes UnifiedDiff restart its hunk counters.
+    if (e.body.length) f.diff += `${f.diff && '\n'}diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${e.body.join('\n')}`;
+  }
+  return Array.from(files.values());
+}
+
+const LineCounts = ({ added, removed }: { added: number; removed: number }) => <span className="shrink-0 font-mono text-[11px] tabular-nums"><span className="text-[var(--ok-ink)]">+{added}</span> <span className="text-[var(--danger-ink)]">−{removed}</span></span>;
+
+const ChangedFilesCard = memo(function ChangedFilesCard({ items, descendants, provider, ko, cwd }: {
+  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; cwd?: string;
+}) {
+  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set()), id = useId();
+  const files = useMemo(() => changedFiles(items, descendants, provider, cwd), [items, descendants, provider, cwd]);
+  if (!files.length) return null;
+  const added = files.reduce((n, f) => n + f.added, 0), removed = files.reduce((n, f) => n + f.removed, 0);
+  const previews = files.filter(f => f.diff), allOpen = previews.every(f => open.has(f.key));
+  const toggle = (key: string) => setOpen(cur => { const next = new Set(cur); if (!next.delete(key)) next.add(key); return next; });
+  return <section className={card + ' mt-3.5 overflow-hidden'}>
+    <header className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
+      <Pencil size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
+      <h3 className="te-label">{L(ko, 'Changed files', '변경된 파일')}</h3>
+      <span className="font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">{L(ko, `${files.length} file${files.length === 1 ? '' : 's'}`, `파일 ${files.length}개`)}</span>
+      {added + removed > 0 && <LineCounts added={added} removed={removed}/>}
+      {previews.length > 1 && <button type="button" onClick={() => setOpen(new Set(allOpen ? [] : previews.map(f => f.key)))} className="ml-auto cursor-pointer rounded-md px-1 text-[11.5px] font-medium text-[var(--ink-muted)] underline-offset-2 transition-colors hover:text-[var(--ink)] hover:underline">
+        {allOpen ? L(ko, 'Collapse all', '모두 접기') : L(ko, 'Expand all', '모두 펼치기')}
+      </button>}
+    </header>
+    <ul className="divide-y divide-[var(--chat-card-border)] border-t border-[var(--chat-card-border)]">{files.map((f, i) => {
+      const cut = Math.max(f.path.lastIndexOf('/'), f.path.lastIndexOf('\\')) + 1, shown = !!f.diff && open.has(f.key), panel = `${id}-${i}`;
+      const cls = 'flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left';
+      const row = <>
+        {f.diff ? <ChevronRight size={13} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (shown ? 'rotate-90' : '')}/>
+          : <span aria-hidden="true" className="grid size-[13px] shrink-0 place-items-center"><span className="size-1 rounded-full bg-[var(--border-strong)]"/></span>}
+        <span title={f.title} className="flex min-w-0 flex-1 font-mono text-[12px]">
+          {cut > 0 && <span dir="rtl" className="min-w-0 truncate text-left text-[var(--ink-muted)]"><bdi>{f.path.slice(0, cut)}</bdi></span>}
+          <span className="max-w-full shrink-0 truncate font-medium text-[var(--ink)]">{f.path.slice(cut)}</span>
+        </span>
+        {f.added + f.removed > 0 && <LineCounts added={f.added} removed={f.removed}/>}
+      </>;
+      return <li key={f.key} className="min-w-0">
+        {f.diff ? <button type="button" aria-expanded={shown} aria-controls={shown ? panel : undefined} onClick={() => toggle(f.key)} className={cls + ' cursor-pointer transition-colors hover:bg-[var(--surface-hover)] focus-visible:-outline-offset-2'}>{row}</button> : <div className={cls}>{row}</div>}
+        {shown && <div id={panel} className="border-t border-dashed border-[var(--chat-card-border)] bg-[var(--chat-code-bg)]/40 px-3 py-2"><UnifiedDiff diff={f.diff} file={f.path} ko={ko}/></div>}
+      </li>;
+    })}</ul>
+  </section>;
+}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.cwd === b.cwd && a.items.length === b.items.length && a.items.every((it, i) => it === b.items[i] && sameDescendants(it.id, a.descendants, b.descendants)));
+
+/** Turns by the index of their last row. A prompt or a compaction ends a turn, and so does the next turn id; rows without an id stay with their neighbours. */
+function turnsByLastRow(rows: ChatItem[][]) {
+  const turns: { id?: string; last: number; items: ChatItem[] }[] = []; let cur: typeof turns[number] | undefined;
+  rows.forEach((run, i) => {
+    if (isBreak(run[0])) { cur = undefined; return; }
+    const id = run[0].turn_id || undefined;
+    if (!cur || (id && cur.id && id !== cur.id)) turns.push(cur = { last: i, items: [] });
+    cur.id ??= id; cur.last = i; cur.items.push(...run);
+  });
+  return new Map(turns.map(t => [t.last, t]));
+}
+
 export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection }: {
   selection?: TapeSelection;
   items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
   const [limit, setLimit] = useState(WINDOW_STEP);
-  const { rows, children, focus, parentIds } = useMemo(() => {
+  const { rows, turns, children, focus, parentIds, cwd } = useMemo(() => {
     const parentIds = new Map<string, string>();
     const parents = new Map<string, ChatItem>(), roots: ChatItem[] = [], childMap = new Map<string, ChatItem[]>();
     for (const it of items) {
@@ -597,7 +794,8 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
       if (!parent || parent === it) roots.push(it);
       else { parentIds.set(it.id, parent.id); const g = childMap.get(parent.id); if (g) g.push(it); else childMap.set(parent.id, [it]); }
     }
-    return { rows: activityRuns(roots), children: childMap, focus: curFocus, parentIds };
+    const rows = activityRuns(roots);
+    return { rows, turns: turnsByLastRow(rows), children: childMap, focus: curFocus, parentIds, cwd: items.find(it => it.cwd)?.cwd };
   }, [items]);
   const reveal = useMemo(() => {
     if (!selection) return null;
@@ -612,12 +810,19 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
   }, [selection, targetRow, rows.length]);
   let latest = -1; if (streaming) for (let i = rows.length - 1; i >= 0 && !isBreak(rows[i][0]); i--) latest = i;
   const start = Math.max(0, rows.length - limit), visible = start > 0 ? rows.slice(start) : rows;
+  const working = (its: ChatItem[]): boolean => its.some(it => isActivePhase(phaseOf(it.status)) || working(children.get(it.id) ?? []));
+  const changesAfter = (i: number) => {
+    const turn = turns.get(i); if (!turn || redacted) return null;
+    // The running turn is the one with the active id. While that id, or the turn's own, is unknown, it is the last one.
+    const current = activeTurnId && turn.id ? turn.id === activeTurnId : i === rows.length - 1;
+    return streaming && (current || working(turn.items)) ? null : <ChangedFilesCard key={'files:' + turn.items[0].id} items={turn.items} descendants={children} provider={provider} ko={ko} cwd={cwd}/>;
+  };
   return <RevealContext.Provider value={reveal}><div>
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
-    {visible.map((run, idx) => {
+    {visible.flatMap((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
-      return <RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
-        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>;
+      return [<RunRow key={it.id} run={run} childrenMap={children} provider={provider} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}
+        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>, changesAfter(i)];
     })}
     {streaming && focus && <p role="status" title={focus} className={'flex min-w-0 items-center gap-2 text-[13px] text-[var(--ink-secondary)] ' + (rows.length ? 'mt-3.5' : '')}><span aria-hidden="true" className={`shrink-0 text-[var(--chat-accent)] ${pulse}`}>✦</span><span className="min-w-0 truncate">{focus}</span></p>}
   </div></RevealContext.Provider>;
