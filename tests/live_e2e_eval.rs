@@ -54,7 +54,7 @@ impl TempFixture {
 }
 impl Drop for TempFixture {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 
@@ -318,11 +318,12 @@ type GatewaySocket =
 
 async fn next_message(ws: &mut GatewaySocket, deadline: Instant, phase: &str) -> WsServerMsg {
     loop {
-        let frame = timeout_at(deadline, ws.next())
-            .await
-            .unwrap_or_else(|_| panic!("{phase}: timed out"))
-            .unwrap_or_else(|| panic!("{phase}: socket closed"))
-            .unwrap_or_else(|err| panic!("{phase}: {err}"));
+        let frame = match timeout_at(deadline, ws.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(err))) => panic!("{phase}: {err}"),
+            Ok(None) => panic!("{phase}: socket closed"),
+            Err(_) => panic!("{phase}: timed out"),
+        };
         match frame {
             WsMsg::Text(text) => {
                 return serde_json::from_str(&text)
@@ -562,7 +563,7 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
     let approval_id = approval.approval_id;
 
     // 5. Simulate cellular drop: close WS, verify stale revision fails closed (409), then approve with exact revision!
-    let _ = ws.close(None).await;
+    drop(ws.close(None).await);
     drop(ws);
 
     let stale_resp = http
@@ -701,6 +702,6 @@ async fn live_tcp_gateway_auth_korean_streaming_replay_and_revocation() {
         other => panic!("expected 401 after revocation, got {other:?}"),
     }
 
-    let _ = gateway.stop().await;
+    gateway.stop().await;
     manager.shutdown().await;
 }
