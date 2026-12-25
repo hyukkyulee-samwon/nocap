@@ -18,8 +18,8 @@ use crate::providers;
 use crate::routing::{AccountModelQuota, resolve_record_model_quota};
 
 use super::models::{
-    BotSpec, GateCandidateEval, GateDecision, GateDenyReason, QuotaTriggerMode,
-    is_within_active_hours,
+    BotSpec, GateCandidateEval, GateDecision, GateDenyReason, MAX_BANKED_RESET_WITHIN_HOURS,
+    QuotaTriggerMode, is_within_active_hours, saturating_add_utc,
 };
 
 /// Quota percentage at or below which an account/window is treated as depleted (`routing::EMPTY_PCT`).
@@ -243,6 +243,7 @@ fn antigravity_pool_name(w: &QuotaWindow) -> Option<&'static str> {
 }
 
 /// Selects the quota windows backing the model pool resolved by `routing::resolve_record_model_quota`.
+#[optimize(speed)]
 fn select_pool_windows<'a>(
     acc: &'a AccountRecord,
     requested_model: Option<&str>,
@@ -333,6 +334,7 @@ fn is_unsynced_past_reset(w: &QuotaWindow, acc: &AccountRecord, now: DateTime<Ut
 /// Earliest moment a quota reset could turn a denial of `bot` into an admission, across every
 /// account the run is allowed to bill. A window whose reset already passed without a sync yields
 /// `now`. Windows that already satisfy the gate are ignored unless none of them is blocking.
+#[optimize(speed)]
 pub fn earliest_quota_reset(
     bot: &BotSpec,
     store: &PersistedStore,
@@ -385,6 +387,7 @@ pub fn earliest_quota_reset(
 /// Extracts `(weekly_or_primary_remaining_pct, session_5h_remaining_pct)` from the exact model pool
 /// resolved by `routing::resolve_record_model_quota`, preserving `mq.remaining_pct` whenever any
 /// binding window in that pool is depleted (`<= 1.0%`).
+#[optimize(speed)]
 fn extract_pool_gauges(
     acc: &AccountRecord,
     requested_model: Option<&str>,
@@ -488,7 +491,10 @@ fn earliest_expiring_banked_within(
     if within_hours == 0 {
         return None;
     }
-    let deadline = now.checked_add_signed(Duration::hours(i64::from(within_hours)))?;
+    // `normalized()` caps this as well, but the gate accepts any spec, and a lookahead too long for
+    // chrono must not end up denying every reset.
+    let hours = within_hours.min(MAX_BANKED_RESET_WITHIN_HOURS);
+    let deadline = saturating_add_utc(now, Duration::hours(i64::from(hours)));
     active_banked_resets(acc, now)
         .filter_map(|(_, exp)| exp.filter(|&e| e > now && e <= deadline))
         .min()
@@ -1553,6 +1559,93 @@ mod tests {
             dec_credit_ok.selected_account_id.as_deref(),
             Some("codex-credit")
         );
+    }
+
+    #[test]
+    fn oversized_banked_reset_lookahead_admits_instead_of_overflowing() {
+        // A spec that never went through the clamp in `QuotaGatePolicy::normalized`.
+        let mut bot = default_bot();
+        bot.gate.trigger = QuotaTriggerMode::ExpiringBankedReset {
+            within_hours: u32::MAX,
+        };
+        let mut acc = make_account(
+            "codex-banked",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(75.0, 96)],
+        );
+        acc.api_banked_resets.push(banked_reset("br-far", 24 * 30));
+        let store = PersistedStore {
+            accounts: vec![acc.clone()],
+            ..Default::default()
+        };
+        let decision = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(decision.admitted, "{decision:?}");
+        assert_eq!(
+            decision.selected_account_id.as_deref(),
+            Some("codex-banked")
+        );
+
+        // The lookahead itself saturates where `now + within_hours` leaves chrono's range.
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        acc.api_banked_resets[0].expires_at = Some(last);
+        let within = |now| earliest_expiring_banked_within(&acc, now, u32::MAX);
+        assert_eq!(within(last - Duration::hours(1)), Some(last));
+        assert_eq!(within(last), None, "already expired");
+        assert_eq!(within(first), None, "further away than the cap");
+    }
+
+    #[test]
+    fn gate_survives_clocks_at_both_ends_of_chronos_range() {
+        let triggers = [
+            QuotaTriggerMode::ScheduleOnly,
+            QuotaTriggerMode::Idle5h,
+            QuotaTriggerMode::ExpiringBankedReset {
+                within_hours: u32::MAX,
+            },
+            QuotaTriggerMode::ExpiringApiCredit {
+                within_days: u32::MAX,
+                min_remaining_usd: 0.0,
+            },
+        ];
+        let clocks = [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+        for (now, resets_at) in clocks.into_iter().flat_map(|c| clocks.map(|r| (c, r))) {
+            let session = session_5h_window("five_hour", 100.0, Some(resets_at));
+            let weekly = QuotaWindow {
+                resets_at: Some(resets_at),
+                ..weekly_window(0.5, 96)
+            };
+            let mut acc = make_account(
+                "claude-extreme",
+                ProviderKind::Claude,
+                AccountSource::OAuth,
+                Some("Max 5x"),
+                vec![session, weekly],
+            );
+            acc.last_synced_at = Some(now);
+            acc.api_banked_resets.push(BankedResetCredit {
+                expires_at: Some(resets_at),
+                ..banked_reset("br-extreme", 1)
+            });
+            let store = PersistedStore {
+                accounts: vec![acc],
+                ..Default::default()
+            };
+            for trigger in triggers.clone() {
+                let mut bot = default_bot();
+                bot.gate.trigger = trigger;
+                let ctx = GateContext {
+                    now,
+                    backoff_until: Some(resets_at),
+                    ..default_ctx(&store, &[])
+                };
+                // Nothing left on the weekly window, so whatever the clock says this stays closed.
+                assert!(!evaluate_gate(&bot, &ctx).admitted);
+                let reset = earliest_quota_reset(&bot, &store, &HashSet::new(), now);
+                assert!(reset.is_none_or(|at| at >= now));
+            }
+        }
     }
 
     #[test]
