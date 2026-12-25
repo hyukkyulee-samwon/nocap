@@ -1,10 +1,10 @@
-use super::{FileStatCache, atomic_write_private, jwt_claims, new_account, nonempty, parse_rfc3339_utc, str_at, write_with_backup};
+use super::{FileStatCache, SyncMode, TtlCache, atomic_write_private, jwt_claims, new_account, nonempty, parse_rfc3339_utc, str_at, write_with_backup};
 use crate::models::*;
 use chrono::{Datelike, DateTime, Local, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::{Path, PathBuf}, sync::Mutex, time::Duration};
+use std::{ffi::OsString, path::{Path, PathBuf}, sync::Mutex, time::Duration};
 
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -18,8 +18,16 @@ const AUTH_CLAIM_PTR: &str = "/https:~1~1api.openai.com~1auth/chatgpt_account_id
 
 static AUTH_JSON_CACHE: FileStatCache<Option<Value>> = FileStatCache::new();
 static CODEX_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Accounts whose Banked Resets were read recently. Auto syncs still re-read them after this long, so a newly
+/// granted reset shows up on an account that is barely used.
+static RESET_CREDITS_FRESH: TtlCache<String, ()> = TtlCache::new(Duration::from_secs(6 * 3600));
 
-fn local_auth_path() -> Option<PathBuf> { Some(dirs::home_dir()?.join(".codex/auth.json")) }
+/// `$CODEX_HOME` holds the login and daemon state. Codex falls back to `~/.codex` when it is unset or empty.
+fn codex_home() -> Option<PathBuf> { resolve_codex_home(std::env::var_os("CODEX_HOME"), dirs::home_dir()) }
+fn resolve_codex_home(env: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    env.filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| Some(home?.join(".codex")))
+}
+fn local_auth_path() -> Option<PathBuf> { Some(codex_home()?.join("auth.json")) }
 
 fn with_local_auth_json<R>(project: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
     AUTH_JSON_CACHE.with(&local_auth_path()?, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok(), |v| project(v.as_ref()?))
@@ -56,8 +64,8 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     let access_token = nonempty(creds.access_token.as_deref()).ok_or("Access token이 없어 전환할 수 없습니다")?;
     let account_id = nonempty(creds.external_account_id.as_deref()).ok_or("ChatGPT Account ID가 없어 전환할 수 없습니다")?;
 
-    let codex_dir = dirs::home_dir().ok_or("홈 디렉터리를 찾을 수 없습니다")?.join(".codex");
-    std::fs::create_dir_all(&codex_dir).map_err(|e| format!("~/.codex 생성 실패: {e}"))?;
+    let codex_dir = codex_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
+    std::fs::create_dir_all(&codex_dir).map_err(|e| format!("{} 생성 실패: {e}", codex_dir.display()))?;
     let auth_path = codex_dir.join("auth.json");
     let prev = std::fs::read(&auth_path).ok();
     let mut root = prev
@@ -83,11 +91,12 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
 
 fn find_codex_binary() -> Option<PathBuf> {
     if let Some(p) = CODEX_BIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone() && p.is_file() { return Some(p); }
-    let found = dirs::home_dir()
-        .and_then(|h| {
-            std::fs::read_dir(h.join(".codex/packages/app-server-daemon/releases")).ok()
-                .and_then(|e| e.flatten().map(|x| x.path().join("bin/codex")).filter(|p| p.is_file()).max())
-                .or_else(|| [".bun/bin/codex", ".local/bin/codex", ".cargo/bin/codex"].into_iter().map(|r| h.join(r)).find(|p| p.is_file()))
+    let found = codex_home()
+        .and_then(|c| std::fs::read_dir(c.join("packages/app-server-daemon/releases")).ok())
+        .and_then(|e| e.flatten().map(|x| x.path().join("bin/codex")).filter(|p| p.is_file()).max())
+        .or_else(|| {
+            let h = dirs::home_dir()?;
+            [".bun/bin/codex", ".local/bin/codex", ".cargo/bin/codex"].into_iter().map(|r| h.join(r)).find(|p| p.is_file())
         })
         .or_else(|| ["/opt/homebrew/bin/codex", "/usr/local/bin/codex", "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"].into_iter().map(PathBuf::from).find(|p| p.is_file()));
     if let Some(ref p) = found { *CODEX_BIN_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone()); }
@@ -99,8 +108,8 @@ fn codex_path(home: &std::path::Path) -> String {
 }
 
 pub async fn restart_local_daemon() -> Result<bool, String> {
-    let Some(home) = dirs::home_dir() else { return Ok(false) };
-    if !home.join(".codex/app-server-daemon/daemon.pid").exists() && !home.join(".codex/app-server-control/app-server-control.sock").exists() {
+    let (Some(home), Some(codex_dir)) = (dirs::home_dir(), codex_home()) else { return Ok(false) };
+    if !codex_dir.join("app-server-daemon/daemon.pid").exists() && !codex_dir.join("app-server-control/app-server-control.sock").exists() {
         return Ok(false);
     }
     let bin = find_codex_binary().ok_or("codex CLI 바이너리를 찾을 수 없어 백그라운드 서버를 자동 재시작하지 못했습니다")?;
@@ -226,32 +235,55 @@ pub fn discover_local() -> Option<AccountRecord> {
     })))
 }
 
-async fn fetch_sync_bundle(client: &Client, t: &str, a: &str) -> (Result<Value, String>, Result<Value, String>, Result<Value, String>, Result<Value, String>) {
+/// Banked Resets are actionable near the limit or shortly before one expires. Unknown usage counts as near.
+fn reset_credits_needed(account: &AccountRecord, now: DateTime<Utc>) -> bool {
+    let max_used = account.windows.iter().filter_map(|w| w.used_percent).reduce(f64::max);
+    max_used.is_none_or(|u| u >= 90.0)
+        || account.api_banked_resets.iter().any(|b| b.expires_at.is_some_and(|e| e - now <= chrono::Duration::hours(72)))
+}
+
+async fn fetch_reset_credits(client: &Client, t: &str, a: &str) -> Option<Value> {
+    codex_get_json(client, RESET_CREDITS_URL, t, a, true, None, None).await.ok()
+}
+
+/// `None` means the credits were not read, so the saved list stays as it is.
+fn apply_reset_credits(credits: Option<&Value>, account: &mut AccountRecord) {
+    let Some(v) = credits else { return };
+    account.api_banked_resets = parse_reset_credits(v);
+    RESET_CREDITS_FRESH.put(account.id.clone(), ());
+}
+
+async fn fetch_sync_bundle(client: &Client, t: &str, a: &str, with_credits: bool) -> (Result<Value, String>, Option<Value>, Result<Value, String>, Result<Value, String>) {
     let sub_url = format!("{SUBSCRIPTIONS_URL}?account_id={a}");
     tokio::join!(
         codex_get_json(client, USAGE_URL, t, a, false, None, Some("Codex")),
-        codex_get_json(client, RESET_CREDITS_URL, t, a, true, None, None),
+        async { if with_credits { fetch_reset_credits(client, t, a).await } else { None } },
         codex_get_json(client, PROFILE_URL, t, a, false, Some(Duration::from_secs(6)), None),
         codex_get_json(client, &sub_url, t, a, false, Some(Duration::from_secs(6)), None),
     )
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub async fn sync(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<(), String> {
     let (token, aid, self_refresh) = prepare_creds(client, account, false).await?;
-    let (u, mut c, mut p, mut s) = fetch_sync_bundle(client, &token, &aid).await;
+    let with_credits = mode != SyncMode::Auto || RESET_CREDITS_FRESH.get(&account.id).is_none() || reset_credits_needed(account, Utc::now());
+    let (u, mut c, mut p, mut s) = fetch_sync_bundle(client, &token, &aid, with_credits).await;
     let usage_val = match u {
         Ok(v) => v,
         Err(e) if e.contains("401") && self_refresh => {
             refresh_oauth_token(client, account).await?;
             let (t2, a2) = extract_creds(account)?;
-            let (u2, c2, p2, s2) = fetch_sync_bundle(client, &t2, &a2).await;
+            let (u2, c2, p2, s2) = fetch_sync_bundle(client, &t2, &a2, with_credits).await;
             (c, p, s) = (c2, p2, s2);
             u2?
         }
         Err(e) => return Err(e),
     };
     parse_usage(&usage_val, account)?;
-    if let Ok(v) = c { account.api_banked_resets = parse_reset_credits(&v); }
+    if !with_credits && reset_credits_needed(account, Utc::now()) {
+        let (t, a) = extract_creds(account)?;
+        c = fetch_reset_credits(client, &t, &a).await;
+    }
+    apply_reset_credits(c.as_ref(), account);
     if let Ok(v) = p { account.profile_stats = parse_profile_stats(&v, account); }
     apply_subscription_billing(s.ok().as_ref(), account);
     Ok(())
@@ -487,6 +519,41 @@ mod tests {
         let mut a = new_account("codex-test".into(), ProviderKind::Codex, AccountSource::OAuth, "test".into(), None, None);
         a.plan = Some("pro".into());
         a
+    }
+
+    #[test]
+    fn codex_home_prefers_a_nonempty_env_override() {
+        let home = Some(PathBuf::from("/home/dev"));
+        assert_eq!(resolve_codex_home(Some("/srv/codex".into()), home.clone()), Some(PathBuf::from("/srv/codex")));
+        assert_eq!(resolve_codex_home(Some("/srv/codex".into()), None), Some(PathBuf::from("/srv/codex")));
+        for env in [None, Some(OsString::new())] {
+            assert_eq!(resolve_codex_home(env.clone(), home.clone()), Some(PathBuf::from("/home/dev/.codex")));
+            assert_eq!(resolve_codex_home(env, None), None);
+        }
+    }
+
+    #[test]
+    fn auto_sync_reads_reset_credits_only_near_the_limit_or_an_expiry() {
+        let now = Utc::now();
+        let mut acc = sample();
+        assert!(reset_credits_needed(&acc, now), "usage is unknown before the first sync");
+        let usage = |weekly: f64| json!({"rate_limit": {
+            "primary_window": {"used_percent": 12.0, "limit_window_seconds": 18_000}, "secondary_window": {"used_percent": weekly, "limit_window_seconds": 604_800}
+        }});
+        for (weekly, expected) in [(0.0, false), (89.9, false), (90.0, true), (100.0, true)] {
+            parse_usage(&usage(weekly), &mut acc).unwrap();
+            assert_eq!(reset_credits_needed(&acc, now), expected, "{weekly}%");
+        }
+        parse_usage(&usage(10.0), &mut acc).unwrap();
+        let grant = |hours: i64| json!({"credits": [{"id": "g1", "status": "available", "expires_at": (now + chrono::Duration::hours(hours)).to_rfc3339()}]});
+        for (hours, expected) in [(24, true), (71, true), (73, false)] {
+            apply_reset_credits(Some(&grant(hours)), &mut acc);
+            assert_eq!(reset_credits_needed(&acc, now), expected, "{hours}h");
+        }
+        apply_reset_credits(None, &mut acc);
+        assert_eq!(acc.api_banked_resets.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["g1"], "a skipped read keeps the saved grants");
+        apply_reset_credits(Some(&json!({"credits": []})), &mut acc);
+        assert!(acc.api_banked_resets.is_empty());
     }
 
     #[test]

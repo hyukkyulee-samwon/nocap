@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,13 +66,13 @@ pub fn is_scoped_secondary_window(w: &QuotaWindow) -> bool {
         || contains_ignore_ascii_case(id, "overage_included") || contains_ignore_ascii_case(id, "oauth_apps") || contains_ignore_ascii_case(l, "oauth apps")
 }
 
-fn has_5h_shape(w: &QuotaWindow) -> bool {
+pub(crate) fn has_5h_shape(w: &QuotaWindow) -> bool {
     w.id.eq_ignore_ascii_case("five_hour")
         || w.window_seconds.is_some_and(|s| s <= 21_600)
         || contains_ignore_ascii_case(&w.label, "5h") || contains_ignore_ascii_case(&w.label, "session")
 }
 
-fn has_weekly_shape(w: &QuotaWindow) -> bool {
+pub(crate) fn has_weekly_shape(w: &QuotaWindow) -> bool {
     w.id.eq_ignore_ascii_case("seven_day")
         || w.window_seconds.is_some_and(|s| s >= 86_400)
         || contains_ignore_ascii_case(&w.label, "weekly") || contains_ignore_ascii_case(&w.label, "7d")
@@ -122,6 +123,39 @@ fn claude_plan_is_known_5h_capped(plan: Option<&str>, billing_plan: Option<&str>
 pub struct QuotaWindow {
     pub id: String, pub label: String, pub remaining_percent: Option<f64>, pub used_percent: Option<f64>,
     pub window_seconds: Option<u64>, pub resets_at: Option<DateTime<Utc>>, pub extra_note: Option<String>,
+}
+
+impl QuotaWindow {
+    pub fn is_elapsed_at(&self, now: DateTime<Utc>) -> bool {
+        self.resets_at.is_some_and(|r| r <= now)
+    }
+
+    /// An elapsed window has refilled even if the last sync still shows its old percentage.
+    pub fn effective_remaining_pct_at(&self, now: DateTime<Utc>) -> Option<f64> {
+        if self.is_elapsed_at(now) { return Some(100.0); }
+        self.raw_remaining_pct()
+    }
+
+    pub(crate) fn raw_remaining_pct(&self) -> Option<f64> {
+        self.remaining_percent.filter(|p| p.is_finite())
+            .or_else(|| self.used_percent.filter(|p| p.is_finite()).map(|p| 100.0 - p))
+            .map(|p| p.clamp(0.0, 100.0))
+    }
+}
+
+pub(crate) fn is_antigravity_3p(name: &str) -> bool {
+    ["claude", "3p", "opus", "sonnet", "haiku", "fable"].iter().any(|tag| contains_ignore_ascii_case(name, tag))
+}
+
+/// Antigravity meters Gemini and third-party (Claude) models in independent pools.
+pub(crate) fn ag_pool(w: &QuotaWindow) -> Option<&'static str> {
+    if contains_ignore_ascii_case(&w.id, "gemini") || contains_ignore_ascii_case(&w.label, "gemini") {
+        Some("Gemini")
+    } else if is_antigravity_3p(&w.id) || is_antigravity_3p(&w.label) {
+        Some("Claude")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -539,9 +573,64 @@ pub struct AccountUsageLedger {
     #[serde(default)] pub daily_deltas: Vec<DailyQuotaDelta>,
 }
 
+const MAX_REMOVED_LOGIN_GRANTS: usize = 128;
+const MAX_SWITCH_AUDIT_RECORDS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedLoginGrant {
+    pub provider: ProviderKind,
+    pub identity_sha256: String,
+    pub removed_at: DateTime<Utc>,
+}
+
+fn removed_login_hashes(provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> impl Iterator<Item = String> {
+    let hash = |kind: &str, value: &str| {
+        let key = format!("nocap:removed-login:v1:{}:{kind}:{value}", provider.as_str());
+        format!("{:x}", Sha256::digest(key))
+    };
+    [
+        external_id.map(str::trim).filter(|s| !s.is_empty()).map(|s| hash("ext", s)),
+        email.map(str::trim).filter(|s| !s.is_empty()).map(|s| hash("email", &s.to_ascii_lowercase())),
+    ].into_iter().flatten()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSwitchAuditRecord {
+    pub timestamp: DateTime<Utc>,
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_label: Option<String>,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub verified: bool,
+}
+
+#[allow(dead_code)] // Pending DashboardOut wiring in main.rs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoFailoverStatusSummary {
+    #[serde(default)] pub enabled_providers: Vec<ProviderKind>,
+    #[serde(default)] pub last_event_at: Option<DateTime<Utc>>,
+    #[serde(default)] pub last_outcome: Option<String>,
+    #[serde(default)] pub last_reason: Option<String>,
+    #[serde(default)] pub last_provider: Option<ProviderKind>,
+    #[serde(default)] pub last_from_label: Option<String>,
+    #[serde(default)] pub last_to_label: Option<String>,
+    #[serde(default)] pub last_verified: Option<bool>,
+    #[serde(default)] pub recent_events: Vec<AccountSwitchAuditRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>, pub promo_events: Vec<PromoEvent>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")] pub removed_login_grants: VecDeque<RemovedLoginGrant>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")] pub switch_audit: VecDeque<AccountSwitchAuditRecord>,
     #[serde(default)] pub notifications: NotificationSettings,
     #[serde(default)] pub auto_start_5h: AutoStart5hSettings,
     #[serde(default, skip_serializing_if = "is_default_auto_redeem_banked")] pub auto_redeem_banked: AutoRedeemBankedSettings,
@@ -559,6 +648,67 @@ pub struct PersistedStore {
 }
 
 impl PersistedStore {
+    /// Remembers a deleted login by hash so that discovery cannot silently add it back.
+    pub fn record_removed_login(&mut self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>, now: DateTime<Utc>) {
+        for identity_sha256 in removed_login_hashes(provider, external_id, email) {
+            self.removed_login_grants.retain(|g| g.provider != provider || g.identity_sha256 != identity_sha256);
+            self.removed_login_grants.push_back(RemovedLoginGrant { provider, identity_sha256, removed_at: now });
+        }
+        while self.removed_login_grants.len() > MAX_REMOVED_LOGIN_GRANTS { self.removed_login_grants.pop_front(); }
+    }
+
+    /// True when either identity was deleted. Callers check this only for logins that are not in `accounts`.
+    #[allow(dead_code)] // Pending discovery wiring in main.rs.
+    pub fn is_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
+        removed_login_hashes(provider, external_id, email).any(|hash| {
+            self.removed_login_grants.iter().any(|g| g.provider == provider && g.identity_sha256 == hash)
+        })
+    }
+
+    #[allow(dead_code)] // Pending explicit re-login wiring in main.rs.
+    pub fn clear_removed_login(&mut self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
+        let before = self.removed_login_grants.len();
+        for hash in removed_login_hashes(provider, external_id, email) {
+            self.removed_login_grants.retain(|g| g.provider != provider || g.identity_sha256 != hash);
+        }
+        before != self.removed_login_grants.len()
+    }
+
+    /// Returns false when a repeated skip was folded into the provider's previous record. The failover pass
+    /// visits every provider each tick, so repeats are compared per provider to keep skips from evicting switches.
+    #[allow(dead_code)] // Pending switch and failover wiring in main.rs.
+    pub fn record_switch_audit(&mut self, record: AccountSwitchAuditRecord) -> bool {
+        let is_skip = record.outcome.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("skip"));
+        if is_skip && let Some(prev) = self.switch_audit.iter().rev().find(|r| r.provider == record.provider)
+            && (&record.outcome, &record.reason, &record.from_account_id, &record.to_account_id)
+                == (&prev.outcome, &prev.reason, &prev.from_account_id, &prev.to_account_id)
+            && (chrono::Duration::zero()..chrono::Duration::minutes(15)).contains(&(record.timestamp - prev.timestamp))
+        {
+            return false;
+        }
+        self.switch_audit.push_back(record);
+        while self.switch_audit.len() > MAX_SWITCH_AUDIT_RECORDS { self.switch_audit.pop_front(); }
+        true
+    }
+
+    /// `recent_events` is newest first.
+    #[allow(dead_code)] // Pending DashboardOut wiring in main.rs.
+    pub fn auto_failover_status_summary(&self) -> AutoFailoverStatusSummary {
+        let last = self.switch_audit.back();
+        AutoFailoverStatusSummary {
+            enabled_providers: [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity]
+                .into_iter().filter(|&p| self.auto_failover_enabled(p)).collect(),
+            last_event_at: last.map(|r| r.timestamp),
+            last_outcome: last.map(|r| r.outcome.clone()),
+            last_reason: last.and_then(|r| r.reason.clone()),
+            last_provider: last.map(|r| r.provider),
+            last_from_label: last.and_then(|r| r.from_label.clone()),
+            last_to_label: last.and_then(|r| r.to_label.clone()),
+            last_verified: last.map(|r| r.verified),
+            recent_events: self.switch_audit.iter().rev().cloned().collect(),
+        }
+    }
+
     /// Returns whether automatic 0% failover is enabled for the given provider.
     /// Defaults to manual (false) across all providers unless explicitly opted in.
     pub fn auto_failover_enabled(&self, provider: ProviderKind) -> bool {

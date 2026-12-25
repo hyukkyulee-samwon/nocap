@@ -203,15 +203,20 @@ fn merge_daily_scan_into_history(
 
 pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f64, f64, f64) {
     let m = model.to_ascii_lowercase();
+    // (input, output, cache read, 5m cache write), first match wins. Claude, astra and sol checked 2026-12-25
+    // against platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
     const CLAUDE: &[(&[&str], (f64, f64, f64, f64))] = &[
-        (&["fable"], (8.0, 40.0, 0.8, 10.0)),
+        (&["fable"], (8.0, 40.0, 0.2, 10.0)),
         (&["opus-4-1", "opus-4-0", "claude-3-opus"], (15.0, 75.0, 1.5, 18.75)),
-        (&["opus-5"], (4.0, 20.0, 0.4, 5.0)),
+        (&["opus-5-5", "opus-5-6"], (4.0, 20.0, 0.2, 5.0)),
         (&["opus"], (5.0, 25.0, 0.5, 6.25)),
-        (&["haiku"], (0.8, 4.0, 0.08, 1.0)),
+        (&["sonnet-5-5", "sonnet-5-6"], (2.0, 10.0, 0.1, 2.5)),
+        (&["sonnet-5"], (2.0, 10.0, 0.2, 2.5)),
+        (&["haiku-5"], (0.1, 0.5, 0.01, 0.125)), // Prompts up to 100k tokens. Longer ones cost 5x.
+        (&["haiku"], (1.0, 5.0, 0.1, 1.25)),
     ];
     const CODEX: &[(&[&str], (f64, f64, f64, f64))] = &[
-        (&["astra"], (8.0, 40.0, 0.40, 8.0)), (&["sol"], (2.0, 10.0, 0.10, 2.0)),
+        (&["astra"], (8.0, 40.0, 0.40, 10.0)), (&["sol"], (2.0, 10.0, 0.10, 2.5)),
         (&["mini", "spark"], (0.4, 1.6, 0.08, 0.4)), (&["o3-pro", "gpt-5-pro"], (15.0, 60.0, 3.75, 15.0)),
     ];
     const AG: &[(&[&str], (f64, f64, f64, f64))] = &[
@@ -224,6 +229,20 @@ pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f
         ProviderKind::Antigravity if ["claude", "opus", "fable", "sonnet", "haiku"].iter().any(|k| m.contains(k)) => pick(CLAUDE, (3.0, 15.0, 0.3, 3.75)),
         ProviderKind::Antigravity => pick(AG, (1.25, 10.0, 0.31, 1.25)),
     }
+}
+
+/// Standard-tier API cost for callers that know only the model name.
+#[allow(dead_code)] // Pending call sites outside this module (api_credits.rs, main.rs).
+pub fn estimate_token_cost_usd(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+    let lower = model.to_ascii_lowercase();
+    let provider = if ["claude", "fable", "opus", "sonnet", "haiku"].iter().any(|k| lower.contains(k)) {
+        ProviderKind::Claude
+    } else if ["gemini", "neon", "hydrogen", "flash"].iter().any(|k| lower.contains(k)) {
+        ProviderKind::Antigravity
+    } else {
+        ProviderKind::Codex
+    };
+    estimate_cost_usd(provider, model, [input, output, cache_read, cache_write], 1.0, false)
 }
 
 pub fn codex_tier_multiplier(tier: &str) -> (f64, Option<&'static str>) {
@@ -1559,8 +1578,12 @@ mod tests {
         }
 
         for (p, m, exp) in [
-            (ProviderKind::Codex, "gpt-6.2-astra", (8.0, 40.0, 0.40, 8.0)), (ProviderKind::Codex, "gpt-6.1-sol", (2.0, 10.0, 0.10, 2.0)),
-            (ProviderKind::Claude, "claude-opus-5-5", (4.0, 20.0, 0.4, 5.0)), (ProviderKind::Claude, "claude-fable-5-2", (8.0, 40.0, 0.8, 10.0)),
+            (ProviderKind::Codex, "gpt-6.2-astra", (8.0, 40.0, 0.40, 10.0)), (ProviderKind::Codex, "gpt-6.1-sol", (2.0, 10.0, 0.10, 2.5)),
+            (ProviderKind::Claude, "claude-opus-5-5", (4.0, 20.0, 0.2, 5.0)), (ProviderKind::Claude, "claude-fable-5-2", (8.0, 40.0, 0.2, 10.0)),
+            (ProviderKind::Claude, "claude-opus-5-6", (4.0, 20.0, 0.2, 5.0)), (ProviderKind::Claude, "claude-opus-5", (5.0, 25.0, 0.5, 6.25)),
+            (ProviderKind::Claude, "claude-sonnet-5-6", (2.0, 10.0, 0.1, 2.5)), (ProviderKind::Claude, "claude-sonnet-4-6", (3.0, 15.0, 0.3, 3.75)),
+            (ProviderKind::Claude, "claude-haiku-5-5", (0.1, 0.5, 0.01, 0.125)), (ProviderKind::Claude, "claude-haiku-4-5", (1.0, 5.0, 0.1, 1.25)),
+            (ProviderKind::Antigravity, "claude-opus-5-6-high", (4.0, 20.0, 0.2, 5.0)),
             (ProviderKind::Claude, "claude-opus-4-1", (15.0, 75.0, 1.5, 18.75)), (ProviderKind::Antigravity, "gemini-4-neon-xhigh", (3.0, 15.0, 0.15, 3.0)),
             (ProviderKind::Antigravity, "gemini-4-hydrogen-tiered-high", (1.5, 7.5, 0.075, 1.875)),
         ] { assert_eq!(model_pricing_per_million(p, m), exp); }
