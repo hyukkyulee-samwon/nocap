@@ -2976,12 +2976,14 @@ fn window_matches_claude_clear_key(w: &QuotaWindow, clear_key: &str) -> bool {
 
 pub(crate) fn credit_redeemable_usage_windows(account: &AccountRecord, credit: &BankedResetCredit) -> Vec<(String, f64)> {
     const KNOWN: &[&str] = &["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included", "seven_day_cowork", "seven_day_oauth_apps"];
+    let mut ordered = account.windows.clone();
+    sort_windows_for_display(&mut ordered);
     let candidates: Vec<&QuotaWindow> = match account.provider {
         ProviderKind::Claude if !credit.clears.is_empty() => {
-            let m: Vec<_> = account.windows.iter().filter(|w| credit.clears.iter().any(|k| window_matches_claude_clear_key(w, k))).collect();
-            if m.is_empty() && credit.clears.iter().any(|k| !KNOWN.contains(&k.as_str())) { account.windows.iter().filter(|w| !is_non_resettable_overage_window(w)).collect() } else { m }
+            let m: Vec<_> = ordered.iter().filter(|w| credit.clears.iter().any(|k| window_matches_claude_clear_key(w, k))).collect();
+            if m.is_empty() && credit.clears.iter().any(|k| !KNOWN.contains(&k.as_str())) { ordered.iter().filter(|w| !is_non_resettable_overage_window(w)).collect() } else { m }
         }
-        ProviderKind::Claude | ProviderKind::Codex => account.windows.iter().filter(|w| !is_non_resettable_overage_window(w)).collect(),
+        ProviderKind::Claude | ProviderKind::Codex => ordered.iter().filter(|w| !is_non_resettable_overage_window(w)).collect(),
         ProviderKind::Antigravity => Vec::new(),
     };
     candidates.into_iter().filter_map(|w| window_used_percent(w).filter(|&u| u >= AUTO_REDEEM_MIN_USED_PERCENT).map(|u| (w.label.clone(), u))).collect()

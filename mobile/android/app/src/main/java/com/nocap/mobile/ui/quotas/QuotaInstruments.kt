@@ -66,6 +66,42 @@ internal fun RemoteQuotaWindow.isIdle5h(now: Instant): Boolean {
     return rem >= 99.0 && QuotasFormatting.instant(resetsAt)?.isAfter(now) != true
 }
 
+private fun antigravityPoolPair(
+    account: RemoteAccountCard?,
+    recommendation: RemoteBurnRecommendation?,
+): Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>? {
+    if (account == null || account.provider != Provider.Antigravity) return null
+    val sessions = account.windows.filter(::isPrimary5hWindow)
+    val weeks = account.windows.filter(::isAggregateWeeklyWindow)
+    if (sessions.size <= 1 && weeks.size <= 1) return null
+    fun matches(w: RemoteQuotaWindow, tags: List<String>) =
+        tags.any { w.id.contains(it, ignoreCase = true) || w.label.contains(it, ignoreCase = true) }
+    val pools = listOf(listOf("gemini"), listOf("claude", "3p"))
+        .map { tags -> sessions.firstOrNull { matches(it, tags) } to weeks.firstOrNull { matches(it, tags) } }
+        .filter { it.first != null || it.second != null }
+    if (pools.isEmpty()) return null
+    val recWk = recommendation?.weeklyRemaining
+    val rec5h = recommendation?.sessionRemaining
+    if (recWk != null || rec5h != null) {
+        val matched = pools.filter { (s, wk) ->
+            val wkOk = recWk == null || (wk?.remaining() != null && abs(wk.remaining()!! - recWk) <= 1.5)
+            val sOk = rec5h == null || (s?.remaining() != null && abs(s.remaining()!! - rec5h) <= 1.5)
+            wkOk && sOk
+        }.minByOrNull { (s, wk) ->
+            (if (recWk != null && wk?.remaining() != null) abs(wk.remaining()!! - recWk) else 0.0) +
+                (if (rec5h != null && s?.remaining() != null) abs(s.remaining()!! - rec5h) else 0.0)
+        }
+        if (matched != null) return matched
+    }
+    fun depleted(p: Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>) =
+        listOfNotNull(p.first?.remaining(), p.second?.remaining()).any { it <= 1.0 }
+    fun usable(p: Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>) =
+        !depleted(p) && listOfNotNull(p.first?.remaining(), p.second?.remaining()).any { it > 1.0 }
+    return pools.firstOrNull(::usable)
+        ?: pools.firstOrNull { !depleted(it) }
+        ?: pools.maxByOrNull { (s, wk) -> minOf(s?.remaining() ?: 100.0, wk?.remaining() ?: 100.0) }
+}
+
 /**
  * Picks the primary weekly window, reconciling multi-pool providers (e.g. Antigravity Gemini vs Claude pools)
  * by preferring the pool matching the server recommendation or the highest remaining usable pool.
@@ -74,6 +110,7 @@ internal fun primaryWeeklyWindow(
     account: RemoteAccountCard?,
     recommendation: RemoteBurnRecommendation?,
 ): RemoteQuotaWindow? {
+    antigravityPoolPair(account, recommendation)?.let { return it.second }
     val candidates = account?.windows?.filter(::isAggregateWeeklyWindow).orEmpty()
     if (candidates.size <= 1) return candidates.firstOrNull()
     val recVal = recommendation?.weeklyRemaining
@@ -93,6 +130,7 @@ internal fun primarySessionWindow(
     account: RemoteAccountCard?,
     recommendation: RemoteBurnRecommendation?,
 ): RemoteQuotaWindow? {
+    antigravityPoolPair(account, recommendation)?.let { return it.first }
     val candidates = account?.windows?.filter(::isPrimary5hWindow).orEmpty()
     if (candidates.size <= 1) return candidates.firstOrNull()
     val recVal = recommendation?.sessionRemaining
@@ -320,6 +358,7 @@ internal object VerticalQuotaFormatting {
         val low = raw.lowercase(Locale.ROOT)
         val has5h = "5h" in low || "5 hour" in low || "session" in low
         val has7d = "7d" in low || "7 day" in low || "weekly" in low
+        val cadence = if (has5h) " 5H" else if (has7d) " 7D" else ""
         return when {
             "spark" in low -> when {
                 has5h -> "Spark 5H"
@@ -333,8 +372,8 @@ internal object VerticalQuotaFormatting {
             "fable" in low -> "Fable"
             "flash" in low -> "Flash"
             "gemini" in low && ("pro" in low || "high" in low) -> "Gem Pro"
-            "gemini" in low -> "Gemini"
-            "claude" in low || "gpt-oss" in low || "3p" in low -> "Claude"
+            "gemini" in low -> "Gemini$cadence"
+            "claude" in low || "gpt-oss" in low || "3p" in low -> "Claude$cadence"
             has7d -> "7D"
             has5h -> "5H"
             else -> raw
@@ -722,22 +761,6 @@ internal fun VerticalAccountWindowRack(
             return "$base#$n"
         }
         buildList {
-            weekly?.let { w ->
-                val rem = w.remaining()
-                add(
-                    AccountWindowSlot(
-                        key = uniqueKey(w.id, "weekly"),
-                        window = w,
-                        shortLabel = VerticalQuotaFormatting.compactWindowLabel(w, isWeeklyPrimary = true),
-                        fullLabel = tr("7일 주간 한도", "7d weekly quota"),
-                        remaining = rem,
-                        pin = w.pin(now),
-                        protectedPct = protectedPct,
-                        idle = false,
-                        exhausted = rem != null && rem <= 0.5,
-                    )
-                )
-            }
             if (!weeklyOnly && session != null) {
                 val rem = session.remaining()
                 val idle = session.isIdle5h(now)
@@ -756,7 +779,23 @@ internal fun VerticalAccountWindowRack(
                     )
                 )
             }
-            extra.forEachIndexed { idx, w ->
+            weekly?.let { w ->
+                val rem = w.remaining()
+                add(
+                    AccountWindowSlot(
+                        key = uniqueKey(w.id, "weekly"),
+                        window = w,
+                        shortLabel = VerticalQuotaFormatting.compactWindowLabel(w, isWeeklyPrimary = true),
+                        fullLabel = tr("7일 주간 한도", "7d weekly quota"),
+                        remaining = rem,
+                        pin = w.pin(now),
+                        protectedPct = protectedPct,
+                        idle = false,
+                        exhausted = rem != null && rem <= 0.5,
+                    )
+                )
+            }
+            orderQuotaWindows(extra).forEachIndexed { idx, w ->
                 val rem = w.remaining()
                 val idle = isPrimary5hWindow(w) && w.isIdle5h(now)
                 add(
@@ -788,6 +827,7 @@ internal fun VerticalAccountWindowRack(
     var selectedKey by rememberSaveable(acc.id) { mutableStateOf<String?>(null) }
     val activeSlot = slots.firstOrNull { it.key == selectedKey }
         ?: slots.firstOrNull { it.exhausted }
+        ?: slots.firstOrNull { it.window === weekly }
         ?: slots.first()
 
     val colsPerRow = if (slots.size == 5) 3 else VerticalQuotaFormatting.consoleColumnsPerRow(slots.size, fontScale).coerceAtMost(4)

@@ -8,7 +8,7 @@ import { TEXT, tr, type Lang } from '../i18n';
 import {
   computeHeatLevel, computeWindowPacePin, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney,
   formatShortDate, formatTokens, formatUserFriendlyError, hasAccountWeeklyRoom, is5hSessionWindow,
-  isAggregateWeeklyWindow, isWindowResetElapsed, maskIdentity, providerMeta, RelativeTime, resolveSession5hMode,
+  isAggregateWeeklyWindow, isWindowResetElapsed, maskIdentity, orderQuotaWindows, providerMeta, RelativeTime, resolveSession5hMode,
 } from '../utils';
 import { AccountPerksStrip, fmtUsd } from './AccountPerksStrip';
 import { HardwareLed, LedMeter, MiniSpectrumMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
@@ -199,7 +199,8 @@ export const AccountCard = memo(function AccountCard({
 
   const session5hMode = resolveSession5hMode(account);
   const isWeeklyOnly = session5hMode === 'weekly_only';
-  const quotaRows = isWeeklyOnly ? account.windows.filter(w => w.id !== 'manual-session' && !is5hSessionWindow(w)) : account.windows;
+  const orderedWindows = useMemo(() => orderQuotaWindows(account.windows), [account.windows]);
+  const quotaRows = isWeeklyOnly ? orderedWindows.filter(w => w.id !== 'manual-session' && !is5hSessionWindow(w)) : orderedWindows;
   useResetExpiryClock(); // re-render on the shared tick; the exact time is read below so fresh data is never judged by an old tick
   const nowMs = Date.now();
   const depletedWindows = account.windows.filter(w => w.remaining_percent !== null && w.remaining_percent <= 1);
