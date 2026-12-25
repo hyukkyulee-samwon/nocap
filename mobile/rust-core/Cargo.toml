@@ -1,8 +1,12 @@
 [package]
 name = "nocap-mobile-core"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 description = "Rust networking, WebSocket reconnect, seq-replay reducer, and JNI bridge for nocap Android"
+
+[lints]
+workspace = true
 
 [lib]
 name = "nocap_mobile_core"
