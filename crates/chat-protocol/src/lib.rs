@@ -884,8 +884,10 @@ impl OrderedThreadState {
                 thread.pending_approval_count = snap.pending_approvals.len();
                 let failed = status == "failed";
                 let terminal = if failed || status == "interrupted" { status.as_str() } else { "completed" };
+                let superseded = thread.active_turn_id.as_ref().is_some_and(|id| *id != turn_id);
                 for item in &mut snap.items {
-                    if item.turn_id.as_deref() == Some(&turn_id) {
+                    // Work no turn claimed ends with the running turn, but not on a late completion of an older one.
+                    if item.turn_id.as_deref().map_or(!superseded, |id| id == turn_id) {
                         if item.status.as_deref().is_some_and(is_in_progress) {
                             item.status = Some(terminal.into());
                         }
@@ -896,7 +898,7 @@ impl OrderedThreadState {
                         }
                     }
                 }
-                if thread.active_turn_id.as_ref().is_some_and(|id| *id != turn_id) {
+                if superseded {
                     return;
                 }
                 for step in &mut snap.latest_plan {
@@ -1101,6 +1103,27 @@ mod tests {
         state.apply_event(ev);
         assert_eq!(state.snapshot.items[0].status.as_deref(), Some("interrupted"));
         assert_eq!(state.snapshot.thread.active_turn_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn unclaimed_items_end_with_the_running_turn_but_not_with_an_older_one() {
+        use HarnessEventPayload as P;
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        let mut seq = 0;
+        let mut apply = |state: &mut OrderedThreadState, payload| {
+            seq += 1;
+            let mut ev = delta_event("t", "epoch", seq, "");
+            (ev.turn_id, ev.payload) = (None, payload);
+            assert_eq!(state.apply_event(ev), ApplyOutcome::Applied(1));
+        };
+        let orphan = |state: &OrderedThreadState| state.snapshot.items[0].status.clone().unwrap();
+        apply(&mut state, P::TurnStarted { turn_id: "new".into(), model: None });
+        apply(&mut state, P::CommandOutputDelta { item_id: "orphan".into(), delta: "x".into() });
+        assert_eq!((state.snapshot.items[0].turn_id.as_deref(), orphan(&state).as_str()), (None, "in_progress"));
+        apply(&mut state, P::TurnCompleted { turn_id: "old".into(), status: "interrupted".into(), error: None });
+        assert_eq!(orphan(&state), "in_progress");
+        apply(&mut state, P::TurnCompleted { turn_id: "new".into(), status: "failed".into(), error: Some("codex_system_error".into()) });
+        assert_eq!((orphan(&state).as_str(), state.snapshot.thread.active_turn_id.as_deref()), ("failed", None));
     }
 
     #[test]
