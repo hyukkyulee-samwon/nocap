@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (e.g. v1.9.3)'
+        description: 'Existing release tag (e.g. v1.10.0)'
         required: true
 
 permissions: {}
@@ -18,8 +18,8 @@ defaults:
 
 jobs:
   validate:
-    name: Validate release tag & commit
-    runs-on: ubuntu-latest
+    name: Validate release tag, build & test gates
+    runs-on: macos-15
     permissions:
       contents: read
     outputs:
@@ -104,6 +104,34 @@ jobs:
             echo "is_prerelease=${IS_PRERELEASE}"
             echo "checkout_ref=${CHECKOUT_REF}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout immutable commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.check.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build & verify web frontend
+        working-directory: web
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run reproducible workspace check & test gates
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked
+          cargo test --bins --locked
+          cargo test --test p0_p1_p2_invariants --locked
 
   build-macos:
     name: Build nocap.app (macOS arm64)
