@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use chrono::{DateTime, Local, Utc};
-use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use ruzstd::encoding::{CompressionLevel, compress};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
@@ -613,6 +613,40 @@ fn read_month_shard_for_merge(
     Ok((salvaged, Some(quarantined)))
 }
 
+/// Serializes records one at a time, so compressing a month needs no second, full JSONL copy of it.
+struct JsonlReader<'a> {
+    records: std::vec::IntoIter<&'a VaultSessionRecord>,
+    buf: Vec<u8>,
+    pos: usize,
+    /// ruzstd panics on source errors, so a failure ends the stream and the caller must check this.
+    err: Option<serde_json::Error>,
+}
+
+impl Read for JsonlReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.pos == self.buf.len() {
+            if self.err.is_some() {
+                return Ok(0);
+            }
+            let Some(record) = self.records.next() else {
+                return Ok(0);
+            };
+            self.buf.clear();
+            self.pos = 0;
+            if let Err(e) = serde_json::to_writer(&mut self.buf, record) {
+                self.buf.clear();
+                self.err = Some(e);
+                return Ok(0);
+            }
+            self.buf.push(b'\n');
+        }
+        let n = out.len().min(self.buf.len() - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 fn write_month_shard(
     vault_dir: &Path,
     month: &str,
@@ -630,14 +664,17 @@ fn write_month_shard(
             .then_with(|| a.session_key.cmp(&b.session_key))
     });
 
-    let mut raw_jsonl = Vec::with_capacity(ordered.len() * 1024);
-    for rec in ordered {
-        serde_json::to_writer(&mut raw_jsonl, rec)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        raw_jsonl.push(b'\n');
+    let mut source = JsonlReader {
+        records: ordered.into_iter(),
+        buf: Vec::new(),
+        pos: 0,
+        err: None,
+    };
+    let mut compressed = Vec::new();
+    compress(&mut source, &mut compressed, CompressionLevel::Fastest);
+    if let Some(e) = source.err {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, e));
     }
-
-    let compressed = compress_to_vec(raw_jsonl.as_slice(), CompressionLevel::Fastest);
     let len = compressed.len() as u64;
     atomic_write_private(&month_shard_path(vault_dir, month), &compressed)?;
     Ok(len)
@@ -1482,6 +1519,10 @@ fn extract_codex_vault_session(
     let mut last_asst_text: Option<String> = None;
 
     read_transcript_lines_checked(&file.path, file.is_zst, |line| {
+        // The session is already rejected; keep reading only so a damaged file is still reported.
+        if is_subagent {
+            return;
+        }
         let Ok(row) = serde_json::from_str::<CodexRow<'_>>(line) else {
             return;
         };
@@ -1519,6 +1560,9 @@ fn extract_codex_vault_session(
                     project = extract_project_basename(cwd);
                 }
                 is_subagent |= payload.is_headless();
+                if is_subagent {
+                    turns = Vec::new();
+                }
             }
             "turn_context" => {
                 if let Some(m) = payload.model.get() {
@@ -2616,6 +2660,7 @@ fn decompress_zstd_bytes(compressed: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ruzstd::encoding::compress_to_vec;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2694,6 +2739,94 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_key, "codex:kept");
         assert_eq!(fs::read(kept.unwrap()).unwrap(), frame);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn headless_codex_rollout_is_not_archived_and_is_skipped_next_sync() {
+        let home = temp_test_dir("headless");
+        let dir = home.join("vault");
+        let sessions = home.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("rollout-headless.jsonl"),
+            concat!(
+                r#"{"timestamp":"2026-10-05T08:00:00Z","type":"session_meta","payload":{"id":"headless"}}"#, "\n",
+                r#"{"timestamp":"2026-10-05T08:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"before"}}"#, "\n",
+                r#"{"timestamp":"2026-10-05T08:00:02Z","type":"session_meta","payload":{"id":"headless","originator":"codex_exec"}}"#, "\n",
+                r#"{"timestamp":"2026-10-05T08:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"after"}}"#, "\n"
+            ),
+        )
+        .unwrap();
+
+        let first = sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!((first.scanned_files, first.parsed_files), (1, 1));
+        assert_eq!((first.new_sessions, first.months_written), (0, 0));
+        assert_eq!(first.status.total_sessions, 0);
+
+        let second = sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!((second.parsed_files, second.skipped_unchanged), (0, 1));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn month_shard_streams_records_larger_than_a_zstd_block() {
+        let dir = temp_test_dir("stream");
+        let month = "2026-11";
+        let base: DateTime<Utc> = "2026-11-15T10:00:00Z".parse().unwrap();
+        let record = |key: &str, minute: i64, lines: usize| {
+            let ts = base + chrono::Duration::minutes(minute);
+            VaultSessionRecord {
+                v: VAULT_SCHEMA_VERSION,
+                session_key: key.to_owned(),
+                provider: "codex".to_owned(),
+                month: month.to_owned(),
+                started_at: ts,
+                ended_at: ts,
+                project: None,
+                models: Vec::new(),
+                user_turns: 1,
+                assistant_turns: 0,
+                tool_calls: 0,
+                turns: vec![VaultTurn {
+                    role: "user".to_owned(),
+                    ts,
+                    text: (0..lines).map(|i| format!("{key} 기록 {i}\n")).collect(),
+                    model: None,
+                    tools: Vec::new(),
+                }],
+            }
+        };
+        // Expected shard order is by start time, which differs from the map's key order.
+        let ordered = [
+            record("codex:c", 0, 10),
+            record("codex:a", 1, 20_000),
+            record("codex:b", 2, 3_000),
+        ];
+        assert!(serialized_len(&ordered[1]) > 128 * 1024);
+        let mut expected = Vec::new();
+        for rec in &ordered {
+            serde_json::to_writer(&mut expected, rec).unwrap();
+            expected.push(b'\n');
+        }
+        let sessions: BTreeMap<String, VaultSessionRecord> = ordered
+            .iter()
+            .map(|rec| (rec.session_key.clone(), rec.clone()))
+            .collect();
+
+        let written = write_month_shard(&dir, month, &sessions).unwrap();
+        let compressed = fs::read(month_shard_path(&dir, month)).unwrap();
+        assert_eq!(written, compressed.len() as u64);
+        let decoded = decompress_zstd_bytes(&compressed).unwrap();
+        assert!(
+            decoded == expected,
+            "decoded shard differs from the expected JSONL"
+        );
+
+        let (records, damage) = salvage_month_shard(&dir, month);
+        assert!(damage.is_none(), "{damage:?}");
+        let keys: Vec<&str> = records.iter().map(|rec| rec.session_key.as_str()).collect();
+        assert_eq!(keys, ["codex:c", "codex:a", "codex:b"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
