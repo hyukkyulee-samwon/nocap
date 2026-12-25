@@ -41,14 +41,29 @@ if [[ "${1:-}" == --self-test ]]; then
     esac
   }
   export -f bun cargo osascript security swiftc codesign
-  export NOCAP_CODESIGN_ID="" NOCAP_SKIP_APPLICATIONS_SYNC=1 fail_step osascript_marker
+  export CARGO_TARGET_DIR="$fixture/target" NOCAP_CODESIGN_ID="" NOCAP_SKIP_APPLICATIONS_SYNC=1 fail_step osascript_marker
+  unset CARGO_BUILD_TARGET
   for fail_step in compile server-sign sign verify; do
     if bash "$fixture/macos/build-app.sh"; then exit 1; fi
     [[ -f "$fixture/nocap.app/original" ]]
   done
+  cat > "$fixture/Cargo.toml" <<'TOML'
+[workspace.package]
+version = "2.4.6"
+edition = "2024"
+rust-version = "1.101.0"
+
+[workspace.dependencies]
+other = { version = "9.9.9" }
+
+[package]
+name = "nocap"
+version.workspace = true
+TOML
   fail_step=none
   bash "$fixture/macos/build-app.sh"
   [[ -f "$fixture/nocap.app/Contents/MacOS/nocap" && ! -e "$fixture/nocap.app/original" && ! -e "$osascript_marker" ]]
+  [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$fixture/nocap.app/Contents/Info.plist")" == "2.4.6" ]]
   exit 0
 fi
 
@@ -68,7 +83,10 @@ trap 'rm -rf "$STAGING"' EXIT
 STAGED_APP="$STAGING/nocap.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources/web"
 
-cp "${CARGO_TARGET_DIR:-$ROOT/target}/release/nocap" "$STAGED_APP/Contents/Resources/nocap-server"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$TARGET_DIR" = /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
+RELEASE_BIN="$TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/nocap"
+cp "$RELEASE_BIN" "$STAGED_APP/Contents/Resources/nocap-server"
 cp -R "$ROOT/web/dist" "$STAGED_APP/Contents/Resources/web/dist"
 if [ -f "$ROOT/macos/AppIcon.icns" ]; then
   cp "$ROOT/macos/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
@@ -86,7 +104,16 @@ swiftc \
   "$ROOT/macos/NocapApp.swift" \
   -o "$STAGED_APP/Contents/MacOS/nocap"
 
-APP_VERSION="$(awk -F'"' '/^version =/ {print $2; exit}' "$ROOT/Cargo.toml")"
+APP_VERSION="$(awk '
+  /^\[/ { sec = $0; next }
+  (sec == "" || sec == "[package]") && $0 ~ /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+    sub(/^[^"]*"/, ""); sub(/".*$/, ""); pkg = $0
+  }
+  sec == "[workspace.package]" && $0 ~ /^[[:space:]]*version[[:space:]]*=[[:space:]]*"/ {
+    sub(/^[^"]*"/, ""); sub(/".*$/, ""); ws = $0
+  }
+  END { if (pkg != "") print pkg; else if (ws != "") print ws }
+' "$ROOT/Cargo.toml")"
 APP_VERSION="${APP_VERSION:-1.0.0}"
 
 cat > "$STAGED_APP/Contents/Info.plist" << EOF
