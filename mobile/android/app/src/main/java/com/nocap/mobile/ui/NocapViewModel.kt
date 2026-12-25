@@ -381,10 +381,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         private set
     internal var linkVersion by mutableStateOf(0)
         private set
-    internal var requestedHomeTab by mutableStateOf(0)
+    internal var requestedHomeTab by mutableStateOf(saved.get<Int>(KEY_HOME_TAB) ?: 0)
         private set
-    // Saved, because the screen saves the last version it handled. Restarting at 0 after process death could
-    // give a new request a version the screen has already handled.
     internal var requestedHomeTabVersion by mutableStateOf(saved.get<Int>(KEY_HOME_TAB_VERSION) ?: 0)
         private set
     var onRequestNotificationPermission: (() -> Unit)? = null
@@ -710,10 +708,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         linkVersion++ // Closes dialogs left open over the inbox, as openThreadLink does.
         requestedHomeTab = tab
         requestedHomeTabVersion++
+        saved[KEY_HOME_TAB] = tab
         saved[KEY_HOME_TAB_VERSION] = requestedHomeTabVersion
         if (session.value.paired) closeInvite()
         showHome()
         if (tab == 2) loadQuotas(force = true)
+    }
+
+    internal fun consumeRequestedHomeTab(version: Int) {
+        if (requestedHomeTabVersion == version) {
+            requestedHomeTabVersion = 0
+            saved.remove<Int>(KEY_HOME_TAB)
+            saved.remove<Int>(KEY_HOME_TAB_VERSION)
+        }
     }
 
     private fun followThreadLink(next: MobileUiState): Boolean {
@@ -1133,6 +1140,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun forgetNavigation() {
         markHome(true)
+        requestedHomeTabVersion = 0
+        saved.remove<Int>(KEY_HOME_TAB)
+        saved.remove<Int>(KEY_HOME_TAB_VERSION)
         saved.remove<String>(KEY_SELECTED)
     }
 
@@ -2651,16 +2661,36 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             val contentIntent = PendingIntent.getActivity(
                 nocapApp, 0, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            val notification = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+            val prefix = if (korean) "[테스트] " else "[Test] "
+            val builder = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
                 .setSmallIcon(R.drawable.ic_nocap)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setVisibility(
+                    if (privacy) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE,
+                )
                 .setAutoCancel(true)
+                .setTimeoutAfter(15 * 60_000L)
                 .setContentIntent(contentIntent)
-                .build()
-            manager.notify(TEST_REMINDER_TAG, TEST_REMINDER_ID, notification)
+            if (!privacy) {
+                val publicTarget = target.copy(creditLabel = "", skipReason = null)
+                val (pubRawTitle, pubBody) = BankedResetReminderRules.buildNotificationCopy(
+                    publicTarget, sampleLead, previewNowMs, korean, privacy = true,
+                )
+                val publicNotification = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+                    .setSmallIcon(R.drawable.ic_nocap)
+                    .setContentTitle(prefix + pubRawTitle)
+                    .setContentText(pubBody)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(pubBody))
+                    .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .build()
+                builder.setPublicVersion(publicNotification)
+            }
+            manager.notify(TEST_REMINDER_TAG, TEST_REMINDER_ID, builder.build())
         }.isSuccess
     }
 
@@ -2720,6 +2750,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
         const val KEY_HOME = "home"
+        const val KEY_HOME_TAB = "home_tab"
         const val KEY_HOME_TAB_VERSION = "home_tab_version"
         const val SEARCH_CACHE_TTL_MS = 15_000L
         // Kept outside the "banked_reset_reminder/" tags, which BankedResetReminderScheduler cancels.
