@@ -1,4 +1,4 @@
-import { memo, useMemo } from 'react';
+import { memo, useMemo, type ReactNode } from 'react';
 import {
   Clock,
   FolderGit2,
@@ -21,6 +21,7 @@ import {
   maskIdentity,
   providerMeta,
   RelativeTime,
+  useNow,
 } from '../../utils';
 import {
   botOutcomeLabel,
@@ -110,6 +111,95 @@ function outcomeChipTone(outcome: BotRunOutcome): Tone {
   }
 }
 
+/** Protected capacity as the gate sees it (`advisor::active_policy`): the highest policy that has not expired. */
+function activeProtectedPct(policies: ProtectedCapacityPolicy[] | undefined, provider: ProviderKind): number {
+  const now = Date.now();
+  return (policies ?? [])
+    .filter(p => p.provider === provider && (!p.protected_until || Date.parse(p.protected_until) > now))
+    .reduce((max, p) => Math.max(max, p.protected_pct), 0);
+}
+
+/** Why the bot is or is not running. A leaf, so a backoff that runs out re-renders only this. */
+function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
+  const now = useNow(30_000);
+  const t = botsTr(lang);
+  const denial = bot.last_gate_denial;
+  const deferredUntil = botDeferredUntil(bot);
+  const atLastCheck = t('마지막 확인 시:', 'At the last check:');
+
+  let tone: 'warn' | 'danger' | undefined;
+  let line: ReactNode;
+  if (!bot.spec.enabled) {
+    line = (
+      <>
+        <div>{t('일시정지됨. 예약 실행이 꺼져 있습니다.', 'Paused. Scheduled runs are off.')}</div>
+        {/* Pausing keeps the last denial. "Bot paused" itself would only repeat the line above. */}
+        {denial && denial !== 'bot_disabled' && (
+          <div className="text-[10.5px]">{atLastCheck} {gateDenyLabel(denial, lang)}</div>
+        )}
+      </>
+    );
+  } else if (bot.status === 'running') {
+    line = t('실행 중입니다.', 'Running now.');
+  } else if (bot.backoff_until && Date.parse(bot.backoff_until) > now) {
+    tone = 'warn';
+    line = (
+      <div className="font-mono-num font-semibold">
+        {BOTS_TEXT[lang].labelBackoffUntil}: {formatShortDate(bot.backoff_until, lang, true)}
+      </div>
+    );
+  } else if (denial) {
+    tone = 'warn';
+    line = (
+      <>
+        <div className="font-semibold">{atLastCheck} {gateDenyLabel(denial, lang)}</div>
+        <div className="text-[10.5px] opacity-90">
+          {/* The gate gives this one reason for both cases; only a dry run tells them apart. */}
+          {denial === 'no_matching_accounts'
+            ? t(
+                '조건에 맞는 활성 계정이 없거나 로컬 CLI가 다른 계정으로 로그인되어 있습니다. 드라이런으로 확인하세요.',
+                'No enabled account matches, or your local CLI is signed in to a different one. Use Dry-Run to check.',
+              )
+            : gateDenyDetail(denial, lang)}
+        </div>
+        {deferredUntil && (
+          <div className="text-[10.5px] opacity-90">
+            {t(
+              `보류 중. 다음 재시도 예정: ${formatShortDate(deferredUntil, lang, true)}. 게이트가 먼저 열리면 더 일찍 실행될 수 있습니다.`,
+              `Held. Next planned retry ${formatShortDate(deferredUntil, lang, true)}, or sooner if the gate opens.`,
+            )}
+          </div>
+        )}
+      </>
+    );
+  } else if (bot.status === 'error') {
+    tone = 'danger';
+    line = t('최근 실행 실패. 실행 기록을 확인하세요.', 'Last run failed. See Runs.');
+  } else if (bot.status === 'needs_you') {
+    // Pending items do not hold the schedule or the gate back.
+    line = t(
+      '결정 대기함에서 결정을 기다리고 있습니다. 새 실행은 계속 시작될 수 있습니다.',
+      'Waiting for your decision in Needs You. New runs can still start.',
+    );
+  } else {
+    line = t('준비됨. 실행할 때마다 게이트를 확인합니다.', 'Ready. The gate is checked before each run.');
+  }
+
+  return (
+    <div
+      data-tone={tone}
+      className={
+        tone
+          ? 'te-chip flex items-start gap-2 rounded-[5px] border px-2.5 py-1.5 text-[11px]'
+          : 'text-[11px] text-[var(--ink-secondary)]'
+      }
+    >
+      {tone && <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />}
+      <div className="min-w-0 flex-1">{line}</div>
+    </div>
+  );
+}
+
 export const BotCard = memo(function BotCard({
   bot,
   index,
@@ -138,6 +228,7 @@ export const BotCard = memo(function BotCard({
       const chosen =
         dryRunResult.candidates.find(c => c.account_id === dryRunResult.selected_account_id) ??
         dryRunResult.candidates.find(c => c.admitted) ??
+        dryRunResult.candidates.find(c => c.deny_reason === dryRunResult.deny_reason) ??
         dryRunResult.candidates[0];
       const floor = chosen.protected_pct + chosen.safety_margin_pct;
       return {
@@ -151,8 +242,12 @@ export const BotCard = memo(function BotCard({
       };
     }
 
+    // The gate only admits the account the local CLI is signed in to, unless the bot runs on API credit.
+    const signedIn = new Set(accounts.filter(acc => acc.is_active_local).map(acc => acc.provider));
+    const usesApiCredit = spec.gate.trigger.kind === 'expiring_api_credit';
     const candidates = accounts.filter(acc => {
       if (!acc.enabled) return false;
+      if (!usesApiCredit && signedIn.has(acc.provider) && !acc.is_active_local) return false;
       if (spec.account_id && acc.id !== spec.account_id) return false;
       if (spec.provider && acc.provider !== spec.provider) return false;
       if (!spec.gate.allow_manual_accounts && acc.source === 'manual') return false;
@@ -170,7 +265,7 @@ export const BotCard = memo(function BotCard({
     for (const acc of candidates) {
       const weekly = acc.windows.find(isAggregateWeeklyWindow) ?? acc.windows[0];
       const rem = weekly?.remaining_percent ?? null;
-      const prot = protectedCapacity?.find(p => p.provider === acc.provider)?.protected_pct ?? 0;
+      const prot = activeProtectedPct(protectedCapacity, acc.provider);
       const surplus = rem !== null ? rem - prot - spec.gate.safety_margin_pct : null;
       if (!best || (surplus ?? -999) > (best.surplus ?? -999)) {
         best = { provider: acc.provider, label: acc.label, rem, prot, surplus };
@@ -178,9 +273,7 @@ export const BotCard = memo(function BotCard({
     }
 
     const fallbackProvider = spec.provider ?? best?.provider;
-    const prot =
-      best?.prot ??
-      (fallbackProvider ? (protectedCapacity?.find(p => p.provider === fallbackProvider)?.protected_pct ?? 0) : 0);
+    const prot = best?.prot ?? (fallbackProvider ? activeProtectedPct(protectedCapacity, fallbackProvider) : 0);
     const floor = prot + spec.gate.safety_margin_pct;
 
     return {
@@ -345,27 +438,7 @@ export const BotCard = memo(function BotCard({
             </div>
           </div>
 
-          {/* Gate Denial or Backoff Explanation */}
-          {(bot.last_gate_denial || bot.backoff_until) && (
-            <div
-              data-tone="warn"
-              className="te-chip flex items-start gap-2 rounded-[5px] border px-2.5 py-1.5 text-[11px]"
-            >
-              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-              <div className="min-w-0 flex-1">
-                {bot.last_gate_denial ? (
-                  <>
-                    <div className="font-semibold">{gateDenyLabel(bot.last_gate_denial, lang)}</div>
-                    <div className="text-[10.5px] opacity-90">{gateDenyDetail(bot.last_gate_denial, lang)}</div>
-                  </>
-                ) : (
-                  <div className="font-mono-num font-semibold">
-                    {txt.labelBackoffUntil}: {formatShortDate(bot.backoff_until, lang, true)}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+          <BotStatusLine bot={bot} lang={lang} />
 
           {/* Inline Dry-Run Snapshot */}
           {dryRunResult && (
@@ -374,8 +447,10 @@ export const BotCard = memo(function BotCard({
               className="te-chip space-y-1 rounded-[5px] border px-2.5 py-2 text-[11px]"
             >
               <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-num">
-                <span className="font-bold">
-                  {dryRunResult.admitted ? txt.simAdmitted : txt.simDenied}
+                <span>
+                  <span className="font-bold">{dryRunResult.admitted ? txt.simAdmitted : txt.simDenied}</span>
+                  {' · '}
+                  <RelativeTime iso={dryRunResult.evaluated_at} lang={lang} />
                 </span>
                 {dryRunResult.admitted && dryRunResult.selected_provider && (
                   <span className="min-w-0 max-w-full truncate">
@@ -388,8 +463,17 @@ export const BotCard = memo(function BotCard({
               </div>
               {!dryRunResult.admitted && dryRunResult.deny_reason && (
                 <div className="text-[10.5px]">
-                  <span className="font-semibold">{gateDenyLabel(dryRunResult.deny_reason, lang)}: </span>
-                  <span>{gateDenyDetail(dryRunResult.deny_reason, lang)}</span>
+                  {dryRunResult.deny_reason === 'no_matching_accounts' && dryRunResult.candidates.length > 0 ? (
+                    t(
+                      '일치하는 계정은 있지만 로컬 CLI가 다른 계정으로 로그인되어 있습니다.',
+                      'A matching account exists, but your local CLI is signed in to a different one.',
+                    )
+                  ) : (
+                    <>
+                      <span className="font-semibold">{gateDenyLabel(dryRunResult.deny_reason, lang)}: </span>
+                      <span>{gateDenyDetail(dryRunResult.deny_reason, lang)}</span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -414,7 +498,14 @@ export const BotCard = memo(function BotCard({
             type="button"
             disabled={presentationMode || anyBusy || bot.status === 'running'}
             onClick={() => onRunNow(bot)}
-            title={presentationMode ? txt.demoReadOnlyBanner : undefined}
+            title={
+              presentationMode
+                ? txt.demoReadOnlyBanner
+                : t(
+                    '스케줄과 활성 시간대만 건너뛰며 쿼터 게이트는 적용됩니다.',
+                    'Skips the schedule and active hours, not the quota gate.',
+                  )
+            }
             className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45"
           >
             {busyAction === 'run' || bot.status === 'running' ? (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   Bot,
   Clock,
@@ -143,6 +143,8 @@ export function BotsView({
   const [runsTargetId, setRunsTargetId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ bot: BotView; index: number } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [cliInfoOpen, setCliInfoOpen] = useState(false);
+  const cliInfoId = useId();
 
   const privacyRef = useRef(privacy);
   privacyRef.current = privacy;
@@ -387,6 +389,16 @@ export function BotsView({
     ],
   );
 
+  /** A dry run of the previous settings says nothing about the saved ones. */
+  const clearDryRun = useCallback((id: string) => {
+    setDryRunMap(prev => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
   const handleToggleEnabled = useCallback(
     async (bot: BotView) => {
       if (presentationMode) return;
@@ -397,6 +409,7 @@ export function BotsView({
       try {
         const updated = await botsApi.updateBot(id, { enabled: nextEnabled });
         setBots(prev => prev.map(b => (b.spec.id === id ? updated : b)));
+        clearDryRun(id);
         onToast(
           nextEnabled
             ? t(`"${label}" 스케줄을 활성화했습니다.`, `Enabled "${label}".`)
@@ -409,7 +422,7 @@ export function BotsView({
         setBotBusy(id, null);
       }
     },
-    [botDisplayLabel, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
+    [botDisplayLabel, clearDryRun, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
   );
 
   const handleSaveCreate = useCallback(
@@ -427,11 +440,12 @@ export function BotsView({
     async (id: string, req: UpdateBotRequest) => {
       const updated = await botsApi.updateBot(id, req);
       setBots(prev => prev.map(b => (b.spec.id === id ? updated : b)));
+      clearDryRun(id);
       const label = botDisplayLabel(updated);
       onToast(t(`"${label}" 설정을 저장했습니다.`, `Saved "${label}".`));
       void loadFleet(true);
     },
-    [botDisplayLabel, loadFleet, onToast, t],
+    [botDisplayLabel, clearDryRun, loadFleet, onToast, t],
   );
 
   const handleConfirmDelete = useCallback(async () => {
@@ -476,18 +490,44 @@ export function BotsView({
           action_id: actionId,
           note: note.trim() || null,
         });
+        // The server's message is English only, and a merge names the bot's branch.
         onToast(
-          res.message ||
-            t('결정 항목을 처리했습니다.', 'Decision applied.'),
+          (lang === 'en' && !privacyRef.current && res.message) ||
+            (actionId === 'snooze_4h'
+              ? t('4시간 더 보관합니다.', 'Kept for 4 more hours.')
+              : t('결정 항목을 처리했습니다.', 'Decision applied.')),
         );
         await loadFleet(true);
       } catch (e) {
-        if (e instanceof HttpError && e.status === 409) {
-          onToast(t('이미 다른 곳에서 처리된 항목입니다. 목록을 갱신했습니다.', 'Already resolved elsewhere. Refreshed inbox.'));
-          void loadFleet(true);
+        // Every refusal is a 409, also those that leave the item pending, so the message decides.
+        const conflict = e instanceof HttpError && e.status === 409 ? e.message : '';
+        let msg: string;
+        if (e instanceof HttpError && e.status === 504) {
+          msg = t('서버에서 아직 처리 중입니다. 새로고침합니다.', 'Still working on the server. Refreshing.');
+        } else if (conflict.includes('no longer pending')) {
+          msg = t('이미 다른 곳에서 처리된 항목입니다. 목록을 갱신했습니다.', 'Already resolved elsewhere. Refreshed inbox.');
+        } else if (conflict.includes('already in progress')) {
+          msg = t('아직 처리 중입니다.', 'Still being processed.');
+        } else if (conflict.startsWith('base_dirty: commit or stash')) {
+          msg = t(
+            '병합 안 됨: 기본 체크아웃에 커밋되지 않은 변경이 있습니다. 커밋하거나 스태시한 뒤 다시 시도하세요.',
+            'Not merged: your main checkout has uncommitted changes. Commit or stash them, then retry.',
+          );
+        } else if (conflict.startsWith('merge_conflict')) {
+          msg = t(
+            '병합 안 됨: 브랜치와 충돌합니다. 브랜치는 그대로입니다.',
+            'Not merged: it conflicts with your branch, which is unchanged.',
+          );
+        } else if (conflict.startsWith('worktree_sensitive_only')) {
+          msg = t(
+            '병합 안 됨: 남은 변경은 민감 파일뿐이며, 이런 파일은 자동으로 병합하지 않습니다.',
+            'Not merged: only sensitive files are left to merge, and those are never merged automatically.',
+          );
         } else {
-          onToast(safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.')));
+          msg = safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.'));
         }
+        onToast(msg);
+        void loadFleet(true);
       } finally {
         needsYouInFlightRef.current.delete(item.id);
         setNeedsYouBusyKeys(prev => {
@@ -498,7 +538,7 @@ export function BotsView({
         });
       }
     },
-    [loadFleet, onToast, presentationMode, safeErr, t, txt.privacyMergeBlockedHint],
+    [lang, loadFleet, onToast, presentationMode, safeErr, t, txt.privacyMergeBlockedHint],
   );
 
   const summary = useMemo(() => {
@@ -673,15 +713,33 @@ export function BotsView({
                 size="sm"
               />
               <span className="te-label">{txt.deckTag}</span>
-              <ToneChip tone="muted">
+              <button
+                type="button"
+                data-tone="muted"
+                aria-expanded={cliInfoOpen}
+                aria-controls={cliInfoId}
+                onClick={() => setCliInfoOpen(open => !open)}
+                className="te-chip inline-flex cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 py-px font-mono-num text-[11px] font-semibold"
+              >
                 <Shield className="h-3 w-3" aria-hidden />
-                <span>{txt.zeroInjectionBadge}</span>
-              </ToneChip>
+                <span>{t('순정 CLI · 하네스 무주입', 'Pure Native CLI · Zero-Injection')}</span>
+                <span aria-hidden>{cliInfoOpen ? '▾' : '▸'}</span>
+              </button>
               {summary.queued > 0 && (
                 <ToneChip tone="signal">
                   <Clock className="h-3 w-3" aria-hidden />
                   <span>{t(`쿼터 리셋 대기열 ${summary.queued}`, `${summary.queued} queued for quota reset`)}</span>
                 </ToneChip>
+              )}
+            </div>
+            <div
+              id={cliInfoId}
+              hidden={!cliInfoOpen}
+              className="te-well max-w-3xl px-3 py-2 text-xs leading-relaxed text-[var(--ink-secondary)]"
+            >
+              {t(
+                '설치된 CLI를 작성한 프롬프트로 실행하며 시스템 프롬프트·스킬·MCP 서버를 추가하지 않습니다. CLI 기본 설정 파일은 그대로 적용되지만 API 키·엔드포인트 같은 환경 변수 재정의는 제거합니다. 샌드박스·권한 플래그는 nocap이 지정하고 Claude 원격 제어는 끕니다. API 크레딧을 쓰는 봇은 nocap 로컬 프록시를 거칩니다. 예약 실행과 즉시 실행 전에는 마지막으로 동기화된 쿼터가 보호 용량 + 안전 마진 + 최소 잉여 이상인지 확인합니다.',
+                "nocap runs your installed CLI with your prompt and adds no system prompt, skills or MCP servers. Your CLI's default config files still apply, but environment overrides such as API keys and endpoints are removed. nocap does set sandbox/permission flags, and turns off Claude remote control. Bots that use API credit go through nocap's local proxy. Before scheduled runs and runs you start here, the gate checks that the last synced quota is at least Protected Capacity + safety margin + minimum surplus.",
               )}
             </div>
             <h1 className="text-base font-bold tracking-tight text-[var(--ink)] sm:text-lg">
