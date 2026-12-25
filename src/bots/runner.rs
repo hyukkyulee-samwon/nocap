@@ -10,8 +10,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -50,6 +50,8 @@ const MAX_SUMMARY_CHARS: usize = 280;
 const MAX_DIFF_STORED_BYTES: usize = 32_768;
 const MAX_DIFF_PREVIEW_BYTES: usize = 4_096;
 const TRUNCATION_NOTICE: &str = "\n[...output truncated...]";
+const STDERR_HEADER: &str = "\n--- stderr ---\n";
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -501,27 +503,23 @@ pub(super) async fn execute_bot_run_inner(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let budget = Arc::new(OutputBudget::new(max_output_bytes));
-
-    // Counts every stdout byte, including those dropped by the output budget, for cost metering.
-    let stdout_seen = Arc::new(AtomicUsize::new(0));
+    // One capture per stream, so noisy stderr cannot push out the answer on stdout.
+    let stdout_capture = Arc::new(StreamCapture::new(max_output_bytes));
+    let stderr_capture = Arc::new(StreamCapture::new(max_output_bytes));
 
     let stdout_task = tokio::spawn({
-        let budget = Arc::clone(&budget);
-        let seen = Arc::clone(&stdout_seen);
+        let capture = Arc::clone(&stdout_capture);
         async move {
-            match stdout_pipe {
-                Some(pipe) => read_bounded_stream(pipe, budget, seen).await,
-                None => Vec::new(),
+            if let Some(pipe) = stdout_pipe {
+                read_bounded_stream(pipe, capture).await;
             }
         }
     });
     let stderr_task = tokio::spawn({
-        let budget = Arc::clone(&budget);
+        let capture = Arc::clone(&stderr_capture);
         async move {
-            match stderr_pipe {
-                Some(pipe) => read_bounded_stream(pipe, budget, Arc::default()).await,
-                None => Vec::new(),
+            if let Some(pipe) = stderr_pipe {
+                read_bounded_stream(pipe, capture).await;
             }
         }
     });
@@ -549,8 +547,8 @@ pub(super) async fn execute_bot_run_inner(
     let (mut outcome, exit_code, mut transient_failure) = match wait_res {
         WaitResult::Exited(Ok(status)) => {
             // Kill the entire process group immediately upon leader exit BEFORE pipe drains
-            // so background descendants holding inherited stdout/stderr pipes cannot hang the
-            // 2s drain timeout and drop buffered CLI output.
+            // so background descendants holding inherited stdout/stderr pipes cannot use up the
+            // drain timeout and mark complete output as truncated.
             #[cfg(unix)]
             if let Some(guard) = pgid_guard.as_mut() {
                 guard.kill_now();
@@ -610,20 +608,17 @@ pub(super) async fn execute_bot_run_inner(
     // Wait briefly for pipe readers to drain, aborting any hung reader and cleaning up lingering PGID descendants.
     let mut stdout_task = stdout_task;
     let mut stderr_task = stderr_task;
-    let stdout_bytes = match tokio::time::timeout(Duration::from_secs(2), &mut stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stdout_task.abort();
-            Vec::new()
-        }
-    };
-    let stderr_bytes = match tokio::time::timeout(Duration::from_secs(2), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
+    let drained = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, async {
+        let _ = (&mut stdout_task).await;
+        let _ = (&mut stderr_task).await;
+    })
+    .await
+    .is_ok();
+    // An aborted reader leaves what it had read so far in its capture.
+    let stdout_hung = !drained && !stdout_task.is_finished();
+    let stderr_hung = !drained && !stderr_task.is_finished();
+    stdout_task.abort();
+    stderr_task.abort();
     #[cfg(unix)]
     if let Some(guard) = pgid_guard.as_mut() {
         guard.kill_now();
@@ -631,9 +626,18 @@ pub(super) async fn execute_bot_run_inner(
 
     drop(api_proxy_token);
     let token = proxy_token.as_deref();
-    let stdout_text = scrub_proxy_token(&String::from_utf8_lossy(&stdout_bytes), token);
-    let stderr_text = scrub_proxy_token(&String::from_utf8_lossy(&stderr_bytes), token);
-    let stdout_total = stdout_seen.load(Ordering::Acquire).max(stdout_bytes.len());
+    // A pipe that a helper holds open without ever writing to it has lost nothing.
+    let lost_output = |hung: bool, capture: &StreamCapture| {
+        capture.truncated() || (hung && capture.seen.load(Ordering::Acquire) > 0)
+    };
+    let stdout_truncated = lost_output(stdout_hung, &stdout_capture);
+    let stderr_truncated = lost_output(stderr_hung, &stderr_capture);
+    let (stdout_text, stdout_hits) =
+        redact_captured(&stdout_capture.take(), stdout_truncated, token);
+    let (stderr_text, stderr_hits) =
+        redact_captured(&stderr_capture.take(), stderr_truncated, token);
+    // Every stdout byte counts toward the cost, including those the capture dropped.
+    let stdout_total = stdout_capture.seen.load(Ordering::Acquire);
     let cli_consumed_quota = stdout_total > 0
         || matches!(outcome, BotRunOutcome::Success | BotRunOutcome::TimedOut);
     let est_cost_usd = cli_consumed_quota.then(|| {
@@ -645,22 +649,20 @@ pub(super) async fn execute_bot_run_inner(
         )
     });
 
-    let combined_raw = combine_output(
-        stdout_text.as_bytes(),
-        stderr_text.as_bytes(),
-        budget.was_truncated(),
+    let output_redacted = combine_output(
+        &stdout_text,
+        &stderr_text,
+        stdout_truncated || stderr_truncated,
         max_output_bytes,
     );
-    let (output_redacted_raw, output_redactions) = redact_secrets_in_text(&combined_raw);
-    let output_redacted = truncate_utf8_with_notice(
-        &output_redacted_raw,
-        max_output_bytes,
-        budget.was_truncated(),
-    );
-    let mut total_redactions = output_redactions as usize;
+    let mut total_redactions = stdout_hits.saturating_add(stderr_hits) as usize;
 
-    // Refine transient_failure for auth/config failures reported by the CLI.
-    if outcome == BotRunOutcome::Failed && looks_like_auth_or_config_error(&output_redacted) {
+    // Refine transient_failure for auth/config failures reported by the CLI. All of stderr counts,
+    // even what the combined text had no room for.
+    if outcome == BotRunOutcome::Failed
+        && (looks_like_auth_or_config_error(&stderr_text)
+            || looks_like_auth_or_config_error(&output_redacted))
+    {
         transient_failure = false;
     }
 
@@ -684,13 +686,11 @@ pub(super) async fn execute_bot_run_inner(
         })
         .await
         .unwrap_or_else(|_| WorktreeChanges::inspection_failed("worktree inspection task failed"));
-        let diff_text = scrub_proxy_token(&changes.diff_text, token);
 
         if changes.tampered {
             outcome = BotRunOutcome::Failed;
             transient_failure = false;
-            let raw_diff = truncate_utf8_bytes(&diff_text, MAX_DIFF_STORED_BYTES);
-            let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
+            let (redacted_diff, diff_hits) = redact_diff(&changes.diff_text, token);
             total_redactions = total_redactions.saturating_add(diff_hits as usize);
             diff_redacted = (!redacted_diff.is_empty()).then_some(redacted_diff);
             worktree_failure_summary = Some(
@@ -731,14 +731,13 @@ pub(super) async fn execute_bot_run_inner(
                 "{cli_note}Worktree inspection failed: {inspection_error}; {disposition}."
             ));
         } else if changes.has_changes() {
-            let raw_diff = truncate_utf8_bytes(&diff_text, MAX_DIFF_STORED_BYTES);
-            let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
+            let (redacted_diff, diff_hits) = redact_diff(&changes.diff_text, token);
             total_redactions = total_redactions.saturating_add(diff_hits as usize);
 
             let preview = if redacted_diff.is_empty() {
                 None
             } else {
-                Some(truncate_utf8_bytes(&redacted_diff, MAX_DIFF_PREVIEW_BYTES).to_owned())
+                Some(truncate_utf8_with_notice(&redacted_diff, MAX_DIFF_PREVIEW_BYTES, false))
             };
 
             if outcome == BotRunOutcome::Success {
@@ -1267,94 +1266,113 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-struct OutputBudget {
-    remaining: AtomicUsize,
-    truncated: AtomicBool,
+/// The first `cap` bytes of one CLI stream, readable even when its reader was aborted. Only the head is
+/// kept: a tail could start inside a secret, which the redactor would then miss.
+struct StreamCapture {
+    cap: usize,
+    /// Every byte the CLI wrote, kept or not.
+    seen: AtomicUsize,
+    buf: Mutex<Vec<u8>>,
 }
 
-impl OutputBudget {
-    fn new(max_bytes: usize) -> Self {
+impl StreamCapture {
+    fn new(cap: usize) -> Self {
         Self {
-            remaining: AtomicUsize::new(max_bytes),
-            truncated: AtomicBool::new(false),
+            cap,
+            seen: AtomicUsize::new(0),
+            buf: Mutex::new(Vec::new()),
         }
     }
 
-    #[inline]
-    #[optimize(speed)]
-    fn claim(&self, wanted: usize) -> usize {
-        let mut current = self.remaining.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                if wanted > 0 {
-                    self.truncated.store(true, Ordering::Release);
-                }
-                return 0;
-            }
-            let take = wanted.min(current);
-            let next = current - take;
-            match self.remaining.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if take < wanted {
-                        self.truncated.store(true, Ordering::Release);
-                    }
-                    return take;
-                }
-                Err(actual) => current = actual,
-            }
-        }
+    fn push(&self, chunk: &[u8]) {
+        self.seen.fetch_add(chunk.len(), Ordering::AcqRel);
+        let mut buf = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        let room = self.cap.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
     }
 
-    fn was_truncated(&self) -> bool {
-        self.truncated.load(Ordering::Acquire)
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn truncated(&self) -> bool {
+        self.seen.load(Ordering::Acquire) > self.cap
     }
 }
 
 #[inline]
-async fn read_bounded_stream<R: AsyncRead + Unpin>(
-    mut reader: R,
-    budget: Arc<OutputBudget>,
-    seen: Arc<AtomicUsize>,
-) -> Vec<u8> {
-    let mut collected = Vec::new();
+async fn read_bounded_stream<R: AsyncRead + Unpin>(mut reader: R, capture: Arc<StreamCapture>) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
-            Ok(n) => {
-                seen.fetch_add(n, Ordering::AcqRel);
-                let take = budget.claim(n);
-                if take > 0 {
-                    collected.extend_from_slice(&buf[..take]);
-                }
-            }
+            Ok(n) => capture.push(&buf[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    collected
 }
 
-fn combine_output(
-    stdout: &[u8],
-    stderr: &[u8],
-    truncated: bool,
-    max_output_bytes: usize,
-) -> String {
-    let out_str = String::from_utf8_lossy(stdout);
-    let err_str = String::from_utf8_lossy(stderr);
-    let combined = match (out_str.trim().is_empty(), err_str.trim().is_empty()) {
-        (false, true) => out_str.into_owned(),
-        (true, false) => err_str.into_owned(),
-        (true, true) => String::new(),
-        (false, false) => format!("{}\n--- stderr ---\n{}", out_str.trim_end(), err_str),
-    };
-    truncate_utf8_with_notice(&combined, max_output_bytes, truncated)
+/// Decodes and redacts one captured stream; also returns the number of redactions.
+fn redact_captured(bytes: &[u8], truncated: bool, token: Option<&str>) -> (String, u64) {
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut text: &str = &decoded;
+    if truncated {
+        // The cut can fall inside a character.
+        text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
+    }
+    let (mut redacted, mut hits) = redact_secrets_in_text(&scrub_proxy_token(text, token));
+    if truncated {
+        redact_cut_key(&mut redacted, &mut hits);
+    }
+    (redacted, hits)
+}
+
+/// Redacts all of a diff before cutting it to its stored size, so that cut never splits a secret.
+fn redact_diff(raw: &str, token: Option<&str>) -> (String, u64) {
+    let (mut redacted, mut hits) = redact_secrets_in_text(&scrub_proxy_token(raw, token));
+    // git output over this size may already have lost its end, even if redaction made it fit again.
+    let cut = raw.len() > MAX_DIFF_STORED_BYTES;
+    if cut {
+        redact_cut_key(&mut redacted, &mut hits);
+    }
+    (truncate_utf8_with_notice(&redacted, MAX_DIFF_STORED_BYTES, cut), hits)
+}
+
+/// The redactor only knows a private key by its END line, which a cut can take away. A header it left
+/// behind in cut text therefore starts an unfinished key: drop everything from there on.
+fn redact_cut_key(text: &mut String, hits: &mut u64) {
+    if let Some(header) = text.find("PRIVATE KEY-----")
+        && let Some(begin) = text[..header].rfind("-----BEGIN ")
+    {
+        text.truncate(begin);
+        text.push_str("[REDACTED_PRIVATE_KEY]");
+        *hits += 1;
+    }
+}
+
+/// Joins both redacted streams into at most `max_output_bytes`, with one notice if anything was cut.
+fn combine_output(stdout: &str, stderr: &str, truncated: bool, max_output_bytes: usize) -> String {
+    let (mut out, mut err) = (stdout.trim_end(), stderr);
+    if out.is_empty() || err.trim().is_empty() {
+        let only = if !out.is_empty() {
+            stdout
+        } else if !err.trim().is_empty() {
+            stderr
+        } else {
+            ""
+        };
+        return truncate_utf8_with_notice(only, max_output_bytes, truncated);
+    }
+    let cut = truncated || out.len() + STDERR_HEADER.len() + err.len() > max_output_bytes;
+    if cut {
+        // Stderr is sure of a quarter; beyond that it only gets what stdout leaves.
+        let room = max_output_bytes.saturating_sub(STDERR_HEADER.len() + TRUNCATION_NOTICE.len());
+        let reserved = err.len().min(max_output_bytes / 4);
+        out = truncate_utf8_bytes(out, room.saturating_sub(reserved));
+        err = truncate_utf8_bytes(err, room - out.len());
+    }
+    truncate_utf8_with_notice(&format!("{out}{STDERR_HEADER}{err}"), max_output_bytes, cut)
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -1381,7 +1399,7 @@ fn first_snippet(text: &str, max_chars: usize) -> String {
     let one_line = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "--- stderr ---")
+        .filter(|l| !l.is_empty() && *l != "--- stderr ---" && *l != TRUNCATION_NOTICE.trim())
         .take(3)
         .collect::<Vec<_>>()
         .join(" ");
@@ -2749,6 +2767,168 @@ done
         assert!(exec.record.output_redacted.contains("[...output truncated...]"));
     }
 
+    /// Runs a read-only bot whose CLI is `body`, with the smallest output cap (4096 bytes).
+    async fn run_capped(body: &str) -> RunExecution {
+        let dir = TempDir::new("capped");
+        let script = dir.write_script("cli.sh", &format!("#!/bin/sh\n{body}\n"));
+        let mut req = make_req(ProviderKind::Codex, dir.path_str(), "run");
+        req.bot.max_output_bytes = 4096;
+        let (_tx, rx) = watch::channel(false);
+        execute_bot_run_with_timeout(req, &bins_with(script), rx, Duration::from_secs(30)).await
+    }
+
+    fn assert_one_notice(text: &str, max_bytes: usize) {
+        assert!(text.len() <= max_bytes, "{} > {max_bytes}", text.len());
+        assert_eq!(text.matches(TRUNCATION_NOTICE).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn noisy_stderr_cannot_push_out_the_answer() {
+        let exec = run_capped(r"head -c 1048576 /dev/zero | tr '\0' e >&2; echo 'FINAL ANSWER'").await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::Success);
+        let output = exec.record.output_redacted;
+        assert!(output.starts_with("FINAL ANSWER\n--- stderr ---\neee"));
+        assert_one_notice(&output, 4096);
+        assert_eq!(output.len(), 4096, "stderr takes the room stdout leaves");
+    }
+
+    #[tokio::test]
+    async fn one_endless_line_stays_bounded_and_is_metered_in_full() {
+        let record = run_capped(r"head -c 1048576 /dev/zero | tr '\0' x").await.record;
+        assert_one_notice(&record.output_redacted, 4096);
+        assert_eq!(
+            record.est_cost_usd,
+            Some(estimate_run_cost_usd(ProviderKind::Codex, record.model.as_deref(), "run", 1_048_576))
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_output_that_redaction_shrinks_has_one_notice() {
+        let record = run_capped(
+            "i=0; while [ $i -lt 100 ]; do echo 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456'; i=$((i + 1)); done",
+        )
+        .await
+        .record;
+        assert_one_notice(&record.output_redacted, 3000);
+        assert!(record.output_redacted.ends_with(TRUNCATION_NOTICE));
+        assert!(record.redactions_applied >= 80, "{}", record.redactions_applied);
+    }
+
+    #[tokio::test]
+    async fn auth_error_in_the_cut_part_of_stderr_is_not_transient() {
+        let exec = run_capped(
+            r"head -c 3000 /dev/zero | tr '\0' x; head -c 3000 /dev/zero | tr '\0' e >&2; echo ' invalid api key' >&2; exit 1",
+        )
+        .await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::Failed);
+        assert!(!exec.record.output_redacted.contains("invalid api key"));
+        assert!(!exec.transient_failure);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_survives_a_helper_that_keeps_the_pipes_open() {
+        if !Path::new("/usr/bin/perl").exists() {
+            return;
+        }
+        // Its own process group keeps the helper alive when the CLI's group is killed.
+        let exec = run_capped(
+            r#"/usr/bin/perl -e 'setpgrp(0, 0); open(F, ">", "ready"); close(F); sleep 8' &
+i=0
+while [ ! -e ready ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+echo KEPT"#,
+        )
+        .await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::Success);
+        assert_eq!(exec.record.output_redacted, format!("KEPT{TRUNCATION_NOTICE}"));
+        assert!(!exec.record.summary.contains(TRUNCATION_NOTICE.trim()), "{}", exec.record.summary);
+    }
+
+    #[test]
+    fn a_private_key_without_its_end_is_redacted_in_cut_text() {
+        let key = format!("log\n-----BEGIN RSA PRIVATE KEY-----\n{}", "MIIabc123\n".repeat(4000));
+        let redacted = ("log\n[REDACTED_PRIVATE_KEY]".to_owned(), 1);
+        assert_eq!(redact_captured(key.as_bytes(), true, None), redacted);
+        let (diff, hits) = redact_diff(&key, None);
+        assert_eq!((diff, hits), (format!("{}{TRUNCATION_NOTICE}", redacted.0), 1));
+        // Whole text that only mentions the header is left alone.
+        let mention = "-----BEGIN PRIVATE KEY----- is a header";
+        assert_eq!(redact_captured(mention.as_bytes(), false, None), (mention.to_owned(), 0));
+    }
+
+    #[tokio::test]
+    async fn capture_keeps_partial_data_after_its_reader_is_aborted() {
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let capture = Arc::new(StreamCapture::new(16));
+        let reader = tokio::spawn(read_bounded_stream(rx, Arc::clone(&capture)));
+        tx.write_all(b"partial").await.unwrap();
+        for _ in 0..500 {
+            if capture.seen.load(Ordering::Acquire) == 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        assert!(!capture.truncated());
+        assert_eq!(capture.take(), b"partial");
+    }
+
+    #[test]
+    fn cuts_fall_between_characters_and_share_the_cap() {
+        let capture = StreamCapture::new(4);
+        capture.push("가나".as_bytes());
+        assert!(capture.truncated());
+        assert_eq!(capture.seen.load(Ordering::Acquire), 6);
+        assert_eq!(redact_captured(&capture.take(), true, None), ("가".to_owned(), 0));
+
+        for max in 40..=120 {
+            assert_one_notice(&combine_output(&"한".repeat(100), &"글".repeat(100), false, max), max);
+        }
+        assert_eq!(combine_output("a\n", "b", false, 100), "a\n--- stderr ---\nb");
+        assert_eq!(combine_output("", "only", false, 100), "only");
+        assert_eq!(combine_output("ok", &"e".repeat(500), false, 200).len(), 200);
+        let long_stdout = combine_output(&"o".repeat(500), "boom", false, 200);
+        assert!(long_stdout.contains("\n--- stderr ---\nboom"));
+        assert_one_notice(&long_stdout, 200);
+    }
+
+    #[tokio::test]
+    async fn a_large_diff_says_it_was_cut() {
+        let dir = TempDir::new("large-diff");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(run_git_sync(&repo, &["init", "--quiet"]).is_some());
+        fs::write(repo.join("README.md"), "initial\n").unwrap();
+        assert!(run_git_sync(&repo, &["add", "."]).is_some());
+        worktree::fixture_snapshot(&repo, "init");
+        let script = dir.write_script(
+            "edit.sh",
+            "#!/bin/sh\nhead -c 60000 /dev/zero | tr '\\0' d >> README.md\necho done\n",
+        );
+        let mut req = make_req(ProviderKind::Codex, repo.to_string_lossy().into_owned(), "edit");
+        req.bot.permission_mode = BotPermissionMode::WorktreeWrite;
+        let (_tx, rx) = watch::channel(false);
+        let exec = execute_bot_run(req, &bins_with(script), rx).await;
+        assert_eq!(exec.record.outcome, BotRunOutcome::NeedsYou);
+        let preview = exec.needs_you.unwrap().diff_preview.unwrap();
+        for (diff, max) in [
+            (exec.record.diff_redacted.unwrap(), MAX_DIFF_STORED_BYTES),
+            (preview, MAX_DIFF_PREVIEW_BYTES),
+        ] {
+            assert_one_notice(&diff, max);
+            assert!(diff.ends_with(TRUNCATION_NOTICE));
+        }
+        let _ = remove_worktree_force(exec.record.worktree_path.as_deref().unwrap());
+
+        // The notice stays when redaction makes a cut diff fit again.
+        let raw = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456\n".repeat(1000);
+        let (diff, hits) = redact_diff(&raw, None);
+        assert_eq!(hits, 1000);
+        assert!(diff.ends_with(TRUNCATION_NOTICE));
+    }
+
     #[tokio::test]
     async fn execute_redacts_secrets_in_output_and_summary() {
         let dir = TempDir::new("redact");
@@ -3272,8 +3452,9 @@ exit 0
             "background sleep 30 must be killed immediately rather than waiting 30s: {:?}",
             started.elapsed()
         );
-        // Note: if `pgid_guard.kill_now()` ran AFTER the 2s pipe drain timeout, `stdout_task`
-        // would time out while `sleep 30` held stdout open and return `Vec::new()` (empty stdout)!
+        // Note: if `pgid_guard.kill_now()` ran AFTER the pipe drain timeout, `sleep 30` would hold
+        // stdout open until then and the complete output would be marked truncated.
+        assert!(!exec.record.output_redacted.contains(TRUNCATION_NOTICE));
         assert!(
             exec.record
                 .output_redacted
