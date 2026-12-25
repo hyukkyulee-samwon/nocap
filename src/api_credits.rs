@@ -91,6 +91,39 @@ fn provider_meta(provider: ProviderKind) -> ProviderMeta {
 pub enum ProxyAuth {
     LocalClient,
     ClaudeSession { thread_id: String, selector: String },
+    BotRun { account_id: String },
+}
+
+// The bot host and the HTTP manager share a local proxy, but not a manager handle.
+// Scope each short-lived grant to that proxy and never pass the local client token to a CLI.
+struct BotRunGrant { proxy_token: String, account_id: String }
+static BOT_RUN_TOKENS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, BotRunGrant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct BotRunToken(String);
+
+impl BotRunToken {
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
+
+impl Drop for BotRunToken {
+    fn drop(&mut self) { revoke_bot_run_token(&self.0); }
+}
+
+pub(crate) fn mint_bot_run_token(proxy_token: &str, account_id: &str) -> Option<BotRunToken> {
+    if proxy_token.is_empty() || !proxy_token.bytes().all(|b| b.is_ascii_graphic())
+        || account_id.trim().is_empty() || account_id == "auto" {
+        return None;
+    }
+    let token = format!("nocap_bot_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), BotRunGrant {
+        proxy_token: proxy_token.to_owned(), account_id: account_id.to_owned(),
+    });
+    Some(BotRunToken(token))
+}
+
+pub(crate) fn revoke_bot_run_token(token: &str) {
+    BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +296,13 @@ impl ApiCreditsManager {
         if candidate.is_empty() { return None; }
         if constant_time_eq(candidate.as_bytes(), self.proxy_token.as_bytes()) {
             return Some(ProxyAuth::LocalClient);
+        }
+        if candidate.starts_with("nocap_bot_") {
+            let grants = BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+            return grants.iter().find(|(token, grant)| {
+                constant_time_eq(candidate.as_bytes(), token.as_bytes())
+                    && constant_time_eq(self.proxy_token.as_bytes(), grant.proxy_token.as_bytes())
+            }).map(|(_, grant)| ProxyAuth::BotRun { account_id: grant.account_id.clone() });
         }
         let map = self.session_tokens.read().unwrap_or_else(|e| e.into_inner());
         let mut matched = None;
@@ -1009,14 +1049,12 @@ impl ApiCreditsManager {
         let model = native.as_ref().map_or_else(|| candidate_body["model"].as_str().unwrap_or("").trim().to_owned(), |(m, _)| m.clone());
         let streaming = native_method.map_or_else(|| candidate_body["stream"].as_bool().unwrap_or(false), |m| m == "streamGenerateContent");
         let count_only = matches!(kind, ProxyKind::AnthropicCountTokens) || native_method == Some("countTokens");
-        let (source_tag, session_selector) = match &auth {
-            ProxyAuth::LocalClient => ("proxy", None),
-            ProxyAuth::ClaudeSession { selector, .. } => ("claude_harness", Some(selector.as_str())),
-        };
-        let explicit_account = match session_selector {
-            Some("auto") => None,
-            Some(sel) => Some(sel),
-            None => header_str(&headers, "x-nocap-account").filter(|s| !s.is_empty() && *s != "auto"),
+        let (source_tag, explicit_account) = match &auth {
+            ProxyAuth::LocalClient => ("proxy", header_str(&headers, "x-nocap-account").filter(|s| !s.is_empty() && *s != "auto")),
+            ProxyAuth::ClaudeSession { selector, .. } => ("claude_harness", (selector != "auto").then_some(selector.as_str())),
+            // Explicit selection filters the pool to this account, including on retries.
+            ProxyAuth::BotRun { account_id } if account_id != "auto" && !account_id.is_empty() => ("bot_run", Some(account_id.as_str())),
+            ProxyAuth::BotRun { .. } => return proxy_json_err(StatusCode::FORBIDDEN, "nocap_forbidden", "Missing pinned bot account"),
         };
         let (provider, upstream_url, translate) = proxy_route(kind, &native_method.map_or_else(|| model.clone(), |m| format!("{model}:{m}")));
         if matches!(auth, ProxyAuth::ClaudeSession { .. }) && provider != ProviderKind::Claude {
@@ -2697,6 +2735,8 @@ fn model_prices(provider: ProviderKind, model: &str, usage: ApiUsage) -> Prices 
             CLAUDE_PRICES.iter().find(|(names, _)| names.iter().any(|n| m.contains(n))).map_or((3.00, 15.0, 0.30, 3.75), |(_, prices)| *prices)
         }
         ProviderKind::Antigravity => if m.contains("embedding") { cached_tenth(0.15, 0.0) }
+            else if m.contains("neon") { (3.00, 15.0, 0.15, 3.00) }
+            else if m.contains("hydrogen") { (1.50, 7.50, 0.075, 1.875) }
             else if m.contains("flash") { cached_tenth(0.30, 2.50) } else { cached_tenth(1.25, 10.0) },
     }
 }
@@ -3615,6 +3655,49 @@ mod tests {
             assert_eq!((openai_effort("gpt-6.2-astra", effort), openai_effort("o4-mini", effort)), (astra, o4), "{effort}");
             assert_eq!((gemini_thinking_budget("gemini-3.1-pro-preview", effort), gemini_thinking_budget("gemini-2.5-flash", effort)), (pro, flash), "{effort}");
         }
+    }
+
+    #[test]
+    fn antigravity_neon_and_hydrogen_prices_include_cache_rates() {
+        let prices = |model| model_prices(ProviderKind::Antigravity, model, ApiUsage::default());
+        assert_eq!(prices("gemini-4-Neon-high"), (3.0, 15.0, 0.15, 3.0));
+        assert_eq!(prices("gemini-4-hydrogen"), (1.5, 7.5, 0.075, 1.875));
+    }
+
+    #[tokio::test]
+    async fn bot_token_overrides_account_header_never_fails_over_and_expires_on_drop() {
+        let mut data = PersistedStore::default();
+        let mut keys = HashMap::new();
+        for id in ["backup", "chosen"] {
+            data.accounts.push(test_account(id, ProviderKind::Codex, "Pro 200", None, Some("openai_api_credits")));
+            data.api_credit_vaults.insert(id.into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+            keys.insert(id.into(), format!("synthetic-{id}"));
+        }
+        let store = Arc::new(Store::test_fixture(data));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let mgr = ApiCreditsManager::native_test_fixture(keys, move |req| {
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer synthetic-chosen");
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            axum::http::Response::builder().status(503).body("unavailable".to_owned()).unwrap().into()
+        });
+        assert!(mint_bot_run_token(mgr.proxy_token(), "auto").is_none());
+        let token = mint_bot_run_token(mgr.proxy_token(), "chosen").unwrap();
+        let raw = token.as_str().to_owned();
+        let other = ApiCreditsManager::with_proxy_token("other-proxy".to_owned());
+        assert!(other.authenticate_proxy_token(&raw).is_none());
+        let auth = mgr.authenticate_proxy_token(&raw).unwrap();
+        assert!(matches!(&auth, ProxyAuth::BotRun { account_id } if account_id == "chosen"));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-nocap-account", HeaderValue::from_static("backup"));
+        let resp = mgr.proxy_request(store.clone(), ProxyKind::OpenAiResponses, auth, headers,
+            Bytes::from(r#"{"model":"gpt-test","input":"hi"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(token);
+        assert!(mgr.authenticate_proxy_token(&raw).is_none());
+        assert!(matches!(mgr.authenticate_proxy_token(mgr.proxy_token()), Some(ProxyAuth::LocalClient)));
+        let _ = std::fs::remove_file(store.store_path());
     }
 
     #[test]

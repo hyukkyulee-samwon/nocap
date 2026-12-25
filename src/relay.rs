@@ -3,7 +3,7 @@
 use crate::{
     chat_api::{map_provider, provider_kind},
     harness::{self, CreateThreadReq, HarnessManager, mobile_alerts::public_text},
-    models::DashboardResponse,
+    models::{DashboardResponse, ProviderKind},
     sessions::{self, SessionMessage},
     vault::redact_secrets_in_text,
 };
@@ -574,6 +574,19 @@ async fn load_source(harness: &HarnessManager, req: &RemoteRelayPreviewReq) -> R
     Ok(source)
 }
 
+fn active_dashboard(dash: &DashboardResponse, provider: ProviderKind) -> Option<DashboardResponse> {
+    let active = |a: &crate::models::PublicAccount| a.provider == provider && a.is_active_local;
+    if !dash.accounts.iter().any(active) {
+        return None;
+    }
+    let mut scoped = dash.clone();
+    scoped.accounts.retain(active);
+    scoped.recommendations.retain(|r| {
+        r.provider == provider && scoped.accounts.iter().any(|a| a.id == r.account_id)
+    });
+    Some(scoped)
+}
+
 fn targets(
     dash: &DashboardResponse,
     source: Provider,
@@ -585,6 +598,8 @@ fn targets(
         Provider::Antigravity => [Provider::Codex, Provider::Claude],
     };
     let rank = |p: Provider| {
+        let scoped = active_dashboard(dash, provider_kind(p));
+        let dash = scoped.as_ref().unwrap_or(dash);
         let query = crate::routing::RoutingQuery { provider: Some(provider_kind(p)), ..Default::default() };
         let plan = crate::routing::plan_execution(dash, &query);
         if plan.ready_to_launch {
@@ -862,14 +877,9 @@ pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: 
         provider: Some(target_kind),
         ..Default::default()
     };
-    let is_active = |a: &crate::models::PublicAccount| {
-        a.provider == target_kind && a.is_active_local
-    };
-    if dash.accounts.iter().any(is_active) {
+    if let Some(active) = active_dashboard(dash, target_kind) {
         // The spawned CLI uses the active local login, even one disabled in nocap, so a healthy
         // inactive backup is no help.
-        let mut active = dash.clone();
-        active.accounts.retain(is_active);
         let plan = crate::routing::plan_execution(&active, &query);
         if plan.ready_to_launch || plan.alternative.is_some() {
             return Ok(());
@@ -1297,6 +1307,27 @@ while read -r _; do :; done
         assert_eq!(targets(&dash, Codex, Some(Claude)).0, Claude);
         dash.recommendations[1].eligible_remaining_pct = Some(0.0);
         assert_eq!(targets(&dash, Codex, None).0, Claude);
+    }
+
+    #[test]
+    fn target_scoring_ignores_inactive_backup_even_in_rank_fallback() {
+        use Provider::{Antigravity, Claude, Codex};
+        let accounts = [("backup", "claude"), ("local", "claude"), ("other", "antigravity")]
+            .map(|(id, provider)| serde_json::from_value(json!({
+                "id": id, "provider": provider, "source": "manual", "enabled": true, "label": id
+            })).unwrap());
+        let store = PersistedStore { accounts: accounts.into(), ..Default::default() };
+        let mut dash = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
+        for r in &mut dash.recommendations {
+            r.rank = if r.account_id == "backup" { 1 } else { 2 };
+            r.eligible_remaining_pct = Some(if r.account_id == "local" { 0.0 } else { 90.0 });
+        }
+        assert_eq!(targets(&dash, Codex, None).0, Claude);
+        let local = dash.accounts.iter_mut().find(|a| a.id == "local").unwrap();
+        local.is_active_local = true;
+        local.enabled = false;
+        assert_eq!(targets(&dash, Codex, None).0, Antigravity);
+        assert_eq!(targets(&dash, Codex, Some(Claude)).0, Claude);
     }
 
     #[test]
