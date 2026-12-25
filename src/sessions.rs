@@ -76,8 +76,16 @@ fn with_tracker<R>(f: impl FnOnce(&mut RunTracker) -> R) -> R {
 struct TrackerSnapshot { running: HashSet<String>, errors: HashMap<String, String> }
 
 impl TrackerSnapshot {
+    /// Every running session, for lists and search, which show no run errors.
     fn capture() -> Self {
-        with_tracker(|t| Self { running: t.running.keys().cloned().collect(), errors: t.last_error.clone() })
+        with_tracker(|t| Self { running: t.running.keys().cloned().collect(), errors: HashMap::new() })
+    }
+
+    /// One session's run state, with its last error.
+    fn capture_one(provider: ProviderKind, id: &str) -> Self {
+        let key = tracker_key(provider, id);
+        let (running, error) = with_tracker(|t| (t.running.contains_key(&key), t.last_error.get(&key).cloned()));
+        Self { running: running.then(|| key.clone()).into_iter().collect(), errors: error.map(|e| (key, e)).into_iter().collect() }
     }
 
     fn for_session(&self, provider: ProviderKind, id: &str) -> (bool, Option<String>) {
@@ -917,6 +925,8 @@ impl TurnFacts {
         let (pending, unclosed) = match &self.pending {
             PendingWork::Codex if age > LIVE_ACTIVITY_SECS => return inactive,
             PendingWork::Codex => (false, false),
+            // A task that is still pending settles the answer without scanning the subagent directory.
+            PendingWork::Claude(work) if age <= PENDING_TASK_MAX_SECS && work.pending.values().any(|&t| (now - t).num_seconds() <= PENDING_TASK_MAX_SECS) => (true, true),
             PendingWork::Claude(work) => {
                 let recent = claude_has_recent_subagent_file(path, now, &work.closed);
                 if age > PENDING_TASK_MAX_SECS && !recent { return inactive; }
@@ -1393,9 +1403,36 @@ fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -
     rev
 }
 
-fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
+const ENTRY_SWEEP_EVERY: Duration = Duration::from_secs(300);
+
+fn session_entries() -> &'static Mutex<SessionEntryMap> {
     static CACHE: OnceLock<Mutex<SessionEntryMap>> = OnceLock::new();
-    let mut entries = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    CACHE.get_or_init(Mutex::default)
+}
+
+/// Frees parses of deleted transcripts not used since `cutoff`. Files are checked without holding the lock.
+fn drop_missing_entries(cache: &Mutex<SessionEntryMap>, cutoff: Instant) {
+    let idle: Vec<PathBuf> = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, (used, _))| *used <= cutoff).map(|(p, _)| p.clone()).collect();
+    let missing: Vec<PathBuf> = idle.into_iter().filter(|p| matches!(p.try_exists(), Ok(false))).collect();
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let freed: Vec<_> = missing.iter().filter_map(|p| if g.get(p).is_some_and(|(used, _)| *used <= cutoff) { g.remove(p) } else { None }).collect();
+    drop(g);
+    drop(freed); // Large parses are freed after the lock is released.
+}
+
+fn sweep_session_entries() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    {
+        let Ok(mut last) = LAST.try_lock() else { return };
+        if last.is_some_and(|t| now.saturating_duration_since(t) < ENTRY_SWEEP_EVERY) { return; }
+        *last = Some(now);
+    }
+    if let Some(cutoff) = now.checked_sub(ENTRY_SWEEP_EVERY) { drop_missing_entries(session_entries(), cutoff); }
+}
+
+fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
+    let mut entries = session_entries().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
         *used = now; return Arc::clone(entry);
@@ -1448,7 +1485,7 @@ fn cached_file<T: Clone>(cache: &'static FileCache<T>, path: &Path, ver: FileVer
     let lock = cache.get_or_init(Mutex::default);
     if let Ok(g) = lock.lock() && let Some((v, val)) = g.get(path) && *v == ver { return val.clone(); }
     let val = load();
-    if let Ok(mut g) = lock.lock() { if g.len() >= cap { g.clear(); } g.insert(path.to_owned(), (ver, val.clone())); }
+    if let Ok(mut g) = lock.lock() { if g.len() >= cap && !g.contains_key(path) { g.clear(); } g.insert(path.to_owned(), (ver, val.clone())); }
     val
 }
 
@@ -1830,8 +1867,11 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_t
             })
         },
         |line| {
-            if let Some(r) = rich.as_mut() { r.observe_claude_line(line); }
-            let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line) else { return };
+            let parsed = serde_json::from_str::<TranscriptRow<'_>>(line);
+            // The rich parser ignores every other row type, so do not parse those lines twice.
+            let may_render = match &parsed { Ok(row) => matches!(OptStr::get(&row.kind), Some("user" | "assistant" | "system")), Err(_) => true };
+            if may_render && let Some(r) = rich.as_mut() { r.observe_claude_line(line); }
+            let Ok(row) = parsed else { return };
             let kind = OptStr::get(&row.kind).unwrap_or("");
             let ep = OptStr::get(&row.entrypoint).or_else(|| row.attachment.as_ref().and_then(|a| OptStr::get(&a.entrypoint)));
             sdk_ep |= ep == Some("sdk-cli");
@@ -2318,7 +2358,7 @@ impl TranscriptFile {
                 latest_plan: Arc::from(p.latest_plan),
             }))
         }).ok()?.as_ref()?;
-        let (summary, active_run, last_run_error) = self.present(&cached.facts, &cached.turn, indexes, &TrackerSnapshot::capture(), Utc::now());
+        let (summary, active_run, last_run_error) = self.present(&cached.facts, &cached.turn, indexes, &TrackerSnapshot::capture_one(provider, &cached.facts.base.id), Utc::now());
         let is_live = summary.status == "active";
         let mut items = cached.items.to_vec();
         let mut latest_plan = cached.latest_plan.to_vec();
@@ -2377,6 +2417,7 @@ impl TranscriptFile {
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> { list_unified_sessions_with_options(limit, true) }
 
 pub fn list_unified_sessions_with_options(limit: usize, include_background: bool) -> Vec<SessionSummary> {
+    sweep_session_entries();
     dirs::home_dir().map_or_else(Vec::new, |h| list_sessions_in(&h, limit, include_background, &SessionIndexes::load(), Utc::now()))
 }
 
@@ -3580,6 +3621,38 @@ mod tests {
     }
 
     #[test]
+    fn sweep_frees_only_idle_entries_of_deleted_transcripts() {
+        let (f, now) = (Fixture::new(), Instant::now());
+        let (kept, gone) = (f.write("kept.jsonl", &[], 0), f.write("gone.jsonl", &[], 0));
+        let later = now + Duration::from_secs(1);
+        let cache = Mutex::new(SessionEntryMap::from([&kept, &gone].map(|p| (p.clone(), (later, cache_entry(&f.file(p.clone())))))));
+        fs::remove_file(&gone).unwrap();
+        for (cutoff, left) in [(now, 2), (later, 1)] { drop_missing_entries(&cache, cutoff); assert_eq!(cache.lock().unwrap().len(), left); }
+        assert!(cache.lock().unwrap().contains_key(&kept));
+    }
+
+    #[test]
+    fn refreshing_a_file_at_the_cap_keeps_the_other_entries() {
+        static CACHE: FileCache<u8> = OnceLock::new();
+        let f = Fixture::new();
+        let ver = |len: u64| FileVersion { modified: f.now.into(), len, identity: (0, 0) };
+        let get = |name: &str, len: u64, v: u8| cached_file(&CACHE, Path::new(name), ver(len), 2, || Some(v));
+        assert_eq!((get("a", 1, 1), get("b", 1, 2), get("a", 2, 3), get("b", 1, 9)), (Some(1), Some(2), Some(3), Some(2)));
+    }
+
+    #[test]
+    fn only_the_single_session_snapshot_carries_its_error() {
+        let (p, id) = (ProviderKind::Claude, uuid::Uuid::new_v4().to_string());
+        let key = tracker_key(p, &id);
+        with_tracker(|t| { let run = t.begin(&key); t.settle(&key, run, Some("boom".into())); });
+        assert_eq!(TrackerSnapshot::capture_one(p, &id).for_session(p, &id), (false, Some("boom".into())));
+        assert_eq!(TrackerSnapshot::capture().for_session(p, &id), (false, None));
+        let run = with_tracker(|t| t.begin(&key));
+        for s in [TrackerSnapshot::capture(), TrackerSnapshot::capture_one(p, &id)] { assert_eq!(s.for_session(p, &id), (true, None)); }
+        with_tracker(|t| t.settle(&key, run, None));
+    }
+
+    #[test]
     fn same_mtime_append_immediately_refreshes_summary_and_turn() {
         use std::io::Write;
         let f = Fixture::new();
@@ -3955,6 +4028,19 @@ mod tests {
         let st2 = f.turn_state(ProviderKind::Claude, &f.write("proj/sess.jsonl", &rows, 38)); assert!(st2.is_live && !st2.turn_completed);
         rows.extend([json!({"type":"queue-operation","operation":"enqueue","timestamp":f.time(20),"content":"<task-notification>\n<task-id>b2yqponh0</task-id>\n<status>completed</status>\n</task-notification>"}), json!({"type":"assistant","timestamp":f.time(10),"message":{"stop_reason":"end_turn","content":[{"type":"text","text":"All done!"}]}}), json!({"type":"system","subtype":"stop_hook_summary","timestamp":f.time(10)})]);
         let st3 = f.turn_state(ProviderKind::Claude, &f.write("proj/sess.jsonl", &rows, 10)); assert!(!st3.is_live && st3.turn_completed);
+    }
+
+    #[test]
+    fn claude_pending_task_keeps_parent_live_until_either_is_too_old() {
+        let f = Fixture::new();
+        let old = PENDING_TASK_MAX_SECS + 1;
+        for (launched, written, expected) in [(old - 1, old - 1, (true, false)), (old, old - 1, (false, true)), (old - 1, old, (false, false))] {
+            let st = f.turn_state(ProviderKind::Claude, &f.write("proj/bg.jsonl", &[
+                json!({"type":"user","timestamp":f.time(launched),"toolUseResult":{"backgroundTaskId":"job"}}),
+                json!({"type":"assistant","message":{"stop_reason":"end_turn","content":"Waiting."}}),
+            ], written));
+            assert_eq!((st.is_live, st.turn_completed), expected, "{launched} {written}");
+        }
     }
 
     #[test]
@@ -4694,6 +4780,22 @@ mod tests {
         let ndet = f.file(notify).detail(ProviderKind::Antigravity, "notify", &SessionIndexes::default()).unwrap();
         assert_eq!(ndet.messages.last().map(|m| m.text.as_str()), Some("확인해 보세요!"));
         assert!(ndet.items.iter().any(|i| i.kind == chat_protocol::ChatItemKind::Message && i.text == "확인해 보세요!"));
+    }
+
+    #[test]
+    fn claude_detail_renders_boundaries_and_untyped_rows_among_bookkeeping() {
+        let f = Fixture::new();
+        let file = f.file(f.write(".claude/projects/demo/mixed.jsonl", &[
+            json!({"type":"attachment","entrypoint":"cli"}),
+            json!({"type":"user","message":{"content":"Fix it"}}),
+            json!({"type":"progress","isSidechain":false}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+            json!({"type":"user","attachment":"not an object","message":{"content":"Odd row"}}), // `TranscriptRow` rejects this row.
+            json!({"type":"assistant","message":{"content":"Done","stop_reason":"end_turn"}}),
+        ], 0));
+        let det = file.detail(ProviderKind::Claude, "mixed", &SessionIndexes::default()).unwrap();
+        let shown: Vec<_> = det.items.iter().map(|i| i.title.as_deref().unwrap_or(i.text.as_str())).collect();
+        assert_eq!(shown, ["Fix it", "compact_boundary", "Odd row", "Done"]);
     }
 
     #[test]
