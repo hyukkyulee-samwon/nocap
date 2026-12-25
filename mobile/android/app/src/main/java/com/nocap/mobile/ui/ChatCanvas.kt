@@ -10,6 +10,8 @@ import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import android.util.Base64
+import android.util.LruCache
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
@@ -21,6 +23,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -37,7 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
@@ -46,6 +49,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -62,22 +66,28 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -88,20 +98,36 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 private val PrettyJson = Json { prettyPrint = true }
 
 // Titles every harness gives a reasoning item. Only a real summary is worth showing beside the label.
 private val genericReasoningTitles = setOf("Thinking", "Reasoning", "Thought")
+
+/** Picks between the app's two languages, for the few labels written beside their code instead of in strings.xml. */
+@Composable
+internal fun speaksKorean(): Boolean = LocalConfiguration.current.locales[0]?.language == "ko"
 
 /** An operation occupies one punch. No animation, even while the queue is waiting. */
 @Composable
@@ -171,6 +197,8 @@ internal fun ChatCanvas(
     val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking, showWorkingFooter) {
         if (isWorking && showWorkingFooter) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else null
     }
+    val changesMemory = remember { TurnChangesMemory() }
+    val changedFilesByEndRow = remember(rows, isWorking, activeTurnId) { changesMemory.settle(rows, isWorking, activeTurnId) }
     if (rows.isEmpty() && fallbackPlan.isEmpty() && !isWorking) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
@@ -185,7 +213,7 @@ internal fun ChatCanvas(
     val list = rememberLazyListState()
     var expandedGroups by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 } +
-        if (fallbackPlan.isNotEmpty()) 1 else 0
+        changedFilesByEndRow.size + if (fallbackPlan.isNotEmpty()) 1 else 0
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
     var following by rememberSaveable { mutableStateOf(true) }
@@ -211,7 +239,7 @@ internal fun ChatCanvas(
     }
     // A key of the follow below, so a viewport shrunk by the keyboard (or a collapsing banner) scrolls back to the newest lines.
     val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
-    LaunchedEffect(rows.size, rows.lastOrNull(), liveSummary, isWorking, following, viewport) {
+    LaunchedEffect(rows.size, rows.lastOrNull(), changedFilesByEndRow.size, liveSummary, isWorking, following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
@@ -241,6 +269,12 @@ internal fun ChatCanvas(
                     if (expanded) items(steps, key = { "step:${it.id}" }, contentType = { "step:${it.kind}" }) { step ->
                         Column(Modifier.fillMaxWidth().padding(start = 12.dp)) {
                             ChatItemBody(step, skin, stepWorking, streamingReply, loadAttachment)
+                        }
+                    }
+                    // Exactly one list item for each entry, because that is how the footer's index counts them.
+                    changedFilesByEndRow[index]?.let { files ->
+                        item(key = "changes:$id", contentType = "changes") {
+                            TurnChangedFilesCard(files, skin) { following = false }
                         }
                     }
                 }
@@ -293,6 +327,182 @@ private class RowMemory {
         rows = settled.associateBy { it.first().id }
         return settled
     }
+}
+
+/** Remembers what each finished turn changed, so a reply streaming below does not read every diff above it again. */
+private class TurnChangesMemory {
+    private var turns: Map<String, Pair<List<ChatItem>, List<TurnChangedFile>>> = emptyMap()
+
+    fun settle(rows: List<List<ChatItem>>, isWorking: Boolean, activeTurnId: String?): Map<Int, List<TurnChangedFile>> {
+        val next = HashMap<String, Pair<List<ChatItem>, List<TurnChangedFile>>>()
+        val settled = TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking, activeTurnId) { items ->
+            val id = items.first().id
+            val turn = turns[id]?.takeIf { it.first == items } ?: (items to TurnChangedFilesRules.extractFromItems(items))
+            next[id] = turn
+            turn.second
+        }
+        turns = next
+        return settled
+    }
+}
+
+/** A file one turn changed, with all of that turn's edits to it added up. */
+internal data class TurnChangedFile(
+    val path: String, val shortPath: String, val additions: Int, val deletions: Int, val diff: String,
+)
+
+/** Works out which files each finished turn changed, for the card that closes it. */
+internal object TurnChangedFilesRules {
+    private val notApplied = setOf("failed", "error", "declined", "denied", "rejected")
+    // Titles a harness gives a change without naming its file.
+    private val genericTitles = setOf("file", "files", "file change", "file changes", "change", "changes", "diff", "edit", "update",
+        "write", "patch", "apply_patch", "변경", "수정", "편집")
+    private val leadingVerb = Regex("""^(?:edit|updat|writ|wrote|creat|add|delet|remov|modif|patch|renam)\p{L}*:?\s+""",
+        RegexOption.IGNORE_CASE)
+    private val extension = Regex("""\.\p{Alnum}{1,10}$""")
+    private val diffOpenings = listOf("diff --git ", "--- ", "+++ ", "@@ ")
+
+    private class Edit(val path: String, val diff: String) {
+        private val summary = DiffRules.summarize(diff)
+        val added = summary.added
+        val removed = summary.removed
+        /** The changed lines that tell one edit from another. Blank lines and lone braces turn up in any of them. */
+        val telling by lazy {
+            diff.split('\n').filterIndexed { index, line ->
+                val kind = summary.kinds.getOrNull(index)
+                (kind == DiffLine.Added || kind == DiffLine.Removed) && line.any(Char::isLetterOrDigit)
+            }
+        }
+    }
+
+    private class Turn(var id: String?) {
+        val items = ArrayList<ChatItem>()
+        var end = 0
+    }
+
+    /** The files changed by [items], one turn's worth, in the order the turn first touched them. */
+    fun extractFromItems(items: List<ChatItem>): List<TurnChangedFile> {
+        val changes = items.filter { it.status?.lowercase() !in notApplied }.flatMap { item -> edits(item).map { item.kind to it } }
+        val wholes = changes.filter { it.first == "diff" }.map { it.second }
+        val steps = changes.filter { it.first != "diff" }.map { it.second }
+        // A harness can send the whole turn as one more diff. On top of the edits it sums up, it would count their lines twice.
+        val summedUp = wholes.isNotEmpty() && steps.isNotEmpty() && run {
+            val counted = steps.flatMapTo(HashSet()) { it.telling }
+            val lines = wholes.flatMap { it.telling }
+            lines.isNotEmpty() && lines.count { it in counted } * 2 >= lines.size
+        }
+        val replaced = steps.filterTo(HashSet()) { step ->
+            (summedUp || step.diff.isBlank()) && wholes.any { sameFile(it.path, step.path) }
+        }
+        return changes.map { it.second }.filter { it !in replaced }.groupBy { it.path }.map { (path, edits) ->
+            TurnChangedFile(path, ToolCallRules.shortPath(path), edits.sumOf { it.added }, edits.sumOf { it.removed },
+                edits.map { it.diff }.filter(String::isNotBlank).joinToString("\n"))
+        }
+    }
+
+    /**
+     * What each finished turn changed, by the index of the turn's last row. A turn that changed nothing has no entry,
+     * and neither has the one still running.
+     */
+    fun byCompletedTurnEndRow(
+        rows: List<List<ChatItem>>, isWorking: Boolean, activeTurnId: String?,
+        extract: (List<ChatItem>) -> List<TurnChangedFile> = ::extractFromItems,
+    ): Map<Int, List<TurnChangedFile>> {
+        val turns = ArrayList<Turn>()
+        // What the reader has sent since the last row of a reply.
+        var sent: ChatItem? = null
+        rows.forEachIndexed { index, row ->
+            val first = row.firstOrNull() ?: return@forEachIndexed
+            if (first.isFromUser) {
+                sent = first
+                return@forEachIndexed
+            }
+            val id = row.firstNotNullOfOrNull { it.turnId }
+            val above = turns.lastOrNull()?.takeIf { if (id != null && it.id != null) id == it.id else sent == null }
+            val turn = above ?: Turn(id).also(turns::add)
+            if (turn.id == null) turn.id = id
+            turn.items += row
+            turn.end = index
+            sent = null
+        }
+        val unanswered = sent
+        fun isRunning(turn: Turn): Boolean = isWorking && when {
+            activeTurnId != null && turns.any { it.id == activeTurnId } -> turn.id == activeTurnId
+            turn !== turns.last() || (activeTurnId != null && turn.id != null) -> false
+            // A message without a reply has already opened the next turn, unless it was sent into this one.
+            else -> unanswered == null || (unanswered.turnId != null && unanswered.turnId == turn.id)
+        }
+        return turns.filterNot(::isRunning)
+            .mapNotNull { turn -> extract(turn.items).takeIf { it.isNotEmpty() }?.let { turn.end to it } }.toMap()
+    }
+
+    /** The files one item changed. They are named in its diff, else in its metadata, else only in its title. */
+    private fun edits(item: ChatItem): List<Edit> {
+        if (item.kind != "file_change" && item.kind != "diff" && item.kind != "tool_call") return emptyList()
+        val patch = (ChangeRules.diff(item) ?: ToolCallRules.itemDiff(item))?.takeIf(String::isNotBlank)
+        if (patch == null && !ChangeRules.isChange(item)) return emptyList()
+        val named = patch != null && DiffRules.summarize(patch).files.isNotEmpty()
+        if (!named) {
+            val listed = listedEdits(item.metadata)
+            // The diff of a single file may sit on the item instead of beside the file's path.
+            listed.singleOrNull()?.let { if (it.diff.isBlank() && patch != null) return listOf(Edit(it.path, patch)) }
+            if (listed.isNotEmpty()) return listed
+        }
+        val fallback = if (named) null else pathOf(item)
+        if (patch == null) return listOfNotNull(fallback?.let { Edit(it, "") })
+        return DiffRules.files(patch, fallback).mapNotNull { (path, part) ->
+            (normalize(path) ?: normalize(DiffRules.summarize(part).files.firstOrNull()) ?: fallback)?.let { Edit(it, part) }
+        }
+    }
+
+    /** The `changes` in a file change's metadata: a path and a diff for each file. */
+    private fun listedEdits(metadata: JsonElement?): List<Edit> =
+        ((metadata as? JsonObject)?.get("changes") as? JsonArray).orEmpty().mapNotNull { entry ->
+            val change = entry as? JsonObject ?: return@mapNotNull null
+            normalize(change.stringAt("path"))?.let { Edit(it, markedDiff(change)) }
+        }
+
+    /** Codex sends a file it added or deleted as bare text. With a mark on every line it counts and reads like any other diff. */
+    private fun markedDiff(change: JsonObject): String {
+        val diff = change.stringAt("diff").orEmpty()
+        val kind = (change["kind"] as? JsonObject)?.stringAt("type") ?: change.stringAt("kind") ?: change.stringAt("type")
+        val mark = when (kind?.lowercase()) {
+            "add", "create" -> '+'
+            "delete", "remove" -> '-'
+            else -> return diff
+        }
+        val lines = diff.removeSuffix("\n").split('\n')
+        val opening = lines.firstOrNull { it.isNotBlank() } ?: return diff
+        if (diffOpenings.any(opening::startsWith) || lines.all { it.startsWith(mark) }) return diff
+        return lines.joinToString("\n") { "$mark$it" }
+    }
+
+    private fun pathOf(item: ChatItem): String? = normalize((item.metadata as? JsonObject)?.stringAt("path"))
+        ?: normalize(ToolCallRules.details(item).path)
+        ?: normalize(item.title?.takeIf { item.kind == "file_change" }?.let(::titlePath))
+
+    private fun titlePath(title: String): String? = title.trim().replace(leadingVerb, "").takeIf { name ->
+        name.lowercase() !in genericTitles &&
+            ('/' in name || extension.containsMatchIn(name) || name.none(Char::isWhitespace))
+    }
+
+    private fun JsonObject.stringAt(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+
+    /** One spelling for each file, so edits that write its path differently still add up. */
+    private fun normalize(path: String?): String? {
+        val plain = path?.substringBefore('\t')?.trim()?.trim('"', '`') ?: return null
+        val parts = ArrayList<String>()
+        for (part in plain.split('/')) when {
+            part.isEmpty() || part == "." -> Unit
+            part == ".." && parts.isNotEmpty() && parts.last() != ".." -> parts.removeAt(parts.lastIndex)
+            else -> parts += part
+        }
+        val joined = parts.joinToString("/")
+        return (if (plain.startsWith('/')) "/$joined" else joined).takeIf { joined.isNotEmpty() && it != "/dev/null" }
+    }
+
+    /** A whole-turn diff names files from the repository root, a single edit often by their full path. */
+    private fun sameFile(one: String, other: String) = one == other || one.endsWith("/$other") || other.endsWith("/$one")
 }
 
 /** The turn whose reply is still being written, if [active]. */
@@ -473,17 +683,17 @@ private fun ChatItemBody(
                 AttachmentGallery(attachments, skin, loadAttachment)
             }
             if (item.text.isNotBlank() || attachments.isEmpty()) {
-                MarkdownText(item.text, style = skin.prose, skin = skin)
+                ChatMarkdown(item.text, skin.prose, loadAttachment, skin = skin)
             }
             if (!streamingReply.covers(item) && VoiceText.isCompletedReply(item)) ReplyActions(item, skin)
         }
-        "reasoning" -> ReasoningStep(item, skin, isWorking)
-        "tool_call", "subagent" -> ToolStep(item, skin, isWorking)
+        "reasoning" -> ReasoningStep(item, skin, isWorking, loadAttachment)
+        "tool_call", "subagent" -> ToolStep(item, skin, isWorking, loadAttachment)
         "command" -> CommandStep(item, skin, isWorking)
         "diff", "file_change" -> ChangeStep(item, skin, isWorking)
         "plan" -> ChatCard(skin) {
             PlanContent(item.title ?: stringResource(R.string.plan), item.planSteps, skin, isWorking)
-            if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+            if (item.text.isNotEmpty()) ChatMarkdown(item.text, MaterialTheme.typography.bodyMedium, loadAttachment)
         }
         else -> ChatCard(skin) {
             val error = item.kind == "error"
@@ -492,7 +702,7 @@ private fun ChatItemBody(
                 "artifact" -> stringResource(R.string.artifact)
                 else -> SettingsRules.prettify(item.kind)
             }, color = if (error) MaterialTheme.colorScheme.error else skin.accentInk, style = MaterialTheme.typography.titleSmall)
-            if (item.text.isNotEmpty()) MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+            if (item.text.isNotEmpty()) ChatMarkdown(item.text, MaterialTheme.typography.bodyMedium, loadAttachment)
             item.metadata?.let { RawDetails(it) }
         }
     }
@@ -558,19 +768,27 @@ internal data class PhotoTurn(val degrees: Float, val mirrored: Boolean) {
 }
 
 /** Reads a photo at no more than [maxDimPx] a side, the right way up. BitmapFactory itself ignores the EXIF orientation. */
-internal fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? = runCatching {
+internal fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? =
+    decodeSampled(maxDimPx, { BitmapFactory.decodeFile(path, it) }, { ExifInterface(path) })
+
+private fun decodeSampledBitmap(bytes: ByteArray, maxDimPx: Int): Bitmap? =
+    decodeSampled(maxDimPx, { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }, { ExifInterface(ByteArrayInputStream(bytes)) })
+
+private fun decodeSampled(
+    maxDimPx: Int, decode: (BitmapFactory.Options) -> Bitmap?, exif: () -> ExifInterface,
+): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
+    decode(bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     val largest = maxOf(bounds.outWidth, bounds.outHeight)
     while (largest / sample > maxDimPx) {
         sample *= 2
     }
-    val decoded = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    val decoded = decode(BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
     // Not every format has EXIF data to read.
     val orientation = runCatching {
-        ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        exif().getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
     }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
     val turn = PhotoTurn.of(orientation) ?: return decoded
     val matrix = Matrix().apply {
@@ -1106,7 +1324,7 @@ private fun FileAttachmentCard(
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = skin.accentInk)
             } else {
                 Icon(
-                    if (att.kind == "pdf") Icons.Default.PictureAsPdf else Icons.Default.InsertDriveFile,
+                    if (att.kind == "pdf") Icons.Default.PictureAsPdf else Icons.AutoMirrored.Filled.InsertDriveFile,
                     null,
                     Modifier.size(22.dp),
                     tint = skin.accentInk,
@@ -1136,6 +1354,558 @@ private fun FileAttachmentCard(
     }
 }
 
+/** An image written into Markdown as `![alt](src "title")`. */
+internal data class MarkdownImageRef(val alt: String, val src: String, val title: String? = null)
+
+/** A stretch of Markdown, and the images to show right below it. */
+internal data class MarkdownImagePart(val text: String, val images: List<MarkdownImageRef>)
+
+/** Finds the images in Markdown. One in a code block or between backticks is an example, not an image to show. */
+internal object MarkdownImageRules {
+    private val attachmentPrefixes = listOf("attachment:", "/api/remote/chat/attachments/", "/api/chat/attachments/")
+    private val dataImage = Regex("""data:image/[a-z0-9.+-]+(?:;[a-z0-9._=-]+)*;base64""", RegexOption.IGNORE_CASE)
+    private val heading = Regex("""#{1,6}(?:\s|$)""")
+    private val escaped = Regex("""\\([!-/:-@\[-`{-~])""")
+    private val lineBreak = Regex("""\s*\n[ \t>]*""")
+    // Bounds on what is read as one image, so that text full of unfinished ones stays cheap to scan.
+    private const val MAX_LABEL = 2_000
+    private const val MAX_ADDRESS = 8_000
+
+    /** An image, where its markup starts and ends, and where the alt text inside that ends. */
+    private class Found(val ref: MarkdownImageRef, val start: Int, val end: Int, val altEnd: Int)
+
+    private enum class LineKind { Blank, Text, Heading, Row, Fence, Code }
+
+    /** [text] is where the line's own words start, past any quote and list marks. */
+    private class Line(
+        val start: Int, val end: Int, val text: Int, val kind: LineKind,
+        val quotes: Int, val listed: Boolean, val indented: Boolean,
+    )
+
+    private class Fence(val mark: Char, val length: Int, val quotes: Int)
+
+    /** Every image in [markdown], in order. Check a source with [isSafeImageSource] before loading it. */
+    fun extractImages(markdown: String): List<MarkdownImageRef> = images(markdown, lines(markdown)).map { it.ref }
+
+    /** Web addresses, images written out in full, and the paired Mac's attachments. Nothing that reaches into this phone. */
+    fun isSafeImageSource(src: String): Boolean {
+        val value = src.trim()
+        return when {
+            value.startsWith("https://", ignoreCase = true) || value.startsWith("http://", ignoreCase = true) -> {
+                val address = value.substringAfter("://")
+                val path = address.takeWhile { it != '?' && it != '#' }
+                path.substringBefore('/').isNotBlank() && value.none(Char::isISOControl) &&
+                    path.split('/', '\\').none { it.replace("%2e", ".", ignoreCase = true) == ".." }
+            }
+            value.startsWith("data:", ignoreCase = true) ->
+                dataImage.matches(value.substringBefore(',', "")) && value.length > value.indexOf(',') + 1
+            else -> attachmentIdOrNull(value) != null
+        }
+    }
+
+    fun attachmentIdOrNull(src: String): String? {
+        val value = src.trim()
+        val prefix = attachmentPrefixes.firstOrNull(value::startsWith) ?: return null
+        return value.removePrefix(prefix).takeIf { id -> id.none { it in "/\\%" } && ".." !in id && AttachmentRules.validId(id) }
+    }
+
+    /**
+     * Cuts [markdown] below each block that has images, so they show where they were written. Each image leaves its alt text,
+     * or [unnamed], in the words around it. One that is not safe to load is left as it was written.
+     */
+    fun parts(markdown: String, unnamed: String): List<MarkdownImagePart> {
+        val lines = lines(markdown)
+        val images = images(markdown, lines).filter { isSafeImageSource(it.ref.src) }
+        val parts = ArrayList<MarkdownImagePart>()
+        val text = StringBuilder()
+        val shown = ArrayList<MarkdownImageRef>()
+        var copied = 0
+        fun close(end: Int) {
+            text.append(markdown, copied, end)
+            copied = end
+            parts += MarkdownImagePart(text.toString().trim('\n', '\r'), shown.toList())
+            text.clear()
+            shown.clear()
+        }
+        var next = 0
+        var inList = false
+        var afterBlank = true
+        var afterImage = false
+        for (line in lines) {
+            if (line.kind == LineKind.Blank || line.kind == LineKind.Code) {
+                afterBlank = line.kind == LineKind.Blank && line.quotes == 0
+                afterImage = false
+                continue
+            }
+            val opensBlock = afterBlank || line.kind == LineKind.Heading || line.kind == LineKind.Fence
+            // A list is never cut in two: its numbers would start over.
+            val continuesList = inList && (line.listed || line.indented)
+            if (line.listed) inList = true else if (opensBlock && !line.indented) inList = false
+
+            val first = next
+            while (next < images.size && images[next].start < line.end) next++
+            val own = images.subList(first, next)
+            // Alone on its line, an image needs no words to stand in for it. It joins the images above it, side by side.
+            val alone = own.isNotEmpty() && line.kind == LineKind.Text && line.quotes == 0 && !line.indented && !inList &&
+                standAlone(markdown, line, own)
+            if (shown.isNotEmpty() && (opensBlock || afterImage) && !continuesList && !alone) close(line.start)
+            for (image in own) {
+                text.append(markdown, copied, image.start)
+                if (!alone) text.append("▣ ").append(markdown.substring(image.start + 2, image.altEnd).ifBlank { unnamed })
+                copied = image.end
+                shown += image.ref
+            }
+            afterBlank = false
+            afterImage = alone
+        }
+        close(markdown.length)
+        return parts
+    }
+
+    private fun standAlone(markdown: String, line: Line, own: List<Found>): Boolean {
+        var at = line.start
+        for (image in own) {
+            if (!markdown.isBlankIn(at, image.start)) return false
+            at = image.end
+        }
+        return at <= line.end && markdown.isBlankIn(at, line.end)
+    }
+
+    private fun lines(markdown: String): List<Line> {
+        val lines = ArrayList<Line>()
+        var fence: Fence? = null
+        var start = 0
+        while (start <= markdown.length) {
+            val stop = markdown.indexOf('\n', start).let { if (it < 0) markdown.length else it }
+            val end = if (stop > start && markdown[stop - 1] == '\r') stop - 1 else stop
+            var quotes = 0
+            var text = start
+            while (text < end && markdown[text] in "> \t") {
+                if (markdown[text] == '>') quotes++
+                text++
+            }
+            val indented = quotes == 0 && (text - start >= 2 || (text > start && markdown[start] == '\t'))
+            val open = fence
+            // A fence also ends with the quote it is in.
+            if (open != null && quotes >= open.quotes) {
+                val closes = text < end && markdown[text] == open.mark && runAt(markdown, text, end).let { run ->
+                    run >= open.length && markdown.isBlankIn(text + run, end)
+                }
+                if (closes) fence = null
+                lines += Line(start, end, text, LineKind.Code, quotes, listed = false, indented)
+            } else {
+                var listed = false
+                while (true) {
+                    text = afterListMark(markdown, text, end) ?: break
+                    listed = true
+                }
+                fence = fenceAt(markdown, text, end, quotes)
+                val kind = when {
+                    fence != null -> LineKind.Fence
+                    text >= end -> if (listed) LineKind.Text else LineKind.Blank
+                    markdown[text] == '|' -> LineKind.Row
+                    heading.matchesAt(markdown, text) -> LineKind.Heading
+                    else -> LineKind.Text
+                }
+                lines += Line(start, end, text, kind, quotes, listed, indented)
+            }
+            start = stop + 1
+        }
+        return lines
+    }
+
+    private fun afterListMark(markdown: String, at: Int, end: Int): Int? {
+        var i = at
+        if (i < end && markdown[i] in "-*+") i++ else {
+            while (i < end && markdown[i] in '0'..'9' && i - at < 9) i++
+            if (i == at || i >= end || markdown[i] !in ".)") return null
+            i++
+        }
+        if (i < end && markdown[i] != ' ' && markdown[i] != '\t') return null
+        while (i < end && (markdown[i] == ' ' || markdown[i] == '\t')) i++
+        return i
+    }
+
+    private fun fenceAt(markdown: String, at: Int, end: Int, quotes: Int): Fence? {
+        if (at >= end || markdown[at] !in "`~") return null
+        val length = runAt(markdown, at, end)
+        // More backticks further along make it code within a line.
+        val inline = markdown[at] == '`' && markdown.indexOf('`', at + length) in 0 until end
+        return if (length < 3 || inline) null else Fence(markdown[at], length, quotes)
+    }
+
+    private fun images(markdown: String, lines: List<Line>): List<Found> {
+        val found = ArrayList<Found>()
+        if ("![" !in markdown) return found
+        // Backticks and brackets pair up within a paragraph, so its lines are read as one.
+        var from = -1
+        var to = 0
+        var quotes = 0
+        fun flush() {
+            if (from >= 0) scan(markdown, from, to, found)
+            from = -1
+        }
+        for (line in lines) {
+            if (line.kind != LineKind.Text || line.listed || line.quotes != quotes) flush()
+            quotes = line.quotes
+            when (line.kind) {
+                LineKind.Text -> {
+                    if (from < 0) from = line.text
+                    to = line.end
+                }
+                LineKind.Heading -> scan(markdown, line.text, line.end, found)
+                LineKind.Row -> {
+                    var cell = line.text
+                    var i = line.text
+                    while (i < line.end) {
+                        if (markdown[i] == '|') {
+                            scan(markdown, cell, i, found)
+                            cell = i + 1
+                        }
+                        i += if (markdown[i] == '\\') 2 else 1
+                    }
+                    scan(markdown, cell, line.end, found)
+                }
+                LineKind.Blank, LineKind.Fence, LineKind.Code -> Unit
+            }
+        }
+        flush()
+        return found
+    }
+
+    private fun scan(markdown: String, from: Int, to: Int, found: MutableList<Found>) {
+        var i = from
+        while (i < to) when {
+            markdown[i] == '\\' -> i += 2
+            markdown[i] == '`' -> i = afterCode(markdown, i, to)
+            markdown[i] == '!' && i + 1 < to && markdown[i + 1] == '[' -> {
+                val image = imageAt(markdown, i, to)
+                if (image != null) found += image
+                i = image?.end ?: (i + 2)
+            }
+            else -> i++
+        }
+    }
+
+    /** The image that opens at [at], or null if what follows does not make one. */
+    private fun imageAt(markdown: String, at: Int, to: Int): Found? {
+        var i = at + 2
+        val altLimit = minOf(to, i + MAX_LABEL)
+        var depth = 1
+        while (i < altLimit) {
+            when (markdown[i]) {
+                '\\' -> i++
+                '`' -> {
+                    i = afterCode(markdown, i, to)
+                    continue
+                }
+                '[' -> depth++
+                ']' -> depth--
+            }
+            if (depth == 0) break
+            i++
+        }
+        val altEnd = i
+        if (depth != 0 || altEnd + 1 >= to || markdown[altEnd + 1] != '(') return null
+
+        i = afterSpace(markdown, altEnd + 2, to)
+        val bracketed = i < to && markdown[i] == '<'
+        if (bracketed) i++
+        val srcStart = i
+        // Only an image written out in full may be longer than any address.
+        val srcLimit = if (markdown.startsWith("data:", i, ignoreCase = true)) to else minOf(to, i + MAX_ADDRESS)
+        var parens = 0
+        while (i < srcLimit) {
+            val c = markdown[i]
+            if (bracketed) {
+                if (c == '>' || c == '<' || c == '\n') break
+            } else {
+                if (c <= ' ' || (c == ')' && parens == 0)) break
+                if (c == '(') parens++ else if (c == ')') parens--
+            }
+            i += if (c == '\\') 2 else 1
+        }
+        val srcEnd = i
+        if (srcEnd == srcStart || srcEnd >= srcLimit) return null
+        if (bracketed && markdown[i++] != '>') return null
+
+        var title: String? = null
+        val gap = afterSpace(markdown, i, to)
+        if (gap in i + 1 until to && markdown[gap] in "\"'(") {
+            val quote = if (markdown[gap] == '(') ')' else markdown[gap]
+            val titleLimit = minOf(to, gap + MAX_LABEL)
+            var close = gap + 1
+            while (close < titleLimit && markdown[close] != quote) close += if (markdown[close] == '\\') 2 else 1
+            if (close >= titleLimit) return null
+            title = unescape(markdown.substring(gap + 1, close))
+            i = afterSpace(markdown, close + 1, to)
+        } else i = gap
+        if (i >= to || markdown[i] != ')') return null
+
+        val alt = unescape(markdown.substring(at + 2, altEnd).replace(lineBreak, " ")).trim()
+        return Found(MarkdownImageRef(alt, unescape(markdown.substring(srcStart, srcEnd)).trim(), title), at, i + 1, altEnd)
+    }
+
+    /** Past the code that opens at [at], or just past its backticks if nothing closes them. */
+    private fun afterCode(markdown: String, at: Int, to: Int): Int {
+        val open = runAt(markdown, at, to)
+        var i = at + open
+        while (i < to) {
+            if (markdown[i] != '`') {
+                i++
+                continue
+            }
+            val run = runAt(markdown, i, to)
+            i += run
+            if (run == open) return i
+        }
+        return at + open
+    }
+
+    /** How many times in a row the character at [at] stands there. */
+    private fun runAt(markdown: String, at: Int, end: Int): Int {
+        var i = at
+        while (i < end && markdown[i] == markdown[at]) i++
+        return i - at
+    }
+
+    private fun afterSpace(markdown: String, at: Int, to: Int): Int {
+        var i = at
+        while (i < to && markdown[i].isWhitespace()) i++
+        return i
+    }
+
+    private fun String.isBlankIn(from: Int, to: Int): Boolean = (from until to).all { this[it].isWhitespace() }
+
+    private fun unescape(text: String): String = if ('\\' in text) text.replace(escaped, "$1") else text
+}
+
+/** [MarkdownText], with the images it names below their block as thumbnails that open to a view that zooms. */
+@Composable
+private fun ChatMarkdown(
+    text: String, style: TextStyle, loadAttachment: AttachmentLoader, modifier: Modifier = Modifier, skin: ProviderChatSkin? = null,
+) {
+    if ("![" !in text) return PlainMarkdown(text, style, modifier, skin)
+    val unnamed = if (speaksKorean()) "이미지" else "Image"
+    val parts = remember(text, unnamed) { MarkdownImageRules.parts(text, unnamed) }
+    if (parts.all { it.images.isEmpty() }) return PlainMarkdown(text, style, modifier, skin)
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (part in parts) {
+            if (part.text.isNotBlank()) PlainMarkdown(part.text, style, Modifier, skin)
+            if (part.images.isNotEmpty()) InlineImages(part.images, unnamed, skin, loadAttachment)
+        }
+    }
+}
+
+/** Without a [skin] of its own to pass on, it leaves [MarkdownText] to its default. */
+@Composable
+private fun PlainMarkdown(text: String, style: TextStyle, modifier: Modifier, skin: ProviderChatSkin?) {
+    if (skin == null) MarkdownText(text, modifier, style = style) else MarkdownText(text, modifier, style = style, skin = skin)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InlineImages(images: List<MarkdownImageRef>, unnamed: String, skin: ProviderChatSkin?, loadAttachment: AttachmentLoader) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        images.forEachIndexed { index, image ->
+            key(index, image.src) { InlineImage(image, image.alt.ifBlank { unnamed }, large = images.size == 1, skin, loadAttachment) }
+        }
+    }
+}
+
+/** The outcome of reading an image. It has no [bitmap] if the image could not be read. */
+private class ReadImage(val bitmap: Bitmap?)
+
+/** The tile keeps one size whether the image is on its way, shown, or missing, so the transcript never jumps. */
+@Composable
+private fun InlineImage(image: MarkdownImageRef, name: String, large: Boolean, skin: ProviderChatSkin?, loadAttachment: AttachmentLoader) {
+    val korean = speaksKorean()
+    val look: ProviderChatSkin? = skin ?: LocalChatSkin.current
+    val colors = MaterialTheme.colorScheme
+    val muted = look?.inkMuted ?: colors.onSurfaceVariant
+    val shape = RoundedCornerShape(10.dp)
+    var zoomed by rememberSaveable { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    val read by produceState(InlineImageStore.cached(image.src)?.let(::ReadImage), attempt) {
+        if (value?.bitmap == null) value = ReadImage(InlineImageStore.thumbnail(image.src, loadAttachment))
+    }
+    val thumbnail = read?.bitmap
+    Column(Modifier.width(if (large) 240.dp else 132.dp).clip(shape)
+        .clickable(onClickLabel = if (korean) "크게 보기" else "Zoom in", role = Role.Button) { zoomed = true },
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.fillMaxWidth().height(if (large) 160.dp else 96.dp).clip(shape).background(look?.chip ?: colors.surfaceContainerHigh)
+            .border(1.dp, look?.chipBorder ?: colors.outlineVariant, shape), contentAlignment = Alignment.Center) {
+            when {
+                thumbnail != null -> Image(thumbnail.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                read == null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = muted)
+                else -> Icon(Icons.Outlined.BrokenImage, if (korean) "이미지를 불러오지 못함" else "Image not loaded",
+                    Modifier.size(24.dp), tint = muted)
+            }
+        }
+        Text(name, Modifier.padding(horizontal = 4.dp, vertical = 2.dp), color = muted, style = MaterialTheme.typography.labelSmall,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+    if (zoomed) InlineImageZoom(image, name, thumbnail, loadAttachment) {
+        zoomed = false
+        // Opening it tried again, and may have got through where the thumbnail had not.
+        if (thumbnail == null) attempt++
+    }
+}
+
+/** How far an opened image is zoomed in, and how far it was dragged from the middle of the screen. */
+internal data class ImageZoom(val scale: Float = 1f, val offset: Offset = Offset.Zero) {
+    /** Zooms by [change] around [point], then drags by [pan], and never past the edge of what filled the [screen]. */
+    fun moved(change: Float, pan: Offset, point: Offset, screen: IntSize): ImageZoom {
+        val next = (scale * change).coerceIn(1f, MAX)
+        if (next == 1f) return ImageZoom()
+        val focus = point - Offset(screen.width / 2f, screen.height / 2f)
+        val moved = focus - (focus - offset) * (next / scale) + pan
+        val reachX = screen.width * (next - 1f) / 2f
+        val reachY = screen.height * (next - 1f) / 2f
+        return ImageZoom(next, Offset(moved.x.coerceIn(-reachX, reachX), moved.y.coerceIn(-reachY, reachY)))
+    }
+
+    /** What a double tap does: in around [point], or all the way back out. */
+    fun toggled(point: Offset, screen: IntSize): ImageZoom =
+        if (scale > 1f) ImageZoom() else moved(DOUBLE_TAP, Offset.Zero, point, screen)
+
+    private companion object {
+        const val MAX = 5f
+        const val DOUBLE_TAP = 2.5f
+    }
+}
+
+@Composable
+private fun InlineImageZoom(
+    image: MarkdownImageRef, name: String, thumbnail: Bitmap?, loadAttachment: AttachmentLoader, onDismiss: () -> Unit,
+) {
+    val korean = speaksKorean()
+    val uriHandler = LocalUriHandler.current
+    val read by produceState<ReadImage?>(null, image.src) { value = ReadImage(InlineImageStore.full(image.src, loadAttachment)) }
+    var zoom by remember { mutableStateOf(ImageZoom()) }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.96f))) {
+            Box(Modifier.fillMaxSize()
+                .pointerInput(Unit) { detectTapGestures(onDoubleTap = { zoom = zoom.toggled(it, size) }) }
+                .pointerInput(Unit) { detectTransformGestures { centroid, pan, change, _ -> zoom = zoom.moved(change, pan, centroid, size) } },
+                contentAlignment = Alignment.Center) {
+                val bitmap = read?.bitmap ?: thumbnail
+                when {
+                    bitmap != null -> Image(bitmap.asImageBitmap(), name, Modifier.fillMaxSize().graphicsLayer {
+                        scaleX = zoom.scale
+                        scaleY = zoom.scale
+                        translationX = zoom.offset.x
+                        translationY = zoom.offset.y
+                    }, contentScale = ContentScale.Fit)
+                    read == null -> CircularProgressIndicator(color = Color.White)
+                    else -> Column(Modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(Icons.Outlined.BrokenImage, null, Modifier.size(40.dp), tint = Color.White.copy(alpha = 0.7f))
+                        Text(name, color = Color.White, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                        Text(if (korean) "이미지를 불러올 수 없습니다. 연결을 확인한 뒤 다시 열어 보세요."
+                            else "This image couldn't be loaded. Check your connection, then open it again.",
+                            color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 8.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, stringResource(R.string.close), tint = Color.White) }
+                Text(name, Modifier.weight(1f), color = Color.White, style = MaterialTheme.typography.titleSmall, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                // Its link is no longer in the text, and a browser opens formats this view cannot, such as SVG.
+                if (image.src.startsWith("http", ignoreCase = true)) IconButton(onClick = { runCatching { uriHandler.openUri(image.src) } }) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, stringResource(R.string.attachment_open_external), tint = Color.White)
+                }
+            }
+        }
+    }
+}
+
+/** Reads the images that Markdown names. Thumbnails stay in memory, so scrolling back to one neither fetches nor decodes it again. */
+private object InlineImageStore {
+    private const val THUMBNAIL_PX = 720
+    private const val FULL_PX = 2048
+    private const val MAX_BYTES = 8 * 1024 * 1024
+    private const val TIMEOUT_MS = 6_000
+    // A timeout only covers each step, and a server that sends a byte at a time would pass every one.
+    private const val DEADLINE_MS = 30_000L
+
+    // A reply can name dozens of images. Reading a few at a time bounds the memory they take.
+    private val slots = Semaphore(3)
+    private val thumbnails = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
+    private val downloads = object : LruCache<String, ByteArray>(2 * MAX_BYTES) {
+        override fun sizeOf(key: String, value: ByteArray): Int = value.size
+    }
+
+    fun cached(src: String): Bitmap? = thumbnails.get(keyOf(src))
+
+    suspend fun thumbnail(src: String, loadAttachment: AttachmentLoader): Bitmap? =
+        cached(src) ?: read(src, THUMBNAIL_PX, loadAttachment)?.also { thumbnails.put(keyOf(src), it) }
+
+    suspend fun full(src: String, loadAttachment: AttachmentLoader): Bitmap? = read(src, FULL_PX, loadAttachment)
+
+    /** An image written out in full can be megabytes long, too much to keep as a key. */
+    private fun keyOf(src: String) = if (src.length <= 2_048) src else "${src.length}:${src.hashCode()}:${src.takeLast(64)}"
+
+    private suspend fun read(src: String, maxDimPx: Int, loadAttachment: AttachmentLoader): Bitmap? {
+        val id = MarkdownImageRules.attachmentIdOrNull(src)
+        if (id != null) {
+            val file = loadAttachment(id) ?: return null
+            return withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, maxDimPx) }
+        }
+        if (!MarkdownImageRules.isSafeImageSource(src)) return null
+        return slots.withPermit {
+            withContext(Dispatchers.IO) {
+                val bytes = if (src.startsWith("data:", ignoreCase = true)) written(src) else download(src)
+                bytes?.let { decodeSampledBitmap(it, maxDimPx) }
+            }
+        }
+    }
+
+    private fun written(src: String): ByteArray? {
+        val base64 = src.substringAfter(',')
+        if (base64.length / 4L * 3 > MAX_BYTES) return null
+        return runCatching { Base64.decode(base64, Base64.DEFAULT) }.getOrNull()
+    }
+
+    private suspend fun download(src: String): ByteArray? =
+        downloads.get(src) ?: withTimeoutOrNull(DEADLINE_MS) { fetch(src) }?.also { downloads.put(src, it) }
+
+    private suspend fun fetch(src: String): ByteArray? = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = URL(src.replace(" ", "%20")).openConnection() as HttpURLConnection
+            connection.connectTimeout = TIMEOUT_MS
+            connection.readTimeout = TIMEOUT_MS
+            connection.setRequestProperty("Accept", "image/*")
+            // The default names this phone's model and Android version.
+            connection.setRequestProperty("User-Agent", "nocap")
+            if (connection.responseCode !in 200..299 || connection.contentLength > MAX_BYTES) return@withContext null
+            connection.inputStream.use { input ->
+                val bytes = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (bytes.size() + count > MAX_BYTES) return@withContext null
+                    bytes.write(buffer, 0, count)
+                }
+                bytes.toByteArray()
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+}
+
 // ChatGPT and Antigravity both call a reasoning step a "Thought"; Claude calls it "Thinking".
 @Composable
 private fun thoughtLabel(provider: Provider) =
@@ -1143,16 +1913,19 @@ private fun thoughtLabel(provider: Provider) =
 
 /** What a step shows once opened. Empty steps cannot be opened. */
 @Composable
-private fun StepBody(item: ChatItem, heading: String?, detail: ToolDetails = remember(item) { ToolCallRules.details(item) }) {
+private fun StepBody(
+    item: ChatItem, heading: String?, loadAttachment: AttachmentLoader,
+    detail: ToolDetails = remember(item) { ToolCallRules.details(item) },
+) {
     item.toolName?.takeIf { it != heading }?.let { Text(it, fontWeight = FontWeight.SemiBold) }
     detail.summary?.takeIf { it != heading }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
     detail.command?.let { CodeBlock(it) }
     ToolOperands(detail)
     item.cwd?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     if (item.text.isNotBlank() && item.text != detail.output && item.text != detail.summary)
-        MarkdownText(item.text, style = MaterialTheme.typography.bodyMedium)
+        ChatMarkdown(item.text, MaterialTheme.typography.bodyMedium, loadAttachment)
     if (detail.output.isNotBlank()) {
-        if (item.kind == "reasoning") MarkdownText(detail.output, style = MaterialTheme.typography.bodyMedium)
+        if (item.kind == "reasoning") ChatMarkdown(detail.output, MaterialTheme.typography.bodyMedium, loadAttachment)
         else OutputBlock(detail.output)
     }
     detail.durationSeconds?.let { Text(stringResource(R.string.tool_duration, it), style = MaterialTheme.typography.labelSmall) }
@@ -1273,12 +2046,12 @@ private fun treeResult(status: String?, output: String, isWorking: Boolean): Str
 }
 
 @Composable
-private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
+private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, loadAttachment: AttachmentLoader) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val label = thoughtLabel(skin.provider)
     val detail = item.title?.takeIf { it !in genericReasoningTitles }
     val expanded = open.takeIf { item.text.isNotEmpty() || item.metadata != null }
-    val body: @Composable ColumnScope.() -> Unit = { StepBody(item, label) }
+    val body: @Composable ColumnScope.() -> Unit = { StepBody(item, label, loadAttachment) }
     when (skin.stepStyle) {
         StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }.padding(vertical = 7.dp),
@@ -1315,7 +2088,7 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boo
 }
 
 @Composable
-private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean) {
+private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, loadAttachment: AttachmentLoader) {
     val name = item.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(item)
         ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
     // Claude reports an edit as a tool call. It reads as the change it made, like any other provider's diff.
@@ -1330,7 +2103,7 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean)
     val expanded = open.takeIf { item.hasStepBody }
     val body: @Composable ColumnScope.() -> Unit = {
         patch?.let { ChangeBlock(it, name, item.status, skin, isWorking) }
-        StepBody(item, name, details)
+        StepBody(item, name, loadAttachment, details)
     }
     when (skin.stepStyle) {
         StepStyle.Inline -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1412,6 +2185,72 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
         StepStyle.Card -> ChatCard(skin) { DiffView(diff, title) }
     }
 }
+
+/** Closes a finished turn with the files it changed: a line of names until it is opened, and then each file opens to its diff. */
+@Composable
+private fun TurnChangedFilesCard(files: List<TurnChangedFile>, skin: ProviderChatSkin, onOpen: () -> Unit) {
+    val korean = speaksKorean()
+    var open by rememberSaveable { mutableStateOf(false) }
+    var openPaths by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    val count = if (korean) "파일 ${files.size}개" else if (files.size == 1) "1 file" else "${files.size} files"
+    Surface(Modifier.fillMaxWidth(), shape = skin.cardShape, color = skin.card, contentColor = skin.ink,
+        border = BorderStroke(1.dp, skin.cardBorder)) {
+        Column {
+            Column(Modifier.fillMaxWidth().openable(open, korean) {
+                if (!open) onOpen()
+                open = !open
+            }.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(if (korean) "변경된 파일" else "Changed Files", Modifier.weight(1f, fill = false), maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        Surface(shape = CircleShape, color = skin.chip, contentColor = skin.inkMuted, border = BorderStroke(1.dp, skin.chipBorder)) {
+                            Text("${files.size}", Modifier.padding(horizontal = 8.dp, vertical = 2.dp).semantics { contentDescription = count },
+                                style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    LineCounts(files.sumOf { it.additions }, files.sumOf { it.deletions })
+                    Chevron(open, skin.inkMuted)
+                }
+                if (!open) Text(files.joinToString(", ") { it.path.substringAfterLast('/') }, color = skin.inkMuted, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            }
+            if (open) for (file in files) key(file.path) {
+                HorizontalDivider(color = skin.cardBorder)
+                val shown = file.path in openPaths
+                ChangedFileRow(file, skin, shown, korean) {
+                    if (!shown) onOpen()
+                    openPaths = ArrayList(openPaths).apply { if (shown) remove(file.path) else add(file.path) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangedFileRow(file: TurnChangedFile, skin: ProviderChatSkin, open: Boolean, korean: Boolean, onToggle: () -> Unit) {
+    Column {
+        Row(Modifier.fillMaxWidth().openable(open, korean, onToggle).padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // The short name is what fits. Opening the row is also how to tell two files of one name apart.
+            Text(if (open) file.path else file.shortPath, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall, maxLines = if (open) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            LineCounts(file.additions, file.deletions)
+            Chevron(open, skin.inkMuted)
+        }
+        if (open) Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp)) {
+            if (file.diff.isNotBlank()) DiffText(file.diff, remember(file.diff) { DiffRules.summarize(file.diff) }, wrap = true)
+            else Text(if (korean) "표시할 인라인 변경 내역 없음" else "No inline diff available", color = skin.inkMuted,
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** A tap opens or closes this, and a screen reader says which it is. */
+private fun Modifier.openable(open: Boolean, korean: Boolean, onToggle: () -> Unit): Modifier =
+    clickable(role = Role.Button, onClick = onToggle).semantics {
+        stateDescription = if (korean) { if (open) "펼쳐짐" else "접힘" } else { if (open) "Expanded" else "Collapsed" }
+    }
 
 /** Harness metadata is for debugging, so it stays behind a "Raw" toggle. */
 @Composable
@@ -1549,12 +2388,38 @@ internal fun DiffView(diff: String, title: String? = null, verb: String? = null,
 private fun additionInk() = if (isSystemInDarkTheme()) Color(0xFF4ADE80) else Color(0xFF16A34A)
 
 @Composable
-internal fun DiffCount(summary: DiffSummary) {
+internal fun DiffCount(summary: DiffSummary) = LineCounts(summary.added, summary.removed)
+
+@Composable
+private fun LineCounts(added: Int, removed: Int) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("+${summary.added}", color = additionInk(), fontFamily = FontFamily.Monospace,
+        Text("+$added", color = additionInk(), fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-        Text("−${summary.removed}", color = MaterialTheme.colorScheme.error, fontFamily = FontFamily.Monospace,
+        Text("−$removed", color = MaterialTheme.colorScheme.error, fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** [DiffLine], plus the note a diff leaves where a file's last line has no line break. */
+internal enum class ExtendedDiffLineKind { Header, Hunk, Added, Removed, Context, NoNewlineAtEof }
+
+/** True for the diff's own `\ No newline at end of file`. In a changed or context line the backslash is never the first character. */
+internal fun isNoNewlineAtEofDiffLine(line: String): Boolean {
+    if (!line.startsWith("\\ ")) return false
+    val note = line.substring(2).trim()
+    return note.equals("No newline at end of file", ignoreCase = true) || note.startsWith("파일 끝에 개행")
+}
+
+internal fun classifyExtendedDiffLines(diff: String): List<ExtendedDiffLineKind> =
+    extendDiffKinds(diff.split('\n'), DiffRules.summarize(diff).kinds)
+
+private fun extendDiffKinds(lines: List<String>, kinds: List<DiffLine>): List<ExtendedDiffLineKind> = lines.mapIndexed { index, line ->
+    if (isNoNewlineAtEofDiffLine(line)) ExtendedDiffLineKind.NoNewlineAtEof else when (kinds.getOrNull(index)) {
+        DiffLine.Header -> ExtendedDiffLineKind.Header
+        DiffLine.Hunk -> ExtendedDiffLineKind.Hunk
+        DiffLine.Added -> ExtendedDiffLineKind.Added
+        DiffLine.Removed -> ExtendedDiffLineKind.Removed
+        DiffLine.Context, null -> ExtendedDiffLineKind.Context
     }
 }
 
@@ -1563,24 +2428,31 @@ private fun DiffText(diff: String, summary: DiffSummary, wrap: Boolean) {
     val plus = additionInk()
     val minus = MaterialTheme.colorScheme.error
     val meta = MaterialTheme.colorScheme.secondary
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val plusWash = plus.copy(alpha = .12f)
     val minusWash = minus.copy(alpha = .12f)
+    val noNewline = if (speaksKorean()) " ⊘ 파일 끝에 개행 없음 " else " ⊘ No newline at end of file "
     val lines = remember(diff) { diff.split('\n') }
+    val kinds = remember(diff, summary) { extendDiffKinds(lines, summary.kinds) }
     // A trailing newline is not a line to fold away.
     val hidden = remember(diff) { DiffRules.hidden(diff.trimEnd('\n').count { it == '\n' } + 1) }
     var all by rememberSaveable { mutableStateOf(false) }
     val shown = if (all || hidden == 0) lines.size else DiffRules.FOLD_LINES
-    val rendered = remember(diff, shown, plus, minus, meta) {
+    val rendered = remember(diff, kinds, shown, plus, minus, meta, muted, noNewline) {
         buildAnnotatedString {
             for (index in 0 until shown) {
                 val line = lines[index]
                 if (index > 0) append('\n')
-                when (summary.kinds.getOrNull(index)) {
+                when (kinds[index]) {
                     // File headers and hunk markers are structure, not changes.
-                    DiffLine.Header, DiffLine.Hunk -> withStyle(SpanStyle(color = meta, fontWeight = FontWeight.SemiBold)) { append(line) }
-                    DiffLine.Added -> withStyle(SpanStyle(color = plus, background = plusWash)) { append(line) }
-                    DiffLine.Removed -> withStyle(SpanStyle(color = minus, background = minusWash)) { append(line) }
-                    else -> append(line)
+                    ExtendedDiffLineKind.Header, ExtendedDiffLineKind.Hunk ->
+                        withStyle(SpanStyle(color = meta, fontWeight = FontWeight.SemiBold)) { append(line) }
+                    ExtendedDiffLineKind.Added -> withStyle(SpanStyle(color = plus, background = plusWash)) { append(line) }
+                    ExtendedDiffLineKind.Removed -> withStyle(SpanStyle(color = minus, background = minusWash)) { append(line) }
+                    // A note about the file, so it must not read as a line of its code.
+                    ExtendedDiffLineKind.NoNewlineAtEof -> withStyle(SpanStyle(color = muted, background = muted.copy(alpha = 0.14f),
+                        fontStyle = FontStyle.Italic)) { append(noNewline) }
+                    ExtendedDiffLineKind.Context -> append(line)
                 }
             }
         }

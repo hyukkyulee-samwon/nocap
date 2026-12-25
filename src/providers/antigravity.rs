@@ -76,8 +76,14 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
         *RPC_ENDPOINT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     for (pid, csrf) in candidates {
-        let Ok(lsof) = Command::new("/usr/sbin/lsof").args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid])
-            .stdin(std::process::Stdio::null()).kill_on_drop(true).output().await else { continue };
+        let Ok(Ok(lsof)) = tokio::time::timeout(
+            Duration::from_secs(2),
+            Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid])
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        ).await else { continue };
         let mut ports: Vec<u16> = String::from_utf8_lossy(&lsof.stdout).lines()
             .filter_map(|l| l.strip_prefix('n')?.rsplit_once(':')?.1.parse().ok()).collect();
         ports.sort_unstable();
@@ -203,6 +209,7 @@ fn switch_target(account: &AccountRecord) -> Result<(&AccountCredentials, &str),
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[optimize(size)]
 fn build_keychain_payload(existing: Option<&Value>, account: &AccountRecord, now: DateTime<Utc>) -> Result<String, String> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use chrono::{Datelike, Local, SecondsFormat};
@@ -387,6 +394,7 @@ async fn fetch_via_google_api(client: &Client, token: &str, account: &mut Accoun
     Err(last_err)
 }
 
+#[optimize(speed)]
 fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     let groups = value.get("groups").or_else(|| value.pointer("/response/groups")).or_else(|| value.pointer("/summary/groups"))
         .and_then(Value::as_array).ok_or("Antigravity groups 없음")?;
@@ -408,6 +416,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
             };
             let rem = b.get("remainingFraction").or_else(|| b.get("remaining_fraction")).or_else(|| b.pointer("/remaining/remainingFraction"))
                 .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|f| f.is_finite())
                 .map(|f| (f * 100.0).clamp(0.0, 100.0));
             let low = raw_id.to_ascii_lowercase();
             let window_seconds = if low.contains("session") || low.contains("5h") { Some(5 * 3600) } else if low.contains("weekly") || low.contains("7d") { Some(7 * 86400) } else { None };
@@ -424,10 +433,11 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     Ok(windows)
 }
 
+#[optimize(speed)]
 fn parse_bucket_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     let buckets = value.get("buckets").and_then(Value::as_array).ok_or("buckets 없음")?;
     let windows: Vec<_> = buckets.iter().enumerate().map(|(i, b)| {
-        let rem = b.get("remainingFraction").and_then(Value::as_f64).map(|f| (f * 100.0).clamp(0.0, 100.0));
+        let rem = b.get("remainingFraction").and_then(Value::as_f64).filter(|f| f.is_finite()).map(|f| (f * 100.0).clamp(0.0, 100.0));
         QuotaWindow {
             id: format!("agy-m-{i}"), label: b.get("modelId").and_then(Value::as_str).unwrap_or("Model").to_owned(),
             remaining_percent: rem, used_percent: rem.map(|r| 100.0 - r), window_seconds: None,
@@ -537,6 +547,7 @@ fn month_from_english_prefix(word: &str) -> Option<u32> {
     M.iter().position(|m| m.eq_ignore_ascii_case(p)).map(|i| i as u32 + 1)
 }
 
+#[optimize(speed)]
 fn extract_calendar_date_iso(text: &str) -> Option<(String, u8)> {
     for (i, _) in text.match_indices("20") {
         if i > 0 && text.as_bytes()[i - 1].is_ascii_digit() { continue; }
@@ -582,6 +593,7 @@ fn extract_plan_title(block: &str) -> Option<String> {
         .or_else(|| lines().find(|l| l.eq_ignore_ascii_case("google one"))).map(str::to_owned)
 }
 
+#[optimize(size)]
 pub fn parse_google_play_billing(
     expected_email: Option<&str>, detected_email_raw: Option<&str>, rows: &[String], body_text: Option<&str>,
 ) -> GooglePlayBillingParseOutcome {
@@ -825,5 +837,23 @@ mod tests {
                 ("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", Some(604_800)),
             ],
         );
+    }
+
+    #[test]
+    fn parse_summary_windows_ignores_non_finite_remaining_fractions() {
+        let payload = json!({
+            "groups": [{
+                "displayName": "Gemini",
+                "buckets": [
+                    { "bucketId": "gemini-weekly", "remainingFraction": "NaN" },
+                    { "bucketId": "gemini-session", "remainingFraction": "Infinity" }
+                ]
+            }]
+        });
+        let windows = parse_summary_windows(&payload).unwrap();
+        assert_eq!(windows.len(), 2);
+        for w in windows {
+            assert_eq!((w.remaining_percent, w.used_percent), (None, None), "{}", w.id);
+        }
     }
 }

@@ -167,6 +167,22 @@ impl ClaudeManager {
         }
     }
     async fn initialize_reply(&self) -> Option<Value> {
+        struct EphemeralProbeDir(std::path::PathBuf);
+        impl EphemeralProbeDir {
+            fn new() -> std::io::Result<Self> {
+                let p = std::env::temp_dir().join(format!("nocap-claude-probe-{}", uuid::Uuid::new_v4()));
+                let mut b = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+                b.create(&p)?;
+                Ok(Self(p))
+            }
+        }
+        impl Drop for EphemeralProbeDir { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+        // Declared before `child` and `group` so reverse drop order kills the process group,
+        // reaps `child`, and deletes the ephemeral working directory last.
+        let probe_dir = EphemeralProbeDir::new().ok()?;
         let mut cmd = cli_command(&self.bin);
         cmd.args([
             "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -176,7 +192,7 @@ impl ClaudeManager {
         for var in SCRUB_ENV { cmd.env_remove(var); }
         // Own process group, so MCP stdio servers and hooks the CLI spawns die with it on every exit path.
         cmd.process_group(0);
-        cmd.current_dir(std::env::temp_dir())
+        cmd.current_dir(&probe_dir.0)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let mut child = cmd.spawn().ok()?;
         // Declared after `child` so that, if this future is dropped mid-probe, the group is killed first
@@ -451,6 +467,8 @@ struct Stream {
     sub: HashMap<String, Blocks>,
     parent_turns: HashMap<String, String>,
 }
+type TurnResultContext = (Option<String>, Option<(Option<String>, bool)>);
+
 impl Stream {
     fn blocks(&mut self, parent: Option<&str>) -> &mut Blocks {
         match parent {
@@ -472,7 +490,7 @@ impl Stream {
     }
     fn resolve_context(
         &mut self, m: &HarnessManager, id: &str, parent: Option<&str>, need_turn: bool, need_result: bool,
-    ) -> Option<(Option<String>, Option<(Option<String>, bool)>)> {
+    ) -> Option<TurnResultContext> {
         let cached = need_turn.then(|| parent.and_then(|p| self.parent_turns.get(p).cloned())).flatten();
         let threads = m.threads();
         let r = threads.get(id).filter(|r| m.visible(r))?;
@@ -484,6 +502,7 @@ impl Stream {
         let res = need_result.then(|| (r.state.snapshot.thread.model.clone(), r.state.snapshot.thread.status == ThreadRunStatus::Stopping));
         Some((turn, res))
     }
+    #[optimize(speed)]
     fn frame(&mut self, m: &HarnessManager, p: &Arc<Pipe>, id: &str, v: &Value) {
         let Some(kind) = v["type"].as_str() else { return };
         if kind == "stream_event" {
@@ -583,6 +602,7 @@ impl Stream {
             _ => {}
         }
     }
+    #[optimize(speed)]
     fn partial(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
         let (e, b) = (&v["event"], &v["event"]["content_block"]);
         let index = e["index"].as_u64().unwrap_or_default();
@@ -614,6 +634,7 @@ impl Stream {
             _ => {}
         }
     }
+    #[optimize(speed)]
     fn assistant(&mut self, m: &HarnessManager, id: &str, turn: Option<&str>, parent: Option<&str>, v: &Value) {
         let msg = &v["message"];
         let native = string(msg, "id");
@@ -783,9 +804,8 @@ pub(super) fn validate_answers(questions: &[UserInputQuestion], resolution: &App
     }
     for q in questions {
         let vals = answers.get(&q.id).ok_or("missing_answers")?;
-        if vals.is_empty() || (!q.multi_select && vals.len() != 1)
-            || vals.iter().any(|v| v.trim().is_empty() || (!q.options.is_empty() && !q.options.iter().any(|o| o.label == *v)))
-        {
+        // "Other…" is sent as the user's free text, even when the question lists options.
+        if vals.is_empty() || (!q.multi_select && vals.len() != 1) || vals.iter().any(|v| v.trim().is_empty()) {
             return Err("invalid_answers".into());
         }
     }
@@ -1114,6 +1134,22 @@ done
         assert!(diff.ends_with("\n\\ 3 more lines not shown"), "{diff}");
         let other = tool_approval("Read", json!({"file_path":"a.rs"}));
         assert_eq!((other.command, other.diff, other.description), (None, None, None));
+    }
+
+    #[test]
+    fn option_questions_accept_custom_text_but_still_validate_shape() {
+        let mut asked = questions(&json!({"questions":[{"question":"Which?", "options":[{"label":"A"}]}]}));
+        let answer = |vals: &[&str]| ApprovalResolution {
+            decision: "accept".into(), updated_input: None, revision: None,
+            answers: Some([("Which?".into(), vals.iter().map(|s| s.to_string()).collect())].into()),
+        };
+        assert_eq!(validate_answers(&asked, &answer(&["직접 입력"])), Ok(()));
+        for invalid in [answer(&[]), answer(&["  "]), answer(&["A", "B"])] {
+            assert_eq!(validate_answers(&asked, &invalid).unwrap_err(), "invalid_answers");
+        }
+        asked[0].multi_select = true;
+        assert_eq!(validate_answers(&asked, &answer(&["A", "직접 입력"])), Ok(()));
+        assert!(validate_answers(&asked, &answer(&["A", ""])).is_err());
     }
 
     #[test]

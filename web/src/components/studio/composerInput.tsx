@@ -11,7 +11,10 @@ const sendKeyListeners = new Set<() => void>();
 const publishSendKey = (next: ComposerSendKey) => { if (next !== sendKey) { sendKey = next; sendKeyListeners.forEach(fn => fn()); } };
 const onSendKeyStorage = (e: StorageEvent) => { if (e.key === SEND_KEY_STORAGE || e.key === null) publishSendKey(readSendKey()); };
 function subscribeSendKey(fn: () => void) {
-  if (!sendKeyListeners.size) window.addEventListener('storage', onSendKeyStorage);
+  if (!sendKeyListeners.size) {
+    window.addEventListener('storage', onSendKeyStorage);
+    sendKey = readSendKey(); // Another tab may have changed it while no composer was mounted.
+  }
   sendKeyListeners.add(fn);
   return () => { sendKeyListeners.delete(fn); if (!sendKeyListeners.size) window.removeEventListener('storage', onSendKeyStorage); };
 }
@@ -46,7 +49,7 @@ export function SendKeyToggle({ ko, compact = false, className = '' }: { ko: boo
   </button>;
 }
 
-/** WebKit can end a composition just before the keydown that committed it; that keystroke must not also submit. */
+/** WebKit can report compositionend just before the Escape that dismissed the IME. */
 const COMMIT_KEY_MS = 35;
 
 /** Blocks submits (and Esc) that belong to an unfinished IME composition, from the keyboard or a click. */
@@ -61,7 +64,7 @@ export function useComposerGuard() {
       onKeyDownCapture: (e: React.KeyboardEvent) => {
         tap.current = false;
         ime.current = e.nativeEvent.isComposing || e.keyCode === 229 || (e.nativeEvent as KeyboardEvent & { which?: number }).which === 229
-          || ((e.key === 'Enter' || e.key === 'Escape') && performance.now() - endedAt.current < COMMIT_KEY_MS);
+          || (e.key === 'Escape' && performance.now() - endedAt.current < COMMIT_KEY_MS);
       },
       onKeyUpCapture: () => { ime.current = false; },
       onPointerDownCapture: () => { tap.current = blocked(); ime.current = false; },

@@ -12,25 +12,64 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::process::Command;
+use tokio::{io::AsyncReadExt, process::{Child, Command}, sync::oneshot};
 
+/// The CLI run each session is showing. Sending again after a stop replaces the entry while the old CLI may still be
+/// exiting, so a run changes the entry only while it still carries that run's own generation.
 #[derive(Debug, Default)]
 struct RunTracker {
-    running: HashMap<String, bool>,
-    pids: HashMap<String, u32>,
-    cancelled: HashMap<String, bool>,
+    running: HashMap<String, ActiveRun>,
+    /// Stopped runs that have not settled yet. However their CLI exits, it is not an error to report.
+    stopped: HashSet<u64>,
     last_error: HashMap<String, String>,
+    last_generation: u64,
 }
 
-fn run_tracker() -> &'static Mutex<RunTracker> {
-    static TRACKER: OnceLock<Mutex<RunTracker>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(RunTracker::default()))
+/// `pid` is set only while the CLI exists. Once it is reaped, the system may give the number to another process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveRun { generation: u64, pid: Option<u32> }
+
+impl RunTracker {
+    fn begin(&mut self, key: &str) -> u64 {
+        self.last_generation += 1;
+        self.running.insert(key.to_owned(), ActiveRun { generation: self.last_generation, pid: None });
+        self.last_error.remove(key);
+        self.last_generation
+    }
+
+    fn own(&mut self, key: &str, generation: u64) -> Option<&mut ActiveRun> {
+        self.running.get_mut(key).filter(|run| run.generation == generation)
+    }
+
+    fn set_pid(&mut self, key: &str, generation: u64, pid: Option<u32>) {
+        if let Some(run) = self.own(key, generation) { run.pid = pid; }
+    }
+
+    fn settle(&mut self, key: &str, generation: u64, error: Option<String>) {
+        self.stopped.remove(&generation);
+        if self.own(key, generation).is_some() {
+            self.running.remove(key);
+            self.set_error(key, error);
+        }
+    }
+
+    fn stop(&mut self, key: &str) -> Option<ActiveRun> {
+        self.last_error.remove(key);
+        let run = self.running.remove(key)?;
+        self.stopped.insert(run.generation);
+        Some(run)
+    }
+
+    fn set_error(&mut self, key: &str, error: Option<String>) {
+        match error { Some(e) => self.last_error.insert(key.to_owned(), e), None => self.last_error.remove(key) };
+    }
 }
 
 fn tracker_key(provider: ProviderKind, id: &str) -> String { format!("{}:{id}", provider.as_str()) }
 
-fn with_tracker<R>(f: impl FnOnce(&mut RunTracker) -> R) -> Option<R> {
-    run_tracker().lock().ok().map(|mut g| f(&mut g))
+fn with_tracker<R>(f: impl FnOnce(&mut RunTracker) -> R) -> R {
+    static TRACKER: OnceLock<Mutex<RunTracker>> = OnceLock::new();
+    f(&mut TRACKER.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[derive(Default)]
@@ -38,11 +77,7 @@ struct TrackerSnapshot { running: HashSet<String>, errors: HashMap<String, Strin
 
 impl TrackerSnapshot {
     fn capture() -> Self {
-        let Ok(g) = run_tracker().lock() else { return Self::default() };
-        Self {
-            running: g.running.iter().filter_map(|(k, &v)| v.then(|| k.clone())).collect(),
-            errors: if g.last_error.is_empty() { HashMap::new() } else { g.last_error.clone() },
-        }
+        with_tracker(|t| Self { running: t.running.keys().cloned().collect(), errors: t.last_error.clone() })
     }
 
     fn for_session(&self, provider: ProviderKind, id: &str) -> (bool, Option<String>) {
@@ -207,22 +242,31 @@ fn event_time(obj: &Value, fallback: DateTime<Utc>) -> DateTime<Utc> {
     parse_rfc3339_utc(obj.get("timestamp").or_else(|| obj.get("created_at")).and_then(Value::as_str), fallback)
 }
 
+/// Text of one transcript line. Malformed bytes become replacement characters, so they never cost the whole line.
+#[inline]
+#[optimize(speed)]
+fn lossy_line(raw: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(raw).map_or_else(|_| String::from_utf8_lossy(raw), Cow::Borrowed)
+}
+
+#[optimize(speed)]
 fn for_each_lossy_line(bytes: &[u8], skip_first: bool, skip_last: bool, mut on_line: impl FnMut(&str)) {
     let slice = if skip_first {
-        let Some(i) = bytes.iter().position(|&b| b == b'\n') else { return }; &bytes[i + 1..]
+        let Some((_, rest)) = bytes.split_once(|&b| b == b'\n') else { return }; rest
     } else { bytes };
     let slice = if skip_last {
-        let Some(i) = slice.iter().rposition(|&b| b == b'\n') else { return }; &slice[..i]
+        let Some((head, _)) = slice.rsplit_once(|&b| b == b'\n') else { return }; head
     } else { slice };
     for raw in slice.split(|&b| b == b'\n') {
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-        if raw.is_empty() { continue; }
-        match std::str::from_utf8(raw) { Ok(l) => on_line(l), Err(_) => on_line(&String::from_utf8_lossy(raw)) }
+        let raw = raw.trim_suffix(b"\r");
+        if !raw.is_empty() { on_line(&lossy_line(raw)); }
     }
 }
 
 /// Text between each pair of adjacent quotes. A span equals `x` exactly when the line contains `"x"`,
 /// so several quoted needles can be tested in one pass.
+#[inline]
+#[optimize(speed)]
 fn quoted_spans(line: &str) -> impl Iterator<Item = &str> {
     let mut spans = line.split('"');
     spans.next();
@@ -230,22 +274,28 @@ fn quoted_spans(line: &str) -> impl Iterator<Item = &str> {
     spans
 }
 
+/// The last `TURN_TAIL_BYTES` of a transcript, minus a first line that the window cuts short.
+/// `buf` is the end of the file and `full_len` its whole length.
+#[optimize(speed)]
 fn slice_turn_tail(buf: &[u8], full_len: u64) -> String {
-    let mut slice = &buf[buf.len().saturating_sub(TURN_TAIL_BYTES)..];
-    if full_len > TURN_TAIL_BYTES as u64 {
-        slice = slice.iter().position(|&b| b == b'\n').map_or(b"", |i| &slice[i + 1..]);
+    let (before, mut tail) = buf.split_at(buf.len().saturating_sub(TURN_TAIL_BYTES));
+    // Only the byte before the window tells whether its first line is whole. Without it, assume the line is cut.
+    if before.last().map_or(full_len > TURN_TAIL_BYTES as u64, |&b| b != b'\n') {
+        tail = tail.split_once(|&b| b == b'\n').map_or(b"", |(_, rest)| rest);
     }
-    String::from_utf8_lossy(slice).into_owned()
+    String::from_utf8_lossy(tail).into_owned()
 }
 
 fn read_turn_tail(mut file: File, len: u64) -> io::Result<String> {
-    let start = len.saturating_sub(TURN_TAIL_BYTES as u64);
+    // One byte more than the window, for `slice_turn_tail` to look at.
+    let start = len.saturating_sub(TURN_TAIL_BYTES as u64 + 1);
     file.seek(SeekFrom::Start(start))?;
     let mut buf = Vec::with_capacity((len - start) as usize);
     file.take(len - start).read_to_end(&mut buf)?;
     Ok(slice_turn_tail(&buf, len))
 }
 
+#[optimize(speed)]
 fn scan_transcript(
     path: &Path, full_scan: bool, head_bytes: usize, tail_bytes: usize, want_tail: bool,
     mut pred: impl FnMut(&str) -> bool, mut on_line: impl FnMut(&str),
@@ -259,29 +309,18 @@ fn scan_transcript(
         return Ok(want_tail.then(|| slice_turn_tail(&buf, len)));
     }
     if full_scan {
-        let (mut reader, mut line, mut off) = (BufReader::with_capacity(64 * 1024, file), String::new(), 0u64);
-        loop {
-            line.clear();
-            let n = match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                    reader.seek(SeekFrom::Start(off))?;
-                    let mut raw = Vec::new();
-                    let n = reader.read_until(b'\n', &mut raw)?;
-                    line = String::from_utf8_lossy(&raw).into_owned();
-                    n
-                }
-                Err(e) => return Err(e),
-            };
-            off += n as u64;
+        let (mut reader, mut raw) = (BufReader::with_capacity(64 * 1024, file), Vec::new());
+        while reader.read_until(b'\n', &mut raw)? > 0 {
+            let line = lossy_line(raw.trim_suffix(b"\n").trim_suffix(b"\r"));
             if pred(&line) { on_line(&line); }
+            raw.clear();
         }
         return Ok(if want_tail {
             Some(read_turn_tail(reader.into_inner(), len)?)
         } else { None });
     }
-    let mut buf = vec![0u8; head_bytes];
+    // One byte more than the window, so a line that ends exactly at its edge is still seen to be whole.
+    let mut buf = vec![0u8; head_bytes + 1];
     file.read_exact(&mut buf)?;
     for_each_lossy_line(&buf, false, true, |l| if pred(l) { on_line(l); });
     let tail_start = len - tail_bytes as u64;
@@ -305,7 +344,7 @@ fn scan_transcript(
 enum OptStr<'a> { S(#[serde(borrow)] Cow<'a, str>), X(IgnoredAny) }
 
 impl OptStr<'_> {
-    fn get<'a>(opt: &'a Option<Self>) -> Option<&'a str> {
+    fn get(opt: &Option<Self>) -> Option<&str> {
         match opt { Some(Self::S(s)) => Some(s.as_ref()), _ => None }
     }
 }
@@ -974,6 +1013,7 @@ fn strip_user_request_tags(raw: &str) -> String {
 
 pub(crate) fn compose_hangul(s: &str) -> String { compose_hangul_cow(s).into_owned() }
 
+#[optimize(speed)]
 fn compose_hangul_cow(s: &str) -> Cow<'_, str> {
     // Only conjoining jamo (U+1100..=U+11FF) can compose, and they all start with byte 0xE1 in UTF-8.
     if !s.as_bytes().contains(&0xE1) { return Cow::Borrowed(s); }
@@ -1074,7 +1114,7 @@ impl FileVersion {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            (m.dev() as u64, m.ino())
+            (m.dev(), m.ino())
         };
         #[cfg(not(unix))]
         let identity = (0, 0);
@@ -1325,10 +1365,14 @@ struct RevFingerprint {
     active_run: bool,
 }
 
+type SessionRevMap = HashMap<(ProviderKind, String), (RevFingerprint, u64)>;
+type SessionEntryMap = HashMap<PathBuf, (Instant, Arc<CacheEntry>)>;
+type TimedHashMapCache<T> = OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, T>>)>>;
+
 fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: OnceLock<AtomicU64> = OnceLock::new();
-    static MAP: OnceLock<Mutex<HashMap<(ProviderKind, String), (RevFingerprint, u64)>>> = OnceLock::new();
+    static MAP: OnceLock<Mutex<SessionRevMap>> = OnceLock::new();
     let counter = COUNTER.get_or_init(|| {
         let now_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
         // Fits safely under JS Number.MAX_SAFE_INTEGER (2^53 - 1) while increasing across restarts.
@@ -1350,7 +1394,7 @@ fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -
 }
 
 fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<CacheEntry>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<SessionEntryMap>> = OnceLock::new();
     let mut entries = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
@@ -1473,9 +1517,9 @@ fn codex_payload_flags(p: &CodexPayload<'_>) -> (bool, bool) {
 fn codex_head_flags(path: &Path) -> io::Result<(bool, bool)> {
     let mut line = Vec::new();
     BufReader::new(open_transcript(path)?).read_until(b'\n', &mut line)?;
-    let Ok(s) = std::str::from_utf8(&line) else { return Ok((false, false)) };
-    if !s.contains("\"session_meta\"") { return Ok((false, false)); }
-    let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(s) else { return Ok((false, false)) };
+    let line = lossy_line(&line);
+    if !line.contains("\"session_meta\"") { return Ok((false, false)); }
+    let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(&line) else { return Ok((false, false)) };
     Ok(if OptStr::get(&row.kind) == Some("session_meta") { row.payload.as_ref().map_or((false, false), codex_payload_flags) } else { (false, false) })
 }
 
@@ -1693,7 +1737,7 @@ fn scan_claude_desktop_roots(home: &Path, data_dir: &Path) -> HashMap<String, Cl
 }
 
 fn load_claude_desktop_index_inner(force: bool) -> Arc<HashMap<String, ClaudeDesktopMeta>> {
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, ClaudeDesktopMeta>>)>> = OnceLock::new();
+    static CACHE: TimedHashMapCache<ClaudeDesktopMeta> = OnceLock::new();
     let mut g = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     if !force && g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { return Arc::clone(&g.1); }
     let Some(home) = dirs::home_dir() else { return Arc::default() };
@@ -1736,7 +1780,7 @@ fn read_claude_runtime_rows(home: &Path) -> Vec<ClaudeRuntimeRow> {
 }
 
 fn load_claude_session_statuses() -> Arc<HashMap<String, String>> {
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, String>>)>> = OnceLock::new();
+    static CACHE: TimedHashMapCache<String> = OnceLock::new();
     let lock = CACHE.get_or_init(Mutex::default);
     if let Ok(g) = lock.lock() && g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return Arc::clone(&g.1); }
     let mut statuses: HashMap<String, String> = HashMap::new();
@@ -2411,6 +2455,7 @@ fn normalize_search_text(raw: &str) -> String {
     out
 }
 
+#[optimize(speed)]
 fn normalize_search_text_into(raw: &str, out: &mut String) {
     out.clear();
     out.reserve(raw.len());
@@ -2502,6 +2547,7 @@ impl<'a> SearchQuery<'a> {
         Some(Self { phrase: normalized, compact, all_terms: (1 << terms.len()) - 1, terms })
     }
 
+    #[optimize(speed)]
     fn match_text(&self, raw: &str, norm: &mut String) -> TextMatch {
         if raw.is_empty() { return TextMatch::default(); }
         normalize_search_text_into(raw, norm);
@@ -2866,7 +2912,7 @@ pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<crate::ha
         }
     };
     let key = tracker_key(provider, id);
-    let active_run = with_tracker(|t| t.running.get(&key).copied()).flatten().unwrap_or(false);
+    let active_run = with_tracker(|t| t.running.contains_key(&key));
     Some(file.watch_stamp(active_run))
 }
 
@@ -3078,10 +3124,9 @@ struct CliRunCtx {
 }
 
 async fn queue_codex_prompt(ctx: &CliRunCtx, ok_hint: &str, err_prefix: &str) -> Result<SendSessionPromptResp, String> {
-    let qres = run_codex_queue(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref(), &ctx.resume_id, &ctx.prompt).await;
-    match qres {
-        Ok(()) => { with_tracker(|g| g.last_error.remove(&ctx.key)); Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli_queued", Some(ok_hint.into()))) }
-        Err(qe) => { let msg = format!("{err_prefix} ({qe})."); with_tracker(|g| g.last_error.insert(ctx.key.clone(), msg.clone())); Err(msg) }
+    match run_codex_queue(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref(), &ctx.resume_id, &ctx.prompt).await {
+        Ok(()) => Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli_queued", Some(ok_hint.into()))),
+        Err(e) => Err(format!("{err_prefix} ({e}).")),
     }
 }
 
@@ -3110,19 +3155,76 @@ pub async fn queue_codex_prompt_for_session(resume_id: &str, cwd: Option<&str>, 
     Ok("queued".into())
 }
 
-async fn finish_cli_run(ctx: &CliRunCtx, wait_res: io::Result<std::process::ExitStatus>, stderr_handle: Option<tokio::task::JoinHandle<String>>) -> Result<SendSessionPromptResp, String> {
-    let err_txt = match stderr_handle { Some(h) => h.await.unwrap_or_default(), None => String::new() };
-    let cancelled = with_tracker(|g| { g.running.insert(ctx.key.clone(), false); g.pids.remove(&ctx.key); g.cancelled.remove(&ctx.key).unwrap_or(false) }).unwrap_or(false);
-    if cancelled { with_tracker(|g| g.last_error.remove(&ctx.key)); return Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli", None)); }
-    let record_err = |msg: String| { with_tracker(|g| g.last_error.insert(ctx.key.clone(), msg.clone())); Err(msg) };
-    match wait_res {
-        Ok(st) if st.success() => { with_tracker(|g| g.last_error.remove(&ctx.key)); Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli", None)) }
-        Ok(_) if ctx.provider == ProviderKind::Codex && is_codex_writer_conflict(&err_txt) => {
-            queue_codex_prompt(ctx, "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread.", "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop — queue fallback failed").await
+/// How long a send waits for its CLI to exit, so that a prompt which fails right away is reported in the reply.
+const CLI_REPLY_WAIT: Duration = Duration::from_millis(900);
+/// How long to wait for the rest of an exited CLI's stderr. A process it left behind can hold the pipe open for good.
+const CLI_STDERR_GRACE: Duration = Duration::from_secs(1);
+
+/// Sees one run through to its end and clears it from the tracker, whether or not anyone still waits for the result.
+async fn reap_cli_run(ctx: CliRunCtx, generation: u64, mut child: Child, exited: oneshot::Sender<()>) -> Result<SendSessionPromptResp, String> {
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let reader = child.stderr.take().map(|mut pipe| {
+        let stderr = Arc::clone(&stderr);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+                let mut kept = stderr.lock().unwrap_or_else(|e| e.into_inner());
+                let room = (64usize * 1024).saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        })
+    });
+    let status = child.wait().await;
+    with_tracker(|t| t.set_pid(&ctx.key, generation, None));
+    let _ = exited.send(());
+    // On a timeout the reader keeps going by itself, so whatever still writes to the pipe is not cut off.
+    if let Some(reader) = reader { let _ = tokio::time::timeout(CLI_STDERR_GRACE, reader).await; }
+    let stderr = String::from_utf8_lossy(&stderr.lock().unwrap_or_else(|e| e.into_inner())).trim().to_owned();
+    let ok = || Ok(SendSessionPromptResp::cli_ok(ctx.provider, "native_cli", None));
+    let outcome = match status {
+        _ if with_tracker(|t| t.stopped.contains(&generation)) => ok(),
+        Ok(st) if st.success() => ok(),
+        Ok(_) if ctx.provider == ProviderKind::Codex && is_codex_writer_conflict(&stderr) => {
+            queue_codex_prompt(&ctx, "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread.", "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop — queue fallback failed").await
         }
-        Ok(st) => record_err(format_cli_error(ctx.provider, ctx.bin_name, st, &err_txt)),
-        Err(e) => record_err(format!("wait failed: {e}")),
+        Ok(st) => Err(format_cli_error(ctx.provider, ctx.bin_name, st, &stderr)),
+        Err(e) => Err(format!("wait failed: {e}")),
+    };
+    with_tracker(|t| t.settle(&ctx.key, generation, outcome.as_ref().err().cloned()));
+    outcome
+}
+
+async fn run_cli_prompt(ctx: CliRunCtx, reply_wait: Duration) -> Result<SendSessionPromptResp, String> {
+    // Checked and listed under one lock, so that two sends cannot both start a run on the same Codex thread.
+    let generation = with_tracker(|t| (ctx.provider != ProviderKind::Codex || !t.running.contains_key(&ctx.key)).then(|| t.begin(&ctx.key)));
+    let Some(generation) = generation else {
+        let queued = queue_codex_prompt(&ctx, "Thread already has an active run — queued your prompt directly into this Codex thread.", "CODEX_ACTIVE_WRITER: This Codex thread already has an active run and queueing failed").await;
+        with_tracker(|t| t.set_error(&ctx.key, queued.as_ref().err().cloned()));
+        return queued;
+    };
+    let mut cmd = cli_command(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref());
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    match ctx.provider {
+        ProviderKind::Codex => { cmd.args(["exec", "resume", "--skip-git-repo-check", "--", &ctx.resume_id, &ctx.prompt]); }
+        ProviderKind::Claude => { cmd.args([&format!("--resume={}", ctx.resume_id), "-p", "--", &ctx.prompt]); }
+        ProviderKind::Antigravity => unreachable!(),
     }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let msg = format!("spawn failed: {e}");
+            with_tracker(|t| t.settle(&ctx.key, generation, Some(msg.clone())));
+            return Err(msg);
+        }
+    };
+    let stopped = with_tracker(|t| { t.set_pid(&ctx.key, generation, child.id()); t.stopped.contains(&generation) });
+    // A stop that came in while the CLI was starting found no pid to signal.
+    if stopped { let _ = child.start_kill(); }
+    // The reaper owns the child from here on. This future is dropped if the caller disconnects, and the cleanup must not go with it.
+    let (provider, (exited_tx, exited)) = (ctx.provider, oneshot::channel());
+    let reaper = tokio::spawn(reap_cli_run(ctx, generation, child, exited_tx));
+    if tokio::time::timeout(reply_wait, exited).await.is_err() { return Ok(SendSessionPromptResp::cli_ok(provider, "native_cli", None)); }
+    reaper.await.unwrap_or_else(|e| Err(format!("wait failed: {e}")))
 }
 
 pub async fn send_prompt_to_session(req: SendSessionPromptReq) -> Result<SendSessionPromptResp, String> {
@@ -3131,56 +3233,18 @@ pub async fn send_prompt_to_session(req: SendSessionPromptReq) -> Result<SendSes
     if let Some(bin_name) = provider_cli_name(req.provider)
         && let (Some(bin), Some(rid)) = (find_cli_binary(bin_name), req.resume_id.as_deref().map(str::trim).filter(|s| is_valid_session_id(s)))
     {
-        let ctx = CliRunCtx {
+        return run_cli_prompt(CliRunCtx {
             provider: req.provider, bin_name, bin, path_env: enriched_path(),
-            cwd: req.cwd.clone().filter(|c| Path::new(c).is_dir()),
-            resume_id: rid.to_owned(), prompt: prompt.clone(), key: tracker_key(req.provider, &req.session_id),
-        };
-        if ctx.provider == ProviderKind::Codex && with_tracker(|g| g.running.get(&ctx.key).copied().unwrap_or(false)).unwrap_or(false) {
-            return queue_codex_prompt(&ctx, "Thread already has an active run — queued your prompt directly into this Codex thread.", "CODEX_ACTIVE_WRITER: This Codex thread already has an active run and queueing failed").await;
-        }
-        with_tracker(|g| { g.running.insert(ctx.key.clone(), true); g.cancelled.remove(&ctx.key); g.last_error.remove(&ctx.key); });
-        let mut cmd = cli_command(&ctx.bin, &ctx.path_env, ctx.cwd.as_deref());
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-        match ctx.provider {
-            ProviderKind::Codex => { cmd.args(["exec", "resume", "--skip-git-repo-check", "--", &ctx.resume_id, &ctx.prompt]); }
-            ProviderKind::Claude => { cmd.args([&format!("--resume={}", ctx.resume_id), "-p", "--", &ctx.prompt]); }
-            ProviderKind::Antigravity => unreachable!(),
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("spawn failed: {e}");
-                with_tracker(|g| { g.running.insert(ctx.key.clone(), false); g.pids.remove(&ctx.key); g.last_error.insert(ctx.key, msg.clone()); });
-                return Err(msg);
-            }
-        };
-        if let Some(pid) = child.id() { with_tracker(|g| g.pids.insert(ctx.key.clone(), pid)); }
-        let stderr_handle = child.stderr.take().map(|mut s| tokio::spawn(async move {
-            use tokio::io::AsyncReadExt;
-            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
-            while let Ok(n) = s.read(&mut chunk).await {
-                if n == 0 { break; }
-                buf.extend_from_slice(&chunk[..n.min((64usize * 1024).saturating_sub(buf.len()))]);
-            }
-            String::from_utf8_lossy(&buf).trim().to_owned()
-        }));
-        return match tokio::time::timeout(Duration::from_millis(900), child.wait()).await {
-            Ok(wait_res) => finish_cli_run(&ctx, wait_res, stderr_handle).await,
-            Err(_) => {
-                let provider = ctx.provider;
-                tokio::spawn(async move { let r = child.wait().await; let _ = finish_cli_run(&ctx, r, stderr_handle).await; });
-                Ok(SendSessionPromptResp::cli_ok(provider, "native_cli", None))
-            }
-        };
+            cwd: req.cwd.filter(|c| Path::new(c).is_dir()),
+            resume_id: rid.to_owned(), prompt, key: tracker_key(req.provider, &req.session_id),
+        }, CLI_REPLY_WAIT).await;
     }
     let resp = open_native_app(OpenNativeAppReq { provider: req.provider, prompt: Some(prompt), app_override: None, resume_id: req.resume_id, cwd: req.cwd, auto_paste: false, auto_send: false }).await?;
     Ok(SendSessionPromptResp { ok: resp.ok, mode: "native_app".into(), target: resp.app_opened, auto_sent: false, hint: Some("Copied safely to clipboard — select the matching conversation in Antigravity, then press ⌘V.".into()) })
 }
 
 pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
-    let key = tracker_key(req.provider, &req.session_id);
-    let pid = with_tracker(|g| { g.cancelled.insert(key.clone(), true); g.running.insert(key.clone(), false); g.last_error.remove(&key); g.pids.remove(&key) }).flatten();
+    let pid = with_tracker(|t| t.stop(&tracker_key(req.provider, &req.session_id))).and_then(|run| run.pid);
     if let Some(p) = pid { let _ = Command::new("/bin/kill").args(["-TERM", &p.to_string()]).status().await; }
     StopSessionRunResp { ok: true, stopped: pid.is_some() }
 }
@@ -3246,14 +3310,9 @@ mod tests {
             p
         }
         fn turn_state(&self, provider: ProviderKind, path: &Path) -> SessionTurnState {
-            let mtime = fs::metadata(path).unwrap().modified().unwrap();
-            let mut file = open_transcript(path).unwrap();
-            let len = file.metadata().unwrap().len();
-            let start = len.saturating_sub(TURN_TAIL_BYTES as u64);
-            file.seek(SeekFrom::Start(start)).unwrap();
-            let mut buf = Vec::new();
-            file.take(len - start).read_to_end(&mut buf).unwrap();
-            TurnFacts::from_tail(provider, &slice_turn_tail(&buf, len), mtime, path).evaluate(path, mtime, self.now, false)
+            let meta = fs::metadata(path).unwrap();
+            let (mtime, tail) = (meta.modified().unwrap(), read_turn_tail(open_transcript(path).unwrap(), meta.len()).unwrap());
+            TurnFacts::from_tail(provider, &tail, mtime, path).evaluate(path, mtime, self.now, false)
         }
         fn is_live(&self, p: ProviderKind, path: &Path) -> bool { self.turn_state(p, path).is_live }
         fn sqlite(&self, rel: &str, sql: &str) -> PathBuf {
@@ -3570,9 +3629,9 @@ mod tests {
         Arc::make_mut(&mut idx.claude_runtime).insert(sid.clone(), "idle".into());
         assert_eq!(scan(&idx).into_iter().find(|s| s.provider == ProviderKind::Claude).unwrap().status, "idle");
         let tk = tracker_key(ProviderKind::Claude, &sid);
-        with_tracker(|g| g.running.insert(tk.clone(), true));
+        let run = with_tracker(|t| t.begin(&tk));
         let tracked = scan(&idx);
-        with_tracker(|g| g.running.remove(&tk));
+        with_tracker(|t| t.settle(&tk, run, None));
         assert!(tracked.iter().all(|s| s.status == "active") && TRANSCRIPT_OPENS.get() == opens + 1);
     }
 
@@ -3978,6 +4037,170 @@ mod tests {
     }
 
     #[test]
+    fn a_run_settles_only_its_own_generation() {
+        let mut t = RunTracker::default();
+        let old = t.begin("claude:s");
+        t.set_pid("claude:s", old, Some(10));
+        assert_eq!(t.stop("claude:s"), Some(ActiveRun { generation: old, pid: Some(10) }));
+        assert!(t.stop("claude:s").is_none() && t.stopped.contains(&old));
+
+        let (new, other) = (t.begin("claude:s"), t.begin("claude:other"));
+        t.set_pid("claude:s", new, Some(20));
+        t.set_pid("claude:s", old, None);
+        t.settle("claude:s", old, Some("terminated".into()));
+        assert_eq!(t.running["claude:s"], ActiveRun { generation: new, pid: Some(20) });
+        assert!(t.last_error.is_empty() && t.stopped.is_empty());
+
+        t.settle("claude:s", new, Some("boom".into()));
+        assert!(t.own("claude:s", new).is_none() && t.own("claude:other", other).is_some() && t.last_error["claude:s"] == "boom");
+        t.begin("claude:s");
+        assert!(t.last_error.is_empty());
+    }
+
+    #[cfg(unix)]
+    mod cli_runs {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        /// Long enough for a loaded machine. Nothing here waits this long unless it is broken.
+        const PATIENT: Duration = Duration::from_secs(30);
+        /// Reports `PROMPT.up`, then ignores being stopped until the test writes `PROMPT.go` or ends.
+        const HOLD: &str = r#"trap '' TERM; : > "$prompt.up"; while [ -e "$0" ] && [ ! -e "$prompt.go" ]; do sleep 0.02; done"#;
+        const FAIL: &str = r#"echo "Error: $prompt failed" >&2; exit 1"#;
+        /// Starts a process that outlives the CLI and keeps its stderr open until the test ends.
+        const LEFTOVER: &str = r#"(while [ -e "$0" ]; do sleep 0.05; done) &"#;
+
+        /// A session whose provider CLI is a shell script, which gets the prompt as `$prompt` and runs next to its signal files.
+        struct CliSession { f: Fixture, provider: ProviderKind, id: String }
+
+        impl CliSession {
+            fn new(provider: ProviderKind, script: &str) -> Self {
+                let f = Fixture::new();
+                let bin = f.root.join("cli");
+                fs::write(&bin, format!("#!/bin/sh\nfor prompt; do :; done\ncd \"${{0%/*}}\" || exit\n{script}\n")).unwrap();
+                fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+                Self { f, provider, id: uuid::Uuid::new_v4().to_string() }
+            }
+            fn key(&self) -> String { tracker_key(self.provider, &self.id) }
+            fn ctx(&self, prompt: &str) -> CliRunCtx {
+                CliRunCtx {
+                    provider: self.provider, bin_name: "cli", bin: self.f.root.join("cli"), path_env: enriched_path(),
+                    cwd: None, resume_id: self.id.clone(), prompt: prompt.into(), key: self.key(),
+                }
+            }
+            fn run(&self) -> Option<ActiveRun> { with_tracker(|t| t.running.get(&self.key()).copied()) }
+            fn error(&self) -> Option<String> { with_tracker(|t| t.last_error.get(&self.key()).cloned()) }
+            fn release(&self, prompt: &str) { fs::write(self.f.root.join(format!("{prompt}.go")), "").unwrap(); }
+            async fn stop(&self) -> bool { stop_session_run(StopSessionRunReq { provider: self.provider, session_id: self.id.clone() }).await.stopped }
+            async fn until(&self, what: &str, ready: impl Fn() -> bool) {
+                let deadline = Instant::now() + PATIENT;
+                while !ready() {
+                    assert!(Instant::now() < deadline, "{what} never happened");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            async fn up(&self, prompt: &str) { let up = self.f.root.join(format!("{prompt}.up")); self.until("start of the CLI", || up.exists()).await; }
+            async fn settled(&self) { self.until("end of the run", || self.run().is_none()).await; }
+        }
+
+        #[tokio::test]
+        async fn a_stopped_run_never_touches_the_one_sent_right_after_it() {
+            let s = CliSession::new(ProviderKind::Claude, &format!("{HOLD}; {FAIL}"));
+            let stopped = tokio::spawn(run_cli_prompt(s.ctx("old"), PATIENT));
+            s.up("old").await;
+            let old = s.run().unwrap();
+            assert!(s.stop().await && s.run().is_none());
+
+            // The next prompt goes out while the stopped CLI is still shutting down.
+            assert_eq!(run_cli_prompt(s.ctx("new"), Duration::ZERO).await.unwrap().mode, "native_cli");
+            let new = s.run().unwrap();
+            assert!(new.generation > old.generation && new.pid.is_some() && new.pid != old.pid);
+            s.release("old");
+            assert_eq!(stopped.await.unwrap().unwrap().mode, "native_cli");
+            assert_eq!((s.run(), s.error()), (Some(new), None));
+
+            s.release("new");
+            s.settled().await;
+            assert_eq!(s.error().as_deref(), Some("Error: new failed"));
+        }
+
+        #[tokio::test]
+        async fn a_run_is_still_settled_after_its_caller_disconnects() {
+            let s = CliSession::new(ProviderKind::Claude, &format!("{HOLD}; {FAIL}"));
+            // The server drops a request's future when the client goes away, as the losing branch is dropped here.
+            tokio::select! {
+                reply = run_cli_prompt(s.ctx("hi"), PATIENT) => panic!("replied while the CLI was running: {reply:?}"),
+                () = s.up("hi") => {}
+            }
+            assert!(s.run().is_some_and(|run| run.pid.is_some()));
+            s.release("hi");
+            s.settled().await;
+            assert_eq!(s.error().as_deref(), Some("Error: hi failed"));
+        }
+
+        #[tokio::test]
+        async fn a_run_stopped_while_its_cli_is_starting_does_not_outlive_the_stop() {
+            let s = CliSession::new(ProviderKind::Claude, HOLD);
+            let key = s.key();
+            // Stops the run the moment it is listed, normally before the CLI has a pid. Nothing ever releases that CLI.
+            let stopper = std::thread::spawn(move || {
+                let run = loop {
+                    if let Some(run) = with_tracker(|t| t.stop(&key)) { break run; }
+                    std::thread::yield_now();
+                };
+                if let Some(pid) = run.pid { let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pid.to_string()]).status(); }
+            });
+            let sent = Instant::now();
+            assert_eq!(run_cli_prompt(s.ctx("hi"), PATIENT).await.unwrap().mode, "native_cli");
+            assert!(sent.elapsed() < PATIENT, "the CLI was still running");
+            assert_eq!((s.run(), s.error()), (None, None));
+            stopper.join().unwrap();
+        }
+
+        #[tokio::test]
+        async fn stopping_a_run_whose_cli_already_exited_signals_no_one() {
+            let s = CliSession::new(ProviderKind::Claude, &format!("{LEFTOVER} {FAIL}"));
+            let reply = tokio::spawn(run_cli_prompt(s.ctx("hi"), PATIENT));
+            s.until("exit of the CLI", || s.run().is_some_and(|run| run.pid.is_none())).await;
+            assert!(!s.stop().await && s.run().is_none());
+            assert_eq!(reply.await.unwrap().unwrap().mode, "native_cli");
+            assert_eq!((s.run(), s.error()), (None, None));
+        }
+
+        #[tokio::test]
+        async fn a_reply_reports_how_a_quick_run_ended() {
+            let s = CliSession::new(ProviderKind::Claude, &format!("case $prompt in ok) exit 0;; leftover) {LEFTOVER} esac; {FAIL}"));
+            let failed = |prompt: &str| Some(format!("Error: {prompt} failed"));
+            for (prompt, error) in [("bad", failed("bad")), ("ok", None), ("leftover", failed("leftover"))] {
+                assert_eq!(run_cli_prompt(s.ctx(prompt), PATIENT).await.err(), error);
+                assert_eq!((s.run(), s.error()), (None, error));
+            }
+            let missing = CliRunCtx { bin: s.f.root.join("missing"), ..s.ctx("hi") };
+            let error = run_cli_prompt(missing, PATIENT).await.unwrap_err();
+            assert!(error.starts_with("spawn failed: "));
+            assert_eq!((s.run(), s.error()), (None, Some(error)));
+        }
+
+        #[tokio::test]
+        async fn codex_prompts_queue_behind_an_active_writer() {
+            let s = CliSession::new(ProviderKind::Codex, &format!(
+                "if [ \"$1\" = queue ]; then echo \"$prompt\" >> queued; exit 0; fi; {HOLD}; echo 'thread already has an active writer' >&2; exit 1"
+            ));
+            let first = tokio::spawn(run_cli_prompt(s.ctx("first"), PATIENT));
+            s.up("first").await;
+            let run = s.run();
+            assert!(run.is_some());
+            // A second prompt joins the active run. The first one falls back to the queue once its CLI meets another writer.
+            assert_eq!(run_cli_prompt(s.ctx("second"), PATIENT).await.unwrap().mode, "native_cli_queued");
+            assert_eq!(s.run(), run);
+            s.release("first");
+            assert_eq!(first.await.unwrap().unwrap().mode, "native_cli_queued");
+            assert_eq!((s.run(), s.error()), (None, None));
+            assert_eq!(fs::read_to_string(s.f.root.join("queued")).unwrap(), "--message=second\n--message=first\n");
+        }
+    }
+
+    #[test]
     fn antigravity_long_tool_loop_stays_live_even_when_last_chat_bubble_is_old() {
         let f = Fixture::new();
         assert!(f.is_live(ProviderKind::Antigravity, &f.write("l.jsonl", &[json!({"type":"USER_INPUT","created_at":f.time(1200),"content":"run"}), json!({"type":"GENERIC","status":"DONE","created_at":f.now})], 0)));
@@ -4067,6 +4290,8 @@ mod tests {
         let other = f.write("other.jsonl", &[json!({"type":"event_msg","payload":{"source":"exec","thread_source":"subagent"}})], 0);
         let garbage = f.root.join("garbage.jsonl"); fs::write(&garbage, "not json\n").unwrap();
         assert_eq!((codex_head_flags(&other).unwrap(), codex_head_flags(&garbage).unwrap()), ((false, false), (false, false)));
+        let damaged = f.root.join("damaged.jsonl"); fs::write(&damaged, b"{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"\xff\",\"thread_source\":\"subagent\"}}\n").unwrap();
+        assert_eq!(codex_head_flags(&damaged).unwrap(), (true, true));
         assert!(codex_head_flags(&f.root.join("missing.jsonl")).is_err());
         let file = f.file(f.write("once.jsonl", &[json!({"type":"session_meta","payload":{"source":"exec"}})], 0));
         let before = TRANSCRIPT_OPENS.get();
@@ -4813,5 +5038,65 @@ mod tests {
         let ag_hit = f.search("한글폴더", Some(ProviderKind::Antigravity), 10);
         assert_eq!(ag_hit.len(), 1);
         assert_eq!(ag_hit[0].match_role, "user");
+    }
+
+    #[test]
+    fn lossy_line_scanner_and_turn_tail_handle_crlf_skip_bounds_and_invalid_utf8() {
+        let mut lines = Vec::new();
+        for_each_lossy_line(b"partial-head\r\nfirst\r\n\r\nsecond\n\xffbad\npartial-tail", true, true, |l| {
+            lines.push(l.to_owned());
+        });
+        assert_eq!(lines, vec!["first", "second", "\u{fffd}bad"]);
+
+        let mut no_nl = Vec::new();
+        for_each_lossy_line(b"single_without_newline", true, false, |l| no_nl.push(l.to_owned()));
+        assert!(no_nl.is_empty());
+
+        assert_eq!(slice_turn_tail(b"partial\nkept-1\nkept-2\n", TURN_TAIL_BYTES as u64 + 64), "kept-1\nkept-2\n");
+        assert_eq!(slice_turn_tail(b"no-newline-anywhere", TURN_TAIL_BYTES as u64 + 64), "");
+    }
+
+    #[test]
+    fn turn_tail_keeps_a_first_record_that_starts_exactly_at_the_window() {
+        let f = Fixture::new();
+        let path = f.root.join("edges.jsonl");
+        // The first size is read in one go. The second takes the summary's two windows and the streaming full scan.
+        for len in [2 * TURN_TAIL_BYTES, 5 * TURN_TAIL_BYTES] {
+            // Where the record starts, counted from the first byte of the window.
+            for (offset, kept) in [(1, true), (0, true), (-1, false)] {
+                let start = (len - TURN_TAIL_BYTES).checked_add_signed(offset).unwrap();
+                let mut text = vec![b'x'; len];
+                text[0] = 0xff;
+                text[start - 1..start + 6].copy_from_slice(b"\nfirst\n");
+                text[len - 6..].copy_from_slice(b"\nlast\n");
+                fs::write(&path, &text).unwrap();
+                let expected = &text[if kept { start } else { start + 6 }..];
+                let scan = |full| {
+                    let mut initials = String::new();
+                    let tail = scan_transcript(&path, full, 1024, 2 * TURN_TAIL_BYTES, true, |_| true, |l| initials.extend(l.chars().next())).unwrap().unwrap();
+                    (initials, tail)
+                };
+                let (all, full) = scan(true);
+                assert_eq!(all, "\u{fffd}fxl", "every line of {len} bytes");
+                for (reader, tail) in [("tail", read_turn_tail(open_transcript(&path).unwrap(), len as u64).unwrap()), ("summary", scan(false).1), ("full", full)] {
+                    assert!(tail.as_bytes() == expected, "{reader} read of {len} bytes, record at {offset}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn summary_windows_deliver_every_line_they_hold_whole_exactly_once() {
+        let f = Fixture::new();
+        let path = f.root.join("windows.jsonl");
+        fs::write(&path, b"a1\nb\xff\nc3\nd4\ne5\nf6\n").unwrap();
+        for (head, tail) in (0..18).flat_map(|head| (0..18 - head).map(move |tail| (head, tail))) {
+            let mut lines = Vec::new();
+            scan_transcript(&path, false, head, tail, false, |_| true, |l| lines.push(l.to_owned())).unwrap();
+            // Line `i` spans bytes `3i..3i + 2`, with its newline after that.
+            let expected: Vec<_> = ["a1", "b\u{fffd}", "c3", "d4", "e5", "f6"].into_iter().enumerate()
+                .filter(|(i, _)| 3 * i + 2 <= head || 3 * i >= 18 - tail).map(|(_, l)| l).collect();
+            assert_eq!(lines, expected, "head {head}, tail {tail}");
+        }
     }
 }

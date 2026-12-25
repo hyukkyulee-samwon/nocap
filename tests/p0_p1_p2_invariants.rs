@@ -68,6 +68,10 @@ mod chat_api {
             Provider::Antigravity => ProviderKind::Antigravity,
         }
     }
+
+    pub(crate) mod desktop_harness {
+        pub(crate) fn attachment_display_name(_: &str) -> Option<String> { None }
+    }
 }
 
 // Pure crate-root auto-redeem helpers expected by `src/notifier.rs` (mirrors `src/main.rs`).
@@ -278,7 +282,7 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        drop(fs::remove_dir_all(&self.0));
     }
 }
 

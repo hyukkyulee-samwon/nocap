@@ -459,7 +459,7 @@ fn pinned_edge_client(host: &str, addr: SocketAddr) -> Option<reqwest::Client> {
         .resolve(host, addr)
         .build()
         .ok()?;
-    if clients.len() >= MAX_CLIENTS { clients.remove(0); }
+    if clients.len() >= MAX_CLIENTS { drop(clients.try_remove(0)); }
     clients.push((host.to_owned(), addr, client.clone()));
     Some(client)
 }
@@ -535,7 +535,11 @@ fn run_cli(binary: &Path, args: &[&str], limit: Duration, with_stderr: bool) -> 
     let (mut output, mut buf) = (Vec::new(), [0u8; 8192]);
     let drained = loop {
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() || stdout.set_read_timeout(Some(rem)).is_err_and(|e| e.kind() != ErrorKind::InvalidInput) {
+        if rem.is_zero()
+            || stdout
+                .set_read_timeout(Some(rem))
+                .is_err_and(|e| !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::NotConnected))
+        {
             break false;
         }
         match stdout.read(&mut buf) {
@@ -769,7 +773,7 @@ async fn probe_local_quicktunnel_metrics(metrics_addr: &str, expected_url: &str)
     let Ok(resp) = probe_http().get(format!("http://{metrics_addr}/quicktunnel")).timeout(Duration::from_millis(800)).send().await else { return false };
     let Ok(resp) = resp.error_for_status() else { return false };
     let Ok(info) = resp.json::<Info>().await else { return false };
-    let host = info.hostname.trim_start_matches("https://").trim_end_matches('/');
+    let host = info.hostname.trim_prefix("https://").trim_end_matches('/');
     !host.is_empty() && format!("https://{host}") == expected_url
 }
 
@@ -826,6 +830,7 @@ async fn kill_persisted_cloudflare(sidecar_path: Option<&Path>) {
     }
 }
 
+#[optimize(speed)]
 fn is_http_101_upgrade(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"HTTP/1.1 101 ") { return false; }
     let head_len = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(bytes.len().min(2048));
@@ -833,6 +838,7 @@ fn is_http_101_upgrade(bytes: &[u8]) -> bool {
         .is_ok_and(|h| h.to_ascii_lowercase().contains("upgrade:"))
 }
 
+#[optimize(speed)]
 fn detect_101_upgrade(head: &mut Vec<u8>, chunk: &[u8]) -> bool {
     if is_http_101_upgrade(chunk) { return true; }
     const MAX_HEAD: usize = 512;
@@ -2073,7 +2079,10 @@ mod tunnel_tests {
             wait_until("not republished", || published() >= 2 && config.exists()).await;
             assert!(!watcher.is_finished());
             let other = r#"{"Web":{"host.test:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:6000"}}}}}"#;
-            fs::write(&config, other).unwrap(); check_now.notify_one();
+            let other_tmp = cli.0.with_file_name("config.other");
+            fs::write(&other_tmp, other).unwrap();
+            fs::rename(&other_tmp, &config).unwrap();
+            check_now.notify_one();
             let (tunnel, reason) = timeout(Duration::from_secs(3), watcher).await.expect("takeover missed").unwrap();
             assert_eq!((reason.as_str(), published()), (SERVE_PORT_IN_USE, 2));
             drop(tunnel); tokio::time::sleep(Duration::from_millis(150)).await;

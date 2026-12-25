@@ -230,10 +230,8 @@ pub(crate) async fn collect_git_output(mut cmd: Command, limit: usize) -> Option
     if bytes.len() == limit {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(pos) => bytes.truncate(pos + 1),
-            None => bytes.clear(),
-        }
+        let keep = bytes.rsplit_once(|&b| b == b'\n').map_or(0, |(head, _)| head.len() + 1);
+        bytes.truncate(keep);
     } else {
         let status = child.wait().await.ok()?;
         if killed_by_signal(&status) || !status.success() {
@@ -243,6 +241,7 @@ pub(crate) async fn collect_git_output(mut cmd: Command, limit: usize) -> Option
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[inline]
 async fn inspect_git_workspace(
     cwd: &str,
     ceiling_dir: Option<&std::path::Path>,
@@ -325,6 +324,7 @@ async fn inspect_git_workspace(
     })
 }
 
+#[optimize(size)]
 pub async fn build_recovery_context(
     harness: &HarnessManager,
     thread_id: &str,
@@ -416,6 +416,7 @@ fn thread_recovery_gate(manager_id: usize, thread_id: &str) -> Arc<AsyncMutex<()
     )
 }
 
+#[optimize(size)]
 pub async fn recover_thread(
     harness: &HarnessManager,
     thread_id: &str,

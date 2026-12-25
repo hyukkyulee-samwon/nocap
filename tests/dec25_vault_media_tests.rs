@@ -256,7 +256,7 @@ mod dec25 {
         pairs.iter().map(|(k, v)| (header::HeaderName::from_static(k), HeaderValue::from_str(v).unwrap())).collect()
     }
     fn percent(text: &str) -> String { text.bytes().map(|b| format!("%{b:02X}")).collect() }
-    fn head<'a>(res: &'a Response, name: header::HeaderName) -> &'a str { res.headers().get(name).map_or("", |v| v.to_str().unwrap()) }
+    fn head(res: &Response, name: header::HeaderName) -> &str { res.headers().get(name).map_or("", |v| v.to_str().unwrap()) }
     async fn bytes(res: Response) -> Bytes { to_bytes(res.into_body(), usize::MAX).await.unwrap() }
     async fn body_json(res: Response) -> Value { serde_json::from_slice(&bytes(res).await).unwrap() }
     async fn upload(dir: &Path, name: &str, mime: &str, body: &[u8]) -> Value {

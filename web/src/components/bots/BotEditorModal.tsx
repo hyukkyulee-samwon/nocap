@@ -352,7 +352,7 @@ export function BotEditorModal({
 
   // Clear pinned account if provider filter no longer matches it
   useEffect(() => {
-    if (!accountId) return;
+    if (!accountId || !accounts.length) return;
     if (providerRoute !== 'auto' && !accounts.some(a => a.id === accountId && a.provider === providerRoute)) {
       // An account that disappeared is not a user edit, so it must not make the form look unsaved.
       const base = baselineRef.current;
