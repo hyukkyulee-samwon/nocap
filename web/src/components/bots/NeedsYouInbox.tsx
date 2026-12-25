@@ -1,7 +1,8 @@
-import { memo, useEffect, useId, useImperativeHandle, useRef, useState, type FocusEvent, type Ref } from 'react';
+import { memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FocusEvent, type Ref } from 'react';
 import {
   CheckCircle2,
   Clock,
+  Copy,
   EyeOff,
   FileDiff,
   GitBranch,
@@ -180,6 +181,65 @@ function actionButtonClass(action: NeedsYouAction): { className: string; tone?: 
   };
 }
 
+/** The server accepts this for any pending item, whether or not it suggests it. */
+const SNOOZE_ACTION: NeedsYouAction = {
+  id: 'snooze_4h',
+  label_en: 'Keep 4h longer',
+  label_ko: '4시간 더 보관',
+  style: 'secondary',
+};
+
+/** How long a freshly shown confirm row ignores clicks, so a double-click cannot answer it. */
+const CONFIRM_GUARD_MS = 700;
+
+interface ArmedAction {
+  itemId: string;
+  actionId: string;
+  armedAt: number;
+}
+
+/** Merging and anything that deletes a worktree. The server also deletes it on a plain dismiss. */
+function needsConfirm(item: NeedsYouItem, actionId: string): boolean {
+  if (actionId === 'merge_worktree') return true;
+  return (actionId === 'discard_worktree' || actionId === 'dismiss') && Boolean(item.worktree_path?.trim());
+}
+
+function CopyButton({ value, label, lang }: { value: string; label: string; lang: Lang }) {
+  const t = botsTr(lang);
+  const [result, setResult] = useState<{ ok: boolean } | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(null), 1_800);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setResult({ ok: true });
+    } catch {
+      setResult({ ok: false });
+    }
+  };
+
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] text-[var(--ink-muted)]">
+      <button
+        type="button"
+        onClick={() => void copy()}
+        aria-label={label}
+        title={label}
+        className="te-key inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px]"
+      >
+        <Copy className="h-3 w-3" aria-hidden />
+      </button>
+      <span role="status" className={result ? undefined : 'sr-only'}>
+        {result && (result.ok ? t('복사됨', 'Copied') : t('복사 실패', 'Copy failed'))}
+      </span>
+    </span>
+  );
+}
+
 export const NeedsYouInbox = memo(function NeedsYouInbox({
   ref,
   items,
@@ -244,8 +304,48 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
     el.focus({ preventScroll: true });
   }, [highlightId, highlightMissing]);
 
+  const [armed, setArmed] = useState<ArmedAction | null>(null);
+  const lastArmed = useRef<ArmedAction | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (privacy || presentationMode) setArmed(null);
+  }, [privacy, presentationMode]);
+
+  useEffect(() => {
+    if (armed && !items.some(i => i.id === armed.itemId && i.status === 'pending')) setArmed(null);
+  }, [armed, items]);
+
+  // Swapping the row removes the focused button. Pick focus up again only if nothing else has taken it.
+  useLayoutEffect(() => {
+    const previous = lastArmed.current;
+    lastArmed.current = armed;
+    if (armed) {
+      cancelRef.current?.focus();
+      return;
+    }
+    if (!previous || (document.activeElement && document.activeElement !== document.body)) return;
+    const card = sectionRef.current?.querySelector<HTMLElement>(`[data-ny-card-id="${CSS.escape(previous.itemId)}"]`);
+    const button = card?.querySelector<HTMLElement>(`[data-ny-action="${CSS.escape(previous.actionId)}"]`);
+    for (const el of [button, card, sectionRef.current]) {
+      el?.focus({ preventScroll: true });
+      if (el && document.activeElement === el) break;
+    }
+  }, [armed]);
+
+  const respond = async (item: NeedsYouItem, actionId: string) => {
+    if (presentationMode || (actionId === 'merge_worktree' && blindMergeBlocked)) return;
+    await onRespond(item, actionId, notes[item.id] ?? '');
+  };
+  const isGuarded = (a: ArmedAction) => performance.now() - a.armedAt < CONFIRM_GUARD_MS;
+  const confirmArmed = (item: NeedsYouItem, current: ArmedAction) => {
+    if (isGuarded(current)) return;
+    void respond(item, current.actionId).finally(() => setArmed(cur => (cur === current ? null : cur)));
+  };
+
   return (
-    <section className="space-y-3">
+    <section ref={sectionRef} tabIndex={-1} className="space-y-3 outline-none">
       {/* Filter & Refresh Strip */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SegmentedControl
@@ -321,6 +421,48 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
             const botLabel = maskBotName(item.bot_name, botIdx, presentationMode);
             const hasMergeAction =
               isPending && item.suggested_actions.some(act => act.id === 'merge_worktree');
+            const actions =
+              item.expires_at && !item.suggested_actions.some(act => act.id === SNOOZE_ACTION.id)
+                ? [...item.suggested_actions, SNOOZE_ACTION]
+                : item.suggested_actions;
+            const armedHere = armed?.itemId === item.id ? armed : null;
+            const armedAction = armedHere && actions.find(act => act.id === armedHere.actionId);
+            // Next to "Cancel", a plain "Dismiss" would read as a second way out.
+            const confirmAction: NeedsYouAction | null | undefined =
+              armedAction?.id === 'dismiss'
+                ? { ...armedAction, label_en: 'Dismiss and delete', label_ko: '닫고 삭제', style: 'danger' }
+                : armedAction;
+            const confirmTextId = `${headingId}-confirm`;
+
+            const actionButton = (act: NeedsYouAction, onClick: () => void) => {
+              const { className, tone } = actionButtonClass(act);
+              const thisBusy = Boolean(busyKeys?.has(`${item.id}:${act.id}`));
+              const isBlindMerge = act.id === 'merge_worktree' && blindMergeBlocked;
+              return (
+                <button
+                  key={act.id}
+                  type="button"
+                  data-tone={tone}
+                  data-ny-action={act.id}
+                  // The busy button itself is only aria-disabled: disabling it would drop keyboard focus.
+                  disabled={presentationMode || isBlindMerge || (itemBusy && !thisBusy)}
+                  aria-disabled={thisBusy || undefined}
+                  aria-busy={thisBusy || undefined}
+                  title={
+                    presentationMode
+                      ? txt.demoReadOnlyBanner
+                      : isBlindMerge
+                        ? txt.privacyMergeBlockedHint
+                        : undefined
+                  }
+                  onClick={() => { if (!itemBusy) onClick(); }}
+                  className={`${className} aria-disabled:cursor-not-allowed aria-disabled:opacity-45`}
+                >
+                  {thisBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+                  <span>{ko ? act.label_ko : act.label_en}</span>
+                </button>
+              );
+            };
 
             return (
               <article
@@ -332,6 +474,18 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                 data-active={isHighlighted ? 'true' : undefined}
                 onPointerDown={() => onFocusItem?.(item.id)}
                 onFocus={e => onFocusItem?.(item.id, isCardFocusVisible(e))}
+                onKeyDown={e => {
+                  // A held Enter would keep arming and cancelling the confirm row.
+                  if (e.key === 'Enter' && e.repeat && e.target instanceof HTMLButtonElement) {
+                    e.preventDefault();
+                    return;
+                  }
+                  if (!armedAction || e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  // Escape answers the confirm row only, not the list shortcuts in BotsView.
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!itemBusy) setArmed(null);
+                }}
                 // The highlight style is unlayered CSS with its own box-shadow, so there the ring has to be important.
                 className={`bento-card min-w-0 scroll-mt-20 scroll-mb-4 space-y-3 p-4 outline-none ${
                   isFocused && focusVisible ? `${CARD_FOCUS_RING} ${isHighlighted ? 'ring-2!' : ''}` : ''
@@ -363,6 +517,9 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                           <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
                           <span className="min-w-0 truncate">{item.worktree_branch}</span>
                         </span>
+                      )}
+                      {item.worktree_branch && !privacy && !presentationMode && (
+                        <CopyButton value={item.worktree_branch} label={t('브랜치 이름 복사', 'Copy branch name')} lang={lang} />
                       )}
                     </div>
                     <h3 id={headingId} className="min-w-0 break-words wrap-anywhere text-[13.5px] font-bold text-[var(--ink)]">
@@ -409,8 +566,13 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                 </p>
 
                 {item.worktree_path && !privacy && (
-                  <div className="min-w-0 truncate break-all font-mono-num text-[11px] text-[var(--ink-muted)]">
-                    {t('워크트리 경로', 'Worktree')}: {maskBotPath(item.worktree_path, privacy, presentationMode)}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="min-w-0 truncate break-all font-mono-num text-[11px] text-[var(--ink-muted)]">
+                      {t('워크트리 경로', 'Worktree')}: {maskBotPath(item.worktree_path, privacy, presentationMode)}
+                    </div>
+                    {!presentationMode && (
+                      <CopyButton value={item.worktree_path} label={t('워크트리 경로 복사', 'Copy worktree path')} lang={lang} />
+                    )}
                   </div>
                 )}
 
@@ -451,34 +613,60 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                       aria-label={txt.nyNotePlaceholder}
                       className="w-full rounded-[6px] border px-2.5 py-1.5 text-xs disabled:opacity-45"
                     />
-                    <div className="flex flex-wrap items-center gap-2">
-                      {item.suggested_actions.map(act => {
-                        const { className, tone } = actionButtonClass(act);
-                        const thisBusy = Boolean(busyKeys?.has(`${item.id}:${act.id}`));
-                        const isBlindMerge = act.id === 'merge_worktree' && blindMergeBlocked;
-                        const label = ko ? act.label_ko : act.label_en;
-                        return (
+                    {armedHere && armedAction && confirmAction ? (
+                      <div
+                        key="confirm"
+                        role="group"
+                        aria-label={ko ? confirmAction.label_ko : confirmAction.label_en}
+                        aria-describedby={confirmTextId}
+                        className="space-y-2"
+                      >
+                        <p id={confirmTextId} className="text-xs leading-relaxed text-[var(--ink)]">
+                          {armedAction.id === 'merge_worktree'
+                            ? t(
+                                '기본 체크아웃의 브랜치에 병합한 뒤 이 워크트리를 삭제합니다. 커밋되지 않은 민감 파일(.env, 키, .claude/ 등)과 Git 무시 파일은 병합되지 않고 함께 삭제됩니다.',
+                                'Merges into the branch in your main checkout, then deletes this worktree. Uncommitted sensitive files (.env, keys, .claude/ and similar) and git-ignored files are not merged and are deleted with it.',
+                              )
+                            : t(
+                                '이 워크트리와 병합되지 않은 변경을 삭제합니다. 여기서는 되돌릴 수 없습니다.',
+                                "Deletes this worktree and its unmerged changes. This can't be undone here.",
+                              )}
+                          {armedAction.id === 'merge_worktree' && (
+                            <>
+                              {' '}
+                              {t(
+                                '여기 표시되는 Diff는 전체가 아닐 수 있습니다. 병합하기 전에 워크트리에서 전체 변경을 확인하세요.',
+                                'The diff shown here may be incomplete. Review the full changes in the worktree before merging.',
+                              )}
+                            </>
+                          )}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
-                            key={act.id}
+                            ref={cancelRef}
                             type="button"
-                            data-tone={tone}
-                            disabled={presentationMode || itemBusy || isBlindMerge}
-                            title={
-                              presentationMode
-                                ? txt.demoReadOnlyBanner
-                                : isBlindMerge
-                                  ? txt.privacyMergeBlockedHint
-                                  : undefined
-                            }
-                            onClick={() => void onRespond(item, act.id, note)}
-                            className={className}
+                            disabled={itemBusy}
+                            onClick={() => { if (!isGuarded(armedHere)) setArmed(null); }}
+                            className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
                           >
-                            {thisBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
-                            <span>{label}</span>
+                            {txt.btnCancel}
                           </button>
-                        );
-                      })}
-                    </div>
+                          {actionButton(confirmAction, () => confirmArmed(item, armedHere))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div key="actions" className="flex flex-wrap items-center gap-2">
+                        {actions.map(act =>
+                          actionButton(act, () => {
+                            if (needsConfirm(item, act.id)) {
+                              setArmed({ itemId: item.id, actionId: act.id, armedAt: performance.now() });
+                            } else {
+                              void respond(item, act.id);
+                            }
+                          }),
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dashed border-[var(--border)] pt-2.5 font-mono-num text-[11px] text-[var(--ink-muted)]">
