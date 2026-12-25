@@ -42,6 +42,8 @@ struct StoreInner {
     data: StdRwLock<Arc<PersistedStore>>,
     generation: AtomicU64,
     load_failed: AtomicBool,
+    /// The legacy store exists but could not be migrated. Saving would create `store.json` and hide it for good.
+    legacy_pending: bool,
     commit: StdMutex<CommitQueue>,
 }
 
@@ -62,23 +64,25 @@ impl Store {
     fn load_from_dir(dir: PathBuf, legacy: Option<PathBuf>) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("store.json");
+        let mut legacy_pending = false;
         if !path.exists()
             && let Some(leg) = legacy.filter(|p| p.exists())
-            && std::fs::copy(&leg, &path).is_ok()
+            && let Err(e) = read_store(&leg).map_err(|e| e.to_string()).and_then(|raw| publish_0600(&path, &path, &raw))
         {
-            #[cfg(unix)]
-            { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+            tracing::error!("Failed to migrate the legacy store.json: {e}");
+            // Another process may have migrated it in the meantime.
+            legacy_pending = !path.exists();
         }
-        let mut load_failed = false;
+        let mut load_failed = legacy_pending;
         let mut data = if path.exists() {
             let fallback = |tag: &str, err: &dyn std::fmt::Display, lf: &mut bool| {
                 tracing::error!("Failed to load store.json ({tag}): {err}; backing up");
-                let _ = std::fs::copy(&path, path.with_extension(format!("json.{tag}.{}.bak", Utc::now().timestamp())));
+                if let Err(e) = backup_store(&path, tag) { tracing::error!("Failed to back up store.json ({tag}): {e}"); }
                 *lf = true;
                 PersistedStore { ledger_version: 2, ..Default::default() }
             };
-            match std::fs::read(&path) {
-                Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|e| fallback("corrupt", &e, &mut load_failed)),
+            match read_store(&path) {
+                Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|e| fallback("corrupt", &json_error_position(&e), &mut load_failed)),
                 Err(e) => fallback("readerr", &e, &mut load_failed),
             }
         } else { PersistedStore::default() };
@@ -99,19 +103,30 @@ impl Store {
         });
         dirty |= data.active_api_accounts.len() != prev_pins;
         if dirty && !load_failed { let _ = write_json_atomic_0600(&path, &data); }
-        Self::from_data(path, data, load_failed)
+        if load_failed {
+            // An orphan may be the only good copy left. Under a `.bak` name, later sweeps leave it alone.
+            for tmp in stale_store_tmps(&dir, TMP_QUARANTINE_AGE) {
+                let mut kept = tmp.clone().into_os_string();
+                kept.push(".bak");
+                if let Err(e) = std::fs::rename(&tmp, &kept) { tracing::warn!("Could not keep a store.json temp file as a backup: {e}"); }
+            }
+        } else {
+            let swept = sweep_stale_store_tmp(&dir, TMP_ORPHAN_AGE);
+            if swept > 0 { tracing::info!("Removed {swept} stale store.json temp file(s)"); }
+        }
+        Self::from_data(path, data, load_failed, legacy_pending)
     }
 
     #[cfg(test)]
     pub(crate) fn test_fixture(data: PersistedStore) -> Self {
-        Self::from_data(std::env::temp_dir().join(format!("nocap-store-test-{}.json", uuid::Uuid::new_v4())), data, false)
+        Self::from_data(std::env::temp_dir().join(format!("nocap-store-test-{}.json", uuid::Uuid::new_v4())), data, false, false)
     }
 
-    fn from_data(path: PathBuf, data: PersistedStore, load_failed: bool) -> Self {
+    fn from_data(path: PathBuf, data: PersistedStore, load_failed: bool, legacy_pending: bool) -> Self {
         Self {
             inner: Arc::new(StoreInner {
                 path, data: StdRwLock::new(Arc::new(data)), generation: AtomicU64::new(0),
-                load_failed: AtomicBool::new(load_failed),
+                load_failed: AtomicBool::new(load_failed), legacy_pending,
                 commit: StdMutex::new(CommitQueue { staged: None, next_seq: 0, flushing: false, waiters: Vec::new() }),
             }),
         }
@@ -435,12 +450,13 @@ async fn run_flusher(inner: Arc<StoreInner>) {
 }
 
 fn persist_snapshot_blocking(inner: &StoreInner, snap: &PersistedStore) -> Result<(), String> {
+    if inner.legacy_pending {
+        return Err("이전 token-radar/store.json을 옮기지 못해 저장을 중단했습니다. 파일 권한과 디스크 공간을 확인한 뒤 다시 실행해 주세요.".into());
+    }
     if inner.load_failed.load(Ordering::Acquire) {
-        if inner.path.exists() {
-            let bak = inner.path.with_extension(format!("json.recovery.{}.bak", Utc::now().timestamp()));
-            if std::fs::copy(&inner.path, &bak).is_err() {
-                return Err("store.json 복구 백업 실패로 덮어쓰기를 중단했습니다".into());
-            }
+        if inner.path.exists() && let Err(e) = backup_store(&inner.path, "recovery") {
+            tracing::error!("Failed to back up store.json (recovery): {e}");
+            return Err("store.json 복구 백업 실패로 덮어쓰기를 중단했습니다".into());
         }
         inner.load_failed.store(false, Ordering::Release);
     }
@@ -448,20 +464,96 @@ fn persist_snapshot_blocking(inner: &StoreInner, snap: &PersistedStore) -> Resul
 }
 
 pub fn write_json_atomic_0600<T: serde::Serialize>(path: &Path, data: &T) -> Result<(), String> {
-    use std::io::Write;
     let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
+    publish_0600(path, path, &bytes)
+}
+
+/// Writes `bytes` to a new 0600 temp file and renames it onto `dest`, which must be in the same directory as `store`.
+/// The temp file is named after `store`, never after `dest`: the sweeps here and in `notifier` match that name.
+fn publish_0600(store: &Path, dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = store.parent() { let _ = std::fs::create_dir_all(parent); }
+    let tmp = store.with_extension(format!("json.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
     let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
     drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
+    std::fs::rename(&tmp, dest).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
+}
+
+/// Copies the store byte for byte to a 0600 `store.json.<tag>.<unix_s>.bak`. `fs::copy` would keep a looser source mode.
+fn backup_store(path: &Path, tag: &str) -> Result<(), String> {
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    publish_0600(path, &path.with_extension(format!("json.{tag}.{}.bak", Utc::now().timestamp())), &raw)
+}
+
+/// Reads the store, first taking away any access that group or others have to it.
+fn read_store(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = file.metadata()
+            && meta.is_file()
+            && meta.permissions().mode() & 0o077 != 0
+            && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!("Could not restrict store.json to its owner: {e}");
+        }
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+/// Where parsing failed. The error's own message can quote a value from the file, which may be a credential.
+fn json_error_position(e: &serde_json::Error) -> String {
+    format!("{:?} error at line {} column {}", e.classify(), e.line(), e.column())
+}
+
+/// Far longer than any write takes, so another live process never loses a temp file it is still using.
+const TMP_ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Shorter than `TMP_ORPHAN_AGE` because the file is only renamed: a writer that is still alive gets an error, not a loss.
+const TMP_QUARANTINE_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Deletes `store.json` temp files that a crashed process left in `dir`, and returns how many were removed.
+fn sweep_stale_store_tmp(dir: &Path, min_age: std::time::Duration) -> usize {
+    stale_store_tmps(dir, min_age).iter().filter(|tmp| std::fs::remove_file(tmp).is_ok()).count()
+}
+
+/// `store.json` temp files of other processes that are at least `min_age` old.
+/// Only regular files named the way `publish_0600` names them are considered.
+fn stale_store_tmps(dir: &Path, min_age: std::time::Duration) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let now = std::time::SystemTime::now();
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_foreign_tmp = name.to_str()
+            .and_then(|n| n.strip_prefix("store.json.")?.strip_suffix(".tmp")?.split_once('.'))
+            .is_some_and(|(pid, id)| {
+                pid.parse::<u32>().is_ok_and(|pid| pid != std::process::id())
+                    && id.len() == 32
+                    && uuid::Uuid::try_parse(id).is_ok()
+            });
+        // `DirEntry::metadata` does not follow symlinks, so `is_file` rejects them too.
+        if is_foreign_tmp
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && let Ok(modified) = meta.modified()
+            && now.duration_since(modified).is_ok_and(|age| age >= min_age)
+        {
+            stale.push(entry.path());
+        }
+    }
+    stale
 }
 
 fn env_data_dir() -> Option<PathBuf> { std::env::var_os("NOCAP_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) }
@@ -827,5 +919,178 @@ mod tests {
         assert_eq!(store.accounts[0].source, AccountSource::OAuth);
         assert_eq!(store.accounts[0].billing.monthly_cost, Some(200.0));
         assert!(!dedup_codex_accounts(&mut store));
+    }
+
+    fn temp_base() -> PathBuf { std::env::temp_dir().join(format!("nocap-store-test-{}", uuid::Uuid::new_v4())) }
+
+    /// Indented, unlike what the app writes, so a copy can be told apart from a rewrite.
+    #[cfg(unix)]
+    fn indented_store() -> Vec<u8> { serde_json::to_vec_pretty(&PersistedStore { ledger_version: 2, ..Default::default() }).unwrap() }
+
+    #[cfg(unix)]
+    fn write_with_mode(path: &Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Files in `dir` whose name starts with `prefix` and ends with `suffix`.
+    #[cfg(unix)]
+    fn files_named(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix)))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_migration_copies_the_bytes_into_a_private_store() {
+        let base = temp_base();
+        let raw = indented_store();
+        let legacy = base.join("token-radar/store.json");
+        write_with_mode(&legacy, &raw, 0o644);
+        let store = Store::load_from_base(base.clone());
+        assert_eq!((std::fs::read(&legacy).unwrap(), mode_of(&legacy)), (raw.clone(), 0o600));
+        assert_eq!(store.store_path(), &base.join("nocap/store.json"));
+        assert_eq!((std::fs::read(store.store_path()).unwrap(), mode_of(store.store_path())), (raw, 0o600));
+        assert!(files_named(&base.join("nocap"), "store.json.", ".tmp").is_empty());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_legacy_migration_blocks_saves_and_is_retried() {
+        let base = temp_base();
+        let (path, legacy) = (base.join("nocap/store.json"), base.join("token-radar/store.json"));
+        // A directory exists but cannot be read as a file.
+        std::fs::create_dir_all(&legacy).unwrap();
+        let store = Store::load_from_base(base.clone());
+        assert!(store.set_sync_interval_mins(15).await.is_err());
+        assert!(!path.exists(), "an empty store.json would hide the legacy store");
+
+        std::fs::remove_dir(&legacy).unwrap();
+        write_json_atomic_0600(&legacy, &PersistedStore { ledger_version: 2, sync_interval_mins: 30, ..Default::default() }).unwrap();
+        let store = Store::load_from_base(base.clone());
+        assert_eq!(store.snapshot().await.sync_interval_mins, 30);
+        assert_eq!(store.set_sync_interval_mins(15).await.unwrap(), 15);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_makes_a_readable_store_private() {
+        let base = temp_base();
+        let (path, raw) = (base.join("store.json"), indented_store());
+        write_with_mode(&path, &raw, 0o644);
+        let _store = Store::load_from_dir(base.clone(), None);
+        assert_eq!((std::fs::read(&path).unwrap(), mode_of(&path)), (raw, 0o600));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn corrupt_and_recovery_backups_are_private_exact_copies() {
+        let base = temp_base();
+        let path = base.join("store.json");
+        let raw = br#"{"accounts":"sk-secret"}"#;
+        write_with_mode(&path, raw, 0o644);
+        let orphan = base.join(format!("store.json.{}.{}.tmp", std::process::id().wrapping_add(1), uuid::Uuid::new_v4().simple()));
+        let old = std::time::SystemTime::now() - TMP_ORPHAN_AGE - std::time::Duration::from_secs(60);
+        std::fs::File::create(&orphan).unwrap().set_modified(old).unwrap();
+
+        let store = Store::load_from_dir(base.clone(), None);
+        assert!(!orphan.exists() && files_named(&base, "store.json.", ".tmp.bak").len() == 1, "a failed load must set the orphan aside");
+
+        // The recovery backup must not take over a loose mode either.
+        write_with_mode(&path, raw, 0o644);
+        assert_eq!(store.set_sync_interval_mins(15).await.unwrap(), 15);
+        for tag in ["corrupt", "recovery"] {
+            let baks = files_named(&base, &format!("store.json.{tag}."), ".bak");
+            assert_eq!(baks.len(), 1, "{tag}");
+            assert_eq!((std::fs::read(&baks[0]).unwrap().as_slice(), mode_of(&baks[0])), (raw.as_slice(), 0o600), "{tag}");
+        }
+        let disk: PersistedStore = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((disk.sync_interval_mins, mode_of(&path)), (15, 0o600));
+
+        // The next good load sweeps, and must not take the copy that was set aside.
+        let _store = Store::load_from_dir(base.clone(), None);
+        assert_eq!(files_named(&base, "store.json.", ".tmp.bak").len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn parse_errors_are_logged_without_the_quoted_value() {
+        let e = serde_json::from_str::<PersistedStore>(r#"{"accounts":"sk-secret"}"#).unwrap_err();
+        assert!(e.to_string().contains("sk-secret"), "serde_json quotes the value, which is why it is not logged");
+        let logged = json_error_position(&e);
+        assert!(logged.starts_with("Data error at line 1 column ") && !logged.contains("sk-secret"), "{logged}");
+    }
+
+    #[test]
+    fn store_tmp_sweep_removes_only_old_foreign_orphans() {
+        let dir = temp_base();
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let old = now - TMP_ORPHAN_AGE - std::time::Duration::from_secs(60);
+        let create = |name: &str, modified: std::time::SystemTime| {
+            std::fs::File::create(dir.join(name)).unwrap().set_modified(modified).unwrap();
+        };
+        let own_pid = std::process::id();
+        let foreign_pid = own_pid.wrapping_add(1);
+        let (id, fresh_id) = (uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+
+        let orphan = format!("store.json.{foreign_pid}.{id}.tmp");
+        let fresh = format!("store.json.{foreign_pid}.{fresh_id}.tmp");
+        let kept_old = [
+            format!("store.json.{own_pid}.{id}.tmp"),
+            format!("store.json.{foreign_pid}.not-a-uuid.tmp"),
+            format!("bots.json.{foreign_pid}.{id}.tmp"),
+            "store.json.corrupt.1700000000.bak".to_owned(),
+        ];
+        create(&fresh, now);
+        for name in &kept_old { create(name, old); }
+
+        create(&orphan, old);
+        assert_eq!(sweep_stale_store_tmp(&dir, TMP_ORPHAN_AGE), 1);
+        assert!(!dir.join(&orphan).exists());
+
+        // Loading the store runs the same sweep.
+        create(&orphan, old);
+        let _store = Store::load_from_dir(dir.clone(), None);
+        assert!(!dir.join(&orphan).exists());
+
+        for name in kept_old.iter().chain([&fresh]) { assert!(dir.join(name).exists(), "{name} must be kept"); }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn store_tmp_sweep_skips_directories_and_symlinks() {
+        let dir = temp_base();
+        let foreign_pid = std::process::id().wrapping_add(1);
+        let tmp_path = || dir.join(format!("store.json.{foreign_pid}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let subdir = tmp_path();
+        std::fs::create_dir_all(&subdir).unwrap();
+        #[cfg(unix)]
+        let (target, link) = (dir.join("target.json"), tmp_path());
+        #[cfg(unix)]
+        {
+            std::fs::write(&target, "keep me").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+
+        assert_eq!(sweep_stale_store_tmp(&dir, std::time::Duration::ZERO), 0);
+        assert!(subdir.is_dir());
+        #[cfg(unix)]
+        {
+            assert!(link.is_symlink());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
