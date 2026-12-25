@@ -550,20 +550,6 @@ internal fun SelectedChannelInspector(
         Crossfade(targetState = channel.id, animationSpec = tween(120), label = "inspector") { targetId ->
             val ch = channels.firstOrNull { it.id == targetId } ?: channel
             InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 4.dp) {
-                val weeklyPin = ch.weekly?.pin(now)
-                val behindPace = weeklyPin != null && ch.weeklyLeft != null && ch.weeklyLeft.roundToInt() < weeklyPin - 4
-                InspectorMetricRow(
-                    tag = "7D",
-                    value = pct(ch.weeklyLeft),
-                    valueColor = if (ch.weeklyLeft != null && ch.weeklyLeft <= 0.5) dangerInk else tokens.ink,
-                    detail = listOfNotNull(
-                        if (ch.syncFailed) tr("이전 캐시", "Cached") else null,
-                        ch.weekly?.resetsAt?.let { humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")" },
-                        if (behindPace) tr("기준 $weeklyPin%", "pace $weeklyPin%") else null,
-                    ).joinToString(" · ").ifBlank { tr("주간 리셋 정보 없음", "No weekly reset info") },
-                    detailColor = if (behindPace || ch.syncFailed) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.mutedInk,
-                )
-
                 if (!ch.weeklyOnly) {
                     val sessionExhausted = ch.sessionLeft != null && ch.sessionLeft <= 0.5 && !ch.sessionIdle
                     val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true)
@@ -587,6 +573,20 @@ internal fun SelectedChannelInspector(
                         detailColor = if (sessionExhausted) dangerInk else tokens.mutedInk,
                     )
                 }
+
+                val weeklyPin = ch.weekly?.pin(now)
+                val behindPace = weeklyPin != null && ch.weeklyLeft != null && ch.weeklyLeft.roundToInt() < weeklyPin - 4
+                InspectorMetricRow(
+                    tag = "7D",
+                    value = pct(ch.weeklyLeft),
+                    valueColor = if (ch.weeklyLeft != null && ch.weeklyLeft <= 0.5) dangerInk else tokens.ink,
+                    detail = listOfNotNull(
+                        if (ch.syncFailed) tr("이전 캐시", "Cached") else null,
+                        ch.weekly?.resetsAt?.let { humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")" },
+                        if (behindPace) tr("기준 $weeklyPin%", "pace $weeklyPin%") else null,
+                    ).joinToString(" · ").ifBlank { tr("주간 리셋 정보 없음", "No weekly reset info") },
+                    detailColor = if (behindPace || ch.syncFailed) StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark) else tokens.mutedInk,
+                )
 
                 // Always reserve this 3rd line so switching between channels never jumps height!
                 val est = ch.account?.tokenEstimate

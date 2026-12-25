@@ -234,6 +234,79 @@ fun isAggregateWeeklyWindow(w: RemoteQuotaWindow): Boolean {
         w.label.contains("weekly", ignoreCase = true) || w.label.contains("7d", ignoreCase = true)
 }
 
+private val displaySecondaryTags = scopedWindowNames + listOf("haiku", "claude", "3p", "gpt-oss")
+private val agyGroupRegex = Regex("^agy-(\\d+)-\\d+-", RegexOption.IGNORE_CASE)
+private val codexAddRegex = Regex("^codex-add-(\\d+)-", RegexOption.IGNORE_CASE)
+private val parenCadenceSuffixRegex = Regex("[\\s\\-_:/·]*\\((?:5h|7d|5[- ]hour|7[- ]day|session|weekly)\\)[\\s\\-_:/·]*$", RegexOption.IGNORE_CASE)
+private val wordCadenceSuffixRegex = Regex("(^|[\\s\\-_:/·)])(?:five_hour|seven_day|5[-_ ]hour|7[-_ ]day|session|weekly|5h|7d)[\\s\\-_:/·]*$", RegexOption.IGNORE_CASE)
+private val leadingIdCadenceRegex = Regex("^(?:five[_-]hour|seven[_-]day|session|weekly)[_-]+", RegexOption.IGNORE_CASE)
+private val trimCadenceSeparators = charArrayOf(' ', '\t', '\n', '\r', '-', '_', ':', '/', '·')
+
+private fun has5hShape(w: RemoteQuotaWindow): Boolean =
+    w.id.equals("five_hour", ignoreCase = true) || (w.windowSeconds != null && w.windowSeconds <= 21600uL) ||
+        w.label.contains("5h", ignoreCase = true) || w.label.contains("session", ignoreCase = true)
+
+private fun hasWeeklyShape(w: RemoteQuotaWindow): Boolean =
+    w.id.equals("seven_day", ignoreCase = true) || (w.windowSeconds != null && w.windowSeconds >= 86400uL) ||
+        w.label.contains("weekly", ignoreCase = true) || w.label.contains("7d", ignoreCase = true)
+
+private fun windowCadenceRank(w: RemoteQuotaWindow): Int {
+    val secs = w.windowSeconds
+    if (secs != null) return if (secs <= 21600uL) 0 else if (secs >= 86400uL) 2 else 1
+    return if (has5hShape(w)) 0 else if (hasWeeklyShape(w)) 2 else 3
+}
+
+private fun stripTrailingCadence(raw: String): String {
+    var cur = raw.trim(*trimCadenceSeparators)
+    while (cur.isNotEmpty()) {
+        val afterParen = parenCadenceSuffixRegex.replace(cur, "")
+        val afterWord = wordCadenceSuffixRegex.replace(afterParen) { m ->
+            if (m.groupValues[1] == ")") ")" else ""
+        }
+        val next = afterWord.trim(*trimCadenceSeparators)
+        if (next == cur) break
+        cur = next
+    }
+    return cur.lowercase()
+}
+
+/**
+ * Orders quota windows canonically so primary 5h precedes primary 7d and scoped secondary
+ * families keep their first-seen family order with 5h/session before 7d/weekly inside each family.
+ */
+fun orderQuotaWindows(windows: List<RemoteQuotaWindow>): List<RemoteQuotaWindow> {
+    if (windows.size <= 1) return windows
+    val families = HashMap<String, Int>()
+    data class Key(val tier: Int, val fam: Int, val cadence: Int, val idx: Int)
+    val keys = windows.mapIndexed { idx, w ->
+        val cadence = windowCadenceRank(w)
+        if (w.id.equals("claude-extra-usage", ignoreCase = true) || w.label.contains("extra usage", ignoreCase = true)) {
+            return@mapIndexed Key(2, 0, cadence, idx)
+        }
+        val agyGroup = agyGroupRegex.find(w.id)?.groupValues?.get(1)?.toIntOrNull()
+        val agySecondary = agyGroup != null && agyGroup > 0 &&
+            !w.id.contains("gemini", ignoreCase = true) && !w.label.contains("gemini", ignoreCase = true)
+        val isSecondary = displaySecondaryTags.any { w.id.contains(it, ignoreCase = true) || w.label.contains(it, ignoreCase = true) } ||
+            w.id.startsWith("codex-add-", ignoreCase = true) || agySecondary
+        if (!isSecondary && (isPrimary5hWindow(w) || isAggregateWeeklyWindow(w))) {
+            return@mapIndexed Key(0, 0, cadence, idx)
+        }
+        val strippedLabel = stripTrailingCadence(w.label)
+        val codexIdx = codexAddRegex.find(w.id)?.groupValues?.get(1)?.toIntOrNull()
+        val famKey = when {
+            agyGroup != null -> "agy:$agyGroup"
+            codexIdx != null -> "codex-add:$codexIdx"
+            strippedLabel.isNotEmpty() -> "lbl:$strippedLabel"
+            else -> "id:${stripTrailingCadence(leadingIdCadenceRegex.replace(w.id, ""))}"
+        }
+        val fam = families.getOrPut(famKey) { families.size }
+        Key(1, fam, cadence, idx)
+    }
+    return keys
+        .sortedWith(compareBy<Key> { it.tier }.thenBy { it.fam }.thenBy { it.cadence }.thenBy { it.idx })
+        .map { windows[it.idx] }
+}
+
 fun RemoteAccountCard.isWeeklyOnly(): Boolean {
     if (session5hMode != null) return session5hMode == "weekly_only"
     if (windows.any(::isPrimary5hWindow)) return false

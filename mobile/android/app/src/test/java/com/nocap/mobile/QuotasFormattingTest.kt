@@ -300,6 +300,56 @@ class QuotasFormattingTest {
             "2026-12-12T10:30:00Z",
             nearestResetIso(usableClaude7d, usableClaude5h, weeklyOnly = false, sessionIdle = false, sessionLeft = 100.0),
         )
+
+        // Same-pool pairing without recommendation: never mixes Claude 7D (90%) with Gemini 5H (100%)
+        val mixedPoolCard = card.copy(
+            windows = listOf(
+                RemoteQuotaWindow("agy-0-1-gemini-session", "Gemini Session (5h)", remainingPercent = 100.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", remainingPercent = 54.0, windowSeconds = 604800uL),
+                RemoteQuotaWindow("agy-1-1-3p-session", "Claude (3P) Session (5h)", remainingPercent = 80.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", remainingPercent = 90.0, windowSeconds = 604800uL),
+            )
+        )
+        assertEquals("agy-0-0-gemini-weekly", primaryWeeklyWindow(mixedPoolCard, null)?.id)
+        assertEquals("agy-0-1-gemini-session", primarySessionWindow(mixedPoolCard, null)?.id)
+
+        // When Gemini 5H hits 0% (even with Gemini 7D at 54%), switches atomic pair to Claude (3P)
+        val gemini5hEmpty = mixedPoolCard.copy(
+            windows = listOf(
+                RemoteQuotaWindow("agy-0-1-gemini-session", "Gemini Session (5h)", remainingPercent = 0.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", remainingPercent = 54.0, windowSeconds = 604800uL),
+            ) + mixedPoolCard.windows.drop(2)
+        )
+        assertEquals("agy-1-0-3p-weekly", primaryWeeklyWindow(gemini5hEmpty, null)?.id)
+        assertEquals("agy-1-1-3p-session", primarySessionWindow(gemini5hEmpty, null)?.id)
+    }
+
+    @Test fun orderQuotaWindowsPlaces5hBefore7dWithinPrimaryAndScopedFamilies() {
+        val agy = orderQuotaWindows(
+            listOf(
+                RemoteQuotaWindow("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", remainingPercent = 77.0, windowSeconds = 604800uL),
+                RemoteQuotaWindow("agy-0-1-gemini-session", "Gemini Session (5h)", remainingPercent = 100.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", remainingPercent = 80.0, windowSeconds = 604800uL),
+                RemoteQuotaWindow("agy-1-1-3p-session", "Claude (3P) Session (5h)", remainingPercent = 95.0, windowSeconds = 18000uL),
+            )
+        )
+        assertEquals(
+            listOf("Gemini Session (5h)", "Gemini Weekly (7d)", "Claude (3P) Session (5h)", "Claude (3P) Weekly (7d)"),
+            agy.map { it.label },
+        )
+
+        val codex = orderQuotaWindows(
+            listOf(
+                RemoteQuotaWindow("codex-primary", "Session (5h)", remainingPercent = 85.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("codex-secondary", "Weekly (7d)", remainingPercent = 60.0, windowSeconds = 604800uL),
+                RemoteQuotaWindow("codex-add-0-p", "Codex Spark Session", remainingPercent = 100.0, windowSeconds = 18000uL),
+                RemoteQuotaWindow("codex-add-0-s", "Codex Spark Weekly", remainingPercent = 90.0, windowSeconds = 604800uL),
+            )
+        )
+        assertEquals(
+            listOf("Session (5h)", "Weekly (7d)", "Codex Spark Session", "Codex Spark Weekly"),
+            codex.map { it.label },
+        )
     }
 
     @Test fun compactCountdownProducesShortNonWrappingDurations() {
@@ -319,6 +369,10 @@ class QuotasFormattingTest {
         assertEquals("Sonnet", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("sn", "Claude Sonnet 7d")))
         assertEquals("Gem Pro", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("gp", "Gemini 3.1 Pro (High)")))
         assertEquals("Claude", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("cl", "Claude / GPT-OSS")))
+        assertEquals("Claude 5H", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("c5", "Claude (3P) Session (5h)")))
+        assertEquals("Claude 7D", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("c7", "Claude (3P) Weekly (7d)")))
+        assertEquals("Gemini 5H", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("g5", "Gemini Session (5h)")))
+        assertEquals("Gemini 7D", VerticalQuotaFormatting.compactWindowLabel(RemoteQuotaWindow("g7", "Gemini Weekly (7d)")))
 
         assertEquals(125.0, VerticalQuotaFormatting.roiAxisCeiling(64.0), 0.001)
         assertEquals(125.0, VerticalQuotaFormatting.roiAxisCeiling(100.0), 0.001)
