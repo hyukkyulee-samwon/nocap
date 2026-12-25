@@ -123,7 +123,7 @@ data class QuotasUiState(
     val error: String? = null,
     val notifySessionDone: Boolean = true,
     val notifyQuotaReset: Boolean = true,
-    val backgroundKeepAlive: Boolean = true,
+    val backgroundKeepAlive: Boolean = false,
     val notificationPermissionGranted: Boolean = true,
     val togglingNotifications: Boolean = false,
     val notifyBankedResetReminder: Boolean = true,
@@ -627,6 +627,7 @@ fun QuotasScreen(
     onSendTestBankedResetReminder: () -> Boolean = { false },
     onToggleBankedReminderMinute: ((Int) -> Unit)? = null,
     onAddBankedReminderMinute: ((Int) -> Unit)? = null,
+    linkVersion: Int = 0,
 ) {
     val quotas = ui.quotas
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -686,8 +687,8 @@ fun QuotasScreen(
     }
 
     val write = canWrite && online
-    var showAlertSheet by rememberSaveable { mutableStateOf(false) }
-    var showPaceLegend by rememberSaveable { mutableStateOf(false) }
+    var showAlertSheet by rememberSaveable(linkVersion) { mutableStateOf(false) }
+    var showPaceLegend by rememberSaveable(linkVersion) { mutableStateOf(false) }
     var expandedAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var jumpRequestSeq by rememberSaveable { mutableIntStateOf(0) }
     var focusedAccountFilter by rememberSaveable { mutableStateOf<Provider?>(null) }
@@ -2820,7 +2821,7 @@ private fun AlertSettingsDialog(
 
 private fun canScheduleExactAlarms(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-        runCatching { context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() }.getOrNull() != false
+        runCatching { context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() }.getOrNull() == true
 
 /**
  * Interval picker for the reminder alarms. The on/off switch belongs to the caller.
