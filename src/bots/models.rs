@@ -29,6 +29,9 @@ pub const DEFAULT_MAX_QUOTA_AGE_SECS: u64 = 900;
 pub const MIN_MAX_QUOTA_AGE_SECS: u64 = 60;
 pub const MAX_MAX_QUOTA_AGE_SECS: u64 = 86_400;
 
+/// Longest `ExpiringBankedReset` lookahead (10 years); anything beyond means "whenever it expires".
+pub const MAX_BANKED_RESET_WITHIN_HOURS: u32 = 24 * 365 * 10;
+
 pub const NEEDS_YOU_TTL_HOURS: i64 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -174,13 +177,16 @@ impl QuotaGatePolicy {
         self.max_daily_spend_usd = self
             .max_daily_spend_usd
             .filter(|v| v.is_finite() && *v >= 0.0);
-        if let QuotaTriggerMode::ExpiringApiCredit {
-            ref mut min_remaining_usd,
-            ..
-        } = self.trigger
-            && (!min_remaining_usd.is_finite() || *min_remaining_usd < 0.0)
-        {
-            *min_remaining_usd = 0.0;
+        match &mut self.trigger {
+            QuotaTriggerMode::ExpiringBankedReset { within_hours } => {
+                *within_hours = (*within_hours).min(MAX_BANKED_RESET_WITHIN_HOURS);
+            }
+            QuotaTriggerMode::ExpiringApiCredit {
+                min_remaining_usd, ..
+            } if !min_remaining_usd.is_finite() || *min_remaining_usd < 0.0 => {
+                *min_remaining_usd = 0.0;
+            }
+            _ => {}
         }
         self
     }
@@ -972,6 +978,16 @@ pub trait BotHost: Send + Sync + 'static {
     }
 }
 
+/// `at + delta`, pinned to the ends of chrono's range where the `+` operator would panic.
+pub(crate) fn saturating_add_utc(at: DateTime<Utc>, delta: chrono::Duration) -> DateTime<Utc> {
+    at.checked_add_signed(delta)
+        .unwrap_or(if delta < chrono::Duration::zero() {
+            DateTime::<Utc>::MIN_UTC
+        } else {
+            DateTime::<Utc>::MAX_UTC
+        })
+}
+
 /// Returns whether `tz` is `"local"` (or empty, which normalizes to `"local"`), UTC/GMT,
 /// a valid fixed numeric offset (`±HH`, `±HHMM`, `±HH:MM`, optionally prefixed by case-insensitive
 /// `UTC`/`GMT`), or a supported IANA timezone name.
@@ -995,6 +1011,7 @@ pub fn is_valid_timezone(tz: &str) -> bool {
 
 /// Resolves a timezone label (`"local"`, `"utc"`, `"±HH:MM"`, `"±HHMM"`, `"±HH"`, or common IANA
 /// zone names) into a `chrono::FixedOffset` at `now`, falling back to the machine's local offset.
+#[optimize(speed)]
 pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
     let raw = tz.trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("local") {
@@ -1020,6 +1037,7 @@ pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
 
 /// Returns whether `now` falls inside `hours` when evaluated in timezone `tz`.
 /// If `hours` is `None`, all times are active.
+#[optimize(speed)]
 pub fn is_within_active_hours(hours: Option<&ActiveHours>, tz: &str, now: DateTime<Utc>) -> bool {
     let Some(active) = hours else {
         return true;
@@ -1379,6 +1397,36 @@ mod tests {
         assert_eq!(upper.max_output_bytes, MAX_MAX_OUTPUT_BYTES);
         assert_eq!(upper.gate.max_runs_per_day, MAX_MAX_RUNS_PER_DAY);
         assert_eq!(upper.gate.max_quota_age_secs, MAX_MAX_QUOTA_AGE_SECS);
+    }
+
+    #[test]
+    fn banked_reset_lookahead_is_capped_at_ten_years() {
+        const MAX: u32 = MAX_BANKED_RESET_WITHIN_HOURS;
+        for (given, kept) in [(0, 0), (24, 24), (MAX, MAX), (MAX + 1, MAX), (u32::MAX, MAX)] {
+            let policy = QuotaGatePolicy {
+                trigger: QuotaTriggerMode::ExpiringBankedReset {
+                    within_hours: given,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                policy.normalized().trigger,
+                QuotaTriggerMode::ExpiringBankedReset { within_hours: kept }
+            );
+        }
+    }
+
+    #[test]
+    fn saturating_add_utc_stops_at_the_ends_of_chronos_range() {
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        let now = utc(2026, 12, 20, 14, 0);
+        let day = chrono::Duration::days(1);
+        assert_eq!(saturating_add_utc(now, day), utc(2026, 12, 21, 14, 0));
+        assert_eq!(saturating_add_utc(now, -day), utc(2026, 12, 19, 14, 0));
+        assert_eq!(saturating_add_utc(last, day), last);
+        assert_eq!(saturating_add_utc(first, -day), first);
+        assert_eq!(saturating_add_utc(now, chrono::Duration::MAX), last);
+        assert_eq!(saturating_add_utc(now, chrono::Duration::MIN), first);
     }
 
     #[test]
