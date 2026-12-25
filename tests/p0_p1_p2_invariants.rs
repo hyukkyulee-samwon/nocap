@@ -68,6 +68,10 @@ mod chat_api {
             Provider::Antigravity => ProviderKind::Antigravity,
         }
     }
+
+    pub(crate) mod desktop_harness {
+        pub(crate) fn attachment_display_name(_: &str) -> Option<String> { None }
+    }
 }
 
 // Pure crate-root auto-redeem helpers expected by `src/notifier.rs` (mirrors `src/main.rs`).

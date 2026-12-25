@@ -75,6 +75,10 @@ mod chat_api {
             Provider::Antigravity => ProviderKind::Antigravity,
         }
     }
+
+    pub(crate) mod desktop_harness {
+        pub(crate) fn attachment_display_name(_: &str) -> Option<String> { None }
+    }
 }
 
 // Pure crate-root auto-redeem helpers expected by `src/notifier.rs` (mirrors `src/main.rs`).
@@ -2067,7 +2071,7 @@ mod d3_quota_clock {
     };
     use chrono::{DateTime, Duration, Utc};
     use proptest::prelude::*;
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap};
 
     const H5: u64 = 18_000;
     const D7: u64 = 604_800;
@@ -2399,7 +2403,14 @@ mod d3_quota_clock {
                 backoff_until: None,
                 bypass_schedule_checks: false,
             };
-            let decision = evaluate_gate_with_active(&bot, &ctx, &HashSet::from([store.accounts[0].id.clone()]));
+            let decision = evaluate_gate_with_active(
+                &bot,
+                &ctx,
+                &crate::bots::gate::LocalLogins::from([(
+                    store.accounts[0].provider,
+                    crate::bots::gate::LocalLogin::Account(store.accounts[0].id.clone()),
+                )]),
+            );
             let [read] = decision.candidates.as_slice() else { return Err("the gate lost the account".into()) };
             let pool = [self.default_pool(false)];
             let tightest = self.tightest(&pool, false);
@@ -2826,7 +2837,6 @@ mod d4_wake_queue {
     use chrono::{DateTime, Duration, Utc};
     use proptest::prelude::*;
     use std::{
-        collections::HashSet,
         os::unix::fs::PermissionsExt,
         path::PathBuf,
         sync::{Arc, Mutex, RwLock},
@@ -2969,8 +2979,11 @@ mod d4_wake_queue {
             }
         }
 
-        fn active_ids(&self) -> HashSet<String> {
-            self.active.map(|i| IDS[i].to_owned()).into_iter().collect()
+        fn active_ids(&self) -> crate::bots::gate::LocalLogins {
+            self.active
+                .map(|i| (self.provider, crate::bots::gate::LocalLogin::Account(IDS[i].to_owned())))
+                .into_iter()
+                .collect()
         }
 
         fn decide(&self, spec: &BotSpec) -> GateDecision {
@@ -3246,7 +3259,7 @@ mod d4_wake_queue {
 
     struct FakeHost {
         store: RwLock<Arc<PersistedStore>>,
-        active: Mutex<HashSet<String>>,
+        active: Mutex<crate::bots::gate::LocalLogins>,
     }
 
     impl BotHost for FakeHost {
@@ -3263,7 +3276,7 @@ mod d4_wake_queue {
         fn notify_bot_event(&self, _provider: Option<ProviderKind>, _title: &str, _body: &str, _action: &str) {}
         fn notify_needs_you(&self, _item: &NeedsYouItem) {}
         fn retract_needs_you(&self, _item_id: &str) {}
-        fn active_local_account_ids(&self, _store: &PersistedStore) -> HashSet<String> {
+        fn local_logins(&self, _store: &PersistedStore) -> crate::bots::gate::LocalLogins {
             self.active.lock().unwrap().clone()
         }
         fn api_proxy_token(&self) -> Option<String> {
@@ -3500,7 +3513,7 @@ mod d4_wake_queue {
             ];
             let acc = AccountRecord { windows, last_synced_at: at(0), ..account("main", ProviderKind::Antigravity) };
             let store = PersistedStore { accounts: vec![acc], ..Default::default() };
-            let next = earliest_quota_reset(&spec(0, ProviderKind::Antigravity, ""), &store, &HashSet::new(), t0());
+            let next = earliest_quota_reset(&spec(0, ProviderKind::Antigravity, ""), &store, &crate::bots::gate::LocalLogins::new(), t0());
             assert_eq!(next, at(7_200), "fixed if this is the Claude pool's reset in 40 minutes");
         }
     }

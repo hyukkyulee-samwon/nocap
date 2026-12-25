@@ -1747,7 +1747,7 @@ mod tests {
                 };
                 // Nothing left on the weekly window, so whatever the clock says this stays closed.
                 assert!(!evaluate_gate(&bot, &ctx).admitted);
-                let reset = earliest_quota_reset(&bot, &store, &HashSet::new(), now);
+                let reset = earliest_quota_reset(&bot, &store, &LocalLogins::new(), now);
                 assert!(reset.is_none_or(|at| at >= now));
             }
         }

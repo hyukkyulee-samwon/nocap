@@ -204,7 +204,7 @@ pub(crate) fn requires_api_credit_proxy(bot: &BotSpec) -> bool {
 }
 
 #[cfg(test)]
-async fn execute_bot_run(
+pub async fn execute_bot_run(
     req: RunRequest,
     bins: &RunnerBins,
     cancel_rx: watch::Receiver<bool>,
@@ -214,13 +214,28 @@ async fn execute_bot_run(
 }
 
 #[cfg(test)]
-async fn execute_bot_run_with_timeout(
+pub async fn execute_bot_run_with_timeout(
     req: RunRequest,
     bins: &RunnerBins,
     cancel_rx: watch::Receiver<bool>,
     timeout_dur: Duration,
 ) -> RunExecution {
     execute_bot_run_inner(req, bins, cancel_rx, timeout_dur, None, None).await
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub async fn execute_bot_run_with_proxy_token(
+    req: RunRequest,
+    bins: &RunnerBins,
+    cancel_rx: watch::Receiver<bool>,
+    api_proxy_token: Option<String>,
+) -> RunExecution {
+    let timeout = Duration::from_secs(req.bot.clamped_timeout_secs());
+    let grant = api_proxy_token
+        .as_deref()
+        .and_then(|t| crate::api_credits::mint_bot_run_token(t, "test-account"));
+    execute_bot_run_inner(req, bins, cancel_rx, timeout, grant, None).await
 }
 
 type ProxyEnv = (String, Vec<(&'static str, String)>);
