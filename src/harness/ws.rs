@@ -1025,7 +1025,8 @@ mod mobile_alert_tests {
             load: Arc::new(move |_, p, id, _| { let n = c2.load(Ordering::SeqCst); Some(mk_tr(p, id, n, n as usize)) }),
         };
         let (tx, mut frames) = mpsc::channel(8);
-        let remote_watch = tokio::spawn(watch_session(manager.remote_only(), tx, watcher, Provider::Claude, "sess-hidden".into(), 9, true));
+        let remote_active_gen = Arc::new(AtomicU64::new(9));
+        let remote_watch = tokio::spawn(watch_session(manager.remote_only(), tx, watcher, Provider::Claude, "sess-hidden".into(), 9, remote_active_gen, true));
         let share = |shared: bool| manager.modify_summary("hidden", |t| t.remote_shared = shared);
         let mut next = async || match timeout(Duration::from_secs(5), frames.recv()).await {
             Ok(Some(Outgoing::Watch { msg: WsServerMsg::SessionSnapshot { transcript }, .. })) => ("snapshot", transcript.items.len()),
