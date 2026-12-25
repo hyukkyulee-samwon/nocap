@@ -441,12 +441,65 @@ pub fn earliest_quota_reset(
                     w.resets_at.filter(|&r| r > now)
                 }
             };
-            windows
-                .iter()
-                .filter(|w| is_blocking(w) || is_unsynced_past_reset(w, acc, now))
-                .filter_map(|w| reset_at(w))
-                .min()
-                .or_else(|| windows.iter().filter_map(|w| reset_at(w)).min())
+            let pool_reset = |pool_windows: &[&QuotaWindow], require_all_blocking: bool| {
+                if pool_windows.iter().any(|w| is_unsynced_past_reset(w, acc, now)) {
+                    return Some(now);
+                }
+                if require_all_blocking {
+                    let pool_session_only = pool_windows.iter().all(|w| is_primary_5h_window(w));
+                    let blocking: Vec<&QuotaWindow> = pool_windows
+                        .iter()
+                        .copied()
+                        .filter(|w| {
+                            let Some(pct) = window_percent(w) else {
+                                return false;
+                            };
+                            let is_5h = is_primary_5h_window(w);
+                            pct <= DEPLETED_PCT
+                                || (is_5h
+                                    && pct + EPSILON < require_5h_headroom_pct + safety_margin_pct)
+                                || ((!is_5h || pool_session_only)
+                                    && pct - protected_pct - safety_margin_pct + EPSILON
+                                        < min_surplus_pct)
+                        })
+                        .collect();
+                    if !blocking.is_empty() {
+                        if blocking.iter().any(|w| reset_at(w).is_none()) {
+                            return None;
+                        }
+                        return blocking.into_iter().filter_map(reset_at).max();
+                    }
+                    return pool_windows.iter().filter_map(|w| reset_at(w)).min();
+                }
+                pool_windows
+                    .iter()
+                    .filter(|w| is_blocking(w) || is_unsynced_past_reset(w, acc, now))
+                    .filter_map(|w| reset_at(w))
+                    .min()
+                    .or_else(|| pool_windows.iter().filter_map(|w| reset_at(w)).min())
+            };
+            if acc.provider == ProviderKind::Antigravity && requested_model.is_none() {
+                let weekly_only = acc.session_5h_mode() == Session5hMode::WeeklyOnly;
+                let mut gemini_wins = Vec::new();
+                let mut claude_wins = Vec::new();
+                for w in acc.windows.iter().filter(|w| {
+                    !(weekly_only && is_primary_5h_window(w))
+                        && !w.label.to_ascii_lowercase().contains("extra usage")
+                }) {
+                    match antigravity_pool_name(w) {
+                        Some("Gemini") => gemini_wins.push(w),
+                        Some("Claude") => claude_wins.push(w),
+                        _ => {}
+                    }
+                }
+                if !gemini_wins.is_empty() && !claude_wins.is_empty() {
+                    return [gemini_wins, claude_wins]
+                        .into_iter()
+                        .filter_map(|wins| pool_reset(&wins, true))
+                        .min();
+                }
+            }
+            pool_reset(&windows, false)
         })
         .min()
 }

@@ -40,7 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Pause
@@ -1324,7 +1324,7 @@ private fun FileAttachmentCard(
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = skin.accentInk)
             } else {
                 Icon(
-                    if (att.kind == "pdf") Icons.Default.PictureAsPdf else Icons.Default.InsertDriveFile,
+                    if (att.kind == "pdf") Icons.Default.PictureAsPdf else Icons.AutoMirrored.Filled.InsertDriveFile,
                     null,
                     Modifier.size(22.dp),
                     tint = skin.accentInk,

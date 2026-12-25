@@ -3317,7 +3317,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                 }
                 continue;
             }
-            let (usage_before, usage_before_en, mins_left, pre_creds) = (
+            let (usage_before, usage_before_en, mins_left, mut pre_creds) = (
                 format_usage_summary(&used_windows),
                 format_usage_summary_en(&used_windows),
                 ((secs_left + 59) / 60).max(1),
@@ -3355,7 +3355,9 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                     break;
                 }
                 Err(err) => {
-                    state.store.persist_rotated_credentials(&acc_id, pre_creds.as_ref(), target.credentials.as_ref()).await;
+                    if state.store.persist_rotated_credentials(&acc_id, pre_creds.as_ref(), target.credentials.as_ref()).await {
+                        pre_creds = target.credentials.clone();
+                    }
                     let (finalized_now, attempts) = {
                         let mut states = state.auto_redeem_state.lock().await;
                         let att = states.get(&credit_key).map_or(0, AutoRedeemAttempt::attempts).saturating_add(1);

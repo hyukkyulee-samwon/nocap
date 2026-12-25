@@ -1482,6 +1482,7 @@ impl BotManager {
         spec: &BotSpec,
         trigger: BotRunTrigger,
         defer_until_reset: bool,
+        was_held: bool,
         deny_reason: Option<GateDenyReason>,
         store: &PersistedStore,
         logins: &gate::LocalLogins,
@@ -1497,6 +1498,34 @@ impl BotManager {
         } else {
             DeferralUpdate::Keep
         };
+        if scheduled
+            && spec.enabled
+            && was_held
+            && deny_reason == Some(GateDenyReason::NoMatchingAccounts)
+            && store.accounts.iter().any(|acc| {
+                !acc.enabled
+                    && spec.provider.is_none_or(|p| p == acc.provider)
+                    && spec
+                        .account_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|id| id == acc.id)
+                    && !gate::is_inactive_principal(spec, acc, logins)
+            })
+        {
+            let retry_at = models::saturating_add_utc(now, chrono::Duration::minutes(15));
+            let next_slot = planned_next_run_at.unwrap_or_else(|| {
+                scheduler::compute_next_run(&spec.schedule, now)
+                    .ok()
+                    .flatten()
+            });
+            return if next_slot.is_some_and(|slot| retry_at >= slot) {
+                without_hold
+            } else {
+                DeferralUpdate::HoldUntil(retry_at)
+            };
+        }
         if !spec.enabled || !deny_reason.is_some_and(is_deferrable_denial) {
             return without_hold;
         }
@@ -1604,6 +1633,7 @@ impl BotManager {
                 &spec_snapshot,
                 trigger,
                 defer_until_reset,
+                rt_snapshot.deferred_until.is_some(),
                 deny_reason,
                 &store,
                 &logins,
@@ -1612,11 +1642,16 @@ impl BotManager {
             )
         };
 
-        // Hard safety invariants: NEVER bypass BotDisabled or QuotaDepletedOrBankedTrap even when `bypass_gate == true`.
+        // Hard safety invariants: NEVER bypass BotDisabled, QuotaDepletedOrBankedTrap,
+        // or BelowProtectedCapacity even when `bypass_gate == true`.
         let non_bypassable_denial = !spec_snapshot.enabled
             || matches!(
                 gate_decision.deny_reason,
-                Some(GateDenyReason::BotDisabled | GateDenyReason::QuotaDepletedOrBankedTrap)
+                Some(
+                    GateDenyReason::BotDisabled
+                        | GateDenyReason::QuotaDepletedOrBankedTrap
+                        | GateDenyReason::BelowProtectedCapacity
+                )
             );
 
         if non_bypassable_denial || (!bypass_gate && !gate_decision.admitted) {
@@ -4672,11 +4707,11 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
         assert!(Path::new(&wt_path).exists());
 
         assert!(mgr.in_use_worktree_paths().contains(Path::new(&wt_path)));
-        assert_eq!(*host.needs_you_alerts.lock().unwrap(), [ny_id.clone()]);
+        assert_eq!(*host.needs_you_alerts.lock().unwrap(), std::slice::from_ref(&ny_id));
         mgr.respond_needs_you(&ny_id, RespondNeedsYouRequest {
             action_id: "snooze_4h".into(), note: None,
         }).await.unwrap();
-        assert_eq!(*host.needs_you_alerts.lock().unwrap(), [ny_id.clone()]);
+        assert_eq!(*host.needs_you_alerts.lock().unwrap(), std::slice::from_ref(&ny_id));
 
         // [P1 #5] `acknowledge` on a worktree-bearing NeedsYouItem MUST be rejected with Conflict!
         let ack_err = mgr
