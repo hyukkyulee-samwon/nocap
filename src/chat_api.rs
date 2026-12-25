@@ -203,7 +203,10 @@ impl AppRemoteBridge {
     }
     async fn visible_recent_sessions(&self) -> Vec<RemoteRecentSession> {
         let sessions = self.recent_candidates().await;
-        balanced_recent_sessions(&sessions, |p, id| self.harness.may_resume(p, id)).into_iter().cloned().collect()
+        let threads = self.harness.list_threads();
+        let left: HashSet<_> = threads.iter().flat_map(left_sessions).collect();
+        balanced_recent_sessions(&sessions, |p, id| !left.contains(&(p, id)) && self.harness.may_resume(p, id))
+            .into_iter().cloned().collect()
     }
 }
 
@@ -248,6 +251,18 @@ fn balanced_recent_sessions(sessions: &[RemoteRecentSession], may_resume: impl F
     out
 }
 
+/// Whether the chat is using this session now, by the rule a phone pairs rows with chats.
+fn uses_session(t: &HarnessThreadSummary, provider: Provider, id: &str) -> bool {
+    t.provider == provider && (t.native_resume_id.as_deref() == Some(id) || t.thread_id == id)
+}
+
+/// The sessions a chat left behind in other CLIs. The chat stands for them, so they are not listed on their own.
+fn left_sessions(t: &HarnessThreadSummary) -> impl Iterator<Item = (Provider, &str)> {
+    t.cli_sessions.iter()
+        .filter_map(|s| Some((s.provider, s.native_resume_id.as_deref()?)))
+        .filter(move |&(provider, id)| !uses_session(t, provider, id))
+}
+
 fn project_recent_cwds<'a>(sessions: impl IntoIterator<Item = &'a RemoteRecentSession>) -> Vec<RecentWorkspace> {
     let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
     let mut seen = HashSet::with_capacity(RECENT_WORKSPACES);
@@ -278,9 +293,10 @@ fn search_live_threads(
     harness: &harness::HarnessManager,
     query: &str,
     threads: &[HarnessThreadSummary],
+    provider: Option<Provider>,
 ) -> HashMap<String, (u32, RemoteSessionSearchHit)> {
     let mut thread_hits = HashMap::new();
-    for t in threads {
+    for t in threads.iter().filter(|t| provider.is_none_or(|p| t.provider == p)) {
         let mut user_prompts = Vec::new();
         let mut assistant_chunks = Vec::new();
         if let Some(snap) = harness.get_snapshot(&t.thread_id) {
@@ -338,13 +354,13 @@ async fn search_with_disk(
     // may_resume and snapshot visibility depend on the manager's scope.
     let harness = if remote_only { harness.remote_only() } else { harness.clone() };
 
-    // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway)
+    // 1. Live in-memory harness threads (respecting `remote_shared` on remote gateway). Threads on another CLI than the one
+    // asked for are not searched, but stay in the list so that a disk hit in a session they left behind is known as theirs.
     let threads: Arc<Vec<HarnessThreadSummary>> = Arc::new(harness.list_threads().into_iter()
         .filter(|t| !remote_only || t.remote_shared)
-        .filter(|t| provider_filter.is_none_or(|p| t.provider == p))
         .collect());
     let (live_harness, live_query, live_threads) = (harness.clone(), query.clone(), Arc::clone(&threads));
-    let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads));
+    let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads, provider_filter));
 
     let mut live_by_twin = HashMap::new();
     for t in threads.iter() {
@@ -384,20 +400,26 @@ async fn search_with_disk(
         let twin = live_by_twin.get(&(projected.provider, projected.resume_id.as_str()))
             .or_else(|| live_by_twin.get(&(projected.provider, projected.id.as_str())));
         if let Some(live) = twin {
+            // The chat has moved on from the CLI asked for, so it is listed under the one it uses now.
+            if provider_filter.is_some_and(|p| live.provider != p) { continue; }
+            // Only the session in use stands for the chat. One left in another CLI lends its match, never its payload.
+            let in_use = [&projected.resume_id, &projected.id].into_iter().any(|id| uses_session(live, projected.provider, id));
             let entry = thread_hits.get_mut(&live.thread_id);
             match entry {
                 Some((score, existing)) if hit.score <= *score => {
                     // Preserve canonical disk session_id and fallback session payload even when live score wins,
                     // so a thread closing mid-search never leaves an invisible hit on mobile/web.
-                    existing.session_id = Some(projected.id.clone());
-                    existing.session = Some(projected);
+                    if in_use {
+                        existing.session_id = Some(projected.id.clone());
+                        existing.session = Some(projected);
+                    }
                 }
                 _ => {
                     thread_hits.insert(live.thread_id.clone(), (hit.score, RemoteSessionSearchHit {
                         kind: "thread".into(),
                         provider: live.provider,
                         thread_id: Some(live.thread_id.clone()),
-                        session_id: Some(projected.id.clone()),
+                        session_id: if in_use { Some(projected.id.clone()) } else { live.native_resume_id.clone() },
                         title: live.title.clone(),
                         cwd: live.cwd.clone().or_else(|| projected.cwd.clone()),
                         project: projected.project.clone(),
@@ -405,7 +427,7 @@ async fn search_with_disk(
                         match_role: hit.match_role,
                         match_snippet: hit.match_snippet,
                         match_count: hit.match_count,
-                        session: Some(projected),
+                        session: in_use.then_some(projected),
                     }));
                 }
             }
@@ -1242,7 +1264,24 @@ pub async fn ws_chat(State(state): App, headers: HeaderMap, ws: WebSocketUpgrade
 }
 
 pub async fn get_harness_capabilities(State(state): App) -> impl IntoResponse { Json(state.harness.probe_capabilities_fresh().await) }
-pub async fn get_harness_threads(State(state): App) -> impl IntoResponse { Json(state.harness.list_threads()) }
+/// JSON a polling client can revalidate: `304 Not Modified` without a body if it already holds exactly these bytes. The tag
+/// is their hash. `no-store` is set here because a tagged reply would otherwise be sent as `no-cache`, and chat titles and
+/// paths must stay out of a browser's disk cache. Clients keep the last body themselves.
+fn json_if_changed(value: &impl serde::Serialize, headers: &HeaderMap) -> Response {
+    use sha2::{Digest, Sha256};
+    let Ok(body) = serde_json::to_vec(value) else { return err_json(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed") };
+    let etag = header::HeaderValue::from_str(&format!("W/\"{:x}\"", Sha256::digest(&body))).expect("hex is a valid header value");
+    let unchanged = crate::etag_matches(headers, &etag);
+    let tagged = [
+        (header::ETAG, etag),
+        (header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache, no-store, must-revalidate")),
+    ];
+    if unchanged { return (StatusCode::NOT_MODIFIED, tagged).into_response(); }
+    (tagged, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+pub async fn get_harness_threads(State(state): App, headers: HeaderMap) -> Response {
+    json_if_changed(&state.harness.list_threads(), &headers)
+}
 
 async fn relay_dashboard(state: &AppState) -> Result<models::DashboardResponse, String> {
     let snapshot = state.store.snapshot_arc().await;
@@ -2375,6 +2414,8 @@ pub async fn post_harness_worktrees_prune(State(state): App, Json(req): Json<Pru
         Err(err) => git_error(err),
     }
 }
+// Sent without an ETag: the web keeps the parsed body of every tagged GET and edits a fetched snapshot's `items` in
+// place, so a 304 could replay an altered copy.
 pub async fn get_harness_thread_snapshot(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
     harness_json(state.harness.get_snapshot(&id).ok_or_else(|| "thread_not_found".into()), StatusCode::NOT_FOUND)
 }
@@ -2659,6 +2700,124 @@ mod tests {
             epoch: thread.epoch.clone(), thread, items: project_transcript(transcript, |_, _| true).unwrap().items,
             pending_approvals: vec![], seq: 0, token_usage: None, rate_limit: None, latest_plan: vec![], latest_diff: None,
         }
+    }
+
+    const LEFT_CODEX: &str = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001";
+    fn cli_session(provider: Provider, id: &str) -> CliSession {
+        CliSession { provider, native_resume_id: Some(id.into()), settings: ProviderSettings::default_for(provider), model: None, seen_item_id: None }
+    }
+    fn manager_with(dir: &FsPath, threads: &[ThreadSnapshot]) -> harness::HarnessManager {
+        let path = dir.join("threads.json");
+        std::fs::write(&path, json!({"version": 1, "threads": threads}).to_string()).unwrap();
+        harness::HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(path)
+    }
+
+    #[tokio::test]
+    async fn search_lists_a_chat_that_changed_cli_once_under_the_one_it_uses_now() {
+        type Hit = (String, Provider, String, Option<(Provider, String)>);
+        async fn search(manager: &harness::HarnessManager, home: &FsPath, remote_only: bool, q: &str, provider: Option<Provider>) -> Vec<Hit> {
+            let (query, home) = (RemoteSessionSearchQuery { q: q.into(), provider, limit: Some(10) }, home.to_owned());
+            let reply = search_with_disk(manager, query, remote_only, false, move |q, opts| {
+                crate::sessions::search_fixture_sessions(&home, q, opts)
+            }).await;
+            reply.hits.into_iter().map(|h| (h.kind, h.provider, h.session_id.unwrap(), h.session.map(|s| (s.provider, s.id)))).collect()
+        }
+        let root = temp_dir();
+        let (claude, codex) = (root.join(".claude/projects/demo"), root.join(".codex/sessions"));
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let said = |text: &str| json!({"type":"user", "message":{"content":text}}).to_string();
+        // Two prompts make the session in use the better match, so the one left in Codex is merged after it.
+        std::fs::write(claude.join("claude-1.jsonl"), [said("blue heron"), said("blue heron again")].join("\n")).unwrap();
+        for (file, id, text) in [("rollout-left", LEFT_CODEX, "blue heron, first seen in codex"), ("rollout-other", "other", "blue heron elsewhere")] {
+            let rows = [
+                json!({"type":"session_meta", "payload":{"id":id}}),
+                json!({"type":"event_msg", "payload":{"type":"user_message", "message":text}}),
+            ];
+            std::fs::write(codex.join(format!("{file}.jsonl")), rows.map(|r| r.to_string()).join("\n")).unwrap();
+        }
+        let mut thread = search_thread("claude-1", true, "blue heron");
+        thread.thread.cli_sessions = vec![cli_session(Provider::Codex, LEFT_CODEX)];
+        let manager = manager_with(&root, &[thread]);
+        let chat = |session: Option<&str>| ("thread".to_owned(), Provider::Claude, "claude-1".to_owned(), session.map(|id| (Provider::Claude, id.to_owned())));
+        let other = || ("session".to_owned(), Provider::Codex, "rollout-other".to_owned(), Some((Provider::Codex, "rollout-other".to_owned())));
+        for remote_only in [false, true] {
+            let find = |q, provider| search(&manager, &root, remote_only, q, provider);
+            assert_eq!(find("blue heron", None).await, [chat(Some("claude-1")), other()]);
+            // Only the session left in Codex says this. It finds the chat but is not offered as its session.
+            assert_eq!(find("first seen", None).await, [chat(None)]);
+            assert_eq!(find("blue heron", Some(Provider::Codex)).await, [other()]);
+            assert!(find("first seen", Some(Provider::Codex)).await.is_empty());
+            assert_eq!(find("blue heron", Some(Provider::Claude)).await, [chat(Some("claude-1"))]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recents_leave_out_sessions_a_chat_left_in_another_cli() {
+        use models::ProviderKind::{Claude, Codex};
+        let dir = temp_dir();
+        let (mut moved, mut back) = (search_thread("claude-1", true, "hi"), search_thread("claude-2", true, "hi"));
+        moved.thread.cli_sessions = vec![cli_session(Provider::Codex, LEFT_CODEX)];
+        // Claude came back to this chat and has not been told what it missed. That session is still the one in use.
+        back.thread.cli_sessions = vec![cli_session(Provider::Claude, "claude-2")];
+        let manager = manager_with(&dir, &[moved, back]);
+        let bridge = AppRemoteBridge {
+            state: Weak::new(), harness: manager.remote_only(), auth: remote::RemoteAuthStore::new(), recent: Arc::default(),
+            attachments: dir.clone(), staged_uploads: Arc::default(),
+        };
+        let on_disk = [
+            session("claude-1", Some("claude-1"), Claude), session("rollout-left", Some(LEFT_CODEX), Codex),
+            session("claude-2", Some("claude-2"), Claude), session("rollout-other", Some("other"), Codex),
+        ];
+        // Stamped ahead, so the cache never lists the real disk.
+        *bridge.recent.0.lock().await = Some((
+            Instant::now() + Duration::from_secs(60), Arc::new(on_disk.into_iter().filter_map(project_recent_session).collect()),
+        ));
+        let ids = || async { bridge.recent_sessions().await.into_iter().map(|s| s.id).collect::<Vec<_>>() };
+        assert_eq!(ids().await, ["claude-1", "claude-2", "rollout-other"]);
+        manager.set_remote_shared("live-claude-1", false).unwrap();
+        assert_eq!(ids().await, ["claude-2", "rollout-other"]);
+        manager.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_thread_list_is_answered_without_a_body() {
+        use axum::{body::{Body, Bytes, to_bytes}, extract::Request, middleware, routing};
+        async fn dispatch<S: axum::ServiceExt<Request>>(mut r: S, req: Request) -> S::Response
+        where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
+        async fn poll(router: &axum::Router, held: Option<&str>) -> (StatusCode, HeaderMap, Bytes) {
+            let mut req = Request::get("/api/harness/threads").body(Body::empty()).unwrap();
+            if let Some(tag) = held { req.headers_mut().insert(header::IF_NONE_MATCH, tag.parse().unwrap()); }
+            let (head, body) = dispatch(router.clone(), req).await.into_parts();
+            (head.status, head.headers, to_bytes(body, 64 * 1024).await.unwrap())
+        }
+        let threads = Arc::new(Mutex::new(["claude-1", "claude-2"].map(|id| search_thread(id, true, "hi").thread).to_vec()));
+        let list = || serde_json::to_vec(&*threads.lock().unwrap()).unwrap();
+        let served = threads.clone();
+        // Behind the desktop server's own middleware, so the Cache-Control checked is the one a client receives.
+        let router = axum::Router::new()
+            .route("/api/harness/threads", routing::get(move |headers: HeaderMap| async move { json_if_changed(&*served.lock().unwrap(), &headers) }))
+            .layer(middleware::from_fn(crate::cache_headers_middleware));
+        let cache_control = "no-cache, no-store, must-revalidate";
+        let (status, headers, body) = poll(&router, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[header::CACHE_CONTROL], cache_control);
+        assert_eq!(body, list());
+        let etag = headers[header::ETAG].to_str().unwrap().to_owned();
+        for held in [etag.clone(), etag.trim_prefix("W/").to_owned(), format!("\"older\", {etag}"), "*".to_owned()] {
+            let (status, headers, body) = poll(&router, Some(&held)).await;
+            assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0), "{held}");
+            assert_eq!(headers[header::ETAG], etag);
+            assert_eq!(headers[header::CACHE_CONTROL], cache_control);
+        }
+        threads.lock().unwrap()[0].cli_sessions = vec![cli_session(Provider::Codex, LEFT_CODEX)];
+        let (status, headers, body) = poll(&router, Some(&etag)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(headers[header::ETAG], etag);
+        assert_eq!(body, list());
     }
 
     #[tokio::test]
