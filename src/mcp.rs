@@ -318,15 +318,23 @@ async fn fetch_text_for_client(task: Option<&str>, full: bool, force_refresh: bo
     let mut query: Vec<(&str, &str)> = vec![("lang", norm_lang)];
     if let Some(t) = task.map(str::trim).filter(|s| !s.is_empty()) { query.push(("task", t)); }
     if full { query.push(("full", "1")); }
-    if let Ok(resp) = client.get(format!("{base}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await
-        && resp.status().is_success()
-        && let Ok(text) = resp.text().await
-        && !text.trim().is_empty()
-    {
-        return Ok(text);
-    }
+    let response = client.get(format!("{base}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await;
+    if let Some(text) = decode_cook_response(response).await? { return Ok(text); }
     let dash = load_offline_dashboard(norm_lang, true, force_refresh).await;
     Ok(if full { format_full_status_text(&dash, norm_lang) } else { format_cook_order_text(&dash, task, norm_lang) })
+}
+
+async fn decode_cook_response(response: reqwest::Result<reqwest::Response>) -> Result<Option<String>, String> {
+    match response {
+        Ok(resp) if resp.status().is_success() => {
+            let text = resp.text().await.map_err(|_| "Failed to read cook response")?;
+            if text.trim().is_empty() { return Err("Empty cook response".into()); }
+            Ok(Some(text))
+        }
+        Ok(resp) => Err(format!("Cook request failed (HTTP {})", resp.status())),
+        Err(e) if daemon_unreachable(&e) => Ok(None),
+        Err(e) => Err(format!("Cook request failed ({e})")),
+    }
 }
 
 pub fn format_status_bar_text(dash: &DashboardResponse, task: Option<&str>) -> String {
@@ -975,12 +983,12 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
         ProviderKind::Claude => {
             let active = tokio::task::spawn_blocking(providers::claude::read_active_local_full_identity).await.map_err(|e| e.to_string())?;
             if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) { return Ok(()); }
-            crate::switch_claude_account(&store, client, &locks, id).await?.2
+            crate::switch_claude_account(&store, client, &locks, id, None).await?.2
         }
         ProviderKind::Antigravity => {
             let email = providers::antigravity::refresh_active_local_email_cache().await;
             if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) { return Ok(()); }
-            crate::switch_antigravity_account(&store, client, &locks, id).await?.2
+            crate::switch_antigravity_account(&store, client, &locks, id, None).await?.2
         }
     };
     if let Some(note) = note { println!("{note}"); }
@@ -1258,6 +1266,20 @@ mod switch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cook_only_allows_an_offline_retry_for_an_unreachable_daemon() {
+        let response = |status, body: &'static str| Ok(axum::http::Response::builder().status(status).body(body).unwrap().into());
+        assert_eq!(decode_cook_response(response(200, "ready")).await.unwrap().as_deref(), Some("ready"));
+        for (status, body) in [(403, "forbidden"), (503, "unavailable"), (200, "  ")] {
+            assert!(decode_cook_response(response(status, body)).await.is_err());
+        }
+        let client = providers::loopback_client();
+        assert!(decode_cook_response(client.get("invalid").send().await).await.is_err());
+        // Port zero cannot host the daemon and needs no test listener.
+        let unreachable = client.get("http://127.0.0.1:0/api/cook").send().await;
+        assert_eq!(decode_cook_response(unreachable).await.unwrap(), None);
+    }
 
     #[test]
     fn perks_tool_lists_optional_typed_arguments() {

@@ -580,8 +580,18 @@ pub async fn discover_local_accounts(client: &Client, include_keychain: bool) ->
 }
 
 pub fn is_5h_session_window(w: &QuotaWindow) -> bool { crate::models::is_primary_5h_window(w) }
-pub fn is_5h_window_idle(w: &QuotaWindow, now: DateTime<Utc>) -> bool {
-    w.remaining_percent.is_some_and(|r| r >= 99.0) && w.resets_at.is_none_or(|r| r <= now) && is_5h_session_window(w)
+
+fn remaining_for_start(account: &AccountRecord, w: &QuotaWindow, now: DateTime<Utc>) -> Option<f64> {
+    if account.last_error.as_deref().is_some_and(crate::models::is_auth_error) {
+        w.raw_remaining_pct()
+    } else {
+        w.effective_remaining_pct_at(now)
+    }
+}
+
+pub fn is_5h_window_idle(account: &AccountRecord, w: &QuotaWindow, now: DateTime<Utc>) -> bool {
+    is_5h_session_window(w) && w.resets_at.is_none_or(|r| r <= now)
+        && remaining_for_start(account, w, now).is_some_and(|r| r >= 99.0)
 }
 
 fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
@@ -590,17 +600,21 @@ fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
 }
 
 pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<(String, String)> {
-    if !account.enabled || !account.windows.iter().any(|w| is_5h_window_idle(w, now)) || account.is_weekly_only() { return Vec::new(); }
-    let agg_empty = || account.windows.iter().find(|w| crate::models::is_aggregate_weekly_window(w))
-        .and_then(|w| w.remaining_percent).is_some_and(|r| r <= 1.0);
+    if !account.enabled || account.is_weekly_only() { return Vec::new(); }
+    let empty = |w: &QuotaWindow| remaining_for_start(account, w, now).is_some_and(|r| r <= 1.0);
+    if account.provider != ProviderKind::Antigravity
+        && account.windows.iter().any(|w| crate::models::is_aggregate_weekly_window(w) && empty(w))
+    {
+        return Vec::new();
+    }
     account.windows.iter()
-        .filter(|w| !(account.credentials.is_some() && w.id == "manual-session") && is_5h_window_idle(w, now))
+        .filter(|w| !(account.credentials.is_some() && w.id == "manual-session") && is_5h_window_idle(account, w, now))
         .filter(|w| {
             if account.provider == ProviderKind::Antigravity {
                 let tags: &[&str] = if has_tag(w, &["3p", "claude"]) { &["3p", "claude"] } else { &["gemini"] };
                 !account.windows.iter().find(|o| o.window_seconds.is_some_and(|s| s >= 86_400) && has_tag(o, tags))
-                    .and_then(|o| o.remaining_percent).is_some_and(|r| r <= 1.0)
-            } else { !agg_empty() }
+                    .is_some_and(empty)
+            } else { true }
         })
         .map(|w| (w.id.clone(), w.label.clone()))
         .collect()
@@ -639,6 +653,26 @@ mod tests {
             assert_eq!(acc.session_5h_mode(), Session5hMode::WeeklyOnly);
             assert!(find_idle_5h_windows(&acc, Utc::now()).is_empty());
             assert_eq!(start_5h_window(&client, &mut acc, Some("manual-session")).await, Err(WEEKLY_ONLY_START_ERROR.into()));
+        }
+    }
+
+    #[test]
+    fn elapsed_sessions_and_weekly_limits_refill_only_with_valid_logins() {
+        let now = Utc::now();
+        for provider in [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity] {
+            let mut acc = sample(provider, vec![
+                win("session", "Gemini Session (5h)", 18_000, 0.0, Some(now)),
+                win("weekly", "Gemini Weekly", 604_800, 0.0, Some(now + Duration::seconds(1))),
+            ]);
+            assert!(find_idle_5h_windows(&acc, now).is_empty());
+            acc.windows[1].resets_at = Some(now);
+            assert_eq!(find_idle_5h_windows(&acc, now).len(), 1);
+            acc.last_error = Some("OAuth refresh HTTP 503".into());
+            assert_eq!(find_idle_5h_windows(&acc, now).len(), 1);
+            acc.last_error = Some("HTTP 401".into());
+            assert!(!is_5h_window_idle(&acc, &acc.windows[0], now));
+            acc.windows[0].remaining_percent = Some(100.0);
+            assert!(find_idle_5h_windows(&acc, now).is_empty());
         }
     }
 
