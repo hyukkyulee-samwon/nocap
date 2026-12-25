@@ -322,7 +322,8 @@ function chipIcon(chip: AttachmentChip, privacy: boolean) {
   return <Paperclip size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
 }
 
-export function useComposerImages(ko: boolean, privacy: boolean, onError: (message: string) => void) {
+/** `locked`: this composer is about to be replaced by the live chat's, which would drop anything attached now. */
+export function useComposerImages(ko: boolean, privacy: boolean, onError: (message: string) => void, locked = false) {
   const input = useRef<HTMLInputElement>(null), nextId = useRef(0), activeIds = useRef(new Set<number>()), urls = useRef(new Map<number, string>()), [chips, setChips] = useState<AttachmentChip[]>([]);
   useEffect(() => {
     const u = urls.current, a = activeIds.current;
@@ -352,6 +353,7 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     if (back.length) setChips(p => [...p, ...back]);
   };
   async function upload(file: File) {
+    if (locked) { onError(ko ? '대화를 여는 중입니다. 열린 뒤에 첨부해 주세요.' : 'The chat is opening. Attach the file once it is open.'); return; }
     if (activeIds.current.size >= MAX_ATTACHMENTS) { onError(ko ? `첨부 파일은 메시지당 최대 ${MAX_ATTACHMENTS}개까지 추가할 수 있습니다.` : `You can attach up to ${MAX_ATTACHMENTS} files per message.`); return; }
     if (!file.size) { onError(ko ? '빈 파일은 첨부할 수 없습니다.' : 'Empty files cannot be attached.'); return; }
     if (file.size > MAX_ATTACHMENT_BYTES) { onError(ko ? '50MB 이하의 파일을 선택하세요.' : 'Choose a file up to 50 MB.'); return; }
