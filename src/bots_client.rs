@@ -19,6 +19,7 @@ const MAX_CLI_SUMMARY_CHARS: usize = 280;
 const MAX_CLI_DIFF_CHARS: usize = 600;
 const MAX_TG_SUMMARY_CHARS: usize = 200;
 const MAX_TG_DIFF_CHARS: usize = 260;
+const VERSION_DRIFT_GRACE: Duration = Duration::from_millis(150);
 
 fn http() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
@@ -105,6 +106,53 @@ fn bots_url(base_url: &str, segments: &[&str]) -> Result<Url, String> {
         path.extend(segments.iter().copied());
     }
     Ok(url)
+}
+
+fn format_daemon_version_drift_note(cli_version: &str, health_json: &Value) -> Option<String> {
+    if let Some(app) = health_json.get("app").and_then(Value::as_str)
+        && app != "nocap"
+    {
+        return None;
+    }
+    let raw_daemon = health_json.get("version").and_then(Value::as_str)?.trim();
+    let clean_daemon = sanitize_and_truncate(raw_daemon, 48);
+    let daemon_ver = clean_daemon.trim_start_matches('v').trim();
+    let cli_ver = cli_version.trim().trim_start_matches('v').trim();
+    if daemon_ver.is_empty() || cli_ver.is_empty() || daemon_ver == cli_ver {
+        return None;
+    }
+    Some(format!(
+        "note: nocap CLI v{cli_ver} talking to daemon v{daemon_ver} — re-link or restart nocap.app if needed"
+    ))
+}
+
+async fn check_daemon_version_drift_at(client: &Client, base_url: &str) -> Option<String> {
+    let resp = client
+        .get(format!("{base_url}/api/health"))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    format_daemon_version_drift_note(env!("CARGO_PKG_VERSION"), &val)
+}
+
+/// Runs `command` with the version check beside it. A failed check is dropped, and a slow one
+/// delays the finished command by at most `VERSION_DRIFT_GRACE`.
+async fn with_version_drift_note<T>(
+    client: &Client,
+    base_url: &str,
+    command: impl Future<Output = T>,
+) -> (T, Option<String>) {
+    let (client, base_url) = (client.clone(), base_url.to_owned());
+    let drift =
+        tokio::spawn(async move { check_daemon_version_drift_at(&client, &base_url).await });
+    let outcome = command.await;
+    let note = tokio::time::timeout(VERSION_DRIFT_GRACE, drift).await;
+    (outcome, note.ok().and_then(Result::ok).flatten())
 }
 
 async fn decode_http_error(resp: reqwest::Response, ko: bool) -> String {
@@ -2597,7 +2645,19 @@ pub async fn run_cli_bots(args: &[String]) {
             std::process::exit(2);
         }
     };
-    match execute_bots_cli_at(http(), &daemon_base_url(), &parsed).await {
+    let base_url = daemon_base_url();
+    let command = execute_bots_cli_at(http(), &base_url, &parsed);
+    let (outcome, drift_note) = if parsed.command == BotsSubcommand::Help {
+        (command.await, None)
+    } else {
+        with_version_drift_note(http(), &base_url, command).await
+    };
+    if let Some(note) = drift_note {
+        use std::io::Write as _;
+        // Not `eprintln!`: it panics when stderr is a closed pipe.
+        let _ = writeln!(std::io::stderr(), "{note}");
+    }
+    match outcome {
         Ok(out) => println!("{out}"),
         Err(e) => {
             eprintln!("{e}");
@@ -2939,6 +2999,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_or_failed_version_check_never_holds_up_the_command() {
+        let app = Router::new().route("/api/health", get(std::future::pending::<Json<Value>>));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hung = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+
+        for base_url in [hung.as_str(), refused.as_str(), "not a url"] {
+            let started = std::time::Instant::now();
+            let out = with_version_drift_note(&Client::new(), base_url, async { 7 }).await;
+            assert_eq!(out, (7, None), "{base_url}");
+            // Well under the check's own 1200 ms request timeout.
+            assert!(started.elapsed() < Duration::from_millis(1000), "{base_url}");
+        }
+    }
+
+    #[tokio::test]
     async fn loopback_cli_mcp_and_telegram_dispatch_end_to_end() {
         let bot = sample_bot("bot-health-01", "Test & Build Health", BotStatus::Idle);
         let ny = sample_needs_you("ny-item-0001");
@@ -2948,6 +3027,16 @@ mod tests {
         let ny_for_resp = ny.clone();
 
         let app = Router::new()
+            .route(
+                "/api/health",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "app": "nocap",
+                        "version": "1.9.3",
+                    }))
+                }),
+            )
             .route(
                 "/api/bots",
                 get(move || {
@@ -3112,6 +3201,50 @@ mod tests {
         .await
         .unwrap();
         assert!(!runs_json.contains("sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+        assert!(serde_json::from_str::<Value>(&runs_json).is_ok());
+
+        // The version-drift note is returned apart from the command output, so JSON stdout stays clean.
+        assert_eq!(
+            format_daemon_version_drift_note(
+                "1.10.0",
+                &json!({"ok": true, "app": "nocap", "version": "1.10.0"}),
+            ),
+            None
+        );
+        assert_eq!(
+            format_daemon_version_drift_note(
+                "1.10.0",
+                &json!({"ok": true, "app": "nocap", "version": "v1.10.0"}),
+            ),
+            None
+        );
+        assert_eq!(
+            format_daemon_version_drift_note(
+                "1.10.0",
+                &json!({"ok": true, "app": "other", "version": "0.1.0"}),
+            ),
+            None
+        );
+        assert_eq!(
+            format_daemon_version_drift_note(
+                "1.10.0",
+                &json!({"ok": true, "app": "nocap", "version": "1.9.3"}),
+            ),
+            Some(
+                "note: nocap CLI v1.10.0 talking to daemon v1.9.3 — re-link or restart nocap.app if needed"
+                    .into()
+            )
+        );
+        let (out, live_drift) = with_version_drift_note(&client, &base_url, async { "out" }).await;
+        assert_eq!(out, "out");
+        assert_eq!(
+            live_drift,
+            format_daemon_version_drift_note(
+                env!("CARGO_PKG_VERSION"),
+                &json!({"app": "nocap", "version": "1.9.3"}),
+            )
+        );
+        assert!(live_drift.is_some());
 
         // 2. MCP read-only status tool
         let mcp_out = mcp_bots_status_at(

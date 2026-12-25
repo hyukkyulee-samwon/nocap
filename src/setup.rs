@@ -32,6 +32,9 @@ pub struct SetupStatus {
     pub accessibility_granted: bool,
     pub accounts_count: usize,
     pub cli_installed: bool,
+    /// The CLI at `cli_path` is the binary answering this request. False also covers a CLI linked
+    /// to another copy of the same version, such as a repo build beside the app bundle.
+    pub cli_up_to_date: bool,
     pub cli_path: Option<String>,
     pub skills_installed: Vec<String>,
     pub notifications_enabled: bool,
@@ -177,9 +180,52 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
     }
 }
 
-fn detect_cli_path() -> Option<String> {
-    [Some(PathBuf::from("/opt/homebrew/bin/nocap")), dirs::home_dir().map(|h| h.join(".local/bin/nocap")), Some(PathBuf::from("/usr/local/bin/nocap"))]
-        .into_iter().flatten().find(|p| p.exists()).map(|p| p.display().to_string())
+/// `metadata` follows symlinks, so a dangling link is rejected too.
+fn is_executable_cli_binary(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the CLI link resolves to the binary that is running now.
+fn cli_matches_executable(cli_path: &Path, current_exe: Option<&Path>) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    current_exe.and_then(canonical).is_some_and(|exe| canonical(cli_path) == Some(exe))
+}
+
+fn detect_cli_status_from_candidates(
+    candidates: &[PathBuf],
+    current_exe: Option<&Path>,
+) -> (Option<String>, bool) {
+    let Some(found) = candidates.iter().find(|p| is_executable_cli_binary(p)) else {
+        return (None, false);
+    };
+    let up_to_date = cli_matches_executable(found, current_exe);
+    (Some(found.display().to_string()), up_to_date)
+}
+
+fn detect_cli_status() -> (Option<String>, bool) {
+    let candidates: Vec<PathBuf> = [
+        Some(PathBuf::from("/opt/homebrew/bin/nocap")),
+        dirs::home_dir().map(|h| h.join(".local/bin/nocap")),
+        Some(PathBuf::from("/usr/local/bin/nocap")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let current_exe = std::env::current_exe().ok();
+    detect_cli_status_from_candidates(&candidates, current_exe.as_deref())
 }
 
 fn detect_installed_skills() -> Vec<String> {
@@ -189,12 +235,12 @@ fn detect_installed_skills() -> Vec<String> {
 
 pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
     let (accessibility_granted, accounts_count) = (is_accessibility_trusted(), store.accounts.iter().filter(|a| a.enabled).count());
-    let (cli_path, skills_installed, notifications_enabled) = (detect_cli_path(), detect_installed_skills(), store.notifications.enabled);
+    let ((cli_path, cli_up_to_date), skills_installed, notifications_enabled) = (detect_cli_status(), detect_installed_skills(), store.notifications.enabled);
     let cli_installed = cli_path.is_some();
     let ready_count = [accounts_count > 0, accessibility_granted, cli_installed && !skills_installed.is_empty(), notifications_enabled]
         .into_iter().filter(|&b| b).count();
     SetupStatus {
-        is_macos: cfg!(target_os = "macos"), accessibility_granted, accounts_count, cli_installed, cli_path,
+        is_macos: cfg!(target_os = "macos"), accessibility_granted, accounts_count, cli_installed, cli_up_to_date, cli_path,
         skills_installed, notifications_enabled, launch_at_login: is_launch_at_login_enabled(), ready_count, total_steps: 4,
     }
 }
@@ -269,6 +315,78 @@ mod tests {
 
         let (_, active_off) = write_or_remove_launch_agent_in(&tmp, None, false).unwrap();
         assert!(!active_off && !plist.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_cli_rejects_broken_symlinks_non_executables_and_flags_target_drift() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("nocap-cli-detect-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let running_exe = tmp.join("nocap-running");
+        std::fs::write(&running_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&running_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stale_exe = tmp.join("nocap-stale");
+        std::fs::write(&stale_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stale_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = tmp.join("nocap-nonexec");
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let dir_candidate = tmp.join("nocap-dir");
+        std::fs::create_dir_all(&dir_candidate).unwrap();
+
+        let dangling_link = tmp.join("nocap-dangling");
+        std::os::unix::fs::symlink(tmp.join("does-not-exist"), &dangling_link).unwrap();
+
+        assert_eq!(
+            detect_cli_status_from_candidates(
+                &[dangling_link.clone(), non_exec.clone(), dir_candidate.clone()],
+                Some(&running_exe),
+            ),
+            (None, false)
+        );
+
+        let valid_link = tmp.join("nocap-link");
+        replace_symlink(&running_exe, &valid_link).unwrap();
+        assert_eq!(
+            detect_cli_status_from_candidates(
+                &[dangling_link.clone(), non_exec.clone(), valid_link.clone()],
+                Some(&running_exe),
+            ),
+            (Some(valid_link.display().to_string()), true)
+        );
+
+        // Re-pointing the symlink to a different binary keeps cli_path populated while reporting cli_up_to_date = false.
+        replace_symlink(&stale_exe, &valid_link).unwrap();
+        assert_eq!(
+            detect_cli_status_from_candidates(&[valid_link.clone()], Some(&running_exe)),
+            (Some(valid_link.display().to_string()), false)
+        );
+
+        let status = build_setup_status(&PersistedStore::default());
+        let wire = serde_json::to_value(&status).unwrap();
+        for required_key in [
+            "is_macos",
+            "accessibility_granted",
+            "accounts_count",
+            "cli_installed",
+            "cli_up_to_date",
+            "cli_path",
+            "skills_installed",
+            "notifications_enabled",
+            "launch_at_login",
+            "ready_count",
+            "total_steps",
+        ] {
+            assert!(wire.get(required_key).is_some(), "missing SetupStatus wire key: {required_key}");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
