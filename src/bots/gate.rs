@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::advisor;
 use crate::models::{
@@ -18,8 +18,8 @@ use crate::providers;
 use crate::routing::{AccountModelQuota, resolve_record_model_quota};
 
 use super::models::{
-    BotSpec, GateCandidateEval, GateDecision, GateDenyReason, QuotaTriggerMode,
-    is_within_active_hours,
+    BotSpec, GateCandidateEval, GateDecision, GateDenyReason, MAX_BANKED_RESET_WITHIN_HOURS,
+    QuotaTriggerMode, is_within_active_hours, saturating_add_utc,
 };
 
 /// Quota percentage at or below which an account/window is treated as depleted (`routing::EMPTY_PCT`).
@@ -44,46 +44,115 @@ pub struct GateContext<'a> {
     pub bypass_schedule_checks: bool,
 }
 
-/// Quota admission check that derives the active local CLI logins from the store itself.
-#[allow(dead_code, reason = "BotManager passes host-provided ids to `evaluate_gate_with_active`")]
+/// A missing provider means the CLI is logged out. A live login that we cannot
+/// attribute to a stored account must never fall back to another account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalLogin {
+    Account(String),
+    UnmatchedLocalLogin,
+}
+
+pub type LocalLogins = HashMap<ProviderKind, LocalLogin>;
+
+pub(super) fn local_logins(store: &PersistedStore) -> LocalLogins {
+    #[cfg(test)]
+    return resolve_local_logins(store, None, &Default::default(), None);
+
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
+        let auth = home.and_then(|dir| match std::fs::read(dir.join("auth.json")) {
+            Ok(raw) => Some(serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(serde_json::Value::Null),
+        });
+        resolve_local_logins(
+            store,
+            auth.as_ref(),
+            &providers::claude::read_active_local_full_identity(),
+            providers::antigravity::cached_active_local_email().as_deref(),
+        )
+    }
+}
+
+fn resolve_local_logins(
+    store: &PersistedStore,
+    codex: Option<&serde_json::Value>,
+    claude: &providers::claude::ActiveLocalIdentity,
+    ag_email: Option<&str>,
+) -> LocalLogins {
+    use LocalLogin::{Account, UnmatchedLocalLogin};
+    use providers::str_at;
+
+    let mut logins = LocalLogins::new();
+    if let Some(auth) = codex {
+        // Explicit ChatGPT mode may retain an old key. In API-key mode even
+        // leftover ChatGPT tokens do not identify the billed principal.
+        let mode = str_at(Some(auth), "/auth_mode");
+        let api_key = mode.is_some_and(|m| m.eq_ignore_ascii_case("apikey") || m.eq_ignore_ascii_case("api_key"))
+            || (mode.is_none() && str_at(Some(auth), "/OPENAI_API_KEY").is_some());
+        let tokens = auth.get("tokens");
+        let claims;
+        let id = if let Some(account) = str_at(tokens, "/account_id") {
+            Some(account)
+        } else {
+            claims = str_at(tokens, "/id_token").and_then(providers::codex::decode_jwt_claims);
+            str_at(claims.as_ref(), "/https:~1~1api.openai.com~1auth/chatgpt_account_id")
+        };
+        if api_key || !auth.is_object() {
+            logins.insert(ProviderKind::Codex, UnmatchedLocalLogin);
+        } else if let Some(id) = id {
+            let mut matches = store.accounts.iter().filter(|a| {
+                a.provider == ProviderKind::Codex
+                    && a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()) == Some(id)
+            });
+            let login = match (matches.next(), matches.next()) {
+                (Some(a), None) => Account(a.id.clone()),
+                _ => UnmatchedLocalLogin,
+            };
+            logins.insert(ProviderKind::Codex, login);
+        } else if str_at(tokens, "/access_token").is_some() || str_at(tokens, "/refresh_token").is_some() {
+            logins.insert(ProviderKind::Codex, UnmatchedLocalLogin);
+        }
+    }
+    if claude != &Default::default() {
+        let id = advisor::resolve_active_claude_account_id(&store.accounts, claude);
+        logins.insert(ProviderKind::Claude, id.map_or(UnmatchedLocalLogin, Account));
+    }
+    if let Some(email) = providers::nonempty(ag_email) {
+        let id = advisor::resolve_active_antigravity_account_id(&store.accounts, Some(email));
+        logins.insert(ProviderKind::Antigravity, id.map_or(UnmatchedLocalLogin, Account));
+    }
+    logins
+}
+
+#[allow(dead_code, reason = "BotManager supplies a single host snapshot for each decision")]
+#[optimize(speed)]
 pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
-    let active_local_ids: HashSet<String> =
-        advisor::build_dashboard(ctx.store, crate::models::NewsSnapshot::default(), "en")
-            .accounts
-            .into_iter()
-            .filter(|a| a.is_active_local)
-            .map(|a| a.id)
-            .collect();
-    evaluate_gate_with_active(bot, ctx, &active_local_ids)
+    evaluate_gate_with_active(bot, ctx, &local_logins(ctx.store))
 }
 
-/// Whether a run of `bot` spawns the subscription CLI, which always bills whichever account is
-/// logged in locally. `ExpiringApiCredit` runs bill the API credit proxy instead.
-fn uses_subscription_cli(bot: &BotSpec) -> bool {
-    !matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
-}
-
-/// `true` when another account on `acc.provider` is the active local CLI login, so a subscription run
-/// nominally admitted for `acc` would really bill that other account, even one disabled in nocap.
 pub(crate) fn is_inactive_principal(
     bot: &BotSpec,
     acc: &AccountRecord,
-    store: &PersistedStore,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
 ) -> bool {
-    uses_subscription_cli(bot)
-        && !active_local_ids.contains(&acc.id)
-        && store.accounts.iter().any(|other| {
-            other.provider == acc.provider && active_local_ids.contains(&other.id)
+    !super::runner::requires_api_credit_proxy(bot)
+        && logins.get(&acc.provider).is_some_and(|login| {
+            !matches!(login, LocalLogin::Account(id) if id == &acc.id)
         })
 }
 
 /// Pure, deterministic quota admission check for scheduled and on-demand bot runs, bound to the
-/// accounts in `active_local_ids` wherever a provider has an active local CLI login.
+/// accounts in `logins` wherever a provider has an active local CLI login.
+#[optimize(speed)]
 pub fn evaluate_gate_with_active(
     bot: &BotSpec,
     ctx: &GateContext<'_>,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
 ) -> GateDecision {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
     let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
@@ -101,7 +170,7 @@ pub fn evaluate_gate_with_active(
                 acc,
                 bot,
                 ctx,
-                is_inactive_principal(bot, acc, ctx.store, active_local_ids),
+                is_inactive_principal(bot, acc, logins),
                 safety_margin_pct,
                 min_surplus_pct,
                 require_5h_headroom_pct,
@@ -180,7 +249,7 @@ fn check_bot_preconditions(bot: &BotSpec, ctx: &GateContext<'_>) -> Option<GateD
     None
 }
 
-fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
+pub(super) fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
     if !acc.enabled {
         return false;
     }
@@ -241,6 +310,7 @@ fn antigravity_pool_name(w: &QuotaWindow) -> Option<&'static str> {
 }
 
 /// Selects the quota windows backing the model pool resolved by `routing::resolve_record_model_quota`.
+#[optimize(speed)]
 fn select_pool_windows<'a>(
     acc: &'a AccountRecord,
     requested_model: Option<&str>,
@@ -331,10 +401,11 @@ fn is_unsynced_past_reset(w: &QuotaWindow, acc: &AccountRecord, now: DateTime<Ut
 /// Earliest moment a quota reset could turn a denial of `bot` into an admission, across every
 /// account the run is allowed to bill. A window whose reset already passed without a sync yields
 /// `now`. Windows that already satisfy the gate are ignored unless none of them is blocking.
+#[optimize(speed)]
 pub fn earliest_quota_reset(
     bot: &BotSpec,
     store: &PersistedStore,
-    active_local_ids: &HashSet<String>,
+    logins: &LocalLogins,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
@@ -346,7 +417,7 @@ pub fn earliest_quota_reset(
         .accounts
         .iter()
         .filter(|acc| matches_candidate_filter(acc, bot))
-        .filter(|acc| !is_inactive_principal(bot, acc, store, active_local_ids))
+        .filter(|acc| !is_inactive_principal(bot, acc, logins))
         .filter_map(|acc| {
             let protected_pct = advisor::active_policy(&store.protected_capacity, acc.provider, now)
                 .map_or(0.0, |p| p.protected_pct);
@@ -370,12 +441,65 @@ pub fn earliest_quota_reset(
                     w.resets_at.filter(|&r| r > now)
                 }
             };
-            windows
-                .iter()
-                .filter(|w| is_blocking(w) || is_unsynced_past_reset(w, acc, now))
-                .filter_map(|w| reset_at(w))
-                .min()
-                .or_else(|| windows.iter().filter_map(|w| reset_at(w)).min())
+            let pool_reset = |pool_windows: &[&QuotaWindow], require_all_blocking: bool| {
+                if pool_windows.iter().any(|w| is_unsynced_past_reset(w, acc, now)) {
+                    return Some(now);
+                }
+                if require_all_blocking {
+                    let pool_session_only = pool_windows.iter().all(|w| is_primary_5h_window(w));
+                    let blocking: Vec<&QuotaWindow> = pool_windows
+                        .iter()
+                        .copied()
+                        .filter(|w| {
+                            let Some(pct) = window_percent(w) else {
+                                return false;
+                            };
+                            let is_5h = is_primary_5h_window(w);
+                            pct <= DEPLETED_PCT
+                                || (is_5h
+                                    && pct + EPSILON < require_5h_headroom_pct + safety_margin_pct)
+                                || ((!is_5h || pool_session_only)
+                                    && pct - protected_pct - safety_margin_pct + EPSILON
+                                        < min_surplus_pct)
+                        })
+                        .collect();
+                    if !blocking.is_empty() {
+                        if blocking.iter().any(|w| reset_at(w).is_none()) {
+                            return None;
+                        }
+                        return blocking.into_iter().filter_map(reset_at).max();
+                    }
+                    return pool_windows.iter().filter_map(|w| reset_at(w)).min();
+                }
+                pool_windows
+                    .iter()
+                    .filter(|w| is_blocking(w) || is_unsynced_past_reset(w, acc, now))
+                    .filter_map(|w| reset_at(w))
+                    .min()
+                    .or_else(|| pool_windows.iter().filter_map(|w| reset_at(w)).min())
+            };
+            if acc.provider == ProviderKind::Antigravity && requested_model.is_none() {
+                let weekly_only = acc.session_5h_mode() == Session5hMode::WeeklyOnly;
+                let mut gemini_wins = Vec::new();
+                let mut claude_wins = Vec::new();
+                for w in acc.windows.iter().filter(|w| {
+                    !(weekly_only && is_primary_5h_window(w))
+                        && !w.label.to_ascii_lowercase().contains("extra usage")
+                }) {
+                    match antigravity_pool_name(w) {
+                        Some("Gemini") => gemini_wins.push(w),
+                        Some("Claude") => claude_wins.push(w),
+                        _ => {}
+                    }
+                }
+                if !gemini_wins.is_empty() && !claude_wins.is_empty() {
+                    return [gemini_wins, claude_wins]
+                        .into_iter()
+                        .filter_map(|wins| pool_reset(&wins, true))
+                        .min();
+                }
+            }
+            pool_reset(&windows, false)
         })
         .min()
 }
@@ -383,6 +507,7 @@ pub fn earliest_quota_reset(
 /// Extracts `(weekly_or_primary_remaining_pct, session_5h_remaining_pct)` from the exact model pool
 /// resolved by `routing::resolve_record_model_quota`, preserving `mq.remaining_pct` whenever any
 /// binding window in that pool is depleted (`<= 1.0%`).
+#[optimize(speed)]
 fn extract_pool_gauges(
     acc: &AccountRecord,
     requested_model: Option<&str>,
@@ -486,7 +611,10 @@ fn earliest_expiring_banked_within(
     if within_hours == 0 {
         return None;
     }
-    let deadline = now + Duration::hours(i64::from(within_hours));
+    // `normalized()` caps this as well, but the gate accepts any spec, and a lookahead too long for
+    // chrono must not end up denying every reset.
+    let hours = within_hours.min(MAX_BANKED_RESET_WITHIN_HOURS);
+    let deadline = saturating_add_utc(now, Duration::hours(i64::from(hours)));
     active_banked_resets(acc, now)
         .filter_map(|(_, exp)| exp.filter(|&e| e > now && e <= deadline))
         .min()
@@ -536,6 +664,7 @@ fn has_matching_idle_5h_window(
     true
 }
 
+#[optimize(speed)]
 fn evaluate_candidate(
     acc: &AccountRecord,
     bot: &BotSpec,
@@ -564,7 +693,7 @@ fn evaluate_candidate(
         .map(|synced| (ctx.now - synced).num_seconds());
     let future_skewed = raw_age_secs.is_some_and(|age| age < -MAX_FUTURE_SYNC_SKEW_SECS);
     let quota_age_secs = raw_age_secs.map(|age| {
-        if age < 0 && age >= -MAX_FUTURE_SYNC_SKEW_SECS {
+        if (-MAX_FUTURE_SYNC_SKEW_SECS..0).contains(&age) {
             0
         } else {
             age
@@ -972,6 +1101,44 @@ mod tests {
             backoff_until: None,
             bypass_schedule_checks: false,
         }
+    }
+
+    #[test]
+    fn unmatched_live_logins_block_backups_but_logged_out_clis_keep_the_fallback() {
+        use serde_json::json;
+        let bot = default_bot();
+        let mut backup = make_account("backup", ProviderKind::Codex, AccountSource::OAuth,
+            Some("Pro"), vec![weekly_window(90.0, 48)]);
+        backup.credentials = Some(crate::models::AccountCredentials {
+            external_account_id: Some("saved".into()), ..Default::default()
+        });
+        let store = PersistedStore { accounts: vec![backup], ..Default::default() };
+        let ctx = default_ctx(&store, &[]);
+        let resolve = |auth: &serde_json::Value| resolve_local_logins(&store, Some(auth), &Default::default(), None);
+        for auth in [
+            json!({"tokens":{"account_id":"deleted"}}),
+            json!({"OPENAI_API_KEY":"synthetic"}),
+            json!({"auth_mode":"apikey","tokens":{"account_id":"saved"}}),
+            json!({"tokens":{"access_token":"unattributed"}}),
+        ] {
+            let logins = resolve(&auth);
+            assert_eq!(logins[&ProviderKind::Codex], LocalLogin::UnmatchedLocalLogin);
+            let decision = evaluate_gate_with_active(&bot, &ctx, &logins);
+            assert_eq!(decision.deny_reason, Some(GateDenyReason::NoMatchingAccounts));
+            assert_eq!(earliest_quota_reset(&bot, &store, &logins, now()), None);
+            assert!(super::super::resolve_execution_target(&bot, &decision, &store, &logins).is_none());
+        }
+        let logged_out = resolve(&json!({"tokens":null, "OPENAI_API_KEY":null}));
+        assert!(logged_out.is_empty());
+        assert!(evaluate_gate_with_active(&bot, &ctx, &logged_out).admitted);
+        let saved = resolve(&json!({"auth_mode":"chatgpt","OPENAI_API_KEY":"old","tokens":{"account_id":"saved"}}));
+        assert_eq!(saved[&ProviderKind::Codex], LocalLogin::Account("backup".into()));
+        let other = resolve_local_logins(&store, None, &providers::claude::ActiveLocalIdentity {
+            account_uuid: Some("deleted".into()), ..Default::default()
+        }, Some("deleted@example.invalid"));
+        assert_eq!(other[&ProviderKind::Claude], LocalLogin::UnmatchedLocalLogin);
+        assert_eq!(other[&ProviderKind::Antigravity], LocalLogin::UnmatchedLocalLogin);
+        assert!(evaluate_gate_with_active(&bot, &ctx, &other).admitted);
     }
 
     #[test]
@@ -1550,6 +1717,93 @@ mod tests {
             dec_credit_ok.selected_account_id.as_deref(),
             Some("codex-credit")
         );
+    }
+
+    #[test]
+    fn oversized_banked_reset_lookahead_admits_instead_of_overflowing() {
+        // A spec that never went through the clamp in `QuotaGatePolicy::normalized`.
+        let mut bot = default_bot();
+        bot.gate.trigger = QuotaTriggerMode::ExpiringBankedReset {
+            within_hours: u32::MAX,
+        };
+        let mut acc = make_account(
+            "codex-banked",
+            ProviderKind::Codex,
+            AccountSource::OAuth,
+            Some("Pro"),
+            vec![weekly_window(75.0, 96)],
+        );
+        acc.api_banked_resets.push(banked_reset("br-far", 24 * 30));
+        let store = PersistedStore {
+            accounts: vec![acc.clone()],
+            ..Default::default()
+        };
+        let decision = evaluate_gate(&bot, &default_ctx(&store, &[]));
+        assert!(decision.admitted, "{decision:?}");
+        assert_eq!(
+            decision.selected_account_id.as_deref(),
+            Some("codex-banked")
+        );
+
+        // The lookahead itself saturates where `now + within_hours` leaves chrono's range.
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        acc.api_banked_resets[0].expires_at = Some(last);
+        let within = |now| earliest_expiring_banked_within(&acc, now, u32::MAX);
+        assert_eq!(within(last - Duration::hours(1)), Some(last));
+        assert_eq!(within(last), None, "already expired");
+        assert_eq!(within(first), None, "further away than the cap");
+    }
+
+    #[test]
+    fn gate_survives_clocks_at_both_ends_of_chronos_range() {
+        let triggers = [
+            QuotaTriggerMode::ScheduleOnly,
+            QuotaTriggerMode::Idle5h,
+            QuotaTriggerMode::ExpiringBankedReset {
+                within_hours: u32::MAX,
+            },
+            QuotaTriggerMode::ExpiringApiCredit {
+                within_days: u32::MAX,
+                min_remaining_usd: 0.0,
+            },
+        ];
+        let clocks = [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+        for (now, resets_at) in clocks.into_iter().flat_map(|c| clocks.map(|r| (c, r))) {
+            let session = session_5h_window("five_hour", 100.0, Some(resets_at));
+            let weekly = QuotaWindow {
+                resets_at: Some(resets_at),
+                ..weekly_window(0.5, 96)
+            };
+            let mut acc = make_account(
+                "claude-extreme",
+                ProviderKind::Claude,
+                AccountSource::OAuth,
+                Some("Max 5x"),
+                vec![session, weekly],
+            );
+            acc.last_synced_at = Some(now);
+            acc.api_banked_resets.push(BankedResetCredit {
+                expires_at: Some(resets_at),
+                ..banked_reset("br-extreme", 1)
+            });
+            let store = PersistedStore {
+                accounts: vec![acc],
+                ..Default::default()
+            };
+            for trigger in triggers.clone() {
+                let mut bot = default_bot();
+                bot.gate.trigger = trigger;
+                let ctx = GateContext {
+                    now,
+                    backoff_until: Some(resets_at),
+                    ..default_ctx(&store, &[])
+                };
+                // Nothing left on the weekly window, so whatever the clock says this stays closed.
+                assert!(!evaluate_gate(&bot, &ctx).admitted);
+                let reset = earliest_quota_reset(&bot, &store, &LocalLogins::new(), now);
+                assert!(reset.is_none_or(|at| at >= now));
+            }
+        }
     }
 
     #[test]

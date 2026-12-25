@@ -1,6 +1,10 @@
+// `guarded` needs unwinding: with `panic = "abort"`, any Rust panic would kill the host app process.
+#[cfg(not(panic = "unwind"))]
+compile_error!("JNI bridge requires panic=unwind for catch_unwind safety");
+
 use std::{
     collections::HashMap,
-    ffi::c_void,
+    ffi::{CStr, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{
@@ -18,6 +22,10 @@ use jni::{
 };
 use crate::{client::MobileCoreEngine, mobile_core_version};
 
+const NATIVE_CORE_CLASS: &CStr = c"com/nocap/mobile/core/NativeCore";
+const STATE_CALLBACK_METHOD: &CStr = c"onStateChanged";
+const STATE_CALLBACK_SIG: &CStr = c"(JJ)V";
+
 static DISPATCH: OnceLock<SyncSender<()>> = OnceLock::new();
 static HANDLES: LazyLock<Mutex<HashMap<i64, Arc<HandleSlot>>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
@@ -25,8 +33,37 @@ static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|e| e.into_inner()) }
 fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T { catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback) }
 fn slot(id: jlong) -> Option<Arc<HandleSlot>> { lock(&HANDLES).get(&id).cloned() }
-fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> { env.get_string(value).ok().map(Into::into) }
+fn clear_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        drop(env.exception_clear());
+    }
+}
+fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    match env.get_string(value) {
+        Ok(s) => Some(s.into()),
+        Err(_) => {
+            clear_exception(env);
+            None
+        }
+    }
+}
+#[optimize(size)]
 fn to_jstr(env: &JNIEnv, value: &str) -> jstring { env.new_string(value).map(JString::into_raw).unwrap_or(ptr::null_mut()) }
+
+/// Formats a JNI `(class, method, signature)` triple without allocating intermediate `Cow<str>`s
+/// via Rust 1.101.0 `CStr::display()`, stripping optional `L...;` object descriptor wrappers.
+#[optimize(size)]
+pub(crate) fn format_jni_symbol(class: &CStr, method: &CStr, sig: &CStr) -> String {
+    let raw_class = format!("{}", class.display());
+    let clean_class = raw_class
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(&raw_class);
+    format!("{clean_class}::{}{}", method.display(), sig.display())
+}
 
 // Per JNI spec, jmethodID stays valid across threads while the receiver's class is pinned by GlobalRef.
 #[derive(Clone, Copy)]
@@ -47,6 +84,7 @@ struct HandleSlot {
 }
 
 impl HandleSlot {
+    #[optimize(speed)]
     fn deliver(&self, env: &mut JNIEnv, id: i64) {
         let mut gate = lock(&self.delivery);
         let version = self.latest.load(Ordering::Acquire);
@@ -56,19 +94,20 @@ impl HandleSlot {
         drop(gate);
         guarded((), || {
             let args = [jvalue { j: id }, jvalue { j: version as jlong }];
-            let _ = env.with_local_frame(8, |env| {
+            drop(env.with_local_frame(8, |env| {
                 // SAFETY: `self.method` was resolved on `self.callback`'s class with signature `(JJ)V`.
                 unsafe {
                     env.call_method_unchecked(self.callback.as_obj(), JMethodID::from_raw(self.method.0), ReturnType::Primitive(Primitive::Void), &args)?;
                 }
                 Ok::<_, jni::errors::Error>(())
-            });
-            if env.exception_check().unwrap_or(false) { let _ = env.exception_clear(); }
+            }));
         });
+        clear_exception(env);
         lock(&self.delivery).in_callback = None;
         self.finished.notify_all();
     }
 
+    #[optimize(size)]
     fn retire(&self) {
         let mut gate = lock(&self.delivery);
         gate.retired = true;
@@ -82,9 +121,11 @@ fn with_handle<T>(handle: jlong, fallback: T, call: impl FnOnce(Option<&MobileCo
     guarded(fallback, || { let s = slot(handle); call(s.as_ref().map(|s| &s.engine)) })
 }
 
+#[optimize(size)]
 fn json_call(mut env: JNIEnv, fallback: &str, call: impl FnOnce(&mut JNIEnv) -> Option<String>) -> jstring {
     guarded(ptr::null_mut(), || {
         let resp = call(&mut env);
+        clear_exception(&mut env);
         to_jstr(&env, resp.as_deref().unwrap_or(fallback))
     })
 }
@@ -99,6 +140,7 @@ fn dispatch(vm: JavaVM, rx: Receiver<()>, ready: SyncSender<bool>) {
     }
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
     guarded(JNI_ERR, || {
@@ -129,7 +171,11 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativeUploadAttachment", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeUploadAttachment),
             m!("nativeDownloadAttachment", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDownloadAttachment),
         ];
-        if env.register_native_methods("com/nocap/mobile/core/NativeCore", &methods).is_err() { return JNI_ERR; }
+        let Ok(class_name) = NATIVE_CORE_CLASS.to_str() else { return JNI_ERR };
+        if env.register_native_methods(class_name, &methods).is_err() {
+            clear_exception(&mut env);
+            return JNI_ERR;
+        }
         let ((tx, rx), (ready, attached)) = (sync_channel(1), sync_channel(1));
         if thread::Builder::new().name("nocap-jni-callback".into()).spawn(move || dispatch(vm, rx, ready)).is_err()
             || attached.recv() != Ok(true)
@@ -141,13 +187,16 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
     })
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeCreate(mut env: JNIEnv, _c: JClass, callback: JObject) -> jlong {
     guarded(0, || {
+        if callback.is_null() { return 0; }
         let Some(tx) = DISPATCH.get() else { return 0 };
-        let Ok(class) = env.get_object_class(&callback) else { return 0 };
-        let Ok(mid) = env.get_method_id(class, "onStateChanged", "(JJ)V") else { return 0 };
-        let Ok(callback) = env.new_global_ref(callback) else { return 0 };
+        let (Ok(cb_name), Ok(cb_sig)) = (STATE_CALLBACK_METHOD.to_str(), STATE_CALLBACK_SIG.to_str()) else { return 0 };
+        let Ok(class) = env.get_object_class(&callback) else { clear_exception(&mut env); return 0 };
+        let Ok(mid) = env.get_method_id(class, cb_name, cb_sig) else { clear_exception(&mut env); return 0 };
+        let Ok(callback) = env.new_global_ref(callback) else { clear_exception(&mut env); return 0 };
         let Ok(id) = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else { return 0 };
         let latest = Arc::new(AtomicU64::new(0));
         let pending = latest.clone();
@@ -155,6 +204,7 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeCreate(mut en
             pending.fetch_max(version, Ordering::Release);
             let _ = tx.try_send(());
         })) else { return 0 };
+        let _ = format_jni_symbol;
         lock(&HANDLES).insert(id, Arc::new(HandleSlot {
             engine, callback, method: CallbackMethod(mid.into_raw()), latest, delivery: Mutex::default(), finished: Condvar::new(),
         }));
@@ -188,6 +238,7 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSetNetworkAva
 
 macro_rules! jni_json_strs {
     ($($f:ident ($($a:ident),+) [$fb:literal] => $target:path),* $(,)?) => { $(
+        #[optimize(size)]
         #[unsafe(no_mangle)]
         pub extern "system" fn $f(env: JNIEnv, _c: JClass, $($a: JString),+) -> jstring {
             json_call(env, $fb, |env| Some($target($(&jstr(env, &$a)?),+)))
@@ -210,6 +261,7 @@ jni_json_strs!(
     Java_com_nocap_mobile_core_NativeCore_nativeDownloadAttachment(ep, b, attachment_id, dest_path) [r#"{"ok":false,"error":"invalid_command"}"#] => crate::download_remote_attachment,
 );
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchBotRuns(env: JNIEnv, _c: JClass, ep: JString, b: JString, bot_id: JString, limit: jint) -> jstring {
     json_call(env, r#"{"ok":false,"error":"invalid_command"}"#, |env| {
@@ -217,6 +269,7 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeFetchBotRuns(
     })
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeToggleBot(env: JNIEnv, _c: JClass, ep: JString, b: JString, bot_id: JString, enabled: jboolean) -> jstring {
     json_call(env, r#"{"ok":false,"error":"invalid_command"}"#, |env| {
@@ -226,14 +279,16 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeToggleBot(env
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeConnect(mut env: JNIEnv, _c: JClass, handle: jlong, ep: JString, bearer: JString) {
-    with_handle(handle, (), |e| if let (Some(e), Some(ep), Some(b)) = (e, jstr(&mut env, &ep), jstr(&mut env, &bearer)) { let _ = e.connect(&ep, &b); });
+    with_handle(handle, (), |e| if let (Some(e), Some(ep), Some(b)) = (e, jstr(&mut env, &ep), jstr(&mut env, &bearer)) { drop(e.connect(&ep, &b)); });
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeToggleRemoteNotifications(env: JNIEnv, _c: JClass, ep: JString, b: JString, enabled: jboolean) -> jstring {
     json_call(env, r#"{"ok":false,"error":"invalid_command"}"#, |env| Some(crate::toggle_remote_notifications(&jstr(env, &ep)?, &jstr(env, &b)?, enabled != 0)))
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePairReplacing(env: JNIEnv, _c: JClass, ep: JString, code: JString, name: JString, replace_bearer: JString) -> jstring {
     json_call(env, r#"{"ok":false,"error":"Invalid pairing arguments"}"#, |env| {
@@ -243,6 +298,7 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePairReplacing
     })
 }
 
+#[optimize(speed)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSendCommand(mut env: JNIEnv, _c: JClass, handle: jlong, cmd: JString) -> jboolean {
     with_handle(handle, 0, |e| e.zip(jstr(&mut env, &cmd)).is_some_and(|(e, c)| e.send_command_json(&c).is_ok()).into())
@@ -258,11 +314,13 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeWatchSession(
     with_handle(handle, (), |e| if let (Some(e), Some(p), Some(s)) = (e, jstr(&mut env, &provider), jstr(&mut env, &sid)) { e.watch_session(&p, &s); });
 }
 
+#[optimize(speed)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDrainState(env: JNIEnv, _c: JClass, handle: jlong) -> jstring {
     with_handle(handle, ptr::null_mut(), |e| match e { Some(e) => to_jstr(&env, &e.drain_snapshot_arc()), None => to_jstr(&env, "{}") })
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDestroy(_env: JNIEnv, _c: JClass, handle: jlong) {
     guarded((), || {
@@ -271,7 +329,25 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDestroy(_env:
     });
 }
 
+#[optimize(size)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeVersion(env: JNIEnv, _c: JClass) -> jstring {
     guarded(ptr::null_mut(), || to_jstr(&env, mobile_core_version()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cstr_display_formats_jni_descriptors_and_trims_object_wrappers() {
+        assert_eq!(
+            format_jni_symbol(NATIVE_CORE_CLASS, STATE_CALLBACK_METHOD, STATE_CALLBACK_SIG),
+            "com/nocap/mobile/core/NativeCore::onStateChanged(JJ)V"
+        );
+        assert_eq!(
+            format_jni_symbol(c"Lcom/nocap/mobile/core/StateCallback;", STATE_CALLBACK_METHOD, STATE_CALLBACK_SIG),
+            "com/nocap/mobile/core/StateCallback::onStateChanged(JJ)V"
+        );
+    }
 }

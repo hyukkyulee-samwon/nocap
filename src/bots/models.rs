@@ -29,6 +29,9 @@ pub const DEFAULT_MAX_QUOTA_AGE_SECS: u64 = 900;
 pub const MIN_MAX_QUOTA_AGE_SECS: u64 = 60;
 pub const MAX_MAX_QUOTA_AGE_SECS: u64 = 86_400;
 
+/// Longest `ExpiringBankedReset` lookahead (10 years); anything beyond means "whenever it expires".
+pub const MAX_BANKED_RESET_WITHIN_HOURS: u32 = 24 * 365 * 10;
+
 pub const NEEDS_YOU_TTL_HOURS: i64 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,6 +68,7 @@ impl ActiveHours {
     /// Returns whether `hour` (0..=23) falls inside the half-open window `[start_hour, end_hour)`.
     /// Supports midnight wrap-around (e.g., 22..6 matches 22, 23, 0, 1, 2, 3, 4, 5).
     /// When `start_hour == end_hour`, all 24 hours are treated as active.
+    #[inline]
     pub fn contains_hour(self, hour: u8) -> bool {
         let h = hour.min(23);
         let start = self.start_hour.min(23);
@@ -173,14 +177,16 @@ impl QuotaGatePolicy {
         self.max_daily_spend_usd = self
             .max_daily_spend_usd
             .filter(|v| v.is_finite() && *v >= 0.0);
-        if let QuotaTriggerMode::ExpiringApiCredit {
-            ref mut min_remaining_usd,
-            ..
-        } = self.trigger
-        {
-            if !min_remaining_usd.is_finite() || *min_remaining_usd < 0.0 {
+        match &mut self.trigger {
+            QuotaTriggerMode::ExpiringBankedReset { within_hours } => {
+                *within_hours = (*within_hours).min(MAX_BANKED_RESET_WITHIN_HOURS);
+            }
+            QuotaTriggerMode::ExpiringApiCredit {
+                min_remaining_usd, ..
+            } if !min_remaining_usd.is_finite() || *min_remaining_usd < 0.0 => {
                 *min_remaining_usd = 0.0;
             }
+            _ => {}
         }
         self
     }
@@ -470,6 +476,13 @@ pub struct BotRuntimeState {
     pub last_gate_denial: Option<GateDenyReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
+    /// Durable recovery information, captured before the CLI can edit its checkout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_gitfile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_provider: Option<ProviderKind>,
     pub runs_today: u32,
     pub spend_today_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -955,21 +968,24 @@ pub trait BotHost: Send + Sync + 'static {
     /// Withdraws a previously surfaced "Needs You" prompt that can no longer be acted on.
     fn retract_needs_you(&self, _item_id: &str) {}
 
-    /// Account ids that are the live local CLI login (the principal a spawned CLI actually bills).
-    /// Disabled accounts are included: the CLI would still bill them.
-    fn active_local_account_ids(&self, store: &PersistedStore) -> std::collections::HashSet<String> {
-        crate::advisor::build_dashboard(store, crate::models::NewsSnapshot::default(), "en")
-            .accounts
-            .into_iter()
-            .filter(|a| a.is_active_local)
-            .map(|a| a.id)
-            .collect()
+    fn local_logins(&self, store: &PersistedStore) -> super::gate::LocalLogins {
+        super::gate::local_logins(store)
     }
 
     /// Bearer token for nocap's local API credit proxy, when one has been provisioned.
     fn api_proxy_token(&self) -> Option<String> {
         crate::api_credits::read_persisted_proxy_token()
     }
+}
+
+/// `at + delta`, pinned to the ends of chrono's range where the `+` operator would panic.
+pub(crate) fn saturating_add_utc(at: DateTime<Utc>, delta: chrono::Duration) -> DateTime<Utc> {
+    at.checked_add_signed(delta)
+        .unwrap_or(if delta < chrono::Duration::zero() {
+            DateTime::<Utc>::MIN_UTC
+        } else {
+            DateTime::<Utc>::MAX_UTC
+        })
 }
 
 /// Returns whether `tz` is `"local"` (or empty, which normalizes to `"local"`), UTC/GMT,
@@ -995,6 +1011,7 @@ pub fn is_valid_timezone(tz: &str) -> bool {
 
 /// Resolves a timezone label (`"local"`, `"utc"`, `"±HH:MM"`, `"±HHMM"`, `"±HH"`, or common IANA
 /// zone names) into a `chrono::FixedOffset` at `now`, falling back to the machine's local offset.
+#[optimize(speed)]
 pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
     let raw = tz.trim();
     if raw.is_empty() || raw.eq_ignore_ascii_case("local") {
@@ -1020,6 +1037,7 @@ pub fn resolve_tz_offset(tz: &str, now: DateTime<Utc>) -> FixedOffset {
 
 /// Returns whether `now` falls inside `hours` when evaluated in timezone `tz`.
 /// If `hours` is `None`, all times are active.
+#[optimize(speed)]
 pub fn is_within_active_hours(hours: Option<&ActiveHours>, tz: &str, now: DateTime<Utc>) -> bool {
     let Some(active) = hours else {
         return true;
@@ -1040,6 +1058,7 @@ pub fn local_day_bucket(tz: &str, now: DateTime<Utc>) -> String {
     now.with_timezone(&offset).format("%Y-%m-%d").to_string()
 }
 
+#[optimize(speed)]
 fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     let trimmed = raw.trim();
     let stripped = match trimmed.get(..3) {
@@ -1051,13 +1070,10 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
         _ => trimmed,
     };
 
-    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
-        (1i32, r)
-    } else if let Some(r) = stripped.strip_prefix('-') {
-        (-1i32, r)
-    } else {
-        return None;
-    };
+    let (sign, rest) = stripped
+        .strip_prefix('+')
+        .map(|r| (1i32, r))
+        .or_else(|| stripped.strip_prefix('-').map(|r| (-1i32, r)))?;
 
     if rest.is_empty() {
         return None;
@@ -1087,6 +1103,7 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     }
 }
 
+#[optimize(size)]
 fn resolve_common_iana(lower: &str, now: DateTime<Utc>) -> Option<FixedOffset> {
     let hours_mins = match lower {
         // Fixed-offset Asian / Middle East / Pacific zones
@@ -1383,6 +1400,36 @@ mod tests {
     }
 
     #[test]
+    fn banked_reset_lookahead_is_capped_at_ten_years() {
+        const MAX: u32 = MAX_BANKED_RESET_WITHIN_HOURS;
+        for (given, kept) in [(0, 0), (24, 24), (MAX, MAX), (MAX + 1, MAX), (u32::MAX, MAX)] {
+            let policy = QuotaGatePolicy {
+                trigger: QuotaTriggerMode::ExpiringBankedReset {
+                    within_hours: given,
+                },
+                ..Default::default()
+            };
+            assert_eq!(
+                policy.normalized().trigger,
+                QuotaTriggerMode::ExpiringBankedReset { within_hours: kept }
+            );
+        }
+    }
+
+    #[test]
+    fn saturating_add_utc_stops_at_the_ends_of_chronos_range() {
+        let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+        let now = utc(2026, 12, 20, 14, 0);
+        let day = chrono::Duration::days(1);
+        assert_eq!(saturating_add_utc(now, day), utc(2026, 12, 21, 14, 0));
+        assert_eq!(saturating_add_utc(now, -day), utc(2026, 12, 19, 14, 0));
+        assert_eq!(saturating_add_utc(last, day), last);
+        assert_eq!(saturating_add_utc(first, -day), first);
+        assert_eq!(saturating_add_utc(now, chrono::Duration::MAX), last);
+        assert_eq!(saturating_add_utc(now, chrono::Duration::MIN), first);
+    }
+
+    #[test]
     fn active_hours_standard_wraparound_and_all_day() {
         let daytime = ActiveHours {
             start_hour: 9,
@@ -1650,6 +1697,17 @@ mod tests {
         assert_eq!(persisted_back.schema_version, BOTS_SCHEMA_VERSION);
         assert_eq!(persisted_back.bots.len(), 1);
         assert_eq!(persisted_back.needs_you.len(), 1);
+        assert!(persisted_back.runtime["b1"].active_worktree_path.is_none());
+        let active = BotRuntimeState {
+            active_worktree_path: Some("/repo/.nocap-worktrees/fixture".into()),
+            active_worktree_gitfile: Some("gitdir: private".into()),
+            active_worktree_provider: Some(ProviderKind::Claude),
+            ..Default::default()
+        };
+        let saved = serde_json::to_value(&active).unwrap();
+        assert_eq!(saved["active_worktree_provider"], "claude");
+        let view = serde_json::to_value(active.to_view(BotSpec::default(), 0)).unwrap();
+        assert!(view.get("active_worktree_gitfile").is_none());
     }
 
     #[test]

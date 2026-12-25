@@ -1,6 +1,6 @@
 use std::{cmp::Reverse, collections::{HashMap, HashSet}, sync::{Arc, Mutex, MutexGuard}};
 use chat_protocol::{
-    AlertCursor, ApplyOutcome, ChatItemKind, CookOrderProjection, HarnessThreadSummary, MobileAlert,
+    AlertCursor, ApplyOutcome, ChatItemKind, CookOrderProjection, HarnessEvent, HarnessThreadSummary, MobileAlert,
     OrderedThreadState, Provider, ProviderCapabilities, RemoteSessionTranscript, SubscribeTarget,
     ThreadRunStatus, ThreadSnapshot, WsServerMsg,
 };
@@ -127,6 +127,7 @@ struct UiSnapshotView<'a> {
     last_command_ack: &'a Option<CommandAckState>,
 }
 
+#[optimize(speed)]
 fn timestamp_key(time: &str) -> Option<(i64, &str)> {
     let n = |r: std::ops::Range<usize>| time.get(r)?.parse::<i64>().ok();
     let (mut y, mo, d, h, mi, s) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
@@ -148,6 +149,7 @@ impl<'a> Timestamp<'a> {
     fn of(raw: &'a str) -> Self { timestamp_key(raw).map_or(Self::Raw(raw), |(s, f)| Self::Utc(s, f)) }
 }
 
+#[optimize(speed)]
 fn sort_thread_summaries(threads: &mut [HarnessThreadSummary]) -> usize {
     fn key(t: &HarnessThreadSummary) -> (u8, Reverse<Timestamp<'_>>, &str) {
         let rank = match t.status { ThreadRunStatus::NeedsApproval => 0, ThreadRunStatus::Running | ThreadRunStatus::Stopping => 1, _ => 2 };
@@ -166,7 +168,17 @@ fn derive_workspaces(threads: &[HarnessThreadSummary], sessions: &[RemoteRecentS
     for (_, path, project, provider) in cands {
         let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else { continue };
         if !seen.insert((path, provider)) { continue; }
-        let project = project.or_else(|| path.trim_end_matches('/').rsplit('/').next()).unwrap_or_default().to_owned();
+        let trimmed = path.trim_end_matches('/');
+        let project = project
+            .or_else(|| {
+                trimmed
+                    .as_bytes()
+                    .rsplit_once(|&b| b == b'/')
+                    .and_then(|(_, base)| std::str::from_utf8(base).ok())
+                    .or(Some(trimmed))
+            })
+            .unwrap_or_default()
+            .to_owned();
         out.push(RecentWorkspace { path: path.to_owned(), project, provider: provider.to_owned() });
     }
     out
@@ -184,13 +196,16 @@ impl MobileUiState {
         true
     }
 
+    #[optimize(speed)]
     fn merge_alert(&mut self, alert: MobileAlert) -> bool {
         const CAP: usize = 64;
         let head_changed = self.advance_alert_head(&alert.stream_id, alert.seq);
         let Err(idx) = self.recent_alerts.binary_search_by_key(&alert.seq, |e| e.seq) else { return head_changed };
         if idx == 0 && self.recent_alerts.len() == CAP { return head_changed; }
         self.recent_alerts.insert(idx, alert);
-        if self.recent_alerts.len() > CAP { self.recent_alerts.remove(0); }
+        if self.recent_alerts.len() > CAP {
+            self.recent_alerts.try_remove(0);
+        }
         true
     }
 }
@@ -200,7 +215,9 @@ struct Inner {
     ui: MobileUiState,
     ordered: HashMap<String, OrderedThreadState>,
     awaiting_snapshot: HashSet<String>,
-    gap_buffered: HashSet<String>,
+    // Threads missing an event, with copies of the later events their reducer is holding. Replacing the
+    // snapshot discards the reducer's own buffer, and the Mac has already sent those events.
+    gap_buffered: HashMap<String, Vec<HarnessEvent>>,
     discovered: HashSet<String>,
     // Kept through one poll that did not list them. The next poll without them, 200 or 304, evicts them.
     grace_evict_on_next_poll: HashSet<String>,
@@ -278,6 +295,7 @@ fn preview_text(text: &str, limit: usize) -> String {
     out
 }
 
+#[optimize(speed)]
 fn update_summary_in(
     ui: &mut MobileUiState, discovered: &mut HashSet<String>,
     threads_dirty: &mut bool, cwds_dirty: &mut bool, summary: &HarnessThreadSummary,
@@ -416,6 +434,18 @@ impl Inner {
 #[derive(Default)]
 pub struct MobileStateStore(Mutex<Inner>);
 
+impl std::fmt::Debug for MobileStateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("MobileStateStore")
+            .field("version", &inner.ui.version)
+            .field("connection", &inner.ui.connection)
+            .field("selected_thread_id", &inner.ui.selected_thread_id)
+            .field_with("threads", |f| write!(f, "{} cached", inner.ui.threads.len()))
+            .finish()
+    }
+}
+
 impl MobileStateStore {
     fn lock(&self) -> MutexGuard<'_, Inner> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn version(&self) -> u64 { self.lock().ui.version }
@@ -481,6 +511,7 @@ impl MobileStateStore {
         }
     }
 
+    #[optimize(speed)]
     pub fn apply_server_msg(&self, msg: WsServerMsg) -> Vec<SubscribeTarget> {
         let mut inner = self.lock();
         match msg {
@@ -494,13 +525,18 @@ impl MobileStateStore {
                     inner.ordered.clear();
                     inner.awaiting_snapshot.clear();
                     inner.gap_buffered.clear();
+                    inner.discovered.clear();
                 } else {
                     let heads: HashMap<_, _> = threads.iter().map(|t| (&t.thread_id, t)).collect();
                     inner.awaiting_snapshot.retain(|id| heads.contains_key(id));
-                    inner.gap_buffered.retain(|id| heads.contains_key(id));
+                    inner.gap_buffered.retain(|id, _| heads.contains_key(id));
                     inner.ordered.retain(|id, st| heads.get(id).is_some_and(|t| t.epoch == st.epoch()));
+                    if inner.ui.epoch.is_none() {
+                        inner.discovered.clear();
+                    } else {
+                        inner.discovered.retain(|id| heads.contains_key(id));
+                    }
                 }
-                inner.discovered.clear();
                 inner.grace_evict_on_next_poll.clear();
                 inner.ui.selected_thread_id = inner.ui.selected_thread_id.take().filter(|id| threads.iter().any(|t| &t.thread_id == id));
                 (inner.ui.epoch, inner.ui.capabilities, inner.ui.cook_order, inner.ui.threads) = (Some(epoch), capabilities, cook_order, threads);
@@ -523,12 +559,16 @@ impl MobileStateStore {
                         return Vec::new();
                     }
                 }
-                inner.gap_buffered.remove(&id);
-                {
-                    let Inner { ui, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
-                    update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &snapshot.thread);
-                }
-                inner.ordered.insert(id, OrderedThreadState::from_snapshot(snapshot));
+                let Inner { ui, ordered, gap_buffered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
+                let mut held = gap_buffered.remove(&id).unwrap_or_default();
+                let mut st = OrderedThreadState::from_snapshot(snapshot);
+                // Replay what this snapshot does not cover. Events still behind a gap keep the repair armed.
+                held.retain(|e| e.epoch == st.epoch() && e.seq > st.last_seq());
+                for event in &held { st.apply_event(event.clone()); }
+                held.retain(|e| e.seq > st.last_seq());
+                if !held.is_empty() { gap_buffered.insert(id.clone(), held); }
+                update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &st.snapshot.thread);
+                ordered.insert(id, st);
             }
             WsServerMsg::SessionSnapshot { transcript } => {
                 if !inner.accept_transcript(transcript) { return Vec::new(); }
@@ -558,10 +598,13 @@ impl MobileStateStore {
                 if !inner.ordered.contains_key(&event.thread_id) { return inner.resync(event.thread_id); }
                 let Inner { ui, ordered, gap_buffered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
                 let st = ordered.get_mut(&event.thread_id).unwrap();
+                let ahead = (event.seq > st.last_seq().saturating_add(1)).then(|| event.clone());
                 match st.apply_event(event) {
                     ApplyOutcome::Applied(_) => {
                         if st.buffered_gap_len() == 0 {
                             gap_buffered.remove(&st.snapshot.thread.thread_id);
+                        } else if let Some(held) = gap_buffered.get_mut(&st.snapshot.thread.thread_id) {
+                            held.retain(|e| e.seq > st.last_seq());
                         }
                         update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &st.snapshot.thread);
                     }
@@ -571,7 +614,7 @@ impl MobileStateStore {
                         return inner.resync(id);
                     }
                     ApplyOutcome::BufferedOutOfOrder => {
-                        gap_buffered.insert(st.snapshot.thread.thread_id.clone());
+                        gap_buffered.entry(st.snapshot.thread.thread_id.clone()).or_default().extend(ahead);
                     }
                     ApplyOutcome::DuplicateIgnored => return Vec::new(),
                 }
@@ -725,7 +768,7 @@ impl MobileStateStore {
 
     pub fn resync_gap_buffered(&self) -> Vec<SubscribeTarget> {
         let mut inner = self.lock();
-        let buffered: Vec<String> = inner.gap_buffered.drain().collect();
+        let buffered: Vec<String> = inner.gap_buffered.drain().map(|(id, _)| id).collect();
         let selected = inner.ui.selected_thread_id.clone();
         let mut targets = Vec::new();
         for id in buffered {
@@ -777,6 +820,7 @@ impl MobileStateStore {
         inner.ui.selected_thread_id.iter().map(|id| inner.cursor(id)).collect()
     }
 
+    #[optimize(speed)]
     pub(crate) fn drain_snapshot_arc(&self) -> Arc<String> {
         let mut inner = self.lock();
         if let Some((v, ref json)) = inner.cached_json && v == inner.ui.version { return Arc::clone(json); }
@@ -949,11 +993,12 @@ mod tests {
         store.apply_bootstrap(bootstrap(&[]));
         assert!(view(&store)["selected_thread_id"].is_null() && view(&store)["active_snapshot"].is_null() && store.subscriptions_for_reconnect().is_empty());
 
-        // Newly discovered thread survives one older poll, then is removed on the next.
+        // Newly discovered thread survives one older poll (even across a same-epoch capability Hello), then is removed on the next.
         let store = MobileStateStore::default();
         store.apply_server_msg(hello(vec![snapshot("old").thread]));
         store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("created") });
         store.select_thread(Some("created".into()));
+        store.apply_server_msg(hello(vec![snapshot("old").thread, snapshot("created").thread]));
         store.apply_bootstrap(bootstrap(&["old"]));
         assert!(ids(&view(&store)) == ["created", "old"] && view(&store)["selected_thread_id"] == "created");
         store.apply_bootstrap(bootstrap(&["old"]));
@@ -1332,10 +1377,18 @@ mod tests {
     fn preview_text_matches_collapse_then_truncate() {
         for text in ["", "  \n ", "one", " 안녕  하세요\n🚀\tnocap ", "a b c d e f g", "abcdefgh ij"] {
             for limit in 0..12 {
-                let expected: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(limit).collect();
+                let expected: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into_chars()
+                    .take(limit)
+                    .collect();
                 assert_eq!(preview_text(text, limit), expected);
             }
         }
+        let store = MobileStateStore::default();
+        assert!(format!("{store:?}").contains("threads: 0 cached"));
     }
 
     #[test]
@@ -1395,6 +1448,112 @@ mod tests {
         let stale = store.stale_selected_resync();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].thread_id, "t1");
+    }
+
+    fn delta(seq: u64) -> WsServerMsg {
+        serde_json::from_value(json!({"op": "event", "event": {
+            "v": chat_protocol::PROTOCOL_VERSION, "thread_id": "t", "epoch": "a", "seq": seq, "provider": "codex",
+            "timestamp": format!("2026-12-05T01:00:{seq:02}Z"),
+            "payload": {"kind": "text_delta", "item_id": "msg", "delta": format!("{seq};")}
+        }})).unwrap()
+    }
+
+    /// What the Mac holds after `seq` events, folded by the reducer both sides share.
+    fn mac_snapshot(seq: u64) -> ThreadSnapshot {
+        let mut st = OrderedThreadState::from_snapshot(snapshot("t"));
+        for s in 1..=seq {
+            let WsServerMsg::Event { event } = delta(s) else { unreachable!() };
+            assert_eq!(st.apply_event(event), ApplyOutcome::Applied(1));
+        }
+        st.snapshot
+    }
+
+    /// The reducer's `(last_seq, buffered_gap_len)` for thread "t", which the copies kept for replay must match.
+    fn progress(store: &MobileStateStore) -> (u64, usize) {
+        let inner = store.lock();
+        let st = &inner.ordered["t"];
+        assert_eq!(inner.gap_buffered.get("t").map_or(0, Vec::len), st.buffered_gap_len());
+        (st.last_seq(), st.buffered_gap_len())
+    }
+
+    #[test]
+    fn newer_snapshot_applies_the_event_buffered_past_it() {
+        let gapped = |buffered: u64| {
+            let store = MobileStateStore::default();
+            store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac_snapshot(2) });
+            store.select_thread(Some("t".into()));
+            store.apply_server_msg(delta(buffered));
+            assert!(progress(&store) == (2, 1) && store.has_gap_buffered());
+            store
+        };
+
+        // Snapshot 3 closes the gap, so event 4 applies at once and there is nothing left to repair.
+        let store = gapped(4);
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac_snapshot(3) });
+        assert_eq!(progress(&store), (4, 0));
+        assert!(!store.has_gap_buffered());
+        let ui = view(&store);
+        assert_eq!(ui["active_snapshot"], json!(mac_snapshot(4)));
+        assert_eq!(ui["threads"], json!([mac_snapshot(4).thread]));
+        assert_eq!(store.subscriptions_for_reconnect()[0].after_seq, 4);
+        // The stream that sent snapshot 3 continues with event 4, which must not apply twice.
+        let version = store.version();
+        store.apply_server_msg(delta(4));
+        assert_eq!(store.version(), version);
+
+        // Event 4 is still missing after snapshot 3, so event 5 stays buffered and the repair stays armed.
+        let store = gapped(5);
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac_snapshot(3) });
+        assert_eq!(progress(&store), (3, 1));
+        assert!(store.has_gap_buffered());
+        assert_eq!(view(&store)["active_snapshot"], json!(mac_snapshot(3)));
+        store.apply_server_msg(delta(4));
+        assert_eq!(progress(&store), (5, 0));
+        assert!(!store.has_gap_buffered());
+        assert_eq!(view(&store)["active_snapshot"], json!(mac_snapshot(5)));
+
+        // A restarted thread numbers its events afresh, so nothing buffered may cross into the new epoch.
+        let store = gapped(4);
+        let mut restarted = mac_snapshot(3);
+        (restarted.epoch, restarted.thread.epoch) = ("b".into(), "b".into());
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: restarted.clone() });
+        assert_eq!(progress(&store), (3, 0));
+        assert!(!store.has_gap_buffered());
+        assert_eq!(view(&store)["active_snapshot"], json!(restarted));
+    }
+
+    #[test]
+    fn snapshots_drop_only_the_buffered_events_they_cover() {
+        // Buffer every subset of events 4..=8 at seq 2, then apply every pair of snapshots up to 9.
+        let mac: Vec<_> = (0..=9).map(mac_snapshot).collect();
+        for mask in 0u32..32 {
+            let buffered: Vec<u64> = (4..=8).filter(|seq| mask >> (seq - 4) & 1 == 1).collect();
+            for (first, second) in (2..=9).flat_map(|a| (2..=9).map(move |b| (a, b))) {
+                let store = MobileStateStore::default();
+                store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac[2].clone() });
+                // Reverse delivery buffers every event, even those that are contiguous with each other.
+                for &seq in buffered.iter().rev() { store.apply_server_msg(delta(seq)); }
+                let mut last = 2;
+                for head in [first, second] {
+                    store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac[head as usize].clone() });
+                    last = last.max(head);
+                    while buffered.contains(&(last + 1)) { last += 1; }
+                    let waiting = buffered.iter().filter(|&&seq| seq > last).count();
+                    let case = format!("buffered {buffered:?}, snapshots {first} then {second}, now at {head}");
+                    assert_eq!(progress(&store), (last, waiting), "{case}");
+                    assert_eq!(store.has_gap_buffered(), waiting > 0, "{case}");
+                    assert_eq!(store.lock().ordered["t"].snapshot, mac[last as usize], "{case}");
+                }
+                // Closing the gaps one by one also drains the buffer in parts.
+                for seq in 3..=9 {
+                    store.apply_server_msg(delta(seq));
+                    assert!(progress(&store).0 >= seq);
+                }
+                assert_eq!(progress(&store), (9, 0));
+                assert!(!store.has_gap_buffered());
+                assert_eq!(store.lock().ordered["t"].snapshot, mac[9]);
+            }
+        }
     }
 
     #[test]

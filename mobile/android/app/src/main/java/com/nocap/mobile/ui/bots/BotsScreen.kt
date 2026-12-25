@@ -15,10 +15,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -27,8 +30,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,6 +63,36 @@ internal fun botsFocusIndex(ui: BotsUiState, leadingItems: Int): Int? {
         BotsSubTab.Bots -> ui.focusedBotId?.let { id -> ui.bots.indexOfFirst { it.id == id } }
     }
     return row?.takeIf { it >= 0 }?.let { it + leadingItems }
+}
+
+/** Which bot asks and where it works. That is all that tells two decisions with the same wording apart. */
+internal fun formatNeedsYouItemContext(item: RemoteNeedsYouItem, privacy: Boolean = false): String {
+    val bot = item.botName.trim().ifEmpty { item.botId.trim() }
+    val workspace = item.project?.trim().orEmpty()
+    val shown = if (privacy && workspace.isNotEmpty()) QuotasFormatting.maskLabel(workspace, true) else workspace
+    return listOf(bot, shown).filter(String::isNotEmpty).joinToString(" · ")
+}
+
+/** Finds cards by what is written on them. With privacy on, a match would give away the text that is hidden, so that is left out. */
+internal object BotsSearchRules {
+    fun filterBots(bots: List<RemoteBotSummary>, query: String, privacy: Boolean = false): List<RemoteBotSummary> =
+        filter(bots, query) { bot ->
+            listOf(bot.name, bot.id, bot.provider?.label, bot.provider?.name, bot.model, bot.status, bot.statusKind.name,
+                bot.permissionMode, bot.scheduleSummary, bot.cronExpr) +
+                listOf(bot.project, bot.description, bot.accountLabel).takeUnless { privacy }.orEmpty()
+        }
+
+    fun filterNeedsYou(items: List<RemoteNeedsYouItem>, query: String, privacy: Boolean = false): List<RemoteNeedsYouItem> =
+        filter(items, query) { item ->
+            listOf(item.botName, item.botId, item.provider.label, item.provider.name) +
+                listOf(item.title, item.summary, item.project, item.worktreeBranch, item.diffPreview).takeUnless { privacy }.orEmpty()
+        }
+
+    private fun <T> filter(cards: List<T>, query: String, fields: (T) -> List<String?>): List<T> {
+        val needle = GroupingText.fold(query)
+        if (needle.isEmpty()) return cards
+        return cards.filter { GroupingText.matches(needle, *fields(it).filterNotNull().toTypedArray()) }
+    }
 }
 
 /** A ring that fades in and out. Pending cards already look active, so they need more than that to stand out. */
@@ -129,7 +164,23 @@ fun BotsScreen(
 
     val showScopeStrip = !permissions.online || permissions.scopeMode != BotScopeMode.FullAccess
     val showFeedback = ui.error != null || ui.notice != null
-    val focusIndex = botsFocusIndex(ui, 1 + (if (showScopeStrip) 1 else 0) + (if (showFeedback) 1 else 0))
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val showSearchBar = !(ui.loading && ui.snapshot == null) &&
+        (ui.bots.isNotEmpty() || ui.pendingNeedsYou.isNotEmpty() || ui.resolvedNeedsYou.isNotEmpty() || searchQuery.isNotEmpty())
+    val shownBots = remember(ui.bots, searchQuery, privacy) { BotsSearchRules.filterBots(ui.bots, searchQuery, privacy) }
+    val shownPending = remember(ui.pendingNeedsYou, searchQuery, privacy) {
+        BotsSearchRules.filterNeedsYou(ui.pendingNeedsYou, searchQuery, privacy)
+    }
+    val shownResolved = remember(ui.resolvedNeedsYou, searchQuery, privacy) {
+        BotsSearchRules.filterNeedsYou(ui.resolvedNeedsYou, searchQuery, privacy)
+    }
+    // A link opens one card, which an earlier search could be hiding.
+    LaunchedEffect(ui.focusToken) {
+        if (ui.focusedBotId != null || ui.focusedNeedsYouId != null) searchQuery = ""
+    }
+    val leadingItems = 1 + (if (showScopeStrip) 1 else 0) + (if (showFeedback) 1 else 0) + (if (showSearchBar) 1 else 0)
+    // The index counts every card, so it is only right once no search is leaving any out.
+    val focusIndex = if (searchQuery.isEmpty()) botsFocusIndex(ui, leadingItems) else null
     LaunchedEffect(ui.focusToken, focusIndex) {
         if (focusIndex == null) return@LaunchedEffect
         // The rows may have arrived in this same pass. The list has to lay them out before it can scroll there.
@@ -177,6 +228,24 @@ fun BotsScreen(
                 }
             }
 
+            if (showSearchBar) {
+                item(key = "bots_search") {
+                    val onBots = ui.subTab == BotsSubTab.Bots
+                    BotsSearchFilterBar(
+                        query = searchQuery,
+                        shown = if (onBots) shownBots.size else shownPending.size + shownResolved.size,
+                        total = if (onBots) ui.bots.size else ui.pendingNeedsYou.size + ui.resolvedNeedsYou.size,
+                        privacy = privacy,
+                        korean = strings.korean,
+                        onQueryChange = {
+                            searchQuery = it
+                            // Whoever starts a search is done with the card a link opened. Clearing it must not scroll back there.
+                            if (focusIndex != null) controller.clearFocus(ui.focusToken)
+                        },
+                    )
+                }
+            }
+
             if (ui.loading && ui.snapshot == null) {
                 item(key = "bots_loading") {
                     Box(Modifier.fillMaxWidth().padding(vertical = 36.dp), contentAlignment = Alignment.Center) {
@@ -196,8 +265,12 @@ fun BotsScreen(
                                 body = strings.emptyBotsBody,
                             )
                         }
+                    } else if (shownBots.isEmpty()) {
+                        item(key = "bots_no_match") {
+                            BotsNoMatchesModule(searchQuery, strings.korean) { searchQuery = "" }
+                        }
                     } else {
-                        items(ui.bots, key = { "bot:${it.id}" }) { bot ->
+                        items(shownBots, key = { "bot:${it.id}" }) { bot ->
                             val nextRunText = remember(bot.nextRunAt, now, strings.korean) {
                                 formatRelativeTimestamp(bot.nextRunAt, now, strings.korean)
                             }
@@ -230,17 +303,19 @@ fun BotsScreen(
                 }
 
                 BotsSubTab.NeedsYou -> {
-                    val pending = ui.pendingNeedsYou
-                    val resolved = ui.resolvedNeedsYou
-                    if (pending.isEmpty() && resolved.isEmpty()) {
+                    if (ui.pendingNeedsYou.isEmpty() && ui.resolvedNeedsYou.isEmpty()) {
                         item(key = "needs_you_empty") {
                             BotsEmptyModule(
                                 title = strings.emptyNeedsYouTitle,
                                 body = strings.emptyNeedsYouBody,
                             )
                         }
+                    } else if (shownPending.isEmpty() && shownResolved.isEmpty()) {
+                        item(key = "needs_you_no_match") {
+                            BotsNoMatchesModule(searchQuery, strings.korean) { searchQuery = "" }
+                        }
                     } else {
-                        items(pending, key = { "ny:${it.id}" }) { item ->
+                        items(shownPending, key = { "ny:${it.id}" }) { item ->
                             val expiryText = remember(item.expiresAt, now, strings) {
                                 formatExpiryBadge(item.expiresAt, now, strings)
                             }
@@ -257,8 +332,8 @@ fun BotsScreen(
                                 },
                             )
                         }
-                        if (resolved.isNotEmpty()) {
-                            items(resolved, key = { "ny_done:${it.id}" }) { item ->
+                        if (shownResolved.isNotEmpty()) {
+                            items(shownResolved, key = { "ny_done:${it.id}" }) { item ->
                                 NeedsYouDecisionCard(
                                     item = item,
                                     permissions = permissions,
@@ -491,6 +566,95 @@ private fun BotsEmptyModule(title: String, body: String) {
     InstrumentModule(spacing = 6.dp) {
         Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = tokens.ink)
         Text(body, style = MaterialTheme.typography.bodySmall, color = tokens.mutedInk)
+    }
+}
+
+/** Narrows the cards of either tab while the reader types. Its badge counts the cards that are left. */
+@Composable
+private fun BotsSearchFilterBar(
+    query: String,
+    shown: Int,
+    total: Int,
+    privacy: Boolean,
+    korean: Boolean,
+    onQueryChange: (String) -> Unit,
+) {
+    val tokens = LocalInstrumentTokens.current
+    val focusManager = LocalFocusManager.current
+    // Workspaces are masked in privacy mode and cannot be searched for.
+    val hint = when {
+        korean -> if (privacy) "봇·모델 검색" else "봇·작업 공간·모델 검색"
+        privacy -> "Search bots and models"
+        else -> "Search bots, workspaces and models"
+    }
+
+    InstrumentWell(padding = PaddingValues(start = 10.dp, end = 6.dp, top = 2.dp, bottom = 2.dp), spacing = 0.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = tokens.mutedInk)
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = tokens.ink),
+                cursorBrush = SolidColor(tokens.signalOrange),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                decorationBox = { field ->
+                    Box(Modifier.heightIn(min = 40.dp), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) {
+                            Text(
+                                hint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.mutedInk,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        field()
+                    }
+                },
+            )
+            ToneBadge(
+                text = if (query.isBlank()) "$total" else "$shown/$total",
+                ink = if (query.isBlank()) tokens.mutedInk else tokens.signalOrange,
+            )
+            if (query.isNotEmpty()) {
+                IconButton(onClick = { onQueryChange("") }, modifier = Modifier.size(32.dp)) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = if (korean) "검색 지우기" else "Clear search",
+                        modifier = Modifier.size(15.dp),
+                        tint = tokens.mutedInk,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BotsNoMatchesModule(query: String, korean: Boolean, onClear: () -> Unit) {
+    val tokens = LocalInstrumentTokens.current
+    InstrumentModule(spacing = 8.dp) {
+        Text(
+            if (korean) "검색 결과 없음" else "No matches",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.ink,
+        )
+        Text(
+            if (korean) "이 탭에 ‘${query.trim()}’ 검색어와 일치하는 카드가 없습니다." else "No card on this tab matches “${query.trim()}”.",
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.mutedInk,
+        )
+        InstrumentKey(onClick = onClear) {
+            Text(if (korean) "검색 지우기" else "Clear search", maxLines = 1)
+        }
     }
 }
 
@@ -732,13 +896,14 @@ private fun NeedsYouDecisionCard(
                 lit = pending,
                 size = 8.dp,
             )
-            ProviderBadge(provider = item.provider)
+            // The provider sits among the badges below, which leaves this line the width to be read in full.
             Text(
-                item.botName.ifBlank { item.botId },
+                remember(item, privacy) { formatNeedsYouItemContext(item, privacy) },
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelLarge,
-                color = tokens.mutedInk,
-                maxLines = 1,
+                fontWeight = FontWeight.SemiBold,
+                color = tokens.ink,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             if (expiryText != null && pending) {
@@ -777,17 +942,16 @@ private fun NeedsYouDecisionCard(
             )
         }
 
-        if (maskedProject != null || visibleBranch != null) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                maskedProject?.let { folder ->
-                    ProjectFolderBadge(folder = folder)
-                }
-                visibleBranch?.let { branch ->
-                    ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
-                }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ProviderBadge(provider = item.provider)
+            maskedProject?.let { folder ->
+                ProjectFolderBadge(folder = folder)
+            }
+            visibleBranch?.let { branch ->
+                ToneBadge(text = "${strings.branchPrefix} $branch", ink = tokens.mutedInk)
             }
         }
 

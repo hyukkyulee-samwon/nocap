@@ -139,7 +139,7 @@ struct Manifest {
 
 fn manifest(text: &str) -> Manifest {
     let mut out = Manifest::default();
-    let mut lines = text.trim_start_matches('\u{feff}').lines().peekable();
+    let mut lines = text.trim_prefix('\u{feff}').lines().peekable();
     if lines.peek().map(|s| s.trim_end()) == Some("---") {
         lines.next();
         let mut header = lines.by_ref().take_while(|s| !matches!(s.trim_end(), "---" | "...")).peekable();
@@ -184,8 +184,10 @@ fn manifest(text: &str) -> Manifest {
     out
 }
 
-fn manifest_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, Manifest)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, Manifest)>>> = OnceLock::new();
+type ManifestCacheMap = HashMap<PathBuf, (u64, u128, Manifest)>;
+
+fn manifest_cache() -> &'static Mutex<ManifestCacheMap> {
+    static CACHE: OnceLock<Mutex<ManifestCacheMap>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -229,8 +231,8 @@ fn children(dir: &Path) -> Vec<String> {
 fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
     let Ok(cwd) = cwd.canonicalize() else { return Vec::new() };
     let chain: Vec<&Path> = cwd.ancestors().collect();
-    let root = chain.iter().position(|d| d.join(".git").exists()).unwrap_or(0);
-    chain[..=root].iter().map(|d| d.to_path_buf()).collect()
+    let take = chain.split_once(|d| d.join(".git").exists()).map_or(1, |(below, _)| below.len() + 1);
+    chain.into_iter().take(take).map(Path::to_path_buf).collect()
 }
 
 #[derive(Default)]
@@ -389,6 +391,7 @@ pub(super) fn is_blocked_cloud_slash(provider: Provider, name: &str) -> bool {
     }
 }
 
+#[optimize(size)]
 fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, live: &[String]) -> Vec<SlashCommandInfo> {
     let mut catalog = Catalog::default();
     let builtin = |name: &str, desc: &str| SlashCommandInfo {
@@ -483,10 +486,13 @@ pub(super) fn legacy_command_name(entry: SlashCommandInfo) -> String {
     if entry.trigger == "$" { format!("${}", entry.name) } else { entry.name }
 }
 
+#[inline]
+#[optimize(speed)]
 fn ascii_contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+#[optimize(speed)]
 fn rank_ascii(path: &str, q: &str) -> Option<u8> {
     let name = path.rsplit('/').next()?;
     let (pb, nb, qb) = (path.as_bytes(), name.as_bytes(), q.as_bytes());
@@ -499,6 +505,7 @@ fn rank_ascii(path: &str, q: &str) -> Option<u8> {
     qb.iter().all(|&b| it.by_ref().any(|p| p.eq_ignore_ascii_case(&b))).then_some(5)
 }
 
+#[optimize(speed)]
 fn rank(path: &str, q: &str) -> Option<u8> {
     if path.is_ascii() && q.is_ascii() {
         return rank_ascii(path, q);
@@ -520,7 +527,7 @@ pub fn workspace_files(cwd: &str, q: &str) -> io::Result<Vec<WorkspaceFileEntry>
 
 fn files_under(cwd: &str, q: &str, home: Option<&Path>) -> io::Result<Vec<WorkspaceFileEntry>> {
     let root = Path::new(cwd).canonicalize()?;
-    let is_home = home.and_then(|h| h.canonicalize().ok()).is_some_and(|h| h == root);
+    let home_canon = home.and_then(|h| h.canonicalize().ok());
     let mut dirs = VecDeque::from([(PathBuf::new(), 1usize)]);
     let mut remaining = 4000usize;
     let query = q.trim().to_lowercase();
@@ -530,6 +537,7 @@ fn files_under(cwd: &str, q: &str, home: Option<&Path>) -> io::Result<Vec<Worksp
         if !dir.canonicalize().is_ok_and(|p| p == dir) {
             continue;
         }
+        let at_home = home_canon.as_deref() == Some(dir.as_path());
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
             Err(err) if depth == 1 => return Err(err),
@@ -541,8 +549,7 @@ fn files_under(cwd: &str, q: &str, home: Option<&Path>) -> io::Result<Vec<Worksp
             let Ok(entry) = entry else { continue };
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let top_of_home = is_home && depth == 1;
-            if SKIP.contains(&name) || (top_of_home && SKIP_IN_HOME.contains(&name)) {
+            if SKIP.contains(&name) || (at_home && SKIP_IN_HOME.contains(&name)) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else { continue };
@@ -554,7 +561,7 @@ fn files_under(cwd: &str, q: &str, home: Option<&Path>) -> io::Result<Vec<Worksp
             if let Some(score) = rank(&display, &query) {
                 matches.push((score, depth, WorkspaceFileEntry { path: display.into_owned(), is_dir: kind.is_dir() }));
             }
-            if kind.is_dir() && depth < 6 && !(top_of_home && ASKS_IN_HOME.contains(&name)) {
+            if kind.is_dir() && depth < 6 && !(at_home && ASKS_IN_HOME.contains(&name)) {
                 children.push(path);
             }
         }
@@ -933,6 +940,22 @@ mod tests {
         assert!(search(&home.0, "ssh").is_empty());
         assert_eq!(search(&home.0.join("Documents"), "needle"), ["needle"], "a project in Documents is searched");
         assert_eq!(search(&home.0.join("code/app"), "needle"), ["Library/needle"], "a repo may have a Library folder");
+    }
+
+    #[test]
+    fn file_search_from_parent_of_home_leaves_private_folders_out() {
+        let parent = Fixture::new();
+        let home = parent.0.join("alice");
+        for d in SKIP_IN_HOME.iter().chain(ASKS_IN_HOME).chain(&["code"]) {
+            parent.write(&format!("alice/{d}/needle"), "");
+        }
+        let found: Vec<String> = files_under(parent.0.to_str().unwrap(), "needle", Some(&home))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(found, ["alice/code/needle"]);
+        assert!(files_under(parent.0.to_str().unwrap(), "ssh", Some(&home)).unwrap().is_empty());
     }
 
     #[test]

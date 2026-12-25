@@ -35,7 +35,7 @@ impl std::ops::Deref for FixtureStore {
 
 impl Drop for FixtureStore {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.store_path());
+        drop(std::fs::remove_file(self.0.store_path()));
     }
 }
 use tokio::sync::mpsc::unbounded_channel;

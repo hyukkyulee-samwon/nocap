@@ -10,10 +10,11 @@ use axum::{
     response::IntoResponse,
 };
 use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer as _, Serialize, de};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -23,7 +24,9 @@ use uuid::Uuid;
 
 pub const KEYCHAIN_SERVICE: &str = "nocap-api-credit-key";
 pub const ADMIN_KEYCHAIN_SERVICE: &str = "nocap-api-credit-admin-key";
+#[allow(dead_code)]
 pub const LOCAL_PROXY_OPENAI_BASE: &str = "http://127.0.0.1:4747/v1";
+#[allow(dead_code)]
 pub const LOCAL_PROXY_ANTHROPIC_BASE: &str = "http://127.0.0.1:4747/v1/anthropic";
 
 const MAX_RECENT_CALLS: usize = 40;
@@ -52,6 +55,20 @@ fn build_http_client(read_timeout_secs: u64) -> reqwest::Client {
 fn shared_http_client() -> reqwest::Client { HTTP_CLIENT.get_or_init(|| build_http_client(180)).clone() }
 fn shared_proxy_http_client() -> reqwest::Client { PROXY_HTTP_CLIENT.get_or_init(|| build_http_client(300)).clone() }
 fn cached_host_iana_tz() -> Option<&'static str> { HOST_IANA_TZ.get_or_init(perks::detect_host_iana_tz).as_deref() }
+
+pub fn server_port() -> u16 {
+    static PORT: OnceLock<u16> = OnceLock::new();
+    *PORT.get_or_init(|| {
+        std::env::var("NOCAP_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(4747)
+    })
+}
+
+pub fn local_proxy_openai_base() -> String { format!("http://127.0.0.1:{}/v1", server_port()) }
+pub fn local_proxy_anthropic_base() -> String { format!("http://127.0.0.1:{}/v1/anthropic", server_port()) }
 
 struct ProviderMeta {
     perk_id: &'static str,
@@ -91,6 +108,39 @@ fn provider_meta(provider: ProviderKind) -> ProviderMeta {
 pub enum ProxyAuth {
     LocalClient,
     ClaudeSession { thread_id: String, selector: String },
+    BotRun { account_id: String },
+}
+
+// The bot host and the HTTP manager share a local proxy, but not a manager handle.
+// Scope each short-lived grant to that proxy and never pass the local client token to a CLI.
+struct BotRunGrant { proxy_token: String, account_id: String }
+static BOT_RUN_TOKENS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, BotRunGrant>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) struct BotRunToken(String);
+
+impl BotRunToken {
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
+
+impl Drop for BotRunToken {
+    fn drop(&mut self) { revoke_bot_run_token(&self.0); }
+}
+
+pub(crate) fn mint_bot_run_token(proxy_token: &str, account_id: &str) -> Option<BotRunToken> {
+    if proxy_token.is_empty() || !proxy_token.bytes().all(|b| b.is_ascii_graphic())
+        || account_id.trim().is_empty() || account_id == "auto" {
+        return None;
+    }
+    let token = format!("nocap_bot_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), BotRunGrant {
+        proxy_token: proxy_token.to_owned(), account_id: account_id.to_owned(),
+    });
+    Some(BotRunToken(token))
+}
+
+pub(crate) fn revoke_bot_run_token(token: &str) {
+    BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +313,13 @@ impl ApiCreditsManager {
         if candidate.is_empty() { return None; }
         if constant_time_eq(candidate.as_bytes(), self.proxy_token.as_bytes()) {
             return Some(ProxyAuth::LocalClient);
+        }
+        if candidate.starts_with("nocap_bot_") {
+            let grants = BOT_RUN_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+            return grants.iter().find(|(token, grant)| {
+                constant_time_eq(candidate.as_bytes(), token.as_bytes())
+                    && constant_time_eq(self.proxy_token.as_bytes(), grant.proxy_token.as_bytes())
+            }).map(|(_, grant)| ProxyAuth::BotRun { account_id: grant.account_id.clone() });
         }
         let map = self.session_tokens.read().unwrap_or_else(|e| e.into_inner());
         let mut matched = None;
@@ -461,6 +518,7 @@ impl ApiCreditsManager {
         }).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn sync_admin_target(
         &self, store: &Store, account_id: &str, provider: ProviderKind, cycle: &str,
         start_utc: DateTime<Utc>, end_utc: DateTime<Utc>, now: DateTime<Utc>,
@@ -546,7 +604,7 @@ impl ApiCreditsManager {
         }
         for c in candidates {
             if let Ok(Some(_)) = self.load_key(&c.account_id).await {
-                return Ok((c.account_id, self.mint_session_proxy_token(thread_id, selector), LOCAL_PROXY_ANTHROPIC_BASE.to_owned()));
+                return Ok((c.account_id, self.mint_session_proxy_token(thread_id, selector), local_proxy_anthropic_base()));
             }
         }
         Err("macOS Keychain에서 Claude API 키를 읽지 못했습니다. 키를 다시 등록해 주세요.".into())
@@ -1009,14 +1067,12 @@ impl ApiCreditsManager {
         let model = native.as_ref().map_or_else(|| candidate_body["model"].as_str().unwrap_or("").trim().to_owned(), |(m, _)| m.clone());
         let streaming = native_method.map_or_else(|| candidate_body["stream"].as_bool().unwrap_or(false), |m| m == "streamGenerateContent");
         let count_only = matches!(kind, ProxyKind::AnthropicCountTokens) || native_method == Some("countTokens");
-        let (source_tag, session_selector) = match &auth {
-            ProxyAuth::LocalClient => ("proxy", None),
-            ProxyAuth::ClaudeSession { selector, .. } => ("claude_harness", Some(selector.as_str())),
-        };
-        let explicit_account = match session_selector {
-            Some("auto") => None,
-            Some(sel) => Some(sel),
-            None => header_str(&headers, "x-nocap-account").filter(|s| !s.is_empty() && *s != "auto"),
+        let (source_tag, explicit_account) = match &auth {
+            ProxyAuth::LocalClient => ("proxy", header_str(&headers, "x-nocap-account").filter(|s| !s.is_empty() && *s != "auto")),
+            ProxyAuth::ClaudeSession { selector, .. } => ("claude_harness", (selector != "auto").then_some(selector.as_str())),
+            // Explicit selection filters the pool to this account, including on retries.
+            ProxyAuth::BotRun { account_id } if account_id != "auto" && !account_id.is_empty() => ("bot_run", Some(account_id.as_str())),
+            ProxyAuth::BotRun { .. } => return proxy_json_err(StatusCode::FORBIDDEN, "nocap_forbidden", "Missing pinned bot account"),
         };
         let (provider, upstream_url, translate) = proxy_route(kind, &native_method.map_or_else(|| model.clone(), |m| format!("{model}:{m}")));
         if matches!(auth, ProxyAuth::ClaudeSession { .. }) && provider != ProviderKind::Claude {
@@ -1068,7 +1124,7 @@ impl ApiCreditsManager {
                 sanitize_openai_responses_for_cross_account(&mut candidate_body);
                 outbound_body = Bytes::from(candidate_body.to_string());
             }
-            let resp = loop {
+            let mut resp = loop {
                 let mut rb = self.proxy_http.post(&upstream_url).header(header::CONTENT_TYPE, "application/json").body(outbound_body.clone());
                 rb = match provider {
                     ProviderKind::Claude => {
@@ -1115,6 +1171,20 @@ impl ApiCreditsManager {
             };
 
             let (status_code, status_u16) = (resp.status(), resp.status().as_u16());
+            // Upstream charges for the call from here on, so arm the guard before awaiting anything else. Until the reply
+            // is in, losing the guard means the client hung up: 499.
+            let mut guard = SpendGuard {
+                mgr: self.clone(), store: store.clone(), runtime: tokio::runtime::Handle::current(),
+                account_id: cand.account_id.clone(), provider, source: source_tag.to_owned(), model: model.clone(),
+                started, status_u16: 499, failovers: idx, tap: UsageTap::default(), body: Vec::new(),
+                estimated_input_tokens: estimate_sanitized_input_tokens(&candidate_body),
+                image: matches!(kind, ProxyKind::OpenAiImages).then(|| (
+                    candidate_body["quality"].as_str().unwrap_or("medium").to_owned(),
+                    candidate_body["size"].as_str().unwrap_or("1024x1024").to_owned(),
+                    candidate_body["n"].as_u64().map_or(1, |n| n as usize),
+                )),
+                recorded: count_only,
+            };
             self.apply_pending_unsupported(&pending_unsupported).await;
             let forwarded = pick_forwarded_response_headers(resp.headers());
             let content_type = header_str(resp.headers(), header::CONTENT_TYPE.as_str()).unwrap_or("application/json").to_owned();
@@ -1125,14 +1195,9 @@ impl ApiCreditsManager {
                     hook(thread_id.clone(), cand.account_id.clone(), cand.display_label.clone(), idx);
                 }
             };
-            let spend_guard = |est_in| SpendGuard {
-                mgr: self.clone(), store: store.clone(), runtime: tokio::runtime::Handle::current(),
-                account_id: cand.account_id.clone(), provider, source: source_tag.to_owned(), model: model.clone(),
-                started, status_u16, failovers: idx, tap: UsageTap::default(), estimated_input_tokens: est_in, recorded: false,
-            };
 
             if streaming && content_type.contains("event-stream") {
-                let guard = spend_guard(estimate_sanitized_input_tokens(&candidate_body));
+                guard.status_u16 = status_u16;
                 notify_route();
                 let stream = futures_util::stream::unfold(
                     (resp, guard, translate, AnthropicSseTranslator::new(model.clone()), false),
@@ -1162,24 +1227,26 @@ impl ApiCreditsManager {
                 return build_proxy_response(status_code, "text/event-stream; charset=utf-8", Some("no-cache"), None, provider, idx, &cand.safe_header_label, forwarded, Body::from_stream(stream));
             }
 
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
-                Err(e) => return proxy_json_err(StatusCode::BAD_GATEWAY, "nocap_upstream_read_error", &scrub_secret(&format!("Upstream response read failed: {e}"), &key)),
-            };
-            notify_route();
-            let raw_val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let usage = extract_json_usage(&raw_val);
-            let est = match kind {
-                _ if count_only => 0.0,
-                ProxyKind::OpenAiImages => {
-                    let n = raw_val["data"].as_array().map(Vec::len).or_else(|| candidate_body["n"].as_u64().map(|x| x as usize)).unwrap_or(1).max(1);
-                    estimate_image_cost_usd(&raw_val, candidate_body["quality"].as_str().unwrap_or("medium"), candidate_body["size"].as_str().unwrap_or("1024x1024"), n)
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => guard.body.extend_from_slice(&chunk),
+                    Ok(None) => break,
+                    Err(e) => {
+                        guard.status_u16 = 502;
+                        guard.record_now().await;
+                        return proxy_json_err(StatusCode::BAD_GATEWAY, "nocap_upstream_read_error", &scrub_secret(&format!("Upstream response read failed: {e}"), &key));
+                    }
                 }
-                _ => estimate_cost_usd_usage(provider, &model, usage),
-            };
-            if !count_only {
-                let _ = spend_guard(0).spawn_record(usage, est).await;
             }
+            guard.status_u16 = status_u16;
+            notify_route();
+            let raw_val: Value = serde_json::from_slice(&guard.body).unwrap_or_else(|_| partial_json_usage(&guard.body));
+            let est = if count_only { 0.0 } else {
+                let (usage, est) = guard.bill(&raw_val);
+                let _ = guard.spawn_record(usage, est).await;
+                est
+            };
+            let bytes = Bytes::from(std::mem::take(&mut guard.body));
             let out_bytes = if translate {
                 serde_json::to_vec(&anthropic_messages_to_openai_chat(&raw_val, &model)).map(Bytes::from).unwrap_or_else(|_| bytes.clone())
             } else {
@@ -1433,6 +1500,7 @@ impl From<&'static str> for NativeStreamError {
     fn from(message: &'static str) -> Self { Self::Interrupted(message) }
 }
 
+#[optimize(speed)]
 fn openai_item_has_output(event: &Value) -> bool {
     let has_text = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
     let item = &event["item"];
@@ -1551,24 +1619,26 @@ impl Drop for NativeStreamSpendGuard {
 struct SseEventDecoder { event_name: Option<String>, line: Vec<u8>, data: String, after_cr: bool, seen_line: bool }
 
 impl SseEventDecoder {
+    #[optimize(speed)]
     fn next(&mut self, chunk: &mut &[u8]) -> Result<Option<(Option<String>, String)>, &'static str> {
         while !chunk.is_empty() {
             if self.after_cr {
                 self.after_cr = false;
                 if let Some(rest) = chunk.strip_prefix(b"\n") { *chunk = rest; continue; }
             }
-            let end = chunk.iter().position(|&b| matches!(b, b'\n' | b'\r'));
-            let (line_bytes, rest) = chunk.split_at(end.unwrap_or(chunk.len()));
+            let (line_bytes, delim_rest) = match chunk.split_once(|&b| matches!(b, b'\n' | b'\r')) {
+                Some((line_bytes, rest)) => (line_bytes, Some((chunk[line_bytes.len()], rest))),
+                None => (*chunk, None),
+            };
             if self.event_name.as_ref().map_or(0, String::len) + self.data.len() + self.line.len() + line_bytes.len() > MAX_SSE_LINE_BUF_BYTES {
                 return Err("SSE event exceeds the size limit");
             }
             self.line.extend_from_slice(line_bytes);
-            *chunk = rest;
-            let Some((&delimiter, rest)) = rest.split_first() else { break };
+            let Some((delimiter, rest)) = delim_rest else { *chunk = &[]; break };
             *chunk = rest;
             self.after_cr = delimiter == b'\r';
             let line = std::str::from_utf8(&self.line).map_err(|_| "Invalid UTF-8 in SSE stream")?;
-            let line = if self.seen_line { line } else { self.seen_line = true; line.strip_prefix('\u{feff}').unwrap_or(line) };
+            let line = if self.seen_line { line } else { self.seen_line = true; line.trim_prefix('\u{feff}') };
             if line.is_empty() {
                 self.line.clear();
                 let name = self.event_name.take();
@@ -1576,7 +1646,7 @@ impl SseEventDecoder {
                 continue;
             }
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
+            let value = value.trim_prefix(' ');
             if field == "event" { self.event_name = Some(value.to_owned()); }
             else if field == "data" { self.data.push_str(value); self.data.push('\n'); }
             self.line.clear();
@@ -1613,6 +1683,7 @@ impl NativeEvents {
     }
 }
 
+#[optimize(speed)]
 fn native_rejection(event: &Value) -> Option<(u16, &Value)> {
     let err = if event["type"] == "response.failed" { &event["response"]["error"] }
         else if event["error"].is_object() { &event["error"] }
@@ -1631,6 +1702,7 @@ fn native_rejection(event: &Value) -> Option<(u16, &Value)> {
     Some((status, err))
 }
 
+#[optimize(speed)]
 fn emit_native_text(
     reply: &mut NativeStreamReply, tx: &UnboundedSender<NativeStreamDelta>, text: &str, reasoning: bool, streamed_bytes: &mut usize,
 ) -> Result<(), &'static str> {
@@ -1640,6 +1712,7 @@ fn emit_native_text(
     tx.send(delta).map_err(|_| "Session closed while receiving upstream output")
 }
 
+#[optimize(speed)]
 fn parse_openai_responses_sse_events(
     mut event: Value, reply: &mut NativeStreamReply, tx: &UnboundedSender<NativeStreamDelta>, streamed_bytes: &mut usize,
 ) -> Result<bool, &'static str> {
@@ -1696,6 +1769,7 @@ fn parse_openai_responses_sse_events(
 struct GeminiStreamAccumulator { parts: Vec<Value>, finished: bool }
 
 impl GeminiStreamAccumulator {
+    #[optimize(speed)]
     fn push(
         &mut self, mut event: Value, reply: &mut NativeStreamReply, tx: &UnboundedSender<NativeStreamDelta>, streamed_bytes: &mut usize,
     ) -> Result<(), &'static str> {
@@ -1745,6 +1819,7 @@ impl GeminiStreamAccumulator {
 pub struct ApiUsage { pub input_tokens: u64, pub output_tokens: u64, pub cache_read_tokens: u64, pub cache_write_tokens: u64 }
 
 impl ApiUsage {
+    #[optimize(speed)]
     fn merge_max(&mut self, other: ApiUsage) {
         self.input_tokens = self.input_tokens.max(other.input_tokens);
         self.output_tokens = self.output_tokens.max(other.output_tokens);
@@ -1753,13 +1828,14 @@ impl ApiUsage {
     }
 }
 
+#[optimize(speed)]
 fn drain_complete_lines(buf: &mut Vec<u8>, chunk: &[u8], mut on_line: impl FnMut(&str)) {
     if buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF_BYTES { buf.clear(); }
     // Buffered leftovers never contain a newline, so only the new bytes need scanning.
     let (mut start, mut scan) = (0, buf.len());
     buf.extend_from_slice(chunk);
-    while let Some(rel) = buf[scan..].iter().position(|&b| b == b'\n') {
-        let end = scan + rel + 1;
+    while let Some((line, _)) = buf[scan..].split_once(|&b| b == b'\n') {
+        let end = scan + line.len() + 1;
         if let Ok(s) = std::str::from_utf8(&buf[start..end]) { on_line(s); }
         (start, scan) = (end, end);
     }
@@ -1770,6 +1846,7 @@ fn drain_complete_lines(buf: &mut Vec<u8>, chunk: &[u8], mut on_line: impl FnMut
 pub struct UsageTap { buf: Vec<u8>, pub usage: ApiUsage }
 
 impl UsageTap {
+    #[optimize(speed)]
     pub fn feed(&mut self, chunk: &[u8]) {
         let usage = &mut self.usage;
         drain_complete_lines(&mut self.buf, chunk, |s| usage.merge_max(scan_sse_usage_struct(s)));
@@ -1782,7 +1859,9 @@ impl UsageTap {
     }
 }
 
+#[optimize(speed)]
 fn estimate_sanitized_input_tokens(payload: &Value) -> u64 {
+    #[optimize(speed)]
     fn byte_cost(value: &Value, field: &str) -> u64 {
         const MEDIA_BYTES: u64 = 1_600 * 4;
         match value {
@@ -1803,23 +1882,66 @@ fn estimate_sanitized_input_tokens(payload: &Value) -> u64 {
     (byte_cost(payload, "") / 4).clamp(1, 200_000)
 }
 
+/// Reads the usage block of a JSON reply that may stop at any byte. Only a block that arrived whole counts, and only at
+/// the top level: generated text and tool input can contain look-alikes.
+fn partial_json_usage(body: &[u8]) -> Value {
+    struct UsageFields<'a>(&'a mut Value);
+    impl<'de> de::Visitor<'de> for UsageFields<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a JSON object") }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if matches!(key.as_str(), "usage" | "usageMetadata") { self.0[key] = map.next_value()?; }
+                else { map.next_value::<de::IgnoredAny>()?; }
+            }
+            Ok(())
+        }
+    }
+    let mut found = json!({});
+    // The error only marks where the reply was cut off; what was read before it stands.
+    let _ = serde_json::Deserializer::from_slice(body).deserialize_map(UsageFields(&mut found));
+    found
+}
+
+/// Bills one accepted proxy call exactly once, however it ends: dropping an unrecorded guard bills what has arrived.
 struct SpendGuard {
     mgr: ApiCreditsManager, store: Arc<Store>, runtime: tokio::runtime::Handle,
     account_id: String, provider: ProviderKind, source: String, model: String,
-    started: Instant, status_u16: u16, failovers: usize, tap: UsageTap, estimated_input_tokens: u64, recorded: bool,
+    started: Instant, status_u16: u16, failovers: usize, estimated_input_tokens: u64, recorded: bool,
+    /// Usage seen in an SSE reply.
+    tap: UsageTap,
+    /// What has arrived of a JSON reply.
+    body: Vec<u8>,
+    /// Quality, size and number of the images asked for.
+    image: Option<(String, String, usize)>,
 }
 
 impl SpendGuard {
-    async fn record_now(&mut self) { if !self.recorded { let _ = self.settle_stream().await; } }
+    async fn record_now(&mut self) { if !self.recorded { let _ = self.settle_received().await; } }
 
-    fn settle_stream(&mut self) -> tokio::task::JoinHandle<()> {
+    fn settle_received(&mut self) -> tokio::task::JoinHandle<()> {
         self.tap.finish();
+        let (usage, cost) = self.bill(&partial_json_usage(&self.body));
+        self.spawn_record(usage, cost.max(0.000001))
+    }
+
+    /// Usage and cost according to the stream or `reply`. What upstream did not report is estimated from the request.
+    fn bill(&self, reply: &Value) -> (ApiUsage, f64) {
         let mut usage = self.tap.usage;
+        let streamed_usage = usage != ApiUsage::default();
+        usage.merge_max(extract_json_usage(reply));
         if usage.input_tokens == 0 && usage.cache_read_tokens == 0 && usage.cache_write_tokens == 0 {
             usage.input_tokens = self.estimated_input_tokens;
         }
-        let cost = estimate_cost_usd_usage(self.provider, &self.model, usage).max(0.000001);
-        self.spawn_record(usage, cost)
+        let cost = match &self.image {
+            // The tap keeps token totals without the text/image split that image prices need.
+            Some((quality, size, requested)) if !streamed_usage => {
+                let made = reply["data"].as_array().map_or(*requested, Vec::len);
+                estimate_image_cost_usd(reply, quality, size, made.max(1))
+            }
+            _ => estimate_cost_usd_usage(self.provider, &self.model, usage),
+        };
+        (usage, cost)
     }
 
     fn spawn_record(&mut self, usage: ApiUsage, cost: f64) -> tokio::task::JoinHandle<()> {
@@ -1836,7 +1958,7 @@ impl SpendGuard {
 }
 
 impl Drop for SpendGuard {
-    fn drop(&mut self) { if !self.recorded { self.settle_stream(); } }
+    fn drop(&mut self) { if !self.recorded { self.settle_received(); } }
 }
 
 struct AnthropicSseTranslator {
@@ -1851,6 +1973,7 @@ impl AnthropicSseTranslator {
         }
     }
 
+    #[optimize(speed)]
     fn feed(&mut self, chunk: &[u8]) -> Bytes {
         let mut out = String::new();
         let mut buf = std::mem::take(&mut self.buf);
@@ -1872,6 +1995,7 @@ impl AnthropicSseTranslator {
         Bytes::from(out)
     }
 
+    #[optimize(speed)]
     fn emit_chunk(&self, out: &mut String, delta: Value, finish_reason: Option<&str>, usage: Option<Value>) {
         let mut ev = json!({
             "id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.model,
@@ -1882,6 +2006,7 @@ impl AnthropicSseTranslator {
         let _ = write!(out, "data: {ev}\n\n");
     }
 
+    #[optimize(speed)]
     fn process_line(&mut self, line: &str, out: &mut String) {
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { return };
         if self.sent_done || data.is_empty() || data == "[DONE]" { return; }
@@ -1991,7 +2116,7 @@ pub struct LocalKeyDiscoveryResult {
     pub skipped_ambiguous: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ApiCreditsStatusResponse {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub active_api_accounts: HashMap<ProviderKind, String>,
@@ -2005,6 +2130,23 @@ pub struct ApiCreditsStatusResponse {
     pub ready_key_count: usize,
     pub accounts: Vec<ApiCreditPoolAccount>,
     pub recent_calls: Vec<RecentApiCall>,
+}
+impl fmt::Debug for ApiCreditsStatusResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiCreditsStatusResponse")
+            .field("active_api_accounts", &self.active_api_accounts)
+            .field("proxy_openai_base_url", &self.proxy_openai_base_url)
+            .field("proxy_anthropic_base_url", &self.proxy_anthropic_base_url)
+            .field_with("proxy_token", |f| write!(f, "<redacted {}B>", self.proxy_token.len()))
+            .field("total_monthly_allowance_usd", &self.total_monthly_allowance_usd)
+            .field("total_ready_allowance_usd", &self.total_ready_allowance_usd)
+            .field("total_spent_usd", &self.total_spent_usd)
+            .field("total_remaining_ready_usd", &self.total_remaining_ready_usd)
+            .field("ready_key_count", &self.ready_key_count)
+            .field("accounts", &self.accounts)
+            .field("recent_calls", &self.recent_calls)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2115,8 +2257,8 @@ pub fn build_status_response(store: &PersistedStore, recent_calls: Vec<RecentApi
     }
     ApiCreditsStatusResponse {
         active_api_accounts: store.active_api_accounts.clone(),
-        proxy_openai_base_url: LOCAL_PROXY_OPENAI_BASE.into(),
-        proxy_anthropic_base_url: LOCAL_PROXY_ANTHROPIC_BASE.into(),
+        proxy_openai_base_url: local_proxy_openai_base(),
+        proxy_anthropic_base_url: local_proxy_anthropic_base(),
         proxy_token: proxy_token.to_owned(),
         total_monthly_allowance_usd: total_monthly, total_ready_allowance_usd: total_ready,
         total_spent_usd: total_spent, total_remaining_ready_usd: total_rem_ready,
@@ -2467,6 +2609,8 @@ pub fn build_keychain_add_line_for_service(service: &str, account_id: &str, raw_
     Ok(line)
 }
 
+#[inline]
+#[optimize(speed)]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y)) == 0
 }
@@ -2697,6 +2841,8 @@ fn model_prices(provider: ProviderKind, model: &str, usage: ApiUsage) -> Prices 
             CLAUDE_PRICES.iter().find(|(names, _)| names.iter().any(|n| m.contains(n))).map_or((3.00, 15.0, 0.30, 3.75), |(_, prices)| *prices)
         }
         ProviderKind::Antigravity => if m.contains("embedding") { cached_tenth(0.15, 0.0) }
+            else if m.contains("neon") { (3.00, 15.0, 0.15, 3.00) }
+            else if m.contains("hydrogen") { (1.50, 7.50, 0.075, 1.875) }
             else if m.contains("flash") { cached_tenth(0.30, 2.50) } else { cached_tenth(1.25, 10.0) },
     }
 }
@@ -2712,6 +2858,7 @@ pub fn estimate_cost_usd_usage(provider: ProviderKind, model: &str, usage: ApiUs
         + usage.cache_read_tokens as f64 * cache_read + written as f64 * cache_write) / 1_000_000.0)
 }
 
+#[optimize(speed)]
 pub fn extract_json_usage(v: &Value) -> ApiUsage {
     let u = &v["usage"];
     if u.is_object() {
@@ -2736,6 +2883,7 @@ pub fn extract_json_usage(v: &Value) -> ApiUsage {
     ApiUsage::default()
 }
 
+#[optimize(speed)]
 pub fn scan_sse_usage_struct(chunk: &str) -> ApiUsage {
     let mut acc = ApiUsage::default();
     for line in chunk.lines() {
@@ -2818,7 +2966,7 @@ pub fn build_openai_models_list(store: &PersistedStore) -> Value {
     json!({"object": "list", "data": data})
 }
 
-pub fn validate_admin_key_for_provider<'a>(provider: ProviderKind, raw_key: &'a str) -> Result<&'a str, String> {
+pub fn validate_admin_key_for_provider(provider: ProviderKind, raw_key: &str) -> Result<&str, String> {
     let trimmed = raw_key.trim();
     validate_raw_key_shape(trimmed)?;
     match provider {
@@ -3618,6 +3766,49 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_neon_and_hydrogen_prices_include_cache_rates() {
+        let prices = |model| model_prices(ProviderKind::Antigravity, model, ApiUsage::default());
+        assert_eq!(prices("gemini-4-Neon-high"), (3.0, 15.0, 0.15, 3.0));
+        assert_eq!(prices("gemini-4-hydrogen"), (1.5, 7.5, 0.075, 1.875));
+    }
+
+    #[tokio::test]
+    async fn bot_token_overrides_account_header_never_fails_over_and_expires_on_drop() {
+        let mut data = PersistedStore::default();
+        let mut keys = HashMap::new();
+        for id in ["backup", "chosen"] {
+            data.accounts.push(test_account(id, ProviderKind::Codex, "Pro 200", None, Some("openai_api_credits")));
+            data.api_credit_vaults.insert(id.into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+            keys.insert(id.into(), format!("synthetic-{id}"));
+        }
+        let store = Arc::new(Store::test_fixture(data));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let mgr = ApiCreditsManager::native_test_fixture(keys, move |req| {
+            assert_eq!(req.headers()[header::AUTHORIZATION], "Bearer synthetic-chosen");
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            axum::http::Response::builder().status(503).body("unavailable".to_owned()).unwrap().into()
+        });
+        assert!(mint_bot_run_token(mgr.proxy_token(), "auto").is_none());
+        let token = mint_bot_run_token(mgr.proxy_token(), "chosen").unwrap();
+        let raw = token.as_str().to_owned();
+        let other = ApiCreditsManager::with_proxy_token("other-proxy".to_owned());
+        assert!(other.authenticate_proxy_token(&raw).is_none());
+        let auth = mgr.authenticate_proxy_token(&raw).unwrap();
+        assert!(matches!(&auth, ProxyAuth::BotRun { account_id } if account_id == "chosen"));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-nocap-account", HeaderValue::from_static("backup"));
+        let resp = mgr.proxy_request(store.clone(), ProxyKind::OpenAiResponses, auth, headers,
+            Bytes::from(r#"{"model":"gpt-test","input":"hi"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(token);
+        assert!(mgr.authenticate_proxy_token(&raw).is_none());
+        assert!(matches!(mgr.authenticate_proxy_token(mgr.proxy_token()), Some(ProxyAuth::LocalClient)));
+        let _ = std::fs::remove_file(store.store_path());
+    }
+
+    #[test]
     fn proxy_token_and_ephemeral_session_token_auth_work_and_revoke() {
         let mgr = ApiCreditsManager::with_proxy_token("nocap_local_testtoken1234567890abcdef".into());
         assert!(matches!(mgr.authenticate_proxy_token("nocap_local_testtoken1234567890abcdef"), Some(ProxyAuth::LocalClient)));
@@ -3873,5 +4064,215 @@ mod tests {
         assert_eq!(mgr.recent_calls().await.len(), 4);
         assert!(mgr.recent_calls().await.iter().all(|c| c.est_cost_usd > 0.0 && c.input_tokens > 0));
         let _ = std::fs::remove_file(store_path);
+    }
+
+    /// What a scripted upstream body does once `head` has been delivered.
+    #[derive(Clone)]
+    enum Tail { Eof, Reset, Stall(Arc<tokio::sync::Notify>) }
+    struct ScriptedBody { head: Bytes, tail: Tail }
+
+    impl tokio::io::AsyncRead for ScriptedBody {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            let n = self.head.len().min(buf.remaining());
+            buf.put_slice(&self.head.split_to(n));
+            match &self.tail {
+                Tail::Reset if n == 0 => Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into())),
+                Tail::Stall(reached) if n == 0 => { reached.notify_one(); Poll::Pending }
+                _ => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    fn proxy_fixture(
+        accounts: &[(&str, ProviderKind, &str)], upstream: impl Fn(reqwest::Request) -> reqwest::Response + Send + Sync + 'static,
+    ) -> (Arc<Store>, ApiCreditsManager) {
+        let (mut persisted, mut keys) = (PersistedStore::default(), HashMap::new());
+        for &(id, provider, plan) in accounts {
+            persisted.accounts.push(test_account(id, provider, plan, Some("2026-12-20"), Some(provider_meta(provider).perk_id)));
+            persisted.api_credit_vaults.insert(id.into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+            keys.insert(id.into(), "sk-synthetic-upstream-key".into());
+        }
+        (Arc::new(Store::test_fixture(persisted)), ApiCreditsManager::native_test_fixture(keys, upstream))
+    }
+
+    /// One account per provider behind an upstream that answers every call with `200` and a scripted body.
+    fn scripted_proxy(head: &str, tail: Tail) -> (Arc<Store>, ApiCreditsManager) {
+        let mime = if head.starts_with("data:") { "text/event-stream" } else { "application/json" };
+        let head = Bytes::from(head.to_owned());
+        proxy_fixture(&[("oai", ProviderKind::Codex, "Pro 200"), ("ant", ProviderKind::Claude, "Max 5x"), ("agy", ProviderKind::Antigravity, "Ultra 20x")], move |_| {
+            let body = tower_http::services::fs::AsyncReadBody::with_capacity(ScriptedBody { head: head.clone(), tail: tail.clone() }, 64);
+            axum::http::Response::builder().header(header::CONTENT_TYPE, mime).body(reqwest::Body::wrap(body)).unwrap().into()
+        })
+    }
+
+    async fn send(mgr: &ApiCreditsManager, store: &Arc<Store>, kind: ProxyKind, payload: &Value) -> axum::response::Response {
+        let native = matches!(kind, ProxyKind::GeminiNative).then(|| ("gemini-embedding-001".to_owned(), "embedContent"));
+        mgr.proxy_dispatch(store.clone(), kind, ProxyAuth::LocalClient, HeaderMap::new(), Bytes::from(payload.to_string()), native).await
+    }
+
+    /// `(input tokens, output tokens, USD, status)` of every logged call, after checking the vaults were charged the same.
+    async fn billed(store: &Store, mgr: &ApiCreditsManager) -> Vec<(u64, u64, f64, u16)> {
+        // Each call is billed in a task of its own. Let them all finish, so that billing twice would show.
+        let runtime = tokio::runtime::Handle::current().metrics();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.num_alive_tasks() > 0 { tokio::time::sleep(Duration::from_millis(1)).await; }
+        }).await.expect("billing never finished");
+        let (calls, snap) = (mgr.recent_calls().await, store.snapshot_arc().await);
+        let charged = snap.api_credit_vaults.values().fold((0, 0.0), |(n, usd), v| (n + v.request_count, usd + v.spent_usd));
+        assert_eq!(charged, (calls.len() as u64, calls.iter().map(|c| c.est_cost_usd).sum()));
+        let _ = std::fs::remove_file(store.store_path());
+        calls.iter().map(|c| (c.input_tokens, c.output_tokens, c.est_cost_usd, c.status)).collect()
+    }
+
+    #[tokio::test]
+    async fn json_replies_that_break_after_a_2xx_are_billed_once_from_reported_or_estimated_usage() {
+        // Tool input is arbitrary JSON, so a nested `usage` must never be billed.
+        let look_alike = r#"{"id":"msg_1","content":[{"type":"tool_use","input":{"usage":{"input_tokens":999999}}}]"#;
+        let reported = format!(r#"{look_alike},"usage":{{"input_tokens":1200,"output_tokens":300}},"stop_re"#);
+        let chat = json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"x".repeat(40_000)}]});
+        let images = json!({"model":"gpt-image-1","prompt":"a cat","quality":"high","n":2});
+        let (chat_in, image_in) = (estimate_sanitized_input_tokens(&chat), estimate_sanitized_input_tokens(&images));
+        let chat_estimate = estimate_cost_usd_usage(ProviderKind::Claude, "claude-sonnet-4-6", ApiUsage { input_tokens: chat_in, ..Default::default() });
+        assert!(chat_in >= 10_000 && chat_estimate >= 0.03);
+        for (kind, payload, head, expected) in [
+            (ProxyKind::AnthropicMessages, &chat, reported.as_str(), vec![(1200, 300, 0.0081, 502)]),
+            (ProxyKind::AnthropicMessages, &chat, look_alike, vec![(chat_in, 0, chat_estimate, 502)]),
+            (ProxyKind::AnthropicMessages, &chat, "", vec![(chat_in, 0, chat_estimate, 502)]),
+            // Two high-quality images were already generated, whatever happened to the download.
+            (ProxyKind::OpenAiImages, &images, r#"{"created":1,"data":[{"b64_json":"AAAA"#, vec![(image_in, 0, 0.334, 502)]),
+            // Counting tokens is free.
+            (ProxyKind::AnthropicCountTokens, &chat, r#"{"input_tok"#, vec![]),
+        ] {
+            let (store, mgr) = scripted_proxy(head, Tail::Reset);
+            let res = send(&mgr, &store, kind, payload).await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+            let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["error"]["type"], "nocap_upstream_read_error");
+            assert_eq!(billed(&store, &mgr).await, expected, "{kind:?} cut off after {head:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_mid_reply_is_still_billed_once() {
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let (store, mgr) = scripted_proxy(r#"{"usage":{"input_tokens":1200,"output_tokens":300},"content":[{"text":"par"#, Tail::Stall(stalled.clone()));
+        let chat = json!({"model":"claude-sonnet-4-6"});
+        tokio::select! {
+            res = send(&mgr, &store, ProxyKind::AnthropicMessages, &chat) => panic!("replied {}", res.status()),
+            () = stalled.notified() => {} // `select!` drops the handler here, like a closed connection.
+        }
+        assert_eq!(billed(&store, &mgr).await, [(1200, 300, 0.0081, 499)]);
+
+        // A stream is dropped with its response. The two images were asked for all the same.
+        let images = json!({"model":"gpt-image-1","prompt":"a cat","quality":"high","n":2,"stream":true});
+        let (store, mgr) = scripted_proxy("data: {\"type\":\"image_generation.partial_image\"}\n\n", Tail::Eof);
+        drop(send(&mgr, &store, ProxyKind::OpenAiImages, &images).await);
+        assert_eq!(billed(&store, &mgr).await, [(estimate_sanitized_input_tokens(&images), 0, 0.334, 200)]);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_hangs_up_before_the_reply_is_read_is_billed_from_the_request_size() {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let (store, mgr) = proxy_fixture(&[("a", ProviderKind::Codex, "Pro 200"), ("b", ProviderKind::Codex, "Pro 200")], move |_| {
+            // One account lacks the model, so the other one answers.
+            let (status, body) = if first.swap(false, std::sync::atomic::Ordering::Relaxed) { (404, r#"{"error":{"code":"model_not_found"}}"#) } else { (200, r#"{"usage":{"input_tokens":1200}}"#) };
+            axum::http::Response::builder().status(status).body(body).unwrap().into()
+        });
+        let payload = json!({"model":"gpt-5.4","input":"x".repeat(40_000)});
+        let tokens = estimate_sanitized_input_tokens(&payload);
+        let cost = estimate_cost_usd_usage(ProviderKind::Codex, "gpt-5.4", ApiUsage { input_tokens: tokens, ..Default::default() });
+        // Putting the first account on cooldown has to wait for this lock, and the client is gone by then.
+        let busy = mgr.cooldowns.read().await;
+        assert!(futures_util::FutureExt::now_or_never(send(&mgr, &store, ProxyKind::OpenAiResponses, &payload)).is_none());
+        drop(busy);
+        assert_eq!(billed(&store, &mgr).await, [(tokens, 0, cost, 499)]);
+    }
+
+    #[tokio::test]
+    async fn complete_replies_are_billed_from_usage_images_made_or_the_request_size() {
+        let text = json!({"model":"claude-sonnet-4-6","content":{"parts":[{"text":"x".repeat(40_000)}]}});
+        let images = json!({"model":"gpt-image-1","prompt":"a cat","quality":"high","n":2});
+        let (text_in, image_in) = (estimate_sanitized_input_tokens(&text), estimate_sanitized_input_tokens(&images));
+        let embed_cost = estimate_cost_usd_usage(ProviderKind::Antigravity, "gemini-embedding-001", ApiUsage { input_tokens: text_in, ..Default::default() });
+        assert!(embed_cost >= 0.0015);
+        for (kind, payload, reply, expected) in [
+            // Gemini's native embedContent answers with the vector alone.
+            (ProxyKind::GeminiNative, &text, r#"{"embedding":{"values":[0.1,0.2]}}"#, vec![(text_in, 0, embed_cost, 200)]),
+            // The connection can also close early without reporting an error.
+            (ProxyKind::AnthropicMessages, &text, r#"{"usage":{"input_tokens":1200,"output_tokens":300},"content":[{"text":"par"#, vec![(1200, 300, 0.0081, 200)]),
+            (ProxyKind::OpenAiImages, &images, r#"{"data":[{"b64_json":"AAAA"}]}"#, vec![(image_in, 0, 0.167, 200)]),
+            (ProxyKind::OpenAiImages, &images, r#"{"data":[{}],"usage":{"input_tokens":50,"output_tokens":6240,"input_tokens_details":{"text_tokens":50}}}"#, vec![(50, 6240, 0.24985, 200)]),
+            (ProxyKind::AnthropicCountTokens, &text, r#"{"input_tokens":10000}"#, vec![]),
+        ] {
+            let (store, mgr) = scripted_proxy(reply, Tail::Eof);
+            let res = send(&mgr, &store, kind, payload).await;
+            let quoted = format!("{:.6}", expected.first().map_or(0.0, |call| call.2));
+            assert_eq!((res.status(), res.headers()["x-nocap-est-cost-usd"].to_str().unwrap()), (StatusCode::OK, quoted.as_str()));
+            assert_eq!(axum::body::to_bytes(res.into_body(), 4096).await.unwrap(), reply);
+            assert_eq!(billed(&store, &mgr).await, expected, "{kind:?} replied {reply}");
+        }
+    }
+
+    #[test]
+    fn partial_json_usage_counts_only_a_whole_top_level_block() {
+        let before = r#"{"id":"1","content":[{"text":"안녕 \"usage\":{\"input_tokens\":9}"},{"input":{"usage":{"input_tokens":9}}}],"#;
+        for block in [
+            r#""usage":{"input_tokens":1200,"output_tokens":300,"cache_read_input_tokens":40}"#,
+            r#""usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":300,"thoughtsTokenCount":5}"#,
+        ] {
+            let reply = format!(r#"{before}{block},"model":"m"}}"#);
+            let complete = extract_json_usage(&serde_json::from_str(&reply).unwrap());
+            assert_eq!(complete.input_tokens, 1200);
+            for cut in 0..=reply.len() {
+                let expected = if cut < before.len() + block.len() { ApiUsage::default() } else { complete };
+                assert_eq!(extract_json_usage(&partial_json_usage(&reply.as_bytes()[..cut])), expected, "cut at byte {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_response_proxy_urls_follow_server_port() {
+        let port = server_port();
+        let expected_oai = format!("http://127.0.0.1:{port}/v1");
+        let expected_ant = format!("http://127.0.0.1:{port}/v1/anthropic");
+        assert_eq!(local_proxy_openai_base(), expected_oai);
+        assert_eq!(local_proxy_anthropic_base(), expected_ant);
+        let status = build_status_response(&PersistedStore::default(), vec![], "nocap_local_synthetic", Utc::now());
+        assert_eq!(status.proxy_openai_base_url, expected_oai);
+        assert_eq!(status.proxy_anthropic_base_url, expected_ant);
+    }
+
+    #[test]
+    fn status_response_debug_redacts_the_proxy_token() {
+        let status = build_status_response(&PersistedStore::default(), vec![], "nocap_local_synthetic", Utc::now());
+        for shown in [format!("{status:?}"), format!("{status:#?}")] {
+            assert!(shown.contains("proxy_token: <redacted 21B>") && !shown.contains("synthetic"), "{shown}");
+        }
+        // The app itself still receives the token.
+        assert_eq!(serde_json::to_value(&status).unwrap()["proxy_token"], "nocap_local_synthetic");
+    }
+
+    #[test]
+    fn sse_decoder_and_line_drain_handle_bom_split_crlf_and_unspaced_colons() {
+        let mut dec = SseEventDecoder::default();
+        let mut out = Vec::new();
+        for part in ["\u{feff}event:message\r".as_bytes(), b"\ndata: hello\r\ndata:world\n\n"] {
+            let mut slice = part;
+            while let Some(ev) = dec.next(&mut slice).unwrap() {
+                out.push(ev);
+            }
+        }
+        dec.finish().unwrap();
+        assert_eq!(out, vec![(Some("message".into()), "hello\nworld".into())]);
+
+        let mut buf = Vec::new();
+        let mut drained = Vec::new();
+        drain_complete_lines(&mut buf, b"line-a\npar", |s| drained.push(s.to_owned()));
+        drain_complete_lines(&mut buf, b"tial-b\ntail", |s| drained.push(s.to_owned()));
+        assert_eq!(drained, vec!["line-a\n", "partial-b\n"]);
+        assert_eq!(buf, b"tail");
     }
 }

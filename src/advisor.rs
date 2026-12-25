@@ -72,7 +72,9 @@ pub fn format_local_reset_ko_en(dt: DateTime<Utc>, ko: bool) -> String {
     let d = hours_until(at, now) / 24.0;
     (0.0..=35.0).contains(&d).then_some(d)
 }
-#[inline] pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+#[inline]
+#[optimize(speed)]
+pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     n.is_empty() || haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
@@ -128,6 +130,7 @@ fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> Timel
 
 /// Picks (session, weekly) from one pool. Antigravity's Gemini and Claude pools are independent, so the first
 /// one with quota left wins. Per-model buckets have no window length and stand in for a missing session limit.
+#[optimize(speed)]
 fn find_primary_windows_at(provider: ProviderKind, windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
     let (mut first_s, mut first_wk) = (None, None);
     let mut families = [(None, None, None); 2];
@@ -267,6 +270,7 @@ fn peer_calibration_key(acc: &AccountRecord) -> (ProviderKind, &'static str, u32
 }
 
 #[allow(clippy::too_many_arguments)]
+#[optimize(speed)]
 fn compute_burn_plan(
     provider: ProviderKind, weekly_win: Option<&QuotaWindow>, banked: &[BankedResetCredit],
     now: DateTime<Utc>, sub_end_at: Option<DateTime<Utc>>, prepaid_usd: f64, prepaid_deadline: Option<DateTime<Utc>>,
@@ -510,6 +514,7 @@ fn reset_local_str(ur: &UpcomingGlobalReset, ko: bool) -> String {
     ur.target_at.map(|t| format_local_reset_ko_en(t, ko)).unwrap_or_else(|| loc(ko, "곧 예정", "Soon").into())
 }
 
+#[optimize(speed)]
 fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_>) -> (f64, Vec<String>, String, String) {
     let (ko, est, tier) = (s.ko, s.est, &s.est.tier_label);
     let tier_weight = (1.0 + (est.effective_monthly_usd / 200.0).ln_1p() * 0.45).clamp(0.85, 1.75);
@@ -719,7 +724,9 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
             }
         }
 
-        if score == 0.0 { score = (s.weekly_rem.or(s.session_rem).unwrap_or(50.0) * 0.15 * tier_weight).clamp(5.0, 25.0); }
+        let rem_pct = s.weekly_rem.or(s.session_rem).unwrap_or(50.0).clamp(0.0, 100.0);
+        let usable_floor = 3.5 + (rem_pct / 100.0) * 3.0 * tier_weight.min(1.3);
+        score = score.max(usable_floor);
     } else if is_session_empty && !is_weekly_empty && !s.has_usable_banked_now {
         let resume_str = s.session_win.and_then(|w| w.resets_at).filter(|r| *r > s.now).map(|r| {
             let mins = (r - s.now).num_minutes().max(1);
@@ -1046,7 +1053,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let session_mode = acc.session_5h_mode();
         let mut windows = acc.windows.clone();
         if session_mode == Session5hMode::WeeklyOnly { windows.retain(|w| !is_primary_5h_window(w)); }
-        let weekly_elapsed = find_primary_windows_at(acc.provider, &windows, now).1.is_some_and(|w| w.is_elapsed_at(now));
+        let (session_elapsed, weekly_elapsed) = {
+            let (sw, ww) = find_primary_windows_at(acc.provider, &windows, now);
+            (sw.is_some_and(|w| w.is_elapsed_at(now)), ww.is_some_and(|w| w.is_elapsed_at(now)))
+        };
         // No sync can confirm a refill for a login that stopped working, so its last known numbers stand.
         if acc.last_error.as_deref().is_some_and(is_auth_error) {
             for w in windows.iter_mut().filter(|w| w.is_elapsed_at(now)) { w.resets_at = None; }
@@ -1096,10 +1106,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let global_24h = active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, now));
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
-        let has_usable_banked_now = !subscription_ended && !global_24h && !weekly_elapsed && banked.iter().any(|b| {
+        let has_usable_banked_now = !subscription_ended && !global_24h && banked.iter().any(|b| {
             if b.usable_now == Some(false) { false }
-            else if is_weekly_empty { !weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true)) }
-            else if is_session_empty { b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
+            else if is_weekly_empty { !weekly_elapsed && (!weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true))) }
+            else if is_session_empty { !session_elapsed && !weekly_elapsed && b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
             else { false }
         });
         let native_app_note = match acc.native_app_note.as_deref().map(str::trim) {
@@ -1213,7 +1223,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         active_api_accounts: store.active_api_accounts.clone(), api_credit_summaries,
         unread_notifications_count: 0,
         protected_capacity: store.protected_capacity.iter()
-            .filter(|p| p.protected_pct > 0.0 && p.protected_until.map_or(true, |u| u > now))
+            .filter(|p| p.protected_pct > 0.0 && p.protected_until.is_none_or(|u| u > now))
             .cloned()
             .collect(),
         bots_active_runs: None,

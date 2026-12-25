@@ -16,7 +16,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, mem::DropGuard, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener, sync::RwLock};
 
 const CODEX_REDIRECT: &str = "http://localhost:1455/auth/callback";
@@ -28,17 +28,48 @@ const GOOGLE_REDIRECT: &str = "http://127.0.0.1:4747/api/oauth/google/callback";
 #[serde(rename_all = "snake_case")]
 pub enum OAuthStatus { Waiting, Completed, Failed }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct OAuthSessionView {
     pub id: String, pub provider: ProviderKind, pub workflow: String, pub auth_url: String,
     pub status: OAuthStatus, pub account_id: Option<String>, pub error: Option<String>,
+}
+impl std::fmt::Debug for OAuthSessionView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthSessionView")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("workflow", &self.workflow)
+            // Its query string carries the `state` that `PendingOAuth` redacts.
+            .field_with("auth_url", |f| f.write_str("<redacted>"))
+            .field("status", &self.status)
+            .field("account_id", &self.account_id)
+            .field("error", &self.error)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
 struct PendingOAuth {
     id: String, provider: ProviderKind, workflow: String, auth_url: String, redirect_uri: String,
-    state: String, verifier: String, label: Option<String>, status: OAuthStatus, in_flight: bool,
+    state: String, verifier: String, label: Option<String>, status: OAuthStatus, in_flight: Arc<AtomicBool>,
     account_id: Option<String>, error: Option<String>, created_at: chrono::DateTime<Utc>,
+}
+/// A session whose code is being exchanged. Dropping it clears `in_flight`, however the exchange ended (done,
+/// failed, panicked or cancelled), so a session still waiting can be tried again.
+type ClaimedOAuth = DropGuard<PendingOAuth, fn(PendingOAuth)>;
+impl std::fmt::Debug for PendingOAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOAuth")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("workflow", &self.workflow)
+            .field("status", &self.status)
+            .field("in_flight", &self.in_flight)
+            .field("account_id", &self.account_id)
+            .field_with("state", |f| f.write_str("<redacted>"))
+            .field_with("verifier", |f| f.write_str("<redacted>"))
+            .finish()
+    }
 }
 impl PendingOAuth {
     fn view(&self) -> OAuthSessionView {
@@ -77,26 +108,16 @@ impl OAuthManager {
 
     async fn mark_failed(&self, id: &str, err: String) {
         if let Some(s) = self.sessions.write().await.get_mut(id) && matches!(s.status, OAuthStatus::Waiting) {
-            (s.status, s.in_flight, s.error) = (OAuthStatus::Failed, false, Some(err));
+            (s.status, s.error) = (OAuthStatus::Failed, Some(err));
         }
     }
 
-    async fn claim(&self, pred: impl Fn(&PendingOAuth) -> bool, missing_err: &str) -> Result<PendingOAuth, String> {
-        let mut g = self.sessions.write().await;
-        let p = g.values_mut().find(|s| pred(s)).ok_or(missing_err)?;
+    async fn claim(&self, pred: impl Fn(&PendingOAuth) -> bool, missing_err: &str) -> Result<ClaimedOAuth, String> {
+        let g = self.sessions.read().await;
+        let p = g.values().find(|s| pred(s)).ok_or(missing_err)?;
         if !matches!(p.status, OAuthStatus::Waiting) { return Err("이미 처리된 OAuth 세션입니다".into()); }
-        if p.in_flight { return Err("이미 처리 중인 OAuth 세션입니다".into()); }
-        p.in_flight = true;
-        Ok(p.clone())
-    }
-
-    async fn run_claimed<F: Future<Output = Result<AccountRecord, String>>>(
-        &self, pending: PendingOAuth, f: F,
-    ) -> Result<AccountRecord, String> {
-        let id = pending.id.clone();
-        let res = f.await;
-        if res.is_err() && let Some(s) = self.sessions.write().await.get_mut(&id) { s.in_flight = false; }
-        res
+        if p.in_flight.swap(true, Ordering::AcqRel) { return Err("이미 처리 중인 OAuth 세션입니다".into()); }
+        Ok(DropGuard::new(p.clone(), |p| p.in_flight.store(false, Ordering::Release)))
     }
 
     async fn finalize_account(
@@ -108,7 +129,7 @@ impl OAuthManager {
         let saved = store.upsert_account(account).await?;
         if saved.provider == ProviderKind::Codex { let _ = store.dedup_codex_now().await; }
         if let Some(s) = self.sessions.write().await.get_mut(session_id) {
-            (s.status, s.in_flight, s.account_id) = (OAuthStatus::Completed, false, Some(saved.id.clone()));
+            (s.status, s.account_id) = (OAuthStatus::Completed, Some(saved.id.clone()));
         }
         Ok(saved)
     }
@@ -163,7 +184,7 @@ impl OAuthManager {
 
         let session = PendingOAuth {
             id: id.clone(), provider, workflow, auth_url, redirect_uri, state, verifier, label,
-            status: OAuthStatus::Waiting, in_flight: false, account_id: None, error: None, created_at: Utc::now(),
+            status: OAuthStatus::Waiting, in_flight: Arc::default(), account_id: None, error: None, created_at: Utc::now(),
         };
         let view = session.view();
         self.sessions.write().await.insert(id.clone(), session);
@@ -240,60 +261,66 @@ impl OAuthManager {
         &self, session_id: &str, code: &str, returned_state: Option<&str>, store: &Store, http: &Client,
     ) -> Result<AccountRecord, String> {
         let p = self.claim(|s| s.id == session_id, "OAuth 세션을 찾을 수 없습니다").await?;
-        self.run_claimed(p.clone(), async {
-            if returned_state != Some(p.state.as_str()) { return Err("OAuth state 불일치 또는 누락".into()); }
-            #[derive(Deserialize)]
-            struct Tokens { access_token: String, refresh_token: Option<String>, id_token: Option<String>, expires_in: i64 }
-            let resp = http.post(CODEX_TOKEN_URL).form(&[
-                ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID),
-                ("code", code), ("redirect_uri", CODEX_REDIRECT), ("code_verifier", p.verifier.as_str()),
-            ]).send().await.map_err(|e| format!("토큰 교환 실패: {e}"))?;
-            if !resp.status().is_success() {
-                let st = resp.status();
-                return Err(format!("Codex 토큰 교환 거부 (HTTP {st}): {}", resp.text().await.unwrap_or_default()));
-            }
-            let t: Tokens = resp.json().await.map_err(|e| e.to_string())?;
-            let claims = t.id_token.as_deref().and_then(decode_jwt_claims);
-            let email = str_at(claims.as_ref(), "/email").map(str::to_owned);
-            let ext_id = str_at(claims.as_ref(), "/https:~1~1api.openai.com~1auth/chatgpt_account_id").map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
-            let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Codex 계정".into());
-            let acc = new_account(format!("codex-oauth-{ext_id}"), ProviderKind::Codex, AccountSource::OAuth, label, email, Some(AccountCredentials {
-                access_token: Some(t.access_token), refresh_token: t.refresh_token, id_token: t.id_token,
-                external_account_id: Some(ext_id), expires_at: Some(Utc::now().timestamp() + t.expires_in), project_id: None,
-            }));
-            self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
-        }).await
+        if returned_state != Some(p.state.as_str()) { return Err("OAuth state 불일치 또는 누락".into()); }
+        #[derive(Deserialize)]
+        struct Tokens { access_token: String, refresh_token: Option<String>, id_token: Option<String>, expires_in: i64 }
+        let resp = http.post(CODEX_TOKEN_URL).form(&[
+            ("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID),
+            ("code", code), ("redirect_uri", CODEX_REDIRECT), ("code_verifier", p.verifier.as_str()),
+        ]).send().await.map_err(|e| format!("토큰 교환 실패: {e}"))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            return Err(format!("Codex 토큰 교환 거부 (HTTP {st}): {}", resp.text().await.unwrap_or_default()));
+        }
+        let t: Tokens = resp.json().await.map_err(|e| e.to_string())?;
+        let claims = t.id_token.as_deref().and_then(decode_jwt_claims);
+        let email = str_at(claims.as_ref(), "/email").map(str::to_owned);
+        let ext_id = str_at(claims.as_ref(), "/https:~1~1api.openai.com~1auth/chatgpt_account_id").map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
+        let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Codex 계정".into());
+        let acc = new_account(format!("codex-oauth-{ext_id}"), ProviderKind::Codex, AccountSource::OAuth, label, email, Some(AccountCredentials {
+            access_token: Some(t.access_token), refresh_token: t.refresh_token, id_token: t.id_token,
+            external_account_id: Some(ext_id), expires_at: Some(Utc::now().timestamp() + t.expires_in), project_id: None,
+        }));
+        self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
     }
 
-    pub async fn complete_google_callback(&self, code: &str, state: &str, store: &Store, http: &Client) -> Result<AccountRecord, String> {
+    pub async fn complete_google_callback(self: &Arc<Self>, code: &str, state: &str, store: &Arc<Store>, http: &Client) -> Result<AccountRecord, String> {
+        let (mgr, code, state, store, http) = (Arc::clone(self), code.to_owned(), state.to_owned(), Arc::clone(store), http.clone());
+        finish_detached(async move { mgr.exchange_google_code(&code, &state, &store, &http).await }).await
+    }
+
+    async fn exchange_google_code(&self, code: &str, state: &str, store: &Store, http: &Client) -> Result<AccountRecord, String> {
         let p = self.claim(|s| s.provider == ProviderKind::Antigravity && s.state == state && matches!(s.status, OAuthStatus::Waiting), "유효한 Antigravity OAuth 세션이 없습니다").await?;
-        self.run_claimed(p.clone(), async {
-            #[derive(Deserialize)]
-            struct GoogleTokens { access_token: String, refresh_token: Option<String>, expires_in: i64 }
-            let secret = agy_client_secret();
-            let resp = http.post(GOOGLE_TOKEN_URL).form(&[
-                ("grant_type", "authorization_code"), ("client_id", AGY_CLIENT_ID), ("client_secret", secret.as_str()),
-                ("code", code), ("redirect_uri", GOOGLE_REDIRECT), ("code_verifier", p.verifier.as_str()),
-            ]).send().await.map_err(|e| format!("Google 토큰 교환 실패: {e}"))?;
-            if !resp.status().is_success() { return Err(format!("Google OAuth 거부: {}", resp.text().await.unwrap_or_default())); }
-            let t: GoogleTokens = resp.json().await.map_err(|e| e.to_string())?;
-            let email = match http.get("https://www.googleapis.com/oauth2/v2/userinfo").bearer_auth(&t.access_token).send().await {
-                Ok(u) => u.json::<Value>().await.ok().and_then(|v| str_at(Some(&v), "/email").map(str::to_owned)),
-                Err(_) => None,
-            };
-            let suffix = email.as_deref().map(sanitize_id).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
-            let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Antigravity 계정".into());
-            let acc = new_account(format!("antigravity-oauth-{suffix}"), ProviderKind::Antigravity, AccountSource::OAuth, label, email, Some(AccountCredentials {
-                access_token: Some(t.access_token), refresh_token: t.refresh_token, id_token: None,
-                external_account_id: None, expires_at: Some(Utc::now().timestamp() + t.expires_in), project_id: None,
-            }));
-            self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
-        }).await
+        #[derive(Deserialize)]
+        struct GoogleTokens { access_token: String, refresh_token: Option<String>, expires_in: i64 }
+        let secret = agy_client_secret();
+        let resp = http.post(GOOGLE_TOKEN_URL).form(&[
+            ("grant_type", "authorization_code"), ("client_id", AGY_CLIENT_ID), ("client_secret", secret.as_str()),
+            ("code", code), ("redirect_uri", GOOGLE_REDIRECT), ("code_verifier", p.verifier.as_str()),
+        ]).send().await.map_err(|e| format!("Google 토큰 교환 실패: {e}"))?;
+        if !resp.status().is_success() { return Err(format!("Google OAuth 거부: {}", resp.text().await.unwrap_or_default())); }
+        let t: GoogleTokens = resp.json().await.map_err(|e| e.to_string())?;
+        let email = match http.get("https://www.googleapis.com/oauth2/v2/userinfo").bearer_auth(&t.access_token).send().await {
+            Ok(u) => u.json::<Value>().await.ok().and_then(|v| str_at(Some(&v), "/email").map(str::to_owned)),
+            Err(_) => None,
+        };
+        let suffix = email.as_deref().map(sanitize_id).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
+        let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Antigravity 계정".into());
+        let acc = new_account(format!("antigravity-oauth-{suffix}"), ProviderKind::Antigravity, AccountSource::OAuth, label, email, Some(AccountCredentials {
+            access_token: Some(t.access_token), refresh_token: t.refresh_token, id_token: None,
+            external_account_id: None, expires_at: Some(Utc::now().timestamp() + t.expires_in), project_id: None,
+        }));
+        self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
     }
 
-    pub async fn submit_manual_code(&self, session_id: &str, raw_input: &str, store: &Store, http: &Client) -> Result<AccountRecord, String> {
+    pub async fn submit_manual_code(self: &Arc<Self>, session_id: &str, raw_input: &str, store: &Arc<Store>, http: &Client) -> Result<AccountRecord, String> {
+        let (mgr, session_id, raw_input, store, http) = (Arc::clone(self), session_id.to_owned(), raw_input.to_owned(), Arc::clone(store), http.clone());
+        finish_detached(async move { mgr.exchange_manual_code(&session_id, &raw_input, &store, &http).await }).await
+    }
+
+    async fn exchange_manual_code(&self, session_id: &str, raw_input: &str, store: &Store, http: &Client) -> Result<AccountRecord, String> {
         let p = self.sessions.read().await.get(session_id).cloned().ok_or("OAuth 세션을 찾을 수 없습니다")?;
         match p.provider {
             ProviderKind::Codex => {
@@ -314,41 +341,46 @@ impl OAuthManager {
         &self, session_id: &str, code: &str, returned_state: Option<&str>, store: &Store, http: &Client,
     ) -> Result<AccountRecord, String> {
         let p = self.claim(|s| s.id == session_id, "OAuth 세션을 찾을 수 없습니다").await?;
-        self.run_claimed(p.clone(), async {
-            if (p.workflow == "browser_callback" && returned_state != Some(p.state.as_str()))
-                || returned_state.is_some_and(|st| st != p.state)
-            {
-                return Err("Claude 인증 코드의 state가 일치하지 않습니다 (이전 로그인 창에서 복사한 코드일 수 있습니다 — '다시 시도'로 새로 로그인해 주세요)".into());
+        if (p.workflow == "browser_callback" && returned_state != Some(p.state.as_str()))
+            || returned_state.is_some_and(|st| st != p.state)
+        {
+            return Err("Claude 인증 코드의 state가 일치하지 않습니다 (이전 로그인 창에서 복사한 코드일 수 있습니다 — '다시 시도'로 새로 로그인해 주세요)".into());
+        }
+        let resp = http.post(CLAUDE_TOKEN_URL)
+            .header("Accept", "application/json")
+            .header("User-Agent", providers::CLAUDE_USER_AGENT)
+            .json(&json!({ "grant_type": "authorization_code", "client_id": CLAUDE_CLIENT_ID, "code": code, "state": p.state, "redirect_uri": p.redirect_uri, "code_verifier": p.verifier }))
+            .send().await.map_err(|e| format!("Claude 토큰 교환 실패: {e}"))?;
+        if !resp.status().is_success() {
+            let (st, text) = (resp.status(), resp.text().await.unwrap_or_default());
+            if text.contains("invalid_grant") || text.contains("Invalid 'code'") {
+                return Err(format!("Claude 인증 코드가 만료되었거나 현재 로그인 세션과 일치하지 않습니다. 모달에서 '다시 시도'를 눌러 새로 로그인해 주세요. (HTTP {st})"));
             }
-            let resp = http.post(CLAUDE_TOKEN_URL)
-                .header("Accept", "application/json")
-                .header("User-Agent", providers::CLAUDE_USER_AGENT)
-                .json(&json!({ "grant_type": "authorization_code", "client_id": CLAUDE_CLIENT_ID, "code": code, "state": p.state, "redirect_uri": p.redirect_uri, "code_verifier": p.verifier }))
-                .send().await.map_err(|e| format!("Claude 토큰 교환 실패: {e}"))?;
-            if !resp.status().is_success() {
-                let (st, text) = (resp.status(), resp.text().await.unwrap_or_default());
-                if text.contains("invalid_grant") || text.contains("Invalid 'code'") {
-                    return Err(format!("Claude 인증 코드가 만료되었거나 현재 로그인 세션과 일치하지 않습니다. 모달에서 '다시 시도'를 눌러 새로 로그인해 주세요. (HTTP {st})"));
-                }
-                return Err(format!("Claude OAuth 거부 (HTTP {st}): {text}"));
-            }
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            let access_token = str_at(Some(&v), "/access_token").ok_or("access_token 없음")?.to_owned();
-            let uuid = str_at(Some(&v), "/account/uuid").map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let email = str_at(Some(&v), "/account/email_address").map(str::to_owned);
-            let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
-            let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Claude 계정".into());
-            let acc = new_account(format!("claude-oauth-{uuid}"), ProviderKind::Claude, AccountSource::OAuth, label, email, Some(AccountCredentials {
-                access_token: Some(access_token), refresh_token: str_at(Some(&v), "/refresh_token").map(str::to_owned),
-                id_token: None, external_account_id: None,
-                expires_at: Some(Utc::now().timestamp() + v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600)),
-                project_id: None,
-            }));
-            self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
-        }).await
+            return Err(format!("Claude OAuth 거부 (HTTP {st}): {text}"));
+        }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let access_token = str_at(Some(&v), "/access_token").ok_or("access_token 없음")?.to_owned();
+        let uuid = str_at(Some(&v), "/account/uuid").map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let email = str_at(Some(&v), "/account/email_address").map(str::to_owned);
+        let explicit = p.label.clone().filter(|s| !s.trim().is_empty());
+        let label = explicit.clone().or_else(|| email.clone()).unwrap_or_else(|| "Claude 계정".into());
+        let acc = new_account(format!("claude-oauth-{uuid}"), ProviderKind::Claude, AccountSource::OAuth, label, email, Some(AccountCredentials {
+            access_token: Some(access_token), refresh_token: str_at(Some(&v), "/refresh_token").map(str::to_owned),
+            id_token: None, external_account_id: None,
+            expires_at: Some(Utc::now().timestamp() + v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600)),
+            project_id: None,
+        }));
+        self.finalize_account(&p.id, acc, explicit.is_some(), store, http).await
     }
 }
 
+/// Runs an exchange to its end even if the caller is dropped, as an HTTP handler is when its client disconnects.
+/// An authorization code works once, so an exchange cancelled halfway loses the login the user just approved.
+async fn finish_detached(exchange: impl Future<Output = Result<AccountRecord, String>> + Send + 'static) -> Result<AccountRecord, String> {
+    tokio::spawn(exchange).await.unwrap_or_else(|_| Err("계정 연결 작업이 중단되었습니다".into()))
+}
+
+#[optimize(size)]
 fn parse_claude_manual_input(raw_input: &str) -> Result<(String, Option<String>), String> {
     let cleaned = raw_input.trim().trim_matches(['"', '\'', '`']).trim();
     if cleaned.is_empty() { return Err("인증 코드 또는 콜백 URL을 입력해 주세요".into()); }
@@ -390,10 +422,12 @@ fn random_b64(len: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+#[optimize(size)]
 pub fn escape_html_strict(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
+#[optimize(size)]
 pub fn callback_html(ok: bool, msg: &str) -> String {
     let (pill, heading, hint, cls, icon) = if ok {
         ("연결 완료", "계정이 nocap에 연결되었습니다", "이 브라우저 탭은 닫고 nocap 앱으로 돌아가셔도 됩니다.", "ok",
@@ -408,6 +442,7 @@ pub fn callback_html(ok: bool, msg: &str) -> String {
     )
 }
 
+#[optimize(size)]
 fn callback_http_response(ok: bool, msg: &str) -> String {
     let body = callback_html(ok, msg);
     format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
@@ -433,6 +468,87 @@ mod tests {
         ] {
             let (c, s) = parse_claude_manual_input(input).unwrap();
             assert_eq!((c.as_str(), s.as_deref()), (code, state));
+        }
+    }
+
+    const STATE: &str = "secret-oauth-state-xyz";
+
+    fn pending(provider: ProviderKind) -> PendingOAuth {
+        PendingOAuth {
+            id: "sess-1".into(), provider, workflow: "browser_callback".into(),
+            auth_url: format!("https://auth.example.test/?state={STATE}"), redirect_uri: CODEX_REDIRECT.into(),
+            state: STATE.into(), verifier: "secret-pkce-verifier-abc".into(),
+            label: None, status: OAuthStatus::Waiting, in_flight: Arc::default(),
+            account_id: None, error: None, created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn oauth_session_debug_redacts_pkce_verifier_and_state() {
+        let pending = pending(ProviderKind::Codex);
+        let dbg = format!("{pending:?}");
+        assert!(dbg.contains("sess-1") && dbg.contains("state: <redacted>") && dbg.contains("verifier: <redacted>"));
+        assert!(!dbg.contains(STATE) && !dbg.contains("secret-pkce-verifier"));
+        let view = format!("{:?}", pending.view());
+        assert!(view.contains("sess-1") && view.contains("auth_url: <redacted>") && !view.contains(STATE), "{view}");
+    }
+
+    /// A manager waiting on the login `sess-1`, and a client whose requests all go to `proxy`, which only stalls
+    /// them. No test can reach a real provider.
+    async fn stalled_provider(provider: ProviderKind) -> (Arc<OAuthManager>, Arc<Store>, Client, TcpListener) {
+        let mgr = Arc::new(OAuthManager::new());
+        mgr.sessions.write().await.insert("sess-1".into(), pending(provider));
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+        let client = Client::builder().proxy(route).build().unwrap();
+        (mgr, Arc::new(Store::test_fixture(PersistedStore::default())), client, proxy)
+    }
+
+    /// Whether `sess-1` can be tried again.
+    async fn is_retryable(mgr: &OAuthManager) -> bool {
+        let g = mgr.sessions.read().await;
+        matches!(g["sess-1"].status, OAuthStatus::Waiting) && !g["sess-1"].in_flight.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn dropped_exchange_releases_its_session() {
+        let (mgr, store, client, proxy) = stalled_provider(ProviderKind::Claude).await;
+        let mut exchange = Box::pin(mgr.complete_claude_with_code("sess-1", "code", Some(STATE), &store, &client));
+        let _stalled = tokio::select! {
+            conn = proxy.accept() => conn.unwrap(),
+            res = &mut exchange => panic!("finished without a reply: {res:?}"),
+        };
+        let retry = || mgr.complete_claude_with_code("sess-1", "code", Some("another state"), &store, &client);
+        assert!(retry().await.unwrap_err().contains("이미 처리 중인"));
+
+        drop(exchange);
+        assert!(is_retryable(&mgr).await);
+        // The retry is let in now, and fails on its own mistake. That failure releases the session too.
+        assert!(retry().await.unwrap_err().contains("state가 일치하지 않습니다"));
+        assert!(is_retryable(&mgr).await);
+    }
+
+    #[tokio::test]
+    async fn exchange_outlives_the_request_that_started_it_and_still_releases_its_session() {
+        for provider in [ProviderKind::Antigravity, ProviderKind::Claude] {
+            let (mgr, store, client, proxy) = stalled_provider(provider).await;
+            let pasted = format!("code#{STATE}");
+            let mut request: std::pin::Pin<Box<dyn Future<Output = _>>> = match provider {
+                ProviderKind::Antigravity => Box::pin(mgr.complete_google_callback("code", STATE, &store, &client)),
+                _ => Box::pin(mgr.submit_manual_code("sess-1", &pasted, &store, &client)),
+            };
+            let (stalled, _) = tokio::select! {
+                conn = proxy.accept() => conn.unwrap(),
+                res = &mut request => panic!("finished without a reply: {res:?}"),
+            };
+            drop(request); // axum does this when the browser closes the connection.
+            tokio::task::yield_now().await;
+            assert!(!is_retryable(&mgr).await, "{provider:?}: the exchange was cancelled along with the request");
+
+            drop(stalled); // Now the provider's side breaks, and the exchange ends in an error nobody is waiting for.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !is_retryable(&mgr).await { tokio::time::sleep(Duration::from_millis(5)).await; }
+            }).await.unwrap_or_else(|_| panic!("{provider:?}: the session stayed claimed"));
         }
     }
 }

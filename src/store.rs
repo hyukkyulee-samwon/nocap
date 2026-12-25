@@ -62,13 +62,12 @@ impl Store {
     fn load_from_dir(dir: PathBuf, legacy: Option<PathBuf>) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("store.json");
-        if !path.exists() {
-            if let Some(leg) = legacy.filter(|p| p.exists()) {
-                if std::fs::copy(&leg, &path).is_ok() {
-                    #[cfg(unix)]
-                    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
-                }
-            }
+        if !path.exists()
+            && let Some(leg) = legacy.filter(|p| p.exists())
+            && std::fs::copy(&leg, &path).is_ok()
+        {
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
         }
         let mut load_failed = false;
         let mut data = if path.exists() {
@@ -142,6 +141,7 @@ impl Store {
                 if had_staged { q.staged = Some(draft); }
                 return Ok(out);
             }
+            sanitize_persisted_store(Arc::make_mut(&mut draft));
             q.staged = Some(draft);
             q.next_seq += 1;
             let (tx, rx) = oneshot::channel();
@@ -159,11 +159,13 @@ impl Store {
         self.mutate_try(|s| Ok(f(s)), std::convert::identity).await
     }
 
-    pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+    pub async fn upsert_account(&self, mut account: AccountRecord) -> Result<AccountRecord, String> {
+        sanitize_account(&mut account);
         self.mutate(|s| {
             // Saving a login again is the user's way to undo its deletion. A manual entry holds no login.
-            if let Some(c) = &account.credentials {
-                s.clear_removed_login(account.provider, c.external_account_id.as_deref(), account.email.as_deref());
+            if account.source != AccountSource::Manual || account.credentials.is_some() {
+                let ext_id = account.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
+                s.clear_removed_login(account.provider, ext_id, account.email.as_deref());
             }
             record_account_usage_delta(&mut s.usage_ledger, &account, Utc::now());
             if let Some(ex) = s.accounts.iter_mut().find(|a| a.id == account.id) { *ex = account.clone(); }
@@ -181,7 +183,20 @@ impl Store {
             let Some(ex) = s.accounts.iter_mut().find(|a| a.id == synced.id) else { return (None, false); };
             // The poll belongs to the login it started with. `persist_rotated_credentials` may already have
             // saved that login's rotated tokens, so the poll's own credentials are accepted as well.
-            let same_login = ex.credentials.as_ref() == pre_sync_creds || ex.credentials == synced.credentials;
+            let same_unauthenticated_identity = |live: &AccountRecord, incoming: &AccountRecord| {
+                match (
+                    live.email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    incoming.email.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                }
+            };
+            let same_login = if ex.credentials.is_none() && pre_sync_creds.is_none() {
+                same_unauthenticated_identity(ex, synced)
+            } else {
+                ex.credentials.as_ref() == pre_sync_creds || ex.credentials == synced.credentials
+            };
             if check_pre_creds && !same_login { return (Some(ex.clone()), false); }
             ex.windows = synced.windows.clone();
             if synced.last_error.is_none() && synced.is_weekly_only() {
@@ -219,13 +234,13 @@ impl Store {
         }).await
     }
 
-    pub async fn persist_rotated_credentials(&self, id: &str, pre_creds: Option<&AccountCredentials>, post_creds: Option<&AccountCredentials>) {
-        if post_creds.is_none() || post_creds == pre_creds { return; }
-        let _ = self.mutate_if(|s| {
+    pub async fn persist_rotated_credentials(&self, id: &str, pre_creds: Option<&AccountCredentials>, post_creds: Option<&AccountCredentials>) -> bool {
+        if post_creds.is_none() || post_creds == pre_creds { return false; }
+        self.mutate_if(|s| {
             let changed = s.accounts.iter_mut().find(|a| a.id == id && a.credentials.as_ref() == pre_creds)
                 .map(|a| a.credentials = post_creds.cloned()).is_some();
-            ((), changed)
-        }).await;
+            (changed, changed)
+        }).await.unwrap_or(false)
     }
 
     pub async fn dedup_codex_now(&self) -> Result<bool, String> {
@@ -494,38 +509,86 @@ pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
     }
     if remove_indices.is_empty() { return false; }
     remove_indices.sort_unstable_by(|a, b| b.cmp(a));
-    for idx in remove_indices { store.accounts.remove(idx); }
+    remove_indices.dedup();
+    for idx in remove_indices { let _ = store.accounts.try_remove(idx); }
     true
+}
+
+fn clear_non_finite(v: &mut Option<f64>) {
+    if v.is_some_and(|x| !x.is_finite()) { *v = None; }
+}
+
+fn zero_non_finite(v: &mut f64) {
+    if !v.is_finite() { *v = 0.0; }
+}
+
+fn sanitize_account(acc: &mut AccountRecord) {
+    clear_non_finite(&mut acc.extra_credits_balance);
+    clear_non_finite(&mut acc.billing.monthly_cost);
+    clear_non_finite(&mut acc.billing.manual_promo_credits_usd);
+    for w in &mut acc.windows {
+        clear_non_finite(&mut w.remaining_percent);
+        clear_non_finite(&mut w.used_percent);
+    }
+}
+
+fn sanitize_persisted_store(store: &mut PersistedStore) {
+    for acc in &mut store.accounts { sanitize_account(acc); }
+    for ledger in store.usage_ledger.values_mut() {
+        clear_non_finite(&mut ledger.last_weekly_used_pct);
+        zero_non_finite(&mut ledger.seed_used_pct);
+        ledger.daily_deltas.retain(|d| d.used_pct_delta.is_finite());
+    }
+    for meta in store.api_credit_vaults.values_mut() {
+        zero_non_finite(&mut meta.spent_usd);
+        clear_non_finite(&mut meta.live_spent_usd);
+        clear_non_finite(&mut meta.live_remaining_usd);
+        clear_non_finite(&mut meta.live_total_usd);
+        zero_non_finite(&mut meta.live_baseline_local_spent_usd);
+    }
+    for p in &mut store.protected_capacity {
+        zero_non_finite(&mut p.protected_pct);
+    }
 }
 
 pub fn record_account_usage_delta(ledgers: &mut HashMap<String, AccountUsageLedger>, account: &AccountRecord, now: DateTime<Utc>) {
     if !account.enabled { return; }
     let Some(win) = account.windows.iter().find(|w| crate::models::is_aggregate_weekly_window(w)) else { return; };
-    let Some(curr_used) = win.used_percent.or_else(|| win.remaining_percent.map(|r| (100.0 - r).clamp(0.0, 100.0))) else { return; };
-    let curr_used = curr_used.clamp(0.0, 100.0);
+    let Some(curr_used) = win.used_percent.filter(|v| v.is_finite())
+        .or_else(|| win.remaining_percent.filter(|v| v.is_finite()).map(|r| 100.0 - r))
+        .map(|u| u.clamp(0.0, 100.0)) else { return; };
 
     let entry = ledgers.entry(account.id.clone()).or_insert_with(|| AccountUsageLedger {
         provider: account.provider, last_weekly_used_pct: None, last_weekly_resets_at: None,
         seed_used_pct: 0.0, seed_window_resets_at: None, daily_deltas: Vec::new(),
     });
     entry.provider = account.provider;
+    zero_non_finite(&mut entry.seed_used_pct);
 
     let mut delta = 0.0;
-    match entry.last_weekly_used_pct {
+    let mut clear_resets_at = false;
+    match entry.last_weekly_used_pct.filter(|v| v.is_finite()) {
         None => { entry.seed_used_pct = (curr_used * 100.0).round() / 100.0; entry.seed_window_resets_at = win.resets_at; }
         Some(prev) => {
-            let rolled_over = match (entry.last_weekly_resets_at, win.resets_at) {
-                (Some(p), Some(c)) => (c - p).num_hours() >= 12,
-                (Some(p), None) => p <= now, // A fresh window has no reset time until its first use.
+            let definite_new_week = match (entry.last_weekly_resets_at, win.resets_at) {
+                (Some(p), Some(c)) => (p <= now && c > now) || (c - p).num_hours() >= 144,
+                (Some(p), None) if p <= now => { clear_resets_at = true; true }
                 _ => false,
             };
-            // A drop inside the same window means a larger plan, not new spend: only the baseline moves.
-            if rolled_over && curr_used < prev { delta = curr_used; }
+            let shifted_forward = match (entry.last_weekly_resets_at, win.resets_at) {
+                (Some(p), Some(c)) => (c - p).num_hours() >= 12,
+                _ => false,
+            };
+            // A definite new week charges its full usage even if already above the prior week's last reading.
+            // A moderate reset-time shift (12h..144h) counts as a reset only if usage dropped; a drop inside
+            // the same window means a larger plan, so only the baseline moves.
+            if definite_new_week || (shifted_forward && curr_used < prev) { delta = curr_used; }
             else if curr_used > prev + 0.05 { delta = curr_used - prev; }
         }
     }
     entry.last_weekly_used_pct = Some(curr_used);
     if win.resets_at.is_some() { entry.last_weekly_resets_at = win.resets_at; }
+    else if clear_resets_at { entry.last_weekly_resets_at = None; }
     if delta > 0.05 {
         let today = now.format("%Y-%m-%d").to_string();
         if let Some(b) = entry.daily_deltas.iter_mut().find(|d| d.date == today) {
@@ -616,8 +679,10 @@ mod tests {
             acc.credentials = Some(AccountCredentials { external_account_id: Some("shared".into()), ..Default::default() });
             acc
         };
-        let mut data = PersistedStore::default();
-        data.accounts = vec![account("vault", AccountSource::LocalAuto), account("empty", AccountSource::LocalAuto)];
+        let mut data = PersistedStore {
+            accounts: vec![account("vault", AccountSource::LocalAuto), account("empty", AccountSource::LocalAuto)],
+            ..Default::default()
+        };
         data.api_credit_vaults.insert("vault".into(), keyed("vault"));
         data.active_api_accounts.insert(ProviderKind::Codex, "vault".into());
         assert!(dedup_codex_accounts(&mut data) && data.accounts.len() == 1 && data.accounts[0].id == "vault");
@@ -735,5 +800,32 @@ mod tests {
         assert_eq!(disk.accounts.len(), 16);
         assert!(!raw.contains(&b'\n'), "expected compact JSON on disk");
         std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn codex_dedup_merges_and_removes_multiple_duplicates_safely() {
+        let mk_codex = |id: &str, src: AccountSource, ext: &str, cost: Option<f64>| AccountRecord {
+            id: id.into(),
+            provider: ProviderKind::Codex,
+            source: src,
+            label: id.into(),
+            email: Some("Dev@Example.com".into()),
+            billing: BillingInfo { monthly_cost: cost, ..Default::default() },
+            credentials: Some(AccountCredentials { external_account_id: Some(ext.into()), ..Default::default() }),
+            ..make_acc(10.0, Utc::now())
+        };
+        let mut store = PersistedStore {
+            accounts: vec![
+                mk_codex("cdx-local", AccountSource::LocalAuto, "org-1", Some(200.0)),
+                mk_codex("cdx-oauth-1", AccountSource::OAuth, "org-1", None),
+                mk_codex("cdx-oauth-2", AccountSource::OAuth, "org-1", None),
+            ],
+            ..Default::default()
+        };
+        assert!(dedup_codex_accounts(&mut store));
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts[0].source, AccountSource::OAuth);
+        assert_eq!(store.accounts[0].billing.monthly_cost, Some(200.0));
+        assert!(!dedup_codex_accounts(&mut store));
     }
 }

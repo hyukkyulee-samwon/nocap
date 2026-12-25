@@ -662,7 +662,8 @@ mod window_order_invariants {
 
     #[test]
     fn public_window_classification_predicates_enforce_primary_vs_secondary_boundaries() {
-        let cases: &[(&str, &str, Option<u64>, bool, bool, bool, bool)] = &[
+        type WindowCase = (&'static str, &'static str, Option<u64>, bool, bool, bool, bool);
+        let cases: &[WindowCase] = &[
             // (id, label, secs, scoped_secondary, primary_5h, provider_5h, aggregate_weekly)
             ("five_hour", "Session (5h)", Some(FIVE_HOURS_SECS), false, true, true, false),
             ("manual-session", "Session (5h)", Some(FIVE_HOURS_SECS), false, true, false, false),

@@ -279,6 +279,7 @@ fn model_pool<'a>(
     }
 }
 
+#[optimize(speed)]
 pub fn resolve_model_quota(
     acc: &PublicAccount,
     requested_model: Option<&str>,
@@ -336,7 +337,7 @@ pub fn is_account_depleted_for_failover_at(
 fn burn_pct(est: &TokenEstimate, mins: f64) -> Option<f64> {
     let daily = est.burn_pace.as_ref()?.avg_daily_tokens;
     (daily > 0 && est.weekly_capacity_tokens > 0)
-        .then(|| 100.0 * daily as f64 / est.weekly_capacity_tokens as f64 * (mins / 1440.0))
+        .then_some(100.0 * daily as f64 / est.weekly_capacity_tokens as f64 * (mins / 1440.0))
 }
 
 fn predict(
@@ -549,6 +550,7 @@ pub(crate) fn next_recommendations<'a>(
         .map(|c| c.rec)
 }
 
+#[optimize(speed)]
 pub fn plan_execution(dash: &DashboardResponse, query: &RoutingQuery) -> ExecutionPlan {
     let mut choices = candidates(dash, query, false).peekable();
     let matched_task = choices.peek().is_some();
@@ -610,6 +612,13 @@ pub fn simulate_dashboard_at_offset(
     let mut events = Vec::new();
     let mut resets = std::collections::HashSet::new();
     for acc in projected.accounts.iter_mut().filter(|a| a.enabled) {
+        if acc.last_error.as_deref().is_some_and(is_auth_error) {
+            // Keep the last known percentages, including across projected reset boundaries.
+            for w in acc.windows.iter_mut().filter(|w| w.is_elapsed_at(simulated_at)) {
+                w.resets_at = None;
+            }
+            continue;
+        }
         let Some(current) = baseline.accounts.iter().find(|a| a.id == acc.id) else {
             continue;
         };
@@ -868,7 +877,7 @@ mod tests {
             resolve_record_model_quota(&acc, Some("sonnet")).remaining_pct,
             Some(20.0)
         );
-        acc.windows.remove(0);
+        assert!(acc.windows.try_remove(0).is_some());
         assert!(!resolve_record_model_quota(&acc, None).is_known);
     }
 
@@ -1001,6 +1010,23 @@ mod tests {
         assert_eq!(day.offset_mins, 1440);
         assert_eq!(day.channels[0].weekly_7d_pct, Some(100.0));
         assert_eq!(store.accounts[0].windows[0].remaining_percent, Some(0.0));
+    }
+
+    #[test]
+    fn sequencer_does_not_refill_rejected_logins_at_past_or_projected_resets() {
+        let mut acc = account(Codex, 0.0);
+        acc.last_error = Some("OAuth refresh HTTP 401".into());
+        acc.windows = vec![
+            window("five_hour", "Session (5h)", 0.0, -1),
+            window("seven_day", "Weekly (7d)", 12.0, 60),
+        ];
+        let store = PersistedStore { accounts: vec![acc], ..Default::default() };
+        let sim = simulate_dashboard_at_offset(&store, &NewsSnapshot::default(), "en", now(), 60);
+        let channel = &sim.channels[0];
+        assert_eq!((channel.session_5h_pct, channel.weekly_7d_pct), (Some(0.0), Some(12.0)));
+        assert!(!channel.resets_within_offset && channel.next_reset_label.is_none());
+        assert!(sim.events_crossed.is_empty() && sim.top_recommendation.is_none());
+        assert!(store.accounts[0].windows.iter().all(|w| w.resets_at.is_some()));
     }
 
     #[test]

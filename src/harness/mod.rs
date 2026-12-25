@@ -100,9 +100,9 @@ fn login_shell_env() -> &'static HashMap<String, String> {
                     .kill_on_drop(true).spawn() else { return };
                 if let Ok(Ok(out)) = tokio::time::timeout_at(deadline, child.wait_with_output()).await
                     && out.status.success()
-                    && let Some(start) = out.stdout.iter().position(|b| *b == 0)
+                    && let Some((_, tail)) = out.stdout.split_once(|&b| b == 0)
                 {
-                    let env = out.stdout[start + 1..].split(|b| *b == 0)
+                    let env = tail.split(|&b| b == 0)
                         .filter_map(|p| std::str::from_utf8(p).ok()?.split_once('='))
                         .filter(|(k, _)| KEYS.contains(k))
                         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -200,6 +200,18 @@ mod host {
     #[allow(dead_code)]
     mod notifier {
         pub fn enqueue_notification(_: &str, _: &str, _: &str) {}
+    }
+    #[allow(dead_code)]
+    mod chat_api {
+        pub mod desktop_harness {
+            pub fn attachment_display_name(_: &str) -> Option<String> { None }
+        }
+    }
+
+    pub(super) fn attachment_display_name(id: &str) -> Option<String> {
+        #[allow(unused_imports)]
+        use crate::*;
+        chat_api::desktop_harness::attachment_display_name(id)
     }
 
     fn rollout_stem(dir: &std::path::Path, id: &str, depth: usize) -> Option<String> {
@@ -358,6 +370,7 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+#[optimize(speed)]
 fn compact_runs(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(4096));
     let mut chars = text.chars().peekable();
@@ -797,7 +810,7 @@ fn validate_attachments(attachments: &[AttachmentRef]) -> Result<Vec<Attachment>
         let size = meta.len();
         if size > MAX_ATTACHMENT_BYTES { return Err("attachment_too_large".into()); }
         let id = path.file_name().and_then(|n| n.to_str()).ok_or("attachment_not_allowed")?.to_owned();
-        let name = strip_uuid_prefix(&id);
+        let name = host::attachment_display_name(&id).unwrap_or_else(|| strip_uuid_prefix(&id));
         Ok(Attachment {
             id,
             path: path.into_os_string().into_string().map_err(|_| "attachment_not_allowed")?,
@@ -892,7 +905,9 @@ struct ClaudeProcessGroup(i32);
 impl Drop for ClaudeProcessGroup {
     fn drop(&mut self) {
         unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-        unsafe { kill(-self.0, 9) };
+        if self.0 > 1 {
+            unsafe { kill(-self.0, 9) };
+        }
     }
 }
 
@@ -1208,7 +1223,7 @@ struct ThreadRuntime {
     closing: bool,
     state: OrderedThreadState,
     history: VecDeque<Arc<HarnessEvent>>,
-    events: broadcast::Sender<HarnessEvent>,
+    events: OnceLock<broadcast::Sender<HarnessEvent>>,
     remote_events: OnceLock<broadcast::Sender<HarnessEvent>>,
     ws_events: OnceLock<broadcast::Sender<WireEvent>>,
     remote_ws_events: OnceLock<broadcast::Sender<WireEvent>>,
@@ -1224,7 +1239,7 @@ struct ThreadRuntime {
     /// The Codex turn that is over unless its `turn/completed` or a sign that it goes on arrives first.
     codex_settling: Option<codex::Settling>,
     /// The last Codex turn ended without its `turn/completed`, which is ignored should it still arrive.
-    codex_settled: Option<String>,
+    codex_settled: VecDeque<String>,
     agy_stream: antigravity::StreamTurn,
     last_activity: Instant,
     preamble: Option<String>,
@@ -1329,10 +1344,73 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
     snap
 }
 
-fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
-    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-    let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) else { return Vec::new() };
-    file.threads.into_iter().take(PERSIST_MAX_THREADS).collect()
+/// The threads saved at `path`. A corrupt file is copied to `<path>.corrupt.<unix_s>.bak`, then read thread by thread so
+/// that a damaged or truncated entry costs no earlier one. The flag reports that copy: the file can be rewritten cleanly.
+#[optimize(size)]
+fn read_persisted_threads(path: &Path) -> (Vec<ThreadSnapshot>, bool) {
+    struct SalvageThreads<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+    impl<'de> serde::de::DeserializeSeed<'de> for SalvageThreads<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> std::result::Result<(), D::Error> {
+            struct Seq<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+            impl<'de> serde::de::Visitor<'de> for Seq<'_> {
+                type Value = ();
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a threads array") }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+                    while let Some(raw) = seq.next_element::<Box<serde_json::value::RawValue>>()? {
+                        self.0.push(raw);
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_seq(Seq(self.0))
+        }
+    }
+    struct FileVisitor<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
+    impl<'de> serde::de::Visitor<'de> for FileVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("persisted threads object") }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "threads" {
+                    map.next_value_seed(SalvageThreads(self.0))?;
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let bytes = std::fs::read(path).unwrap_or_default();
+    if bytes.is_empty() { return Default::default(); }
+    if let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) {
+        return (file.threads.into_iter().take(PERSIST_MAX_THREADS).collect(), false);
+    }
+
+    let mut stamp = Utc::now().timestamp();
+    let backup = loop {
+        let free = path.with_added_extension(format!("corrupt.{stamp}.bak"));
+        if free.symlink_metadata().is_err() { break free; }
+        stamp += 1;
+    };
+    let backed_up = write_private_file(&backup, &bytes);
+
+    // Lossy + streaming RawValue seed: neither invalid UTF-8 nor a torn trailing entry discards intact prefix threads.
+    let lossy = String::from_utf8_lossy(&bytes);
+    let mut saved = Vec::new();
+    let mut de = serde_json::Deserializer::from_str(&lossy);
+    let _ = serde::Deserializer::deserialize_map(&mut de, FileVisitor(&mut saved));
+    let threads: Vec<ThreadSnapshot> = saved.iter()
+        .filter_map(|raw| serde_json::from_str(raw.get()).ok())
+        .take(PERSIST_MAX_THREADS)
+        .collect();
+    // Parse errors stay out of the log: they can quote the conversation.
+    match &backed_up {
+        Ok(()) => tracing::warn!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt; kept a copy at {}", backup.display()),
+        Err(e) => tracing::error!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt and could not be backed up: {e}"),
+    }
+    (threads, backed_up.is_ok())
 }
 
 /// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
@@ -1456,12 +1534,25 @@ struct ApprovalRegistry {
     pending: Mutex<HashMap<String, PendingApproval>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClaudeApiLaunchEnv {
     pub account_id: String,
     pub api_key_or_token: String,
     pub base_url: Option<String>,
     pub tracked_by_proxy: bool,
+}
+
+impl std::fmt::Debug for ClaudeApiLaunchEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeApiLaunchEnv")
+            .field("account_id", &self.account_id)
+            .field_with("api_key_or_token", |f| {
+                write!(f, "<redacted {}B>", self.api_key_or_token.len())
+            })
+            .field("base_url", &self.base_url)
+            .field("tracked_by_proxy", &self.tracked_by_proxy)
+            .finish()
+    }
 }
 
 pub type ClaudeApiKeyResolver = Arc<
@@ -1471,6 +1562,7 @@ pub type ClaudeApiKeyResolver = Arc<
 >;
 pub type ClaudeApiSpendHook = Arc<dyn Fn(String, String, u64, u64, f64) + Send + Sync>;
 pub type ClaudeApiRevokeHook = Arc<dyn Fn(String) + Send + Sync>;
+type ProtectedWorktreesProvider = Arc<dyn Fn() -> HashSet<PathBuf> + Send + Sync>;
 
 struct Inner {
     mobile_alerts: Arc<mobile_alerts::MobileAlertBus>,
@@ -1481,6 +1573,7 @@ struct Inner {
     claude: ClaudeManager,
     antigravity: AntigravityManager,
     threads: RwLock<HashMap<String, ThreadRuntime>>,
+    protected_worktrees: RwLock<Option<ProtectedWorktreesProvider>>,
     publication: Mutex<()>,
     approvals: ApprovalRegistry,
     global_commands: Mutex<Commands>,
@@ -1548,6 +1641,7 @@ impl HarnessManager {
             claude: ClaudeManager::new(claude_bin.into()),
             antigravity: AntigravityManager::new(agy_bin.into()),
             threads: RwLock::default(),
+            protected_worktrees: RwLock::default(),
             publication: Mutex::default(),
             approvals: ApprovalRegistry::default(),
             global_commands: Mutex::default(),
@@ -1581,8 +1675,7 @@ impl HarnessManager {
     }
 
     fn restore_persisted_threads(&self, path: &Path) {
-        let loaded = read_persisted_threads(path);
-        if loaded.is_empty() { return; }
+        let (loaded, repair) = read_persisted_threads(path);
         let mut threads = self.threads_mut();
         for raw in loaded {
             let id = raw.thread.thread_id.clone();
@@ -1610,7 +1703,7 @@ impl HarnessManager {
                 closing: false,
                 state: OrderedThreadState::from_snapshot(snap),
                 history: VecDeque::new(),
-                events: broadcast::channel(HISTORY).0,
+                events: OnceLock::new(),
                 remote_events: OnceLock::new(),
                 ws_events: OnceLock::new(),
                 remote_ws_events: OnceLock::new(),
@@ -1623,7 +1716,7 @@ impl HarnessManager {
                 codex_applied,
                 pending_codex_attachments: None,
                 codex_settling: None,
-                codex_settled: None,
+                codex_settled: VecDeque::new(),
                 agy_stream: Default::default(),
                 last_activity: Instant::now(),
                 preamble,
@@ -1632,6 +1725,9 @@ impl HarnessManager {
                 alerted_turns: HashSet::new(),
             });
         }
+        drop(threads);
+        // Otherwise every restart before the next save would back up the same damage again.
+        if repair { self.schedule_persist(); }
     }
 
     /// Ids to persist, newest first, plus copies of only those snapshots `encoded` does not already hold.
@@ -1716,17 +1812,36 @@ impl HarnessManager {
         }).count()
     }
 
+    /// Called on a blocking worker, without holding the harness locks.
+    #[allow(dead_code)]
+    pub fn set_protected_worktrees_provider(&self, provider: ProtectedWorktreesProvider) {
+        *self.inner.protected_worktrees.write().unwrap_or_else(|e| e.into_inner()) = Some(provider);
+    }
+
+    fn protected_worktrees(&self) -> HashSet<PathBuf> {
+        let provider = self.inner.protected_worktrees.read().unwrap_or_else(|e| e.into_inner()).clone();
+        provider.map_or_else(HashSet::new, |paths| paths())
+    }
+
     fn active_worktree_map(&self) -> HashMap<PathBuf, String> {
-        self.threads().values()
+        let mut active: HashMap<_, _> = self.threads().values()
             .filter(|r| !r.closing)
             .filter_map(|r| r.state.snapshot.thread.cwd.as_deref().map(|c| (PathBuf::from(c), r.state.snapshot.thread.thread_id.clone())))
-            .collect()
+            .collect();
+        // An empty id reserves the path without inventing a chat thread for a bot.
+        for path in self.protected_worktrees() { active.entry(path).or_default(); }
+        active
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_unprotected_worktree(&self, path: &str) -> Result<()> {
+        worktree::remove_unprotected_worktree(path, &self.protected_worktrees())
     }
 
     #[allow(dead_code)]
     pub async fn list_managed_worktrees(&self, repo_root: &Path) -> Result<Vec<worktree::ManagedWorktreeInfo>> {
-        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
-        tokio::task::spawn_blocking(move || worktree::list_managed_worktrees(&root, &active))
+        let (root, manager) = (repo_root.to_path_buf(), self.clone());
+        tokio::task::spawn_blocking(move || worktree::list_managed_worktrees(&root, &manager.active_worktree_map()))
             .await
             .map_err(|_| "worktree_task_failed")?
     }
@@ -1741,8 +1856,8 @@ impl HarnessManager {
 
     #[allow(dead_code)]
     pub async fn prune_orphan_worktrees(&self, repo_root: &Path) -> Result<Vec<String>> {
-        let (root, active) = (repo_root.to_path_buf(), self.active_worktree_map());
-        tokio::task::spawn_blocking(move || worktree::prune_orphan_worktrees(&root, &active))
+        let (root, manager) = (repo_root.to_path_buf(), self.clone());
+        tokio::task::spawn_blocking(move || worktree::prune_orphan_worktrees(&root, &manager.active_worktree_map()))
             .await
             .map_err(|_| "worktree_task_failed")?
     }
@@ -2054,7 +2169,7 @@ impl HarnessManager {
             if self.is_remote() {
                 r.remote_events.get_or_init(|| broadcast::channel(HISTORY).0).subscribe()
             } else {
-                r.events.subscribe()
+                r.events.get_or_init(|| broadcast::channel(HISTORY).0).subscribe()
             }
         })
     }
@@ -2075,6 +2190,7 @@ impl HarnessManager {
     }
 
     /// `collect: false` only checks that the cursor is still replayable and returns no events.
+    #[optimize(speed)]
     fn replay(&self, id: &str, epoch: Option<&str>, after_seq: u64, collect: bool) -> ReplayResult {
         let shared: Vec<Arc<HarnessEvent>> = {
             let threads = self.threads();
@@ -2103,6 +2219,7 @@ impl HarnessManager {
         self.publish(id, turn, |_| Some(payload))
     }
 
+    #[optimize(speed)]
     fn publish(&self, id: &str, turn: Option<&str>, make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>) {
         let _order = lock(&self.inner.publication);
         let (mut finished, mut retired) = (None, false);
@@ -2179,10 +2296,12 @@ impl HarnessManager {
             }
             r.state.apply_event(HarnessEvent::clone(&event));
             r.last_activity = Instant::now();
-            let should_persist = r.ready && !r.closing;
+            // Deltas reach disk with the next non-delta event or the shutdown flush, not with a rewrite of their own.
+            let is_delta = matches!(&event.payload, Payload::TextDelta { .. } | Payload::ReasoningDelta { .. } | Payload::CommandOutputDelta { .. });
+            let should_persist = r.ready && !r.closing && !is_delta;
             if r.history.len() == HISTORY { r.history.pop_front(); }
             r.history.push_back(event.clone());
-            let local_tx = (r.events.receiver_count() > 0).then(|| r.events.clone());
+            let local_tx = r.events.get().filter(|t| t.receiver_count() > 0).cloned();
             let remote_tx = r.remote_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let ws_tx = r.ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let remote_ws_tx = r.remote_ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
@@ -2257,7 +2376,7 @@ impl HarnessManager {
                 latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
             }),
             history: VecDeque::new(),
-            events: broadcast::channel(HISTORY).0,
+            events: OnceLock::new(),
             remote_events: OnceLock::new(),
             ws_events: OnceLock::new(),
             remote_ws_events: OnceLock::new(),
@@ -2270,7 +2389,7 @@ impl HarnessManager {
             codex_applied,
             pending_codex_attachments: None,
             codex_settling: None,
-            codex_settled: None,
+            codex_settled: VecDeque::new(),
             agy_stream: Default::default(),
             last_activity: Instant::now(),
             preamble: None,
@@ -2469,6 +2588,7 @@ impl HarnessManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_summary(
         thread_id: String, native_resume_id: Option<String>, provider: Provider, title: String,
         cwd: Option<String>, settings: ProviderSettings, model: Option<String>, remote_shared: bool,
@@ -2577,23 +2697,23 @@ impl HarnessManager {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r) && r.state.snapshot.epoch == epoch).ok_or("thread_not_found")?;
             r.closing = true;
-            if let Some(pipe) = lock(&self.inner.children).get(&r.generation) {
+            let pipe = lock(&self.inner.children).get(&r.generation).cloned();
+            if let Some(pipe) = &pipe {
                 lock(&pipe.codex_aliases).remove(id);
             }
             if let Some(cancel) = r.native_cancel.take() { cancel.send_replace(true); }
             r.native_history = Default::default();
-            if r.state.snapshot.thread.provider == Provider::Codex {
-                None
-            } else {
-                lock(&self.inner.children).get(&r.generation).cloned()
-            }
+            pipe
         };
         lock(&self.inner.approvals.pending).retain(|_, a| {
             if a.thread == id { a.cancelled.store(true, Ordering::Release); }
             a.thread != id
         });
         self.revoke_claude_api_session(id);
-        if let Some(pipe) = pipe {
+        if current.provider == Provider::Codex {
+            self.threads_mut().remove(id);
+            if let Some(pipe) = pipe { codex::stop_if_retired(self, &pipe); }
+        } else if let Some(pipe) = pipe {
             let (m, tid) = (self.clone(), id.to_owned());
             let _ = tokio::spawn(async move { pipe.close().await; m.threads_mut().remove(&tid); }).await;
         } else {
@@ -3068,6 +3188,9 @@ impl HarnessManager {
     }
 
     async fn codex_pipe(&self, id: &str, cwd: Option<&str>, settings: &CodexSettings) -> Result<Arc<Pipe>> {
+        if self.summary(id)?.active_turn_id.is_some() && let Ok(pipe) = self.pipe(id) {
+            return Ok(pipe);
+        }
         let pipe = self.inner.codex.connection(self).await?;
         if !self.belongs(id, &pipe) {
             let previous = self.generation(id)?;
@@ -3121,6 +3244,7 @@ impl HarnessManager {
         self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
         let pipe = self.codex_pipe(id, cwd, settings).await?;
+        if command == "side" && pipe.retired.load(Ordering::Acquire) { return Err("turn_in_progress".into()); }
         match command {
             "compact" => {
                 codex::call(&pipe, "thread/compact/start", json!({"threadId":id})).await?;
@@ -3472,11 +3596,15 @@ impl HarnessManager {
             r.preamble = untold;
             r.native_history = Default::default();
             (r.sent_preamble, r.last_started, r.codex_applied, r.pending_codex_attachments) = (None, None, None, None);
-            (r.codex_settling, r.codex_settled, r.agy_stream) = (None, None, Default::default());
+            (r.codex_settling, r.agy_stream) = (None, Default::default());
             Some(Payload::ThreadUpdated { thread })
         });
         let left = left.ok_or("turn_active")?;
-        if let Some(pipe) = lock(&self.inner.children).get(&left) { lock(&pipe.codex_aliases).remove(id); }
+        let pipe = lock(&self.inner.children).get(&left).cloned();
+        if let Some(pipe) = pipe {
+            lock(&pipe.codex_aliases).remove(id);
+            if old.provider == Provider::Codex { codex::stop_if_retired(self, &pipe); }
+        }
         if let Some(item) = marker.flatten() { self.publish_event(id, None, Payload::ItemUpserted { item }); }
         Ok(())
     }
@@ -3835,7 +3963,7 @@ mod tests {
             kind: AttachmentKind::Image,
         }];
         let block = json!({"type":"image","data":"AAH/","mimeType":"image/png"});
-        assert_eq!(acp_image_blocks("", &images).unwrap(), [block.clone()]);
+        assert_eq!(acp_image_blocks("", &images).unwrap(), std::slice::from_ref(&block));
         assert_eq!(acp_image_blocks("caption", &images).unwrap(), [block, json!({"type":"text","text":"caption"})]);
         assert_eq!(acp_image_blocks("", &[]).unwrap(), [json!({"type":"text","text":""})]);
         // Fallback text note when agent doesn't advertise image capability
@@ -4085,6 +4213,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn persistence_skips_streaming_deltas_and_the_event_channel_is_lazy() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-delta-{}", uid()));
+        let path = dir.join("harness-threads.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+        let tid = "t-delta".to_owned();
+        let s = HarnessManager::new_summary(
+            tid.clone(), None, Provider::Claude, "Delta".into(), None,
+            ProviderSettings::default_for(Provider::Claude), None, true,
+        );
+        m.insert(s, uid()).unwrap();
+        m.threads_mut().get_mut(&tid).unwrap().ready = true;
+        // The current-thread runtime never polls the debounce task between these synchronous publishes.
+        let scheduled = || m.inner.persistence.get().unwrap().scheduled.load(Ordering::Acquire);
+
+        for payload in [
+            Payload::TextDelta { item_id: "msg".into(), delta: "streamed".into() },
+            Payload::ReasoningDelta { item_id: "why".into(), delta: "because".into() },
+            Payload::CommandOutputDelta { item_id: "cmd".into(), delta: "ok".into() },
+        ] {
+            m.publish_event(&tid, Some("t1"), payload);
+            assert!(!scheduled(), "a streaming delta must not schedule a write");
+        }
+        assert!(m.threads()[&tid].events.get().is_none(), "no subscriber, no channel");
+        let mut rx = m.subscribe_thread(&tid).unwrap();
+        m.publish_event(&tid, Some("t1"), Payload::TextDelta { item_id: "msg".into(), delta: "!".into() });
+        assert!(matches!(rx.try_recv().unwrap().payload, Payload::TextDelta { delta, .. } if delta == "!"));
+
+        // The flush used by shutdown still writes text that only ever arrived as deltas.
+        assert!(!path.exists());
+        m.flush_persistence().await.unwrap();
+        let restored = HarnessManager::with_persistence_path(&path).get_snapshot(&tid).unwrap();
+        assert_eq!(restored.items.iter().find(|i| i.id == "msg").unwrap().text, "streamed!");
+
+        m.publish_event(&tid, Some("t1"), Payload::TurnCompleted { turn_id: "t1".into(), status: "completed".into(), error: None });
+        assert!(scheduled(), "a completed turn persists");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn persistence_caps_items_and_threads() {
         let dir = std::env::temp_dir().join(format!("nocap-harness-cap-{}", uid()));
@@ -4114,6 +4282,87 @@ mod tests {
         let newest = restored.get_snapshot(&format!("t-{:03}", PERSIST_MAX_THREADS + 4)).unwrap();
         assert_eq!(newest.items.len(), PERSIST_MAX_ITEMS);
         assert_eq!(newest.items.first().unwrap().id, "item-25");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistence_recovers_intact_threads_and_backs_up_the_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-corrupt-{}", uid()));
+        let path = dir.join("harness-threads.json");
+        let read = |p: &Path| std::fs::read(p).unwrap();
+        // Every backup with its timestamp, oldest first.
+        let backups = || {
+            let mut found: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir).unwrap()
+                .filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    let ts = path.file_name()?.to_str()?.strip_prefix("harness-threads.json.corrupt.")?.strip_suffix(".bak")?;
+                    Some((ts.parse().unwrap(), path))
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let restore = || {
+            let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+            let mut ids: Vec<String> = m.list_threads().into_iter().map(|t| t.thread_id).collect();
+            ids.sort();
+            (m, ids)
+        };
+
+        let (m, _) = restore();
+        for id in ["first", "second", "third"] {
+            let s = HarnessManager::new_summary(
+                id.into(), None, Provider::Codex, format!("Thread {id}"), None,
+                ProviderSettings::default_for(Provider::Codex), None, true,
+            );
+            m.insert(s, uid()).unwrap();
+            m.threads_mut().get_mut(id).unwrap().ready = true;
+        }
+        m.flush_persistence().await.unwrap();
+        drop(m);
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "second", "third"]);
+        assert!(backups().is_empty(), "an intact file needs no backup");
+        drop(m);
+
+        // One thread no longer parses, another holds a byte that is not UTF-8, and everyone may read the file.
+        let mut damaged = String::from_utf8(read(&path)).unwrap().replacen(r#""title":"Thread second""#, r#""title":7"#, 1).into_bytes();
+        let at = damaged.windows(12).position(|w| w == b"Thread third").unwrap();
+        damaged[at] = 0xff;
+        std::fs::write(&path, &damaged).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let started = Utc::now().timestamp();
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "third"]);
+        assert_eq!(m.get_snapshot("third").unwrap().thread.title, "\u{fffd}hread third");
+        let kept = backups();
+        assert_eq!(kept.len(), 1);
+        assert!((started..=Utc::now().timestamp()).contains(&kept[0].0), "stamped in unix seconds");
+        assert_eq!(read(&kept[0].1), damaged);
+        assert_eq!(std::fs::metadata(&kept[0].1).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // The survivors replace the damaged file unprompted, so later restarts don't back it up again.
+        timeout(Duration::from_secs(10), async {
+            while read(&path) == damaged { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.expect("the damaged file is replaced");
+        drop(m);
+        let (m, ids) = restore();
+        assert_eq!(ids, ["first", "third"]);
+        assert_eq!(backups(), kept);
+        drop(m);
+
+        // A file cut short partway through the second entry still recovers the intact first entry and backs up torn bytes.
+        let repaired = read(&path);
+        let cut = repaired.windows(8).rposition(|w| w == b"\"items\":").unwrap();
+        let torn = repaired[..cut].to_vec();
+        std::fs::write(&path, &torn).unwrap();
+        let (_m, ids) = restore();
+        assert_eq!(ids.len(), 1);
+        let both = backups();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], kept[0]);
+        assert_eq!((read(&both[0].1), read(&both[1].1)), (damaged.clone(), torn));
+        assert_eq!(std::fs::metadata(&both[1].1).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

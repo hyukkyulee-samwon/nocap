@@ -167,7 +167,7 @@ Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AG
 ```
 
 ### Option 4 — Build from Source
-Requires **Rust** (`rustup`), **Bun** (or Node.js), and **Xcode Command Line Tools** (`swiftc`, only for `.app` packaging):
+Requires **Rust 1.101+** (`rustup`), **Bun** (or Node.js), and **Xcode Command Line Tools** (`swiftc`, only for `.app` packaging):
 
 ```bash
 git clone https://github.com/hyukkyulee-samwon/nocap.git

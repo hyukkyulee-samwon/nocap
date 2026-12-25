@@ -4,16 +4,32 @@ use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{cmp::Ordering, collections::HashMap, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex as StdMutex, OnceLock}, time::Duration};
-use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command, sync::RwLock};
+use std::{cmp::Ordering, collections::HashMap, mem::DropGuard, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock}, time::Duration};
+use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command};
 
+const GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const DEPS_INSTALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const BUILD_APP_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const UPDATE_INTERRUPTED: &str = "The update was interrupted before it finished. Try again.";
 
 pub const GITHUB_REPO: &str = "hyukkyulee-samwon/nocap";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CURRENT_COMMIT: &str = env!("NOCAP_GIT_SHA");
 const BUILD_REPO_DIR: &str = env!("NOCAP_BUILD_REPO_DIR");
+
+/// Where GitHub's API and website are. Only tests change it, to a loopback server: an attempt that reached
+/// the real one could install a release over the app on the machine running the tests.
+struct GithubOrigin { api: String, web: String }
+
+impl Default for GithubOrigin {
+    fn default() -> Self { Self { api: "https://api.github.com".into(), web: "https://github.com".into() } }
+}
+
+impl GithubOrigin {
+    fn api_url(&self, path: &str) -> String { format!("{}/repos/{GITHUB_REPO}/{path}", self.api) }
+    fn releases_url(&self) -> String { format!("{}/{GITHUB_REPO}/releases", self.web) }
+    fn is_release_download(&self, url: &str) -> bool { url.starts_with(&format!("{}/download/", self.releases_url())) }
+}
 
 fn http() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
@@ -45,10 +61,10 @@ async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u6
     }
     let resp = req.send().await.map_err(|e| (false, format!("Update check failed: {e}")))?;
     let status = resp.status();
-    if status == StatusCode::NOT_MODIFIED {
-        if let Some(c) = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-            return Ok(Arc::clone(&c.body));
-        }
+    if status == StatusCode::NOT_MODIFIED
+        && let Some(c) = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url)
+    {
+        return Ok(Arc::clone(&c.body));
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return Err((true, format!("GitHub API HTTP {status}")));
@@ -87,6 +103,10 @@ pub struct UpdateStatus {
     pub release_notes: Option<String>,
     pub release_url: Option<String>,
     pub download_url: Option<String>,
+    /// The published SHA-256 of `download_url`. Kept beside it, so any copy of this status pairs a release's
+    /// zip with its own checksum, whatever a later check finds.
+    #[serde(skip)]
+    checksums_url: Option<String>,
     pub install_mode: String,
     pub can_self_update: bool,
     pub repo_dir: Option<String>,
@@ -104,11 +124,14 @@ pub struct UpdatePrefsReq {
 }
 
 type BusyCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+/// A running update. Unless dismissed, dropping it reports the update as interrupted and clears `updating`.
+type UpdateAttempt = DropGuard<Arc<UpdateManager>, fn(Arc<UpdateManager>)>;
 
 pub struct UpdateManager {
-    inner: RwLock<UpdateStatus>,
+    /// A std lock, because `UpdateAttempt` has to clear `updating` from `drop`, which cannot await.
+    inner: StdMutex<UpdateStatus>,
     busy_check: StdMutex<Option<BusyCheck>>,
-    checksums_url: RwLock<Option<String>>,
+    github: GithubOrigin,
 }
 
 fn prefs_path() -> Option<PathBuf> { dirs::data_local_dir().or_else(dirs::home_dir).map(|d| d.join("nocap/updater.json")) }
@@ -146,6 +169,7 @@ fn detect_app_bundle() -> Option<PathBuf> {
 enum PreId { Num(u64), Str(String) }
 
 impl Ord for PreId {
+    #[optimize(size)]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Num(a), Self::Num(b)) => a.cmp(b),
@@ -161,6 +185,7 @@ impl PartialOrd for PreId { fn partial_cmp(&self, other: &Self) -> Option<Orderi
 struct SemVer { major: u64, minor: u64, patch: u64, pre: Vec<PreId> }
 
 impl Ord for SemVer {
+    #[optimize(size)]
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| {
             match (self.pre.is_empty(), other.pre.is_empty()) {
@@ -174,8 +199,9 @@ impl Ord for SemVer {
 }
 impl PartialOrd for SemVer { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
 
+#[optimize(size)]
 fn parse_semver(raw: &str) -> Option<SemVer> {
-    let clean = raw.trim().trim_start_matches(['v', 'V']).split('+').next()?;
+    let clean = raw.trim().trim_prefix(['v', 'V']).split('+').next()?;
     let (core, pre_raw) = match clean.split_once('-') { Some((c, p)) => (c, Some(p)), None => (clean, None) };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -192,10 +218,12 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     Some(SemVer { major, minor, patch, pre })
 }
 
+#[optimize(size)]
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     matches!((parse_semver(latest), parse_semver(current)), (Some(l), Some(c)) if l > c)
 }
 
+#[optimize(size)]
 fn select_checksums_asset_url(assets: &[Value]) -> Option<String> {
     let per_asset_sha = format!("{}.sha256", default_macos_asset_name());
     assets.iter().find_map(|a| {
@@ -208,6 +236,7 @@ fn select_checksums_asset_url(assets: &[Value]) -> Option<String> {
     })
 }
 
+#[optimize(size)]
 fn verify_sha256sums(sums_text: &str, asset_name: &str, actual_hex: &str) -> Result<(), String> {
     let mut expected: Option<&str> = None;
     for line in sums_text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -231,8 +260,10 @@ fn verify_sha256sums(sums_text: &str, asset_name: &str, actual_hex: &str) -> Res
     Ok(())
 }
 
-async fn fetch_and_verify_checksums(http: &Client, sums_url: &str, asset_name: &str, actual_hex: &str) -> Result<(), String> {
-    if !sums_url.starts_with(&format!("https://github.com/{GITHUB_REPO}/releases/download/")) {
+async fn fetch_and_verify_checksums(http: &Client, sums_url: &str, zip_url: &str, actual_hex: &str) -> Result<(), String> {
+    // One release's files share a directory, so anything outside the zip's (already vetted) one is another release's.
+    let (zip_dir, asset_name) = zip_url.rsplit_once('/').ok_or("Release download URL has no file name")?;
+    if sums_url.rsplit_once('/').is_none_or(|(dir, _)| dir != zip_dir) {
         return Err("Refusing SHA256SUMS from untrusted URL".into());
     }
     let resp = http.get(sums_url).header(header::USER_AGENT, format!("nocap/{CURRENT_VERSION}"))
@@ -248,19 +279,35 @@ fn default_macos_asset_name() -> &'static str {
     if cfg!(target_arch = "aarch64") { "nocap-macos-arm64.zip" } else { "nocap-macos-x86_64.zip" }
 }
 
+#[optimize(size)]
 fn parse_release_tag_from_url(location: &str) -> Option<String> {
     let tag = location.split_once("/releases/tag/")?.1.split(['?', '#', '/']).next()?.trim();
     (!tag.is_empty()).then(|| tag.to_owned())
 }
 
-async fn fetch_latest_release_via_redirect(ua: &str) -> Option<(String, String, String)> {
-    let resp = no_redirect_http().head(format!("https://github.com/{GITHUB_REPO}/releases/latest")).header(header::USER_AGENT, ua).send().await.ok()?;
-    let tag = parse_release_tag_from_url(resp.headers().get(header::LOCATION)?.to_str().ok()?)?;
-    let ver = tag.trim_start_matches(['v', 'V']).to_owned();
+#[cfg(test)]
+#[optimize(size)]
+fn release_from_redirect(location: &str) -> Option<(String, String, String, String)> {
+    let github = GithubOrigin::default();
+    let releases = github.releases_url();
+    let tag = parse_release_tag_from_url(location)?;
+    let ver = tag.trim_prefix(['v', 'V']).to_owned();
     parse_semver(&ver)?;
-    Some((ver, format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"), format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{}", default_macos_asset_name())))
+    let base = format!("{releases}/download/{tag}");
+    Some((ver, format!("{releases}/tag/{tag}"), format!("{base}/{}", default_macos_asset_name()), format!("{base}/SHA256SUMS")))
 }
 
+async fn fetch_latest_release_via_redirect(github: &GithubOrigin, ua: &str) -> Option<(String, String, String, String)> {
+    let releases = github.releases_url();
+    let resp = no_redirect_http().head(format!("{releases}/latest")).header(header::USER_AGENT, ua).send().await.ok()?;
+    let tag = parse_release_tag_from_url(resp.headers().get(header::LOCATION)?.to_str().ok()?)?;
+    let ver = tag.trim_prefix(['v', 'V']).to_owned();
+    parse_semver(&ver)?;
+    let base = format!("{releases}/download/{tag}");
+    Some((ver, format!("{releases}/tag/{tag}"), format!("{base}/{}", default_macos_asset_name()), format!("{base}/SHA256SUMS")))
+}
+
+#[optimize(size)]
 fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
     for wanted in [default_macos_asset_name(), "nocap-macos-universal.zip", "nocap-macos.zip"] {
         if let Some(url) = assets.iter().find_map(|a| {
@@ -270,12 +317,27 @@ fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
             return Some(url);
         }
     }
+    let wrong_arch = if cfg!(target_arch = "aarch64") { "x86_64" } else { "arm64" };
     assets.iter().find_map(|a| {
         let name = a.get("name").and_then(Value::as_str)?.to_ascii_lowercase();
-        (name.contains("macos") && name.ends_with(".zip")).then(|| a.get("browser_download_url").and_then(Value::as_str).map(str::to_owned)).flatten()
+        (name.contains("macos") && !name.contains(wrong_arch) && name.ends_with(".zip")).then(|| a.get("browser_download_url").and_then(Value::as_str).map(str::to_owned)).flatten()
     })
 }
 
+async fn check_release_target(target: &Path) -> Result<(), String> {
+    // rsync writes into an existing bundle, or creates it in the parent directory.
+    let dir = if target.try_exists().map_err(|e| format!("Checking update target: {e}"))? {
+        target
+    } else {
+        target.parent().ok_or("Missing update target directory")?
+    };
+    if !dir.is_dir() || !Command::new("/bin/test").arg("-w").arg(dir).status().await.is_ok_and(|s| s.success()) {
+        return Err(format!("Update target is not writable: {}", dir.display()));
+    }
+    Ok(())
+}
+
+#[optimize(size)]
 fn enriched_path() -> String {
     let mut parts: Vec<String> = dirs::home_dir()
         .map(|h| [".cargo/bin", ".bun/bin", ".local/bin"].into_iter().map(|r| h.join(r).display().to_string()).collect())
@@ -346,6 +408,7 @@ async fn run_bounded_output(op: &str, mut cmd: Command, limit: Duration) -> Resu
     }
 }
 
+#[optimize(size)]
 fn summarize_stderr(bytes: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(bytes);
     stderr.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
@@ -379,20 +442,23 @@ impl UpdateManager {
     fn with_prefs(prefs: UpdaterPrefs) -> Self {
         let (repo, app) = (detect_repo_dir(), detect_app_bundle());
         let install_mode = if app.is_some() { "app_bundle" } else if repo.is_some() { "git_repo" } else { "binary" };
+        let github = GithubOrigin::default();
         Self {
-            inner: RwLock::new(UpdateStatus {
+            inner: StdMutex::new(UpdateStatus {
                 current_version: CURRENT_VERSION.to_owned(), current_commit: CURRENT_COMMIT.to_owned(),
                 latest_version: None, latest_commit: None, update_available: false, update_kind: None,
-                release_notes: None, release_url: Some(format!("https://github.com/{GITHUB_REPO}/releases")),
-                download_url: None, install_mode: install_mode.to_owned(),
+                release_notes: None, release_url: Some(github.releases_url()),
+                download_url: None, checksums_url: None, install_mode: install_mode.to_owned(),
                 can_self_update: cfg!(target_os = "macos") && (app.is_some() || repo.is_some()),
                 repo_dir: repo.map(|p| p.display().to_string()), prefs,
                 updating: false, progress: None, last_error: None, checked_at: None,
             }),
             busy_check: StdMutex::new(None),
-            checksums_url: RwLock::new(None),
+            github,
         }
     }
+
+    fn state(&self) -> MutexGuard<'_, UpdateStatus> { self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
 
     #[allow(dead_code)]
     pub fn set_busy_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
@@ -412,11 +478,12 @@ impl UpdateManager {
             && !self.is_busy()
     }
 
-    pub async fn status(&self) -> UpdateStatus { self.inner.read().await.clone() }
+    #[inline]
+    pub async fn status(&self) -> UpdateStatus { self.state().clone() }
 
     pub async fn set_prefs(&self, req: UpdatePrefsReq) -> UpdateStatus {
         let (prefs, snap) = {
-            let mut g = self.inner.write().await;
+            let mut g = self.state();
             if let Some(v) = req.auto_check { g.prefs.auto_check = v; }
             if let Some(v) = req.auto_install_releases { g.prefs.auto_install_releases = v; }
             (g.prefs.clone(), g.clone())
@@ -427,18 +494,18 @@ impl UpdateManager {
 
     pub async fn check_for_updates(&self, http: &Client, force: bool) -> UpdateStatus {
         {
-            let cur = self.inner.read().await;
+            let cur = self.state();
             if !force && cur.checked_at.is_some_and(|t| (Utc::now() - t).num_minutes() < 30) {
                 return cur.clone();
             }
         }
         let ua = format!("nocap/{CURRENT_VERSION}");
         let (mut latest_version, mut release_notes, mut download_url, mut checksums_url, mut last_error, mut rate_limited) = (None, None, None, None, None, false);
-        let mut release_url = Some(format!("https://github.com/{GITHUB_REPO}/releases"));
+        let mut release_url = Some(self.github.releases_url());
 
-        match fetch_github_json_cached(http, &format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"), &ua, 8).await {
+        match fetch_github_json_cached(http, &self.github.api_url("releases/latest"), &ua, 8).await {
             Ok(val) => {
-                latest_version = val.get("tag_name").and_then(Value::as_str).map(|s| s.trim().trim_start_matches(['v', 'V']).to_owned());
+                latest_version = val.get("tag_name").and_then(Value::as_str).map(|s| s.trim().trim_prefix(['v', 'V']).to_owned());
                 release_notes = val.get("body").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 if let Some(u) = val.get("html_url").and_then(Value::as_str) { release_url = Some(u.to_owned()); }
                 if let Some(a) = val.get("assets").and_then(Value::as_array) {
@@ -448,19 +515,22 @@ impl UpdateManager {
             }
             Err((rl, err_msg)) => {
                 rate_limited = rl;
-                if let Some((v, r, d)) = fetch_latest_release_via_redirect(&ua).await {
-                    (latest_version, release_url, download_url) = (Some(v), Some(r), Some(d));
+                if let Some((v, r, d, sums)) = fetch_latest_release_via_redirect(&self.github, &ua).await {
+                    (latest_version, release_url, download_url, checksums_url) = (Some(v), Some(r), Some(d), Some(sums));
                 } else {
                     last_error = Some(err_msg);
                 }
             }
         }
+        // The redirect gives no asset list to find the checksum in, but every release publishes `<zip>.sha256`.
+        // Falling back to it means a zip is never installed unverified: without that file, the update fails.
+        let checksums_url = checksums_url.or_else(|| download_url.as_ref().map(|zip| format!("{zip}.sha256")));
 
         let has_rel = latest_version.as_deref().is_some_and(|lv| is_newer_version(lv, CURRENT_VERSION));
-        let repo_dir = self.inner.read().await.repo_dir.clone();
+        let repo_dir = self.state().repo_dir.clone();
         let (mut latest_commit, mut has_commit) = (None, false);
         if !rate_limited && !has_rel && let Some(ref rd) = repo_dir && CURRENT_COMMIT != "unknown"
-            && let Ok(val) = fetch_github_json_cached(http, &format!("https://api.github.com/repos/{GITHUB_REPO}/commits/main"), &ua, 6).await
+            && let Ok(val) = fetch_github_json_cached(http, &self.github.api_url("commits/main"), &ua, 6).await
             && let Some(sha) = val.get("sha").and_then(Value::as_str)
         {
             let short: String = sha.chars().take(7).collect();
@@ -480,21 +550,21 @@ impl UpdateManager {
         let can_apply_rel = download_url.is_some() || repo_dir.is_some();
         let update_available = (has_rel && can_apply_rel) || has_commit;
         let update_kind = if has_rel && can_apply_rel { Some("release".into()) } else if has_commit { Some("commit".into()) } else { None };
-        *self.checksums_url.write().await = checksums_url;
-        let mut g = self.inner.write().await;
+        let mut g = self.state();
         (g.latest_version, g.latest_commit, g.update_available, g.update_kind) = (latest_version, latest_commit, update_available, update_kind);
-        (g.release_notes, g.release_url, g.download_url, g.last_error, g.checked_at) = (release_notes, release_url, download_url, last_error, Some(Utc::now()));
+        (g.release_notes, g.release_url, g.last_error, g.checked_at) = (release_notes, release_url, last_error, Some(Utc::now()));
+        (g.download_url, g.checksums_url) = (download_url, checksums_url);
         g.clone()
     }
 
     pub async fn run_background_check(self: &Arc<Self>, http: &Client, notify_enabled: bool) {
-        if !self.inner.read().await.prefs.auto_check { return; }
+        if !self.state().prefs.auto_check { return; }
         let st = self.check_for_updates(http, true).await;
         if !st.update_available { return; }
         let wants_auto = st.prefs.auto_install_releases && st.update_kind.as_deref() == Some("release") && st.download_url.is_some() && st.repo_dir.is_none();
         if wants_auto {
             if !self.should_auto_install(&st) {
-                tracing::info!("Deferring auto-update v{} while active Harness turns or /v1 proxy streams are running", st.latest_version.as_deref().unwrap_or("latest"));
+                tracing::info!("Deferring auto-update v{} while work or login is in progress", st.latest_version.as_deref().unwrap_or("latest"));
                 return;
             }
             tracing::info!("Auto-installing new nocap release v{}...", st.latest_version.as_deref().unwrap_or("latest"));
@@ -507,33 +577,42 @@ impl UpdateManager {
         }
     }
 
+    #[inline]
     pub async fn apply_update(self: &Arc<Self>, http: &Client) -> Result<UpdateStatus, String> {
         self.start_update(http, false).await
     }
 
-    async fn start_update(self: &Arc<Self>, http: &Client, automatic: bool) -> Result<UpdateStatus, String> {
-        {
-            let mut g = self.inner.write().await;
-            if g.updating { return Err("Update is already in progress".into()); }
-            (g.updating, g.last_error, g.progress) = (true, None, Some("Checking latest version...".into()));
-        }
-        let st = self.check_for_updates(http, true).await;
-        if !st.update_available {
-            let mut g = self.inner.write().await;
-            (g.updating, g.progress) = (false, None);
-            return Err("Already up to date".into());
-        }
-        self.set_progress("Preparing update...").await;
-        let (mgr, http_cloned) = (Arc::clone(self), http.clone());
-        tokio::spawn(async move {
-            let res = mgr.install_selected(&http_cloned, st, automatic).await;
-            mgr.finish_update(res).await;
-        });
-        Ok(self.status().await)
+    fn begin_update(self: &Arc<Self>) -> Result<UpdateAttempt, String> {
+        let mut g = self.state();
+        if g.updating { return Err("Update is already in progress".into()); }
+        (g.updating, g.last_error, g.progress) = (true, None, Some("Checking latest version...".into()));
+        drop(g);
+        Ok(DropGuard::new(Arc::clone(self), |mgr| mgr.finish_update(Err(UPDATE_INTERRUPTED.into()))))
     }
 
-    async fn finish_update(&self, res: Result<Option<String>, String>) {
-        let mut g = self.inner.write().await;
+    /// Returns once the check has found something to install; the install goes on in the background.
+    async fn start_update(self: &Arc<Self>, http: &Client, automatic: bool) -> Result<UpdateStatus, String> {
+        let (attempt, http) = (self.begin_update()?, http.clone());
+        // In its own task, so a client that disconnects during the check does not cancel the update it asked for.
+        let check = tokio::spawn(async move {
+            let st = attempt.check_for_updates(&http, true).await;
+            if !st.update_available {
+                DropGuard::dismiss(attempt).finish_update(st.last_error.map_or(Ok(None), Err));
+                return Err("Already up to date".into());
+            }
+            attempt.set_progress("Preparing update...").await;
+            let started = attempt.status().await;
+            tokio::spawn(async move {
+                let res = attempt.install_selected(&http, st, automatic).await;
+                DropGuard::dismiss(attempt).finish_update(res);
+            });
+            Ok(started)
+        });
+        check.await.unwrap_or_else(|_| Err(UPDATE_INTERRUPTED.into()))
+    }
+
+    fn finish_update(&self, res: Result<Option<String>, String>) {
+        let mut g = self.state();
         g.updating = false;
         match res {
             Ok(msg) => {
@@ -546,8 +625,9 @@ impl UpdateManager {
     }
 
     async fn install_selected(&self, http: &Client, st: UpdateStatus, automatic: bool) -> Result<Option<String>, String> {
-        if let (Some(url), Some("release")) = (st.download_url, st.update_kind.as_deref()) {
-            self.install_from_release_zip(http, &url, automatic).await
+        if let (Some(url), Some("release")) = (st.download_url.as_deref(), st.update_kind.as_deref()) {
+            let sums_url = st.checksums_url.as_deref().ok_or("Refusing update without SHA256SUMS checksum manifest")?;
+            self.install_from_release_zip(http, url, sums_url, automatic).await
         } else if let Some(repo) = st.repo_dir {
             self.install_from_git_repo(&repo).await.map(Some)
         } else {
@@ -555,21 +635,24 @@ impl UpdateManager {
         }
     }
 
-    async fn set_progress(&self, msg: &str) { self.inner.write().await.progress = Some(msg.to_owned()); }
+    #[inline]
+    async fn set_progress(&self, msg: &str) { self.state().progress = Some(msg.to_owned()); }
 
-    async fn install_from_release_zip(&self, http: &Client, url: &str, automatic: bool) -> Result<Option<String>, String> {
-        if !url.starts_with(&format!("https://github.com/{GITHUB_REPO}/releases/download/")) {
+    async fn install_from_release_zip(&self, http: &Client, url: &str, sums_url: &str, automatic: bool) -> Result<Option<String>, String> {
+        if !self.github.is_release_download(url) {
             return Err("Refusing update from untrusted URL".into());
         }
+        let target = detect_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/nocap.app"));
+        check_release_target(&target).await?;
         self.set_progress("Downloading latest nocap.app...").await;
         let tmp_dir = std::env::temp_dir().join(format!("nocap-update-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&tmp_dir).await.map_err(|e| e.to_string())?;
-        let res = self.download_extract_and_schedule(http, url, &tmp_dir, automatic).await;
+        let res = self.download_extract_and_schedule(http, url, sums_url, &tmp_dir, target, automatic).await;
         if !matches!(res, Ok(Some(_))) { let _ = tokio::fs::remove_dir_all(&tmp_dir).await; }
         res
     }
 
-    async fn download_extract_and_schedule(&self, http: &Client, url: &str, tmp_dir: &Path, automatic: bool) -> Result<Option<String>, String> {
+    async fn download_extract_and_schedule(&self, http: &Client, url: &str, sums_url: &str, tmp_dir: &Path, target: PathBuf, automatic: bool) -> Result<Option<String>, String> {
         const MAX_ZIP_BYTES: u64 = 150 * 1024 * 1024;
         let zip_path = tmp_dir.join("nocap.zip");
         let mut resp = http.get(url).header(header::USER_AGENT, format!("nocap/{CURRENT_VERSION}")).timeout(Duration::from_secs(120))
@@ -586,12 +669,8 @@ impl UpdateManager {
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);
 
-        let actual_hex = format!("{:x}", hasher.finalize());
-        if let Some(sums_url) = self.checksums_url.read().await.clone() {
-            self.set_progress("Verifying release SHA-256 checksum...").await;
-            let asset_name = url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or("");
-            fetch_and_verify_checksums(http, &sums_url, asset_name, &actual_hex).await?;
-        }
+        self.set_progress("Verifying release SHA-256 checksum...").await;
+        fetch_and_verify_checksums(http, sums_url, url, &format!("{:x}", hasher.finalize())).await?;
 
         self.set_progress("Extracting & verifying update...").await;
         let extract_dir = tmp_dir.join("extracted");
@@ -601,29 +680,32 @@ impl UpdateManager {
         verify_app_bundle(&new_app, true).await?;
         let _ = Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&new_app).status().await;
 
-        let target = detect_app_bundle().unwrap_or_else(|| PathBuf::from("/Applications/nocap.app"));
         let swap = schedule_swap_and_relaunch_async(Some(new_app), Some(tmp_dir.to_path_buf()), target);
         self.schedule_release(automatic, swap).await
     }
 
     async fn schedule_release(&self, automatic: bool, swap: impl Future<Output = Result<(), String>>) -> Result<Option<String>, String> {
         // Work may have started during download or verification.
-        let mut g = self.inner.write().await;
-        if automatic && !self.should_auto_install(&g) {
-            tracing::info!("Deferring auto-update v{} after download", g.latest_version.as_deref().unwrap_or("latest"));
+        let st = self.status().await;
+        if automatic && !self.should_auto_install(&st) {
+            tracing::info!("Deferring auto-update v{} after download", st.latest_version.as_deref().unwrap_or("latest"));
             return Ok(None);
         }
-        g.progress = Some("Restarting nocap to apply update...".into());
-        drop(g);
+        self.set_progress("Restarting nocap to apply update...").await;
         swap.await?;
         Ok(Some("Update ready! Restarting nocap...".into()))
     }
 
+    #[optimize(size)]
     async fn install_from_git_repo(&self, repo_dir: &str) -> Result<String, String> {
         let (repo, path_env) = (Path::new(repo_dir), enriched_path());
         ensure_clean_main(repo).await?;
         self.set_progress("Fetching latest changes from GitHub...").await;
-        run_git(repo, &["fetch", "origin", "main"]).await?;
+        // Git waits on a stalled connection for as long as it lasts, and `updating` stays set meanwhile.
+        let fetch = Command::from(update_git(repo)).args(["fetch", "origin", "main"]).kill_on_drop(true).output();
+        let fetched = tokio::time::timeout(GIT_FETCH_TIMEOUT, fetch).await
+            .map_err(|_| format!("git fetch timed out after {}s", GIT_FETCH_TIMEOUT.as_secs()))?;
+        checked_output("git fetch", fetched)?;
 
         let tree = UpdateWorktree::checkout(repo).await?;
         let commit = String::from_utf8(run_git(&tree.path, &["rev-parse", "HEAD"]).await?).map_err(|e| e.to_string())?;
@@ -726,6 +808,7 @@ fn update_git(repo: &Path) -> std::process::Command {
     git
 }
 
+#[optimize(size)]
 fn checked_output(op: &str, result: std::io::Result<std::process::Output>) -> Result<Vec<u8>, String> {
     let out = result.map_err(|e| format!("{op} failed: {e}"))?;
     if !out.status.success() {
@@ -736,6 +819,7 @@ fn checked_output(op: &str, result: std::io::Result<std::process::Output>) -> Re
     Ok(out.stdout)
 }
 
+#[inline]
 async fn run_git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     checked_output(&format!("git {}", args[0]), Command::from(update_git(repo)).args(args).output().await)
 }
@@ -793,6 +877,7 @@ async fn schedule_swap_and_relaunch_async(staged: Option<PathBuf>, cleanup: Opti
         .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
 }
 
+#[optimize(size)]
 fn render_relaunch_script(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path, log_path: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -870,6 +955,7 @@ rm -f "$0"
     )
 }
 
+#[optimize(size)]
 fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path) -> Result<(), String> {
     if target_app.extension().and_then(|e| e.to_str()) != Some("app") {
         return Err("Refusing swap on non-.app target path".into());
@@ -894,6 +980,7 @@ fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&P
     Ok(())
 }
 
+#[optimize(size)]
 pub async fn run_cli_update(check_only: bool) {
     let (client, mgr) = (http(), Arc::new(UpdateManager::new()));
     let st = mgr.check_for_updates(client, true).await;
@@ -912,16 +999,22 @@ pub async fn run_cli_update(check_only: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use axum::response::{IntoResponse, Response};
+    use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Notify};
 
     #[tokio::test]
     async fn clean_update_worktree_excludes_ignored_files_and_refuses_hidden_index_changes() {
         let repo = std::env::temp_dir().join(format!("nocap-git-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&repo).unwrap();
         run_git(&repo, &["init", "-b", "main"]).await.unwrap();
-        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
-        run_git(&repo, &["add", ".gitignore"]).await.unwrap();
-        run_git(&repo, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "commit", "-m", "fixture"]).await.unwrap();
+        // Import fixed test history independently of the user's Git identity and signing setup.
+        let mut import = Command::from(update_git(&repo)).args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        import.stdin.take().unwrap().write_all(
+            b"commit refs/heads/main\ncommitter Test <test@example.invalid> 1700000000 +0000\ndata 7\nfixture\nM 100644 inline .gitignore\ndata 14\nnode_modules/\n\ndone\n"
+        ).await.unwrap();
+        assert!(import.wait().await.unwrap().success());
+        run_git(&repo, &["checkout", "HEAD", "--", ".gitignore"]).await.unwrap();
         std::fs::create_dir(repo.join("node_modules")).unwrap();
         std::fs::write(repo.join("node_modules/local-only"), "fixture").unwrap();
         for (set, clear) in [("--assume-unchanged", "--no-assume-unchanged"), ("--skip-worktree", "--no-skip-worktree")] {
@@ -969,6 +1062,42 @@ mod tests {
     }
 
     #[test]
+    fn release_fallback_skips_the_opposite_arch_and_pins_checksums_to_the_redirect_tag() {
+        let wrong = if cfg!(target_arch = "aarch64") { "X86_64" } else { "ARM64" };
+        let assets = [
+            serde_json::json!({"name": format!("nocap-9-macOS-{wrong}.zip"), "browser_download_url": "wrong"}),
+            serde_json::json!({"name": "nocap-9-macos-universal.zip", "browser_download_url": "universal"}),
+        ];
+        assert_eq!(select_macos_asset_url(&assets[..1]), None);
+        assert_eq!(select_macos_asset_url(&assets).as_deref(), Some("universal"));
+        let (version, _, zip, sums) = release_from_redirect("/releases/tag/v9.0.0?source=latest").unwrap();
+        let base = format!("https://github.com/{GITHUB_REPO}/releases/download/v9.0.0");
+        assert_eq!(version, "9.0.0");
+        assert_eq!(zip, format!("{base}/{}", default_macos_asset_name()));
+        assert_eq!(sums, format!("{base}/SHA256SUMS"));
+    }
+
+    #[tokio::test]
+    async fn missing_checksums_cannot_be_supplied_by_a_later_update_check() {
+        let mgr = release_manager();
+        let selected = mgr.status().await;
+        mgr.state().checksums_url = Some("https://example.invalid/other/SHA256SUMS".into());
+        let err = mgr.install_selected(&Client::new(), selected, false).await.unwrap_err();
+        assert!(err.contains("SHA256SUMS"));
+        assert!(mgr.status().await.progress.is_none());
+    }
+
+    #[tokio::test]
+    async fn release_preflight_checks_the_bundle_or_its_parent_before_download() {
+        let target = std::env::temp_dir().join(format!("nocap-test-{}.app", uuid::Uuid::new_v4()));
+        assert!(check_release_target(&target.join("missing.app")).await.is_err());
+        check_release_target(&target).await.unwrap();
+        std::fs::create_dir(&target).unwrap();
+        check_release_target(&target).await.unwrap();
+        std::fs::remove_dir(target).unwrap();
+    }
+
+    #[test]
     fn semver_prerelease_ordering_and_sha256sums_verification_work() {
         let ordered = ["1.7.0-alpha", "1.7.0-alpha.1", "1.7.0-alpha.2", "1.7.0-alpha.10", "1.7.0-beta.1", "1.7.0-rc.1", "1.7.0", "1.7.1"];
         for pair in ordered.windows(2) {
@@ -992,9 +1121,9 @@ mod tests {
         assert!(verify_sha256sums("nothex  nocap-macos-arm64.zip\n", "nocap-macos-arm64.zip", &good).unwrap_err().contains("Invalid"));
     }
 
-    async fn release_manager() -> UpdateManager {
+    fn release_manager() -> UpdateManager {
         let mgr = UpdateManager::with_prefs(UpdaterPrefs::default());
-        let mut st = mgr.inner.write().await;
+        let mut st = mgr.state();
         st.update_available = true;
         st.update_kind = Some("release".into());
         st.download_url = Some(format!("https://github.com/{GITHUB_REPO}/releases/download/v9.0.0/nocap-macos-arm64.zip"));
@@ -1006,7 +1135,7 @@ mod tests {
     #[tokio::test]
     async fn busy_check_defers_auto_install_until_idle() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mgr = release_manager().await;
+        let mgr = release_manager();
         let st = mgr.status().await;
 
         // Default (no busy hook): allowed.
@@ -1026,22 +1155,178 @@ mod tests {
     #[tokio::test]
     async fn busy_check_after_download_defers_only_automatic_swap() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mgr = release_manager().await;
+        let mgr = release_manager();
         let busy = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&busy);
         mgr.set_busy_check(Arc::new(move || flag.load(Ordering::Relaxed)));
         assert!(mgr.should_auto_install(&mgr.status().await));
-        mgr.inner.write().await.updating = true;
+        mgr.state().updating = true;
         mgr.set_progress("Extracting & verifying update...").await;
         busy.store(true, Ordering::Relaxed);
 
         let res = mgr.schedule_release(true, async { panic!("automatic swap while busy") }).await;
-        mgr.finish_update(res).await;
+        mgr.finish_update(res);
         let st = mgr.status().await;
         assert!(!st.updating && st.progress.is_none() && st.last_error.is_none() && st.update_available);
         assert!(mgr.schedule_release(false, async { Ok(()) }).await.unwrap().is_some());
         busy.store(false, Ordering::Relaxed);
         assert!(mgr.should_auto_install(&st));
+    }
+
+    /// A manager whose GitHub is a loopback server. `answer` gets the server's base URL and the requested path.
+    /// Installs in these tests must fail before the app swap, so no fake release may contain a real archive.
+    async fn manager_on_fake_github<F, Fut>(answer: F) -> Arc<UpdateManager>
+    where
+        F: Fn(String, String) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = format!("http://{}", listener.local_addr().unwrap());
+        let base = web.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| answer(base.clone(), uri.path().to_owned()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut mgr = release_manager();
+        mgr.github = GithubOrigin { api: format!("{web}/api"), web };
+        Arc::new(mgr)
+    }
+
+    #[tokio::test]
+    async fn dropped_apply_update_never_leaves_updating_set() {
+        let (asked, reply) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let shared = (Arc::clone(&asked), Arc::clone(&reply));
+        let mgr = manager_on_fake_github(move |_, _| {
+            let (asked, reply) = shared.clone();
+            async move {
+                asked.notify_one();
+                reply.notified().await;
+                axum::Json(serde_json::json!({ "tag_name": "v0.0.1" })).into_response()
+            }
+        }).await;
+        let client = Client::new();
+
+        let mut call = Box::pin(mgr.apply_update(&client));
+        tokio::select! {
+            () = asked.notified() => {}
+            res = &mut call => panic!("answered before GitHub did: {res:?}"),
+        }
+        assert_eq!(mgr.apply_update(&client).await.unwrap_err(), "Update is already in progress");
+        drop(call); // axum does this when the HTTP client disconnects.
+
+        reply.notify_one();
+        let st = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let st = mgr.status().await;
+                if !st.updating { return st; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("`updating` stayed set after the caller went away");
+        // The check ran to its end instead of dying with the caller.
+        assert!(st.checked_at.is_some() && st.progress.is_none() && st.last_error.is_none());
+
+        reply.notify_one();
+        assert_eq!(mgr.apply_update(&client).await.unwrap_err(), "Already up to date");
+        assert!(!mgr.status().await.updating);
+    }
+
+    #[tokio::test]
+    async fn dropped_cancelled_or_panicking_attempt_clears_updating() {
+        let mgr = Arc::new(release_manager());
+        let assert_released = |how: &str| {
+            let st = mgr.state().clone();
+            assert!(!st.updating && st.progress.is_none(), "{how}");
+            assert_eq!(st.last_error.as_deref(), Some(UPDATE_INTERRUPTED), "{how}");
+        };
+
+        let attempt = mgr.begin_update().unwrap();
+        assert!(mgr.status().await.updating);
+        assert!(mgr.begin_update().is_err());
+        drop(attempt);
+        assert_released("dropped");
+
+        let attempt = mgr.begin_update().unwrap();
+        let task = tokio::spawn(async move { std::future::pending::<()>().await; drop(attempt) });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_released("cancelled");
+
+        let attempt = mgr.begin_update().unwrap();
+        let task = tokio::spawn(async move { let _attempt = attempt; panic!("installer bug") });
+        assert!(task.await.unwrap_err().is_panic());
+        assert_released("panicked");
+    }
+
+    #[tokio::test]
+    async fn rate_limited_release_is_installed_only_with_a_matching_checksum() {
+        for (published, refusal) in [(Some("0".repeat(64)), "SHA-256 mismatch"), (None, "SHA256SUMS HTTP 404")] {
+            let mgr = manager_on_fake_github(move |_, path| {
+                let published = published.clone();
+                async move {
+                    let asset = default_macos_asset_name();
+                    if path.starts_with("/api/") { return StatusCode::FORBIDDEN.into_response(); }
+                    if path.ends_with("/releases/latest") {
+                        let location = format!("https://github.com/{GITHUB_REPO}/releases/tag/v9.0.0");
+                        return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+                    }
+                    if path.ends_with(".zip") { return "not the published zip".into_response(); }
+                    assert_eq!(path, format!("/{GITHUB_REPO}/releases/download/v9.0.0/SHA256SUMS"));
+                    published.map_or(StatusCode::NOT_FOUND.into_response(), |digest| format!("{digest}  {asset}\n").into_response())
+                }
+            }).await;
+            let client = Client::new();
+
+            let st = mgr.check_for_updates(&client, true).await;
+            assert!(st.update_available);
+            assert_eq!(st.checksums_url, st.download_url.as_ref().and_then(|zip| zip.rsplit_once('/').map(|(base, _)| format!("{base}/SHA256SUMS"))));
+            assert!(serde_json::to_value(&st).unwrap().get("checksums_url").is_none(), "the status API keeps its shape");
+            let err = mgr.install_selected(&client, st, false).await.unwrap_err();
+            assert!(err.contains(refusal), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_during_a_download_cannot_swap_in_another_release_checksum() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const ZIP: &str = "matches the 9.0.0 checksum but is no archive";
+        let (newer, downloading, finish) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let shared = (Arc::clone(&newer), Arc::clone(&downloading), Arc::clone(&finish));
+        let mgr = manager_on_fake_github(move |web, path| {
+            let (newer, downloading, finish) = shared.clone();
+            async move {
+                let asset = default_macos_asset_name();
+                if path.starts_with("/api/") {
+                    let tag = if newer.load(Ordering::Relaxed) { "v9.1.0" } else { "v9.0.0" };
+                    let file = |name: &str| serde_json::json!({ "name": name, "browser_download_url": format!("{web}/{GITHUB_REPO}/releases/download/{tag}/{name}") });
+                    return axum::Json(serde_json::json!({ "tag_name": tag, "assets": [file(asset), file("SHA256SUMS")] })).into_response();
+                }
+                if path.ends_with(".zip") {
+                    downloading.notify_one();
+                    finish.notified().await;
+                    return ZIP.into_response();
+                }
+                let digest = if path.contains("/v9.0.0/") { format!("{:x}", Sha256::digest(ZIP)) } else { "0".repeat(64) };
+                format!("{digest}  {asset}\n").into_response()
+            }
+        }).await;
+        let client = Client::new();
+
+        let st = mgr.check_for_updates(&client, true).await;
+        let old_zip = st.download_url.clone().unwrap();
+        let mut install = Box::pin(mgr.install_selected(&client, st, false));
+        tokio::select! {
+            () = downloading.notified() => {}
+            res = &mut install => panic!("finished without downloading: {res:?}"),
+        }
+        newer.store(true, Ordering::Relaxed);
+        let st = mgr.check_for_updates(&client, true).await;
+        assert_eq!(st.latest_version.as_deref(), Some("9.1.0"));
+        finish.notify_one();
+        // Reaching extraction means the zip was held to its own release's checksum.
+        let err = install.await.unwrap_err();
+        assert!(err.starts_with("Extracting release archive failed"), "{err}");
+
+        let err = fetch_and_verify_checksums(&client, &st.checksums_url.unwrap(), &old_zip, "").await.unwrap_err();
+        assert!(err.contains("untrusted URL"), "{err}");
     }
 
     #[test]

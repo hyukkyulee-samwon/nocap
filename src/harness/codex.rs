@@ -292,8 +292,32 @@ fn names_skill(text: &str, name: &str) -> bool {
 }
 /// `text` with Markdown code left out: a `$name` in a pasted script is a shell variable, not a skill.
 fn without_code(text: &str) -> String {
+    fn strip_containers(mut s: &str) -> &str {
+        loop {
+            s = s.trim_start_matches([' ', '\t']);
+            if let Some(rest) = s.strip_prefix('>') {
+                s = rest;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(['-', '*', '+'])
+                && rest.starts_with([' ', '\t'])
+            {
+                s = rest;
+                continue;
+            }
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && let Some(rest) = s[digits..].strip_prefix(['.', ')'])
+                && rest.starts_with([' ', '\t'])
+            {
+                s = rest;
+                continue;
+            }
+            return s;
+        }
+    }
     fn fence(line: &str) -> Option<(char, usize, &str)> {
-        let line = line.trim_start();
+        let line = strip_containers(line);
         let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let rest = line.trim_start_matches(mark);
         let len = line.len() - rest.len();
@@ -331,7 +355,7 @@ fn without_code(text: &str) -> String {
             (None, None) => {
                 prose.push_str(line);
                 // A code span ends with its paragraph at the latest.
-                if line.trim().is_empty() { push_prose(&mut out, &std::mem::take(&mut prose)); }
+                if strip_containers(line).trim().is_empty() { push_prose(&mut out, &std::mem::take(&mut prose)); }
             }
         }
     }
@@ -557,6 +581,7 @@ pub(super) fn restore_forked(m: &HarnessManager, id: &str, turns: &Value) { rest
 fn idle(m: &HarnessManager, p: &Pipe) -> bool {
     !m.threads().values().any(|t| t.generation == p.generation && t.state.snapshot.thread.active_turn_id.is_some())
 }
+#[optimize(speed)]
 fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
     if let Some(method) = v["method"].as_str() {
         if let Some(id) = v.get("id") { approval(m, p, id, method, &v["params"]); }
@@ -591,6 +616,7 @@ fn warning_text(v: &Value) -> Option<String> {
     let parts: Vec<String> = ["message", "summary", "details"].into_iter().filter_map(|k| string(v, k)).filter(|s| !s.trim().is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
+#[optimize(speed)]
 fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -> Option<Update> {
     let delta = || Some((string(v, "itemId")?, string(v, "delta")?));
     let running = |id: String, kind: ChatItemKind, native: Value| {
@@ -710,7 +736,7 @@ fn apply_inner(m: &HarnessManager, id: &str, turn: Option<&str>, upd: Update, kn
         }
     }
 }
-fn stop_if_retired(m: &HarnessManager, p: &Pipe) {
+pub(super) fn stop_if_retired(m: &HarnessManager, p: &Pipe) {
     if p.retired.load(Ordering::Acquire) && idle(m, p) { p.stop.send_replace(true); }
 }
 /// Ends `turn` in place of a `turn/completed` that Codex never sent. A no-op once the turn has ended or moved on.
@@ -730,7 +756,10 @@ fn settle(m: &HarnessManager, p: &Pipe, id: &str, turn: &str) {
             Some(e) => ("failed", Some(e)),
             None => (if answered { "completed" } else { "interrupted" }, None),
         };
-        r.codex_settled = Some(turn.to_owned());
+        if !r.codex_settled.iter().any(|t| t == turn) {
+            if r.codex_settled.len() >= 8 { r.codex_settled.pop_front(); }
+            r.codex_settled.push_back(turn.to_owned());
+        }
         Some(Payload::TurnCompleted { turn_id: turn.into(), status: status.into(), error })
     });
     stop_if_retired(m, p);
@@ -776,11 +805,21 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
     let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
     let (was_retrying, settling, settled) = {
         let threads = m.threads();
-        let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else { return };
-        (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some() && r.codex_settled.as_deref() == turn)
+        let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else {
+            drop(threads);
+            if method == "turn/completed" { stop_if_retired(m, p); }
+            return;
+        };
+        (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some_and(|t| r.codex_settled.iter().any(|s| s == t)))
     };
     if method == "serverRequest/resolved" { m.cancel_native(p, &v["requestId"], Some(id)); return; }
-    if method == "turn/completed" && settled { stop_if_retired(m, p); return; }
+    if method == "turn/started" && let Some(t) = turn && let Some(r) = m.threads_mut().get_mut(id) {
+        r.codex_settled.retain(|s| s != t);
+    }
+    if settled && method != "turn/started" {
+        if method == "turn/completed" { stop_if_retired(m, p); }
+        return;
+    }
     let Some(upd) = update(method, v, turn, &ThreadLookup(m, id)) else { return };
     let stopped = matches!(upd, Update::SystemError | Update::NotLoaded | Update::Idle);
     let ends = stopped || matches!(upd, Update::Event(Payload::Error { .. }));
@@ -1006,6 +1045,45 @@ done
             Payload::TurnCompleted { turn_id, status, error } => Some((turn_id.clone(), status.clone(), error.clone())),
             _ => None,
         }).collect()
+    }
+
+    #[tokio::test]
+    async fn active_turn_stays_on_retired_pipe_until_completion_or_discard() {
+        let f = FakeCodex::new();
+        for discard in [false, true] {
+            let (p, id) = f.thread(CodexSettings::default()).await;
+            notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"running"}}));
+            f.m.reset_codex_runtime().await;
+            assert!(p.retired.load(Ordering::Acquire) && p.alive());
+            assert_eq!(f.m.run_thread_command(&id, "/side", None).await.unwrap_err(), "turn_in_progress");
+            f.m.run_thread_command(&id, "skills", None).await.unwrap();
+            assert!(Arc::ptr_eq(&f.m.pipe(&id).unwrap(), &p));
+            assert!(f.sent("thread/resume").is_empty() && f.sent("thread/fork").is_empty());
+            let complete = || notify(&f.m, &p, "turn/completed", &json!({"threadId":id,"turn":{"id":"running","status":"completed"}}));
+            if discard {
+                f.m.close_thread(&id).await.unwrap();
+            } else {
+                complete();
+                assert!(f.m.summary(&id).unwrap().active_turn_id.is_none());
+            }
+            assert!(!p.alive());
+        }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_completion_reaps_a_retired_pipe_only_when_idle() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"running"}}));
+        f.m.reset_codex_runtime().await;
+        let late = || notify(&f.m, &p, "turn/completed", &json!({"threadId":"gone","turn":{"id":"old"}}));
+        late();
+        assert!(p.alive());
+        f.m.threads_mut().remove(&id);
+        late();
+        assert!(!p.alive());
+        f.m.shutdown().await;
     }
 
     #[tokio::test]
