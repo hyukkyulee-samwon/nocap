@@ -430,10 +430,17 @@ fn build_token_estimate(
     }
 }
 
+/// The CLI bills its login even if that account is disabled in nocap, so a disabled one counts when
+/// it is all there is. Which of several disabled duplicates is named makes no difference.
+fn enabled_or_all(mut matches: Vec<&AccountRecord>) -> Vec<&AccountRecord> {
+    if matches.iter().any(|a| a.enabled) { matches.retain(|a| a.enabled); }
+    matches
+}
+
 pub(crate) fn resolve_active_claude_account_id(accounts: &[AccountRecord], active: &ActiveLocalIdentity) -> Option<String> {
+    let matches: Vec<_> = accounts.iter().filter(|a| a.provider == ProviderKind::Claude && matches_active_local_identity(a, active)).collect();
     let (mut best, mut best_rank) = (None, 0);
-    for acc in accounts.iter().filter(|a| a.enabled && a.provider == ProviderKind::Claude) {
-        if !matches_active_local_identity(acc, active) { continue; }
+    for acc in enabled_or_all(matches) {
         let uuid_ok = acc.id.strip_prefix("claude-oauth-").zip(active.account_uuid.as_deref())
             .is_some_and(|(id, local)| !id.is_empty() && id.eq_ignore_ascii_case(local));
         let org_ok = acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref())
@@ -441,21 +448,21 @@ pub(crate) fn resolve_active_claude_account_id(accounts: &[AccountRecord], activ
             .is_some_and(|(id, local)| !id.trim().is_empty() && id.trim() == local.trim());
         let rank = if uuid_ok { 3 } else if org_ok { 2 } else { 1 };
         if rank > best_rank { best = Some(&acc.id); best_rank = rank; }
-        else if rank == best_rank { best = None; }
+        else if rank == best_rank && acc.enabled { best = None; }
     }
     best.cloned()
 }
 
 pub fn resolve_active_antigravity_account_id(accounts: &[AccountRecord], active_email: Option<&str>) -> Option<String> {
     let email = active_email.map(str::trim).filter(|e| !e.is_empty())?;
-    let mut matches = accounts.iter().filter(|acc| {
-        acc.enabled && acc.provider == ProviderKind::Antigravity
+    let mut matches = enabled_or_all(accounts.iter().filter(|acc| {
+        acc.provider == ProviderKind::Antigravity
             && acc.email.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(email))
-    });
+    }).collect()).into_iter();
     let mut saved = matches.clone().filter(|acc| acc.credentials.is_some());
-    if let Some(first) = saved.next() { return saved.next().is_none().then(|| first.id.clone()); }
+    if let Some(first) = saved.next() { return (!first.enabled || saved.next().is_none()).then(|| first.id.clone()); }
     let first = matches.next()?;
-    matches.next().is_none().then(|| first.id.clone())
+    (!first.enabled || matches.next().is_none()).then(|| first.id.clone())
 }
 
 struct PolicyNotes { claude_forfeit: &'static str, codex_survival: &'static str, ag_lock: &'static str, credits_lock: &'static str }
@@ -1546,9 +1553,12 @@ mod tests {
     fn active_antigravity_matches_a_single_enabled_email_case_insensitively() {
         let mut disabled = antigravity_login("disabled");
         disabled.enabled = false;
-        let accounts = [disabled, claude_login("claude"), antigravity_login("local")];
+        let mut accounts = [disabled, claude_login("claude"), antigravity_login("local")];
         assert_eq!(resolve_active_antigravity_account_id(&accounts, Some(" user@EXAMPLE.test ")).as_deref(), Some("local"));
         for email in [None, Some(" "), Some("other@example.test")] { assert_eq!(resolve_active_antigravity_account_id(&accounts, email), None); }
+        assert_eq!(resolve_active_antigravity_account_id(&accounts[..2], Some("user@example.test")).as_deref(), Some("disabled"), "the CLI still bills it");
+        for a in &mut accounts { a.enabled = false; }
+        assert!(resolve_active_antigravity_account_id(&accounts, Some("user@example.test")).is_some(), "disabled twice is still disabled");
     }
 
     #[test]
@@ -1567,7 +1577,9 @@ mod tests {
     fn active_claude_single_enabled_match() {
         let (mut disabled, mut codex) = (claude_login("disabled"), claude_login("codex"));
         disabled.enabled = false; codex.provider = Codex;
-        assert_eq!(resolve_active_claude_account_id(&[disabled, codex, claude_login("local")], &local_identity()).as_deref(), Some("local"));
+        let accounts = [disabled, codex, claude_login("local")];
+        assert_eq!(resolve_active_claude_account_id(&accounts, &local_identity()).as_deref(), Some("local"));
+        assert_eq!(resolve_active_claude_account_id(&accounts[..2], &local_identity()).as_deref(), Some("disabled"), "the CLI still bills it");
     }
 
     #[test]
