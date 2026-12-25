@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownLeft, ArrowUp, Columns2, Copy, GitFork, Link2, MessageSquareDashed, RotateCcw, Square, Wrench, X } from 'lucide-react';
 import type { ChatItem, ProviderKind, SideExchange } from '../../types';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
@@ -18,6 +18,9 @@ const tool = 'inline-flex cursor-pointer items-center justify-center gap-1 round
 const muted = 'text-xs text-[var(--ink-muted)]', speaker = 'mb-1 text-[11px] font-semibold text-[var(--ink-secondary)]';
 const toolKinds = new Set<ChatItem['kind']>(['command', 'file_change', 'tool_call', 'subagent']);
 const panelCls = 'absolute inset-y-0 right-0 z-30 flex w-[clamp(300px,26vw,440px)] max-w-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-lg lg:static lg:z-auto lg:shadow-none';
+const OVER_SEL = '[role="dialog"], [aria-modal="true"], dialog[open], [role="listbox"], [role="menu"], [data-controls-open]';
+/** These use Escape themselves, or are not the panel's to answer for. */
+const OWN_ESC_SEL = 'input, textarea, select, [contenteditable], [data-diff-panel], [role="search"]';
 type Row = { kind: 'message'; item: ChatItem } | { kind: 'tools'; id: string; items: ChatItem[] };
 
 function sideRows(items: ChatItem[]) {
@@ -56,6 +59,21 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
   const { threadId, exchanges, asking, notice } = session;
   useLayoutEffect(() => { if (follow.current && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight; }, [snapshot, exchanges, asking, showEarlier]);
   useLayoutEffect(() => { field.current?.focus(); }, []);
+  const panel = useRef<HTMLElement>(null), close = useRef(onClose);
+  useLayoutEffect(() => { close.current = onClose; });
+  // Escape with focus outside the panel. Decided on capture: a menu it closes is gone by the bubble phase.
+  useEffect(() => {
+    const seen = (el: Element) => el.getClientRects().length > 0;
+    let mine: KeyboardEvent | null = null;
+    const onCapture = (e: KeyboardEvent) => {
+      const plain = e.key === 'Escape' && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey);
+      mine = plain && !!panel.current && seen(panel.current) && !(e.target instanceof Element && e.target.closest(OWN_ESC_SEL))
+        && !Array.from(document.querySelectorAll(OVER_SEL)).some(seen) ? e : null;
+    };
+    const onEscape = (e: KeyboardEvent) => { if (e === mine && !e.defaultPrevented) { e.preventDefault(); close.current(); } };
+    window.addEventListener('keydown', onCapture, true); window.addEventListener('keydown', onEscape);
+    return () => { window.removeEventListener('keydown', onCapture, true); window.removeEventListener('keydown', onEscape); };
+  }, []);
   const [name, hintEn, hintKo, phEn, phKo] = voice[provider], claude = provider === 'claude', title = sideChatTitle(provider, ko);
   const rows = useMemo(() => sideRows(snapshot?.items ?? []), [snapshot?.items]), status = snapshot?.thread.status;
   const active = !!snapshot?.thread.active_turn_id || status === 'running' || status === 'stopping' || status === 'needs_approval';
@@ -75,7 +93,7 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
     [claude ? (ko ? '분기' : 'Fork') : (ko ? '2분할로 승격' : 'Promote to Pane B'), busy || (!threadId && !exchanges.length), onPromote, claude ? <GitFork key="p" size={12}/> : <Columns2 key="p" size={12}/>],
     [ko ? '초기화' : 'Clear', waiting || !!asking, () => { setDraft(''); setShowEarlier(false); onClear(); }, <RotateCcw key="r" size={12}/>],
   ];
-  return <aside aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && !guard.blocked()) { e.stopPropagation(); onClose(); } }}>
+  return <aside ref={panel} data-drawer-open="" aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented && !guard.blocked()) { e.stopPropagation(); onClose(); } }}>
     <header className="space-y-2 border-b border-dashed border-[var(--border)] px-4 py-3">
       <div className="flex items-center gap-2"><MessageSquareDashed size={16} className="text-[var(--chat-accent)]"/><h2 className="flex-1 text-sm font-semibold">{title}</h2><button type="button" className={tool} onClick={onClose} aria-label={ko ? '닫기' : 'Close'}><X size={15}/></button></div>
       <p className={muted}>{ko ? hintKo : hintEn}</p>

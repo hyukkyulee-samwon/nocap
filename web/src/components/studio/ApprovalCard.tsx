@@ -25,6 +25,8 @@ const KEY_CLS = 'rounded-[4px] border border-current/25 px-1 font-mono text-[10p
 const INPUT_CLS = 'rounded-[6px] border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 text-[var(--ink)]';
 const OPT_CLS = 'inline-flex cursor-pointer items-center gap-1.5 border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 has-[:checked]:border-[var(--chat-accent)] has-[:checked]:bg-[var(--chat-accent-soft)] has-[:checked]:font-medium has-[:disabled]:cursor-default [&:active:not(:has(:disabled))]:bg-[var(--surface-hover)] motion-safe:[&:active:not(:has(:disabled))]:translate-y-px ';
 const MODAL_SEL = '[role="dialog"], [aria-modal="true"], dialog[open]', OVERLAY_SEL = '[role="listbox"], [role="menu"], [data-controls-open]';
+/** Closer to the user than the card: they take Escape first. Kept out of `usable`, which also gates ⌘Enter. */
+const LAYER_SEL = '[data-drawer-open], [role="search"]';
 const FIELD_SEL = 'input, textarea, select, [contenteditable]';
 /** A second press meant for the last approval must not reach the one that replaced it. */
 const ARM_MS = 350;
@@ -67,9 +69,10 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     const usable = (e: KeyboardEvent) => performance.now() >= armedAt && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !latest.current.guard.blocked()
       && !foreign(e.target) && !foreign(document.activeElement) && !document.querySelector(MODAL_SEL) && !shown(OVERLAY_SEL);
     // Escape counts only if it was usable before anything handled it: a menu it has just closed is gone by the bubble phase.
-    let escape: KeyboardEvent | null = null;
+    let escape: KeyboardEvent | null = null, covered = false;
     const onCapture = (e: KeyboardEvent) => {
       escape = e.key === 'Escape' && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && usable(e) ? e : null;
+      covered = !!escape && shown(LAYER_SEL);
       const { decide: run, allow: ok, decline: no, answering: ans, feedback: note } = latest.current;
       if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || !ok || !usable(e)) return;
       const box = feedbackBox.current, focused = document.activeElement, button = focused?.closest('button');
@@ -83,7 +86,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
       if (e !== escape || !usable(e)) return;
       const field = e.target instanceof Element ? e.target.closest<HTMLElement>(FIELD_SEL) : null, { decide: run, decline: no } = latest.current;
       if (field) { e.preventDefault(); field.blur(); }
-      else if (no) { e.preventDefault(); void run(no.id, false); }
+      else if (no && !covered) { e.preventDefault(); void run(no.id, false); }
     };
     // click and keyup also catch focus lost to an element that was removed, which fires no focus event.
     const sync = () => setAway(foreign(document.activeElement)), onFocusOut = (e: FocusEvent) => setAway(foreign(e.relatedTarget)), syncOn = ['focusin', 'click', 'keyup'] as const;
