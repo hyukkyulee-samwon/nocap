@@ -43,6 +43,6 @@ All theme, brand, tone, and graph colors live in **one file** (`web/src/index.cs
 | Model / Project & API Spend | `AnalyticsPanel` / `ApiStudioView` → `HorizontalVuBar` | `vu-bar` | Yes (`provider`, `--warn-ink` if exhausted) |
 
 ## 3. Hardware Primitives & Anti-Slop Rules
-- **Surfaces:** `.te-chassis-bg` (14px dot grid), `.bento-card` / `.bento-hero` (`10px` radius, `1px` seam), `.te-well` (recessed display), `.te-key` / `.te-key-primary` / `.te-key-signal` (90ms press physics).
+- **Surfaces:** `.te-chassis-bg` (14px dot grid), `.bento-card` / `.bento-hero` (`10px` radius, `1px` seam), `.te-well` (recessed display), `.te-key` / `.te-key-primary` / `.te-key-signal` (60ms press, 140ms release).
 - **Typography:** System UI Sans + `.font-mono-num` (tabular numerals strictly for telemetry) + `.te-label` (`10px` uppercase silkscreen).
 - **Banned:** Raw Unicode emojis as UI icons, `hover:opacity-80`, `transition: all`, one-sided colored stripes, hardcoded inline `repeating-linear-gradient` or duplicated tone objects in TSX.

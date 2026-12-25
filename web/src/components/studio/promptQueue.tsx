@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
-import { ListPlus, Paperclip, SendHorizontal, X } from 'lucide-react';
+import { Paperclip, SendHorizontal, X } from 'lucide-react';
 import type { HarnessThreadSummary } from '../../types';
 import { flattenTurn, type ComposedTurn } from './ComposerExtras';
 
@@ -66,26 +66,31 @@ const queueText = (items: QueuedTurn[] | undefined) => (items ?? []).map(q => (q
 export const queueReleased = (head: QueuedTurn, thread: HarnessThreadSummary) => !!head.forced
   || (!head.held && thread.status !== 'error' && thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq);
 
-const stripBtn = 'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-45';
+const stripBtn = 'te-key inline-flex min-h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-px text-[11px] font-medium text-[var(--ink-secondary)] enabled:hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-45';
 
 export function QueuedPromptStrip({ items, active, ko, privacy, readOnly, onSendNow, onCancel }: {
   items: QueuedTurn[]; active: boolean; ko: boolean; privacy: boolean; readOnly: boolean; onSendNow: (id: number) => void; onCancel: (id: number) => void;
 }) {
-  return <ul aria-label={ko ? '대기 중인 메시지' : 'Queued messages'} className="mb-2 max-h-28 space-y-1 overflow-y-auto">{items.map((q, i) => {
+  // "Send now" can put an entry in front of the one being sent, so look for `sending` anywhere in the queue.
+  const head = items[0], moving = items.some(q => q.sending) || !!head?.forced || (active && !head?.held);
+  const sendLabel = ko ? '지금 보내기' : 'Send now', cancelLabel = ko ? '취소' : 'Cancel';
+  return <ol aria-label={ko ? '대기 중인 메시지' : 'Queued messages'} className="@container mb-2 max-h-28 space-y-1 overflow-y-auto">{items.map((q, i) => {
     const files = q.turn.attachments?.length ?? 0, going = q.sending || q.forced;
     const text = privacy ? (ko ? `메시지 ${i + 1} · 내용 숨김` : `Message ${i + 1} · hidden`) : (q.plan ? '/plan ' : '') + q.turn.prompt || (ko ? '첨부 파일' : 'Attachments');
-    const state = going ? (ko ? '전송 중…' : 'Sending…') : active ? (ko ? '대기 중' : 'Queued') : (ko ? '보류됨' : 'On hold');
+    // A held entry also blocks everything behind it.
+    const onHold = !going && (!moving || items.slice(0, i + 1).some(x => x.held));
+    const state = q.sending ? (ko ? '전송 중…' : 'Sending…') : q.forced ? (ko ? '곧 전송' : 'Sending soon') : onHold ? (ko ? '보류됨' : 'On hold') : i === 0 ? (ko ? '다음 차례' : 'Next') : (ko ? '대기 중' : 'Queued');
     return <li key={q.id} aria-busy={q.sending} className="flex min-w-0 items-center gap-2 rounded-[6px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-2 pr-1 text-xs text-[var(--ink-secondary)]">
-      <ListPlus size={13} aria-hidden="true" className="shrink-0 opacity-70"/>
-      <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{state}</span>
+      <span className="shrink-0 rounded-[4px] border border-[var(--border)] bg-[var(--surface)] px-1 font-mono-num text-[10px] font-semibold text-[var(--ink-secondary)]">#{i + 1}</span>
+      <span className={`shrink-0 font-mono-num text-[10px] ${onHold ? 'text-[var(--warn-ink)]' : 'text-[var(--ink-muted)]'}`}>{state}</span>
       <span className="min-w-0 flex-1 truncate text-[var(--ink)]" title={privacy ? undefined : text}>{text}</span>
       {files > 0 && <span className="inline-flex shrink-0 items-center gap-0.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]" title={ko ? `첨부 ${files}개` : `${files} attachment${files === 1 ? '' : 's'}`}><Paperclip size={11} aria-hidden="true"/>{files}</span>}
       {!readOnly && <>
-        <button type="button" disabled={going} onClick={() => onSendNow(q.id)} className={stripBtn} title={active ? (ko ? '실행 중인 턴을 중단하고 바로 보냅니다' : 'Stops the running turn and sends this') : undefined}><SendHorizontal size={11} aria-hidden="true"/>{ko ? '지금 보내기' : 'Send now'}</button>
-        <button type="button" disabled={q.sending} onClick={() => onCancel(q.id)} className={stripBtn}><X size={11} aria-hidden="true"/>{ko ? '취소' : 'Cancel'}</button>
+        <button type="button" disabled={going} onClick={() => onSendNow(q.id)} className={stripBtn} aria-label={`${sendLabel} #${i + 1}`} title={active ? (ko ? '실행 중인 턴을 중단하고 바로 보냅니다' : 'Stops the running turn and sends this') : sendLabel}><SendHorizontal size={11} aria-hidden="true"/><span className="@max-xs:hidden">{sendLabel}</span></button>
+        <button type="button" disabled={q.sending} onClick={() => onCancel(q.id)} className={stripBtn} aria-label={`${cancelLabel} #${i + 1}`} title={cancelLabel}><X size={11} aria-hidden="true"/><span className="@max-xs:hidden">{cancelLabel}</span></button>
       </>}
     </li>;
-  })}</ul>;
+  })}</ol>;
 }
 
 /* ---------- Unsent drafts that survive a reload ---------- */
