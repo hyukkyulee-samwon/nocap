@@ -30,6 +30,82 @@ export function isAggregateWeeklyWindow(w: QuotaWindow): boolean {
   return windowKind(w) === 'weekly';
 }
 
+const EXTRA_USAGE_RE = /^claude-extra-usage$|extra usage/i;
+const DISPLAY_SECONDARY_RE = /spark|fable|overage_included|sonnet|opus|haiku|oauth[ _]apps|cowork|claude|3p|gpt-oss/i;
+const AGY_GROUP_RE = /^agy-(\d+)-\d+-/i;
+const CODEX_ADD_RE = /^codex-add-(\d+)-/i;
+const PAREN_CADENCE_SUFFIX_RE = /[\s\-_:/·]*\((?:5h|7d|5[- ]hour|7[- ]day|session|weekly)\)[\s\-_:/·]*$/i;
+const WORD_CADENCE_SUFFIX_RE = /(^|[\s\-_:/·)])(?:five_hour|seven_day|5[-_ ]hour|7[-_ ]day|session|weekly|5h|7d)[\s\-_:/·]*$/i;
+const LEADING_ID_CADENCE_RE = /^(?:five[_-]hour|seven[_-]day|session|weekly)[_-]+/i;
+
+function has5hShape(w: QuotaWindow): boolean {
+  return /^five_hour$/i.test(w.id) || (w.window_seconds !== null && w.window_seconds <= 21600) || /5h|session/i.test(w.label);
+}
+
+function hasWeeklyShape(w: QuotaWindow): boolean {
+  return /^seven_day$/i.test(w.id) || (w.window_seconds !== null && w.window_seconds >= 86400) || /weekly|7d/i.test(w.label);
+}
+
+function windowCadenceRank(w: QuotaWindow): number {
+  if (w.window_seconds !== null) {
+    return w.window_seconds <= 21600 ? 0 : w.window_seconds >= 86400 ? 2 : 1;
+  }
+  return has5hShape(w) ? 0 : hasWeeklyShape(w) ? 2 : 3;
+}
+
+function stripTrailingCadence(raw: string): string {
+  let cur = raw.trim().replace(/^[\-_:/·]+|[\-_:/·]+$/g, '');
+  while (cur) {
+    const next = cur
+      .replace(PAREN_CADENCE_SUFFIX_RE, '')
+      .replace(WORD_CADENCE_SUFFIX_RE, (_, sep: string) => (sep === ')' ? ')' : ''))
+      .trim()
+      .replace(/[\-_:/·]+$/g, '');
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur.toLowerCase();
+}
+
+/**
+ * Canonical quota window display ordering:
+ * - Primary `5h` before primary aggregate `7d`
+ * - Scoped/secondary windows stay after primary windows in first-seen family order,
+ *   with `5h`/session before `7d`/weekly within each family.
+ */
+export function orderQuotaWindows(windows: readonly QuotaWindow[]): QuotaWindow[] {
+  if (windows.length <= 1) return windows.slice();
+  const families = new Map<string, number>();
+  const keys = windows.map((w, idx) => {
+    const cadence = windowCadenceRank(w);
+    if (EXTRA_USAGE_RE.test(w.id) || EXTRA_USAGE_RE.test(w.label)) {
+      return { tier: 2, fam: 0, cadence, idx };
+    }
+    const agyMatch = AGY_GROUP_RE.exec(w.id);
+    const agySecondary = agyMatch !== null && Number(agyMatch[1]) > 0 && !/gemini/i.test(`${w.id} ${w.label}`);
+    const isSecondary = DISPLAY_SECONDARY_RE.test(`${w.id} ${w.label}`) || /^codex-add-/i.test(w.id) || agySecondary;
+    if (!isSecondary && (is5hSessionWindow(w) || isAggregateWeeklyWindow(w))) {
+      return { tier: 0, fam: 0, cadence, idx };
+    }
+    const strippedLabel = stripTrailingCadence(w.label);
+    const codexAddMatch = CODEX_ADD_RE.exec(w.id);
+    const famKey = agyMatch ? `agy:${Number(agyMatch[1])}`
+      : codexAddMatch ? `codex-add:${Number(codexAddMatch[1])}`
+      : strippedLabel ? `lbl:${strippedLabel}`
+      : `id:${stripTrailingCadence(w.id.replace(LEADING_ID_CADENCE_RE, ''))}`;
+    let fam = families.get(famKey);
+    if (fam === undefined) {
+      fam = families.size;
+      families.set(famKey, fam);
+    }
+    return { tier: 1, fam, cadence, idx };
+  });
+  return keys
+    .slice()
+    .sort((a, b) => (a.tier - b.tier) || (a.fam - b.fam) || (a.cadence - b.cadence) || (a.idx - b.idx))
+    .map(k => windows[k.idx]);
+}
+
 export function isWeeklyOnlyManualPlan(provider: ProviderKind, plan: string): boolean {
   return (provider === 'claude' && /ultra/i.test(plan)) ||
     (provider === 'codex' && /^(?:chatgpt\s+|codex\s+)?pro(?:\s+max)?$/i.test(plan.trim()));

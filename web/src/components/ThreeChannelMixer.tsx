@@ -61,9 +61,14 @@ export function accountQuota(account: PublicAccount, rec?: BurnRecommendation) {
   // Keep the two windows in the same Antigravity pool, matching the advisor's order.
   if (account.provider === 'antigravity' && (sessions.length > 1 || weeks.length > 1)) {
     const pools = [/gemini/i, /claude|3p/i].map(pattern => ({
-      session: sessions.find(w => pattern.test(w.label)), week: weeks.find(w => pattern.test(w.label)),
+      session: sessions.find(w => pattern.test(`${w.id} ${w.label}`)),
+      week: weeks.find(w => pattern.test(`${w.id} ${w.label}`)),
     })).filter(pool => pool.session || pool.week);
-    const pool = pools.find(p => (p.week?.remaining_percent ?? p.session?.remaining_percent ?? 100) > 1) ?? pools[0];
+    const isDepleted = (p: typeof pools[number]) =>
+      [p.session, p.week].some(w => w != null && w.remaining_percent !== null && w.remaining_percent <= 1);
+    const hasKnownRoom = (p: typeof pools[number]) =>
+      !isDepleted(p) && [p.session, p.week].some(w => w != null && w.remaining_percent !== null && w.remaining_percent > 1);
+    const pool = pools.find(hasKnownRoom) ?? pools.find(p => !isDepleted(p)) ?? pools[0];
     if (pool) {
       return makeQuota(account, rec, weeklyOnly, pool.session, pool.week);
     }

@@ -215,14 +215,44 @@ struct TRAccount: Decodable, Identifiable {
     let enabled: Bool; let is_active_local, has_credentials: Bool?; let earliest_banked_expiry_hours: Double?
     let billing: TRBillingInfo?; let token_estimate: TRTokenEstimate; let windows: [TRWindow]; let banked_resets: [TRBanked]
 
-    var aggregateWeeklyWindow: TRWindow? { windows.first { $0.isSevenDayWindow && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow) }
+    private var antigravityPoolWindows: (session: TRWindow?, weekly: TRWindow?)? {
+        guard provider == "antigravity" else { return nil }
+        let sessions = windows.filter(\.isProvider5hWindow)
+        let weeks = windows.filter(\.isAggregateWeeklyWindow)
+        guard sessions.count > 1 || weeks.count > 1 else { return nil }
+        let matches: (TRWindow, [String]) -> Bool = { w, tags in
+            let text = "\((w.id ?? "").lowercased()) \(w.label.lowercased())"
+            return tags.contains { text.contains($0) }
+        }
+        let pools = [["gemini"], ["claude", "3p"]].map { tags in
+            (session: sessions.first { matches($0, tags) }, weekly: weeks.first { matches($0, tags) })
+        }.filter { $0.session != nil || $0.weekly != nil }
+        guard !pools.isEmpty else { return nil }
+        let now = Date()
+        let isDepleted: ((session: TRWindow?, weekly: TRWindow?)) -> Bool = { p in
+            [p.session, p.weekly].compactMap { $0?.effectiveRemainingPercent(at: now) }.contains { $0 <= 1.0 }
+        }
+        let hasKnownRoom: ((session: TRWindow?, weekly: TRWindow?)) -> Bool = { p in
+            !isDepleted(p) && [p.session, p.weekly].compactMap { $0?.effectiveRemainingPercent(at: now) }.contains { $0 > 1.0 }
+        }
+        return pools.first(where: hasKnownRoom) ?? pools.first { !isDepleted($0) } ?? pools.first
+    }
+
+    var aggregateWeeklyWindow: TRWindow? {
+        if let pool = antigravityPoolWindows { return pool.weekly }
+        return windows.first { $0.isSevenDayWindow && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow)
+    }
     var isWeeklyOnly: Bool {
         if let mode = session_5h_mode { return mode == "weekly_only" }
         if windows.contains(where: \.isProvider5hWindow) { return false }
         if provider == "claude" { return [plan, billing?.plan_name, token_estimate.tier_label].contains { $0?.lowercased().contains("ultra") == true } }
         return provider == "codex" && aggregateWeeklyWindow != nil
     }
-    var sessionWindow: TRWindow? { isWeeklyOnly ? nil : (windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)) }
+    var sessionWindow: TRWindow? {
+        if isWeeklyOnly { return nil }
+        if let pool = antigravityPoolWindows { return pool.session }
+        return windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)
+    }
 
     var canSwitch: Bool {
         guard let channel = MixerChannel(rawValue: provider), has_credentials == true, is_active_local != true else { return false }
