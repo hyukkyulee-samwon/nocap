@@ -129,8 +129,10 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
 
     /** The message arrived. If it had been given up on, and so put back, it must not go out a second time. */
     fun delivered(prompt: String, attachments: List<AttachmentRef>) {
-        if (sent == null && ComposerRules.promptForSend(text) == prompt) {
-            text = ""
+        if (sent == null) {
+            if (ComposerRules.promptForSend(text) == prompt) text = ""
+            // Put back above something written since: only the part that arrived goes.
+            else if (prompt.isNotEmpty() && text.startsWith(prompt + "\n")) text = text.removePrefix(prompt + "\n")
             files = files.filterNot { it.toRef() in attachments }
         }
         sent = null
@@ -146,8 +148,9 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
         return attempt.commandId
     }
 
-    fun queueAccepted(prompt: String) {
-        queued = null
+    /** The Mac took [prompt] under [commandId]. A later prompt still waiting for its answer keeps its own id. */
+    fun queueAccepted(prompt: String, commandId: String) {
+        if (queued?.commandId == commandId) queued = null
         if (text.trim() == prompt) text = ""
         onChange()
     }

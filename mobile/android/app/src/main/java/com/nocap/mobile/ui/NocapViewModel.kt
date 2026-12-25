@@ -1315,7 +1315,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             if (snapshot == null) {
                 if (command.awaitingSnapshot && canLoadSnapshot(ui, turn.threadId)) startSnapshotTimeout()
             } else if (SentTurnRules.wasDelivered(
-                    snapshot.items, turn.prompt, turn.attachments.size, command.sentAtMs, command.knownItemIds,
+                    snapshot.items, turn.prompt, turn.attachments, command.sentAtMs, command.knownItemIds,
                 )) {
                 settle(owner, command.copy(
                     ack = CommandAckState(command.id, true, threadId = turn.threadId),
@@ -1544,7 +1544,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (!sessionState.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
         val paired = platformPairing() ?: return
         val draft = queueDraft(source)
-        val request = QueuePromptReq(prompt, draft.queueId(prompt, ::commandId))
+        val commandId = draft.queueId(prompt, ::commandId)
+        val request = QueuePromptReq(prompt, commandId)
         drafts.save()
         sessionState.update { it.copy(previewQueueing = true, previewQueueNotice = null, previewQueueError = null) }
         // Not cancelled by leaving the preview, so a prompt that did arrive is never offered as unsent.
@@ -1559,7 +1560,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             } catch (_: Exception) {
                 "http_0"
             }
-            if (error == null) draft.queueAccepted(prompt)
+            if (error == null) draft.queueAccepted(prompt, commandId)
             if (sessionState.value.previewSource?.rowKey != source.rowKey) return@launch
             sessionState.update {
                 it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },

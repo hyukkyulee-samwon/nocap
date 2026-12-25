@@ -39,11 +39,12 @@ internal object SentTurnRules {
             .filter(::isUserMessage).mapTo(HashSet()) { it.id }
 
     fun wasDelivered(
-        items: List<ChatItem>, prompt: String, attachmentCount: Int, sentAtMs: Long, knownItemIds: Set<String> = emptySet(),
+        items: List<ChatItem>, prompt: String, attachments: List<AttachmentRef>, sentAtMs: Long, knownItemIds: Set<String> = emptySet(),
     ): Boolean = items.asReversed().any { item ->
         isUserMessage(item) && item.id !in knownItemIds &&
             item.text.trim() == prompt.trim() &&
-            AttachmentRules.parseAttachments(item.metadata).size == attachmentCount &&
+            // An upload keeps its id in the transcript, so another file under the same words is another message.
+            AttachmentRules.parseAttachments(item.metadata).map { it.id }.sorted() == attachments.map { it.path }.sorted() &&
             GroupingText.millis(item.timestamp) >= sentAtMs - CLOCK_SKEW_MS
     }
 
