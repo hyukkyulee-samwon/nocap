@@ -3,7 +3,7 @@
 If a user asked you (Claude Code, OpenAI Codex, Antigravity, Cursor, etc.) to install and connect this app for them, follow these exact steps:
 
 ## 1. Check & Install Prerequisites (macOS)
-- **Rust (`cargo` / `rustc`)**: If missing, install via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y` and source `$HOME/.cargo/env`.
+- **Rust 1.101+ (`cargo` / `rustc`)**: If missing, install via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y` and source `$HOME/.cargo/env` (if already installed below `1.101.0`, run `rustup update stable`).
 - **Bun** (or Node.js + npm): If `bun` is missing, either install Bun (`curl -fsSL https://bun.sh/install | bash`) or run `npm install && npm run build` inside `web/`.
 - **Xcode Command Line Tools (`swiftc`)**: Required only for building `nocap.app` (macOS menu bar + native window).
 
