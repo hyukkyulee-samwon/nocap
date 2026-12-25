@@ -74,11 +74,12 @@ impl ReadCache {
     }
 }
 
+#[optimize(speed)]
 fn etag_matches(headers: &HeaderMap, current: &HeaderValue) -> bool {
     let Ok(cur) = current.to_str() else { return false };
-    let cur_tag = cur.strip_prefix("W/").unwrap_or(cur);
+    let cur_tag = cur.trim_prefix("W/");
     headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|raw| {
-        raw.split(',').any(|p| { let t = p.trim(); t == "*" || t.strip_prefix("W/").unwrap_or(t) == cur_tag })
+        raw.split(',').any(|p| { let t = p.trim(); t == "*" || t.trim_prefix("W/") == cur_tag })
     })
 }
 
@@ -90,6 +91,7 @@ fn respond_cached(entry: CachedEntry, headers: &HeaderMap) -> Resp {
     (StatusCode::OK, [(header::CONTENT_TYPE, HeaderValue::from_static(entry.content_type)), (header::ETAG, entry.etag), (header::CACHE_CONTROL, cc)], entry.body).into_response()
 }
 
+#[inline]
 async fn cached_get<F, Fut>(state: &AppState, headers: &HeaderMap, key: String, ver: impl Fn(&AppState) -> u64, ttl: Duration, build: F) -> Resp
 where F: FnOnce() -> Fut, Fut: std::future::Future<Output = (&'static str, Bytes)> {
     let gen_key = ver(state);
@@ -98,6 +100,8 @@ where F: FnOnce() -> Fut, Fut: std::future::Future<Output = (&'static str, Bytes
     respond_cached(state.read_cache.put(key, gen_key, ct, body), headers)
 }
 
+#[inline]
+#[optimize(speed)]
 fn mix_gen(parts: &[u64]) -> u64 {
     parts.iter().fold(0x9e3779b97f4a7c15_u64, |h, &p| h ^ p.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(h << 6).wrapping_add(h >> 2))
 }
@@ -783,7 +787,8 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
             let persisted = st.store.snapshot_arc().await;
             let upcoming = st.news.read().await.upcoming_resets.clone();
             let finalized_redeem_keys: HashSet<String> = st.auto_redeem_state.lock().await.iter()
-                .filter_map(|(k, v)| v.is_finalized().then(|| k.clone()))
+                .filter(|&(_, v)| v.is_finalized())
+                .map(|(k, _)| k.clone())
                 .collect();
             let mut to_refresh = st.notifier.evaluate_reset_timers(
                 &persisted.accounts,
@@ -1091,14 +1096,14 @@ fn telegram_notice_enabled(action: &str, title: &str, sessions: bool, alerts: bo
 }
 
 fn local_origins() -> &'static [String] {
-    static ORIGINS: OnceLock<Vec<String>> = OnceLock::new();
+    static ORIGINS: OnceLock<Box<[String]>> = OnceLock::new();
     ORIGINS.get_or_init(|| {
         let p = server_port();
         #[allow(unused_mut)]
         let mut v = vec![format!("http://127.0.0.1:{p}"), format!("http://localhost:{p}"), format!("http://[::1]:{p}")];
         #[cfg(debug_assertions)]
         v.extend(["http://127.0.0.1:5173".into(), "http://localhost:5173".into()]);
-        v
+        v.into_boxed_slice()
     })
 }
 fn allowed_local_origins() -> Vec<HeaderValue> { local_origins().iter().filter_map(|s| HeaderValue::from_str(s).ok()).collect() }
@@ -1473,7 +1478,7 @@ async fn post_account_api_key(State(state): State<Arc<AppState>>, Path(id): Path
     let perk = match acc.provider { ProviderKind::Codex => "openai_api_credits", ProviderKind::Claude => "claude_api_credits", ProviderKind::Antigravity => "google_api_credits" };
     let tz = perks::detect_host_iana_tz();
     let _ = state.store.update_account_if_changed(&id, |a| {
-        ((), perks::toggle_claimed_perk(a, perk, true, snap.default_country.as_deref(), tz.as_deref()).map_or(false, |(_, ch)| ch))
+        ((), perks::toggle_claimed_perk(a, perk, true, snap.default_country.as_deref(), tz.as_deref()).is_ok_and(|(_, ch)| ch))
     }).await;
     with_api_status(&state, lang, serde_json::json!({ "ok": true, "key_hint": hint, "verified_models": verified_models })).await
 }
@@ -3079,6 +3084,7 @@ fn presync_should_fallback(soonest_secs: i64, sync_error: Option<&str>) -> bool 
     soonest_secs <= AUTO_REDEEM_PRESYNC_FALLBACK_SECS || sync_error.is_some_and(is_rate_limit_error)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn defer_or_finalize_skip(
     state: &AppState,
     key: String,
@@ -3728,10 +3734,11 @@ async fn run_auto_failover(state: &Arc<AppState>) {
 // ---- Session Completion Watcher ----
 
 async fn run_session_done_watcher(state: Arc<AppState>) {
+    type TrackedSessionState = (sessions::SessionSummary, u16, u8, Option<DateTime<Utc>>);
     tokio::time::sleep(Duration::from_secs(12)).await;
     let mut ticker = tokio::time::interval(Duration::from_secs(15));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut tracked: HashMap<String, (sessions::SessionSummary, u16, u8, Option<DateTime<Utc>>)> = HashMap::new();
+    let mut tracked: HashMap<String, TrackedSessionState> = HashMap::new();
     let mut last_notified: HashMap<String, (DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
     let (mut pending_batch, mut pending_deadline, mut initialized) = (Vec::<(String, sessions::SessionSummary)>::new(), None::<Instant>, false);
 

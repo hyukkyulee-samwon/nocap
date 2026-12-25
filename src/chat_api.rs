@@ -247,7 +247,7 @@ async fn search_with_disk(
     include_background: bool,
     search_disk: impl FnOnce(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
 ) -> RemoteSessionSearchReply {
-    let query: String = crate::sessions::compose_hangul(q.q.trim()).chars().take(200).collect();
+    let query: String = crate::sessions::compose_hangul(q.q.trim()).into_chars().take(200).collect();
     if query.is_empty() {
         return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
     }
@@ -1214,8 +1214,6 @@ fn relay_execute_error_status(err: &str) -> StatusCode {
         StatusCode::NOT_FOUND
     } else if err.starts_with("target_") {
         StatusCode::CONFLICT
-    } else if err.starts_with("preview_") || err == "same_provider" {
-        StatusCode::BAD_REQUEST
     } else {
         StatusCode::BAD_REQUEST
     }
@@ -1637,6 +1635,7 @@ pub mod desktop_harness {
     #[derive(Deserialize)]
     pub struct CommandsQuery { provider: Provider, cwd: Option<String> }
 
+    #[allow(clippy::result_large_err)]
     pub async fn commands(State(state): App, Query(q): Query<CommandsQuery>) -> Result<Json<Vec<SlashCommandInfo>>, Response> {
         let live = state.harness.live_commands(q.provider);
         tokio::task::spawn_blocking(move || harness::commands::discover_commands(q.provider, q.cwd.as_deref(), &live))
@@ -1792,7 +1791,7 @@ pub mod desktop_harness {
 
     fn strip_uuid_prefix(id: &str) -> &str {
         let bytes = id.as_bytes();
-        if bytes.len() > 37 && bytes[36] == b'-' && Uuid::parse_str(&id[..36]).is_ok() {
+        if bytes.len() > 37 && bytes[36] == b'-' && id.get(..36).is_some_and(|u| Uuid::parse_str(u).is_ok()) {
             &id[37..]
         } else {
             id
@@ -1921,10 +1920,10 @@ pub mod desktop_harness {
 
         let to_read = if total == 0 { 0 } else { (end - start + 1) as usize };
         let mut buf = vec![0u8; to_read];
-        if to_read > 0 {
-            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed");
-            }
+        if to_read > 0
+            && (file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err())
+        {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed");
         }
 
         let mut resp = Response::builder()

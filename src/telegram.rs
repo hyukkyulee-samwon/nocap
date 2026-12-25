@@ -187,7 +187,7 @@ pub async fn send_message(client: &Client, token: &str, chat_id: i64, html_text:
         .map_err(|e| format!("Telegram 전송 실패: {}", sanitize_err(e)))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let snippet: String = resp.text().await.unwrap_or_default().chars().take(120).collect();
+        let snippet: String = resp.text().await.unwrap_or_default().into_chars().take(120).collect();
         return Err(format!("Telegram 전송 오류 (HTTP {status}): {snippet}"));
     }
     Ok(())
