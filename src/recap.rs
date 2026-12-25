@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -972,6 +972,31 @@ pub(crate) fn for_each_line_checked<R: BufRead>(mut reader: R, mut on_line: impl
     }
 }
 
+/// Defer a decode error until the line reader has consumed the decoder's retained window.
+struct TranscriptDecoder<R: Read> {
+    stream: ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>,
+    error: Option<io::Error>,
+}
+
+impl<R: Read> Read for TranscriptDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.error.is_none() {
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) => self.error = Some(e),
+            }
+            // ruzstd keeps a window for back-references until the last block. Supply an
+            // empty final raw block and optional checksum solely to release those bytes.
+            let end = [1, 0, 0, 0, 0, 0, 0];
+            let _ = self.stream.decoder.decode_blocks(&end[..], ruzstd::decoding::BlockDecodingStrategy::UptoBlocks(1));
+        }
+        let n = self.stream.decoder.read(buf)?;
+        // An error instead of EOF keeps read_until from delivering a truncated final line.
+        if n == 0 && !buf.is_empty() { return Err(self.error.take().unwrap()); }
+        Ok(n)
+    }
+}
+
 /// Streams transcript lines and reports mid-stream I/O, zstd decode, and zstd checksum failures.
 /// Damaged zstd data is always reported as `InvalidData`.
 pub(crate) fn read_transcript_lines_checked(path: &Path, is_zst: bool, on_line: impl FnMut(&str)) -> io::Result<()> {
@@ -980,13 +1005,14 @@ pub(crate) fn read_transcript_lines_checked(path: &Path, is_zst: bool, on_line: 
         return for_each_line_checked(BufReader::with_capacity(256 * 1024, file), on_line);
     }
     let corrupt = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(256 * 1024, file))
+    let stream = ruzstd::decoding::StreamingDecoder::new(BufReader::with_capacity(256 * 1024, file))
         .map_err(|e| corrupt(&format!("zstd init: {e}")))?;
+    let mut decoder = TranscriptDecoder { stream, error: None };
     for_each_line_checked(BufReader::with_capacity(256 * 1024, &mut decoder), on_line)
         .map_err(|e| corrupt(&format!("zstd decode: {e}")))?;
     // ruzstd reads the frame checksum but leaves comparing it to the caller.
-    let expected = decoder.decoder.get_checksum_from_data();
-    if expected.is_some() && expected != decoder.decoder.get_calculated_checksum() {
+    let expected = decoder.stream.decoder.get_checksum_from_data();
+    if expected.is_some() && expected != decoder.stream.decoder.get_calculated_checksum() {
         return Err(corrupt("zstd checksum mismatch"));
     }
     Ok(())
@@ -2718,6 +2744,24 @@ mod tests {
         assert_eq!(p.say, "수정해줘");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zstd_corruption_flushes_complete_lines_across_the_decode_window() {
+        let path = std::env::temp_dir().join(format!("nocap-recap-{}.zst", uuid::Uuid::new_v4()));
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0]; // 1 KiB window
+        let first = format!("one\n{}", "x".repeat(1020));
+        for raw in [first.as_bytes(), "한글\r\nthree\npartial".as_bytes()] {
+            frame.extend_from_slice(&((raw.len() as u32) << 3).to_le_bytes()[..3]);
+            frame.extend_from_slice(raw);
+        }
+        frame.extend_from_slice(&[7, 0, 0]); // reserved block type
+        fs::write(&path, frame).unwrap();
+        let mut lines = Vec::new();
+        let err = read_transcript_lines_checked(&path, true, |line| lines.push(line.to_owned())).unwrap_err();
+        fs::remove_file(path).unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(lines, ["one", &format!("{}한글", "x".repeat(1020)), "three"]);
     }
 
     #[test]

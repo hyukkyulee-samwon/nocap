@@ -710,7 +710,7 @@ fn apply_inner(m: &HarnessManager, id: &str, turn: Option<&str>, upd: Update, kn
         }
     }
 }
-fn stop_if_retired(m: &HarnessManager, p: &Pipe) {
+pub(super) fn stop_if_retired(m: &HarnessManager, p: &Pipe) {
     if p.retired.load(Ordering::Acquire) && idle(m, p) { p.stop.send_replace(true); }
 }
 /// Ends `turn` in place of a `turn/completed` that Codex never sent. A no-op once the turn has ended or moved on.
@@ -776,7 +776,11 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
     let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
     let (was_retrying, settling, settled) = {
         let threads = m.threads();
-        let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else { return };
+        let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else {
+            drop(threads);
+            if method == "turn/completed" { stop_if_retired(m, p); }
+            return;
+        };
         (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some() && r.codex_settled.as_deref() == turn)
     };
     if method == "serverRequest/resolved" { m.cancel_native(p, &v["requestId"], Some(id)); return; }
@@ -1006,6 +1010,45 @@ done
             Payload::TurnCompleted { turn_id, status, error } => Some((turn_id.clone(), status.clone(), error.clone())),
             _ => None,
         }).collect()
+    }
+
+    #[tokio::test]
+    async fn active_turn_stays_on_retired_pipe_until_completion_or_discard() {
+        let f = FakeCodex::new();
+        for discard in [false, true] {
+            let (p, id) = f.thread(CodexSettings::default()).await;
+            notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"running"}}));
+            f.m.reset_codex_runtime().await;
+            assert!(p.retired.load(Ordering::Acquire) && p.alive());
+            assert_eq!(f.m.run_thread_command(&id, "/side", None).await.unwrap_err(), "turn_in_progress");
+            f.m.run_thread_command(&id, "skills", None).await.unwrap();
+            assert!(Arc::ptr_eq(&f.m.pipe(&id).unwrap(), &p));
+            assert!(f.sent("thread/resume").is_empty() && f.sent("thread/fork").is_empty());
+            let complete = || notify(&f.m, &p, "turn/completed", &json!({"threadId":id,"turn":{"id":"running","status":"completed"}}));
+            if discard {
+                f.m.close_thread(&id).await.unwrap();
+            } else {
+                complete();
+                assert!(f.m.summary(&id).unwrap().active_turn_id.is_none());
+            }
+            assert!(!p.alive());
+        }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_completion_reaps_a_retired_pipe_only_when_idle() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"running"}}));
+        f.m.reset_codex_runtime().await;
+        let late = || notify(&f.m, &p, "turn/completed", &json!({"threadId":"gone","turn":{"id":"old"}}));
+        late();
+        assert!(p.alive());
+        f.m.threads_mut().remove(&id);
+        late();
+        assert!(!p.alive());
+        f.m.shutdown().await;
     }
 
     #[tokio::test]
