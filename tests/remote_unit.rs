@@ -53,7 +53,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        drop(std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -333,7 +333,7 @@ impl RemoteBridge for Spy {
                     code: 4401,
                     reason: "auth_revoked".into(),
                 };
-                let _ = socket.send(Message::Close(Some(frame))).await;
+                drop(socket.send(Message::Close(Some(frame))).await);
                 return;
             }
             // Deliberately ignore revocations here to exercise gateway-owned cancellation.
@@ -1987,7 +1987,7 @@ srv.serve_forever()
     let tcp_ws = tokio::net::TcpStream::connect(bridge_addr).await.unwrap();
     let (mut ws_stream, ws_resp) = client_async(ws_req, tcp_ws).await.unwrap();
     assert_eq!(ws_resp.status(), 101);
-    let _ = ws_stream.close(None).await;
+    drop(ws_stream.close(None).await);
 
     // Record sidecar & cloudflared PIDs from quick_tunnel.json.
     let saved_meta: Value =
@@ -2059,5 +2059,5 @@ srv.serve_forever()
     }
 
     drop(occupied_tcp);
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
 }

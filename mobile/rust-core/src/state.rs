@@ -127,6 +127,7 @@ struct UiSnapshotView<'a> {
     last_command_ack: &'a Option<CommandAckState>,
 }
 
+#[optimize(speed)]
 fn timestamp_key(time: &str) -> Option<(i64, &str)> {
     let n = |r: std::ops::Range<usize>| time.get(r)?.parse::<i64>().ok();
     let (mut y, mo, d, h, mi, s) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
@@ -148,6 +149,7 @@ impl<'a> Timestamp<'a> {
     fn of(raw: &'a str) -> Self { timestamp_key(raw).map_or(Self::Raw(raw), |(s, f)| Self::Utc(s, f)) }
 }
 
+#[optimize(speed)]
 fn sort_thread_summaries(threads: &mut [HarnessThreadSummary]) -> usize {
     fn key(t: &HarnessThreadSummary) -> (u8, Reverse<Timestamp<'_>>, &str) {
         let rank = match t.status { ThreadRunStatus::NeedsApproval => 0, ThreadRunStatus::Running | ThreadRunStatus::Stopping => 1, _ => 2 };
@@ -166,7 +168,17 @@ fn derive_workspaces(threads: &[HarnessThreadSummary], sessions: &[RemoteRecentS
     for (_, path, project, provider) in cands {
         let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else { continue };
         if !seen.insert((path, provider)) { continue; }
-        let project = project.or_else(|| path.trim_end_matches('/').rsplit('/').next()).unwrap_or_default().to_owned();
+        let trimmed = path.trim_end_matches('/');
+        let project = project
+            .or_else(|| {
+                trimmed
+                    .as_bytes()
+                    .rsplit_once(|&b| b == b'/')
+                    .and_then(|(_, base)| std::str::from_utf8(base).ok())
+                    .or(Some(trimmed))
+            })
+            .unwrap_or_default()
+            .to_owned();
         out.push(RecentWorkspace { path: path.to_owned(), project, provider: provider.to_owned() });
     }
     out
@@ -184,13 +196,16 @@ impl MobileUiState {
         true
     }
 
+    #[optimize(speed)]
     fn merge_alert(&mut self, alert: MobileAlert) -> bool {
         const CAP: usize = 64;
         let head_changed = self.advance_alert_head(&alert.stream_id, alert.seq);
         let Err(idx) = self.recent_alerts.binary_search_by_key(&alert.seq, |e| e.seq) else { return head_changed };
         if idx == 0 && self.recent_alerts.len() == CAP { return head_changed; }
         self.recent_alerts.insert(idx, alert);
-        if self.recent_alerts.len() > CAP { self.recent_alerts.remove(0); }
+        if self.recent_alerts.len() > CAP {
+            self.recent_alerts.try_remove(0);
+        }
         true
     }
 }
@@ -278,6 +293,7 @@ fn preview_text(text: &str, limit: usize) -> String {
     out
 }
 
+#[optimize(speed)]
 fn update_summary_in(
     ui: &mut MobileUiState, discovered: &mut HashSet<String>,
     threads_dirty: &mut bool, cwds_dirty: &mut bool, summary: &HarnessThreadSummary,
@@ -416,6 +432,18 @@ impl Inner {
 #[derive(Default)]
 pub struct MobileStateStore(Mutex<Inner>);
 
+impl std::fmt::Debug for MobileStateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("MobileStateStore")
+            .field("version", &inner.ui.version)
+            .field("connection", &inner.ui.connection)
+            .field("selected_thread_id", &inner.ui.selected_thread_id)
+            .field_with("threads", |f| write!(f, "{} cached", inner.ui.threads.len()))
+            .finish()
+    }
+}
+
 impl MobileStateStore {
     fn lock(&self) -> MutexGuard<'_, Inner> { self.0.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn version(&self) -> u64 { self.lock().ui.version }
@@ -481,6 +509,7 @@ impl MobileStateStore {
         }
     }
 
+    #[optimize(speed)]
     pub fn apply_server_msg(&self, msg: WsServerMsg) -> Vec<SubscribeTarget> {
         let mut inner = self.lock();
         match msg {
@@ -494,6 +523,7 @@ impl MobileStateStore {
                     inner.ordered.clear();
                     inner.awaiting_snapshot.clear();
                     inner.gap_buffered.clear();
+                    inner.discovered.clear();
                 } else {
                     let heads: HashMap<_, _> = threads.iter().map(|t| (&t.thread_id, t)).collect();
                     inner.awaiting_snapshot.retain(|id| heads.contains_key(id));
@@ -777,6 +807,7 @@ impl MobileStateStore {
         inner.ui.selected_thread_id.iter().map(|id| inner.cursor(id)).collect()
     }
 
+    #[optimize(speed)]
     pub(crate) fn drain_snapshot_arc(&self) -> Arc<String> {
         let mut inner = self.lock();
         if let Some((v, ref json)) = inner.cached_json && v == inner.ui.version { return Arc::clone(json); }
@@ -949,11 +980,12 @@ mod tests {
         store.apply_bootstrap(bootstrap(&[]));
         assert!(view(&store)["selected_thread_id"].is_null() && view(&store)["active_snapshot"].is_null() && store.subscriptions_for_reconnect().is_empty());
 
-        // Newly discovered thread survives one older poll, then is removed on the next.
+        // Newly discovered thread survives one older poll (even across a same-epoch capability Hello), then is removed on the next.
         let store = MobileStateStore::default();
         store.apply_server_msg(hello(vec![snapshot("old").thread]));
         store.apply_server_msg(WsServerMsg::Snapshot { snapshot: snapshot("created") });
         store.select_thread(Some("created".into()));
+        store.apply_server_msg(hello(vec![snapshot("old").thread, snapshot("created").thread]));
         store.apply_bootstrap(bootstrap(&["old"]));
         assert!(ids(&view(&store)) == ["created", "old"] && view(&store)["selected_thread_id"] == "created");
         store.apply_bootstrap(bootstrap(&["old"]));
@@ -1332,10 +1364,18 @@ mod tests {
     fn preview_text_matches_collapse_then_truncate() {
         for text in ["", "  \n ", "one", " 안녕  하세요\n🚀\tnocap ", "a b c d e f g", "abcdefgh ij"] {
             for limit in 0..12 {
-                let expected: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(limit).collect();
+                let expected: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into_chars()
+                    .take(limit)
+                    .collect();
                 assert_eq!(preview_text(text, limit), expected);
             }
         }
+        let store = MobileStateStore::default();
+        assert!(format!("{store:?}").contains("threads: 0 cached"));
     }
 
     #[test]

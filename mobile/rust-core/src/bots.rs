@@ -58,6 +58,10 @@ fn bots_http_client() -> Result<Arc<reqwest::Client>, String> {
     Ok(client)
 }
 
+pub(crate) fn reset_bots_http_client() {
+    *BOTS_HTTP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn run_blocking<T: Send>(future: impl Future<Output = Result<T, String>> + Send) -> Result<T, String> {
     let rt = bots_runtime()?;
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -68,6 +72,7 @@ fn run_blocking<T: Send>(future: impl Future<Output = Result<T, String>> + Send)
     }
 }
 
+#[optimize(size)]
 fn json_envelope(res: Result<Value, String>) -> String {
     res.unwrap_or_else(|error| json!({ "ok": false, "error": error })).to_string()
 }
@@ -179,6 +184,7 @@ struct ErrorProbe<'a> {
     message: Option<&'a str>,
 }
 
+#[optimize(size)]
 fn parse_error_code(bytes: &[u8], status: reqwest::StatusCode, scope: ScopeKind) -> String {
     if let Ok(probe) = serde_json::from_slice::<ErrorProbe<'_>>(bytes) {
         let code = if probe.op == Some("error") { probe.code } else { probe.error };
@@ -204,15 +210,19 @@ fn parse_error_code(bytes: &[u8], status: reqwest::StatusCode, scope: ScopeKind)
 /// Projects any raw filesystem path or project string down to its final folder basename only,
 /// ensuring raw Mac home directories (e.g. `/Users/alice/work/repo`) never cross into mobile UI.
 pub fn project_folder_basename(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let trimmed = raw
+        .trim()
+        .trim_prefix("\\\\?\\")
+        .trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
     }
-    let last = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
+    // `/` and `\` are single-byte ASCII separators, so `base` always begins on a UTF-8 boundary.
+    let base_bytes = trimmed
+        .as_bytes()
+        .rsplit_once(|&b| b == b'/' || b == b'\\')
+        .map_or(trimmed.as_bytes(), |(_, base)| base);
+    let last = std::str::from_utf8(base_bytes).ok()?.trim();
     if last.is_empty()
         || last == "."
         || last == ".."
@@ -239,13 +249,23 @@ fn extract_reason_code(val: &Value) -> Option<String> {
     }
 }
 
-fn format_schedule_summary(schedule_obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<i64>, String, Option<i64>, Option<i64>, Option<String>) {
-    let tz = schedule_obj
+struct ScheduleSummary {
+    kind: Option<String>,
+    cron_expr: Option<String>,
+    interval_mins: Option<i64>,
+    timezone: String,
+    active_hours_start: Option<i64>,
+    active_hours_end: Option<i64>,
+    summary: Option<String>,
+}
+
+fn format_schedule_summary(schedule_obj: &Map<String, Value>) -> ScheduleSummary {
+    let timezone = schedule_obj
         .get("timezone")
         .and_then(Value::as_str)
         .unwrap_or("local")
         .to_owned();
-    let (ah_start, ah_end) = schedule_obj
+    let (active_hours_start, active_hours_end) = schedule_obj
         .get("active_hours")
         .and_then(Value::as_object)
         .map(|ah| {
@@ -285,9 +305,18 @@ fn format_schedule_summary(schedule_obj: &Map<String, Value>) -> (Option<String>
         Some("manual_only") => Some("manual".into()),
         _ => None,
     };
-    (kind, cron_expr, interval_mins, tz, ah_start, ah_end, summary)
+    ScheduleSummary {
+        kind,
+        cron_expr,
+        interval_mins,
+        timezone,
+        active_hours_start,
+        active_hours_end,
+        summary,
+    }
 }
 
+#[optimize(size)]
 fn normalize_bot_summary(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let spec = obj.get("spec").and_then(Value::as_object);
@@ -315,24 +344,23 @@ fn normalize_bot_summary(raw: &Value) -> Option<Value> {
         .unwrap_or_default();
 
     let schedule_map = field("schedule").and_then(Value::as_object);
-    let (sched_kind, cron_expr, interval_mins, tz, ah_start, ah_end, computed_sched_summary) =
-        if let Some(sm) = schedule_map {
-            format_schedule_summary(sm)
-        } else {
-            (
-                field("schedule_kind").and_then(Value::as_str).map(ToOwned::to_owned),
-                field("cron_expr").and_then(Value::as_str).map(ToOwned::to_owned),
-                field("interval_mins").and_then(Value::as_i64),
-                field("timezone").and_then(Value::as_str).unwrap_or("local").to_owned(),
-                field("active_hours_start").and_then(Value::as_i64),
-                field("active_hours_end").and_then(Value::as_i64),
-                None,
-            )
-        };
+    let sched = if let Some(sm) = schedule_map {
+        format_schedule_summary(sm)
+    } else {
+        ScheduleSummary {
+            kind: field("schedule_kind").and_then(Value::as_str).map(ToOwned::to_owned),
+            cron_expr: field("cron_expr").and_then(Value::as_str).map(ToOwned::to_owned),
+            interval_mins: field("interval_mins").and_then(Value::as_i64),
+            timezone: field("timezone").and_then(Value::as_str).unwrap_or("local").to_owned(),
+            active_hours_start: field("active_hours_start").and_then(Value::as_i64),
+            active_hours_end: field("active_hours_end").and_then(Value::as_i64),
+            summary: None,
+        }
+    };
     let schedule_summary = field("schedule_summary")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or(computed_sched_summary);
+        .or(sched.summary);
 
     let gate = field("gate").and_then(Value::as_object);
     let min_surplus_pct = obj
@@ -389,20 +417,20 @@ fn normalize_bot_summary(raw: &Value) -> Option<Value> {
     if let Some(ss) = schedule_summary {
         out.insert("schedule_summary".into(), json!(ss));
     }
-    if let Some(sk) = sched_kind {
+    if let Some(sk) = sched.kind {
         out.insert("schedule_kind".into(), json!(sk));
     }
-    if let Some(ce) = cron_expr {
+    if let Some(ce) = sched.cron_expr {
         out.insert("cron_expr".into(), json!(ce));
     }
-    if let Some(im) = interval_mins {
+    if let Some(im) = sched.interval_mins {
         out.insert("interval_mins".into(), json!(im));
     }
-    out.insert("timezone".into(), json!(tz));
-    if let Some(s) = ah_start {
+    out.insert("timezone".into(), json!(sched.timezone));
+    if let Some(s) = sched.active_hours_start {
         out.insert("active_hours_start".into(), json!(s));
     }
-    if let Some(e) = ah_end {
+    if let Some(e) = sched.active_hours_end {
         out.insert("active_hours_end".into(), json!(e));
     }
     out.insert("min_surplus_pct".into(), json!(min_surplus_pct));
@@ -483,6 +511,7 @@ fn cap_mobile_text(raw: &str, max_bytes: usize) -> String {
     capped
 }
 
+#[optimize(size)]
 fn normalize_run_summary(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj.get("id").and_then(Value::as_str)?.trim();
@@ -506,6 +535,7 @@ fn normalize_run_summary(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+#[optimize(size)]
 fn normalize_dry_run_report(raw: &Value) -> Option<Value> {
     let target = raw
         .get("dry_run")
@@ -539,6 +569,7 @@ fn normalize_dry_run_report(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+#[optimize(size)]
 fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let id = obj.get("id").and_then(Value::as_str)?.trim();
@@ -595,34 +626,40 @@ async fn send_request_once(
 
 /// Tries the candidates in order, one at a time. A GET moves on after any path failure. A mutation
 /// carries no command id, so it moves on only when the Mac provably never received it.
+struct BotEndpointReq<'a> {
+    method: reqwest::Method,
+    segments: &'a [&'a str],
+    query: &'a [(&'a str, &'a str)],
+    timeout: Duration,
+    body: Option<&'a Value>,
+    retry_transient_get: bool,
+}
+
 async fn request_across_candidates(
     bases: &[String],
     auth: &HeaderValue,
-    method: reqwest::Method,
-    segments: &[&str],
-    query: &[(&str, &str)],
-    timeout: Duration,
-    body: Option<&Value>,
-    retry_transient_get: bool,
+    req: BotEndpointReq<'_>,
 ) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
     let client = bots_http_client()?;
     let mut last_err = "mac_unreachable".to_owned();
     let mut path_answer = None;
     for base in bases {
-        let url = build_remote_url(base, segments, query)?;
-        let mut resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
-        if retry_transient_get
-            && method == reqwest::Method::GET
+        let url = build_remote_url(base, req.segments, req.query)?;
+        let mut resp_res =
+            send_request_once(&client, req.method.clone(), &url, auth, req.timeout, req.body).await;
+        if req.retry_transient_get
+            && req.method == reqwest::Method::GET
             && matches!(&resp_res, Ok(r) if path_failure(r.status()))
         {
             sleep(Duration::from_millis(250)).await;
-            resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
+            resp_res =
+                send_request_once(&client, req.method.clone(), &url, auth, req.timeout, req.body).await;
         }
         match resp_res {
             Ok(resp) => {
                 let status = resp.status();
                 let bytes = read_bounded_response_bytes(resp, MAX_REMOTE_HTTP_BODY_BYTES).await?;
-                let try_next = if method == reqwest::Method::GET { path_failure(status) } else { rejected_at_edge(status, &bytes) };
+                let try_next = if req.method == reqwest::Method::GET { path_failure(status) } else { rejected_at_edge(status, &bytes) };
                 let answer = (base.clone(), status, bytes);
                 if !try_next {
                     return Ok(answer);
@@ -634,7 +671,7 @@ async fn request_across_candidates(
                     return Err("tls_verification_failed".into());
                 }
                 let code = classify_transport_err(&err);
-                if method != reqwest::Method::GET && !err.is_connect() {
+                if req.method != reqwest::Method::GET && !err.is_connect() {
                     return Err(code.into());
                 }
                 last_err = code.into();
@@ -644,18 +681,21 @@ async fn request_across_candidates(
     path_answer.ok_or(last_err)
 }
 
+#[optimize(size)]
 pub fn fetch_remote_bots(endpoint: &str, bearer: &str) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
         let (active_base, status, bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::GET,
-            &["bots"],
-            &[],
-            BOTS_GET_TIMEOUT,
-            None,
-            true,
+            BotEndpointReq {
+                method: reqwest::Method::GET,
+                segments: &["bots"],
+                query: &[],
+                timeout: BOTS_GET_TIMEOUT,
+                body: None,
+                retry_transient_get: true,
+            },
         )
         .await?;
         if !status.is_success() {
@@ -694,12 +734,14 @@ pub fn fetch_remote_bots(endpoint: &str, bearer: &str) -> String {
             match request_across_candidates(
                 std::slice::from_ref(&active_base),
                 &auth,
-                reqwest::Method::GET,
-                &["bots", "needs-you"],
-                &[("status", "pending")],
-                BOTS_GET_TIMEOUT,
-                None,
-                false,
+                BotEndpointReq {
+                    method: reqwest::Method::GET,
+                    segments: &["bots", "needs-you"],
+                    query: &[("status", "pending")],
+                    timeout: BOTS_GET_TIMEOUT,
+                    body: None,
+                    retry_transient_get: false,
+                },
             )
             .await
             {
@@ -739,6 +781,7 @@ pub fn fetch_remote_bots(endpoint: &str, bearer: &str) -> String {
     }))
 }
 
+#[optimize(size)]
 pub fn fetch_remote_bot_runs(endpoint: &str, bearer: &str, bot_id: &str, limit: i32) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
@@ -747,12 +790,14 @@ pub fn fetch_remote_bot_runs(endpoint: &str, bearer: &str, bot_id: &str, limit: 
         let (_, status, bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::GET,
-            &["bots", bot_id, "runs"],
-            &[("limit", &clamped)],
-            BOTS_GET_TIMEOUT,
-            None,
-            true,
+            BotEndpointReq {
+                method: reqwest::Method::GET,
+                segments: &["bots", bot_id, "runs"],
+                query: &[("limit", &clamped)],
+                timeout: BOTS_GET_TIMEOUT,
+                body: None,
+                retry_transient_get: true,
+            },
         )
         .await?;
         if !status.is_success() {
@@ -772,6 +817,7 @@ pub fn fetch_remote_bot_runs(endpoint: &str, bearer: &str, bot_id: &str, limit: 
     }))
 }
 
+#[optimize(size)]
 pub fn dry_run_remote_bot(endpoint: &str, bearer: &str, bot_id: &str) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
@@ -779,12 +825,14 @@ pub fn dry_run_remote_bot(endpoint: &str, bearer: &str, bot_id: &str) -> String 
         let (active_base, mut status, mut bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::GET,
-            &["bots", bot_id, "dry-run"],
-            &[],
-            BOTS_GET_TIMEOUT,
-            None,
-            true,
+            BotEndpointReq {
+                method: reqwest::Method::GET,
+                segments: &["bots", bot_id, "dry-run"],
+                query: &[],
+                timeout: BOTS_GET_TIMEOUT,
+                body: None,
+                retry_transient_get: true,
+            },
         )
         .await?;
         if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
@@ -792,12 +840,14 @@ pub fn dry_run_remote_bot(endpoint: &str, bearer: &str, bot_id: &str) -> String 
             let (_, post_status, post_bytes) = request_across_candidates(
                 std::slice::from_ref(&active_base),
                 &auth,
-                reqwest::Method::POST,
-                &["bots", bot_id, "dry-run"],
-                &[],
-                BOTS_GET_TIMEOUT,
-                Some(&empty),
-                false,
+                BotEndpointReq {
+                    method: reqwest::Method::POST,
+                    segments: &["bots", bot_id, "dry-run"],
+                    query: &[],
+                    timeout: BOTS_GET_TIMEOUT,
+                    body: Some(&empty),
+                    retry_transient_get: false,
+                },
             )
             .await?;
             status = post_status;
@@ -815,6 +865,7 @@ pub fn dry_run_remote_bot(endpoint: &str, bearer: &str, bot_id: &str) -> String 
     }))
 }
 
+#[optimize(size)]
 pub fn trigger_remote_bot_run(endpoint: &str, bearer: &str, bot_id: &str) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
@@ -823,12 +874,14 @@ pub fn trigger_remote_bot_run(endpoint: &str, bearer: &str, bot_id: &str) -> Str
         let (_, status, bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::POST,
-            &["bots", bot_id, "run"],
-            &[],
-            BOTS_MUTATE_TIMEOUT,
-            Some(&payload),
-            false,
+            BotEndpointReq {
+                method: reqwest::Method::POST,
+                segments: &["bots", bot_id, "run"],
+                query: &[],
+                timeout: BOTS_MUTATE_TIMEOUT,
+                body: Some(&payload),
+                retry_transient_get: false,
+            },
         )
         .await?;
         if !status.is_success() {
@@ -887,6 +940,7 @@ pub fn trigger_remote_bot_run(endpoint: &str, bearer: &str, bot_id: &str) -> Str
     }))
 }
 
+#[optimize(size)]
 pub fn toggle_remote_bot(endpoint: &str, bearer: &str, bot_id: &str, enabled: bool) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
@@ -895,12 +949,14 @@ pub fn toggle_remote_bot(endpoint: &str, bearer: &str, bot_id: &str, enabled: bo
         let (_, status, bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::POST,
-            &["bots", bot_id, "toggle"],
-            &[],
-            BOTS_MUTATE_TIMEOUT,
-            Some(&payload),
-            false,
+            BotEndpointReq {
+                method: reqwest::Method::POST,
+                segments: &["bots", bot_id, "toggle"],
+                query: &[],
+                timeout: BOTS_MUTATE_TIMEOUT,
+                body: Some(&payload),
+                retry_transient_get: false,
+            },
         )
         .await?;
         if !status.is_success() {
@@ -930,6 +986,7 @@ pub fn toggle_remote_bot(endpoint: &str, bearer: &str, bot_id: &str, enabled: bo
     }))
 }
 
+#[optimize(size)]
 pub fn respond_remote_needs_you(
     endpoint: &str,
     bearer: &str,
@@ -951,12 +1008,14 @@ pub fn respond_remote_needs_you(
         let (_, status, bytes) = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::POST,
-            &["bots", "needs-you", item_id, "respond"],
-            &[],
-            BOTS_MUTATE_TIMEOUT,
-            Some(&payload_val),
-            false,
+            BotEndpointReq {
+                method: reqwest::Method::POST,
+                segments: &["bots", "needs-you", item_id, "respond"],
+                query: &[],
+                timeout: BOTS_MUTATE_TIMEOUT,
+                body: Some(&payload_val),
+                retry_transient_get: false,
+            },
         )
         .await?;
         if !status.is_success() {
@@ -1139,9 +1198,9 @@ mod tests {
                         body: String::from_utf8_lossy(&buf[header_end..buf.len().min(header_end + content_len)]).into_owned(),
                     };
                     let reply = handler(&req);
-                    let _ = tx.send(req);
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                    let _ = stream.shutdown().await;
+                    drop(tx.send(req));
+                    drop(stream.write_all(reply.as_bytes()).await);
+                    drop(stream.shutdown().await);
                 });
             }
         });
@@ -1153,9 +1212,10 @@ mod tests {
         assert_eq!(project_folder_basename("/Users/alice/secret/nocap"), Some("nocap".into()));
         assert_eq!(project_folder_basename("/Users/alice/secret/nocap/"), Some("nocap".into()));
         assert_eq!(project_folder_basename("C:\\Users\\alice\\work\\nocap\\"), Some("nocap".into()));
+        assert_eq!(project_folder_basename("\\\\?\\C:\\Users\\alice\\work\\nocap\\"), Some("nocap".into()));
         assert_eq!(project_folder_basename("nocap-mobile"), Some("nocap-mobile".into()));
         assert_eq!(project_folder_basename("/Users/홍길동/프로젝트/노캡"), Some("노캡".into()));
-        for invalid in ["", "   ", "/", "///", ".", "..", "~", "C:", "C:\\"] {
+        for invalid in ["", "   ", "/", "///", ".", "..", "~", "C:", "C:\\", "\\\\?\\C:\\"] {
             assert_eq!(project_folder_basename(invalid), None, "expected None for {invalid:?}");
         }
     }
@@ -1473,7 +1533,7 @@ mod tests {
                         .next()
                         .unwrap_or_default()
                         .to_owned();
-                    let _ = tx.send(first_line);
+                    drop(tx.send(first_line));
                     // Close socket immediately after receiving the request without sending HTTP headers.
                     drop(stream);
                 });
@@ -1510,7 +1570,7 @@ mod tests {
             while let Ok(mut stream) = stalling_listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf).await;
+                    drop(stream.read(&mut buf).await);
                     sleep(Duration::from_millis(400)).await;
                 });
             }
@@ -1521,12 +1581,14 @@ mod tests {
         let timed_out_post = request_across_candidates(
             &bases,
             &auth,
-            reqwest::Method::POST,
-            &["bots", "bot-1", "toggle"],
-            &[],
-            Duration::from_millis(120),
-            Some(&payload),
-            false,
+            BotEndpointReq {
+                method: reqwest::Method::POST,
+                segments: &["bots", "bot-1", "toggle"],
+                query: &[],
+                timeout: Duration::from_millis(120),
+                body: Some(&payload),
+                retry_transient_get: false,
+            },
         )
         .await;
         assert_eq!(timed_out_post.unwrap_err(), "mac_unreachable");

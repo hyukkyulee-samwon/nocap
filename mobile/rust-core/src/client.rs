@@ -77,7 +77,7 @@ type OnChange = Arc<dyn Fn(u64) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollError { Unauthorized, Unavailable }
 #[derive(Debug)]
-enum BootstrapOutcome { Updated(RemoteBootstrap), Unchanged }
+enum BootstrapOutcome { Updated(Box<RemoteBootstrap>), Unchanged }
 type Polled = Result<BootstrapOutcome, PollError>;
 type BootstrapFetch = Pin<Box<dyn Future<Output = Polled> + Send>>;
 type BootstrapSource = dyn Fn() -> BootstrapFetch + Send + Sync;
@@ -154,6 +154,7 @@ fn reset_http_clients() {
     TUNNEL_PINS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     PINNED_HTTP.lock().unwrap_or_else(|e| e.into_inner()).clear();
     *pool = fresh;
+    crate::bots::reset_bots_http_client();
 }
 
 fn pinned_http_client(host: &str, addr: SocketAddr) -> reqwest::Result<reqwest::Client> {
@@ -256,7 +257,9 @@ struct HotFrame {
     delta: Option<RemoteSessionDelta>,
 }
 
+#[optimize(speed)]
 fn decode_msg(data: &[u8]) -> Option<WsServerMsg> {
+    let data = data.trim_prefix(b"\xef\xbb\xbf".as_slice());
     let hot = serde_json::from_slice::<HotFrame>(data).ok().and_then(|f| match f.op {
         HotOp::Event => f.event.map(|event| WsServerMsg::Event { event }),
         HotOp::Snapshot => f.snapshot.map(|snapshot| WsServerMsg::Snapshot { snapshot }),
@@ -288,6 +291,7 @@ fn unreadable(data: &[u8]) -> Result<Frame, DisconnectReason> {
     }
 }
 
+#[optimize(speed)]
 fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectReason> {
     let frame = frame.ok_or(DisconnectReason::ServerClose)?.map_err(classify_error)?;
     let data = match &frame {
@@ -515,7 +519,7 @@ fn remote_bootstrap(http_base: &str, auth: HeaderValue, tunnel: Option<Tunnel>) 
                     let parsed: RemoteBootstrap = serde_json::from_slice(&body).map_err(|_| PollError::Unavailable)?;
                     // A later 304 must refer to the list just parsed, never to an older one.
                     *cached_etag.lock().unwrap_or_else(|e| e.into_inner()) = next_etag;
-                    Ok(BootstrapOutcome::Updated(parsed))
+                    Ok(BootstrapOutcome::Updated(Box::new(parsed)))
                 }
                 _ => Err(PollError::Unavailable),
             }
@@ -549,8 +553,29 @@ struct Route {
     tunnels: HashMap<usize, Tunnel>,
 }
 
+impl std::fmt::Debug for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Route")
+            .field("candidates", &self.candidates)
+            .field("active_idx", &self.active_idx)
+            .field_with("auth", |f| f.write_str("<redacted>"))
+            .field("tunnels", &self.tunnels)
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 struct DialTarget { urls: NormalizedEndpoints, auth: HeaderValue, tunnel: Option<Tunnel> }
+
+impl std::fmt::Debug for DialTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialTarget")
+            .field("urls", &self.urls)
+            .field_with("auth", |f| f.write_str("<redacted>"))
+            .field("tunnel", &self.tunnel)
+            .finish()
+    }
+}
 
 impl Route {
     fn new(endpoint: &str, bearer: &str) -> Result<Self, String> {
@@ -689,6 +714,7 @@ async fn handshake(target: DialTarget, mut outage: Outage) -> (Outage, Result<So
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Race {
     Won(usize, Socket),
     /// Every attempted candidate, in dial order.
@@ -1215,7 +1241,7 @@ impl Shared {
                             bg_bootstrap_pending = repoll;
                             bootstrap_retries = 0;
                             let (c, stale_targets) = self.current(generation, |control| {
-                                let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(b);
+                                let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(*b);
                                 if let Some(route) = &mut control.route { route.adopt_advertised(endpoints); }
                                 let stale = if mode.background { Vec::new() } else { self.state.stale_selected_resync() };
                                 (c, stale)
@@ -1397,6 +1423,16 @@ impl Shared {
 
 pub struct MobileCoreEngine { shared: Arc<Shared> }
 
+impl std::fmt::Debug for MobileCoreEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileCoreEngine")
+            .field("generation", &self.shared.generation.load(Ordering::Relaxed))
+            .field("power_mode", &self.shared.power_mode())
+            .field_with("state_version", |f| write!(f, "{}", self.shared.state.version()))
+            .finish()
+    }
+}
+
 impl MobileCoreEngine {
     pub fn new(on_change: OnChange) -> Result<Self, String> {
         let _ = shared_runtime()?;
@@ -1417,7 +1453,7 @@ impl MobileCoreEngine {
             if mode.background == background {
                 return false;
             }
-            mode.background = background;
+            mode.background.toggle();
             true
         });
     }
@@ -1427,7 +1463,7 @@ impl MobileCoreEngine {
             if mode.network_available == available {
                 return false;
             }
-            mode.network_available = available;
+            mode.network_available.toggle();
             if !available {
                 mode.network_epoch = mode.network_epoch.wrapping_add(1);
             }
@@ -1479,7 +1515,7 @@ impl MobileCoreEngine {
         let (shared, previous, (cancel, cancelled)) = (self.shared.clone(), control.task.take(), oneshot::channel());
         control.cancel = Some(cancel);
         control.task = Some(rt.spawn(async move {
-            if let Some(prev) = previous { let _ = prev.await; }
+            if let Some(prev) = previous { drop(prev.await); }
             tokio::select! { biased; _ = cancelled => {}, _ = shared.reconnect(generation) => {} }
         }));
     }
@@ -1504,7 +1540,8 @@ impl MobileCoreEngine {
     pub(crate) fn drain_snapshot_arc(&self) -> Arc<String> { self.shared.state.drain_snapshot_arc() }
     pub fn drain_snapshot_json(&self) -> String { self.shared.state.drain_snapshot_json() }
     pub fn pair_device(ep: &str, code: &str, name: &str) -> String { Self::pair_device_replacing(ep, code, name, None) }
-    pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_id: &str) -> String {
+    #[optimize(size)]
+pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_id: &str) -> String {
         fetch_session_transcript(ep, bearer, provider, session_id)
     }
 
@@ -1576,6 +1613,7 @@ impl MobileCoreEngine {
         }
     }
 
+    #[optimize(size)]
     pub fn pair_device_replacing(ep: &str, code: &str, name: &str, replace_bearer: Option<&str>) -> String {
         json_result(run_blocking(async {
             let urls = validate_endpoint_url(ep)?;
@@ -1591,6 +1629,7 @@ impl Drop for MobileCoreEngine { fn drop(&mut self) { self.shutdown(); } }
 #[derive(Deserialize, Serialize)]
 struct PairResponse { device_id: String, bearer_token: String, allow_write: bool, allow_approvals: bool }
 
+#[optimize(size)]
 fn json_result(res: Result<Value, String>) -> String {
     res.unwrap_or_else(|error| json!({"ok": false, "error": error})).to_string()
 }
@@ -1663,6 +1702,7 @@ fn remote_path(segments: &[&str]) -> Result<String, String> {
     Ok(url.path().to_owned())
 }
 
+#[optimize(size)]
 pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_id: &str) -> String {
     json_result(run_blocking(async {
         let auth = bearer_header(bearer)?;
@@ -1691,6 +1731,7 @@ enum RemoteRequest<'a> {
 }
 
 impl RemoteRequest<'_> {
+    #[optimize(size)]
     fn execute(&self, ep: &str, bearer: &str, timeout_secs: u64) -> String {
         json_result(run_blocking(async {
             let auth = bearer_header(bearer)?;
@@ -1732,6 +1773,7 @@ impl RemoteRequest<'_> {
         }))
     }
 
+    #[optimize(size)]
     fn parse_reply(&self, status: reqwest::StatusCode, body: Value) -> Result<Value, String> {
         if !status.is_success() || body["ok"] == false {
             if let Some(err) = body["error"].as_str().or_else(|| body["message"].as_str()) { return Err(err.into()); }
@@ -1807,7 +1849,12 @@ fn sanitize_attachment_mime(mime: &str) -> String {
 }
 
 fn infer_attachment_kind(mime: &str, name: &str) -> &'static str {
-    let norm = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let head = mime
+        .as_bytes()
+        .split_once(|&b| b == b';')
+        .and_then(|(h, _)| std::str::from_utf8(h).ok())
+        .unwrap_or(mime);
+    let norm = head.trim().to_ascii_lowercase();
     if norm.starts_with("image/") { return "image"; }
     if norm.starts_with("video/") { return "video"; }
     if norm.starts_with("audio/") { return "audio"; }
@@ -1826,6 +1873,7 @@ fn infer_attachment_kind(mime: &str, name: &str) -> &'static str {
     }
 }
 
+#[optimize(size)]
 pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_name: &str, mime: &str) -> String {
     json_result(run_blocking(async {
         let auth = bearer_header(bearer)?;
@@ -1841,7 +1889,7 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
         if bytes.len() as u64 > MAX_ATTACHMENT_UPLOAD_BYTES { return Err("attachment_too_large".into()); }
         let actual_size = bytes.len() as u64;
 
-        let clean_name = file_name.trim().strip_prefix('/').unwrap_or(file_name.trim());
+        let clean_name = file_name.trim().trim_prefix('/');
         let display_name = if clean_name.is_empty() {
             path.file_name().and_then(|n| n.to_str()).unwrap_or("attachment")
         } else {
@@ -1891,6 +1939,7 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
     }))
 }
 
+#[optimize(size)]
 pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, dest_path: &str) -> String {
     json_result(run_blocking(async {
         let auth = bearer_header(bearer)?;
@@ -1940,11 +1989,11 @@ pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, d
         }.await;
         drop(file);
         if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
+            drop(std::fs::remove_file(&tmp_path));
             return Err(err);
         }
         if std::fs::rename(&tmp_path, dest).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+            drop(std::fs::remove_file(&tmp_path));
             return Err("file_write_failed".into());
         }
         Ok(json!({ "ok": true, "path": dest_trimmed, "size": total }))
@@ -2080,9 +2129,9 @@ mod tests {
                     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
                         match s.read(&mut chunk).await { Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]), _ => return }
                     }
-                    let _ = seen.send(String::from_utf8_lossy(&head).into_owned());
-                    let _ = s.write_all(reply.as_bytes()).await;
-                    let _ = s.shutdown().await;
+                    drop(seen.send(String::from_utf8_lossy(&head).into_owned()));
+                    drop(s.write_all(reply.as_bytes()).await);
+                    drop(s.shutdown().await);
                 });
             }
         });
@@ -2103,13 +2152,13 @@ mod tests {
                     let head = s.fill_buf().await.unwrap();
                     let len = head.len();
                     let hs = String::from_utf8_lossy(head).to_lowercase();
-                    let _ = seen.send(hs.clone());
+                    drop(seen.send(hs.clone()));
                     if let Some(reply) = reply {
                         s.read_exact(&mut vec![0; len]).await.unwrap();
                         s.write_all(reply.as_bytes()).await.unwrap();
                     } else if hs.starts_with("get /api/remote/bootstrap ") {
                         let r = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{index}", index.len());
-                        s.read_exact(&mut vec![0; len]).await.unwrap(); s.write_all(r.as_bytes()).await.unwrap(); let _ = s.shutdown().await;
+                        s.read_exact(&mut vec![0; len]).await.unwrap(); s.write_all(r.as_bytes()).await.unwrap(); drop(s.shutdown().await);
                     } else {
                         let mut sock = accept_async(s).await.unwrap();
                         sock.send(Message::text(greeting)).await.unwrap();
@@ -2245,7 +2294,7 @@ mod tests {
         assert!(original.same_channel(engine.shared.control().outbound.as_ref().unwrap()));
         let task = engine.shared.control().task.take().unwrap();
         task.abort();
-        let _ = task.await;
+        drop(task.await);
         engine.network_changed();
         eventually(&engine, |u| u["connection"]["status"] == "connected").await;
         assert_eq!(generation(), 2);
@@ -2328,7 +2377,7 @@ mod tests {
             let n = polls.fetch_add(1, Ordering::Relaxed);
             Box::pin(async move {
                 if n.is_multiple_of(2) { return Err(PollError::Unauthorized); }
-                Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({"device":{"allow_write": n == 1}, "threads":[snapshot("t").thread]})).unwrap()))
+                Ok(BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({"device":{"allow_write": n == 1}, "threads":[snapshot("t").thread]})).unwrap())))
             })
         });
         let (mut peer, task) = link(&engine, source).await;
@@ -2529,7 +2578,7 @@ mod tests {
         let port = listener.addr().port();
         tokio::spawn(async move {
             let mut p = listener.accept().await.unwrap();
-            let _ = p.read(&mut [0; 4096]).await; let _ = p.write_all(b"HTTP/1.1 302 Found\r\n\r\n").await; let _ = p.shutdown().await;
+            drop(p.read(&mut [0; 4096]).await); drop(p.write_all(b"HTTP/1.1 302 Found\r\n\r\n").await); drop(p.shutdown().await);
         });
         let req = format!("wss://127.0.0.1:{port}/ws/chat").into_client_request().unwrap();
         let Err(err) = timeout(Duration::from_secs(5), dial(req, None)).await.unwrap() else { panic!("expected rustls error") };
@@ -2612,7 +2661,7 @@ mod tests {
         let source: Box<BootstrapSource> = Box::new(move || {
             let (tx, rx) = oneshot::channel();
             requests.send(tx).unwrap();
-            Box::pin(async { rx.await.map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) })
+            Box::pin(async { rx.await.map(Box::new).map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) })
         });
         let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![])).await;
@@ -2638,7 +2687,7 @@ mod tests {
         let (response, gate) = watch::channel(None::<RemoteBootstrap>);
         let source: Box<BootstrapSource> = Box::new(move || {
             let mut g = gate.clone();
-            Box::pin(async move { g.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()).map(BootstrapOutcome::Updated).ok_or(PollError::Unavailable) })
+            Box::pin(async move { g.wait_for(Option::is_some).await.ok().and_then(|v| v.clone()).map(Box::new).map(BootstrapOutcome::Updated).ok_or(PollError::Unavailable) })
         });
         let (mut peer, task) = link(&engine, source).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
@@ -2656,7 +2705,7 @@ mod tests {
         let engine = engine_viewing("t");
         let polls = Arc::new(AtomicU64::new(0));
         let c = polls.clone();
-        let src: Box<BootstrapSource> = Box::new(move || { c.fetch_add(1, Ordering::SeqCst); Box::pin(async { serde_json::from_value(json!({"threads": [snapshot("t").thread]})).map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) }) });
+        let src: Box<BootstrapSource> = Box::new(move || { c.fetch_add(1, Ordering::SeqCst); Box::pin(async { serde_json::from_value(json!({"threads": [snapshot("t").thread]})).map(Box::new).map(BootstrapOutcome::Updated).map_err(|_| PollError::Unavailable) }) });
         let (mut peer, task) = link(&engine, src).await;
         push(&mut peer, hello(vec![snapshot("t").thread])).await;
         assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
@@ -2958,7 +3007,7 @@ mod tests {
                 assert!(body["replace_device_id"] == "device" && body["replace_proof"] == "1d7a7338fe6b1e31c31ce0d6000d235c083f4a9ccaa9cbd25ca82d40744cf865" && !body.to_string().contains("test-secret"));
                 let nonce = body["client_nonce"].as_str().unwrap();
                 assert!(nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) && first_nonce.get_or_insert_with(|| nonce.to_owned()) == nonce);
-                let _ = s.write_all(resp.as_bytes()).await;
+                drop(s.write_all(resp.as_bytes()).await);
             }
         });
         let p = pair_with_retries(&Http::new(None, PAIR_ATTEMPT_TIMEOUT).unwrap(), &format!("http://{addr}"), "invite", "Phone", Some("ncp_device.test-secret"), &[Duration::from_millis(10); 3]).await.unwrap();
@@ -2968,7 +3017,7 @@ mod tests {
         let mut l = Listener::bind().await; let addr = l.addr();
         let hits = Arc::new(AtomicU64::new(0)); let h = hits.clone();
         let srv = tokio::spawn(async move {
-            while let Ok(mut s) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); let _ = s.read(&mut [0u8; 1024]).await; let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; }
+            while let Ok(mut s) = l.accept().await { h.fetch_add(1, Ordering::SeqCst); drop(s.read(&mut [0u8; 1024]).await); drop(s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await); }
         });
         assert!(pair_with_retries(&Http::new(None, PAIR_ATTEMPT_TIMEOUT).unwrap(), &format!("http://{addr}"), "bad", "Phone", None, &[Duration::from_millis(10); 2]).await.err().as_deref() == Some("pairing_rejected") && hits.load(Ordering::SeqCst) == 1);
         srv.abort();
@@ -3016,10 +3065,10 @@ mod tests {
             }).unwrap();
             let mut body = vec![0u8; len];
             s.read_exact(&mut body).await.unwrap();
-            let _ = tx.send((head, body));
+            drop(tx.send((head, body)));
             let resp = json!({"id": "att_01.png", "name": "사진.png", "mime": "image/png", "size": len, "kind": "image"});
-            let _ = s.write_all(http_reply("200 OK", &resp).as_bytes()).await;
-            let _ = s.shutdown().await;
+            drop(s.write_all(http_reply("200 OK", &resp).as_bytes()).await);
+            drop(s.shutdown().await);
         });
 
         let up_json: Value = serde_json::from_str(&upload_remote_attachment(&upload_base, "device-tok", src_file.to_str().unwrap(), "사진.png", "image/png")).unwrap();
@@ -3050,9 +3099,9 @@ mod tests {
             while !head.ends_with("\r\n\r\n") { assert_ne!(s.read_line(&mut head).await.unwrap(), 0); }
             assert!(head.starts_with("GET /api/remote/attachments/att_01.png "));
             let hdr = format!("HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len());
-            let _ = s.write_all(hdr.as_bytes()).await;
-            let _ = s.write_all(payload).await;
-            let _ = s.shutdown().await;
+            drop(s.write_all(hdr.as_bytes()).await);
+            drop(s.write_all(payload).await);
+            drop(s.shutdown().await);
         });
         let dest = dir.join("nested").join("att_01.png");
         let dl_json: Value = serde_json::from_str(&download_remote_attachment(&dl_base, "device-tok", "att_01.png", dest.to_str().unwrap())).unwrap();
@@ -3066,7 +3115,7 @@ mod tests {
         assert_eq!(nf_json["ok"], false);
         assert_eq!(nf_json["error"], "attachment_not_found");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]
@@ -3077,9 +3126,9 @@ mod tests {
         let bs: Box<BootstrapSource> = Box::new(move || {
             p.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
+                Ok(BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({
                     "capabilities": [], "cook_order": [], "threads": [snapshot("t1").thread]
-                })).unwrap()))
+                })).unwrap())))
             })
         });
         let expected_sub = WsClientMsg::Subscribe { targets: vec![SubscribeTarget { thread_id: "t1".into(), epoch: Some("a".into()), after_seq: 0 }] };
@@ -3118,7 +3167,7 @@ mod tests {
             while let Ok(stream) = listener.accept().await {
                 d.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    drop(ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await);
                     while ws.next().await.is_some() {}
                 }
             }
@@ -3188,9 +3237,9 @@ mod tests {
                 if n == 0 {
                     Err(PollError::Unavailable)
                 } else {
-                    Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
+                    Ok(BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({
                         "capabilities": [], "cook_order": [], "threads": [snapshot("t2").thread]
-                    })).unwrap()))
+                    })).unwrap())))
                 }
             })
         });
@@ -3282,9 +3331,9 @@ mod tests {
                 if n == 0 {
                     Err(PollError::Unavailable)
                 } else {
-                    Ok(BootstrapOutcome::Updated(serde_json::from_value(json!({
+                    Ok(BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({
                         "capabilities": [], "cook_order": [], "threads": [snapshot("t3").thread]
-                    })).unwrap()))
+                    })).unwrap())))
                 }
             })
         });
@@ -3325,7 +3374,7 @@ mod tests {
                     sleep(Duration::from_millis(250)).await;
                     if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                         pd.fetch_add(1, Ordering::SeqCst);
-                        let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                        drop(ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await);
                         while ws.next().await.is_some() {}
                     }
                 });
@@ -3341,7 +3390,7 @@ mod tests {
             while let Ok(stream) = fallback.accept().await {
                 fd.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    drop(ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await);
                     while ws.next().await.is_some() {}
                 }
             }
@@ -3389,7 +3438,7 @@ mod tests {
                 tokio::spawn(async move {
                     if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
                         pd.fetch_add(1, Ordering::SeqCst);
-                        let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                        drop(ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await);
                         while ws.next().await.is_some() {}
                     }
                 });
@@ -3405,7 +3454,7 @@ mod tests {
             while let Ok(stream) = fallback.accept().await {
                 fd.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    let _ = ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await;
+                    drop(ws.send(Message::text(serde_json::to_string(&hello(vec![])).unwrap())).await);
                     while ws.next().await.is_some() {}
                 }
             }
@@ -3612,7 +3661,7 @@ mod tests {
         let source: Box<BootstrapSource> = Box::new(move || {
             let n = p.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                Ok(if n == 0 { BootstrapOutcome::Updated(serde_json::from_value(json!({"threads": [snapshot("kept").thread]})).unwrap()) } else { BootstrapOutcome::Unchanged })
+                Ok(if n == 0 { BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({"threads": [snapshot("kept").thread]})).unwrap())) } else { BootstrapOutcome::Unchanged })
             })
         });
         // Discovered over the socket before the first poll, which does not list it.
@@ -3834,7 +3883,7 @@ mod tests {
         assert_eq!(trusted_bases(&stale, &auth("paired-token")).unwrap(), [live.clone(), stale.clone()]);
         assert_eq!(trusted_bases("https://typed.example", &auth("paired-token")).unwrap(), [live.clone(), "https://typed.example".into(), stale.clone()]);
         // Another pairing's bearer never travels to this Mac's addresses.
-        assert_eq!(trusted_bases(&stale, &auth("other-token")).unwrap(), [stale.clone()]);
+        assert_eq!(trusted_bases(&stale, &auth("other-token")).unwrap(), std::slice::from_ref(&stale));
         drain(&mut live_reqs);
         assert_eq!(serde_json::from_str::<Value>(&fetch_session_transcript(&stale, "other-token", "claude", "s")).unwrap()["error"], "mac_unreachable");
         assert!(live_reqs.try_recv().is_err());
@@ -3884,5 +3933,31 @@ mod tests {
         }
         assert_eq!(drain(&mut dropped).len(), 2);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn rust_1_101_bom_trim_prefix_bool_toggle_and_redacted_debug() {
+        // `[u8]::trim_prefix` strips optional UTF-8 BOM on incoming binary WebSocket frames.
+        let mut raw = b"\xef\xbb\xbf".to_vec();
+        raw.extend_from_slice(br#"{"op":"pong","ts":101}"#);
+        assert_eq!(decode_msg(&raw), Some(WsServerMsg::Pong { ts: 101 }));
+
+        // `<[u8]>::split_once` strips MIME parameters before kind inference.
+        assert_eq!(infer_attachment_kind("image/png; charset=binary", "blob"), "image");
+        assert_eq!(infer_attachment_kind("application/octet-stream; q=1", "clip.mp4"), "video");
+
+        // `bool::toggle` in power/network transitions + `DebugStruct::field_with` credential redaction.
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        engine.set_background(true);
+        assert!(engine.shared.power_mode().background);
+        engine.set_background(false);
+        assert!(!engine.shared.power_mode().background);
+
+        let route = Route::new("http://127.0.0.1:4748", "ncp_secret.private-token").unwrap();
+        let route_dbg = format!("{route:?}");
+        let target_dbg = format!("{:?}", route.target());
+        assert!(route_dbg.contains("auth: <redacted>") && !route_dbg.contains("private-token"));
+        assert!(target_dbg.contains("auth: <redacted>") && !target_dbg.contains("private-token"));
+        assert!(format!("{engine:?}").contains("state_version: 0"));
     }
 }
