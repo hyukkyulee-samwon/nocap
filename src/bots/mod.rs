@@ -13,16 +13,18 @@ pub use runner::RunnerBins;
 pub use scheduler::spawn_scheduler;
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt as _;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, RwLock as StdRwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Instant,
 };
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
 use uuid::Uuid;
 
 use crate::models::{AccountRecord, PersistedStore, ProviderKind};
@@ -46,7 +48,16 @@ struct BotManagerInner {
     global_sem: Arc<Semaphore>,
     bot_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     resolving_items: StdMutex<HashSet<String>>,
+    /// Items whose bot was disabled or deleted while a response was in flight; they expire as soon
+    /// as that response finishes without settling them.
+    expire_after_resolve: StdMutex<HashSet<String>>,
     scheduler_clock: StdMutex<Option<(DateTime<Utc>, DateTime<Utc>)>>,
+    wake: Arc<Notify>,
+    /// Quota changed since the held runs were last re-checked.
+    quota_signal: AtomicBool,
+    /// Newest account sync the held runs have been checked against.
+    last_quota_sync: StdMutex<Option<DateTime<Utc>>>,
+    deferred_pacer: StdMutex<scheduler::WakePacer>,
     active_runs: AtomicUsize,
     pending_needs_you: AtomicUsize,
     generation: AtomicU64,
@@ -148,6 +159,106 @@ impl BotManagerInner {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn expire_after_resolve_ids(&self) -> HashSet<String> {
+        self.expire_after_resolve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn mark_expire_after_resolve(&self, ids: impl IntoIterator<Item = String>) {
+        self.expire_after_resolve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(ids);
+    }
+
+    fn cancel_expire_after_resolve(&self, items: &[NeedsYouItem], bot_id: &str) {
+        let mut flagged = self
+            .expire_after_resolve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for item in items.iter().filter(|i| i.bot_id == bot_id) {
+            flagged.remove(&item.id);
+        }
+    }
+
+    /// Drops expiry flags for items that are no longer pending, however they got settled.
+    fn forget_settled_orphans(&self, items: &[NeedsYouItem]) {
+        self.expire_after_resolve
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| {
+                items
+                    .iter()
+                    .any(|i| &i.id == id && i.status == NeedsYouStatus::Pending)
+            });
+    }
+
+    fn retract_needs_you(&self, item_ids: &[String]) {
+        for id in item_ids {
+            self.host.retract_needs_you(id);
+        }
+    }
+}
+
+/// `Needs You` fallout of a bot being disabled.
+#[derive(Default)]
+struct WithdrawnItems {
+    /// Pending items that can be withdrawn right away.
+    expired: Vec<String>,
+    /// Pending items with a response in flight, to be settled once it finishes.
+    resolving: Vec<String>,
+}
+
+/// Expires every pending item of `bot_id`, leaving items a response is working on. Turning a bot off
+/// is a reversible switch, so the unreviewed worktrees stay on disk until the bot is deleted or the
+/// item ages out of the history.
+fn withdraw_pending_items(
+    items: &mut [NeedsYouItem],
+    bot_id: &str,
+    resolving_ids: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> WithdrawnItems {
+    let mut out = WithdrawnItems::default();
+    for item in items
+        .iter_mut()
+        .filter(|i| i.bot_id == bot_id && i.status == NeedsYouStatus::Pending)
+    {
+        if resolving_ids.contains(&item.id) {
+            out.resolving.push(item.id.clone());
+            continue;
+        }
+        expire_item(item, now);
+        out.expired.push(item.id.clone());
+    }
+    out
+}
+
+fn expire_item(item: &mut NeedsYouItem, now: DateTime<Utc>) {
+    item.status = NeedsYouStatus::Expired;
+    item.resolved_at = Some(now);
+    item.resolved_action = Some("expired".to_owned());
+}
+
+/// Denials that a quota reset (or the sync that follows it) can clear on its own.
+fn is_deferrable_denial(reason: GateDenyReason) -> bool {
+    matches!(
+        reason,
+        GateDenyReason::QuotaDepletedOrBankedTrap
+            | GateDenyReason::BelowProtectedCapacity
+            | GateDenyReason::Session5hHeadroomLow
+            | GateDenyReason::StaleQuota
+    )
+}
+
+/// What a denial does to a bot's held run.
+#[derive(Clone, Copy)]
+enum DeferralUpdate {
+    Keep,
+    Clear,
+    HoldUntil(DateTime<Utc>),
 }
 
 impl BotManager {
@@ -203,6 +314,10 @@ impl BotManager {
                 rt.next_run_at = None;
                 bots_dirty = true;
             }
+            if !spec.enabled && rt.deferred_until.is_some() {
+                rt.clear_deferral();
+                bots_dirty = true;
+            }
             let clamped_backoff = scheduler::clamp_backoff_until(rt.backoff_until, now);
             if clamped_backoff != rt.backoff_until {
                 rt.backoff_until = clamped_backoff;
@@ -245,7 +360,12 @@ impl BotManager {
                 global_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BOT_RUNS)),
                 bot_locks: StdMutex::new(bot_locks),
                 resolving_items: StdMutex::new(HashSet::new()),
+                expire_after_resolve: StdMutex::new(HashSet::new()),
                 scheduler_clock: StdMutex::new(None),
+                wake: Arc::new(Notify::new()),
+                quota_signal: AtomicBool::new(false),
+                last_quota_sync: StdMutex::new(None),
+                deferred_pacer: StdMutex::new(scheduler::WakePacer::default()),
                 active_runs: AtomicUsize::new(0),
                 pending_needs_you: AtomicUsize::new(initial_pending),
                 generation: AtomicU64::new(1),
@@ -280,6 +400,104 @@ impl BotManager {
 
     pub fn shutdown(&self) {
         let _ = self.inner.cancel_tx.send(true);
+    }
+
+    /// Tells the scheduler that quota was just reset or synced, so held runs are re-checked now
+    /// instead of at their planned wake time. Wakes stay paced (2 per rolling 10s).
+    #[allow(dead_code, reason = "entry point for the host's quota sync loop")]
+    pub fn notify_quota_updated(&self) {
+        self.keep_quota_signal();
+        self.inner.wake.notify_one();
+    }
+
+    pub fn quota_wake_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.inner.wake)
+    }
+
+    pub(crate) fn keep_quota_signal(&self) {
+        self.inner.quota_signal.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_free_run_slot(&self) -> bool {
+        self.inner.global_sem.available_permits() > 0
+    }
+
+    pub(crate) fn try_acquire_deferred_wake(
+        &self,
+        at: Instant,
+    ) -> Result<(), std::time::Duration> {
+        self.inner
+            .deferred_pacer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_acquire(at)
+    }
+
+    /// Runs held past `now` that the gate would already admit, checked only when quota changed
+    /// (an explicit [`Self::notify_quota_updated`] or a sync newer than the last check).
+    pub(crate) async fn deferred_runs_admitted_early(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Vec<(BotSpec, BotRuntimeState)> {
+        let held: Vec<(BotSpec, BotRuntimeState)> = {
+            let guard = self.inner.state.lock().await;
+            guard
+                .bots_file
+                .bots
+                .iter()
+                .filter_map(|spec| {
+                    let rt = guard.bots_file.runtime.get(&spec.id)?;
+                    (rt.deferred_until.is_some_and(|at| at > now)
+                        && scheduler::can_wake_deferred(spec, rt, now))
+                    .then(|| (spec.clone(), rt.clone()))
+                })
+                .collect()
+        };
+        if held.is_empty() {
+            return Vec::new();
+        }
+
+        let store = self.inner.host.store_snapshot().await;
+        let newest_sync = store
+            .accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| a.last_synced_at)
+            .max();
+        let synced_since_check = {
+            let mut seen = self
+                .inner
+                .last_quota_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let newer = newest_sync > *seen;
+            *seen = newest_sync;
+            newer
+        };
+        let signaled = self.inner.quota_signal.swap(false, Ordering::AcqRel);
+        if !signaled && !synced_since_check {
+            return Vec::new();
+        }
+
+        let api_credits = self.inner.host.api_credit_summaries(now).await;
+        let active_local_ids = self.inner.host.active_local_account_ids(&store);
+        held.into_iter()
+            .filter(|(spec, rt)| {
+                let mut rt = rt.clone();
+                rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+                let ctx = gate::GateContext {
+                    store: &store,
+                    api_credits: &api_credits,
+                    now,
+                    runs_today: rt.runs_today,
+                    spend_today_usd: rt.spend_today_usd,
+                    is_running: false,
+                    backoff_until: scheduler::clamp_backoff_until(rt.backoff_until, now),
+                    bypass_schedule_checks: false,
+                };
+                gate::evaluate_gate_with_active(spec, &ctx, &active_local_ids).admitted
+            })
+            .collect()
     }
 
     pub async fn list_bots(&self) -> BotsListResponse {
@@ -366,6 +584,11 @@ impl BotManager {
     }
 
     pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> Result<BotView, BotError> {
+        // Pausing must work even if the stored spec no longer validates (e.g. its folder is gone or
+        // has since become off limits); re-enabling validates in full.
+        let only_disables = req.enabled == Some(false)
+            && serde_json::to_value(&req)
+                .is_ok_and(|v| v.as_object().is_some_and(|fields| fields.len() == 1));
         let _persist_guard = self.inner.persist_lock.lock().await;
         let (idx, prev) = {
             let guard = self.inner.state.lock().await;
@@ -377,7 +600,7 @@ impl BotManager {
                 .ok_or(BotError::NotFound)?;
             (idx, guard.bots_file.bots[idx].clone())
         };
-        let (spec, rt, pending_cnt, staged) = {
+        let (spec, rt, pending_cnt, staged, withdrawn) = {
             let was_enabled = prev.enabled;
             let schedule_patched = req.schedule.is_some();
 
@@ -435,13 +658,27 @@ impl BotManager {
             } else {
                 min_updated
             };
-            let spec =
-                validate_and_normalize_spec_with_dir(updated, self.inner.extra_store_dir())?;
+            let spec = if only_disables {
+                updated.normalized()
+            } else {
+                validate_and_normalize_spec_with_dir(updated, self.inner.extra_store_dir())?
+            };
             let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
             let tz_changed = spec.schedule.timezone != prev.schedule.timezone;
 
             let guard = self.inner.state.lock().await;
-            let pending_cnt = count_pending_for_bot(&guard.bots_file.needs_you, &spec.id);
+            let mut staged = guard.bots_file.clone();
+            let withdrawn = if spec.enabled {
+                WithdrawnItems::default()
+            } else {
+                withdraw_pending_items(
+                    &mut staged.needs_you,
+                    &spec.id,
+                    &self.inner.resolving_item_ids(),
+                    now,
+                )
+            };
+            let pending_cnt = count_pending_for_bot(&staged.needs_you, &spec.id);
             let mut rt = guard
                 .bots_file
                 .runtime
@@ -463,6 +700,7 @@ impl BotManager {
 
             if !spec.enabled {
                 rt.next_run_at = None;
+                rt.clear_deferral();
                 if rt.active_run_id.is_none() {
                     rt.status = BotStatus::Paused;
                 }
@@ -481,25 +719,35 @@ impl BotManager {
                 }
             }
 
-            let mut staged = guard.bots_file.clone();
             staged.schema_version = BOTS_SCHEMA_VERSION;
             staged.bots[idx] = spec.clone();
             staged.runtime.insert(spec.id.clone(), rt.clone());
-            (spec, rt, pending_cnt, staged)
+            (spec, rt, pending_cnt, staged, withdrawn)
         };
 
         let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
         {
             let mut guard = self.inner.state.lock().await;
             guard.bots_file = staged;
+            self.inner
+                .refresh_pending_counter(&guard.bots_file.needs_you);
+            if spec.enabled {
+                self.inner
+                    .cancel_expire_after_resolve(&guard.bots_file.needs_you, &spec.id);
+            }
         }
+        // A response that already bailed out is picked up by the next `expire_needs_you` tick.
+        self.inner.mark_expire_after_resolve(withdrawn.resolving);
         self.inner.bump_generation();
+        drop(_persist_guard);
+
+        self.inner.retract_needs_you(&withdrawn.expired);
         Ok(rt.to_view(spec, pending_cnt))
     }
 
     pub async fn delete_bot(&self, id: &str) -> Result<(), BotError> {
         let _persist_guard = self.inner.persist_lock.lock().await;
-        let (staged_bots, staged_runs, worktrees_to_remove) = {
+        let (staged_bots, staged_runs, worktrees_to_remove, withdrawn_ids, resolving_own_ids) = {
             let guard = self.inner.state.lock().await;
             let idx = guard
                 .bots_file
@@ -593,7 +841,15 @@ impl BotManager {
                 None
             };
 
-            (staged_bots, staged_runs, worktrees)
+            let (resolving_own, withdrawn): (Vec<String>, Vec<String>) = guard
+                .bots_file
+                .needs_you
+                .iter()
+                .filter(|i| i.bot_id == id && i.status == NeedsYouStatus::Pending)
+                .map(|i| i.id.clone())
+                .partition(|item_id| resolving_ids.contains(item_id));
+
+            (staged_bots, staged_runs, worktrees, withdrawn, resolving_own)
         };
 
         let staged_bots = persist_bots_atomic(&self.inner.bots_path, staged_bots).await?;
@@ -611,10 +867,12 @@ impl BotManager {
             self.inner
                 .refresh_pending_counter(&guard.bots_file.needs_you);
         }
+        self.inner.mark_expire_after_resolve(resolving_own_ids);
         self.inner.remove_bot_lock(id);
         self.inner.bump_generation();
         drop(_persist_guard);
 
+        self.inner.retract_needs_you(&withdrawn_ids);
         remove_worktrees_best_effort(worktrees_to_remove).await;
         Ok(())
     }
@@ -672,6 +930,20 @@ impl BotManager {
     }
 
     pub async fn respond_needs_you(
+        &self,
+        item_id: &str,
+        req: RespondNeedsYouRequest,
+    ) -> Result<RespondNeedsYouResponse, BotError> {
+        let result = self.respond_needs_you_inner(item_id, req).await;
+        // The bot may have been disabled or deleted meanwhile; nothing else would clear an item
+        // this response failed (or declined, via snooze) to settle.
+        if self.inner.expire_after_resolve_ids().contains(item_id) {
+            let _ = self.expire_needs_you(Utc::now()).await;
+        }
+        result
+    }
+
+    async fn respond_needs_you_inner(
         &self,
         item_id: &str,
         req: RespondNeedsYouRequest,
@@ -890,29 +1162,41 @@ impl BotManager {
     }
 
     pub async fn expire_needs_you(&self, now: DateTime<Utc>) -> usize {
+        let is_expirable = |item: &NeedsYouItem,
+                            resolving_ids: &HashSet<String>,
+                            orphaned_ids: &HashSet<String>| {
+            item.status == NeedsYouStatus::Pending
+                && !resolving_ids.contains(&item.id)
+                && (orphaned_ids.contains(&item.id)
+                    || item.expires_at.is_some_and(|exp| exp <= now))
+        };
         {
             let guard = self.inner.state.lock().await;
             let resolving_ids = self.inner.resolving_item_ids();
-            let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
-                item.status == NeedsYouStatus::Pending
-                    && !resolving_ids.contains(&item.id)
-                    && item.expires_at.is_some_and(|exp| exp <= now)
-            });
+            let orphaned_ids = self.inner.expire_after_resolve_ids();
+            let has_expirable = guard
+                .bots_file
+                .needs_you
+                .iter()
+                .any(|item| is_expirable(item, &resolving_ids, &orphaned_ids));
             let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
             if !has_expirable && !needs_history_prune {
+                self.inner
+                    .forget_settled_orphans(&guard.bots_file.needs_you);
                 return 0;
             }
         }
 
         let _persist_guard = self.inner.persist_lock.lock().await;
-        let (staged, expired_count, worktrees_to_remove) = {
+        let (staged, expired_ids, worktrees_to_remove) = {
             let guard = self.inner.state.lock().await;
             let resolving_ids = self.inner.resolving_item_ids();
-            let has_expirable = guard.bots_file.needs_you.iter().any(|item| {
-                item.status == NeedsYouStatus::Pending
-                    && !resolving_ids.contains(&item.id)
-                    && item.expires_at.is_some_and(|exp| exp <= now)
-            });
+            let orphaned_ids = self.inner.expire_after_resolve_ids();
+            let has_expirable = guard
+                .bots_file
+                .needs_you
+                .iter()
+                .any(|item| is_expirable(item, &resolving_ids, &orphaned_ids));
             let needs_history_prune = guard.bots_file.needs_you.len() > MAX_NEEDS_YOU_HISTORY;
             if !has_expirable && !needs_history_prune {
                 return 0;
@@ -920,25 +1204,24 @@ impl BotManager {
 
             let mut staged = guard.bots_file.clone();
             staged.schema_version = BOTS_SCHEMA_VERSION;
-            let mut expired_count = 0usize;
+            let mut expired_ids = Vec::new();
             let mut affected_bots = HashSet::new();
             let mut worktrees = Vec::new();
 
             for item in &mut staged.needs_you {
-                if item.status == NeedsYouStatus::Pending
-                    && !resolving_ids.contains(&item.id)
-                    && item.expires_at.is_some_and(|exp| exp <= now)
-                {
-                    item.status = NeedsYouStatus::Expired;
-                    item.resolved_at = Some(now);
-                    item.resolved_action = Some("expired".to_owned());
-                    push_unique_worktree(
-                        &mut worktrees,
-                        item.worktree_path.as_deref(),
-                        item.expected_gitfile.as_deref(),
-                    );
+                if is_expirable(item, &resolving_ids, &orphaned_ids) {
+                    // An item withdrawn only because its bot was turned off keeps its worktree.
+                    let bot_exists = staged.bots.iter().any(|b| b.id == item.bot_id);
+                    if !bot_exists || item.expires_at.is_some_and(|exp| exp <= now) {
+                        push_unique_worktree(
+                            &mut worktrees,
+                            item.worktree_path.as_deref(),
+                            item.expected_gitfile.as_deref(),
+                        );
+                    }
+                    expire_item(item, now);
                     affected_bots.insert(item.bot_id.clone());
-                    expired_count += 1;
+                    expired_ids.push(item.id.clone());
                 }
             }
 
@@ -948,7 +1231,7 @@ impl BotManager {
             for (wt, exp) in prune_needs_you_history(&mut staged.needs_you, &resolving_ids) {
                 push_unique_worktree(&mut worktrees, Some(wt.as_str()), exp.as_deref());
             }
-            (staged, expired_count, worktrees)
+            (staged, expired_ids, worktrees)
         };
 
         if let Ok(staged) = persist_bots_atomic(&self.inner.bots_path, staged).await {
@@ -957,11 +1240,14 @@ impl BotManager {
                 guard.bots_file = staged;
                 self.inner
                     .refresh_pending_counter(&guard.bots_file.needs_you);
+                self.inner
+                    .forget_settled_orphans(&guard.bots_file.needs_you);
             }
             self.inner.bump_generation();
             drop(_persist_guard);
+            self.inner.retract_needs_you(&expired_ids);
             remove_worktrees_best_effort(worktrees_to_remove).await;
-            expired_count
+            expired_ids.len()
         } else {
             0
         }
@@ -1019,7 +1305,8 @@ impl BotManager {
             backoff_until: rt.backoff_until,
             bypass_schedule_checks: false,
         };
-        let gate_decision = gate::evaluate_gate(spec, &ctx);
+        let active_local_ids = self.inner.host.active_local_account_ids(&store);
+        let gate_decision = gate::evaluate_gate_with_active(spec, &ctx, &active_local_ids);
         let next_scheduled_runs = preview_next_scheduled_runs(&spec.schedule, now, 5)?;
         Ok(DryRunResponse {
             gate: gate_decision,
@@ -1034,7 +1321,7 @@ impl BotManager {
         bypass_schedule: bool,
         bypass_gate: bool,
     ) -> Result<DispatchRunOutcome, BotError> {
-        self.dispatch_run_inner(id, trigger, bypass_schedule, bypass_gate, None, false, Utc::now())
+        self.dispatch_run_at(id, trigger, bypass_schedule, bypass_gate, Utc::now())
             .await
     }
 
@@ -1047,8 +1334,43 @@ impl BotManager {
         bypass_gate: bool,
         now: DateTime<Utc>,
     ) -> Result<DispatchRunOutcome, BotError> {
-        self.dispatch_run_inner(id, trigger, bypass_schedule, bypass_gate, None, false, now)
+        let req = RunNowRequest {
+            bypass_schedule,
+            bypass_gate,
+            defer_until_reset: false,
+        };
+        self.dispatch_run_inner(id, trigger, &req, None, false, now)
             .await
+    }
+
+    /// Runs a bot on demand. With `defer_until_reset`, a run denied for quota is held until the
+    /// next quota reset; the second value is the wake time of the run being held, if any.
+    pub async fn run_now(
+        &self,
+        id: &str,
+        req: &RunNowRequest,
+    ) -> Result<(DispatchRunOutcome, Option<DateTime<Utc>>), BotError> {
+        self.run_now_at(id, req, Utc::now()).await
+    }
+
+    pub(crate) async fn run_now_at(
+        &self,
+        id: &str,
+        req: &RunNowRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(DispatchRunOutcome, Option<DateTime<Utc>>), BotError> {
+        let outcome = self
+            .dispatch_run_inner(id, BotRunTrigger::Manual, req, None, false, now)
+            .await?;
+        let deferred_until = match &outcome {
+            DispatchRunOutcome::Denied { gate }
+                if req.defer_until_reset && gate.deny_reason.is_some_and(is_deferrable_denial) =>
+            {
+                self.get_bot(id).await?.deferred_until
+            }
+            _ => None,
+        };
+        Ok((outcome, deferred_until))
     }
 
     pub(crate) async fn dispatch_scheduled_run_at(
@@ -1062,8 +1384,7 @@ impl BotManager {
         self.dispatch_run_inner(
             id,
             trigger,
-            false,
-            false,
+            &RunNowRequest::default(),
             Some(planned_next_run_at),
             in_wake_grace,
             now,
@@ -1071,17 +1392,65 @@ impl BotManager {
         .await
     }
 
+    /// Decides what a denial means for the bot's held run: scheduled runs are held when quota comes
+    /// back before their next regular slot, manual ones only when asked to.
     #[allow(clippy::too_many_arguments)]
+    fn plan_deferral(
+        &self,
+        spec: &BotSpec,
+        trigger: BotRunTrigger,
+        defer_until_reset: bool,
+        deny_reason: Option<GateDenyReason>,
+        store: &PersistedStore,
+        active_local_ids: &HashSet<String>,
+        planned_next_run_at: Option<Option<DateTime<Utc>>>,
+        now: DateTime<Utc>,
+    ) -> DeferralUpdate {
+        let scheduled = matches!(trigger, BotRunTrigger::Scheduled | BotRunTrigger::CatchUp);
+        if !scheduled && !defer_until_reset {
+            return DeferralUpdate::Keep;
+        }
+        let without_hold = if scheduled {
+            DeferralUpdate::Clear
+        } else {
+            DeferralUpdate::Keep
+        };
+        if !spec.enabled || !deny_reason.is_some_and(is_deferrable_denial) {
+            return without_hold;
+        }
+        let Some(earliest_reset) = gate::earliest_quota_reset(spec, store, active_local_ids, now)
+        else {
+            return without_hold;
+        };
+        if scheduled {
+            let next_slot = planned_next_run_at.unwrap_or_else(|| {
+                scheduler::compute_next_run(&spec.schedule, now)
+                    .ok()
+                    .flatten()
+            });
+            if next_slot.is_some_and(|slot| earliest_reset >= slot) {
+                return without_hold;
+            }
+        }
+        DeferralUpdate::HoldUntil(
+            earliest_reset + chrono::Duration::seconds(scheduler::DEFERRED_WAKE_BUFFER_SECS),
+        )
+    }
+
     async fn dispatch_run_inner(
         &self,
         id: &str,
         trigger: BotRunTrigger,
-        bypass_schedule: bool,
-        bypass_gate: bool,
+        req: &RunNowRequest,
         planned_next_run_at: Option<Option<DateTime<Utc>>>,
         in_wake_grace: bool,
         now: DateTime<Utc>,
     ) -> Result<DispatchRunOutcome, BotError> {
+        let &RunNowRequest {
+            bypass_schedule,
+            bypass_gate,
+            defer_until_reset,
+        } = req;
         if *self.inner.cancel_rx.borrow() {
             return Err(BotError::Conflict(
                 "bot manager is shutting down".to_owned(),
@@ -1128,6 +1497,7 @@ impl BotManager {
 
         let store = self.inner.host.store_snapshot().await;
         let api_credits = self.inner.host.api_credit_summaries(now).await;
+        let active_local_ids = self.inner.host.active_local_account_ids(&store);
         let gate_decision = {
             let ctx = gate::GateContext {
                 store: &store,
@@ -1143,7 +1513,19 @@ impl BotManager {
                 },
                 bypass_schedule_checks: bypass_schedule || bypass_gate,
             };
-            gate::evaluate_gate(&spec_snapshot, &ctx)
+            gate::evaluate_gate_with_active(&spec_snapshot, &ctx, &active_local_ids)
+        };
+        let deferral_for = |deny_reason: Option<GateDenyReason>| {
+            self.plan_deferral(
+                &spec_snapshot,
+                trigger,
+                defer_until_reset,
+                deny_reason,
+                &store,
+                &active_local_ids,
+                planned_next_run_at,
+                now,
+            )
         };
 
         // Hard safety invariants: NEVER bypass BotDisabled or QuotaDepletedOrBankedTrap even when `bypass_gate == true`.
@@ -1157,12 +1539,22 @@ impl BotManager {
             let defer_stale_wake = !bypass_gate
                 && matches!(trigger, BotRunTrigger::CatchUp | BotRunTrigger::Scheduled)
                 && in_wake_grace
+                // A held run has its own retry time; it must not keep a slot due on every tick.
+                && rt_snapshot.deferred_until.is_none()
                 && gate_decision.deny_reason == Some(GateDenyReason::StaleQuota);
             if defer_stale_wake {
                 self.record_deferred_wake_denial(id, &gate_decision, now).await;
             } else {
-                self.record_gate_denial(id, trigger, &gate_decision, planned_next_run_at, now)
-                    .await;
+                let deferral = deferral_for(gate_decision.deny_reason);
+                self.record_gate_denial(
+                    id,
+                    trigger,
+                    &gate_decision,
+                    planned_next_run_at,
+                    deferral,
+                    now,
+                )
+                .await;
             }
             drop(bot_guard);
             return Ok(DispatchRunOutcome::Denied {
@@ -1171,7 +1563,7 @@ impl BotManager {
         }
 
         let Some((provider, account_id, account_label)) =
-            resolve_execution_target(&spec_snapshot, &gate_decision, &store)
+            resolve_execution_target(&spec_snapshot, &gate_decision, &store, &active_local_ids)
         else {
             let fallback_reason = if gate_decision
                 .candidates
@@ -1189,8 +1581,16 @@ impl BotManager {
                 gate_decision.candidates.clone(),
                 now,
             );
-            self.record_gate_denial(id, trigger, &denied_gate, planned_next_run_at, now)
-                .await;
+            let deferral = deferral_for(denied_gate.deny_reason);
+            self.record_gate_denial(
+                id,
+                trigger,
+                &denied_gate,
+                planned_next_run_at,
+                deferral,
+                now,
+            )
+            .await;
             drop(bot_guard);
             return Ok(DispatchRunOutcome::Denied { gate: denied_gate });
         };
@@ -1240,6 +1640,7 @@ impl BotManager {
                 rt.reset_daily_if_needed(&spec.schedule.timezone, now);
                 rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
                 rt.active_run_id = Some(run_id.clone());
+                rt.clear_deferral();
                 rt.status = BotStatus::Running;
                 rt.last_gate_denial = None;
                 rt.runs_today = rt.runs_today.saturating_add(1);
@@ -1291,7 +1692,28 @@ impl BotManager {
                 account_label,
                 gate_snapshot: Some(gate_for_task.clone()),
             };
-            let exec = runner::execute_bot_run(req, &bins, cancel_rx).await;
+            let started_at = Utc::now();
+            let started_mono = Instant::now();
+            let run = async {
+                let api_proxy_token = runner::requires_api_credit_proxy(&req.bot)
+                    .then(|| inner.host.api_proxy_token())
+                    .flatten();
+                runner::execute_bot_run_with_proxy_token(
+                    req.clone(),
+                    &bins,
+                    cancel_rx,
+                    api_proxy_token,
+                )
+                .await
+            };
+            // A panic must still finalize the run, or the bot would stay `Running` forever.
+            let exec = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                Ok(exec) => exec,
+                Err(_) => {
+                    tracing::error!(bot_id = %req.bot.id, "bot execution task panicked");
+                    runner::panicked_execution(&req, started_at, started_mono)
+                }
+            };
             finalize_bot_run(
                 &inner,
                 &spec_for_run,
@@ -1357,6 +1779,7 @@ impl BotManager {
         trigger: BotRunTrigger,
         gate_decision: &GateDecision,
         planned_next_run_at: Option<Option<DateTime<Utc>>>,
+        deferral: DeferralUpdate,
         now: DateTime<Utc>,
     ) {
         let _persist_guard = self.inner.persist_lock.lock().await;
@@ -1380,6 +1803,14 @@ impl BotManager {
             rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
             rt.last_gate_denial = gate_decision.deny_reason;
             rt.last_outcome = Some(BotRunOutcome::SkippedByGate);
+            match deferral {
+                DeferralUpdate::HoldUntil(at) if spec.enabled => {
+                    rt.deferred_until = Some(at);
+                    rt.deferred_reason = gate_decision.deny_reason.map(|r| r.as_str().to_owned());
+                }
+                DeferralUpdate::Keep => {}
+                DeferralUpdate::Clear | DeferralUpdate::HoldUntil(_) => rt.clear_deferral(),
+            }
             if rt.active_run_id.is_none() {
                 rt.status = if !spec.enabled {
                     BotStatus::Paused
@@ -1683,7 +2114,7 @@ async fn finalize_bot_run(
     }
     record.redactions_applied = record.redactions_applied.saturating_add(extra_redactions);
 
-    let prepared_needs_you = needs_you.map(|mut item| {
+    let mut prepared_needs_you = needs_you.map(|mut item| {
         if item.id.trim().is_empty() {
             item.id = Uuid::new_v4().to_string();
         }
@@ -1721,6 +2152,29 @@ async fn finalize_bot_run(
                 .iter()
                 .find(|b| b.id == bot_snapshot.id)
                 .cloned();
+
+            // Disabled or deleted mid-run: never surface the item. A deleted bot takes its worktree
+            // with it; a disabled one keeps it, and the run record says where it is.
+            if !current_spec.as_ref().is_some_and(|spec| spec.enabled)
+                && let Some(item) = prepared_needs_you.take()
+            {
+                record.needs_you_id = None;
+                if record.outcome == BotRunOutcome::NeedsYou {
+                    record.outcome = BotRunOutcome::Cancelled;
+                }
+                if current_spec.is_some() {
+                    record.summary = format!(
+                        "Bot was turned off during this run; its worktree changes were kept. {}",
+                        record.summary
+                    );
+                } else {
+                    push_unique_worktree(
+                        &mut evicted_worktrees,
+                        item.worktree_path.as_deref(),
+                        item.expected_gitfile.as_deref(),
+                    );
+                }
+            }
 
             let runs_to_persist = if current_spec.is_some() {
                 let runs_file = &mut guard.runs_file;
@@ -1763,7 +2217,12 @@ async fn finalize_bot_run(
                 if let Some(cost) = record.est_cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
                     let started_bucket =
                         local_day_bucket(&spec.schedule.timezone, record.started_at);
-                    if rt.day_bucket.as_deref() == Some(started_bucket.as_str()) {
+                    let finished_bucket = local_day_bucket(&spec.schedule.timezone, finish_now);
+                    // Charge the day the run started on. If the wall clock moved back behind the
+                    // stored bucket, that bucket is still the one the spend cap is enforced against.
+                    if rt.day_bucket.as_deref().is_some_and(|bucket| {
+                        bucket == started_bucket || finished_bucket.as_str() < bucket
+                    }) {
                         rt.spend_today_usd += cost;
                     }
                 }
@@ -1883,6 +2342,8 @@ fn validate_and_normalize_spec_with_dir(
             "bot name must not be empty".to_owned(),
         ));
     }
+    raw.model =
+        runner::validate_bot_model(raw.model.as_deref()).map_err(BotError::Validation)?;
     let canon_cwd = runner::validate_and_canonicalize_bot_cwd(&raw.cwd, extra_store_dir)
         .map_err(BotError::Validation)?;
     raw.cwd = canon_cwd.to_string_lossy().into_owned();
@@ -1968,6 +2429,7 @@ fn resolve_execution_target(
     spec: &BotSpec,
     gate_decision: &GateDecision,
     store: &PersistedStore,
+    active_local_ids: &HashSet<String>,
 ) -> Option<(ProviderKind, Option<String>, Option<String>)> {
     let req_account_id = spec
         .account_id
@@ -1980,6 +2442,7 @@ fn resolve_execution_target(
         acc.enabled
             && spec.provider.is_none_or(|p| acc.provider == p)
             && req_account_id.is_none_or(|id| acc.id == id)
+            && !gate::is_inactive_principal(spec, acc, store, active_local_ids)
             && !crate::routing::is_account_depleted_for_failover(acc, req_model)
     };
 
@@ -2228,6 +2691,8 @@ fn merge_scheduler_runtime(current: &BotRuntimeState, incoming: BotRuntimeState)
         if incoming.backoff_until.is_some() {
             keep.backoff_until = incoming.backoff_until;
         }
+        // Starting the active run consumed any hold; a stale snapshot must not bring it back.
+        keep.clear_deferral();
         return keep;
     }
     if let (Some(cur_last), Some(in_last)) = (current.last_run_at, incoming.last_run_at) {
@@ -2258,6 +2723,8 @@ fn runtime_eq(a: &BotRuntimeState, b: &BotRuntimeState) -> bool {
         && a.day_bucket == b.day_bucket
         && a.consecutive_failures == b.consecutive_failures
         && a.backoff_until == b.backoff_until
+        && a.deferred_until == b.deferred_until
+        && a.deferred_reason == b.deferred_reason
 }
 
 fn write_backup_file_0600(path: &Path, tag: &str, raw_bytes: Option<&[u8]>) -> Option<PathBuf> {
@@ -3214,6 +3681,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finalize_never_surfaces_needs_you_for_bots_deleted_or_disabled_mid_run() {
+        let tmp = TempDirGuard::new("mid-run-off");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &["commit", "--quiet", "--allow-empty", "-m", "init"][..],
+        ] {
+            let status = std::process::Command::new("/usr/bin/git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(["-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        }
+
+        let host = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(tmp.path().join("data"), host.clone());
+        for deleted in [true, false] {
+            let spec = mgr
+                .create_bot(sample_create_req(repo_dir.to_str().unwrap()))
+                .await
+                .unwrap()
+                .spec;
+            let wt = crate::harness::worktree::create_worktree(repo_dir.to_str().unwrap(), Some("mid-run"))
+                .unwrap();
+            {
+                let mut guard = mgr.inner.state.lock().await;
+                guard
+                    .bots_file
+                    .runtime
+                    .get_mut(&spec.id)
+                    .unwrap()
+                    .active_run_id = Some("run-1".to_owned());
+                if deleted {
+                    guard.bots_file.bots.retain(|b| b.id != spec.id);
+                    guard.bots_file.runtime.remove(&spec.id);
+                }
+            }
+            if !deleted {
+                let req = UpdateBotRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                };
+                mgr.update_bot(&spec.id, req).await.unwrap();
+            }
+
+            let now = Utc::now();
+            finalize_bot_run(
+                &mgr.inner,
+                &spec,
+                "run-1",
+                BotRunTrigger::Scheduled,
+                ProviderKind::Codex,
+                GateDecision::allow(
+                    ProviderKind::Codex,
+                    "codex-1".to_owned(),
+                    "Codex #1".to_owned(),
+                    Vec::new(),
+                    now,
+                ),
+                runner::RunExecution {
+                    record: BotRunRecord {
+                        id: "run-1".to_owned(),
+                        outcome: BotRunOutcome::NeedsYou,
+                        started_at: now,
+                        finished_at: Some(now),
+                        worktree_path: Some(wt.path.clone()),
+                        ..Default::default()
+                    },
+                    needs_you: Some(NeedsYouItem {
+                        id: "ny-mid-run".to_owned(),
+                        worktree_path: Some(wt.path.clone()),
+                        ..Default::default()
+                    }),
+                    transient_failure: false,
+                },
+            )
+            .await;
+
+            assert_eq!(Path::new(&wt.path).exists(), !deleted, "only deletion discards the work");
+            assert!(mgr.list_needs_you(true).await.items.is_empty());
+            assert_eq!(mgr.pending_needs_you_count_sync(), 0);
+            assert!(host.needs_you_alerts.lock().unwrap().is_empty());
+            if deleted {
+                assert!(mgr.inner.state.lock().await.runs_file.runs.is_empty());
+            } else {
+                let view = mgr.get_bot(&spec.id).await.unwrap();
+                assert_eq!(view.status, BotStatus::Paused);
+                let run = mgr.list_runs(&spec.id, 1).await.unwrap().runs.remove(0);
+                assert_eq!(run.outcome, BotRunOutcome::Cancelled);
+                assert_eq!((run.needs_you_id, run.worktree_path), (None, Some(wt.path.clone())));
+                mgr.delete_bot(&spec.id).await.unwrap();
+                assert!(!Path::new(&wt.path).exists(), "deleting the bot cleans up what it kept");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn scheduler_retries_on_concurrency_limit_and_post_wake_stale_quota_and_attributes_cross_midnight_spend() {
         let tmp = TempDirGuard::new("sched-retry");
         let repo_dir = tmp.path().join("repo");
@@ -3345,6 +3914,14 @@ mod tests {
         let spec_0 = mgr.get_bot(&bot_ids[0]).await.unwrap().spec;
         let day1_start = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 20, 23, 59, 0).unwrap();
         let day2_finish = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 21, 0, 1, 0).unwrap();
+        {
+            // The runs above finished on the real clock; a later bucket would make Day 1 look like a
+            // backward clock jump, which never re-opens a day.
+            let mut guard = mgr.inner.state.lock().await;
+            let rt = guard.bots_file.runtime.get_mut(&bot_ids[0]).unwrap();
+            rt.day_bucket = Some("2026-12-20".to_owned());
+            rt.spend_today_usd = 0.0;
+        }
         finalize_bot_run(
             &mgr.inner,
             &spec_0,

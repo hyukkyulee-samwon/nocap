@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::advisor;
 use crate::models::{
@@ -43,8 +44,47 @@ pub struct GateContext<'a> {
     pub bypass_schedule_checks: bool,
 }
 
-/// Pure, deterministic quota admission check for scheduled and on-demand bot runs.
+/// Quota admission check that derives the active local CLI logins from the store itself.
+#[allow(dead_code, reason = "BotManager passes host-provided ids to `evaluate_gate_with_active`")]
 pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
+    let active_local_ids: HashSet<String> =
+        advisor::build_dashboard(ctx.store, crate::models::NewsSnapshot::default(), "en")
+            .accounts
+            .into_iter()
+            .filter(|a| a.enabled && a.is_active_local)
+            .map(|a| a.id)
+            .collect();
+    evaluate_gate_with_active(bot, ctx, &active_local_ids)
+}
+
+/// Whether a run of `bot` spawns the subscription CLI, which always bills whichever account is
+/// logged in locally. `ExpiringApiCredit` runs bill the API credit proxy instead.
+fn uses_subscription_cli(bot: &BotSpec) -> bool {
+    !matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
+}
+
+/// `true` when another enabled account on `acc.provider` is the active local CLI login, so a
+/// subscription run nominally admitted for `acc` would really bill that other account.
+pub(crate) fn is_inactive_principal(
+    bot: &BotSpec,
+    acc: &AccountRecord,
+    store: &PersistedStore,
+    active_local_ids: &HashSet<String>,
+) -> bool {
+    uses_subscription_cli(bot)
+        && !active_local_ids.contains(&acc.id)
+        && store.accounts.iter().any(|other| {
+            other.enabled && other.provider == acc.provider && active_local_ids.contains(&other.id)
+        })
+}
+
+/// Pure, deterministic quota admission check for scheduled and on-demand bot runs, bound to the
+/// accounts in `active_local_ids` wherever a provider has an active local CLI login.
+pub fn evaluate_gate_with_active(
+    bot: &BotSpec,
+    ctx: &GateContext<'_>,
+    active_local_ids: &HashSet<String>,
+) -> GateDecision {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
     let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
     let require_5h_headroom_pct = sanitize_pct(bot.gate.require_5h_headroom_pct, 10.0);
@@ -61,6 +101,7 @@ pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
                 acc,
                 bot,
                 ctx,
+                is_inactive_principal(bot, acc, ctx.store, active_local_ids),
                 safety_margin_pct,
                 min_surplus_pct,
                 require_5h_headroom_pct,
@@ -199,6 +240,146 @@ fn antigravity_pool_name(w: &QuotaWindow) -> Option<&'static str> {
     }
 }
 
+/// Selects the quota windows backing the model pool resolved by `routing::resolve_record_model_quota`.
+fn select_pool_windows<'a>(
+    acc: &'a AccountRecord,
+    requested_model: Option<&str>,
+    mq: &AccountModelQuota,
+) -> Vec<&'a QuotaWindow> {
+    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
+    let usable = acc
+        .windows
+        .iter()
+        .filter(|w| !w.label.to_ascii_lowercase().contains("extra usage"));
+
+    match acc.provider {
+        ProviderKind::Antigravity => match mq.pool_label.as_deref() {
+            Some(family @ ("Gemini" | "Claude")) => usable
+                .filter(|w| {
+                    antigravity_pool_name(w) == Some(family)
+                        && (primary(w) || w.window_seconds.is_none())
+                })
+                .collect(),
+            _ => usable.filter(|w| primary(w)).collect(),
+        },
+        ProviderKind::Claude => {
+            let req_scope = requested_model.and_then(model_scope);
+            usable
+                .filter(|w| {
+                    let win_scope = model_scope(&w.id)
+                        .or_else(|| model_scope(&w.label))
+                        .or_else(|| (w.id == "seven_day_overage_included").then_some("fable"));
+                    if let Some(tag) = win_scope {
+                        Some(tag) == req_scope
+                    } else {
+                        primary(w)
+                    }
+                })
+                .collect()
+        }
+        ProviderKind::Codex => {
+            if mq.pool_label.as_deref() == Some("Codex Spark") {
+                usable.filter(|w| window_tagged(w, "spark")).collect()
+            } else {
+                usable
+                    .filter(|w| {
+                        !w.id.starts_with("codex-add-")
+                            && !window_tagged(w, "spark")
+                            && (primary(w)
+                                || matches!(
+                                    w.id.as_str(),
+                                    "codex-primary"
+                                        | "codex-secondary"
+                                        | "primary_window"
+                                        | "secondary_window"
+                                ))
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Pool windows whose resets can actually change this account's admission: the 5h session window is
+/// ignored on weekly-only accounts, and every window counts when the pool cannot be narrowed down.
+fn reset_relevant_windows<'a>(
+    acc: &'a AccountRecord,
+    requested_model: Option<&str>,
+    mq: &AccountModelQuota,
+) -> Vec<&'a QuotaWindow> {
+    let weekly_only = acc.session_5h_mode() == Session5hMode::WeeklyOnly;
+    let keep = |w: &QuotaWindow| !(weekly_only && is_primary_5h_window(w));
+    let mut windows = select_pool_windows(acc, requested_model, mq);
+    windows.retain(|w| keep(w));
+    if windows.is_empty() {
+        windows = acc
+            .windows
+            .iter()
+            .filter(|w| keep(w) && !w.label.to_ascii_lowercase().contains("extra usage"))
+            .collect();
+    }
+    windows
+}
+
+/// The window's reset time has passed but the account has not been synced since, so the stored
+/// percentage still describes the pre-reset window.
+fn is_unsynced_past_reset(w: &QuotaWindow, acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    w.resets_at
+        .is_some_and(|r| r <= now && acc.last_synced_at.is_none_or(|synced| synced < r))
+}
+
+/// Earliest moment a quota reset could turn a denial of `bot` into an admission, across every
+/// account the run is allowed to bill. A window whose reset already passed without a sync yields
+/// `now`. Windows that already satisfy the gate are ignored unless none of them is blocking.
+pub fn earliest_quota_reset(
+    bot: &BotSpec,
+    store: &PersistedStore,
+    active_local_ids: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
+    let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
+    let require_5h_headroom_pct = sanitize_pct(bot.gate.require_5h_headroom_pct, 10.0);
+    let requested_model = bot.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    store
+        .accounts
+        .iter()
+        .filter(|acc| matches_candidate_filter(acc, bot))
+        .filter(|acc| !is_inactive_principal(bot, acc, store, active_local_ids))
+        .filter_map(|acc| {
+            let protected_pct = advisor::active_policy(&store.protected_capacity, acc.provider, now)
+                .map_or(0.0, |p| p.protected_pct);
+            let mq = resolve_record_model_quota(acc, requested_model);
+            let windows = reset_relevant_windows(acc, requested_model, &mq);
+            let session_only = windows.iter().all(|w| is_primary_5h_window(w));
+            let is_blocking = |w: &QuotaWindow| {
+                let Some(pct) = window_percent(w) else {
+                    return false;
+                };
+                let is_5h = is_primary_5h_window(w);
+                pct <= DEPLETED_PCT
+                    || (is_5h && pct + EPSILON < require_5h_headroom_pct + safety_margin_pct)
+                    || ((!is_5h || session_only)
+                        && pct - protected_pct - safety_margin_pct + EPSILON < min_surplus_pct)
+            };
+            let reset_at = |w: &QuotaWindow| {
+                if is_unsynced_past_reset(w, acc, now) {
+                    Some(now)
+                } else {
+                    w.resets_at.filter(|&r| r > now)
+                }
+            };
+            windows
+                .iter()
+                .filter(|w| is_blocking(w) || is_unsynced_past_reset(w, acc, now))
+                .filter_map(|w| reset_at(w))
+                .min()
+                .or_else(|| windows.iter().filter_map(|w| reset_at(w)).min())
+        })
+        .min()
+}
+
 /// Extracts `(weekly_or_primary_remaining_pct, session_5h_remaining_pct)` from the exact model pool
 /// resolved by `routing::resolve_record_model_quota`, preserving `mq.remaining_pct` whenever any
 /// binding window in that pool is depleted (`<= 1.0%`).
@@ -223,66 +404,7 @@ fn extract_pool_gauges(
         };
     }
 
-    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
-    let usable: Vec<&QuotaWindow> = acc
-        .windows
-        .iter()
-        .filter(|w| !w.label.to_ascii_lowercase().contains("extra usage"))
-        .collect();
-
-    let pool_windows: Vec<&QuotaWindow> = match acc.provider {
-        ProviderKind::Antigravity => match mq.pool_label.as_deref() {
-            Some(family @ ("Gemini" | "Claude")) => usable
-                .into_iter()
-                .filter(|w| {
-                    antigravity_pool_name(w) == Some(family)
-                        && (primary(w) || w.window_seconds.is_none())
-                })
-                .collect(),
-            _ => usable.into_iter().filter(|w| primary(w)).collect(),
-        },
-        ProviderKind::Claude => {
-            let req_scope = requested_model.and_then(model_scope);
-            usable
-                .into_iter()
-                .filter(|w| {
-                    let win_scope = model_scope(&w.id)
-                        .or_else(|| model_scope(&w.label))
-                        .or_else(|| (w.id == "seven_day_overage_included").then_some("fable"));
-                    if let Some(tag) = win_scope {
-                        Some(tag) == req_scope
-                    } else {
-                        primary(w)
-                    }
-                })
-                .collect()
-        }
-        ProviderKind::Codex => {
-            if mq.pool_label.as_deref() == Some("Codex Spark") {
-                usable
-                    .into_iter()
-                    .filter(|w| window_tagged(w, "spark"))
-                    .collect()
-            } else {
-                usable
-                    .into_iter()
-                    .filter(|w| {
-                        !w.id.starts_with("codex-add-")
-                            && !window_tagged(w, "spark")
-                            && (primary(w)
-                                || matches!(
-                                    w.id.as_str(),
-                                    "codex-primary"
-                                        | "codex-secondary"
-                                        | "primary_window"
-                                        | "secondary_window"
-                                ))
-                    })
-                    .collect()
-            }
-        }
-    };
-
+    let pool_windows = select_pool_windows(acc, requested_model, mq);
     let has_session_5h_window = pool_windows.iter().any(|w| is_primary_5h_window(w));
     if mq.depleted {
         let session_5h_remaining_pct = if has_session_5h_window {
@@ -418,6 +540,7 @@ fn evaluate_candidate(
     acc: &AccountRecord,
     bot: &BotSpec,
     ctx: &GateContext<'_>,
+    inactive_principal: bool,
     safety_margin_pct: f64,
     min_surplus_pct: f64,
     require_5h_headroom_pct: f64,
@@ -477,6 +600,14 @@ fn evaluate_candidate(
         )
     };
 
+    // 0. Active-principal binding: the spawned CLI bills the active local login, never this account.
+    if inactive_principal {
+        return deny(
+            GateDenyReason::NoMatchingAccounts,
+            "Denied: account is not the active local CLI login for this provider".to_owned(),
+        );
+    }
+
     // 1. Freshness & sync error check (including future `last_synced_at` clock-skew guard)
     if acc.last_error.is_some() {
         let reason = if acc.last_synced_at.is_none() || !mq.is_known {
@@ -525,6 +656,17 @@ fn evaluate_candidate(
         return deny(
             GateDenyReason::UnknownQuota,
             "Denied: requested model quota pool is unknown".to_owned(),
+        );
+    }
+    // A window that reset after the last sync still shows its pre-reset percentage; neither a
+    // depletion verdict nor an admission may rely on it until a fresh sync lands.
+    if reset_relevant_windows(acc, requested_model, &mq)
+        .iter()
+        .any(|w| is_unsynced_past_reset(w, acc, ctx.now))
+    {
+        return deny(
+            GateDenyReason::StaleQuota,
+            "Denied: quota window reset time has passed; awaiting post-reset sync".to_owned(),
         );
     }
     let Some(rem) = gauges.remaining_pct.filter(|v| v.is_finite()) else {
@@ -631,17 +773,25 @@ fn evaluate_candidate(
                 0.0
             };
             let max_days = i64::from(*within_days);
-            let matched = ctx.api_credits.iter().any(|s| {
-                s.account_id == acc.id
-                    && s.provider == acc.provider
-                    && !s.exhausted
-                    && !s.over_allowance
-                    && s.remaining_usd.is_finite()
-                    && s.remaining_usd > EPSILON
-                    && s.remaining_usd + EPSILON >= min_usd
-                    && s.days_until_expiry
-                        .is_some_and(|days| (0..=max_days).contains(&days))
-            });
+            // The local proxy bills the active API credit account, and only speaks OpenAI/Anthropic.
+            let has_active_credit = ctx
+                .api_credits
+                .iter()
+                .any(|s| s.provider == acc.provider && s.is_active_api_credit);
+            let matched = acc.provider != ProviderKind::Antigravity
+                && ctx.api_credits.iter().any(|s| {
+                    s.account_id == acc.id
+                        && s.provider == acc.provider
+                        && s.has_key
+                        && (!has_active_credit || s.is_active_api_credit)
+                        && !s.exhausted
+                        && !s.over_allowance
+                        && s.remaining_usd.is_finite()
+                        && s.remaining_usd > EPSILON
+                        && s.remaining_usd + EPSILON >= min_usd
+                        && s.days_until_expiry
+                            .is_some_and(|days| (0..=max_days).contains(&days))
+                });
             if !matched {
                 return deny(
                     GateDenyReason::TriggerConditionUnmet,
