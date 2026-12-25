@@ -788,9 +788,8 @@ pub(super) fn validate_answers(questions: &[UserInputQuestion], resolution: &App
     }
     for q in questions {
         let vals = answers.get(&q.id).ok_or("missing_answers")?;
-        if vals.is_empty() || (!q.multi_select && vals.len() != 1)
-            || vals.iter().any(|v| v.trim().is_empty() || (!q.options.is_empty() && !q.options.iter().any(|o| o.label == *v)))
-        {
+        // "Other…" is sent as the user's free text, even when the question lists options.
+        if vals.is_empty() || (!q.multi_select && vals.len() != 1) || vals.iter().any(|v| v.trim().is_empty()) {
             return Err("invalid_answers".into());
         }
     }
@@ -1119,6 +1118,22 @@ done
         assert!(diff.ends_with("\n\\ 3 more lines not shown"), "{diff}");
         let other = tool_approval("Read", json!({"file_path":"a.rs"}));
         assert_eq!((other.command, other.diff, other.description), (None, None, None));
+    }
+
+    #[test]
+    fn option_questions_accept_custom_text_but_still_validate_shape() {
+        let mut asked = questions(&json!({"questions":[{"question":"Which?", "options":[{"label":"A"}]}]}));
+        let answer = |vals: &[&str]| ApprovalResolution {
+            decision: "accept".into(), updated_input: None, revision: None,
+            answers: Some([("Which?".into(), vals.iter().map(|s| s.to_string()).collect())].into()),
+        };
+        assert_eq!(validate_answers(&asked, &answer(&["직접 입력"])), Ok(()));
+        for invalid in [answer(&[]), answer(&["  "]), answer(&["A", "B"])] {
+            assert_eq!(validate_answers(&asked, &invalid).unwrap_err(), "invalid_answers");
+        }
+        asked[0].multi_select = true;
+        assert_eq!(validate_answers(&asked, &answer(&["A", "직접 입력"])), Ok(()));
+        assert!(validate_answers(&asked, &answer(&["A", ""])).is_err());
     }
 
     #[test]
