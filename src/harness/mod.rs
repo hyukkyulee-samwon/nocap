@@ -96,9 +96,9 @@ fn login_shell_env() -> &'static HashMap<String, String> {
                     .kill_on_drop(true).spawn() else { return };
                 if let Ok(Ok(out)) = tokio::time::timeout_at(deadline, child.wait_with_output()).await
                     && out.status.success()
-                    && let Some(start) = out.stdout.iter().position(|b| *b == 0)
+                    && let Some((_, tail)) = out.stdout.split_once(|&b| b == 0)
                 {
-                    let env = out.stdout[start + 1..].split(|b| *b == 0)
+                    let env = tail.split(|&b| b == 0)
                         .filter_map(|p| std::str::from_utf8(p).ok()?.split_once('='))
                         .filter(|(k, _)| KEYS.contains(k))
                         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -324,6 +324,7 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+#[optimize(speed)]
 fn compact_runs(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(4096));
     let mut chars = text.chars().peekable();
@@ -779,7 +780,9 @@ struct ClaudeProcessGroup(i32);
 impl Drop for ClaudeProcessGroup {
     fn drop(&mut self) {
         unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-        unsafe { kill(-self.0, 9) };
+        if self.0 > 1 {
+            unsafe { kill(-self.0, 9) };
+        }
     }
 }
 
@@ -1204,10 +1207,27 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
     snap
 }
 
+#[optimize(size)]
 fn read_persisted_threads(path: &Path) -> Vec<ThreadSnapshot> {
+    #[derive(serde::Deserialize)]
+    struct LoosePersistedThreadsFile {
+        #[allow(dead_code)]
+        version: u32,
+        threads: Vec<Value>,
+    }
     let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
-    let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) else { return Vec::new() };
-    file.threads.into_iter().take(PERSIST_MAX_THREADS).collect()
+    if let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) {
+        return file.threads.into_iter().take(PERSIST_MAX_THREADS).collect();
+    }
+    let Ok(loose) = serde_json::from_slice::<LoosePersistedThreadsFile>(&bytes) else {
+        return Vec::new();
+    };
+    loose
+        .threads
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ThreadSnapshot>(v).ok())
+        .take(PERSIST_MAX_THREADS)
+        .collect()
 }
 
 /// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
@@ -1314,12 +1334,25 @@ struct ApprovalRegistry {
     pending: Mutex<HashMap<String, PendingApproval>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClaudeApiLaunchEnv {
     pub account_id: String,
     pub api_key_or_token: String,
     pub base_url: Option<String>,
     pub tracked_by_proxy: bool,
+}
+
+impl std::fmt::Debug for ClaudeApiLaunchEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaudeApiLaunchEnv")
+            .field("account_id", &self.account_id)
+            .field_with("api_key_or_token", |f| {
+                write!(f, "<redacted {}B>", self.api_key_or_token.len())
+            })
+            .field("base_url", &self.base_url)
+            .field("tracked_by_proxy", &self.tracked_by_proxy)
+            .finish()
+    }
 }
 
 pub type ClaudeApiKeyResolver = Arc<
@@ -1933,6 +1966,7 @@ impl HarnessManager {
     }
 
     /// `collect: false` only checks that the cursor is still replayable and returns no events.
+    #[optimize(speed)]
     fn replay(&self, id: &str, epoch: Option<&str>, after_seq: u64, collect: bool) -> ReplayResult {
         let shared: Vec<Arc<HarnessEvent>> = {
             let threads = self.threads();
@@ -1961,6 +1995,7 @@ impl HarnessManager {
         self.publish(id, turn, |_| Some(payload))
     }
 
+    #[optimize(speed)]
     fn publish(&self, id: &str, turn: Option<&str>, make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>) {
         let _order = lock(&self.inner.publication);
         let mut finished = None;
@@ -2322,6 +2357,7 @@ impl HarnessManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_summary(
         thread_id: String, native_resume_id: Option<String>, provider: Provider, title: String,
         cwd: Option<String>, settings: ProviderSettings, model: Option<String>, remote_shared: bool,
@@ -3445,7 +3481,7 @@ mod tests {
             kind: AttachmentKind::Image,
         }];
         let block = json!({"type":"image","data":"AAH/","mimeType":"image/png"});
-        assert_eq!(acp_image_blocks("", &images).unwrap(), [block.clone()]);
+        assert_eq!(acp_image_blocks("", &images).unwrap(), std::slice::from_ref(&block));
         assert_eq!(acp_image_blocks("caption", &images).unwrap(), [block, json!({"type":"text","text":"caption"})]);
         assert_eq!(acp_image_blocks("", &[]).unwrap(), [json!({"type":"text","text":""})]);
         // Fallback text note when agent doesn't advertise image capability

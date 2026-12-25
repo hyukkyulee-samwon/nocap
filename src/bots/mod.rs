@@ -824,7 +824,7 @@ impl BotManager {
 
             let mut staged_bots = guard.bots_file.clone();
             staged_bots.schema_version = BOTS_SCHEMA_VERSION;
-            staged_bots.bots.remove(idx);
+            staged_bots.bots.try_remove(idx).ok_or(BotError::NotFound)?;
             staged_bots.runtime.remove(id);
             staged_bots
                 .needs_you
@@ -1958,7 +1958,7 @@ impl BotManager {
             None => now,
             Some((last_tick, prev_wake)) => {
                 let delta = (now - last_tick).num_seconds();
-                if delta > scheduler::WAKE_GAP_DETECT_SECS || delta < 0 {
+                if !(0..=scheduler::WAKE_GAP_DETECT_SECS).contains(&delta) {
                     now
                 } else {
                     prev_wake
@@ -4404,7 +4404,8 @@ mod tests {
             cloned.accounts[0].windows[0].remaining_percent = Some(85.0);
             cloned.accounts[0].last_synced_at = Some(base_t); // 5h old -> StaleQuota
             *sg = Arc::new(cloned);
-
+        }
+        {
             let mut guard = mgr.inner.state.lock().await;
             if let Some(rt) = guard.bots_file.runtime.get_mut(&bot.spec.id) {
                 rt.next_run_at = Some(scheduled_due);

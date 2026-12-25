@@ -84,10 +84,14 @@ pub struct WatchedTranscript {
     pub resume_id: Option<String>,
 }
 
+pub type SessionStampFn = Arc<dyn Fn(Provider, &str) -> Option<SessionStamp> + Send + Sync>;
+pub type SessionLoadFn =
+    Arc<dyn Fn(&HarnessManager, Provider, &str, bool) -> Option<WatchedTranscript> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct SessionWatcher {
-    pub stamp: Arc<dyn Fn(Provider, &str) -> Option<SessionStamp> + Send + Sync>,
-    pub load: Arc<dyn Fn(&HarnessManager, Provider, &str, bool) -> Option<WatchedTranscript> + Send + Sync>,
+    pub stamp: SessionStampFn,
+    pub load: SessionLoadFn,
 }
 
 pub struct WsDevice {
@@ -105,6 +109,8 @@ enum Outgoing {
     Wire { thread_id: Arc<str>, frame: Utf8Bytes },
 }
 
+#[inline]
+#[optimize(speed)]
 fn watch_frame_visible(view: &HarnessManager, current: u64, generation: u64, resume_id: Option<&str>, msg: &WsServerMsg) -> bool {
     if generation != current { return false; }
     if view.is_remote() {
@@ -169,6 +175,7 @@ pub async fn serve_ws_with_shutdown(
     serve_ws_with_heartbeat(socket, manager, cook_order, device, watcher, shutdown, WsHeartbeat::direct(), None).await;
 }
 
+#[optimize(speed)]
 pub async fn serve_ws_with_heartbeat(
     socket: WebSocket,
     manager: HarnessManager,
@@ -440,6 +447,7 @@ pub async fn serve_ws_with_heartbeat(
     .await;
 }
 
+#[optimize(speed)]
 async fn stream(m: HarnessManager, tx: mpsc::Sender<Outgoing>, target: SubscribeTarget) {
     let id = target.thread_id;
     let Some(mut live) = m.subscribe_wire(&id) else {

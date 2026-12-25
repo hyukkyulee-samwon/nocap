@@ -18,6 +18,8 @@ fn random_id<const N: usize>() -> String {
     OsRng.fill_bytes(&mut b);
     URL_SAFE_NO_PAD.encode(b)
 }
+#[inline]
+#[optimize(speed)]
 fn digest(v: &str) -> [u8; 32] { Sha256::digest(v.as_bytes()).into() }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +29,12 @@ pub struct AuthenticatedDevice { pub device_id: String, pub allow_write: bool, p
 pub struct PairedCredentials { pub device_id: String, pub bearer_token: String, pub allow_write: bool, pub allow_approvals: bool }
 impl fmt::Debug for PairedCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairedCredentials").field("device_id", &self.device_id).finish_non_exhaustive()
+        f.debug_struct("PairedCredentials")
+            .field("device_id", &self.device_id)
+            .field_with("bearer_token", |f| write!(f, "<redacted {}B>", self.bearer_token.len()))
+            .field("allow_write", &self.allow_write)
+            .field("allow_approvals", &self.allow_approvals)
+            .finish()
     }
 }
 
@@ -95,7 +102,7 @@ pub struct WsConnectionGuard { store: RemoteAuthStore, device_id: String }
 
 impl Drop for WsConnectionGuard {
     fn drop(&mut self) {
-        let mut r = self.store.0.records.write().unwrap();
+        let mut r = self.store.0.records.write().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = r.live_ws.get_mut(&self.device_id) {
             *c -= 1;
             if *c == 0 { r.live_ws.remove(&self.device_id); }
@@ -103,7 +110,21 @@ impl Drop for WsConnectionGuard {
     }
 }
 impl fmt::Debug for RemoteAuthStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("RemoteAuthStore").finish_non_exhaustive() }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteAuthStore")
+            .field("persisted", &self.0.path.is_some())
+            .field_with("records", |f| match self.0.records.try_read() {
+                Ok(r) => write!(
+                    f,
+                    "devices={}, invites={}, live_ws={}",
+                    r.devices.len(),
+                    r.invites.len(),
+                    r.live_ws.len()
+                ),
+                Err(_) => f.write_str("<locked>"),
+            })
+            .finish_non_exhaustive()
+    }
 }
 impl Default for RemoteAuthStore { fn default() -> Self { Self::new() } }
 
@@ -258,6 +279,7 @@ impl RemoteAuthStore {
         Ok(creds)
     }
 
+    #[optimize(speed)]
     pub fn verify_bearer(&self, auth_header_values: &[&str]) -> Result<AuthenticatedDevice, AuthError> {
         let [value] = auth_header_values else { return Err(AuthError::Unauthorized); };
         let token = value.strip_prefix("Bearer ").filter(|t| !t.is_empty() && t.len() <= 512).ok_or(AuthError::Unauthorized)?;
@@ -345,6 +367,8 @@ pub const MAX_ENTRIES: usize = 1024;
 struct Bucket { credits: u128, updated: Instant }
 impl Bucket {
     fn new(cap: u32, period: u128, now: Instant) -> Self { Self { credits: period * u128::from(cap), updated: now } }
+    #[inline]
+    #[optimize(speed)]
     fn refill(&mut self, now: Instant, cap: u32, period: u128) {
         let elapsed = now.saturating_duration_since(self.updated).as_nanos();
         self.credits = (self.credits + elapsed * u128::from(cap)).min(period * u128::from(cap));
@@ -363,6 +387,7 @@ impl RateLimiter {
     pub fn new(source_capacity: u32, global_capacity: u32, refill_period: Duration) -> Self {
         Self { source_capacity, global_capacity, period: refill_period.as_nanos().max(1), buckets: Mutex::new((None, HashMap::new())) }
     }
+    #[optimize(speed)]
     pub fn allow_at(&self, source: IpAddr, now: Instant) -> bool {
         let (global, sources) = &mut *self.buckets.lock().unwrap();
         let global = global.get_or_insert_with(|| Bucket::new(self.global_capacity, self.period, now));
@@ -398,5 +423,23 @@ mod tests {
             assert!(auth.redeem_invite(&inv.code, &format!("Phone-{i}")).is_ok());
         }
         assert_eq!(auth.devices().len(), MAX_INVITES);
+    }
+
+    #[test]
+    fn debug_field_with_redacts_bearer_token_and_summarizes_store() {
+        let auth = RemoteAuthStore::new();
+        let inv = auth.create_invite_with("https://fixture.invalid", 60, true, false, true);
+        let paired = auth.redeem_invite(&inv.code, "Pixel").unwrap();
+        let _ws = auth.track_ws_connection(&paired.device_id);
+
+        let paired_dbg = format!("{paired:?}");
+        assert!(!paired_dbg.contains(&paired.bearer_token));
+        assert!(paired_dbg.contains("<redacted "));
+
+        let store_dbg = format!("{auth:?}");
+        assert!(!store_dbg.contains(&paired.bearer_token));
+        assert!(store_dbg.contains("devices=1"));
+        assert!(store_dbg.contains("invites=0"));
+        assert!(store_dbg.contains("live_ws=1"));
     }
 }

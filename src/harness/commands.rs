@@ -179,8 +179,10 @@ fn manifest(text: &str) -> Manifest {
     out
 }
 
-fn manifest_cache() -> &'static Mutex<HashMap<PathBuf, (u64, u128, Manifest)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, u128, Manifest)>>> = OnceLock::new();
+type ManifestCacheMap = HashMap<PathBuf, (u64, u128, Manifest)>;
+
+fn manifest_cache() -> &'static Mutex<ManifestCacheMap> {
+    static CACHE: OnceLock<Mutex<ManifestCacheMap>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
@@ -224,8 +226,8 @@ fn children(dir: &Path) -> Vec<String> {
 fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
     let Ok(cwd) = cwd.canonicalize() else { return Vec::new() };
     let chain: Vec<&Path> = cwd.ancestors().collect();
-    let root = chain.iter().position(|d| d.join(".git").exists()).unwrap_or(0);
-    chain[..=root].iter().map(|d| d.to_path_buf()).collect()
+    let take = chain.split_once(|d| d.join(".git").exists()).map_or(1, |(below, _)| below.len() + 1);
+    chain.into_iter().take(take).map(Path::to_path_buf).collect()
 }
 
 #[derive(Default)]
@@ -384,6 +386,7 @@ pub(super) fn is_blocked_cloud_slash(provider: Provider, name: &str) -> bool {
     }
 }
 
+#[optimize(size)]
 fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, live: &[String]) -> Vec<SlashCommandInfo> {
     let mut catalog = Catalog::default();
     let builtin = |name: &str, desc: &str| SlashCommandInfo {
@@ -478,10 +481,13 @@ pub(super) fn legacy_command_name(entry: SlashCommandInfo) -> String {
     if entry.trigger == "$" { format!("${}", entry.name) } else { entry.name }
 }
 
+#[inline]
+#[optimize(speed)]
 fn ascii_contains_ci(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+#[optimize(speed)]
 fn rank_ascii(path: &str, q: &str) -> Option<u8> {
     let name = path.rsplit('/').next()?;
     let (pb, nb, qb) = (path.as_bytes(), name.as_bytes(), q.as_bytes());
@@ -494,6 +500,7 @@ fn rank_ascii(path: &str, q: &str) -> Option<u8> {
     qb.iter().all(|&b| it.by_ref().any(|p| p.eq_ignore_ascii_case(&b))).then_some(5)
 }
 
+#[optimize(speed)]
 fn rank(path: &str, q: &str) -> Option<u8> {
     if path.is_ascii() && q.is_ascii() {
         return rank_ascii(path, q);
