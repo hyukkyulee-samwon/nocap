@@ -1091,7 +1091,7 @@ struct ThreadRuntime {
     closing: bool,
     state: OrderedThreadState,
     history: VecDeque<Arc<HarnessEvent>>,
-    events: broadcast::Sender<HarnessEvent>,
+    events: OnceLock<broadcast::Sender<HarnessEvent>>,
     remote_events: OnceLock<broadcast::Sender<HarnessEvent>>,
     ws_events: OnceLock<broadcast::Sender<WireEvent>>,
     remote_ws_events: OnceLock<broadcast::Sender<WireEvent>>,
@@ -1544,7 +1544,7 @@ impl HarnessManager {
                 closing: false,
                 state: OrderedThreadState::from_snapshot(snap),
                 history: VecDeque::new(),
-                events: broadcast::channel(HISTORY).0,
+                events: OnceLock::new(),
                 remote_events: OnceLock::new(),
                 ws_events: OnceLock::new(),
                 remote_ws_events: OnceLock::new(),
@@ -1993,7 +1993,7 @@ impl HarnessManager {
             if self.is_remote() {
                 r.remote_events.get_or_init(|| broadcast::channel(HISTORY).0).subscribe()
             } else {
-                r.events.subscribe()
+                r.events.get_or_init(|| broadcast::channel(HISTORY).0).subscribe()
             }
         })
     }
@@ -2117,10 +2117,12 @@ impl HarnessManager {
             }
             r.state.apply_event(HarnessEvent::clone(&event));
             r.last_activity = Instant::now();
-            let should_persist = r.ready && !r.closing;
+            // Deltas reach disk with the next non-delta event or the shutdown flush, not with a rewrite of their own.
+            let is_delta = matches!(&event.payload, Payload::TextDelta { .. } | Payload::ReasoningDelta { .. } | Payload::CommandOutputDelta { .. });
+            let should_persist = r.ready && !r.closing && !is_delta;
             if r.history.len() == HISTORY { r.history.pop_front(); }
             r.history.push_back(event.clone());
-            let local_tx = (r.events.receiver_count() > 0).then(|| r.events.clone());
+            let local_tx = r.events.get().filter(|t| t.receiver_count() > 0).cloned();
             let remote_tx = r.remote_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let ws_tx = r.ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
             let remote_ws_tx = r.remote_ws_events.get().filter(|t| t.receiver_count() > 0).cloned();
@@ -2195,7 +2197,7 @@ impl HarnessManager {
                 latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
             }),
             history: VecDeque::new(),
-            events: broadcast::channel(HISTORY).0,
+            events: OnceLock::new(),
             remote_events: OnceLock::new(),
             ws_events: OnceLock::new(),
             remote_ws_events: OnceLock::new(),
@@ -3696,6 +3698,46 @@ mod tests {
         assert_eq!(r1_after.thread.interrupted_reason, None);
         assert_eq!(r1_after.thread.last_error, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistence_skips_streaming_deltas_and_the_event_channel_is_lazy() {
+        let dir = std::env::temp_dir().join(format!("nocap-harness-delta-{}", uid()));
+        let path = dir.join("harness-threads.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_persistence(&path);
+        let tid = "t-delta".to_owned();
+        let s = HarnessManager::new_summary(
+            tid.clone(), None, Provider::Claude, "Delta".into(), None,
+            ProviderSettings::default_for(Provider::Claude), None, true,
+        );
+        m.insert(s, uid()).unwrap();
+        m.threads_mut().get_mut(&tid).unwrap().ready = true;
+        // The current-thread runtime never polls the debounce task between these synchronous publishes.
+        let scheduled = || m.inner.persistence.get().unwrap().scheduled.load(Ordering::Acquire);
+
+        for payload in [
+            Payload::TextDelta { item_id: "msg".into(), delta: "streamed".into() },
+            Payload::ReasoningDelta { item_id: "why".into(), delta: "because".into() },
+            Payload::CommandOutputDelta { item_id: "cmd".into(), delta: "ok".into() },
+        ] {
+            m.publish_event(&tid, Some("t1"), payload);
+            assert!(!scheduled(), "a streaming delta must not schedule a write");
+        }
+        assert!(m.threads()[&tid].events.get().is_none(), "no subscriber, no channel");
+        let mut rx = m.subscribe_thread(&tid).unwrap();
+        m.publish_event(&tid, Some("t1"), Payload::TextDelta { item_id: "msg".into(), delta: "!".into() });
+        assert!(matches!(rx.try_recv().unwrap().payload, Payload::TextDelta { delta, .. } if delta == "!"));
+
+        // The flush used by shutdown still writes text that only ever arrived as deltas.
+        assert!(!path.exists());
+        m.flush_persistence().await.unwrap();
+        let restored = HarnessManager::with_persistence_path(&path).get_snapshot(&tid).unwrap();
+        assert_eq!(restored.items.iter().find(|i| i.id == "msg").unwrap().text, "streamed!");
+
+        m.publish_event(&tid, Some("t1"), Payload::TurnCompleted { turn_id: "t1".into(), status: "completed".into(), error: None });
+        assert!(scheduled(), "a completed turn persists");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

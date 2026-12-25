@@ -1087,8 +1087,7 @@ async fn wait_for_parent_exit() {
     let Some(expected) = std::env::var("NOCAP_PARENT_PID").ok().and_then(|p| p.parse::<u32>().ok()).filter(|&p| p > 1) else {
         return std::future::pending().await;
     };
-    unsafe extern "C" { fn getppid() -> i32; }
-    while unsafe { getppid() } as u32 == expected { tokio::time::sleep(Duration::from_secs(2)).await; }
+    while std::os::unix::process::parent_id() == expected { tokio::time::sleep(Duration::from_secs(2)).await; }
     tracing::info!("Parent app exited, shutting down nocap-server");
 }
 
@@ -1150,7 +1149,19 @@ async fn local_security_middleware(req: axum::http::Request<axum::body::Body>, n
             return (StatusCode::FORBIDDEN, "Forbidden referer").into_response();
         }
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    restrict_framing_to_same_origin(resp.headers_mut());
+    resp
+}
+
+/// Blocks cross-origin clickjacking while the same-origin `/recap?embed=1` iframe keeps working.
+fn restrict_framing_to_same_origin(headers: &mut HeaderMap) {
+    headers.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    let declared = headers.get_all(header::CONTENT_SECURITY_POLICY).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|csp| csp.split([';', ','])).filter_map(|d| d.split_whitespace().next())
+        .any(|name| name.eq_ignore_ascii_case("frame-ancestors"));
+    // Appended, not merged: browsers enforce every CSP header, so an existing policy keeps its own restrictions.
+    if !declared { headers.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'self'")); }
 }
 
 async fn cache_headers_middleware(req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next) -> Resp {
@@ -4417,6 +4428,23 @@ mod account_switch_tests {
         assert!(check_local_headers(&headers).is_ok());
         headers.append(header::ORIGIN, invalid);
         assert_eq!(check_local_headers(&headers), Err("Forbidden origin"));
+    }
+
+    #[test]
+    fn framing_is_limited_to_same_origin_without_weakening_existing_policies() {
+        let csp = |v| (header::CONTENT_SECURITY_POLICY, v);
+        for (init, xfo, policies) in [
+            (None, "SAMEORIGIN", vec!["frame-ancestors 'self'"]),
+            (Some(csp("default-src 'none'; sandbox")), "SAMEORIGIN", vec!["default-src 'none'; sandbox", "frame-ancestors 'self'"]),
+            (Some(csp("default-src 'none'; Frame-Ancestors 'none'")), "SAMEORIGIN", vec!["default-src 'none'; Frame-Ancestors 'none'"]),
+            (Some((header::X_FRAME_OPTIONS, "DENY")), "DENY", vec!["frame-ancestors 'self'"]),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some((name, value)) = init { headers.insert(name, HeaderValue::from_static(value)); }
+            restrict_framing_to_same_origin(&mut headers);
+            assert!(headers.get_all(header::X_FRAME_OPTIONS).iter().eq([xfo]));
+            assert!(headers.get_all(header::CONTENT_SECURITY_POLICY).iter().eq(policies));
+        }
     }
 
     #[tokio::test]
