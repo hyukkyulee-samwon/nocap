@@ -1,5 +1,5 @@
 use crate::{
-    AppState, activate_codex_internal, harness, is_allowed_origin, models,
+    AppState, harness, is_allowed_origin, models,
     remote::{self, AuthenticatedDevice, BridgeFuture, RemoteBridge, RemoteConfig},
 };
 use axum::{
@@ -105,7 +105,7 @@ impl RecentCache {
     }
 }
 
-/// Attachment ids uploaded by paired write devices, readable before any shared thread references them.
+/// Attachment ids uploaded by paired write devices, readable by the uploader before any shared thread references them.
 #[derive(Default)]
 pub(crate) struct StagedUploads(Mutex<HashMap<String, (String, Instant)>>);
 impl StagedUploads {
@@ -122,10 +122,11 @@ impl StagedUploads {
         }
         staged.insert(id.to_owned(), (device_id.to_owned(), now));
     }
-    pub(crate) fn contains(&self, id: &str, now: Instant) -> bool {
+    /// Whether `device_id` itself uploaded `id`. Other devices see it only through a shared thread.
+    pub(crate) fn contains(&self, device_id: &str, id: &str, now: Instant) -> bool {
         let mut staged = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune(&mut staged, now);
-        staged.contains_key(id)
+        staged.get(id).is_some_and(|(owner, _)| owner == device_id)
     }
     fn prune(staged: &mut HashMap<String, (String, Instant)>, now: Instant) {
         staged.retain(|_, (_, at)| now.saturating_duration_since(*at) < Self::TTL);
@@ -164,9 +165,9 @@ fn thread_references_attachment(harness: &harness::HarnessManager, id: &str) -> 
 }
 
 impl AppRemoteBridge {
-    /// Paired devices reach only attachments of currently shared threads, plus uploads staged by write devices.
+    /// Paired devices reach only attachments of currently shared threads, plus what they uploaded themselves.
     async fn may_use_attachment(&self, dev: &AuthenticatedDevice, id: &str) -> bool {
-        if dev.allow_write && self.staged_uploads.contains(id, Instant::now()) { return true; }
+        if dev.allow_write && self.staged_uploads.contains(&dev.device_id, id, Instant::now()) { return true; }
         let (harness, id) = (self.harness.clone(), id.to_owned());
         tokio::task::spawn_blocking(move || thread_references_attachment(&harness, &id)).await.unwrap_or(false)
     }
@@ -746,11 +747,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("unavailable")?;
             tokio::spawn(async move {
-                match req.provider {
-                    Provider::Codex => activate_codex_internal(&state, &req.account_id).await,
-                    Provider::Claude => crate::activate_claude_internal(&state, &req.account_id).await,
-                    Provider::Antigravity => crate::activate_antigravity_internal(&state, &req.account_id).await,
-                }
+                crate::switch_active_account(&state, provider_kind(req.provider), &req.account_id, "remote").await
             }).await.map_err(|_| "unavailable")?.map_err(|_| "activation_failed")?;
             Ok(ok_reply())
         })
@@ -928,7 +925,7 @@ impl RemoteBridge for AppRemoteBridge {
     fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("gateway stopped")?;
-            let (label, _, _) = tokio::spawn(async move { activate_codex_internal(&state, &id).await })
+            let (label, _, _) = tokio::spawn(async move { crate::switch_active_account(&state, models::ProviderKind::Codex, &id, "remote").await })
                 .await.map_err(|e| format!("Codex 전환 작업 중단: {e}"))??;
             Ok(label)
         })

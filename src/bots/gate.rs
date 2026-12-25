@@ -51,7 +51,7 @@ pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
         advisor::build_dashboard(ctx.store, crate::models::NewsSnapshot::default(), "en")
             .accounts
             .into_iter()
-            .filter(|a| a.enabled && a.is_active_local)
+            .filter(|a| a.is_active_local)
             .map(|a| a.id)
             .collect();
     evaluate_gate_with_active(bot, ctx, &active_local_ids)
@@ -63,8 +63,8 @@ fn uses_subscription_cli(bot: &BotSpec) -> bool {
     !matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
 }
 
-/// `true` when another enabled account on `acc.provider` is the active local CLI login, so a
-/// subscription run nominally admitted for `acc` would really bill that other account.
+/// `true` when another account on `acc.provider` is the active local CLI login, so a subscription run
+/// nominally admitted for `acc` would really bill that other account, even one disabled in nocap.
 pub(crate) fn is_inactive_principal(
     bot: &BotSpec,
     acc: &AccountRecord,
@@ -74,7 +74,7 @@ pub(crate) fn is_inactive_principal(
     uses_subscription_cli(bot)
         && !active_local_ids.contains(&acc.id)
         && store.accounts.iter().any(|other| {
-            other.enabled && other.provider == acc.provider && active_local_ids.contains(&other.id)
+            other.provider == acc.provider && active_local_ids.contains(&other.id)
         })
 }
 

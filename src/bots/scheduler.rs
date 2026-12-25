@@ -842,6 +842,11 @@ pub(crate) async fn run_tick_at(
     }
 
     for planned in held {
+        // A manual run or a cancel since the plan was made already settled this hold.
+        let hold = planned.1.deferred_until;
+        if !mgr.get_bot(&planned.0.id).await.is_ok_and(|b| b.deferred_until == hold) {
+            continue;
+        }
         if !mgr.has_free_run_slot() {
             mgr.keep_quota_signal();
             return Some(DEFERRED_WAKE_WINDOW);

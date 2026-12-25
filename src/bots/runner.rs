@@ -610,8 +610,6 @@ async fn execute_bot_run_inner(
             req.provider,
             req.bot.model.as_deref(),
             &req.bot.prompt,
-            &stdout_text,
-            &stderr_text,
             stdout_total,
         )
     });
@@ -1356,62 +1354,19 @@ pub(crate) fn signal_name(sig: i32) -> String {
     }
 }
 
-/// Costs and token usage reported by the CLI itself as JSON (whole output or JSON lines).
-fn parse_reported_cost_usd(provider: ProviderKind, model: &str, text: &str) -> Option<f64> {
-    use crate::api_credits::{ApiUsage, estimate_cost_usd_usage, extract_json_usage};
-    use serde_json::Value;
-
-    let docs: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
-        Ok(Value::Array(items)) => items,
-        Ok(doc) => vec![doc],
-        Err(_) => text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with('{'))
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect(),
-    };
-
-    let positive = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
-    // Reported totals are cumulative, so the largest one covers the whole run.
-    let reported = docs
-        .iter()
-        .flat_map(|d| [&d["total_cost_usd"], &d["cost_usd"]])
-        .filter_map(|v| v.as_f64().and_then(positive))
-        .max_by(f64::total_cmp);
-    if reported.is_some() {
-        return reported;
-    }
-
-    let mut usage = ApiUsage::default();
-    for u in docs.iter().map(extract_json_usage) {
-        usage.input_tokens = usage.input_tokens.saturating_add(u.input_tokens);
-        usage.output_tokens = usage.output_tokens.saturating_add(u.output_tokens);
-        usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(u.cache_read_tokens);
-        usage.cache_write_tokens = usage.cache_write_tokens.saturating_add(u.cache_write_tokens);
-    }
-    positive(estimate_cost_usd_usage(provider, model, usage))
-}
-
-/// Cost of a finished CLI run: what the CLI reported, else a character-based estimate from the
-/// prompt and total stdout size. Always finite and positive so daily spend caps make progress.
+/// Cost of a finished CLI run, estimated from the prompt and total stdout size. The CLIs run in plain
+/// text mode, so everything they print is model output and no number in it can be trusted as a bill.
+/// Always finite and positive so daily spend caps make progress.
 fn estimate_run_cost_usd(
     provider: ProviderKind,
     model: Option<&str>,
     prompt: &str,
-    stdout_text: &str,
-    stderr_text: &str,
     stdout_total_bytes: usize,
 ) -> f64 {
     const FALLBACK_INPUT_USD_PER_M: f64 = 5.0;
     const FALLBACK_OUTPUT_USD_PER_M: f64 = 25.0;
 
     let model = model.unwrap_or_default();
-    if let Some(cost) = parse_reported_cost_usd(provider, model, stdout_text)
-        .or_else(|| parse_reported_cost_usd(provider, model, stderr_text))
-    {
-        return cost;
-    }
     let usage = crate::api_credits::ApiUsage {
         input_tokens: (prompt.len() as u64).div_ceil(4).max(1),
         output_tokens: (stdout_total_bytes as u64).div_ceil(4),

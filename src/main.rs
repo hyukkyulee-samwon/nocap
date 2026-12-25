@@ -1207,7 +1207,6 @@ fn should_run_reset_sync_after_grace(acc: &AccountRecord, read_at: DateTime<Utc>
     !(acc.last_error.is_none() && acc.last_synced_at.is_some_and(|t| t >= read_at) && !has_expired_window(acc, now))
 }
 fn sync_mode_rank(m: providers::SyncMode) -> u8 { match m { providers::SyncMode::Auto => 0, providers::SyncMode::Reset => 1, providers::SyncMode::Manual => 2 } }
-fn is_rate_limit_error(e: &str) -> bool { let l = e.to_ascii_lowercase(); l.contains("429") || l.contains("too many requests") || l.contains("rate limit") }
 fn is_auto_start_blocked_by_error(e: Option<&str>) -> bool { e.is_some_and(|e| is_auth_error(e) || is_rate_limit_error(e)) }
 fn auto_start_error_backoff_mins(prev: u32, e: &str) -> (i64, u32) {
     let f = prev.saturating_add(1);
@@ -1837,6 +1836,8 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
             providers::sync_account(&state.http, &mut acc).await;
         }
         if let Some(prev) = previous {
+            // Deleted while this scan was syncing it: the deletion is the later decision.
+            if state.store.account_by_id(&prev.id).await.is_none() { continue; }
             preserve_discovered_identity(&mut acc, &prev);
             acc.id = prev.id.clone();
             acc.billing = prev.billing.clone();
@@ -3439,13 +3440,6 @@ fn merge_live_credentials(account: &mut AccountRecord, live: AccountCredentials)
     saved.expires_at = live.expires_at.or(saved.expires_at);
 }
 
-fn is_auth_error(error: &str) -> bool {
-    if is_rate_limit_error(error) { return false; }
-    let lower = error.to_ascii_lowercase();
-    !["시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error"].iter().any(|s| lower.contains(s))
-        && ["401", "403", "토큰", "refresh", "unauthorized"].iter().any(|s| lower.contains(s))
-}
-
 fn validate_switch_target(target: &AccountRecord, provider: ProviderKind) -> Result<(), String> {
     if target.provider != provider || !target.enabled || target.credentials.is_none() {
         return Err(format!("전환 가능한 {} 계정이 아닙니다", provider.display_name()));
@@ -3740,9 +3734,16 @@ async fn run_auto_failover(state: &Arc<AppState>) {
             }
             continue;
         };
-        let backup_rem = failover_primary_windows(provider, &backup.windows).into_iter()
+        let mut backup_windows = backup.windows.clone();
+        // An elapsed window only counts as full until a sync says otherwise, so ask before switching to it.
+        if auto && backup_windows.iter().any(|w| w.is_elapsed_at(now)) && let Some(synced) = sync_account_serialized(state, &backup.id).await {
+            // Empty after all: the next pass picks from the fresh numbers.
+            if routing::is_account_depleted_for_failover_at(&synced, None, now) { continue; }
+            backup_windows = synced.windows;
+        }
+        let backup_rem = failover_primary_windows(provider, &backup_windows).into_iter()
             .find(|w| is_aggregate_weekly_window(w))
-            .or_else(|| failover_primary_windows(provider, &backup.windows).into_iter().next())
+            .or_else(|| failover_primary_windows(provider, &backup_windows).into_iter().next())
             .and_then(|w| w.effective_remaining_pct_at(now)).map(|r| format!("{r:.0}% 남음")).unwrap_or_else(|| "여유 있음".into());
 
         if !auto {

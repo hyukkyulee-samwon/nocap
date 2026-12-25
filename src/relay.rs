@@ -863,10 +863,11 @@ pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: 
         ..Default::default()
     };
     let is_active = |a: &crate::models::PublicAccount| {
-        a.enabled && a.provider == target_kind && a.is_active_local
+        a.provider == target_kind && a.is_active_local
     };
     if dash.accounts.iter().any(is_active) {
-        // The spawned CLI uses the active local login, so a healthy inactive backup is no help.
+        // The spawned CLI uses the active local login, even one disabled in nocap, so a healthy
+        // inactive backup is no help.
         let mut active = dash.clone();
         active.accounts.retain(is_active);
         let plan = crate::routing::plan_execution(&active, &query);

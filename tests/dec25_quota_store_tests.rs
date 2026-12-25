@@ -171,8 +171,7 @@ async fn deleted_login_stays_deleted_until_the_user_signs_in_again() {
 
     assert!(store.delete_account("a").await.unwrap());
     assert!(removed(ProviderKind::Codex, Some(" ext-a "), None).await);
-    assert!(removed(ProviderKind::Codex, None, Some(" A@Example.TEST ")).await);
-    assert!(removed(ProviderKind::Codex, Some("ext-other"), Some("a@example.test")).await);
+    assert!(!removed(ProviderKind::Codex, Some("ext-other"), Some("a@example.test")).await, "another workspace on the same email was not deleted");
     assert!(!removed(ProviderKind::Claude, Some("ext-a"), Some("a@example.test")).await, "tombstones are per provider");
     assert!(!removed(ProviderKind::Codex, Some("a@example.test"), Some("ext-a")).await, "ids and emails do not collide");
     assert!(!removed(ProviderKind::Codex, None, None).await && !removed(ProviderKind::Codex, Some(" "), Some("")).await);
@@ -190,10 +189,38 @@ async fn deleted_login_stays_deleted_until_the_user_signs_in_again() {
 }
 
 #[tokio::test]
+async fn deleting_a_manual_entry_does_not_block_a_real_login() {
+    let mut manual = account("manual", ProviderKind::Claude);
+    (manual.source, manual.credentials) = (AccountSource::Manual, None);
+    let store = store_with(vec![manual, account("c", ProviderKind::Claude)]);
+    assert!(store.delete_account("manual").await.unwrap());
+    assert!(store.snapshot().await.removed_login_grants.is_empty());
+    assert!(store.delete_account("c").await.unwrap());
+    assert!(store.is_removed_login(ProviderKind::Claude, None, Some(" C@Example.TEST ")).await, "Claude can be found without its id");
+    cleanup(&store);
+}
+
+#[tokio::test]
+async fn deleting_an_account_takes_its_name_out_of_the_switch_history() {
+    let store = store_with(vec![account("from", ProviderKind::Codex), account("other", ProviderKind::Codex)]);
+    let mut there = audit(ProviderKind::Codex, "switched", "manual", 0);
+    (there.to_account_id, there.to_label) = (Some("other".into()), Some("Other".into()));
+    let mut back = there.clone();
+    (back.from_account_id, back.from_label, back.to_account_id, back.to_label) = (there.to_account_id.clone(), there.to_label.clone(), there.from_account_id.clone(), there.from_label.clone());
+    for r in [there, back] { store.record_switch_audit(r).await.unwrap(); }
+    assert!(store.delete_account("from").await.unwrap());
+    let kept = store.snapshot().await.switch_audit;
+    let names: Vec<_> = kept.iter().map(|r| (r.from_account_id.as_deref(), r.from_label.as_deref(), r.to_account_id.as_deref(), r.to_label.as_deref())).collect();
+    assert_eq!(names, [(None, None, Some("other"), Some("Other")), (Some("other"), Some("Other"), None, None)]);
+    cleanup(&store);
+}
+
+#[tokio::test]
 async fn saving_a_login_lifts_its_tombstone_but_a_manual_entry_does_not() {
     let store = store_with(vec![account("a", ProviderKind::Codex)]);
     assert!(store.delete_account("a").await.unwrap());
     let removed = async || store.is_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")).await;
+    assert!(removed().await);
 
     let mut manual = account("manual", ProviderKind::Codex);
     manual.email = Some("a@example.test".into());
@@ -323,6 +350,20 @@ fn the_snapshot_reader_for_the_bot_gate_stays_raw() {
 }
 
 #[test]
+fn a_dead_login_is_not_recommended_as_refilled() {
+    let recommended = |error: Option<&str>, remaining| {
+        let mut acc = account("a", ProviderKind::Codex);
+        (acc.last_synced_at, acc.last_error) = (Some(now()), error.map(Into::into));
+        acc.windows = vec![weekly(remaining, -1)];
+        dashboard(acc).recommendations.first().map(|r| r.weekly_remaining)
+    };
+    assert_eq!(recommended(None, 0.0), Some(Some(100.0)));
+    assert_eq!(recommended(Some("HTTP 429 Too Many Requests"), 0.0), Some(Some(100.0)), "a busy server says nothing about the login");
+    assert_eq!(recommended(Some("HTTP 401 Unauthorized"), 0.0), None);
+    assert_eq!(recommended(Some("HTTP 401 Unauthorized"), 40.0), Some(Some(40.0)), "the last known number stands");
+}
+
+#[test]
 fn an_elapsed_weekly_window_does_not_ask_for_a_banked_reset() {
     let build = |resets_in_hours| {
         let mut acc = account("a", ProviderKind::Codex);
@@ -408,6 +449,20 @@ fn repeated_skips_are_folded_for_fifteen_minutes() {
     assert!(s.record_switch_audit(audit(Codex, "switched", "depleted", 18)), "real switches are never folded");
     assert!(s.record_switch_audit(audit(Codex, "skipped", "cooldown", 19)), "the same skip after a switch is a new event");
     assert_eq!(s.switch_audit.len(), 7);
+}
+
+#[test]
+fn a_failover_that_keeps_failing_takes_one_slot() {
+    use ProviderKind::{Claude, Codex};
+    let mut s = PersistedStore::default();
+    s.record_switch_audit(audit(Codex, "switched", "manual", 0));
+    s.record_switch_audit(audit(Claude, "switched", "manual", 1));
+    for i in 0..100 { assert!(s.record_switch_audit(audit(Codex, "failed", "auto_failover: keychain", 5 * i + 5))); }
+    let seen: Vec<_> = s.switch_audit.iter().map(|r| (r.provider, r.outcome.as_str())).collect();
+    assert_eq!(seen, [(Codex, "switched"), (Claude, "switched"), (Codex, "failed")]);
+    assert_eq!(s.switch_audit[2].timestamp, now() + Duration::minutes(500), "the latest failure is the one shown");
+    s.record_switch_audit(audit(Codex, "failed", "manual: 401", 501));
+    assert_eq!(s.switch_audit.len(), 4, "a different failure is news");
 }
 
 #[tokio::test]

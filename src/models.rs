@@ -56,6 +56,16 @@ impl Session5hMode {
     }
 }
 
+pub(crate) fn is_rate_limit_error(e: &str) -> bool { let l = e.to_ascii_lowercase(); l.contains("429") || l.contains("too many requests") || l.contains("rate limit") }
+
+/// The saved login no longer works, as opposed to a busy or unreachable server.
+pub(crate) fn is_auth_error(error: &str) -> bool {
+    if is_rate_limit_error(error) { return false; }
+    let lower = error.to_ascii_lowercase();
+    !["시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error"].iter().any(|s| lower.contains(s))
+        && ["401", "403", "토큰", "refresh", "unauthorized"].iter().any(|s| lower.contains(s))
+}
+
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
@@ -673,14 +683,20 @@ impl PersistedStore {
 
     /// Returns false when a repeated skip was folded into the provider's previous record. The failover pass
     /// visits every provider each tick, so repeats are compared per provider to keep skips from evicting switches.
+    /// A repeated failure replaces the previous record, so a failover that keeps failing takes one slot.
     pub fn record_switch_audit(&mut self, record: AccountSwitchAuditRecord) -> bool {
         let is_skip = record.outcome.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("skip"));
-        if is_skip && let Some(prev) = self.switch_audit.iter().rev().find(|r| r.provider == record.provider)
+        let is_failure = record.outcome.eq_ignore_ascii_case("failed");
+        if (is_skip || is_failure) && let Some(at) = self.switch_audit.iter().rposition(|r| r.provider == record.provider)
+            && let prev = &self.switch_audit[at]
             && (&record.outcome, &record.reason, &record.from_account_id, &record.to_account_id)
                 == (&prev.outcome, &prev.reason, &prev.from_account_id, &prev.to_account_id)
-            && (chrono::Duration::zero()..chrono::Duration::minutes(15)).contains(&(record.timestamp - prev.timestamp))
         {
-            return false;
+            if is_failure {
+                self.switch_audit.remove(at);
+            } else if (chrono::Duration::zero()..chrono::Duration::minutes(15)).contains(&(record.timestamp - prev.timestamp)) {
+                return false;
+            }
         }
         self.switch_audit.push_back(record);
         while self.switch_audit.len() > MAX_SWITCH_AUDIT_RECORDS { self.switch_audit.pop_front(); }
