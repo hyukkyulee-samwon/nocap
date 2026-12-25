@@ -532,7 +532,7 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 pub async fn sync_account_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> bool {
     if account.source == AccountSource::Manual && account.credentials.is_none() { return false; }
     let res = match account.provider {
-        ProviderKind::Codex => codex::sync(client, account).await.map(|()| true),
+        ProviderKind::Codex => codex::sync(client, account, mode).await.map(|()| true),
         ProviderKind::Claude => claude::sync_with_mode(client, account, mode).await,
         ProviderKind::Antigravity => antigravity::sync(client, account).await.map(|()| true),
     };

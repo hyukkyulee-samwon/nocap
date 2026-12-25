@@ -10,11 +10,12 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap, fs, io,
     path::{Path, PathBuf},
     sync::{Mutex as StdMutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -28,6 +29,9 @@ const PROFILE_CACHE_TTL_SECS: i64 = 6 * 3600;
 const MANUAL_PROFILE_CACHE_TTL_SECS: i64 = 10 * 60;
 const PROFILE_429_COOLDOWN_SECS: i64 = 10 * 60;
 const PROFILE_ERR_COOLDOWN_SECS: i64 = 2 * 60;
+const AUTH_BACKOFF_MIN_SECS: i64 = 15 * 60;
+const AUTH_BACKOFF_MAX_SECS: i64 = 6 * 3600;
+const REDEEM_REQUEST_BUCKET_SECS: i64 = 10 * 60;
 const USAGE_PACE_INTERVAL: Duration = Duration::from_millis(3000);
 const USAGE_PACE_429_EXTRA: Duration = Duration::from_millis(5000);
 const MILLISECOND_THRESHOLD: i64 = 10_000_000_000;
@@ -37,8 +41,29 @@ static USAGE_PACE_NEXT: tokio::sync::Mutex<Option<tokio::time::Instant>> = tokio
 static CONFIG_CACHE: FileStatCache<(ActiveLocalIdentity, Option<Value>)> = FileStatCache::new();
 static CLAUDE_BIN_CACHE: StdMutex<Option<PathBuf>> = StdMutex::new(None);
 
+/// One moment on both clocks. A wait is over once either clock reaches its deadline: an NTP step cannot move
+/// `Instant`, and the wall clock keeps counting while macOS sleeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RateLimitState { auto_retry_after: DateTime<Utc>, manual_retry_after: DateTime<Utc>, consecutive_429s: u32 }
+struct Moment { mono: Instant, wall: DateTime<Utc> }
+
+impl Moment {
+    fn now() -> Self { Self::at(Utc::now()) }
+    fn at(wall: DateTime<Utc>) -> Self { Self { mono: Instant::now(), wall } }
+    fn after_secs(self, secs: i64) -> Self {
+        Self { mono: self.mono + Duration::from_secs(secs.unsigned_abs()), wall: self.wall + chrono::Duration::seconds(secs) }
+    }
+    fn remaining_until(self, deadline: Self) -> Option<chrono::Duration> {
+        let mono = chrono::Duration::from_std(deadline.mono.saturating_duration_since(self.mono)).ok()?;
+        Some(mono.min(deadline.wall - self.wall)).filter(|d| *d > chrono::Duration::zero())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateLimitState { auto_retry_after: Moment, manual_retry_after: Moment, consecutive_429s: u32 }
+
+/// Anthropic refused this exact login. `digest` ties the wait to it, so new credentials are tried at once.
+#[derive(Debug, Clone, Copy)]
+struct AuthBackoff { digest: [u8; 32], retry_after: Moment, failures: u32 }
 
 #[derive(Debug, Clone)]
 struct ProfileCacheEntry { fetched_at: DateTime<Utc>, org_uuid: Option<String>, email_lower: Option<String>, profile: Value }
@@ -65,7 +90,8 @@ impl ProfileCacheEntry {
 struct AccountRuntimeMaps {
     rate_limits: HashMap<String, RateLimitState>,
     profiles: HashMap<String, ProfileCacheEntry>,
-    profile_backoffs: HashMap<String, DateTime<Utc>>,
+    profile_backoffs: HashMap<String, Moment>,
+    auth_backoffs: HashMap<String, AuthBackoff>,
 }
 
 fn runtime_maps() -> &'static StdMutex<AccountRuntimeMaps> {
@@ -78,38 +104,70 @@ pub fn forget_account_state(account_id: &str) {
     m.rate_limits.remove(account_id);
     m.profiles.remove(account_id);
     m.profile_backoffs.remove(account_id);
+    m.auth_backoffs.remove(account_id);
 }
 
 pub fn auto_backoff_deadline(account_id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    check_rate_limit(account_id, SyncMode::Auto, now)
+    check_rate_limit(account_id, SyncMode::Auto, Moment::at(now)).map(|wait| now + wait)
 }
 
-fn compute_429_backoff(prev: u32, server_secs: Option<i64>, now: DateTime<Utc>) -> RateLimitState {
+fn compute_429_backoff(prev: u32, server_secs: Option<i64>, now: Moment) -> RateLimitState {
     let consecutive = prev.saturating_add(1);
     let floor = match consecutive { 1 => 120, 2 => 300, 3 => 600, _ => 900 };
     RateLimitState {
-        auto_retry_after: now + chrono::Duration::seconds(server_secs.unwrap_or(0).max(floor).clamp(120, 3600)),
-        manual_retry_after: now + chrono::Duration::seconds(server_secs.map_or(15, |s| s.clamp(15, 300))),
+        auto_retry_after: now.after_secs(server_secs.unwrap_or(0).max(floor).clamp(120, 3600)),
+        manual_retry_after: now.after_secs(server_secs.map_or(15, |s| s.clamp(15, 3600))),
         consecutive_429s: consecutive,
     }
 }
 
-fn record_429(account_id: &str, retry_after: Option<&str>, now: DateTime<Utc>) -> RateLimitState {
+fn record_429(account_id: &str, retry_after: Option<&str>, now: Moment) -> RateLimitState {
     let mut m = runtime_maps().lock().unwrap_or_else(|e| e.into_inner());
-    if m.rate_limits.len() > 64 { m.rate_limits.retain(|_, st| now < st.auto_retry_after); }
+    if m.rate_limits.len() > 64 { m.rate_limits.retain(|_, st| now.remaining_until(st.auto_retry_after).is_some()); }
     let prev = m.rate_limits.get(account_id).map_or(0, |s| s.consecutive_429s);
-    let next = compute_429_backoff(prev, parse_retry_after_secs(retry_after, now), now);
+    let next = compute_429_backoff(prev, parse_retry_after_secs(retry_after, now.wall), now);
     m.rate_limits.insert(account_id.to_owned(), next);
     next
 }
 
 fn clear_429(account_id: &str) { runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).rate_limits.remove(account_id); }
 
-fn check_rate_limit(account_id: &str, mode: SyncMode, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+/// Time left before this kind of sync may call the API again.
+fn check_rate_limit(account_id: &str, mode: SyncMode, now: Moment) -> Option<chrono::Duration> {
     let m = runtime_maps().lock().unwrap_or_else(|e| e.into_inner());
     let st = m.rate_limits.get(account_id)?;
     let d = match mode { SyncMode::Auto | SyncMode::Reset => st.auto_retry_after, SyncMode::Manual => st.manual_retry_after };
-    (now < d).then_some(d)
+    now.remaining_until(d)
+}
+
+fn credential_digest(account: &AccountRecord) -> [u8; 32] {
+    let c = account.credentials.as_ref();
+    let (access, refresh) = (c.and_then(|c| c.access_token.as_deref()), c.and_then(|c| c.refresh_token.as_deref()));
+    Sha256::digest(format!("{}\0{}", access.unwrap_or_default(), refresh.unwrap_or_default())).into()
+}
+
+/// 401/403 from the API, a refused refresh token (400), or no refresh token left to try.
+fn is_auth_rejection(err: &str) -> bool {
+    ["HTTP 401", "HTTP 403", "토큰 갱신 거부 (HTTP 400", "재로그인이 필요"].iter().any(|s| err.contains(s))
+}
+
+fn record_auth_rejection(account: &AccountRecord, now: Moment) {
+    let digest = credential_digest(account);
+    let mut m = runtime_maps().lock().unwrap_or_else(|e| e.into_inner());
+    if m.auth_backoffs.len() > 64 { m.auth_backoffs.retain(|_, b| now.remaining_until(b.retry_after).is_some()); }
+    let failures = m.auth_backoffs.get(&account.id).filter(|b| b.digest == digest).map_or(1, |b| b.failures.saturating_add(1));
+    let secs = AUTH_BACKOFF_MIN_SECS.saturating_mul(1 << (failures - 1).min(5)).min(AUTH_BACKOFF_MAX_SECS);
+    m.auth_backoffs.insert(account.id.clone(), AuthBackoff { digest, retry_after: now.after_secs(secs), failures });
+}
+
+fn clear_auth_backoff(account_id: &str) { runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).auth_backoffs.remove(account_id); }
+
+/// Background syncs wait out a rejected login. A manual refresh always tries and starts the schedule over.
+fn may_try_login(account: &AccountRecord, mode: SyncMode, now: Moment) -> bool {
+    if mode == SyncMode::Manual { clear_auth_backoff(&account.id); return true; }
+    let digest = credential_digest(account);
+    !runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).auth_backoffs.get(&account.id)
+        .is_some_and(|b| b.digest == digest && now.remaining_until(b.retry_after).is_some())
 }
 
 fn cached_profile_within(account: &AccountRecord, ttl_secs: i64, now: DateTime<Utc>) -> Option<Value> {
@@ -135,14 +193,14 @@ fn store_cached_profile(account: &AccountRecord, profile: &Value, now: DateTime<
     });
 }
 
-fn is_profile_backed_off(account_id: &str, now: DateTime<Utc>) -> bool {
-    runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).profile_backoffs.get(account_id).is_some_and(|&u| now < u)
+fn is_profile_backed_off(account_id: &str, now: Moment) -> bool {
+    runtime_maps().lock().unwrap_or_else(|e| e.into_inner()).profile_backoffs.get(account_id).is_some_and(|&u| now.remaining_until(u).is_some())
 }
 
-fn record_profile_backoff(account_id: &str, cooldown_secs: i64, now: DateTime<Utc>) {
+fn record_profile_backoff(account_id: &str, cooldown_secs: i64, now: Moment) {
     let mut m = runtime_maps().lock().unwrap_or_else(|e| e.into_inner());
-    if m.profile_backoffs.len() > 64 { m.profile_backoffs.retain(|_, &mut u| now < u); }
-    m.profile_backoffs.insert(account_id.to_owned(), now + chrono::Duration::seconds(cooldown_secs));
+    if m.profile_backoffs.len() > 64 { m.profile_backoffs.retain(|_, &mut u| now.remaining_until(u).is_some()); }
+    m.profile_backoffs.insert(account_id.to_owned(), now.after_secs(cooldown_secs));
 }
 
 fn profile_ttl_for_sync_mode(mode: SyncMode) -> i64 {
@@ -184,7 +242,6 @@ fn desktop_profile_key(account: &AccountRecord) -> String {
 
 #[cfg(any(target_os = "macos", test))]
 fn claude_app_profile_dir(data_dir: &Path, account: &AccountRecord) -> PathBuf {
-    use sha2::{Digest, Sha256};
     let key = desktop_profile_key(account);
     let suffix = encode_hex(&Sha256::digest(key.as_bytes())[..4]);
     let mut slug = String::with_capacity(48);
@@ -637,11 +694,11 @@ pub async fn fetch_profile_for_account(client: &Client, account: &AccountRecord)
 }
 
 async fn fetch_profile_for_account_with_ttl(client: &Client, account: &AccountRecord, ttl_secs: i64) -> Option<Value> {
-    let now = Utc::now();
-    if let Some(c) = cached_profile_within(account, ttl_secs, now) { return Some(c); }
+    let now = Moment::now();
+    if let Some(c) = cached_profile_within(account, ttl_secs, now.wall) { return Some(c); }
     if is_profile_backed_off(&account.id, now) { return None; }
     match fetch_profile(client, access_token(account).ok()?).await {
-        Ok(profile) => { store_cached_profile(account, &profile, now); Some(profile) }
+        Ok(profile) => { store_cached_profile(account, &profile, now.wall); Some(profile) }
         Err(err) => {
             record_profile_backoff(&account.id, if err.contains("429") { PROFILE_429_COOLDOWN_SECS } else { PROFILE_ERR_COOLDOWN_SECS }, now);
             None
@@ -1063,21 +1120,35 @@ fn anthropic_req(client: &Client, method: reqwest::Method, url: &str, token: &st
     client.request(method, url).bearer_auth(token).header("Accept", "application/json").header("anthropic-beta", "oauth-2025-04-20").header("User-Agent", CLAUDE_USER_AGENT)
 }
 async fn refresh_and_track_429(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
-    refresh_oauth_token_with_local_sync(client, account).await.map_err(|e| { if e.contains("429") { record_429(&account.id, None, Utc::now()); } e })
+    refresh_oauth_token_with_local_sync(client, account).await.map_err(|e| { if e.contains("429") { record_429(&account.id, None, Moment::now()); } e })
 }
 
 pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<bool, String> {
-    let now = Utc::now();
-    if let Some(deadline) = check_rate_limit(&account.id, mode, now) {
+    if let Some(wait) = check_rate_limit(&account.id, mode, Moment::now()) {
         return match mode {
             SyncMode::Auto | SyncMode::Reset => {
-                tracing::debug!("Skipping Claude {mode:?} sync for {} ({}s backoff)", account.id, (deadline - now).num_seconds().max(1));
+                tracing::debug!("Skipping Claude {mode:?} sync for {} ({}s backoff)", account.id, wait.num_seconds().max(1));
                 Ok(false)
             }
             SyncMode::Manual => Err("Claude API HTTP 429 Too Many Requests".into()),
         };
     }
-    if account.source == AccountSource::LocalAuto { pull_active_local_credentials(account).await; }
+    // After a rejection the user may have signed in again through Claude Code.
+    if account.source == AccountSource::LocalAuto || !may_try_login(account, mode, Moment::now()) { pull_active_local_credentials(account).await; }
+    if !may_try_login(account, mode, Moment::now()) {
+        tracing::debug!("Skipping Claude {mode:?} sync for {} (login rejected)", account.id);
+        return Ok(false);
+    }
+    let res = sync_usage_and_profile(client, account, mode).await;
+    match &res {
+        Ok(()) => clear_auth_backoff(&account.id),
+        Err(e) if is_auth_rejection(e) => record_auth_rejection(account, Moment::now()),
+        Err(_) => {}
+    }
+    res.map(|()| true)
+}
+
+async fn sync_usage_and_profile(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<(), String> {
     if refresh_due(account, Utc::now().timestamp()) { refresh_and_track_429(client, account).await?; }
 
     let (account_id, token) = (account.id.clone(), access_token(account)?.to_owned());
@@ -1107,8 +1178,8 @@ pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: 
         });
     }
 
-    let (pnow, pttl) = (Utc::now(), profile_ttl_for_sync_mode(mode));
-    if should_fetch_profile_during_sync(account, has_cached_profile_within(account, pttl, pnow), is_profile_backed_off(&account.id, pnow))
+    let (pnow, pttl) = (Moment::now(), profile_ttl_for_sync_mode(mode));
+    if should_fetch_profile_during_sync(account, has_cached_profile_within(account, pttl, pnow.wall), is_profile_backed_off(&account.id, pnow))
         && let Some(prof) = fetch_profile_for_account_with_ttl(client, account, pttl).await
     {
         if let Some(email) = str_at(Some(&prof), "/account/email").or_else(|| str_at(Some(&prof), "/account/email_address")) {
@@ -1124,7 +1195,7 @@ pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: 
         { c.external_account_id = Some(org.to_owned()); }
         apply_profile_billing(&prof, account);
     }
-    Ok(true)
+    Ok(())
 }
 
 const RENEWAL_KEYS: &[&str] = &["current_period_end", "next_billing_date", "billing_period_end", "subscription_renews_at", "renews_at"];
@@ -1297,6 +1368,16 @@ pub fn parse_claude_web_billing(
     subscription_json.and_then(subscription_billing).or_else(|| dom_billing(body_text?, Local::now().date_naive())).map_or(NotFound, Matched)
 }
 
+/// A retry after a lost response reuses its id, so the server can recognize the same redemption. The id changes every
+/// ten minutes because a refusal such as `not_limited` may be remembered per id and must not block a later attempt.
+fn redeem_request_id(account_id: &str, grant_id: &str, now: DateTime<Utc>) -> String {
+    let bucket = now.timestamp().div_euclid(REDEEM_REQUEST_BUCKET_SECS);
+    let hash = Sha256::digest(format!("nocap-claude-redeem:{account_id}:{grant_id}:{bucket}"));
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+}
+
 pub async fn consume_reset_credit(client: &Client, account: &mut AccountRecord, credit_id: &str) -> Result<String, String> {
     let grant_id = account.api_banked_resets.iter().find(|b| b.id == credit_id).and_then(|b| b.grant_id.clone())
         .ok_or("해당 Claude 리셋권(grant_id)을 찾을 수 없습니다")?;
@@ -1313,7 +1394,8 @@ pub async fn consume_reset_credit(client: &Client, account: &mut AccountRecord, 
         }
     };
     let url = format!("https://api.anthropic.com/api/organizations/{org_uuid}/reset_rate_limits");
-    let req = json!({ "program": "cedar_ember", "grant_id": grant_id, "request_id": uuid::Uuid::new_v4().to_string() });
+    let request_id = redeem_request_id(&account.id, &grant_id, Utc::now());
+    let req = json!({ "program": "cedar_ember", "grant_id": grant_id, "request_id": request_id });
     let redeem = async |tok: &str| anthropic_req(client, reqwest::Method::POST, &url, tok).json(&req).timeout(Duration::from_secs(12)).send().await.map_err(|e| super::format_network_error("Claude 리셋권 발동", &e));
     let mut resp = redeem(&token).await?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh_account(account) {
@@ -1439,10 +1521,10 @@ async fn fetch_usage_checked(client: &Client, account_id: &str, token: &str) -> 
         UsageFetch::Ok(v) => { clear_429(account_id); Ok(Some(v)) }
         UsageFetch::Unauthorized => Ok(None),
         UsageFetch::RateLimited { status, retry_after_header } => {
-            let now = Utc::now();
+            let now = Moment::now();
             let st = record_429(account_id, retry_after_header.as_deref(), now);
             bump_usage_pace_after_429().await;
-            tracing::warn!("Claude usage API {status} for {account_id} (streak={}, auto backoff={}s)", st.consecutive_429s, (st.auto_retry_after - now).num_seconds().max(0));
+            tracing::warn!("Claude usage API {status} for {account_id} (streak={}, auto backoff={}s)", st.consecutive_429s, now.remaining_until(st.auto_retry_after).map_or(0, |d| d.num_seconds()));
             Err(format!("Claude API HTTP {status}"))
         }
     }
@@ -1580,7 +1662,7 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord) -> Re
         .header("anthropic-version", "2023-06-01")
         .json(&json!({ "model": "claude-haiku-4-5-20251001", "max_tokens": 1, "messages": [{ "role": "user", "content": "ok" }] }))
         .timeout(Duration::from_secs(15)).send().await.map_err(|e| super::format_network_error("Claude 5h 시동", &e))?;
-    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS { record_429(&account.id, retry_after_header(&resp).as_deref(), Utc::now()); }
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS { record_429(&account.id, retry_after_header(&resp).as_deref(), Moment::now()); }
     if !resp.status().is_success() { return Err(format!("Claude 5h 시동 거부 (HTTP {})", resp.status())); }
     Ok("Claude API (haiku)".into())
 }
@@ -2444,24 +2526,93 @@ mod tests {
         for (h, exp) in [(None, None), (Some("0"), None), (Some("-5"), None), (Some("180"), Some(180)), (Some("Wed, 09 Dec 2026 02:05:00 GMT"), Some(300)), (Some("Wed, 09 Dec 2026 01:59:00 GMT"), None)] {
             assert_eq!(parse_retry_after_secs(h, now), exp);
         }
-        let s1 = compute_429_backoff(0, None, now);
-        assert_eq!(((s1.auto_retry_after - now).num_seconds(), (s1.manual_retry_after - now).num_seconds(), s1.consecutive_429s), (120, 15, 1));
-        let (s2, s3, s4) = (compute_429_backoff(1, None, now), compute_429_backoff(2, None, now), compute_429_backoff(3, None, now));
-        assert_eq!(((s2.auto_retry_after - now).num_seconds(), (s3.auto_retry_after - now).num_seconds(), (s4.auto_retry_after - now).num_seconds()), (300, 600, 900));
-        for (srv, auto, manual) in [(420, 420, 300), (90, 120, 90), (99_999, 3600, 300)] {
+        let now = Moment::at(now);
+        let secs = |deadline: Moment| now.remaining_until(deadline).unwrap().num_seconds();
+        for (prev, auto) in [(0, 120), (1, 300), (2, 600), (3, 900), (9, 900)] {
+            let st = compute_429_backoff(prev, None, now);
+            assert_eq!((secs(st.auto_retry_after), secs(st.manual_retry_after), st.consecutive_429s), (auto, 15, prev + 1));
+        }
+        for (srv, auto, manual) in [(420, 420, 420), (90, 120, 90), (2, 120, 15), (99_999, 3600, 3600)] {
             let st = compute_429_backoff(0, Some(srv), now);
-            assert_eq!(((st.auto_retry_after - now).num_seconds(), (st.manual_retry_after - now).num_seconds()), (auto, manual));
+            assert_eq!((secs(st.auto_retry_after), secs(st.manual_retry_after)), (auto, manual));
         }
     }
 
     #[test]
     fn rate_limit_tracker_separates_auto_and_manual_deadlines_and_clears_on_success() {
-        let (now, id) = (parse_rfc3339_utc("2026-12-09T02:00:00Z").unwrap(), format!("claude-rl-test-{}", uuid::Uuid::new_v4()));
+        let (now, id) = (Moment::at(parse_rfc3339_utc("2026-12-09T02:00:00Z").unwrap()), format!("claude-rl-test-{}", uuid::Uuid::new_v4()));
         record_429(&id, Some("0"), now);
-        assert!(auto_backoff_deadline(&id, now + Duration::seconds(60)).is_some() && check_rate_limit(&id, SyncMode::Reset, now + Duration::seconds(60)).is_some() && check_rate_limit(&id, SyncMode::Manual, now + Duration::seconds(10)).is_some());
-        assert!(check_rate_limit(&id, SyncMode::Manual, now + Duration::seconds(20)).is_none() && check_rate_limit(&id, SyncMode::Auto, now + Duration::seconds(119)).is_some() && check_rate_limit(&id, SyncMode::Auto, now + Duration::seconds(120)).is_none());
+        let left = |mode, secs| check_rate_limit(&id, mode, now.after_secs(secs)).map(|d| d.num_seconds());
+        assert_eq!((left(SyncMode::Auto, 60), left(SyncMode::Reset, 60), left(SyncMode::Manual, 10)), (Some(60), Some(60), Some(5)));
+        assert_eq!((left(SyncMode::Manual, 20), left(SyncMode::Auto, 119), left(SyncMode::Auto, 120)), (None, Some(1), None));
+        let deadline = auto_backoff_deadline(&id, now.wall).unwrap();
+        assert!((now.wall + Duration::seconds(110)..=now.wall + Duration::seconds(120)).contains(&deadline));
         clear_429(&id);
-        assert!(check_rate_limit(&id, SyncMode::Auto, now + Duration::seconds(1)).is_none());
+        assert!(check_rate_limit(&id, SyncMode::Auto, now).is_none());
+    }
+
+    #[test]
+    fn waits_end_on_whichever_clock_gets_there_first() {
+        let start = Moment::at(parse_rfc3339_utc("2026-12-09T02:00:00Z").unwrap());
+        let deadline = start.after_secs(900);
+        let at = |mono, wall| Moment { mono: start.after_secs(mono).mono, wall: start.wall + Duration::seconds(wall) };
+        let left = |now: Moment| now.remaining_until(deadline).map(|d| d.num_seconds());
+        assert_eq!((left(start), left(at(600, 600)), left(at(900, 900))), (Some(900), Some(300), None));
+        assert_eq!(left(at(60, -10_800)), Some(840), "a clock stepped back three hours does not stretch the wait");
+        assert_eq!(left(at(900, -10_800)), None);
+        assert_eq!(left(at(5, 3600)), None, "an hour asleep counts even though Instant stood still");
+    }
+
+    #[test]
+    fn a_rejected_login_backs_off_until_it_changes_or_the_user_refreshes() {
+        let now = Moment::at(parse_rfc3339_utc("2026-12-09T02:00:00Z").unwrap());
+        let mut acc = fixture_account();
+        acc.id = format!("claude-auth-test-{}", uuid::Uuid::new_v4());
+        assert!(may_try_login(&acc, SyncMode::Auto, now));
+        let mut at = now;
+        for mins in [15, 30, 60, 120, 240, 360, 360] {
+            record_auth_rejection(&acc, at);
+            for mode in [SyncMode::Auto, SyncMode::Reset] { assert!(!may_try_login(&acc, mode, at.after_secs(mins * 60 - 1)), "{mins}m {mode:?}"); }
+            at = at.after_secs(mins * 60);
+            assert!(may_try_login(&acc, SyncMode::Auto, at), "{mins}m");
+        }
+
+        record_auth_rejection(&acc, at);
+        let rejected = acc.credentials.clone();
+        acc.credentials.as_mut().unwrap().access_token = Some("new-login".into());
+        assert!(may_try_login(&acc, SyncMode::Auto, at), "new credentials are tried at once");
+        record_auth_rejection(&acc, at);
+        assert!(may_try_login(&acc, SyncMode::Auto, at.after_secs(15 * 60)), "a different login starts at 15 minutes");
+        acc.credentials = rejected;
+        assert!(may_try_login(&acc, SyncMode::Auto, at));
+
+        record_auth_rejection(&acc, at);
+        assert!(may_try_login(&acc, SyncMode::Manual, at) && may_try_login(&acc, SyncMode::Auto, at), "a manual refresh clears the wait");
+        record_auth_rejection(&acc, at);
+        forget_account_state(&acc.id);
+        assert!(may_try_login(&acc, SyncMode::Auto, at));
+    }
+
+    #[test]
+    fn only_auth_failures_count_as_a_rejected_login() {
+        for e in ["Claude API HTTP 401 Unauthorized", "Claude API HTTP 403 Forbidden", "Claude 토큰 갱신 거부 (HTTP 400 Bad Request)",
+            &String::from(RefreshError::Rejected(reqwest::StatusCode::UNAUTHORIZED)), &refresh_token(&AccountRecord { credentials: None, ..fixture_account() }).unwrap_err()] {
+            assert!(is_auth_rejection(e), "{e}");
+        }
+        for e in ["Claude API HTTP 429 Too Many Requests", "Claude API HTTP 400 Bad Request", "Claude API HTTP 503 Service Unavailable", "Claude 응답 파싱 실패: eof"] {
+            assert!(!is_auth_rejection(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn redeem_request_id_is_stable_for_retries_and_specific_to_the_grant() {
+        let now = parse_rfc3339_utc("2026-12-09T02:00:00Z").unwrap();
+        let id = redeem_request_id("acc", "grant", now);
+        assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 4);
+        assert_eq!(id, redeem_request_id("acc", "grant", now + Duration::seconds(599)));
+        for other in [redeem_request_id("acc", "grant", now + Duration::seconds(600)), redeem_request_id("acc", "grant-2", now), redeem_request_id("acc-2", "grant", now)] {
+            assert_ne!(id, other);
+        }
     }
 
     #[test]
@@ -2487,10 +2638,11 @@ mod tests {
         let mut tracked = fixture_account();
         tracked.id = format!("claude-forget-test-{}", uuid::Uuid::new_v4());
         store_cached_profile(&tracked, &entry.profile, now);
-        record_profile_backoff(&tracked.id, 600, now);
-        record_429(&tracked.id, None, now);
-        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_some() && is_profile_backed_off(&tracked.id, now) && auto_backoff_deadline(&tracked.id, now).is_some());
+        let at = Moment::at(now);
+        record_profile_backoff(&tracked.id, 600, at);
+        record_429(&tracked.id, None, at);
+        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_some() && is_profile_backed_off(&tracked.id, at) && auto_backoff_deadline(&tracked.id, now).is_some());
         forget_account_state(&tracked.id);
-        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_none() && !is_profile_backed_off(&tracked.id, now) && auto_backoff_deadline(&tracked.id, now).is_none());
+        assert!(cached_profile_within(&tracked, PROFILE_CACHE_TTL_SECS, now).is_none() && !is_profile_backed_off(&tracked.id, at) && auto_backoff_deadline(&tracked.id, now).is_none());
     }
 }

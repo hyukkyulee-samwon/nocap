@@ -1,5 +1,5 @@
 use crate::models::{
-    AccountCredentials, AccountRecord, AccountSource, AccountUsageLedger, ApiCreditVaultMeta,
+    AccountCredentials, AccountRecord, AccountSource, AccountSwitchAuditRecord, AccountUsageLedger, ApiCreditVaultMeta,
     AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, DailyQuotaDelta,
     NotificationSettings, PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
 };
@@ -175,6 +175,10 @@ impl Store {
     pub async fn merge_sync_result_guarded(&self, synced: &AccountRecord, pre_sync_creds: Option<&AccountCredentials>, check_pre_creds: bool) -> Result<Option<AccountRecord>, String> {
         self.mutate_if(|s| {
             let Some(ex) = s.accounts.iter_mut().find(|a| a.id == synced.id) else { return (None, false); };
+            // The poll belongs to the login it started with. `persist_rotated_credentials` may already have
+            // saved that login's rotated tokens, so the poll's own credentials are accepted as well.
+            let same_login = ex.credentials.as_ref() == pre_sync_creds || ex.credentials == synced.credentials;
+            if check_pre_creds && !same_login { return (Some(ex.clone()), false); }
             ex.windows = synced.windows.clone();
             if synced.last_error.is_none() && synced.is_weekly_only() {
                 ex.windows.retain(|w| !matches!(w.id.as_str(), "manual-session" | "five_hour"));
@@ -186,7 +190,7 @@ impl Store {
             ex.last_error = synced.last_error.clone();
             if synced.plan.is_some() { ex.plan = synced.plan.clone(); }
             if synced.email.is_some() { ex.email = synced.email.clone(); }
-            if synced.credentials.is_some() && (!check_pre_creds || ex.credentials.as_ref() == pre_sync_creds) {
+            if synced.credentials.is_some() {
                 ex.credentials = synced.credentials.clone();
             }
             let src = ex.billing.renewal_source.as_deref();
@@ -237,15 +241,41 @@ impl Store {
 
     pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
         self.mutate_if(|s| {
-            let before = s.accounts.len();
-            s.accounts.retain(|a| a.id != id);
-            let removed = s.accounts.len() < before;
-            if removed {
-                s.usage_ledger.remove(id);
-                s.api_credit_vaults.remove(id);
-                s.active_api_accounts.retain(|_, v| v != id);
-            }
-            (removed, removed)
+            let Some(idx) = s.accounts.iter().position(|a| a.id == id) else { return (false, false) };
+            let gone = s.accounts.remove(idx);
+            s.usage_ledger.remove(id);
+            s.api_credit_vaults.remove(id);
+            s.active_api_accounts.retain(|_, v| v != id);
+            // An identity that another saved account still uses (a second workspace on the same email) stays importable.
+            let ext_id = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()).map(|v| v.trim().to_owned());
+            let email = |a: &AccountRecord| a.email.as_deref().map(|v| v.trim().to_ascii_lowercase());
+            let unshared = |key: &dyn Fn(&AccountRecord) -> Option<String>| {
+                key(&gone).filter(|v| !s.accounts.iter().any(|a| a.provider == gone.provider && key(a).as_ref() == Some(v)))
+            };
+            let (ext_id, email) = (unshared(&ext_id), unshared(&email));
+            s.record_removed_login(gone.provider, ext_id.as_deref(), email.as_deref(), Utc::now());
+            (true, true)
+        }).await
+    }
+
+    #[allow(dead_code)] // Pending discovery wiring in main.rs.
+    pub async fn is_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
+        self.read_arc().is_removed_login(provider, external_id, email)
+    }
+
+    #[allow(dead_code)] // Pending explicit re-login wiring in main.rs.
+    pub async fn clear_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> Result<bool, String> {
+        self.mutate_if(|s| {
+            let changed = s.clear_removed_login(provider, external_id, email);
+            (changed, changed)
+        }).await
+    }
+
+    #[allow(dead_code)] // Pending switch and failover wiring in main.rs.
+    pub async fn record_switch_audit(&self, record: AccountSwitchAuditRecord) -> Result<bool, String> {
+        self.mutate_if(|s| {
+            let changed = s.record_switch_audit(record);
+            (changed, changed)
         }).await
     }
 
@@ -475,8 +505,13 @@ pub fn record_account_usage_delta(ledgers: &mut HashMap<String, AccountUsageLedg
     match entry.last_weekly_used_pct {
         None => { entry.seed_used_pct = (curr_used * 100.0).round() / 100.0; entry.seed_window_resets_at = win.resets_at; }
         Some(prev) => {
-            let reset_adv = matches!((entry.last_weekly_resets_at, win.resets_at), (Some(p), Some(c)) if (c - p).num_hours() >= 12);
-            if (reset_adv && curr_used < prev) || curr_used + 5.0 < prev { delta = curr_used; }
+            let rolled_over = match (entry.last_weekly_resets_at, win.resets_at) {
+                (Some(p), Some(c)) => (c - p).num_hours() >= 12,
+                (Some(p), None) => p <= now, // A fresh window has no reset time until its first use.
+                _ => false,
+            };
+            // A drop inside the same window means a larger plan, not new spend: only the baseline moves.
+            if rolled_over && curr_used < prev { delta = curr_used; }
             else if curr_used > prev + 0.05 { delta = curr_used - prev; }
         }
     }
