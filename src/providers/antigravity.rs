@@ -459,7 +459,7 @@ async fn resolve_ping_models(client: &Client, base: &str, token: &str, project_i
         out.extend(pref); out.extend(sec);
     }
     if out.is_empty() {
-        out = if is_3p { vec!["claude-sonnet-4-6".into(), "claude-sonnet-4-5".into(), "claude-opus-4-6-thinking".into()] }
+        out = if is_3p { vec!["claude-sonnet-5-6".into(), "claude-opus-5-6".into(), "claude-sonnet-4-6".into()] }
               else { vec!["gemini-3-flash".into(), "gemini-2.5-flash".into(), "gemini-3-pro-low".into()] };
     } else { MODELS_CACHE.put(key, out.clone()); }
     out
@@ -473,7 +473,7 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord, windo
     if needs_token_refresh(account) { let _ = refresh_google_token(client, account).await; }
     let mut token = account.credentials.as_ref().and_then(|c| nonempty(c.access_token.as_deref()))
         .ok_or("Antigravity OAuth 토큰이 없어 5h 자동 시동을 실행할 수 없습니다 (Google OAuth로 계정을 연결해 주세요)")?.to_owned();
-    let is_3p = window_id.is_some_and(|w| { let l = w.to_ascii_lowercase(); l.contains("3p") || l.contains("claude") });
+    let is_3p = window_id.is_some_and(is_antigravity_3p);
     let mut project_id = account.credentials.as_ref().and_then(|c| nonempty(c.project_id.as_deref()).map(str::to_owned));
     let mut refreshed_on_401 = false;
     let mut last_err = "Antigravity 5h 시동 요청 실패".to_owned();
