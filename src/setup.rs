@@ -14,14 +14,18 @@ pub fn set_parent_app_accessibility(trusted: bool) { PARENT_APP_AX_TRUSTED.store
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" { fn AXIsProcessTrusted() -> u8; }
+unsafe extern "C" {
+    /// Returns a C `Boolean`, a byte where any nonzero value means true. Declared as `bool`, a value other
+    /// than 0 or 1 would be undefined behavior. It takes nothing and has no preconditions, so it is safe to call.
+    safe fn AXIsProcessTrusted() -> u8;
+}
 
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
         PARENT_APP_AX_TRUSTED.load(Ordering::Relaxed)
             || std::env::var("NOCAP_PARENT_AX").as_deref() == Ok("1")
-            || unsafe { AXIsProcessTrusted() != 0 }
+            || AXIsProcessTrusted() != 0
     }
     #[cfg(not(target_os = "macos"))] { true }
 }
@@ -74,6 +78,7 @@ fn is_app_bundle(p: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 fn xml_escape(p: &Path) -> String {
     p.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -266,19 +271,9 @@ pub async fn open_macos_settings(pane: &str) -> Result<(), String> {
 
 #[optimize(size)]
 pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
-    let exe = std::env::current_exe()
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-        .map_err(|e| format!("cannot resolve executable: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
     let home = dirs::home_dir().ok_or("cannot resolve home directory")?;
-    let local_bin = home.join(".local/bin");
-    std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
-    let local_link = local_bin.join("nocap");
-    replace_symlink(&exe, &local_link)?;
-    let mut primary_link = local_link.display().to_string();
-    let brew = Path::new("/opt/homebrew/bin");
-    if brew.is_dir() && replace_symlink(&exe, &brew.join("nocap")).is_ok() {
-        primary_link = brew.join("nocap").display().to_string();
-    }
+    let primary_link = link_cli(&exe, &home.join(".local/bin"), Path::new("/opt/homebrew/bin"))?;
     let mut installed = Vec::new();
     for (name, root, dest) in SKILL_TARGETS {
         let dest = home.join(dest);
@@ -290,16 +285,41 @@ pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
     if legacy_launch_agent_plist_path().is_some_and(|p| p.exists()) {
         let _ = set_launch_at_login(true);
     }
-    Ok((primary_link, installed))
+    Ok((primary_link.display().to_string(), installed))
 }
 
+/// Links `nocap` in `local_bin`, and in `brew_bin` if that exists, to the binary behind `exe`. Returns the link to show.
+/// On macOS a process started through one of these links gets the link as its `current_exe`, so `exe` has to resolve
+/// to a real file first. If it does not (the binary was moved or deleted), linking to it could only make a loop.
+#[optimize(size)]
+fn link_cli(exe: &Path, local_bin: &Path, brew_bin: &Path) -> Result<PathBuf, String> {
+    let exe = std::fs::canonicalize(exe).map_err(|e| format!("cannot resolve executable: {e}"))?;
+    std::fs::create_dir_all(local_bin).map_err(|e| e.to_string())?;
+    let (local_link, brew_link) = (local_bin.join("nocap"), brew_bin.join("nocap"));
+    replace_symlink(&exe, &local_link)?;
+    Ok(if brew_bin.is_dir() && replace_symlink(&exe, &brew_link).is_ok() { brew_link } else { local_link })
+}
+
+/// `target` must be canonical, or a link that already reaches it is not recognized.
+#[optimize(size)]
 fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
     if link == target || std::fs::canonicalize(link).ok().as_deref() == Some(target) {
         return Ok(());
     }
-    if link.exists() || link.symlink_metadata().is_ok() { let _ = std::fs::remove_file(link); }
-    #[cfg(unix)] { std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string()) }
-    #[cfg(not(unix))] { std::fs::copy(target, link).map(|_| ()).map_err(|e| e.to_string()) }
+    #[cfg(unix)]
+    {
+        // Renamed over the old link, so a failure leaves that one in place instead of no CLI at all.
+        let staged = link.with_file_name(format!(".nocap-link-{}", uuid::Uuid::new_v4()));
+        std::os::unix::fs::symlink(target, &staged).and_then(|()| std::fs::rename(&staged, link)).map_err(|e| {
+            let _ = std::fs::remove_file(&staged);
+            e.to_string()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::remove_file(link);
+        std::fs::copy(target, link).map(|_| ()).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -327,6 +347,53 @@ mod tests {
         let (_, active_off) = write_or_remove_launch_agent_in(&tmp, None, false).unwrap();
         assert!(!active_off && !plist.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn installing_from_a_cli_symlink_never_loops_or_loses_it() {
+        use std::os::unix::fs::symlink;
+
+        // Resolved, because macOS's temp directory is itself behind a link (`/var`). Every link below then differs from
+        // `binary` only if it really points elsewhere.
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("nocap-cli-link-test-{}", uuid::Uuid::new_v4()));
+        let (local_bin, brew_bin, binary) = (tmp.join("local/bin"), tmp.join("brew/bin"), tmp.join("nocap-server"));
+        std::fs::create_dir_all(&brew_bin).unwrap();
+        std::fs::write(&binary, "binary").unwrap();
+        let links = [local_bin.join("nocap"), brew_bin.join("nocap")];
+        let [local, brew] = &links;
+        let targets = || links.each_ref().map(|link| std::fs::read_link(link).unwrap());
+
+        assert_eq!(link_cli(&binary, &local_bin, &brew_bin).as_ref(), Ok(brew));
+        assert_eq!(targets(), [binary.clone(), binary.clone()]);
+
+        // The server was started through one of its own links; in the second round Homebrew's goes through ours.
+        for round in ["both direct", "chained"] {
+            let before = targets();
+            for started_as in &links {
+                link_cli(started_as, &local_bin, &brew_bin).unwrap();
+                assert_eq!(targets(), before, "{round}: {}", started_as.display());
+                for link in &links { assert_eq!(std::fs::canonicalize(link).unwrap(), binary, "{round}: {}", link.display()); }
+            }
+            std::fs::remove_file(brew).unwrap();
+            symlink(local, brew).unwrap();
+        }
+
+        // The binary is gone: refuse, and leave both links dangling instead of pointing them at each other.
+        std::fs::remove_file(&binary).unwrap();
+        for started_as in &links {
+            assert!(link_cli(started_as, &local_bin, &brew_bin).unwrap_err().contains("cannot resolve executable"));
+            assert_eq!(targets(), [binary.clone(), local.clone()]);
+            for link in &links { assert_eq!(std::fs::metadata(link).unwrap_err().kind(), std::io::ErrorKind::NotFound); }
+        }
+
+        // A link that cannot be replaced (a directory is in the way) falls back to the other, with nothing staged left over.
+        std::fs::write(&binary, "rebuilt").unwrap();
+        std::fs::remove_file(brew).unwrap();
+        std::fs::create_dir(brew).unwrap();
+        assert_eq!(link_cli(&binary, &local_bin, &brew_bin).as_ref(), Ok(local));
+        assert_eq!(std::fs::read_dir(&brew_bin).unwrap().count(), 1);
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
