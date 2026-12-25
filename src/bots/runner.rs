@@ -1,6 +1,7 @@
 use crate::bots::models::{
     BotPermissionMode, BotRunOutcome, BotRunRecord, BotRunTrigger, BotSpec, GateDecision,
     NEEDS_YOU_TTL_HOURS, NeedsYouAction, NeedsYouActionStyle, NeedsYouItem, NeedsYouStatus,
+    QuotaTriggerMode,
 };
 use crate::harness::worktree::{self, create_worktree, remove_worktree_force};
 use crate::models::ProviderKind;
@@ -195,20 +196,110 @@ pub fn build_cli_invocation(
     }
 }
 
+/// Whether the bot's trigger requires billing API credit through nocap's local proxy.
+pub(crate) fn requires_api_credit_proxy(bot: &BotSpec) -> bool {
+    matches!(bot.gate.trigger, QuotaTriggerMode::ExpiringApiCredit { .. })
+}
+
+#[allow(dead_code, reason = "BotManager supplies the host's proxy token explicitly")]
 pub async fn execute_bot_run(
     req: RunRequest,
     bins: &RunnerBins,
     cancel_rx: watch::Receiver<bool>,
 ) -> RunExecution {
-    let timeout = Duration::from_secs(req.bot.clamped_timeout_secs());
-    execute_bot_run_with_timeout(req, bins, cancel_rx, timeout).await
+    let token = requires_api_credit_proxy(&req.bot)
+        .then(crate::api_credits::read_persisted_proxy_token)
+        .flatten();
+    execute_bot_run_with_proxy_token(req, bins, cancel_rx, token).await
 }
 
+/// Runs a bot with an explicit local API credit proxy token. The token is only used for
+/// `ExpiringApiCredit` runs, which refuse to start without one.
+pub async fn execute_bot_run_with_proxy_token(
+    req: RunRequest,
+    bins: &RunnerBins,
+    cancel_rx: watch::Receiver<bool>,
+    api_proxy_token: Option<String>,
+) -> RunExecution {
+    let timeout = Duration::from_secs(req.bot.clamped_timeout_secs());
+    execute_bot_run_inner(req, bins, cancel_rx, timeout, api_proxy_token).await
+}
+
+#[cfg(test)]
 async fn execute_bot_run_with_timeout(
+    req: RunRequest,
+    bins: &RunnerBins,
+    cancel_rx: watch::Receiver<bool>,
+    timeout_dur: Duration,
+) -> RunExecution {
+    execute_bot_run_inner(req, bins, cancel_rx, timeout_dur, None).await
+}
+
+/// Resolves the proxy environment for an `ExpiringApiCredit` run, or why it must not run at all.
+fn api_credit_proxy_env(
+    provider: ProviderKind,
+    api_proxy_token: Option<&str>,
+) -> Result<(String, Vec<(&'static str, String)>), String> {
+    const REFUSAL: &str = "refusing to silently burn subscription CLI quota";
+    if provider == ProviderKind::Antigravity {
+        return Err(format!(
+            "API credit runs are not supported for {}; {REFUSAL}.",
+            provider.display_name()
+        ));
+    }
+    let Some(token) = api_proxy_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic()))
+    else {
+        return Err(format!(
+            "API credit proxy token is unavailable; {REFUSAL}."
+        ));
+    };
+    let env = match provider {
+        ProviderKind::Claude => vec![
+            (
+                "ANTHROPIC_BASE_URL",
+                crate::api_credits::LOCAL_PROXY_ANTHROPIC_BASE.to_owned(),
+            ),
+            ("ANTHROPIC_API_KEY", token.to_owned()),
+        ],
+        // `CODEX_API_KEY` outranks a stored ChatGPT login in `codex exec`.
+        _ => vec![
+            (
+                "OPENAI_BASE_URL",
+                crate::api_credits::LOCAL_PROXY_OPENAI_BASE.to_owned(),
+            ),
+            ("OPENAI_API_KEY", token.to_owned()),
+            ("CODEX_API_KEY", token.to_owned()),
+        ],
+    };
+    Ok((token.to_owned(), env))
+}
+
+/// Removes every occurrence of the proxy token, including one cut off by output truncation.
+fn scrub_proxy_token(text: &str, token: Option<&str>) -> String {
+    const MIN_PARTIAL: usize = 16;
+    const REDACTED: &str = "[REDACTED]";
+    let Some(token) = token.filter(|t| !t.is_empty()) else {
+        return text.to_owned();
+    };
+    let mut out = text.replace(token, REDACTED);
+    if let Some(len) = (MIN_PARTIAL..token.len())
+        .rev()
+        .find(|&len| out.ends_with(&token[..len]))
+    {
+        out.truncate(out.len() - len);
+        out.push_str(REDACTED);
+    }
+    out
+}
+
+async fn execute_bot_run_inner(
     req: RunRequest,
     bins: &RunnerBins,
     mut cancel_rx: watch::Receiver<bool>,
     timeout_dur: Duration,
+    api_proxy_token: Option<String>,
 ) -> RunExecution {
     let started_at = Utc::now();
     let started_mono = Instant::now();
@@ -224,6 +315,25 @@ async fn execute_bot_run_with_timeout(
             false,
         );
     }
+
+    // API credit runs either go through the local proxy or do not run at all.
+    let (proxy_token, proxy_env) = if requires_api_credit_proxy(&req.bot) {
+        match api_credit_proxy_env(req.provider, api_proxy_token.as_deref()) {
+            Ok((token, env)) => (Some(token), env),
+            Err(reason) => {
+                return finish_early(
+                    &req,
+                    started_at,
+                    started_mono,
+                    BotRunOutcome::Failed,
+                    reason,
+                    false,
+                );
+            }
+        }
+    } else {
+        (None, Vec::new())
+    };
 
     let canon_cwd = match validate_and_canonicalize_bot_cwd(&req.bot.cwd, None) {
         Ok(path) => path,
@@ -331,6 +441,7 @@ async fn execute_bot_run_with_timeout(
     for var in scrubbed_env_vars(req.provider) {
         cmd.env_remove(var);
     }
+    cmd.envs(proxy_env);
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -362,11 +473,15 @@ async fn execute_bot_run_with_timeout(
     let stderr_pipe = child.stderr.take();
     let budget = Arc::new(OutputBudget::new(max_output_bytes));
 
+    // Counts every stdout byte, including those dropped by the output budget, for cost metering.
+    let stdout_seen = Arc::new(AtomicUsize::new(0));
+
     let stdout_task = tokio::spawn({
         let budget = Arc::clone(&budget);
+        let seen = Arc::clone(&stdout_seen);
         async move {
             match stdout_pipe {
-                Some(pipe) => read_bounded_stream(pipe, budget).await,
+                Some(pipe) => read_bounded_stream(pipe, budget, seen).await,
                 None => Vec::new(),
             }
         }
@@ -375,7 +490,7 @@ async fn execute_bot_run_with_timeout(
         let budget = Arc::clone(&budget);
         async move {
             match stderr_pipe {
-                Some(pipe) => read_bounded_stream(pipe, budget).await,
+                Some(pipe) => read_bounded_stream(pipe, budget, Arc::default()).await,
                 None => Vec::new(),
             }
         }
@@ -400,6 +515,7 @@ async fn execute_bot_run_with_timeout(
         status = child.wait() => WaitResult::Exited(status),
     };
 
+    let mut exit_signal: Option<i32> = None;
     let (mut outcome, exit_code, mut transient_failure) = match wait_res {
         WaitResult::Exited(Ok(status)) => {
             // Kill the entire process group immediately upon leader exit BEFORE pipe drains
@@ -410,10 +526,12 @@ async fn execute_bot_run_with_timeout(
                 guard.kill_now();
             }
             let code = status.code();
+            exit_signal = exit_status_signal(&status);
             if status.success() {
                 (BotRunOutcome::Success, code, false)
             } else {
-                (BotRunOutcome::Failed, code, true)
+                // Something killed the CLI on purpose or it crashed; retrying on backoff won't help.
+                (BotRunOutcome::Failed, code, exit_signal.is_none())
             }
         }
         WaitResult::Exited(Err(err)) => {
@@ -481,9 +599,26 @@ async fn execute_bot_run_with_timeout(
         guard.kill_now();
     }
 
+    let token = proxy_token.as_deref();
+    let stdout_text = scrub_proxy_token(&String::from_utf8_lossy(&stdout_bytes), token);
+    let stderr_text = scrub_proxy_token(&String::from_utf8_lossy(&stderr_bytes), token);
+    let stdout_total = stdout_seen.load(Ordering::Acquire).max(stdout_bytes.len());
+    let cli_consumed_quota = stdout_total > 0
+        || matches!(outcome, BotRunOutcome::Success | BotRunOutcome::TimedOut);
+    let est_cost_usd = cli_consumed_quota.then(|| {
+        estimate_run_cost_usd(
+            req.provider,
+            req.bot.model.as_deref(),
+            &req.bot.prompt,
+            &stdout_text,
+            &stderr_text,
+            stdout_total,
+        )
+    });
+
     let combined_raw = combine_output(
-        &stdout_bytes,
-        &stderr_bytes,
+        stdout_text.as_bytes(),
+        stderr_text.as_bytes(),
         budget.was_truncated(),
         max_output_bytes,
     );
@@ -505,7 +640,7 @@ async fn execute_bot_run_with_timeout(
     let mut final_worktree_branch: Option<String> = None;
     let mut diff_redacted: Option<String> = None;
     let mut needs_you: Option<NeedsYouItem> = None;
-    let mut tampered_worktree_summary: Option<String> = None;
+    let mut worktree_failure_summary: Option<String> = None;
 
     if let Some(wt) = worktree_ctx {
         let wt_root = wt.wt_root.clone();
@@ -519,21 +654,55 @@ async fn execute_bot_run_with_timeout(
             )
         })
         .await
-        .unwrap_or_else(|_| WorktreeChanges::inspection_failed());
+        .unwrap_or_else(|_| WorktreeChanges::inspection_failed("worktree inspection task failed"));
+        let diff_text = scrub_proxy_token(&changes.diff_text, token);
 
         if changes.tampered {
             outcome = BotRunOutcome::Failed;
             transient_failure = false;
-            let raw_diff = truncate_utf8_bytes(&changes.diff_text, MAX_DIFF_STORED_BYTES);
+            let raw_diff = truncate_utf8_bytes(&diff_text, MAX_DIFF_STORED_BYTES);
             let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
             total_redactions = total_redactions.saturating_add(diff_hits as usize);
             diff_redacted = (!redacted_diff.is_empty()).then_some(redacted_diff);
-            tampered_worktree_summary = Some(
+            worktree_failure_summary = Some(
                 "Worktree .git metadata was modified during run; worktree quarantined and removed."
                     .to_owned(),
             );
+        } else if let Some(inspection_error) = &changes.inspection_error {
+            // Whether the agent left edits behind is unknown, so neither claim changes nor destroy
+            // them: git only removes the checkout if it can itself confirm there is nothing to lose.
+            outcome = BotRunOutcome::Failed;
+            transient_failure = false;
+            let wt_root = wt.wt_root.clone();
+            let expected_gitfile = wt.expected_gitfile.clone();
+            let removal = tokio::task::spawn_blocking(move || {
+                remove_verified_worktree_if_clean(&wt_root, Some(&expected_gitfile))
+            })
+            .await
+            .unwrap_or(CleanWorktreeRemoval::Preserved);
+            let disposition = match removal {
+                CleanWorktreeRemoval::Removed => "worktree removed".to_owned(),
+                CleanWorktreeRemoval::BranchKept => {
+                    final_worktree_branch = wt.branch.clone();
+                    format!(
+                        "unmerged commits kept on branch {}",
+                        wt.branch.as_deref().unwrap_or("nocap/*")
+                    )
+                }
+                CleanWorktreeRemoval::Preserved => {
+                    final_worktree_path = Some(wt.wt_root.clone());
+                    final_worktree_branch = wt.branch.clone();
+                    format!("possible edits preserved at {}", wt.wt_root)
+                }
+            };
+            let cli_note = exit_signal
+                .map(|sig| format!("CLI terminated by {}; ", signal_name(sig)))
+                .unwrap_or_default();
+            worktree_failure_summary = Some(format!(
+                "{cli_note}Worktree inspection failed: {inspection_error}; {disposition}."
+            ));
         } else if changes.has_changes() {
-            let raw_diff = truncate_utf8_bytes(&changes.diff_text, MAX_DIFF_STORED_BYTES);
+            let raw_diff = truncate_utf8_bytes(&diff_text, MAX_DIFF_STORED_BYTES);
             let (redacted_diff, diff_hits) = redact_secrets_in_text(raw_diff);
             total_redactions = total_redactions.saturating_add(diff_hits as usize);
 
@@ -553,6 +722,7 @@ async fn execute_bot_run_with_timeout(
                 &changes,
                 &output_redacted,
                 outcome,
+                exit_signal,
                 timeout_dur.as_secs(),
             );
             let (item_summary, sum_hits) = redact_secrets_in_text(&change_summary);
@@ -588,12 +758,18 @@ async fn execute_bot_run_with_timeout(
         }
     }
 
-    let raw_summary = if let Some(tampered_msg) = tampered_worktree_summary {
-        tampered_msg
+    let raw_summary = if let Some(failure_msg) = worktree_failure_summary {
+        failure_msg
     } else if let Some(item) = &needs_you {
         item.summary.clone()
     } else {
-        build_run_summary(outcome, exit_code, timeout_dur.as_secs(), &output_redacted)
+        build_run_summary(
+            outcome,
+            exit_code,
+            exit_signal,
+            timeout_dur.as_secs(),
+            &output_redacted,
+        )
     };
     let (summary, summary_hits) = redact_secrets_in_text(&raw_summary);
     total_redactions = total_redactions.saturating_add(summary_hits as usize);
@@ -622,7 +798,7 @@ async fn execute_bot_run_with_timeout(
         worktree_path: final_worktree_path,
         worktree_branch: final_worktree_branch,
         redactions_applied: total_redactions,
-        est_cost_usd: None,
+        est_cost_usd,
         needs_you_id,
         gate_decision: req.gate_snapshot,
     };
@@ -632,6 +808,22 @@ async fn execute_bot_run_with_timeout(
         needs_you,
         transient_failure,
     }
+}
+
+/// Result recorded for a run whose task panicked.
+pub(crate) fn panicked_execution(
+    req: &RunRequest,
+    started_at: chrono::DateTime<Utc>,
+    started_mono: Instant,
+) -> RunExecution {
+    finish_early(
+        req,
+        started_at,
+        started_mono,
+        BotRunOutcome::Failed,
+        "Bot execution task panicked".to_owned(),
+        false,
+    )
 }
 
 fn finish_early(
@@ -755,6 +947,76 @@ fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
     cleaned
 }
 
+/// Normalizes a bot's model name (blank becomes `None`) and rejects names the CLI could parse as a
+/// flag or that carry control characters.
+pub(crate) fn validate_bot_model(model: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    sanitize_model_arg(trimmed)
+        .map(|m| Some(m.to_owned()))
+        .ok_or_else(|| {
+            "bot model must not start with '-' or contain control characters".to_owned()
+        })
+}
+
+const FORBIDDEN_CWD_MESSAGE: &str = "bot cwd cannot point to or enclose nocap data directory, ~/Library, or credential folders (~/.ssh, ~/.aws, ~/.gnupg, ~/.codex, ~/.claude, ~/.gemini, ~/.kube, ~/.docker, ~/.config)";
+const TCC_CWD_MESSAGE: &str = "bot cwd cannot be a top-level personal folder (~/Desktop, ~/Documents, ~/Downloads, ~/Pictures, ~/Music, ~/Movies); pick a project folder inside it";
+
+fn same_component(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    // The default macOS filesystem is case-insensitive, so `~/.SSH` is `~/.ssh`.
+    a == b
+        || (cfg!(target_os = "macos")
+            && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+/// `path` equals `root` or lies inside it.
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let mut comps = path.components();
+    root.components()
+        .all(|r| comps.next().is_some_and(|p| same_component(p, r)))
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    !a.as_os_str().is_empty()
+        && !b.as_os_str().is_empty()
+        && (path_is_within(a, b) || path_is_within(b, a))
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_is_within(a, b) && path_is_within(b, a)
+}
+
+fn home_dirs() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = dirs::home_dir().into_iter().collect();
+    if let Some(env_home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        && !homes.contains(&env_home)
+    {
+        homes.push(env_home);
+    }
+    homes
+}
+
+/// Personal folders that are only off limits themselves; projects inside them are fine.
+fn exact_forbidden_bot_cwds() -> Vec<PathBuf> {
+    home_dirs()
+        .iter()
+        .flat_map(|home| {
+            [
+                "Desktop",
+                "Documents",
+                "Downloads",
+                "Pictures",
+                "Music",
+                "Movies",
+            ]
+            .map(|name| home.join(name))
+        })
+        .collect()
+}
+
 fn forbidden_bot_cwd_roots(extra_store_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_dir) = std::env::var_os("NOCAP_DATA_DIR").filter(|v| !v.is_empty()) {
@@ -764,25 +1026,14 @@ fn forbidden_bot_cwd_roots(extra_store_dir: Option<&Path>) -> Vec<PathBuf> {
         roots.push(cfg.join("nocap"));
         roots.push(cfg.join("token-radar"));
     }
-    let mut homes = Vec::new();
-    if let Some(h) = dirs::home_dir() {
-        homes.push(h);
-    }
-    if let Some(env_home) = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        && !homes.contains(&env_home)
-    {
-        homes.push(env_home);
-    }
-    for home in homes {
-        roots.push(home.join(".ssh"));
-        roots.push(home.join(".aws"));
-        roots.push(home.join(".gnupg"));
-        roots.push(home.join("Library").join("Application Support").join("nocap"));
-        roots.push(home.join("Library").join("Application Support").join("token-radar"));
-        roots.push(home.join(".config").join("nocap"));
-        roots.push(home.join(".config").join("token-radar"));
+    for home in home_dirs() {
+        roots.extend(
+            [
+                ".ssh", ".aws", ".gnupg", ".codex", ".claude", ".gemini", ".kube", ".docker",
+                ".config", "Library",
+            ]
+            .map(|name| home.join(name)),
+        );
     }
     if let Some(extra) = extra_store_dir {
         roots.push(extra.to_path_buf());
@@ -792,7 +1043,8 @@ fn forbidden_bot_cwd_roots(extra_store_dir: Option<&Path>) -> Vec<PathBuf> {
 
 /// Validates that `raw_cwd` is an absolute path (`/` or `~` / `~/...`), canonicalizes it on disk,
 /// ensures it is an existing directory, and rejects paths equal to or inside `nocap`'s `data_dir`
-/// (`store.json` parent) or sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`).
+/// (`store.json` parent), `~/Library`, or a credential directory (`~/.ssh`, `~/.codex`, ...), as
+/// well as the bare top-level personal folders macOS guards behind TCC prompts.
 pub(crate) fn validate_and_canonicalize_bot_cwd(
     raw_cwd: &str,
     extra_store_dir: Option<&Path>,
@@ -819,17 +1071,18 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
 
     let cleaned_expanded = lexical_clean_path(&expanded);
     let forbidden_roots = forbidden_bot_cwd_roots(extra_store_dir);
-    for root in &forbidden_roots {
-        let cleaned_root = lexical_clean_path(root);
-        if !cleaned_root.as_os_str().is_empty()
-            && (cleaned_expanded.starts_with(&cleaned_root)
-                || cleaned_root.starts_with(&cleaned_expanded))
-        {
-            return Err(
-                "bot cwd cannot point to or enclose nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
-                    .to_owned(),
-            );
-        }
+    let exact_forbidden = exact_forbidden_bot_cwds();
+    if forbidden_roots
+        .iter()
+        .any(|root| paths_overlap(&cleaned_expanded, &lexical_clean_path(root)))
+    {
+        return Err(FORBIDDEN_CWD_MESSAGE.to_owned());
+    }
+    if exact_forbidden
+        .iter()
+        .any(|dir| paths_equal(&cleaned_expanded, &lexical_clean_path(dir)))
+    {
+        return Err(TCC_CWD_MESSAGE.to_owned());
     }
 
     let canon_cwd = std::fs::canonicalize(&expanded)
@@ -838,16 +1091,17 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
         return Err("bot cwd must be a directory".to_owned());
     }
 
-    for root in &forbidden_roots {
-        let canon_root = canonicalize_with_existing_ancestor(root);
-        if !canon_root.as_os_str().is_empty()
-            && (canon_cwd.starts_with(&canon_root) || canon_root.starts_with(&canon_cwd))
-        {
-            return Err(
-                "bot cwd cannot point to or enclose nocap data directory or credential folders (~/.ssh, ~/.aws, ~/.gnupg)"
-                    .to_owned(),
-            );
-        }
+    if forbidden_roots
+        .iter()
+        .any(|root| paths_overlap(&canon_cwd, &canonicalize_with_existing_ancestor(root)))
+    {
+        return Err(FORBIDDEN_CWD_MESSAGE.to_owned());
+    }
+    if exact_forbidden
+        .iter()
+        .any(|dir| paths_equal(&canon_cwd, &canonicalize_with_existing_ancestor(dir)))
+    {
+        return Err(TCC_CWD_MESSAGE.to_owned());
     }
 
     // Defense in depth: reject any directory (or child of a directory) that houses nocap's store.json + bots.json.
@@ -1002,6 +1256,7 @@ impl OutputBudget {
 async fn read_bounded_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: Arc<OutputBudget>,
+    seen: Arc<AtomicUsize>,
 ) -> Vec<u8> {
     let mut collected = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1009,6 +1264,7 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
+                seen.fetch_add(n, Ordering::AcqRel);
                 let take = budget.claim(n);
                 if take > 0 {
                     collected.extend_from_slice(&buf[..take]);
@@ -1075,9 +1331,106 @@ fn first_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Signal that terminated the process, if any.
+pub(crate) fn exit_status_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+pub(crate) fn signal_name(sig: i32) -> String {
+    match sig {
+        2 => "SIGINT".to_owned(),
+        6 => "SIGABRT".to_owned(),
+        9 => "SIGKILL".to_owned(),
+        11 => "SIGSEGV".to_owned(),
+        15 => "SIGTERM".to_owned(),
+        other => format!("signal {other}"),
+    }
+}
+
+/// Costs and token usage reported by the CLI itself as JSON (whole output or JSON lines).
+fn parse_reported_cost_usd(provider: ProviderKind, model: &str, text: &str) -> Option<f64> {
+    use crate::api_credits::{ApiUsage, estimate_cost_usd_usage, extract_json_usage};
+    use serde_json::Value;
+
+    let docs: Vec<Value> = match serde_json::from_str::<Value>(text.trim()) {
+        Ok(Value::Array(items)) => items,
+        Ok(doc) => vec![doc],
+        Err(_) => text
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with('{'))
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect(),
+    };
+
+    let positive = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+    // Reported totals are cumulative, so the largest one covers the whole run.
+    let reported = docs
+        .iter()
+        .flat_map(|d| [&d["total_cost_usd"], &d["cost_usd"]])
+        .filter_map(|v| v.as_f64().and_then(positive))
+        .max_by(f64::total_cmp);
+    if reported.is_some() {
+        return reported;
+    }
+
+    let mut usage = ApiUsage::default();
+    for u in docs.iter().map(extract_json_usage) {
+        usage.input_tokens = usage.input_tokens.saturating_add(u.input_tokens);
+        usage.output_tokens = usage.output_tokens.saturating_add(u.output_tokens);
+        usage.cache_read_tokens = usage.cache_read_tokens.saturating_add(u.cache_read_tokens);
+        usage.cache_write_tokens = usage.cache_write_tokens.saturating_add(u.cache_write_tokens);
+    }
+    positive(estimate_cost_usd_usage(provider, model, usage))
+}
+
+/// Cost of a finished CLI run: what the CLI reported, else a character-based estimate from the
+/// prompt and total stdout size. Always finite and positive so daily spend caps make progress.
+fn estimate_run_cost_usd(
+    provider: ProviderKind,
+    model: Option<&str>,
+    prompt: &str,
+    stdout_text: &str,
+    stderr_text: &str,
+    stdout_total_bytes: usize,
+) -> f64 {
+    const FALLBACK_INPUT_USD_PER_M: f64 = 5.0;
+    const FALLBACK_OUTPUT_USD_PER_M: f64 = 25.0;
+
+    let model = model.unwrap_or_default();
+    if let Some(cost) = parse_reported_cost_usd(provider, model, stdout_text)
+        .or_else(|| parse_reported_cost_usd(provider, model, stderr_text))
+    {
+        return cost;
+    }
+    let usage = crate::api_credits::ApiUsage {
+        input_tokens: (prompt.len() as u64).div_ceil(4).max(1),
+        output_tokens: (stdout_total_bytes as u64).div_ceil(4),
+        ..Default::default()
+    };
+    let cost = crate::api_credits::estimate_cost_usd_usage(provider, model, usage);
+    if cost.is_finite() && cost > 0.0 {
+        return cost;
+    }
+    // Sub-micro-dollar runs round to zero upstream; price them without rounding.
+    (usage.input_tokens as f64 * FALLBACK_INPUT_USD_PER_M
+        + usage.output_tokens as f64 * FALLBACK_OUTPUT_USD_PER_M)
+        / 1_000_000.0
+}
+
 fn build_run_summary(
     outcome: BotRunOutcome,
     exit_code: Option<i32>,
+    exit_signal: Option<i32>,
     timeout_secs: u64,
     output_redacted: &str,
 ) -> String {
@@ -1106,7 +1459,11 @@ fn build_run_summary(
         }
         BotRunOutcome::Cancelled => "Cancelled before completion.".to_owned(),
         BotRunOutcome::Failed => {
-            let code_label = exit_code.map_or_else(|| "error".to_owned(), |c| format!("exit {c}"));
+            let code_label = match (exit_signal, exit_code) {
+                (Some(sig), _) => format!("terminated by {}", signal_name(sig)),
+                (None, Some(code)) => format!("exit {code}"),
+                (None, None) => "error".to_owned(),
+            };
             if snippet.is_empty() {
                 format!("CLI failed ({code_label}).")
             } else {
@@ -1147,6 +1504,8 @@ pub(crate) struct WorktreeChanges {
     pub(crate) dirty_files: usize,
     pub(crate) diff_text: String,
     pub(crate) tampered: bool,
+    /// Why git could not tell whether the worktree changed; the counts are meaningless when set.
+    pub(crate) inspection_error: Option<String>,
 }
 
 impl WorktreeChanges {
@@ -1154,12 +1513,13 @@ impl WorktreeChanges {
         self.ahead_commits > 0 || self.dirty_files > 0
     }
 
-    pub(crate) fn inspection_failed() -> Self {
+    pub(crate) fn inspection_failed(error: impl Into<String>) -> Self {
         Self {
             ahead_commits: 0,
-            dirty_files: 1,
-            diff_text: "[worktree inspection failed; worktree preserved]".to_owned(),
+            dirty_files: 0,
+            diff_text: String::new(),
             tampered: false,
+            inspection_error: Some(error.into()),
         }
     }
 }
@@ -1168,8 +1528,13 @@ fn build_worktree_change_summary(
     changes: &WorktreeChanges,
     output_redacted: &str,
     outcome: BotRunOutcome,
+    exit_signal: Option<i32>,
     timeout_secs: u64,
 ) -> String {
+    let how_it_failed = exit_signal.map_or_else(
+        || "Exited with error and".to_owned(),
+        |sig| format!("Terminated by {} with", signal_name(sig)),
+    );
     let prefix = match outcome {
         BotRunOutcome::TimedOut => format!(
             "Timed out after {timeout_secs}s with worktree changes ({} commit(s), {} uncommitted file(s))",
@@ -1180,7 +1545,7 @@ fn build_worktree_change_summary(
             changes.ahead_commits, changes.dirty_files
         ),
         BotRunOutcome::Failed => format!(
-            "Exited with error and worktree changes ({} commit(s), {} uncommitted file(s))",
+            "{how_it_failed} worktree changes ({} commit(s), {} uncommitted file(s))",
             changes.ahead_commits, changes.dirty_files
         ),
         _ => format!(
@@ -1243,7 +1608,18 @@ pub(crate) const GIT_DIFF_SENSITIVE_EXCLUDES: &[&str] = &[
 ];
 
 fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new(git_bin());
+    run_git_checked(dir, args).ok()
+}
+
+fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_with_bin(Path::new(git_bin()), dir, args)
+}
+
+/// Runs a hardened git query, always reaping the child. The error says how git failed (timeout,
+/// exit code, or terminating signal) without echoing any of its output.
+pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
+    let verb = args.first().copied().unwrap_or("command");
+    let mut cmd = std::process::Command::new(bin);
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.args([
@@ -1281,8 +1657,14 @@ fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
         cmd.env_remove(var);
     }
 
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("git {verb} could not start: {e}"))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("git {verb} has no stdout pipe"));
+    };
     let deadline = Instant::now() + GIT_QUERY_TIMEOUT;
     let reader = std::thread::spawn(move || {
         use std::io::Read;
@@ -1306,17 +1688,32 @@ fn run_git_sync(dir: &Path, args: &[&str]) -> Option<String> {
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            _ => {
+            waited => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(match waited {
+                    Err(e) => format!("git {verb} wait error: {e}"),
+                    _ => format!(
+                        "git {verb} timed out after {}s",
+                        GIT_QUERY_TIMEOUT.as_secs()
+                    ),
+                });
             }
         }
     };
-    let bytes = reader.join().ok()?;
-    status
-        .success()
-        .then(|| String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = reader
+        .join()
+        .map_err(|_| format!("git {verb} output reader panicked"))?;
+    if let Some(sig) = exit_status_signal(&status) {
+        return Err(format!("git {verb} was killed by {}", signal_name(sig)));
+    }
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("git {verb} exited with code {code}"),
+            None => format!("git {verb} failed"),
+        });
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn git_rev_parse_head(dir: &Path) -> Option<String> {
@@ -1332,6 +1729,8 @@ pub(crate) enum VerifiedWorktreeState {
     Verified(PathBuf),
     Missing,
     TamperedAndPurged,
+    /// Git itself failed while checking the trusted base repo, so nothing was proven or purged.
+    Unverifiable(String),
 }
 
 fn read_gitfile_exact(wt_root: &Path) -> Option<Vec<u8>> {
@@ -1372,23 +1771,24 @@ fn resolve_nocap_worktree_entry(wt_path: &Path) -> Option<(PathBuf, PathBuf, Str
     Some((entry, base_repo, slug))
 }
 
-fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> bool {
+/// `Ok(false)` means the gitfile is wrong; `Err` means git failed in the trusted base repo.
+fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> Result<bool, String> {
     let Some(raw_target) = gitfile_str
         .strip_prefix("gitdir: ")
         .map(|s| s.trim_end_matches(['\n', '\r']))
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
     else {
-        return false;
+        return Ok(false);
     };
     let Ok(canon_wt) = wt_root.canonicalize() else {
-        return false;
+        return Ok(false);
     };
     let Ok(resolved_gitdir) = canon_wt.join(raw_target).canonicalize() else {
-        return false;
+        return Ok(false);
     };
     // A legitimate linked worktree gitdir lives in `<common_dir>/worktrees/<slug>` OUTSIDE `wt_root`.
     if resolved_gitdir.starts_with(&canon_wt) {
-        return false;
+        return Ok(false);
     }
     if resolved_gitdir
         .parent()
@@ -1396,31 +1796,29 @@ fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> bool {
         .and_then(|n| n.to_str())
         != Some("worktrees")
     {
-        return false;
+        return Ok(false);
     }
     if let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) {
         if entry != canon_wt || resolved_gitdir.file_name().and_then(|n| n.to_str()) != Some(slug.as_str()) {
-            return false;
+            return Ok(false);
         }
         let Some(wt_common_dir) = resolved_gitdir
             .parent()
             .and_then(|p| p.parent())
             .and_then(|p| p.canonicalize().ok())
         else {
-            return false;
+            return Ok(false);
         };
         // Query `--git-common-dir` exclusively in the trusted `base_repo` (NEVER in `wt_root`).
-        let Some(base_common_raw) = run_git_sync(&base_repo, &["rev-parse", "--git-common-dir"]) else {
-            return false;
-        };
+        let base_common_raw = run_git_checked(&base_repo, &["rev-parse", "--git-common-dir"])?;
         let Ok(base_common_dir) = base_repo.join(base_common_raw.trim()).canonicalize() else {
-            return false;
+            return Ok(false);
         };
         if wt_common_dir != base_common_dir {
-            return false;
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Captures the exact `.git` gitfile bytes immediately after worktree creation (before untrusted CLI launch).
@@ -1431,7 +1829,9 @@ pub(crate) fn capture_worktree_gitfile(wt_root: &Path) -> Option<String> {
     }
     let bytes = read_gitfile_exact(&entry)?;
     let text = String::from_utf8(bytes).ok()?;
-    verify_gitfile_target_structure(&entry, &text).then_some(text)
+    verify_gitfile_target_structure(&entry, &text)
+        .unwrap_or(false)
+        .then_some(text)
 }
 
 /// Deletes a tampered worktree strictly inside `<base_repo>/.nocap-worktrees/<slug>` via
@@ -1491,11 +1891,51 @@ pub(crate) fn verify_or_purge_worktree(
         let _ = purge_tampered_nocap_worktree(wt_path);
         return VerifiedWorktreeState::TamperedAndPurged;
     };
-    if !verify_gitfile_target_structure(&canon_wt, gitfile_str) {
-        let _ = purge_tampered_nocap_worktree(wt_path);
-        return VerifiedWorktreeState::TamperedAndPurged;
+    match verify_gitfile_target_structure(&canon_wt, gitfile_str) {
+        Ok(true) => VerifiedWorktreeState::Verified(canon_wt),
+        Ok(false) => {
+            let _ = purge_tampered_nocap_worktree(wt_path);
+            VerifiedWorktreeState::TamperedAndPurged
+        }
+        Err(err) => VerifiedWorktreeState::Unverifiable(err),
     }
-    VerifiedWorktreeState::Verified(canon_wt)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanWorktreeRemoval {
+    Removed,
+    /// The checkout is gone but its `nocap/<slug>` branch still holds unmerged commits.
+    BranchKept,
+    Preserved,
+}
+
+/// Removes a verified worktree WITHOUT `--force`, so git refuses whenever it sees (or cannot rule
+/// out) uncommitted edits, and deletes its branch only when fully merged.
+fn remove_verified_worktree_if_clean(
+    wt_path: &str,
+    expected_gitfile: Option<&str>,
+) -> CleanWorktreeRemoval {
+    let canon_wt = match verify_or_purge_worktree(Path::new(wt_path), expected_gitfile) {
+        VerifiedWorktreeState::Missing | VerifiedWorktreeState::TamperedAndPurged => {
+            return CleanWorktreeRemoval::Removed;
+        }
+        VerifiedWorktreeState::Unverifiable(_) => return CleanWorktreeRemoval::Preserved,
+        VerifiedWorktreeState::Verified(p) => p,
+    };
+    let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) else {
+        return CleanWorktreeRemoval::Preserved;
+    };
+    if run_git_sync(&base_repo, &["worktree", "remove", &entry.to_string_lossy()]).is_none() {
+        return CleanWorktreeRemoval::Preserved;
+    }
+    let branch = format!("nocap/{slug}");
+    let branch_deleted = run_git_sync(&base_repo, &["branch", "--quiet", "-d", &branch]).is_some();
+    worktree::invalidate_repo_cache_for_root(&base_repo);
+    if branch_deleted {
+        CleanWorktreeRemoval::Removed
+    } else {
+        CleanWorktreeRemoval::BranchKept
+    }
 }
 
 /// Removes a bot worktree (and its `nocap/<slug>` branch via `-D`) only after verifying `.git` bytes;
@@ -1507,6 +1947,9 @@ pub(crate) fn remove_verified_worktree_force(
     match verify_or_purge_worktree(Path::new(wt_path), expected_gitfile) {
         VerifiedWorktreeState::Missing => Err("worktree_not_found".to_owned()),
         VerifiedWorktreeState::TamperedAndPurged => Ok(()),
+        VerifiedWorktreeState::Unverifiable(err) => {
+            Err(format!("worktree_inspection_failed: {err}"))
+        }
         VerifiedWorktreeState::Verified(_) => remove_worktree_force(wt_path),
     }
 }
@@ -1525,6 +1968,9 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
                 "tampered_worktree_gitfile: worktree .git metadata was modified and quarantined"
                     .to_owned(),
             );
+        }
+        VerifiedWorktreeState::Unverifiable(err) => {
+            return Err(format!("worktree_inspection_failed: {err}"));
         }
         VerifiedWorktreeState::Verified(p) => p,
     };
@@ -1622,37 +2068,43 @@ pub(crate) fn inspect_worktree_changes_verified(
     base_head: &str,
     expected_gitfile: Option<&str>,
 ) -> WorktreeChanges {
-    inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_sync)
+    inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_checked)
 }
 
-fn inspect_worktree_changes_with<F>(
+pub(crate) fn inspect_worktree_changes_with<F>(
     wt_root: &Path,
     base_head: &str,
     expected_gitfile: Option<&str>,
     run_git: F,
 ) -> WorktreeChanges
 where
-    F: Fn(&Path, &[&str]) -> Option<String>,
+    F: Fn(&Path, &[&str]) -> Result<String, String>,
 {
     // Worktree `.git` must remain an unmodified regular gitfile pointing at `<common_dir>/worktrees/<slug>`;
     // refuse to execute host `git` inside `wt_root` on any mismatch or tampered `.git` metadata.
-    let VerifiedWorktreeState::Verified(verified_wt) =
-        verify_or_purge_worktree(wt_root, expected_gitfile)
-    else {
-        return WorktreeChanges {
-            ahead_commits: 0,
-            dirty_files: 1,
-            diff_text: "[worktree .git metadata modified; diff preview omitted for safety]"
-                .to_owned(),
-            tampered: true,
-        };
+    let verified_wt = match verify_or_purge_worktree(wt_root, expected_gitfile) {
+        VerifiedWorktreeState::Verified(p) => p,
+        VerifiedWorktreeState::Unverifiable(err) => {
+            return WorktreeChanges::inspection_failed(err);
+        }
+        VerifiedWorktreeState::Missing | VerifiedWorktreeState::TamperedAndPurged => {
+            return WorktreeChanges {
+                ahead_commits: 0,
+                dirty_files: 1,
+                diff_text: "[worktree .git metadata modified; diff preview omitted for safety]"
+                    .to_owned(),
+                tampered: true,
+                inspection_error: None,
+            };
+        }
     };
 
-    let Some(status_out) = run_git(
+    let status_out = match run_git(
         &verified_wt,
         &["status", "--porcelain", "--untracked-files=all"],
-    ) else {
-        return WorktreeChanges::inspection_failed();
+    ) {
+        Ok(out) => out,
+        Err(err) => return WorktreeChanges::inspection_failed(err),
     };
     let dirty_lines: Vec<&str> = status_out
         .lines()
@@ -1660,12 +2112,17 @@ where
         .collect();
     let dirty_files = dirty_lines.len();
 
-    let Some(ahead_commits) = run_git(
+    let ahead_commits = match run_git(
         &verified_wt,
         &["rev-list", "--count", &format!("{base_head}..HEAD")],
     )
-    .and_then(|s| s.trim().parse::<usize>().ok()) else {
-        return WorktreeChanges::inspection_failed();
+    .and_then(|s| {
+        s.trim()
+            .parse::<usize>()
+            .map_err(|_| "git rev-list returned an unreadable commit count".to_owned())
+    }) {
+        Ok(n) => n,
+        Err(err) => return WorktreeChanges::inspection_failed(err),
     };
 
     if ahead_commits == 0 && dirty_files == 0 {
@@ -1674,6 +2131,7 @@ where
             dirty_files: 0,
             diff_text: String::new(),
             tampered: false,
+            inspection_error: None,
         };
     }
 
@@ -1690,7 +2148,7 @@ where
             "--",
         ];
         diff_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
-        if let Some(commit_diff) = run_git(&verified_wt, &diff_args)
+        if let Ok(commit_diff) = run_git(&verified_wt, &diff_args)
             && !commit_diff.trim().is_empty()
         {
             sections.push(commit_diff);
@@ -1707,7 +2165,7 @@ where
             "--",
         ];
         wt_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
-        if let Some(wt_diff) = run_git(&verified_wt, &wt_args)
+        if let Ok(wt_diff) = run_git(&verified_wt, &wt_args)
             && !wt_diff.trim().is_empty()
         {
             sections.push(wt_diff);
@@ -1745,6 +2203,7 @@ where
         dirty_files,
         diff_text: sections.join("\n"),
         tampered: false,
+        inspection_error: None,
     }
 }
 
@@ -2608,52 +3067,63 @@ echo "done"
         let expected_gitfile = capture_worktree_gitfile(&wt_root).unwrap();
         fs::write(wt_root.join("PRECIOUS.txt"), "do not delete me\n").unwrap();
 
-        // 1. Simulated `git status` timeout/failure (`None`) -> fails closed with dirty_files = 1.
+        // 1. Simulated `git status` failure -> explicit inspection error, no fabricated changes.
         let status_fail = inspect_worktree_changes_with(
             &wt_root,
             &head,
             Some(&expected_gitfile),
             |_dir, args| {
                 if args.first().copied() == Some("status") {
-                    None
+                    Err("git status was killed by SIGKILL".to_owned())
                 } else {
-                    Some("0\n".to_owned())
+                    Ok("0\n".to_owned())
                 }
             },
         );
         assert!(!status_fail.tampered);
-        assert_eq!(status_fail.ahead_commits, 0);
-        assert_eq!(status_fail.dirty_files, 1);
+        assert!(!status_fail.has_changes());
+        assert_eq!(status_fail.dirty_files, 0);
         assert_eq!(
-            status_fail.diff_text,
-            "[worktree inspection failed; worktree preserved]"
+            status_fail.inspection_error.as_deref(),
+            Some("git status was killed by SIGKILL")
         );
-        assert!(status_fail.has_changes());
 
-        // 2. Simulated `git rev-list` timeout/failure (`None`) -> fails closed with dirty_files = 1.
+        // 2. Simulated `git rev-list` failure -> same.
         let revlist_fail = inspect_worktree_changes_with(
             &wt_root,
             &head,
             Some(&expected_gitfile),
             |_dir, args| {
                 if args.first().copied() == Some("rev-list") {
-                    None
+                    Err("git rev-list timed out after 10s".to_owned())
                 } else {
-                    Some(String::new())
+                    Ok(String::new())
                 }
             },
         );
         assert!(!revlist_fail.tampered);
-        assert_eq!(revlist_fail.ahead_commits, 0);
-        assert_eq!(revlist_fail.dirty_files, 1);
+        assert!(!revlist_fail.has_changes());
         assert_eq!(
-            revlist_fail.diff_text,
-            "[worktree inspection failed; worktree preserved]"
+            revlist_fail.inspection_error.as_deref(),
+            Some("git rev-list timed out after 10s")
         );
-        let _ = remove_worktree_force(wt_root.to_str().unwrap());
+
+        // Non-force cleanup must refuse to drop the untracked edit, then succeed once it is gone.
+        let wt_str = wt_root.to_str().unwrap();
+        assert_eq!(
+            remove_verified_worktree_if_clean(wt_str, Some(&expected_gitfile)),
+            CleanWorktreeRemoval::Preserved
+        );
+        assert!(wt_root.join("PRECIOUS.txt").is_file());
+        fs::remove_file(wt_root.join("PRECIOUS.txt")).unwrap();
+        assert_eq!(
+            remove_verified_worktree_if_clean(wt_str, Some(&expected_gitfile)),
+            CleanWorktreeRemoval::Removed
+        );
+        assert!(!wt_root.exists());
 
         // 3. End-to-end `execute_bot_run` where `git status` fails due to corrupt worktree index:
-        //    Worktree with `PRECIOUS.txt` MUST be preserved on disk and surfaced in `NeedsYou`!
+        //    the run fails without a bogus `NeedsYou`, and `PRECIOUS.txt` MUST survive on disk.
         let corrupt_index_script = dir.write_script(
             "corrupt_index.sh",
             r#"#!/bin/sh
@@ -2672,16 +3142,22 @@ echo "finished work"
         let (_tx, rx) = watch::channel(false);
         let exec = execute_bot_run(req, &bins_with(corrupt_index_script), rx).await;
 
-        assert_eq!(exec.record.outcome, BotRunOutcome::NeedsYou);
-        let ny = exec.needs_you.expect("worktree must be preserved in NeedsYou");
-        let preserved_wt = PathBuf::from(ny.worktree_path.as_deref().unwrap());
+        assert_eq!(exec.record.outcome, BotRunOutcome::Failed);
+        assert!(!exec.transient_failure);
+        assert!(exec.needs_you.is_none());
+        assert!(exec.record.needs_you_id.is_none());
+        assert!(exec.record.diff_redacted.is_none());
+        assert!(
+            exec.record
+                .summary
+                .contains("Worktree inspection failed: git status exited with code"),
+            "{}",
+            exec.record.summary
+        );
+        let preserved_wt = PathBuf::from(exec.record.worktree_path.as_deref().unwrap());
         assert!(
             preserved_wt.join("PRECIOUS.txt").is_file(),
             "dirty worktree edits must never be force-deleted when git inspection fails"
-        );
-        assert_eq!(
-            exec.record.diff_redacted.as_deref(),
-            Some("[worktree inspection failed; worktree preserved]")
         );
         let _ = remove_worktree_force(preserved_wt.to_str().unwrap());
     }
