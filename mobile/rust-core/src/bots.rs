@@ -561,13 +561,6 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-async fn read_bounded_response_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
-    read_bounded_body(resp, max_bytes).await.map_err(|error| match error {
-        BodyError::TooLarge => "response_too_large".into(),
-        BodyError::Transport(error) => classify_transport_err(&error).into(),
-    })
-}
-
 async fn send_request_once(
     client: &reqwest::Client,
     method: reqwest::Method,
@@ -606,42 +599,38 @@ async fn request_across_candidates(
     retry_transient_get: bool,
 ) -> Result<(String, reqwest::StatusCode, Vec<u8>), String> {
     let client = bots_http_client()?;
-    let mut last_err = "mac_unreachable".to_owned();
+    let is_read = method == reqwest::Method::GET;
     let mut path_answer = None;
     for base in bases {
         let url = build_remote_url(base, segments, query)?;
         let mut resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
         if retry_transient_get
-            && method == reqwest::Method::GET
+            && is_read
             && matches!(&resp_res, Ok(r) if path_failure(r.status()))
         {
             sleep(Duration::from_millis(250)).await;
             resp_res = send_request_once(&client, method.clone(), &url, auth, timeout, body).await;
         }
-        match resp_res {
-            Ok(resp) => {
-                let status = resp.status();
-                let bytes = read_bounded_response_bytes(resp, MAX_REMOTE_HTTP_BODY_BYTES).await?;
-                let try_next = if method == reqwest::Method::GET { path_failure(status) } else { rejected_at_edge(status, &bytes) };
-                let answer = (base.clone(), status, bytes);
-                if !try_next {
-                    return Ok(answer);
-                }
-                path_answer.get_or_insert(answer);
-            }
-            Err(err) => {
-                if http_certificate_rejected(&err) {
-                    return Err("tls_verification_failed".into());
-                }
-                let code = classify_transport_err(&err);
-                if method != reqwest::Method::GET && !err.is_connect() {
-                    return Err(code.into());
-                }
-                last_err = code.into();
-            }
+        let resp = match resp_res {
+            Ok(resp) => resp,
+            Err(err) if (is_read || err.is_connect()) && !http_certificate_rejected(&err) => continue,
+            Err(err) => return Err(classify_transport_err(&err).into()),
+        };
+        let status = resp.status();
+        let bytes = match read_bounded_body(resp, MAX_REMOTE_HTTP_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(BodyError::TooLarge) => return Err("response_too_large".into()),
+            Err(BodyError::Transport(err)) if is_read && !http_certificate_rejected(&err) => continue,
+            Err(BodyError::Transport(err)) => return Err(classify_transport_err(&err).into()),
+        };
+        let try_next = if is_read { path_failure(status) } else { rejected_at_edge(status, &bytes) };
+        let answer = (base.clone(), status, bytes);
+        if !try_next {
+            return Ok(answer);
         }
+        path_answer.get_or_insert(answer);
     }
-    path_answer.ok_or(last_err)
+    path_answer.ok_or_else(|| "mac_unreachable".into())
 }
 
 pub fn fetch_remote_bots(endpoint: &str, bearer: &str) -> String {
@@ -1060,11 +1049,7 @@ mod test_fixtures {
             client.write_all(body).await.ok()?;
             let mut reply = String::new();
             client.read_to_string(&mut reply).await.ok()?;
-            let (head, body) = reply.split_once("\r\n\r\n")?;
-            let status = head.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
-            Some(reqwest::Response::from(
-                Response::builder().status(status).body(body.to_owned()).ok()?,
-            ))
+            crate::client::fixture_response(&reply)
         };
         Some(match tokio::time::timeout(req_timeout, exchange).await {
             Ok(Some(response)) => Ok(response),
@@ -1585,9 +1570,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_success_body_retries_only_bot_reads() {
+        let (cut, _) = spawn_mock_server(|_| "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".into()).await;
+        let (good, mut seen) = spawn_mock_server(|_| http_json("200 OK", &json!({"bots": []}))).await;
+        let bases = format!("{cut}\n{good}");
+        let list: Value = serde_json::from_str(&fetch_remote_bots(&bases, "read-token")).unwrap();
+        assert_eq!(list["ok"], true);
+        assert!(seen.try_recv().unwrap().request_line.starts_with("GET "));
+        let run: Value = serde_json::from_str(&trigger_remote_bot_run(&bases, "write-token", "bot-1")).unwrap();
+        assert_eq!(run["error"], "mac_unreachable");
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn oversized_replies_are_refused() {
         let (big, _) = spawn_mock_server(|_| http_json("200 OK", &json!({ "bots": ["x".repeat(MAX_REMOTE_HTTP_BODY_BYTES)] }))).await;
-        let reply: Value = serde_json::from_str(&fetch_remote_bots(&big, "ncp_dev.secret")).unwrap();
+        let (good, mut seen) = spawn_mock_server(|_| http_json("200 OK", &json!({"bots": []}))).await;
+        let reply: Value = serde_json::from_str(&fetch_remote_bots(&format!("{big}\n{good}"), "ncp_dev.secret")).unwrap();
         assert_eq!(reply, json!({ "ok": false, "error": "response_too_large" }));
+        assert!(seen.try_recv().is_err());
     }
 }
