@@ -63,6 +63,8 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     var sent by mutableStateOf(initial.sent)
         private set
     private var queued = initial.queued
+    /** A given-up message's text as it was put back, for as long as it still leads the field untouched. */
+    private var restored: String? = null
 
     override var value: TextFieldValue
         get() = entered
@@ -70,7 +72,9 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
             // Moving the cursor or composing the same text leaves nothing new to save.
             val edited = next.text != entered.text
             entered = next
-            if (edited) onChange()
+            if (!edited) return
+            restored = restored?.takeIf { next.text == it || next.text.startsWith(it + "\n") }
+            onChange()
         }
 
     override fun component1() = value
@@ -112,6 +116,7 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     /** [message] is on its way, so its text and files leave the field. */
     fun send(message: SentDraft) {
         sent = message
+        restored = null
         files = files - message.attachments.toSet()
         text = ""
         onChange()
@@ -121,18 +126,21 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     fun restoreSent() {
         val lost = sent ?: return
         sent = null
-        if (lost.text.isNotEmpty()) text = if (text.isBlank()) lost.text else lost.text + "\n" + text
+        if (lost.text.isNotEmpty()) {
+            text = if (text.isBlank()) lost.text else lost.text + "\n" + text
+            restored = lost.text
+        }
         val kept = files.mapTo(HashSet()) { it.localId }
         files = lost.attachments.filter { it.localId !in kept } + files
         onChange()
     }
 
     /** The message arrived. If it had been given up on, and so put back, it must not go out a second time. */
-    fun delivered(prompt: String, attachments: List<AttachmentRef>) {
+    fun delivered(attachments: List<AttachmentRef>) {
         if (sent == null) {
-            if (ComposerRules.promptForSend(text) == prompt) text = ""
-            // Put back above something written since: only the part that arrived goes.
-            else if (prompt.isNotEmpty() && text.startsWith(prompt + "\n")) text = text.removePrefix(prompt + "\n")
+            // Only the part that arrived goes, not what was written since.
+            restored?.let { text = if (text == it) "" else text.removePrefix(it + "\n") }
+            restored = null
             files = files.filterNot { it.toRef() in attachments }
         }
         sent = null

@@ -107,7 +107,7 @@ class DraftStoreTest {
         assertEquals("next", next["a"].text)
         assertEquals(turn("fix it", photo), next["a"].sent)
         // It arrived: only what was written since is left.
-        next["a"].delivered("fix it", listOfNotNull(photo.toRef()))
+        next["a"].delivered(listOfNotNull(photo.toRef()))
         next.stop()
         assertNull(open()["a"].sent)
         assertEquals("next", open()["a"].text)
@@ -140,13 +140,31 @@ class DraftStoreTest {
         draft.send(turn("/review", photo).copy(text = "/review "))
         draft.restoreSent()
         assertEquals("/review ", draft.text)
-        draft.delivered("/review", refs)
+        draft.delivered(refs)
         assertEquals("", draft.text)
         assertEquals(emptyList<PendingAttachment>(), draft.attachments)
 
         draft.text = "/review the tests"
-        draft.delivered("/review", refs)
+        draft.delivered(refs)
         assertEquals("/review the tests", draft.text)
+    }
+
+    @Test fun aLateConfirmationTakesBackAPlanPromptButNotAFreshCopyOfTheWords() {
+        val draft = open()["a"]
+        draft.text = "/plan fix it"
+        // The wire prompt has no "/plan", so the typed text is what counts.
+        draft.send(turn("fix it", attachment("photo")).copy(text = "/plan fix it"))
+        draft.restoreSent()
+        draft.delivered(emptyList())
+        assertEquals("", draft.text)
+
+        draft.text = "fix it"
+        draft.send(turn("fix it", attachment("photo")))
+        draft.restoreSent()
+        draft.text = ""
+        draft.text = "fix it\nanother task"
+        draft.delivered(emptyList())
+        assertEquals("fix it\nanother task", draft.text)
     }
 
     @Test fun aLateConfirmationLeavesOnlyWhatWasWrittenSince() {
@@ -159,7 +177,7 @@ class DraftStoreTest {
             draft.send(turn(words, photo))
             draft.text = "next"
             draft.restoreSent()
-            draft.delivered(words, refs)
+            draft.delivered(refs)
             assertEquals("next", draft.text)
             assertEquals(emptyList<PendingAttachment>(), draft.attachments)
         }
