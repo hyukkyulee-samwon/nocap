@@ -104,9 +104,9 @@ pub struct RunExecution {
 /// native subscription login is used cleanly unless explicitly overridden elsewhere.
 pub fn scrubbed_env_vars(provider: ProviderKind) -> &'static [&'static str] {
     match provider {
-        ProviderKind::Codex => &CODEX_SCRUB_ENV,
-        ProviderKind::Claude => &CLAUDE_SCRUB_ENV,
-        ProviderKind::Antigravity => &AGY_SCRUB_ENV,
+        ProviderKind::Codex => CODEX_SCRUB_ENV,
+        ProviderKind::Claude => CLAUDE_SCRUB_ENV,
+        ProviderKind::Antigravity => AGY_SCRUB_ENV,
     }
 }
 
@@ -1218,6 +1218,8 @@ impl OutputBudget {
         }
     }
 
+    #[inline]
+    #[optimize(speed)]
     fn claim(&self, wanted: usize) -> usize {
         let mut current = self.remaining.load(Ordering::Acquire);
         loop {
@@ -1251,6 +1253,7 @@ impl OutputBudget {
     }
 }
 
+#[inline]
 async fn read_bounded_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: Arc<OutputBudget>,
@@ -1911,6 +1914,7 @@ pub(crate) fn remove_verified_worktree_force(
 
 /// Verifies `<wt_path>/.git` exact bytes and auto-stages & commits non-sensitive dirty edits
 /// so 1-click `merge_worktree` succeeds cleanly on uncommitted `WorktreeWrite` runs.
+#[optimize(size)]
 pub(crate) fn stage_and_commit_verified_worktree_for_merge(
     wt_path: &Path,
     expected_gitfile: Option<&str>,
@@ -2026,6 +2030,7 @@ pub(crate) fn inspect_worktree_changes_verified(
     inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_checked)
 }
 
+#[optimize(size)]
 pub(crate) fn inspect_worktree_changes_with<F>(
     wt_root: &Path,
     base_head: &str,
@@ -2378,12 +2383,14 @@ mod tests {
     }
 
     fn make_req(provider: ProviderKind, cwd: String, prompt: &str) -> RunRequest {
-        let mut bot = BotSpec::default();
-        bot.id = "bot-test".to_owned();
-        bot.name = "Test Bot".to_owned();
-        bot.cwd = cwd;
-        bot.prompt = prompt.to_owned();
-        bot.permission_mode = BotPermissionMode::ReadOnly;
+        let bot = BotSpec {
+            id: "bot-test".to_owned(),
+            name: "Test Bot".to_owned(),
+            cwd,
+            prompt: prompt.to_owned(),
+            permission_mode: BotPermissionMode::ReadOnly,
+            ..BotSpec::default()
+        };
         RunRequest {
             bot,
             run_id: format!("run-{}", Uuid::new_v4()),

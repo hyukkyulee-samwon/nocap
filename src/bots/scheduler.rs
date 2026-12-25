@@ -86,6 +86,7 @@ pub struct CronSchedule {
 impl CronSchedule {
     /// Checks whether `dt_utc` (truncated to minute precision in `tz`) matches this schedule.
     #[allow(dead_code)]
+    #[optimize(speed)]
     pub fn matches(&self, dt_utc: DateTime<Utc>, tz: &str) -> bool {
         let offset = resolve_tz_offset(tz, dt_utc);
         let local = dt_utc.with_timezone(&offset).naive_local();
@@ -351,6 +352,7 @@ fn parse_named_atom(token: &str, kind: FieldKind, allow_sunday_as_seven: bool) -
 ///
 /// Uses bitmask calendar jumps across month/day/hour/minute rather than linear minute scans,
 /// and validates timezone offsets across DST transitions.
+#[optimize(speed)]
 pub fn next_cron_after(
     cron: &CronSchedule,
     after_utc: DateTime<Utc>,

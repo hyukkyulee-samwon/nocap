@@ -491,6 +491,7 @@ fn not_a_repo() -> GitStatusInfo {
     }
 }
 
+#[optimize(size)]
 pub fn git_status(cwd: &str) -> GitStatusInfo {
     let cwd = expand(cwd);
     let Some(repo) = repo(&cwd) else { return not_a_repo() };
@@ -632,6 +633,7 @@ pub fn create_worktree(cwd: &str, hint: Option<&str>) -> Result<GitWorktreeInfo>
     create_with_slugs(cwd, std::iter::repeat_with(|| slug(hint)))
 }
 
+#[optimize(size)]
 fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<GitWorktreeInfo> {
     let cwd = expand(cwd);
     if !cwd.is_dir() {
@@ -725,6 +727,7 @@ pub fn remove_worktree_force(path: &str) -> Result<()> {
     remove_worktree_with(path, "-D", &["--force"])
 }
 
+#[optimize(size)]
 fn remove_worktree_with(path: &str, branch_delete_flag: &str, force: &[&str]) -> Result<()> {
     let path = expand(path).canonicalize().map_err(|_| "worktree_not_found")?;
     ensure_unforged_worktree_entry(&path)?;
@@ -799,6 +802,7 @@ fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Ve
 }
 
 /// Merges a clean nocap worktree's branch into `base` (default: the primary checkout's branch) where `base` is checked out.
+#[optimize(size)]
 pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
     let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
     ensure_unforged_worktree_entry(&path)?;
@@ -847,6 +851,7 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
 }
 
 /// Removes clean nocap worktrees no live thread uses; dirty or unknown-status ones are kept, as are unmerged branches.
+#[optimize(size)]
 pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<String>> {
     let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
     let _ = git(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);

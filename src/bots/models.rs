@@ -65,6 +65,7 @@ impl ActiveHours {
     /// Returns whether `hour` (0..=23) falls inside the half-open window `[start_hour, end_hour)`.
     /// Supports midnight wrap-around (e.g., 22..6 matches 22, 23, 0, 1, 2, 3, 4, 5).
     /// When `start_hour == end_hour`, all 24 hours are treated as active.
+    #[inline]
     pub fn contains_hour(self, hour: u8) -> bool {
         let h = hour.min(23);
         let start = self.start_hour.min(23);
@@ -177,10 +178,9 @@ impl QuotaGatePolicy {
             ref mut min_remaining_usd,
             ..
         } = self.trigger
+            && (!min_remaining_usd.is_finite() || *min_remaining_usd < 0.0)
         {
-            if !min_remaining_usd.is_finite() || *min_remaining_usd < 0.0 {
-                *min_remaining_usd = 0.0;
-            }
+            *min_remaining_usd = 0.0;
         }
         self
     }
@@ -1040,6 +1040,7 @@ pub fn local_day_bucket(tz: &str, now: DateTime<Utc>) -> String {
     now.with_timezone(&offset).format("%Y-%m-%d").to_string()
 }
 
+#[optimize(speed)]
 fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     let trimmed = raw.trim();
     let stripped = match trimmed.get(..3) {
@@ -1051,13 +1052,10 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
         _ => trimmed,
     };
 
-    let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
-        (1i32, r)
-    } else if let Some(r) = stripped.strip_prefix('-') {
-        (-1i32, r)
-    } else {
-        return None;
-    };
+    let (sign, rest) = stripped
+        .strip_prefix('+')
+        .map(|r| (1i32, r))
+        .or_else(|| stripped.strip_prefix('-').map(|r| (-1i32, r)))?;
 
     if rest.is_empty() {
         return None;
@@ -1087,6 +1085,7 @@ fn parse_fixed_offset(raw: &str) -> Option<FixedOffset> {
     }
 }
 
+#[optimize(size)]
 fn resolve_common_iana(lower: &str, now: DateTime<Utc>) -> Option<FixedOffset> {
     let hours_mins = match lower {
         // Fixed-offset Asian / Middle East / Pacific zones
