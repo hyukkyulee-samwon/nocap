@@ -68,6 +68,10 @@ mod chat_api {
             Provider::Antigravity => ProviderKind::Antigravity,
         }
     }
+
+    pub(crate) mod desktop_harness {
+        pub(crate) fn attachment_display_name(_: &str) -> Option<String> { None }
+    }
 }
 
 // Pure crate-root auto-redeem helpers expected by `src/notifier.rs` (mirrors `src/main.rs`).
@@ -192,7 +196,7 @@ pub(crate) fn format_usage_summary(used_windows: &[(String, f64)]) -> String {
 
 use bots::{
     BotManager,
-    gate::{GateContext, earliest_quota_reset, evaluate_gate, evaluate_gate_with_active},
+    gate::{GateContext, LocalLogin, LocalLogins, earliest_quota_reset, evaluate_gate, evaluate_gate_with_active},
     models::{
         BotError, BotHost, BotPermissionMode, BotRunOutcome, BotRunRecord, BotRunTrigger, BotRuntimeState, BotSchedule,
         BotScheduleKind, BotSpec, BotStatus, BoxFuture, CreateBotRequest, DispatchRunOutcome, GateDecision,
@@ -217,7 +221,6 @@ use models::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -382,8 +385,13 @@ fn credit_trigger() -> QuotaTriggerMode {
     QuotaTriggerMode::ExpiringApiCredit { within_days: 7, min_remaining_usd: 1.0 }
 }
 
-fn ids(list: &[&str]) -> HashSet<String> {
-    list.iter().map(|s| (*s).to_owned()).collect()
+fn ids(list: &[&str]) -> LocalLogins {
+    list.iter()
+        .map(|s| {
+            let p = if s.contains("claude") { ProviderKind::Claude } else { ProviderKind::Codex };
+            (p, LocalLogin::Account((*s).to_owned()))
+        })
+        .collect()
 }
 
 fn schedule(kind: BotScheduleKind) -> BotSchedule {
@@ -438,7 +446,7 @@ fn gate_ctx(store: &PersistedStore, now: DateTime<Utc>) -> GateContext<'_> {
 #[derive(Default)]
 struct FakeHost {
     store: RwLock<Arc<PersistedStore>>,
-    active: HashSet<String>,
+    active: LocalLogins,
     credits: Vec<ApiCreditAccountSummary>,
     token: Option<String>,
     panic_on_token: bool,
@@ -489,7 +497,7 @@ impl BotHost for FakeHost {
         self.retracted.lock().unwrap().push(item_id.to_owned());
     }
 
-    fn active_local_account_ids(&self, _store: &PersistedStore) -> HashSet<String> {
+    fn local_logins(&self, _store: &PersistedStore) -> LocalLogins {
         self.active.clone()
     }
 
@@ -715,7 +723,8 @@ async fn api_credit_runs_go_through_the_local_proxy_and_scrub_its_token() {
         (ProviderKind::Claude, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", api_credits::LOCAL_PROXY_ANTHROPIC_BASE),
     ] {
         let bins = ws.cli(&format!(
-            "[ \"${key_var}\" = '{PROXY_TOKEN}' ] && echo key-matches\n\
+            "case \"${key_var}\" in nocap_bot_*) echo key-matches ;; esac\n\
+             [ \"${key_var}\" != '{PROXY_TOKEN}' ] && echo raw-token-hidden\n\
              [ \"${base_var}\" = '{base}' ] && echo base-matches\n\
              echo \"leak ${key_var}\"\necho \"leak ${key_var}\" >&2"
         ));
@@ -724,9 +733,9 @@ async fn api_credit_runs_go_through_the_local_proxy_and_scrub_its_token() {
         let exec = execute_bot_run_with_proxy_token(req, &bins, rx, Some(PROXY_TOKEN.into())).await;
         let output = &exec.record.output_redacted;
         assert_eq!(exec.record.outcome, BotRunOutcome::Success, "{output}");
-        assert!(output.contains("key-matches") && output.contains("base-matches"), "{output}");
+        assert!(output.contains("key-matches") && output.contains("raw-token-hidden") && output.contains("base-matches"), "{output}");
         let wire = serde_json::to_string(&exec.record).unwrap();
-        assert!(!wire.contains(PROXY_TOKEN), "{wire}");
+        assert!(!wire.contains(PROXY_TOKEN) && !wire.contains("nocap_bot_"), "{wire}");
     }
 
     // Ordinary subscription runs never see the token.

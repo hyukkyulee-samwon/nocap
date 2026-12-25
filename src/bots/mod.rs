@@ -3709,8 +3709,7 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
                     expires_at: Some(Utc::now() + chrono::Duration::hours(24)),
                     ..Default::default()
                 }];
-                mgr.inner
-                    .refresh_pending_counter(&guard.bots_file.needs_you);
+                mgr.inner.refresh_worktree_state(&guard);
                 write_state_file(&mgr.inner.bots_path, guard.bots_file.clone()).unwrap();
             }
             Self {

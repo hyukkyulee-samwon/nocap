@@ -285,6 +285,18 @@ fn parse_release_tag_from_url(location: &str) -> Option<String> {
     (!tag.is_empty()).then(|| tag.to_owned())
 }
 
+#[cfg(test)]
+#[optimize(size)]
+fn release_from_redirect(location: &str) -> Option<(String, String, String, String)> {
+    let github = GithubOrigin::default();
+    let releases = github.releases_url();
+    let tag = parse_release_tag_from_url(location)?;
+    let ver = tag.trim_prefix(['v', 'V']).to_owned();
+    parse_semver(&ver)?;
+    let base = format!("{releases}/download/{tag}");
+    Some((ver, format!("{releases}/tag/{tag}"), format!("{base}/{}", default_macos_asset_name()), format!("{base}/SHA256SUMS")))
+}
+
 async fn fetch_latest_release_via_redirect(github: &GithubOrigin, ua: &str) -> Option<(String, String, String, String)> {
     let releases = github.releases_url();
     let resp = no_redirect_http().head(format!("{releases}/latest")).header(header::USER_AGENT, ua).send().await.ok()?;
@@ -613,8 +625,9 @@ impl UpdateManager {
     }
 
     async fn install_selected(&self, http: &Client, st: UpdateStatus, automatic: bool) -> Result<Option<String>, String> {
-        if let (Some(url), Some(sums_url), Some("release")) = (st.download_url, st.checksums_url, st.update_kind.as_deref()) {
-            self.install_from_release_zip(http, &url, &sums_url, automatic).await
+        if let (Some(url), Some("release")) = (st.download_url.as_deref(), st.update_kind.as_deref()) {
+            let sums_url = st.checksums_url.as_deref().ok_or("Refusing update without SHA256SUMS checksum manifest")?;
+            self.install_from_release_zip(http, url, sums_url, automatic).await
         } else if let Some(repo) = st.repo_dir {
             self.install_from_git_repo(&repo).await.map(Some)
         } else {
@@ -1066,9 +1079,9 @@ mod tests {
 
     #[tokio::test]
     async fn missing_checksums_cannot_be_supplied_by_a_later_update_check() {
-        let mgr = release_manager().await;
+        let mgr = release_manager();
         let selected = mgr.status().await;
-        mgr.inner.write().await.checksums_url = Some("https://example.invalid/other/SHA256SUMS".into());
+        mgr.state().checksums_url = Some("https://example.invalid/other/SHA256SUMS".into());
         let err = mgr.install_selected(&Client::new(), selected, false).await.unwrap_err();
         assert!(err.contains("SHA256SUMS"));
         assert!(mgr.status().await.progress.is_none());
@@ -1256,7 +1269,7 @@ mod tests {
                         return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
                     }
                     if path.ends_with(".zip") { return "not the published zip".into_response(); }
-                    assert_eq!(path, format!("/{GITHUB_REPO}/releases/download/v9.0.0/{asset}.sha256"));
+                    assert_eq!(path, format!("/{GITHUB_REPO}/releases/download/v9.0.0/SHA256SUMS"));
                     published.map_or(StatusCode::NOT_FOUND.into_response(), |digest| format!("{digest}  {asset}\n").into_response())
                 }
             }).await;
@@ -1264,7 +1277,7 @@ mod tests {
 
             let st = mgr.check_for_updates(&client, true).await;
             assert!(st.update_available);
-            assert_eq!(st.checksums_url, st.download_url.as_ref().map(|zip| format!("{zip}.sha256")));
+            assert_eq!(st.checksums_url, st.download_url.as_ref().and_then(|zip| zip.rsplit_once('/').map(|(base, _)| format!("{base}/SHA256SUMS"))));
             assert!(serde_json::to_value(&st).unwrap().get("checksums_url").is_none(), "the status API keeps its shape");
             let err = mgr.install_selected(&client, st, false).await.unwrap_err();
             assert!(err.contains(refusal), "{err}");
