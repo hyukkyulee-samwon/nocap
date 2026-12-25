@@ -40,6 +40,7 @@ fn is_korean_lang(lang: &str) -> bool {
     normalized == "ko" || normalized.starts_with("ko-") || normalized.starts_with("ko_")
 }
 
+#[optimize(size)]
 pub fn builtin_templates() -> Vec<BotTemplate> {
     vec![
         BotTemplate {
@@ -136,6 +137,7 @@ Inspect the workspace against the following watch checklist (customize as needed
 }
 
 #[allow(dead_code)]
+#[optimize(size)]
 pub fn find_template(id: &str) -> Option<BotTemplate> {
     let needle = id.trim();
     if needle.is_empty() {
@@ -145,6 +147,7 @@ pub fn find_template(id: &str) -> Option<BotTemplate> {
 }
 
 #[allow(dead_code)]
+#[optimize(size)]
 pub fn instantiate_template(
     template_id: &str,
     cwd: String,

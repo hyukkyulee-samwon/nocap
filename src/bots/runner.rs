@@ -103,9 +103,9 @@ pub struct RunExecution {
 /// native subscription login is used cleanly unless explicitly overridden elsewhere.
 pub fn scrubbed_env_vars(provider: ProviderKind) -> &'static [&'static str] {
     match provider {
-        ProviderKind::Codex => &CODEX_SCRUB_ENV,
-        ProviderKind::Claude => &CLAUDE_SCRUB_ENV,
-        ProviderKind::Antigravity => &AGY_SCRUB_ENV,
+        ProviderKind::Codex => CODEX_SCRUB_ENV,
+        ProviderKind::Claude => CLAUDE_SCRUB_ENV,
+        ProviderKind::Antigravity => AGY_SCRUB_ENV,
     }
 }
 
@@ -966,6 +966,8 @@ impl OutputBudget {
         }
     }
 
+    #[inline]
+    #[optimize(speed)]
     fn claim(&self, wanted: usize) -> usize {
         let mut current = self.remaining.load(Ordering::Acquire);
         loop {
@@ -999,6 +1001,7 @@ impl OutputBudget {
     }
 }
 
+#[optimize(speed)]
 async fn read_bounded_stream<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: Arc<OutputBudget>,
@@ -1331,7 +1334,15 @@ const MAX_GITFILE_BYTES: usize = 4096;
 pub(crate) enum VerifiedWorktreeState {
     Verified(PathBuf),
     Missing,
+    GitUnavailable,
     TamperedAndPurged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitfileStructureCheck {
+    Verified,
+    GitUnavailable,
+    Tampered,
 }
 
 fn read_gitfile_exact(wt_root: &Path) -> Option<Vec<u8>> {
@@ -1372,23 +1383,23 @@ fn resolve_nocap_worktree_entry(wt_path: &Path) -> Option<(PathBuf, PathBuf, Str
     Some((entry, base_repo, slug))
 }
 
-fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> bool {
+fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> GitfileStructureCheck {
     let Some(raw_target) = gitfile_str
         .strip_prefix("gitdir: ")
         .map(|s| s.trim_end_matches(['\n', '\r']))
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
     else {
-        return false;
+        return GitfileStructureCheck::Tampered;
     };
     let Ok(canon_wt) = wt_root.canonicalize() else {
-        return false;
+        return GitfileStructureCheck::Tampered;
     };
     let Ok(resolved_gitdir) = canon_wt.join(raw_target).canonicalize() else {
-        return false;
+        return GitfileStructureCheck::Tampered;
     };
     // A legitimate linked worktree gitdir lives in `<common_dir>/worktrees/<slug>` OUTSIDE `wt_root`.
     if resolved_gitdir.starts_with(&canon_wt) {
-        return false;
+        return GitfileStructureCheck::Tampered;
     }
     if resolved_gitdir
         .parent()
@@ -1396,31 +1407,31 @@ fn verify_gitfile_target_structure(wt_root: &Path, gitfile_str: &str) -> bool {
         .and_then(|n| n.to_str())
         != Some("worktrees")
     {
-        return false;
+        return GitfileStructureCheck::Tampered;
     }
     if let Some((entry, base_repo, slug)) = resolve_nocap_worktree_entry(&canon_wt) {
         if entry != canon_wt || resolved_gitdir.file_name().and_then(|n| n.to_str()) != Some(slug.as_str()) {
-            return false;
+            return GitfileStructureCheck::Tampered;
         }
         let Some(wt_common_dir) = resolved_gitdir
             .parent()
             .and_then(|p| p.parent())
             .and_then(|p| p.canonicalize().ok())
         else {
-            return false;
+            return GitfileStructureCheck::Tampered;
         };
         // Query `--git-common-dir` exclusively in the trusted `base_repo` (NEVER in `wt_root`).
         let Some(base_common_raw) = run_git_sync(&base_repo, &["rev-parse", "--git-common-dir"]) else {
-            return false;
+            return GitfileStructureCheck::GitUnavailable;
         };
         let Ok(base_common_dir) = base_repo.join(base_common_raw.trim()).canonicalize() else {
-            return false;
+            return GitfileStructureCheck::Tampered;
         };
         if wt_common_dir != base_common_dir {
-            return false;
+            return GitfileStructureCheck::Tampered;
         }
     }
-    true
+    GitfileStructureCheck::Verified
 }
 
 /// Captures the exact `.git` gitfile bytes immediately after worktree creation (before untrusted CLI launch).
@@ -1431,7 +1442,8 @@ pub(crate) fn capture_worktree_gitfile(wt_root: &Path) -> Option<String> {
     }
     let bytes = read_gitfile_exact(&entry)?;
     let text = String::from_utf8(bytes).ok()?;
-    verify_gitfile_target_structure(&entry, &text).then_some(text)
+    (verify_gitfile_target_structure(&entry, &text) == GitfileStructureCheck::Verified)
+        .then_some(text)
 }
 
 /// Deletes a tampered worktree strictly inside `<base_repo>/.nocap-worktrees/<slug>` via
@@ -1491,11 +1503,14 @@ pub(crate) fn verify_or_purge_worktree(
         let _ = purge_tampered_nocap_worktree(wt_path);
         return VerifiedWorktreeState::TamperedAndPurged;
     };
-    if !verify_gitfile_target_structure(&canon_wt, gitfile_str) {
-        let _ = purge_tampered_nocap_worktree(wt_path);
-        return VerifiedWorktreeState::TamperedAndPurged;
+    match verify_gitfile_target_structure(&canon_wt, gitfile_str) {
+        GitfileStructureCheck::Verified => VerifiedWorktreeState::Verified(canon_wt),
+        GitfileStructureCheck::GitUnavailable => VerifiedWorktreeState::GitUnavailable,
+        GitfileStructureCheck::Tampered => {
+            let _ = purge_tampered_nocap_worktree(wt_path);
+            VerifiedWorktreeState::TamperedAndPurged
+        }
     }
-    VerifiedWorktreeState::Verified(canon_wt)
 }
 
 /// Removes a bot worktree (and its `nocap/<slug>` branch via `-D`) only after verifying `.git` bytes;
@@ -1506,6 +1521,9 @@ pub(crate) fn remove_verified_worktree_force(
 ) -> Result<(), String> {
     match verify_or_purge_worktree(Path::new(wt_path), expected_gitfile) {
         VerifiedWorktreeState::Missing => Err("worktree_not_found".to_owned()),
+        VerifiedWorktreeState::GitUnavailable => {
+            Err("worktree_git_unavailable: failed to query base repository git common dir".to_owned())
+        }
         VerifiedWorktreeState::TamperedAndPurged => Ok(()),
         VerifiedWorktreeState::Verified(_) => remove_worktree_force(wt_path),
     }
@@ -1513,6 +1531,7 @@ pub(crate) fn remove_verified_worktree_force(
 
 /// Verifies `<wt_path>/.git` exact bytes and auto-stages & commits non-sensitive dirty edits
 /// so 1-click `merge_worktree` succeeds cleanly on uncommitted `WorktreeWrite` runs.
+#[optimize(size)]
 pub(crate) fn stage_and_commit_verified_worktree_for_merge(
     wt_path: &Path,
     expected_gitfile: Option<&str>,
@@ -1520,6 +1539,12 @@ pub(crate) fn stage_and_commit_verified_worktree_for_merge(
 ) -> Result<(), String> {
     let canon_wt = match verify_or_purge_worktree(wt_path, expected_gitfile) {
         VerifiedWorktreeState::Missing => return Err("worktree_not_found".to_owned()),
+        VerifiedWorktreeState::GitUnavailable => {
+            return Err(
+                "worktree_git_unavailable: failed to query base repository git common dir"
+                    .to_owned(),
+            );
+        }
         VerifiedWorktreeState::TamperedAndPurged => {
             return Err(
                 "tampered_worktree_gitfile: worktree .git metadata was modified and quarantined"
@@ -1625,6 +1650,7 @@ pub(crate) fn inspect_worktree_changes_verified(
     inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_sync)
 }
 
+#[optimize(size)]
 fn inspect_worktree_changes_with<F>(
     wt_root: &Path,
     base_head: &str,
@@ -1636,16 +1662,18 @@ where
 {
     // Worktree `.git` must remain an unmodified regular gitfile pointing at `<common_dir>/worktrees/<slug>`;
     // refuse to execute host `git` inside `wt_root` on any mismatch or tampered `.git` metadata.
-    let VerifiedWorktreeState::Verified(verified_wt) =
-        verify_or_purge_worktree(wt_root, expected_gitfile)
-    else {
-        return WorktreeChanges {
-            ahead_commits: 0,
-            dirty_files: 1,
-            diff_text: "[worktree .git metadata modified; diff preview omitted for safety]"
-                .to_owned(),
-            tampered: true,
-        };
+    let verified_wt = match verify_or_purge_worktree(wt_root, expected_gitfile) {
+        VerifiedWorktreeState::Verified(p) => p,
+        VerifiedWorktreeState::GitUnavailable => return WorktreeChanges::inspection_failed(),
+        VerifiedWorktreeState::Missing | VerifiedWorktreeState::TamperedAndPurged => {
+            return WorktreeChanges {
+                ahead_commits: 0,
+                dirty_files: 1,
+                diff_text: "[worktree .git metadata modified; diff preview omitted for safety]"
+                    .to_owned(),
+                tampered: true,
+            };
+        }
     };
 
     let Some(status_out) = run_git(
@@ -1964,12 +1992,14 @@ mod tests {
     }
 
     fn make_req(provider: ProviderKind, cwd: String, prompt: &str) -> RunRequest {
-        let mut bot = BotSpec::default();
-        bot.id = "bot-test".to_owned();
-        bot.name = "Test Bot".to_owned();
-        bot.cwd = cwd;
-        bot.prompt = prompt.to_owned();
-        bot.permission_mode = BotPermissionMode::ReadOnly;
+        let bot = BotSpec {
+            id: "bot-test".to_owned(),
+            name: "Test Bot".to_owned(),
+            cwd,
+            prompt: prompt.to_owned(),
+            permission_mode: BotPermissionMode::ReadOnly,
+            ..BotSpec::default()
+        };
         RunRequest {
             bot,
             run_id: format!("run-{}", Uuid::new_v4()),

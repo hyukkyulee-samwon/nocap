@@ -168,6 +168,7 @@ fn token_looks_like_path_or_secret_file(token: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+#[optimize(speed)]
 fn scrub_quoted_paths(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.char_indices().peekable();
@@ -210,6 +211,7 @@ fn scrub_quoted_paths(input: &str) -> String {
 
 /// Redacts secrets via `crate::vault::redact_secrets_in_text`, scrubs raw filesystem paths and
 /// sensitive file names, strips control characters, and bounds message length.
+#[optimize(speed)]
 pub fn sanitize_error_message(raw: &str, fallback: &str) -> String {
     let (secret_redacted, _) = crate::vault::redact_secrets_in_text(raw);
     let quote_scrubbed = scrub_quoted_paths(&secret_redacted);
@@ -224,7 +226,7 @@ pub fn sanitize_error_message(raw: &str, fallback: &str) -> String {
         }
     }
     let joined = parts.join(" ");
-    let cleaned: String = joined.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = joined.into_chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return fallback.to_owned();
@@ -324,6 +326,7 @@ fn map_json_rejection(rej: &JsonRejection) -> (StatusCode, ApiErrorBody) {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
     match res {
         Ok(Json(val)) => Ok(val),
@@ -334,6 +337,7 @@ fn extract_json<T>(res: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn extract_query<T>(res: Result<Query<T>, QueryRejection>) -> Result<T, Response> {
     match res {
         Ok(Query(val)) => Ok(val),
@@ -924,5 +928,14 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_error_message_strips_control_chars_via_into_chars() {
+        let (_, body) = map_bot_error(&BotError::Validation(
+            "bad\x07schedule\x1b[31m\nnext\tline".to_owned(),
+        ));
+        assert_eq!(body.error, "badschedule[31m next line");
+        assert!(!body.error.chars().any(char::is_control));
     }
 }

@@ -44,6 +44,7 @@ pub struct GateContext<'a> {
 }
 
 /// Pure, deterministic quota admission check for scheduled and on-demand bot runs.
+#[optimize(speed)]
 pub fn evaluate_gate(bot: &BotSpec, ctx: &GateContext<'_>) -> GateDecision {
     let safety_margin_pct = sanitize_pct(bot.gate.safety_margin_pct, 10.0);
     let min_surplus_pct = sanitize_pct(bot.gate.min_surplus_pct, 15.0);
@@ -364,7 +365,7 @@ fn earliest_expiring_banked_within(
     if within_hours == 0 {
         return None;
     }
-    let deadline = now + Duration::hours(i64::from(within_hours));
+    let deadline = now.checked_add_signed(Duration::hours(i64::from(within_hours)))?;
     active_banked_resets(acc, now)
         .filter_map(|(_, exp)| exp.filter(|&e| e > now && e <= deadline))
         .min()
@@ -414,6 +415,7 @@ fn has_matching_idle_5h_window(
     true
 }
 
+#[optimize(speed)]
 fn evaluate_candidate(
     acc: &AccountRecord,
     bot: &BotSpec,
@@ -441,7 +443,7 @@ fn evaluate_candidate(
         .map(|synced| (ctx.now - synced).num_seconds());
     let future_skewed = raw_age_secs.is_some_and(|age| age < -MAX_FUTURE_SYNC_SKEW_SECS);
     let quota_age_secs = raw_age_secs.map(|age| {
-        if age < 0 && age >= -MAX_FUTURE_SYNC_SKEW_SECS {
+        if (-MAX_FUTURE_SYNC_SKEW_SECS..0).contains(&age) {
             0
         } else {
             age

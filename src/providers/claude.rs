@@ -200,13 +200,16 @@ fn claude_app_profile_dir(data_dir: &Path, account: &AccountRecord) -> PathBuf {
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 fn claim_desktop_profile(profile_dir: &Path, account: &AccountRecord) -> Result<(), String> {
-    fs::File::open(profile_dir).map_err(|e| e.to_string())?.try_lock().map_err(|e| format!("Claude 프로필 잠금 실패: {e}"))?;
+    let lock_file = fs::File::open(profile_dir).map_err(|e| e.to_string())?;
+    lock_file.try_lock().map_err(|e| format!("Claude 프로필 잠금 실패: {e}"))?;
     let (marker, key) = (profile_dir.join(".nocap-owner"), desktop_profile_key(account));
-    match read_optional_file(&marker)?.as_deref() {
+    let res = match read_optional_file(&marker)?.as_deref() {
         Some(owner) if owner != key.as_bytes() => Err("다른 Claude 계정이 사용하는 프로필입니다".into()),
         Some(_) => Ok(()),
         None => atomic_write_private(&marker, key.as_bytes()).map_err(|e| format!("Claude 프로필 소유자 저장 실패: {e}")),
-    }
+    };
+    drop(lock_file);
+    res
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -312,6 +315,7 @@ impl ClaudeProcesses {
 static DESKTOP_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 pub async fn launch_isolated_desktop_app(account: &AccountRecord) -> Result<(PathBuf, bool, bool), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let lock = DESKTOP_LAUNCH.lock().await;
@@ -395,6 +399,7 @@ async fn wait_for_claude_pid(profile: Option<&Path>) -> Result<Option<u32>, Stri
 }
 
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 pub(crate) async fn open_claude_profile_window(profile: Option<&Path>, deep_url: Option<&str>) -> Result<ClaudeWindowOpenResult, String> {
     use tokio::time::sleep;
     let lock = DESKTOP_LAUNCH.lock().await;
@@ -651,7 +656,7 @@ async fn fetch_profile_for_account_with_ttl(client: &Client, account: &AccountRe
 
 fn infer_claude_subscription_and_tier(plan: Option<&str>, profile: Option<&Value>) -> (Option<String>, Option<String>) {
     let plan = plan.unwrap_or_default().trim().to_ascii_lowercase();
-    let sub = str_at(profile, "/organization/organization_type").map(|s| s.strip_prefix("claude_").unwrap_or(s))
+    let sub = str_at(profile, "/organization/organization_type").map(|s| s.trim_prefix("claude_"))
         .or_else(|| plan.split_whitespace().next().map(|w| if w == "ultra" { "max" } else { w }));
     let tier = str_at(profile, "/organization/rate_limit_tier").or_else(|| match sub? {
         "max" if plan == "ultra" || plan.split_whitespace().any(|w| w == "20x") => Some("default_claude_max_20x"),
@@ -866,7 +871,7 @@ pub async fn activate_local_account_with_previous(
 
 pub fn format_claude_plan(sub_type: Option<&str>, tier: Option<&str>) -> Option<String> {
     let raw = nonempty(sub_type)?;
-    let mut plan: String = raw.strip_prefix("claude_").unwrap_or(raw).split(['_', ' ']).filter(|w| !w.is_empty())
+    let mut plan: String = raw.trim_prefix("claude_").split(['_', ' ']).filter(|w| !w.is_empty())
         .map(|w| { let mut c = w.chars(); c.next().map_or_else(String::new, |f| f.to_uppercase().to_string() + &c.as_str().to_lowercase()) })
         .collect::<Vec<_>>().join(" ");
     if let Some(m) = tier.and_then(|t| t.split('_').find(|p| p.strip_suffix('x').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())))) {
@@ -1020,6 +1025,7 @@ async fn retry_mirror<F: Future<Output = Result<(), String>>>(op: impl Fn() -> F
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mirror_refreshed_tokens_to_local_locked<R: Future<Output = Result<KeychainItem, String>>, W: Future<Output = Result<(), String>>>(
     home: &Path, account: &AccountRecord, expected_config: &ActiveLocalIdentity, active: &ActiveLocalIdentity,
     snap: &MirrorSnapshot, resp: &RefreshResp, read_kc: &impl Fn() -> R, write: &impl Fn(KeychainWrite) -> W,
@@ -1063,7 +1069,7 @@ fn anthropic_req(client: &Client, method: reqwest::Method, url: &str, token: &st
     client.request(method, url).bearer_auth(token).header("Accept", "application/json").header("anthropic-beta", "oauth-2025-04-20").header("User-Agent", CLAUDE_USER_AGENT)
 }
 async fn refresh_and_track_429(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
-    refresh_oauth_token_with_local_sync(client, account).await.map_err(|e| { if e.contains("429") { record_429(&account.id, None, Utc::now()); } e })
+    refresh_oauth_token_with_local_sync(client, account).await.inspect_err(|e| { if e.contains("429") { record_429(&account.id, None, Utc::now()); } })
 }
 
 pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<bool, String> {
@@ -1261,6 +1267,7 @@ fn billing_statements(text: &str) -> impl Iterator<Item = &str> {
         .filter(|s| !s.is_empty())
 }
 
+#[optimize(speed)]
 fn dom_billing(text: &str, today: NaiveDate) -> Option<ClaudeWebBillingMatch> {
     let (mut stmts, mut cand) = (billing_statements(text).peekable(), None);
     while let Some(stmt) = stmts.next() {
@@ -1278,6 +1285,7 @@ fn dom_billing(text: &str, today: NaiveDate) -> Option<ClaudeWebBillingMatch> {
     Some(ClaudeWebBillingMatch { next_renewal_date: d.to_string(), renewal_day: d.day() as u8, auto_renew, plan_title: dom_plan_title(stmt).or_else(|| dom_plan_title(text)) })
 }
 
+#[optimize(size)]
 pub fn parse_claude_web_billing(
     expected_email: Option<&str>, expected_org_uuid: Option<&str>, detected_email: Option<&str>,
     detected_org_uuid: Option<&str>, subscription_json: Option<&Value>, body_text: Option<&str>,
@@ -1473,6 +1481,7 @@ fn parse_one_window(v: &Value, usage_key: &str, id: &str, label: &str, secs: u64
     })
 }
 
+#[optimize(speed)]
 fn parse_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     const FIVE_H: u64 = 5 * 3600;
     const SEVEN_D: u64 = 7 * 86400;
@@ -1498,6 +1507,7 @@ fn parse_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     Ok(windows)
 }
 
+#[optimize(speed)]
 fn parse_cedar_ember_resets(value: &Value) -> Vec<BankedResetCredit> {
     let now = Utc::now();
     let Some(grants) = value.pointer("/cedar_ember/grants").and_then(Value::as_array) else { return vec![] };

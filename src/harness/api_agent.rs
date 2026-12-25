@@ -1,8 +1,8 @@
 //! Local tools and conversation state. The host supplies only the provider transport.
 use super::*;
 use std::{
-    ffi::{CString, OsStr, c_char, c_int},
-    fmt::Write as _,
+    ffi::{CStr, CString, OsStr, c_char, c_int},
+    fmt::{self, Write as _},
     fs,
     io::{self, BufRead, Read, Write},
     os::unix::fs::MetadataExt,
@@ -224,6 +224,7 @@ fn user_message(provider: Provider, prompt: &str, attachments: &[Attachment]) ->
     Ok(if openai { json!({"role": "user", "content": parts}) } else { json!({"role": "user", "parts": parts}) })
 }
 
+#[optimize(size)]
 fn declarations(openai: bool) -> Vec<Value> {
     type Spec = (&'static str, &'static str, &'static [(&'static str, &'static str)], &'static [&'static str]);
     const SPECS: &[Spec] = &[
@@ -361,6 +362,7 @@ impl Turn {
         });
     }
 
+    #[optimize(speed)]
     async fn run(
         &self, history: &mut Vec<Value>, mut history_owner: Option<String>, stopped: &mut watch::Receiver<bool>,
     ) -> Result<()> {
@@ -705,7 +707,7 @@ mod anchored {
         pub const CREATE_EXCLUSIVE: i32 = 0o100 | 0o200;
     }
 
-    fn open_at(dir: &fs::File, name: &CString, flags: c_int) -> io::Result<fs::File> {
+    fn open_at(dir: &fs::File, name: &CStr, flags: c_int) -> io::Result<fs::File> {
         let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags | flags::SAFE_OPEN, 0o600 as c_int) };
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(unsafe { fs::File::from_raw_fd(fd) }) }
     }
@@ -772,6 +774,7 @@ fn number(args: &Value, name: &str, default: u64) -> Result<u64> {
     }
 }
 
+#[optimize(speed)]
 fn read_range(file: fs::File, start: u64, end: u64) -> Result<Value> {
     let mut reader = io::BufReader::new(file);
     for _ in 1..start { if reader.skip_until(b'\n').map_err(err)? == 0 { break; } }
@@ -797,6 +800,20 @@ fn read_range(file: fs::File, start: u64, end: u64) -> Result<Value> {
 }
 
 struct GlobPattern { has_slash: bool, patterns: [Option<CString>; 2] }
+impl fmt::Debug for GlobPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobPattern")
+            .field("has_slash", &self.has_slash)
+            .field_with("patterns", |f| {
+                let mut list = f.debug_list();
+                for pat in self.patterns.iter().flatten() {
+                    list.entry(&format_args!("{}", pat.as_c_str().display()));
+                }
+                list.finish()
+            })
+            .finish()
+    }
+}
 impl GlobPattern {
     fn new(pattern: &str) -> Self {
         Self {
@@ -804,6 +821,8 @@ impl GlobPattern {
             patterns: [CString::new(pattern).ok(), pattern.strip_prefix("**/").and_then(|p| CString::new(p).ok())],
         }
     }
+    #[inline]
+    #[optimize(speed)]
     fn matches(&self, rel: &Path) -> bool {
         unsafe extern "C" { fn fnmatch(pattern: *const c_char, string: *const c_char, flags: c_int) -> c_int; }
         let target = if self.has_slash { rel.as_os_str() } else { rel.file_name().unwrap_or_default() };
@@ -812,6 +831,7 @@ impl GlobPattern {
     }
 }
 
+#[optimize(speed)]
 fn search(root: &Path, path: PathBuf, query: &str, glob: Option<&str>, scope: &PrivateScope) -> Result<Value> {
     if query.is_empty() { return Err("query must not be empty".into()); }
     let skipped = |name: &OsStr| name == ".git" || name == "node_modules" || name == "target";
@@ -851,6 +871,7 @@ fn capped(text: &str, limit: usize) -> String {
     else { format!("{}{TRUNCATED}", &text[..text.floor_char_boundary(limit - TRUNCATED.len())]) }
 }
 
+#[optimize(speed)]
 fn unified(path: &str, old: &str, new: &str, exists: bool) -> String {
     let (before, after): (Vec<_>, Vec<_>) = (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
     let prefix = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
@@ -986,6 +1007,7 @@ impl Drop for CommandTemp {
 
 // Apply filesystem restrictions to every program started by the shell.
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 pub(crate) fn shell(root: &Path, temp: &Path) -> Result<Command> {
     const BASE: &str = r#"(version 1)
 (deny default)
@@ -1174,12 +1196,12 @@ pub(crate) mod linux_sandbox {
     }
 
     #[cfg(target_os = "linux")]
-    fn overlay_attr(path: &Path, name: &std::ffi::CStr) -> Result<bool> {
+    fn overlay_attr(path: &Path, name: &CStr) -> Result<bool> {
         unsafe extern "C" { fn lgetxattr(path: *const c_char, name: *const c_char, value: *mut std::ffi::c_void, size: usize) -> isize; }
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid path")?;
         if unsafe { lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) } >= 0 { return Ok(true); }
         let error = io::Error::last_os_error();
-        match error.raw_os_error() { Some(61 | 95) => Ok(false), _ => Err(err(error)) }
+        match error.raw_os_error() { Some(61 | 95) => Ok(false), _ => Err(format!("xattr {}: {error}", name.display())) }
     }
 
     pub(crate) enum Mask { EmptyDir, EmptyFile, ReadOnly }
@@ -1267,6 +1289,7 @@ pub(crate) mod linux_sandbox {
         Ok(masks)
     }
 
+    #[optimize(size)]
     pub(crate) fn command(root: &Path, temp: &Path, publishing: bool) -> Result<Command> {
         if workspace(root.to_str())? != root { return Err("workspace_required".into()); }
         if temp.starts_with(root) { return Err("workspace shell unavailable: overlay storage must be outside the workspace".into()); }
@@ -1439,6 +1462,7 @@ impl Drop for ProcessGroup {
 #[derive(Default)]
 pub(crate) struct Utf8Stream(Vec<u8>);
 impl Utf8Stream {
+    #[optimize(speed)]
     pub(crate) fn decode(&mut self, bytes: &[u8]) -> String {
         if self.0.is_empty() {
             if bytes.is_empty() { return String::new(); }
@@ -1559,5 +1583,23 @@ impl Turn {
             Ok(s) => json!({"exit_code": s.code(), "output": i.text}),
             Err(e) => json!({"error": e, "output": i.text}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_pattern_debug_uses_field_with_and_cstr_display() {
+        let pat = GlobPattern::new("**/*.rs");
+        let dbg = format!("{pat:?}");
+        assert!(dbg.contains("GlobPattern"));
+        assert!(dbg.contains("has_slash: true"));
+        assert!(dbg.contains("**/*.rs"));
+        assert!(dbg.contains("*.rs"));
+        assert!(pat.matches(Path::new("src/remote/auth.rs")));
+        assert!(pat.matches(Path::new("main.rs")));
+        assert!(!pat.matches(Path::new("Cargo.toml")));
     }
 }

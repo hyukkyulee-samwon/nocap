@@ -456,7 +456,7 @@ fn pinned_edge_client(host: &str, addr: SocketAddr) -> Option<reqwest::Client> {
         .resolve(host, addr)
         .build()
         .ok()?;
-    if clients.len() >= MAX_CLIENTS { clients.remove(0); }
+    if clients.len() >= MAX_CLIENTS { drop(clients.try_remove(0)); }
     clients.push((host.to_owned(), addr, client.clone()));
     Some(client)
 }
@@ -766,7 +766,7 @@ async fn probe_local_quicktunnel_metrics(metrics_addr: &str, expected_url: &str)
     let Ok(resp) = probe_http().get(format!("http://{metrics_addr}/quicktunnel")).timeout(Duration::from_millis(800)).send().await else { return false };
     let Ok(resp) = resp.error_for_status() else { return false };
     let Ok(info) = resp.json::<Info>().await else { return false };
-    let host = info.hostname.trim_start_matches("https://").trim_end_matches('/');
+    let host = info.hostname.trim_prefix("https://").trim_end_matches('/');
     !host.is_empty() && format!("https://{host}") == expected_url
 }
 
@@ -823,6 +823,7 @@ async fn kill_persisted_cloudflare(sidecar_path: Option<&Path>) {
     }
 }
 
+#[optimize(speed)]
 fn is_http_101_upgrade(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"HTTP/1.1 101 ") { return false; }
     let head_len = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(bytes.len().min(2048));
@@ -830,6 +831,7 @@ fn is_http_101_upgrade(bytes: &[u8]) -> bool {
         .is_ok_and(|h| h.to_ascii_lowercase().contains("upgrade:"))
 }
 
+#[optimize(speed)]
 fn detect_101_upgrade(head: &mut Vec<u8>, chunk: &[u8]) -> bool {
     if is_http_101_upgrade(chunk) { return true; }
     const MAX_HEAD: usize = 512;
