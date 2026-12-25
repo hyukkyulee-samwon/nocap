@@ -413,6 +413,7 @@ internal object TurnChangedFilesRules {
         var sent: ChatItem? = null
         rows.forEachIndexed { index, row ->
             val first = row.firstOrNull() ?: return@forEachIndexed
+            if (first.isCliSwitch) return@forEachIndexed
             if (first.isFromUser) {
                 sent = first
                 return@forEachIndexed
@@ -674,6 +675,10 @@ private fun ChatItemBody(
     streamingReply: StreamingReply,
     loadAttachment: AttachmentLoader,
 ) {
+    if (item.isCliSwitch) {
+        Text(item.text, color = skin.inkMuted, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+        return
+    }
     when (item.kind) {
         "message" -> {
             if (item.role != "assistant") Text(SettingsRules.prettify(item.role), color = skin.inkMuted,
@@ -707,6 +712,9 @@ private fun ChatItemBody(
         }
     }
 }
+
+/** Marks where another CLI took the chat over. It belongs to no turn. */
+private val ChatItem.isCliSwitch: Boolean get() = kind == "artifact" && title == "cli_switch"
 
 /** What the user typed, shown verbatim: a glob or a snake_case name is not emphasis. */
 @Composable
