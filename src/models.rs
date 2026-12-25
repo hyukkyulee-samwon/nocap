@@ -27,11 +27,31 @@ impl ProviderKind {
 #[serde(rename_all = "snake_case")]
 pub enum AccountSource { LocalAuto, OAuth, Manual }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+fn fmt_redacted_opt(opt: &Option<String>, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match opt {
+        Some(_) => f.write_str("Some(<redacted>)"),
+        None => f.write_str("None"),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountCredentials {
     pub access_token: Option<String>, pub refresh_token: Option<String>, pub id_token: Option<String>,
     pub external_account_id: Option<String>, pub expires_at: Option<i64>, pub project_id: Option<String>,
+}
+
+impl std::fmt::Debug for AccountCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountCredentials")
+            .field_with("access_token", |f| fmt_redacted_opt(&self.access_token, f))
+            .field_with("refresh_token", |f| fmt_redacted_opt(&self.refresh_token, f))
+            .field_with("id_token", |f| fmt_redacted_opt(&self.id_token, f))
+            .field("external_account_id", &self.external_account_id)
+            .field("expires_at", &self.expires_at)
+            .field("project_id", &self.project_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +86,8 @@ pub(crate) fn is_auth_error(error: &str) -> bool {
         && ["401", "403", "토큰", "refresh", "unauthorized"].iter().any(|s| lower.contains(s))
 }
 
+#[inline]
+#[optimize(speed)]
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
@@ -255,12 +277,27 @@ impl AutoFailoverSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelegramSettings {
     pub enabled: bool, pub bot_token: Option<String>, pub bot_username: Option<String>,
     pub chat_id: Option<i64>, pub chat_label: Option<String>,
     pub notify_alerts: bool, pub notify_sessions: bool, pub allow_remote_commands: bool,
+}
+
+impl std::fmt::Debug for TelegramSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramSettings")
+            .field("enabled", &self.enabled)
+            .field_with("bot_token", |f| fmt_redacted_opt(&self.bot_token, f))
+            .field("bot_username", &self.bot_username)
+            .field("chat_id", &self.chat_id)
+            .field("chat_label", &self.chat_label)
+            .field("notify_alerts", &self.notify_alerts)
+            .field("notify_sessions", &self.notify_sessions)
+            .field("allow_remote_commands", &self.allow_remote_commands)
+            .finish()
+    }
 }
 
 impl Default for TelegramSettings {
@@ -794,5 +831,32 @@ mod session_mode_tests {
         assert!(s.auto_failover_enabled(ProviderKind::Codex) && !s.auto_failover_enabled(ProviderKind::Claude));
         let roundtrip: PersistedStore = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(roundtrip.auto_failover, s.auto_failover);
+    }
+
+    #[test]
+    fn debug_redacts_account_credentials_and_telegram_bot_token() {
+        let creds = AccountCredentials {
+            access_token: Some("sk-secret-access-token".into()),
+            refresh_token: Some("rt-secret-refresh-token".into()),
+            id_token: None,
+            external_account_id: Some("acct_public_123".into()),
+            expires_at: Some(1_900_000_000),
+            project_id: None,
+        };
+        let dbg_creds = format!("{creds:?}");
+        assert!(!dbg_creds.contains("sk-secret") && !dbg_creds.contains("rt-secret"));
+        assert!(dbg_creds.contains("access_token: Some(<redacted>)"));
+        assert!(dbg_creds.contains("id_token: None"));
+        assert!(dbg_creds.contains("acct_public_123"));
+
+        let tg = TelegramSettings {
+            enabled: true,
+            bot_token: Some("123456789:AAH_super_secret_bot_token".into()),
+            bot_username: Some("nocap_bot".into()),
+            ..Default::default()
+        };
+        let dbg_tg = format!("{tg:?}");
+        assert!(!dbg_tg.contains("AAH_super_secret"));
+        assert!(dbg_tg.contains("bot_token: Some(<redacted>)") && dbg_tg.contains("nocap_bot"));
     }
 }

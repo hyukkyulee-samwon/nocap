@@ -109,6 +109,7 @@ fn claude_profile_dirs(support: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[optimize(size)]
 pub fn enforce_claude_local_only_lockdown_under(home: &Path, support: &Path) -> ClaudeLockdownOutcome {
     let mut out = ClaudeLockdownOutcome::default();
     match patch_json_object_if_needed(&home.join(".claude/settings.json"), true, false, |root| {
@@ -261,21 +262,29 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
         if cmd.contains("Claude.app/Contents/MacOS/Claude") && !tokens.clone().any(|t| t.starts_with("--type=") || t == "Helper") {
             parsed.claude_desktop_pids.push(pid);
         } else if exe.eq_ignore_ascii_case("claude") {
-            if tokens.any(|t| matches!(t, "remote-control" | "--remote-control") || t.starts_with("--remote-control=")) {
-                parsed.claude_remote.push(pid);
+            let mut opts = tokens.take_while(|&t| t != "--");
+            if let Some(first_arg) = opts.next() {
+                let is_rc = matches!(first_arg, "remote-control" | "--remote-control")
+                    || first_arg.starts_with("--remote-control=")
+                    || (!matches!(first_arg, "-p" | "--print")
+                        && opts.take_while(|&t| !matches!(t, "-p" | "--print")).any(|t| t == "--remote-control" || t.starts_with("--remote-control=")));
+                if is_rc {
+                    parsed.claude_remote.push(pid);
+                }
             }
         } else if exe.eq_ignore_ascii_case("codex") {
             let (mut rc, mut exec_srv, mut rem) = (false, false, false);
-            for t in tokens { rc |= t == "remote-control"; exec_srv |= t == "exec-server"; rem |= t == "--remote" || t.starts_with("--remote="); }
+            for t in tokens.take_while(|&t| t != "--") { rc |= t == "remote-control"; exec_srv |= t == "exec-server"; rem |= t == "--remote" || t.starts_with("--remote="); }
             if rc { parsed.codex_remote.push(pid); }
             else if exec_srv && rem {
                 if first.contains("ChatGPT.app/") { parsed.codex_app_local_executor.push(pid); }
                 else { parsed.codex_remote.push(pid); }
             }
-        } else if exe.eq_ignore_ascii_case("agy")
-            && tokens.any(|t| matches!(t, "remote-control" | "--remote-control" | "--remote-agent") || t.starts_with("--remote-control="))
-        {
-            parsed.antigravity_remote.push(pid);
+        } else if exe.eq_ignore_ascii_case("agy") {
+            let mut opts = tokens.take_while(|&t| t != "--");
+            if opts.any(|t| matches!(t, "remote-control" | "--remote-control" | "--remote-agent") || t.starts_with("--remote-control=")) {
+                parsed.antigravity_remote.push(pid);
+            }
         }
     }
     parsed
@@ -328,6 +337,7 @@ async fn terminate_pids(pids: &[u32], wait_ms: u64) {
     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
 }
 
+#[optimize(size)]
 pub async fn stop_provider_remote(provider: &str) -> Result<LocalIsolationReport, String> {
     invalidate_report_cache();
     providers::invalidate_ps_cache();
@@ -415,6 +425,7 @@ mod tests {
   79895 /Applications/Claude.app/Contents/MacOS/Claude\n\
   79941 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper --type=renderer\n\
   94140 /Users/lee/.local/bin/claude -p --verbose --input-format stream-json --output-format stream-json --settings={\"disableRemoteControl\":true}\n\
+  94141 /Users/lee/.local/bin/claude -p -- \"audit remote-control lockdown\"\n\
   95001 /Users/lee/.local/bin/claude remote-control --name work\n\
   95002 /Users/lee/.local/bin/claude --remote-control\n\
   94084 /Users/lee/.bun/bin/codex app-server --listen stdio://\n\

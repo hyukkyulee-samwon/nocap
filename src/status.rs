@@ -56,12 +56,12 @@ async fn fetch_google_gemini_status(client: &Client) -> ServiceStatusItem {
     let Ok(r) = req.send().await else {
         return item(ProviderKind::Antigravity, "Google / Gemini", "unknown", "Unable to reach Google Cloud status", GCP_PAGE);
     };
-    if r.status() == reqwest::StatusCode::NOT_MODIFIED {
-        if let Some((_, cached)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let mut out = cached.clone();
-            out.updated_at = Utc::now();
-            return out;
-        }
+    if r.status() == reqwest::StatusCode::NOT_MODIFIED
+        && let Some((_, cached)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        let mut out = cached.clone();
+        out.updated_at = Utc::now();
+        return out;
     }
     let new_etag = r.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let Ok(arr) = r.json::<Vec<GcpIncident>>().await else {

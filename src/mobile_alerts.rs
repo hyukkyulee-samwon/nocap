@@ -16,6 +16,7 @@ const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 pub const HISTORY_LIMIT: usize = 512;
 
 /// Mask email addresses in labels/bodies while preserving surrounding text.
+#[optimize(speed)]
 pub fn public_text(input: &str) -> String {
     if !input.contains('@') {
         return input.to_owned();

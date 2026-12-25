@@ -202,10 +202,11 @@ fn merge_daily_scan_into_history(
 // Pricing, multipliers, and fast date/string helpers
 
 pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f64, f64, f64) {
+    type PricingRow = (&'static [&'static str], (f64, f64, f64, f64));
     let m = model.to_ascii_lowercase();
     // (input, output, cache read, 5m cache write), first match wins. Claude, astra and sol checked 2026-12-25
     // against platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
-    const CLAUDE: &[(&[&str], (f64, f64, f64, f64))] = &[
+    const CLAUDE: &[PricingRow] = &[
         (&["fable-5-2"], (8.0, 40.0, 0.2, 10.0)),
         (&["fable-5-1"], (10.0, 50.0, 0.25, 12.5)),
         (&["fable-5"], (10.0, 50.0, 1.0, 12.5)),
@@ -218,14 +219,14 @@ pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f
         (&["haiku-5"], (0.1, 0.5, 0.01, 0.125)), // Prompts up to 100k tokens. Longer ones cost 5x.
         (&["haiku"], (1.0, 5.0, 0.1, 1.25)),
     ];
-    const CODEX: &[(&[&str], (f64, f64, f64, f64))] = &[
+    const CODEX: &[PricingRow] = &[
         (&["astra"], (8.0, 40.0, 0.40, 10.0)), (&["sol"], (2.0, 10.0, 0.10, 2.5)),
         (&["mini", "spark"], (0.4, 1.6, 0.08, 0.4)), (&["o3-pro", "gpt-5-pro"], (15.0, 60.0, 3.75, 15.0)),
     ];
-    const AG: &[(&[&str], (f64, f64, f64, f64))] = &[
+    const AG: &[PricingRow] = &[
         (&["neon"], (3.0, 15.0, 0.15, 3.0)), (&["hydrogen"], (1.5, 7.5, 0.075, 1.875)), (&["flash"], (0.15, 0.6, 0.04, 0.15)),
     ];
-    let pick = |tbl: &[(&[&str], (f64, f64, f64, f64))], def| tbl.iter().find(|(ks, _)| ks.iter().any(|k| m.contains(k))).map_or(def, |&(_, p)| p);
+    let pick = |tbl: &[PricingRow], def| tbl.iter().find(|(ks, _)| ks.iter().any(|k| m.contains(k))).map_or(def, |&(_, p)| p);
     match provider {
         ProviderKind::Claude => pick(CLAUDE, (3.0, 15.0, 0.3, 3.75)),
         ProviderKind::Codex => pick(CODEX, (2.0, 10.0, 0.25, 2.0)),
@@ -355,6 +356,7 @@ fn collect_jsonl_files(root: &Path, depth: usize, out: &mut Vec<(PathBuf, FileSt
 struct TranscriptLines<R> { reader: R, buf: String, bytes_read: u64, ended_with_nl: bool, failed: bool }
 impl<R: BufRead> TranscriptLines<R> {
     fn new(reader: R) -> Self { Self { reader, buf: String::new(), bytes_read: 0, ended_with_nl: true, failed: false } }
+    #[optimize(speed)]
     fn next(&mut self) -> Option<&str> {
         self.buf.clear();
         match self.reader.read_line(&mut self.buf) {
@@ -424,10 +426,10 @@ struct CachedFileRollup {
 }
 
 impl CachedFileRollup {
-    fn push(&mut self, provider: ProviderKind, key: Attribution, charge: Charge, mut new_ids: Option<&mut Vec<Arc<str>>>) {
+    fn push(&mut self, provider: ProviderKind, key: Attribution, charge: Charge, new_ids: Option<&mut Vec<Arc<str>>>) {
         if let Some(id) = &charge.message {
             if self.message_ids.insert(id.clone()) {
-                if let Some(out) = new_ids.as_deref_mut() { out.push(id.clone()); }
+                if let Some(out) = new_ids { out.push(id.clone()); }
             } else { self.internal_revisions = true; }
         }
         if self.runs.last().is_none_or(|r| r.key != key || r.charges[0].message.is_some() != charge.message.is_some()) {
@@ -474,6 +476,7 @@ impl ParserState {
         }
     }
 
+    #[optimize(speed)]
     fn feed<R: BufRead>(&mut self, lines: &mut TranscriptLines<R>, stamp: FileStamp, rollup: &mut CachedFileRollup, mut new_ids: Option<&mut Vec<Arc<str>>>) {
         match self {
             Self::Claude { cwd_seen, project, is_subagent } => {
@@ -889,7 +892,7 @@ impl ReportCache {
     }
     fn put(&mut self, key: ReportKey, report: UsageAnalytics) {
         if let Some((_, slot)) = self.0.iter_mut().find(|(k, _)| *k == key) { *slot = report; return; }
-        if self.0.len() >= 8 { self.0.remove(0); }
+        if self.0.len() >= 8 { let _ = self.0.try_remove(0); }
         self.0.push((key, report));
     }
 }
@@ -1205,7 +1208,7 @@ fn build_chart_buckets(range: AnalyticsRange, daily: &HashMap<&str, (u64, f64)>,
         }).collect(),
         AnalyticsRange::Days365 | AnalyticsRange::Days1095 | AnalyticsRange::All => {
             let mut monthly: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
-            for (&dk, &(t, u)) in daily { if dk.len() >= 7 { let e = monthly.entry(&dk[..7]).or_insert((0, 0.0)); e.0 = e.0.saturating_add(t); e.1 += u; } }
+            for (&dk, &(t, u)) in daily { if let Some(ym) = dk.get(..7) { let e = monthly.entry(ym).or_insert((0, 0.0)); e.0 = e.0.saturating_add(t); e.1 += u; } }
             let max_m = match range { AnalyticsRange::Days365 => 12, AnalyticsRange::Days1095 => 36, _ => usize::MAX };
             let mut cur = if range == AnalyticsRange::Days365 {
                 let (mut y, mut m) = (today.year(), today.month() as i32 - 11);
@@ -1227,6 +1230,7 @@ fn build_chart_buckets(range: AnalyticsRange, daily: &HashMap<&str, (u64, f64)>,
     }
 }
 
+#[optimize(size)]
 pub fn export_analytics_csv(a: &UsageAnalytics) -> String {
     const COLS: &[&str] = &[
         "section", "provider", "name", "speed_tier", "sessions", "tokens", "remote_tokens", "api_usd",
@@ -1251,7 +1255,7 @@ pub fn export_analytics_csv(a: &UsageAnalytics) -> String {
         "summary", "all", &format!("{} ({}d)", a.range, a.period_days), "", &a.total_sessions_30d.to_string(),
         &a.total_tokens_30d.to_string(), &a.remote_tokens_30d.to_string(), &format!("{:.2}", a.api_equivalent_usd_30d),
         &format!("{:.2}", a.period_subscription_usd),
-        &cost((a.total_sessions_30d > 0 && a.period_subscription_usd > 0.0).then(|| a.period_subscription_usd / a.total_sessions_30d as f64)),
+        &cost((a.total_sessions_30d > 0 && a.period_subscription_usd > 0.0).then_some(a.period_subscription_usd / a.total_sessions_30d as f64)),
         &pct(a.roi_multiplier), &pct(a.overall_utilization_pct), &format!("{:.1}", a.total_utilized_usd), &format!("{:.1}", a.total_idle_usd),
     ]);
     for p in &a.by_provider {

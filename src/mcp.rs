@@ -1034,6 +1034,7 @@ pub async fn run_cli_smart_run(task: Option<String>, dry_run: bool, prompt: Opti
     }
 }
 
+#[optimize(size)]
 fn mcp_tools() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS.get_or_init(|| {

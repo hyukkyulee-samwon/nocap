@@ -175,7 +175,7 @@ pub async fn serve_ws_with_shutdown(
     serve_ws_with_heartbeat(socket, manager, cook_order, device, watcher, shutdown, WsHeartbeat::direct(), None).await;
 }
 
-#[optimize(speed)]
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_ws_with_heartbeat(
     socket: WebSocket,
     manager: HarnessManager,

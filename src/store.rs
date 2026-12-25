@@ -62,13 +62,12 @@ impl Store {
     fn load_from_dir(dir: PathBuf, legacy: Option<PathBuf>) -> Self {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("store.json");
-        if !path.exists() {
-            if let Some(leg) = legacy.filter(|p| p.exists()) {
-                if std::fs::copy(&leg, &path).is_ok() {
-                    #[cfg(unix)]
-                    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
-                }
-            }
+        if !path.exists()
+            && let Some(leg) = legacy.filter(|p| p.exists())
+            && std::fs::copy(&leg, &path).is_ok()
+        {
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
         }
         let mut load_failed = false;
         let mut data = if path.exists() {
@@ -494,7 +493,8 @@ pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
     }
     if remove_indices.is_empty() { return false; }
     remove_indices.sort_unstable_by(|a, b| b.cmp(a));
-    for idx in remove_indices { store.accounts.remove(idx); }
+    remove_indices.dedup();
+    for idx in remove_indices { let _ = store.accounts.try_remove(idx); }
     true
 }
 
@@ -616,8 +616,10 @@ mod tests {
             acc.credentials = Some(AccountCredentials { external_account_id: Some("shared".into()), ..Default::default() });
             acc
         };
-        let mut data = PersistedStore::default();
-        data.accounts = vec![account("vault", AccountSource::LocalAuto), account("empty", AccountSource::LocalAuto)];
+        let mut data = PersistedStore {
+            accounts: vec![account("vault", AccountSource::LocalAuto), account("empty", AccountSource::LocalAuto)],
+            ..Default::default()
+        };
         data.api_credit_vaults.insert("vault".into(), keyed("vault"));
         data.active_api_accounts.insert(ProviderKind::Codex, "vault".into());
         assert!(dedup_codex_accounts(&mut data) && data.accounts.len() == 1 && data.accounts[0].id == "vault");
@@ -735,5 +737,32 @@ mod tests {
         assert_eq!(disk.accounts.len(), 16);
         assert!(!raw.contains(&b'\n'), "expected compact JSON on disk");
         std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn codex_dedup_merges_and_removes_multiple_duplicates_safely() {
+        let mk_codex = |id: &str, src: AccountSource, ext: &str, cost: Option<f64>| AccountRecord {
+            id: id.into(),
+            provider: ProviderKind::Codex,
+            source: src,
+            label: id.into(),
+            email: Some("Dev@Example.com".into()),
+            billing: BillingInfo { monthly_cost: cost, ..Default::default() },
+            credentials: Some(AccountCredentials { external_account_id: Some(ext.into()), ..Default::default() }),
+            ..make_acc(10.0, Utc::now())
+        };
+        let mut store = PersistedStore {
+            accounts: vec![
+                mk_codex("cdx-local", AccountSource::LocalAuto, "org-1", Some(200.0)),
+                mk_codex("cdx-oauth-1", AccountSource::OAuth, "org-1", None),
+                mk_codex("cdx-oauth-2", AccountSource::OAuth, "org-1", None),
+            ],
+            ..Default::default()
+        };
+        assert!(dedup_codex_accounts(&mut store));
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts[0].source, AccountSource::OAuth);
+        assert_eq!(store.accounts[0].billing.monthly_cost, Some(200.0));
+        assert!(!dedup_codex_accounts(&mut store));
     }
 }

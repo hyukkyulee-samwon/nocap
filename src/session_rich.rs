@@ -145,9 +145,10 @@ fn compact_params(obj: &Value, keys: &[&str]) -> Value {
     Value::Object(out)
 }
 
+#[optimize(speed)]
 fn append_hunk(out: &mut String, old: &str, new: &str) {
     fn body(s: &str) -> Option<&str> {
-        (!s.is_empty()).then(|| s.strip_suffix('\n').unwrap_or(s))
+        (!s.is_empty()).then(|| s.trim_suffix('\n'))
     }
     fn line_count(body: Option<&str>) -> usize {
         body.map_or(0, |b| b.bytes().filter(|&c| c == b'\n').count() + 1)
@@ -213,6 +214,7 @@ fn build_claude_structured_patch(result: &Value) -> Option<String> {
     (out.len() > header_len).then(|| clip_string(out, NATIVE_DIFF_MAX_CHARS))
 }
 
+#[optimize(speed)]
 fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
     let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut files = Vec::new();
@@ -286,11 +288,12 @@ fn value_to_output_text(val: &Value) -> Option<String> {
                 return None;
             }
             // Codex often wraps command output inside a JSON string like {"output": "...", "metadata": {"exit_code": 0}}
-            if t.starts_with('{') && let Ok(obj) = serde_json::from_str::<Value>(t) {
-                if let Some(inner) = obj.get("output").and_then(Value::as_str) {
-                    let inner_t = inner.trim();
-                    return (!inner_t.is_empty()).then(|| inner_t.to_owned());
-                }
+            if t.starts_with('{')
+                && let Ok(obj) = serde_json::from_str::<Value>(t)
+                && let Some(inner) = obj.get("output").and_then(Value::as_str)
+            {
+                let inner_t = inner.trim();
+                return (!inner_t.is_empty()).then(|| inner_t.to_owned());
             }
             Some(t.to_owned())
         }
@@ -354,6 +357,8 @@ fn codex_output_outcome(val: &Value) -> (bool, Option<String>) {
 
 /// Recognizes, from the canonical rollout prefix alone, rows that `observe_codex_line` never renders
 /// (token counts, exec events, compacted history, ...). Any other layout falls back to a full parse.
+#[inline]
+#[optimize(speed)]
 fn codex_line_is_unrendered(line: &str) -> bool {
     let Some((kind, rest)) = line
         .strip_prefix("{\"timestamp\":\"")
@@ -568,6 +573,7 @@ impl RichItemAcc {
         });
     }
 
+    #[optimize(speed)]
     pub(crate) fn observe_antigravity_line(&mut self, line: &str) {
         let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
@@ -866,6 +872,7 @@ impl RichItemAcc {
         }
     }
 
+    #[optimize(speed)]
     pub(crate) fn observe_claude_line(&mut self, line: &str) {
         let Ok(obj) = serde_json::from_str::<Value>(line) else { return };
         if obj.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -1125,6 +1132,7 @@ impl RichItemAcc {
         }
     }
 
+    #[optimize(speed)]
     pub(crate) fn observe_codex_line(&mut self, line: &str) {
         if codex_line_is_unrendered(line) {
             return;

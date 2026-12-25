@@ -40,6 +40,20 @@ struct PendingOAuth {
     state: String, verifier: String, label: Option<String>, status: OAuthStatus, in_flight: bool,
     account_id: Option<String>, error: Option<String>, created_at: chrono::DateTime<Utc>,
 }
+impl std::fmt::Debug for PendingOAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingOAuth")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("workflow", &self.workflow)
+            .field("status", &self.status)
+            .field("in_flight", &self.in_flight)
+            .field("account_id", &self.account_id)
+            .field_with("state", |f| f.write_str("<redacted>"))
+            .field_with("verifier", |f| f.write_str("<redacted>"))
+            .finish()
+    }
+}
 impl PendingOAuth {
     fn view(&self) -> OAuthSessionView {
         OAuthSessionView {
@@ -394,6 +408,7 @@ pub fn escape_html_strict(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
+#[optimize(size)]
 pub fn callback_html(ok: bool, msg: &str) -> String {
     let (pill, heading, hint, cls, icon) = if ok {
         ("연결 완료", "계정이 nocap에 연결되었습니다", "이 브라우저 탭은 닫고 nocap 앱으로 돌아가셔도 됩니다.", "ok",
@@ -434,5 +449,19 @@ mod tests {
             let (c, s) = parse_claude_manual_input(input).unwrap();
             assert_eq!((c.as_str(), s.as_deref()), (code, state));
         }
+    }
+
+    #[test]
+    fn pending_oauth_debug_redacts_pkce_verifier_and_state() {
+        let pending = PendingOAuth {
+            id: "sess-1".into(), provider: ProviderKind::Codex, workflow: "browser".into(),
+            auth_url: "https://auth.example.test".into(), redirect_uri: CODEX_REDIRECT.into(),
+            state: "secret-oauth-state-xyz".into(), verifier: "secret-pkce-verifier-abc".into(),
+            label: None, status: OAuthStatus::Waiting, in_flight: false,
+            account_id: None, error: None, created_at: Utc::now(),
+        };
+        let dbg = format!("{pending:?}");
+        assert!(dbg.contains("sess-1") && dbg.contains("state: <redacted>") && dbg.contains("verifier: <redacted>"));
+        assert!(!dbg.contains("secret-oauth-state") && !dbg.contains("secret-pkce-verifier"));
     }
 }
