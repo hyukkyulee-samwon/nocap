@@ -16,7 +16,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
@@ -29,8 +29,23 @@ const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(60);
 const STATUS_PARALLELISM: usize = 4;
 const SLUG_MAX: usize = 32;
 const SUFFIX_LEN: usize = 8;
+const STDERR_TAIL: usize = 8 * 1024;
+const STDERR_TICK: Duration = Duration::from_millis(10);
+const CONTENDED_RETRIES: usize = 7;
+const QUICK_FAILURE: Duration = Duration::from_secs(1);
+const QUICK_WAITS_MS: [u64; 4] = [10, 30, 90, 270];
+const RETRY_BUDGET: Duration = Duration::from_secs(3);
 
 type Result<T> = std::result::Result<T, String>;
+type GitResult<T> = std::result::Result<T, GitFail>;
+
+#[derive(Debug)]
+enum GitFail {
+    /// Another git process was in the way; the same command can succeed a moment later.
+    Contended,
+    Failed,
+}
+
 type StatSig = Option<(u64, u128)>;
 
 #[cfg(target_os = "macos")]
@@ -115,94 +130,168 @@ fn git_command() -> Command {
     .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH"] {
         cmd.env_remove(var);
     }
     cmd
 }
 
-fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
+fn git_try(dir: &Path, args: &[&str], limit: Duration) -> GitResult<String> {
     let mut cmd = git_command();
     cmd.arg("-C").arg(dir).args(args);
     run_git(cmd, limit)
 }
 
-/// `git worktree` commands read the metadata of every checkout and die on one that is just being added
-/// ("failed to read .git/worktrees/<name>/commondir"), so parallel bots can fail each other. A command
-/// that fails at once is tried again; one that took its time failed for another reason.
-fn retry_quick_failure<T>(mut run: impl FnMut() -> Option<T>) -> Option<T> {
-    for wait_ms in [10, 30, 90, 270] {
-        let started = Instant::now();
-        let done = run();
-        if done.is_some() || started.elapsed() > Duration::from_secs(1) {
-            return done;
-        }
-        thread::sleep(Duration::from_millis(wait_ms));
-    }
-    run()
+fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    git_try(dir, args, limit).ok()
 }
 
-fn run_git(mut cmd: Command, limit: Duration) -> Option<String> {
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let fd = stdout.as_raw_fd();
-    let deadline = Instant::now() + limit;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    let kill = |c: &mut std::process::Child| {
-        let _ = c.kill();
-        let _ = c.wait();
-    };
+/// `git`, tried again while another process holds a lock it needs.
+fn git_retry(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    retry_with(false, thread::sleep, || git_try(dir, args, limit)).ok()
+}
+
+/// For the `git worktree` commands: they read the metadata of every checkout and die on one that is just
+/// being added, so parallel bots can fail each other. `is_transient` knows the usual message, but nothing
+/// proves it knows every such race, so any other failure that comes at once is tried again as well.
+fn retry_quick_failure<T>(run: impl FnMut() -> GitResult<T>) -> GitResult<T> {
+    retry_with(true, thread::sleep, run)
+}
+
+/// Waits a held lock out with jittered backoff. Lock files themselves are never touched.
+fn retry_with<T>(quick: bool, mut sleep: impl FnMut(Duration), mut run: impl FnMut() -> GitResult<T>) -> GitResult<T> {
+    let started = Instant::now();
+    let mut retries = 0usize;
     loop {
+        let began = Instant::now();
+        let fail = match run() {
+            Ok(done) => return Ok(done),
+            Err(fail) => fail,
+        };
+        let wait = match fail {
+            GitFail::Contended => (retries < CONTENDED_RETRIES).then(|| {
+                let half = Duration::from_millis((10u64 << retries).min(400)) / 2;
+                half + half.mul_f64(rand::random::<f64>())
+            }),
+            GitFail::Failed if quick && began.elapsed() <= QUICK_FAILURE => {
+                QUICK_WAITS_MS.get(retries).copied().map(Duration::from_millis)
+            }
+            GitFail::Failed => None,
+        };
+        let Some(wait) = wait.filter(|w| started.elapsed() + *w <= RETRY_BUDGET) else { return Err(fail) };
+        sleep(wait);
+        retries += 1;
+    }
+}
+
+/// Whether a failed git only met another git process at work. "cannot lock ref" alone does not count:
+/// it also reports name conflicts and stale expected values, which no retry can fix.
+fn is_transient(stderr: &str) -> bool {
+    stderr.lines().any(|l| {
+        (l.contains("Unable to create '") && l.contains(".lock': File exists"))
+            || (l.contains("could not lock config file ") && l.ends_with(": File exists"))
+            // Not a lock: a checkout that is being added has no `commondir` for a moment.
+            || (l.contains("failed to read ") && l.contains("worktrees/") && l.contains("/commondir"))
+    })
+}
+
+fn run_git(mut cmd: Command, limit: Duration) -> GitResult<String> {
+    let deadline = Instant::now() + limit;
+    let mut child = cmd.spawn().map_err(|_| GitFail::Failed)?;
+    let Some((status, out, err)) = collect_output(&mut child, deadline) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(GitFail::Failed);
+    };
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']).to_owned())
+    } else if is_transient(&String::from_utf8_lossy(&err)) {
+        Err(GitFail::Contended)
+    } else {
+        Err(GitFail::Failed)
+    }
+}
+
+/// Exit status, stdout and the tail of stderr, or `None` past the deadline or on an I/O error.
+fn collect_output(child: &mut Child, deadline: Instant) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let (mut stdout, mut stderr) = (child.stdout.take()?, child.stderr.take()?);
+    let mut fds = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| PollFd { fd, events: POLLIN, revents: 0 });
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut buf = [0u8; 8192];
+    let mut status = None;
+    // More than a full pipe, so a helper that keeps writing cannot hold up a git that is done.
+    let mut reads_after_exit = 16u8;
+    while fds.iter().any(|p| p.fd >= 0) && reads_after_exit > 0 {
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            kill(&mut child);
-            return None;
-        }
-        let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
-        let ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let rc = unsafe { poll(&mut pfd, 1, ms) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
+        let mut wait = rem;
+        if fds[0].fd < 0 {
+            // A detached helper can keep stderr open for good, so its EOF is not worth waiting for.
+            if status.is_none() {
+                status = child.try_wait().ok()?;
             }
-            kill(&mut child);
+            wait = if status.is_some() { Duration::ZERO } else { rem.min(STDERR_TICK) };
+        }
+        if status.is_some() {
+            reads_after_exit -= 1;
+        } else if rem.is_zero() {
             return None;
         }
-        if rc == 0 {
-            kill(&mut child);
-            return None;
-        }
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
-                kill(&mut child);
-                return None;
+        if !wait_readable(&mut fds, wait)? {
+            if status.is_some() {
+                break;
             }
+            continue;
+        }
+        if fds[0].revents != 0 && !read_some(&mut stdout, &mut buf, &mut out)? {
+            fds[0].fd = -1;
+        }
+        if fds[1].revents != 0 {
+            if !read_some(&mut stderr, &mut buf, &mut err)? {
+                fds[1].fd = -1;
+            }
+            err.drain(..err.len().saturating_sub(STDERR_TAIL));
         }
     }
     let mut spins = 0u8;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                if spins < 4 {
-                    spins += 1;
-                    thread::yield_now();
-                } else {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-            _ => {
-                kill(&mut child);
+    loop {
+        if let Some(status) = status {
+            return Some((status, out, err));
+        }
+        status = child.try_wait().ok()?;
+        if status.is_none() {
+            if Instant::now() >= deadline {
                 return None;
             }
+            if spins < 4 {
+                spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
-    };
-    status.success().then(|| String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']).to_owned())
+    }
+}
+
+/// `Some(false)` when nothing became readable in time, `None` when polling failed.
+fn wait_readable(fds: &mut [PollFd; 2], wait: Duration) -> Option<bool> {
+    let ms = i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX);
+    match unsafe { poll(fds.as_mut_ptr(), 2, ms) } {
+        rc if rc >= 0 => Some(rc > 0),
+        _ => (io::Error::last_os_error().kind() == io::ErrorKind::Interrupted).then_some(false),
+    }
+}
+
+/// `Some(false)` at the end of the pipe, `None` when reading failed.
+fn read_some(pipe: &mut impl Read, buf: &mut [u8], into: &mut Vec<u8>) -> Option<bool> {
+    match pipe.read(buf) {
+        Ok(n) => {
+            into.extend_from_slice(&buf[..n]);
+            Some(n > 0)
+        }
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Some(true),
+        Err(_) => None,
+    }
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -416,7 +505,7 @@ fn repo(cwd: &Path) -> Option<Repo> {
         };
         (toplevel.clone(), vec![wt])
     } else {
-        let listing = retry_quick_failure(|| git(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_TIMEOUT))?;
+        let listing = retry_quick_failure(|| git_try(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_TIMEOUT)).ok()?;
         let mut entries = listing.split("\0\0").filter(|r| !r.is_empty());
         let main = entries.next()?;
         if main.split('\0').any(|f| f == "bare") {
@@ -620,7 +709,7 @@ fn same_directory(dir: &fs::File, path: &Path) -> bool {
         && path.canonicalize().is_ok_and(|c| c == path)
 }
 
-fn add_in_parent(parent: &fs::File, common_dir: &Path, slug: &str, branch: &str) -> Option<String> {
+fn add_in_parent(parent: &fs::File, common_dir: &Path, slug: &str, branch: &str) -> GitResult<String> {
     let mut cmd = git_command();
     cmd.arg("--git-dir")
         .arg(common_dir)
@@ -680,7 +769,7 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
         if repo.worktrees.iter().any(|w| Path::new(&w.path) == path) || fs::symlink_metadata(&path).is_ok() {
             continue;
         }
-        if git(&repo.root, &["branch", "--no-track", &branch, &head], QUERY_TIMEOUT).is_none() {
+        if git_retry(&repo.root, &["branch", "--no-track", &branch, &head], QUERY_TIMEOUT).is_none() {
             let ref_path = format!("refs/heads/{branch}");
             if repo.common_dir.join(format!("{ref_path}.lock")).exists()
                 || git(&repo.root, &["show-ref", "--verify", "--quiet", &ref_path], QUERY_TIMEOUT).is_some()
@@ -689,7 +778,7 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             }
             return Err(failed.into());
         }
-        let release_branch = || git(&cwd, &["branch", "-d", &branch], QUERY_TIMEOUT);
+        let release_branch = || git_retry(&cwd, &["branch", "-d", &branch], QUERY_TIMEOUT);
         if unsafe { mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
             let err = io::Error::last_os_error();
             release_branch();
@@ -703,14 +792,15 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             // A failed attempt cleans up after itself, which can include the directory made above.
             unsafe { mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o777) };
             if !same_directory(&parent_dir, &parent) || !real_directory(&path) {
-                return None;
+                // Someone replaced a directory. That is no git failure, so it ends the retries.
+                return Ok(None);
             }
-            add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch)
+            add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch).map(Some)
         });
-        if added.is_none() {
+        if !matches!(added, Ok(Some(_))) {
             // A checkout stopped halfway is already registered, and locked while it is being made.
             if same_directory(&parent_dir, &parent) && real_directory(&path) {
-                git(&repo.root, &["worktree", "remove", "--force", "--force", &format!("{WORKTREES_DIR}/{slug}")], CHECKOUT_TIMEOUT);
+                git_retry(&repo.root, &["worktree", "remove", "--force", "--force", &format!("{WORKTREES_DIR}/{slug}")], CHECKOUT_TIMEOUT);
             }
             remove_res();
             release_branch();
@@ -785,9 +875,9 @@ fn managed_checkout(path: &Path, restore: bool) -> Result<(Repo, String)> {
         let head = git(root, &["rev-parse", "--verify", "HEAD"], QUERY_TIMEOUT).ok_or(INVALID)?;
         if old != head {
             git(root, &["merge-base", "--is-ancestor", &old, &head], QUERY_TIMEOUT).ok_or(INVALID)?;
-            git(root, &["update-ref", &reference, &head, &old], QUERY_TIMEOUT).ok_or(INVALID)?;
+            git_retry(root, &["update-ref", &reference, &head, &old], QUERY_TIMEOUT).ok_or(INVALID)?;
         }
-        git(root, &["symbolic-ref", "HEAD", &reference], QUERY_TIMEOUT).ok_or(INVALID)?;
+        git_retry(root, &["symbolic-ref", "HEAD", &reference], QUERY_TIMEOUT).ok_or(INVALID)?;
         invalidate_cache(&repo.common_dir);
         repo.worktrees[index].branch = Some(branch.clone());
         repo.worktrees[index].is_nocap_managed = true;
@@ -804,9 +894,9 @@ fn remove_worktree_with(path: &str, branch_delete_flag: &str, force: &[&str]) ->
     // Git on macOS may precompose an absolute worktree path differently from realpath.
     let relative = format!("{WORKTREES_DIR}/{slug}");
     let args = [&["worktree", "remove"][..], force, &[relative.as_str()]].concat();
-    retry_quick_failure(|| git(&repo.root, &args, CHECKOUT_TIMEOUT))
-        .ok_or("worktree_remove_failed")?;
-    let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, &branch], QUERY_TIMEOUT);
+    retry_quick_failure(|| git_try(&repo.root, &args, CHECKOUT_TIMEOUT))
+        .map_err(|_| "worktree_remove_failed")?;
+    let _ = git_retry(&repo.root, &["branch", "--quiet", branch_delete_flag, &branch], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     Ok(())
 }
@@ -897,11 +987,12 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
     if anonymous { args.splice(0..0, ["-c", "user.name=nocap", "-c", "user.email=nocap@localhost"]); }
     let message = format!("Merge {branch} into {base}");
     args.extend(["-m", &message, &branch]);
+    // Not retried: a merge that failed partway may not be safe to repeat.
     let merged = git(&target, &args, CHECKOUT_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     if merged.is_none() {
         let conflicts = git(&target, &["diff", "--name-only", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
-        let _ = git(&target, &["merge", "--abort"], CHECKOUT_TIMEOUT);
+        let _ = git_retry(&target, &["merge", "--abort"], CHECKOUT_TIMEOUT);
         return Err(match conflicts.lines().collect::<Vec<_>>().join(", ") {
             c if c.is_empty() => format!("merge_failed: could not merge {branch} into {base}; merge aborted"),
             c => format!("merge_conflict: {c}; merge aborted, {base} is unchanged"),
@@ -915,7 +1006,7 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
 #[optimize(size)]
 pub fn prune_orphan_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Vec<String>> {
     let repo = repo(&expand(&text(cwd))).ok_or("not_a_git_repo")?;
-    let _ = git(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
+    let _ = git_retry(&repo.root, &["worktree", "prune"], QUERY_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     Ok(managed_worktrees(&repo.root, active)?.into_iter()
         // Not forced: git checks again and keeps a checkout that someone wrote into since.
@@ -975,6 +1066,118 @@ mod tests {
     }
     impl Drop for Temp {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd
+    }
+
+    #[test]
+    fn only_passing_contention_counts_as_transient() {
+        for stderr in [
+            "fatal: Unable to create '/r/.git/index.lock': File exists.\n\nAnother git process seems to be running",
+            "fatal: cannot lock ref 'refs/heads/a': Unable to create '/r/.git/refs/heads/a.lock': File exists.",
+            "warning: x\nerror: could not lock config file .git/config: File exists\n",
+            "fatal: failed to read .git/worktrees/fix-1/commondir: No such file or directory",
+        ] {
+            assert!(is_transient(stderr), "{stderr}");
+        }
+        for stderr in [
+            "",
+            "fatal: Unable to create '/r/.git/index.lock': Permission denied",
+            "error: could not lock config file .git/config: Permission denied",
+            "fatal: cannot lock ref 'refs/heads/a': is at 1111 but expected 2222",
+            "fatal: cannot lock ref 'refs/heads/a': 'refs/heads/a/b' exists; cannot create 'refs/heads/a'",
+            "CONFLICT (content): Merge conflict in README.md\nAutomatic merge failed; fix conflicts and then commit the result.",
+        ] {
+            assert!(!is_transient(stderr), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn retries_depend_on_the_kind_of_failure() {
+        let failing = |quick: bool, fail: fn() -> GitFail| {
+            let (mut runs, mut waits) = (0, Vec::new());
+            let done: GitResult<()> = retry_with(quick, |d| waits.push(d), || {
+                runs += 1;
+                Err(fail())
+            });
+            assert!(done.is_err());
+            (runs, waits)
+        };
+        assert_eq!(failing(false, || GitFail::Failed), (1, vec![]));
+        assert_eq!(failing(true, || GitFail::Failed), (5, QUICK_WAITS_MS.map(Duration::from_millis).to_vec()));
+        for quick in [false, true] {
+            let (runs, waits) = failing(quick, || GitFail::Contended);
+            assert_eq!((runs, waits.len()), (8, 7));
+            for (n, wait) in waits.into_iter().enumerate() {
+                let most = Duration::from_millis((10u64 << n).min(400));
+                assert!(wait >= most / 2 && wait <= most, "retry {n}: {wait:?}");
+            }
+        }
+
+        let mut contended = 3;
+        let done = retry_with(false, |_| {}, || {
+            if contended == 0 {
+                return Ok("value");
+            }
+            contended -= 1;
+            Err(GitFail::Contended)
+        });
+        assert_eq!(done.unwrap(), "value");
+    }
+
+    #[test]
+    fn stderr_neither_blocks_git_nor_outgrows_its_tail() {
+        const NOISE: &str = r"head -c 1048576 /dev/zero | tr '\0' e >&2;";
+        const LOCKED: &str = r#"echo "fatal: Unable to create '/r/.git/index.lock': File exists." >&2; exit 128"#;
+        let limit = Duration::from_secs(20);
+        assert_eq!(run_git(sh(&format!("{NOISE} echo done")), limit).unwrap(), "done");
+        assert!(matches!(run_git(sh(&format!("{NOISE} {LOCKED}")), limit), Err(GitFail::Contended)));
+
+        // A helper that outlives git and keeps its stderr.
+        let started = Instant::now();
+        assert_eq!(run_git(sh("sleep 15 >/dev/null & echo done"), limit).unwrap(), "done");
+        assert!(matches!(run_git(sh(&format!("sleep 15 >/dev/null & {LOCKED}")), limit), Err(GitFail::Contended)));
+        assert!(matches!(run_git(sh("exec sleep 15"), Duration::from_millis(100)), Err(GitFail::Failed)));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_held_lock_is_waited_out_and_never_deleted() {
+        let t = Temp::repo();
+        let release = |lock: &Path| {
+            thread::sleep(Duration::from_millis(150));
+            fs::remove_file(lock).unwrap();
+        };
+        fs::write(t.0.join("new.txt"), "").unwrap();
+        let index = t.0.join(".git/index.lock");
+        fs::write(&index, "").unwrap();
+        assert!(matches!(git_try(&t.0, &["add", "new.txt"], QUERY_TIMEOUT), Err(GitFail::Contended)));
+        let added = thread::scope(|s| {
+            s.spawn(|| release(&index));
+            git_retry(&t.0, &["add", "new.txt"], QUERY_TIMEOUT)
+        });
+        assert!(added.is_some());
+        assert_eq!(t.git(&["diff", "--cached", "--name-only"]), "new.txt");
+
+        let refs = t.0.join(".git/refs/heads/nocap");
+        fs::create_dir_all(&refs).unwrap();
+        let (late, stuck) = (refs.join("late.lock"), refs.join("stuck.lock"));
+        fs::write(&late, "").unwrap();
+        fs::write(&stuck, "").unwrap();
+        let wt = thread::scope(|s| {
+            s.spawn(|| release(&late));
+            create_with_slugs(t.path(), std::iter::once("late".to_owned()))
+        });
+        assert_eq!(wt.unwrap().branch.as_deref(), Some("nocap/late"));
+
+        let started = Instant::now();
+        assert!(create_with_slugs(t.path(), std::iter::once("stuck".to_owned())).is_err());
+        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        assert!(stuck.is_file() && !t.0.join(WORKTREES_DIR).join("stuck").exists());
     }
 
     #[test]
