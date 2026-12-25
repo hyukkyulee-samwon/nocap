@@ -1,6 +1,6 @@
 use std::{cmp::Reverse, collections::{HashMap, HashSet}, sync::{Arc, Mutex, MutexGuard}};
 use chat_protocol::{
-    AlertCursor, ApplyOutcome, ChatItemKind, CookOrderProjection, HarnessEvent, HarnessThreadSummary, MobileAlert,
+    AlertCursor, ApplyOutcome, ChatItem, ChatItemKind, CookOrderProjection, HarnessEvent, HarnessThreadSummary, MobileAlert,
     OrderedThreadState, Provider, ProviderCapabilities, RemoteSessionTranscript, SubscribeTarget,
     ThreadRunStatus, ThreadSnapshot, WsServerMsg,
 };
@@ -229,6 +229,10 @@ struct Inner {
     cwds_dirty: bool,
     derived_cwds: Vec<RecentWorkspace>,
     cached_json: Option<(u64, Arc<String>)>,
+    // Length of the last JSON handed to the app. The next one is nearly the same size.
+    json_len: usize,
+    // Chats the connection was told to follow, latest last. The last one is the only one it can still be following.
+    opened: Vec<String>,
 }
 
 const MAX_ACCEPTED_SESSIONS: usize = 256;
@@ -295,6 +299,50 @@ fn preview_text(text: &str, limit: usize) -> String {
     out
 }
 
+/// What idle chats may keep in full, by estimate. The open chat and the one opened before it do not count.
+/// Fits one very large swarm chat or a couple dozen ordinary ones.
+const MAX_IDLE_SNAPSHOT_BYTES: usize = 32 << 20;
+/// What a chat past that budget keeps, so that it opens on its newest items while the rest is fetched again.
+const IDLE_TAIL_BYTES: usize = 128 << 10;
+
+/// Estimated heap size. A map allocates nodes of eleven entries, so small objects cost far more than their text.
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(list) => list.iter().map(|v| size_of::<Value>() + value_bytes(v)).sum(),
+        Value::Object(map) => map.len().div_ceil(11) * 640 + map.iter().map(|(key, v)| key.len() + value_bytes(v)).sum::<usize>(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
+}
+
+fn item_bytes(item: &ChatItem) -> usize {
+    size_of::<ChatItem>() + item.text.len() + item.diff.as_deref().map_or(0, str::len)
+        + item.command.as_deref().map_or(0, str::len) + value_bytes(&item.metadata)
+}
+
+fn snapshot_bytes(snapshot: &ThreadSnapshot) -> usize {
+    snapshot.latest_diff.as_deref().map_or(0, str::len) + snapshot.items.iter().map(item_bytes).sum::<usize>()
+}
+
+/// Keeps a chat's newest items, at least one. The sequence number is reset because the app takes a snapshot that
+/// has caught up with its thread for complete, and would conclude that a sent message never arrived.
+fn shortened(mut snapshot: ThreadSnapshot) -> ThreadSnapshot {
+    let mut room = IDLE_TAIL_BYTES;
+    let fitting = snapshot.items.iter().rev()
+        .take_while(|item| {
+            let left = room.checked_sub(item_bytes(item));
+            room = left.unwrap_or(0);
+            left.is_some()
+        })
+        .count();
+    let cut = snapshot.items.len().saturating_sub(fitting.max(1));
+    snapshot.items.drain(..cut);
+    snapshot.items.shrink_to_fit();
+    snapshot.latest_diff = None;
+    snapshot.seq = 0;
+    snapshot
+}
+
 #[optimize(speed)]
 fn update_summary_in(
     ui: &mut MobileUiState, discovered: &mut HashSet<String>,
@@ -332,6 +380,34 @@ impl Inner {
     }
     fn resync(&mut self, id: String) -> Vec<SubscribeTarget> {
         if self.awaiting_snapshot.insert(id.clone()) { self.bump(); vec![self.cursor(&id)] } else { Vec::new() }
+    }
+    /// Runs when the connection turns to another chat. Chats opened before the last two stay whole while they fit
+    /// in `budget`, latest first, and the others are shortened. A shortened chat waits for a snapshot, so what still
+    /// arrives for it is dropped and opening it again subscribes without a cursor.
+    fn follow_selected(&mut self, budget: usize) {
+        let Some(id) = &self.ui.selected_thread_id else { return };
+        if self.opened.last() == Some(id) { return; }
+        self.opened.retain(|open| open != id && self.ordered.contains_key(open));
+        self.opened.push(id.clone());
+        let settled = self.opened.len().saturating_sub(2);
+        let mut idle: Vec<_> = self.ordered.iter()
+            .filter(|(id, _)| !self.gap_buffered.contains_key(*id))
+            .map(|(id, st)| (self.opened.iter().position(|open| open == id), id, st))
+            .filter(|(at, ..)| at.is_none_or(|at| at < settled))
+            .collect();
+        idle.sort_unstable_by_key(|(at, ..)| Reverse(*at));
+        let mut room = budget;
+        let past: Vec<String> = idle.into_iter().filter_map(|(_, id, st)| {
+            let bytes = snapshot_bytes(&st.snapshot);
+            if bytes > room.max(IDLE_TAIL_BYTES) { return Some(id.clone()); }
+            room = room.saturating_sub(bytes);
+            None
+        }).collect();
+        for id in past {
+            let Some(st) = self.ordered.remove(&id) else { continue };
+            self.ordered.insert(id.clone(), OrderedThreadState::from_snapshot(shortened(st.snapshot)));
+            self.awaiting_snapshot.insert(id);
+        }
     }
     fn forget(&mut self, id: &str) {
         self.ui.threads.retain(|t| t.thread_id != id);
@@ -815,8 +891,11 @@ impl MobileStateStore {
         inner.ui.selected_thread_id.as_ref().map(|id| inner.cursor(id))
     }
 
+    /// What to follow on this connection. The caller moves its subscription here, so this is also where the chats
+    /// left behind are brought within their budget.
     pub fn subscriptions_for_reconnect(&self) -> Vec<SubscribeTarget> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.follow_selected(MAX_IDLE_SNAPSHOT_BYTES);
         inner.ui.selected_thread_id.iter().map(|id| inner.cursor(id)).collect()
     }
 
@@ -842,8 +921,15 @@ impl MobileStateStore {
             watched_session: &ui.watched_session, watched_session_ended: ui.watched_session_ended,
             pending_approvals_total: ui.pending_approvals_total, last_error: &ui.last_error, last_command_ack: &ui.last_command_ack,
         };
-        let arc = Arc::new(serde_json::to_string(&view).unwrap_or_else(|_| "{}".into()));
-        inner.cached_json = Some((ui.version, Arc::clone(&arc)));
+        // Growing from nothing would copy a large state several times over and leave up to half of the buffer unused.
+        let mut buf = Vec::with_capacity(inner.json_len + inner.json_len / 8);
+        let text = serde_json::to_writer(&mut buf, &view).ok().and_then(|()| String::from_utf8(buf).ok());
+        let mut json = text.unwrap_or_else(|| "{}".into());
+        // A small chat must not keep the buffer of a large one.
+        if json.capacity() / 2 > json.len() { json.shrink_to_fit(); }
+        let (version, arc) = (ui.version, Arc::new(json));
+        inner.json_len = arc.len();
+        inner.cached_json = Some((version, Arc::clone(&arc)));
         arc
     }
 
@@ -854,6 +940,7 @@ impl MobileStateStore {
 mod tests {
     use super::*;
     use crate::tests::{hello, snapshot, summary};
+    use proptest::prelude::*;
     use serde_json::{Value, json};
 
     fn view(store: &MobileStateStore) -> Value { serde_json::from_str(&store.drain_snapshot_json()).unwrap() }
@@ -1474,6 +1561,185 @@ mod tests {
         let st = &inner.ordered["t"];
         assert_eq!(inner.gap_buffered.get("t").map_or(0, Vec::len), st.buffered_gap_len());
         (st.last_seq(), st.buffered_gap_len())
+    }
+
+    /// A chat at sequence 7 whose items each take a quarter of what a shortened chat may keep.
+    fn chat(id: &str, items: usize) -> ThreadSnapshot {
+        let mut s = snapshot(id);
+        (s.seq, s.thread.last_seq) = (7, 7);
+        s.items = (0..items).map(|n| serde_json::from_value(json!({
+            "id": format!("{id}-{n}"), "role": "assistant", "kind": "message",
+            "text": "x".repeat(IDLE_TAIL_BYTES / 4), "timestamp": "2026-12-05T00:00:00Z"
+        })).unwrap()).collect();
+        s
+    }
+
+    /// Turns to a chat as the connection loop does, leaving `budget` bytes for the idle ones.
+    fn open(store: &MobileStateStore, id: &str, budget: usize) -> SubscribeTarget {
+        store.select_thread(Some(id.into()));
+        store.lock().follow_selected(budget);
+        store.subscriptions_for_reconnect().remove(0)
+    }
+
+    fn visit(store: &MobileStateStore, ids: &[&str], budget: usize) {
+        for id in ids {
+            open(store, id, budget);
+            store.apply_server_msg(WsServerMsg::Snapshot { snapshot: chat(id, 8) });
+        }
+    }
+
+    fn kept(store: &MobileStateStore, id: &str) -> usize { store.lock().ordered[id].snapshot.items.len() }
+
+    #[test]
+    fn size_estimates_count_every_metadata_object() {
+        assert_eq!(value_bytes(&json!({"a": {"b": "xyz"}, "c": [1, null]})), 2 * 640 + 3 + 3 + 2 * size_of::<Value>());
+    }
+
+    #[test]
+    fn idle_chats_past_their_budget_keep_only_their_newest_items() {
+        let store = MobileStateStore::default();
+        visit(&store, &["a", "b", "c", "d"], snapshot_bytes(&chat("a", 8)));
+        // "d" is open, "c" was opened before it, and the budget holds one more: the latest of the rest.
+        assert_eq!(["a", "b", "c", "d"].map(|id| kept(&store, id)), [3, 8, 8, 8]);
+        assert_eq!(store.lock().ordered["a"].snapshot.items, chat("a", 8).items[5..]);
+    }
+
+    #[test]
+    fn a_shortened_chat_opens_on_its_tail_and_asks_for_one_full_snapshot() {
+        let store = MobileStateStore::default();
+        visit(&store, &["a", "b", "c"], 0);
+        assert_eq!(open(&store, "a", 0), SubscribeTarget { thread_id: "a".into(), epoch: None, after_seq: 0 });
+        let ui = view(&store);
+        assert_eq!(ui["active_snapshot"]["items"], json!(chat("a", 8).items[5..]));
+        assert_eq!((&ui["active_snapshot"]["seq"], &ui["active_snapshot"]["thread"]["last_seq"]), (&json!(0), &json!(7)));
+        // The Mac sends this ahead of the snapshot. Asking again would download it twice.
+        let expired = WsServerMsg::HistoryExpired { thread_id: "a".into(), epoch: "a".into(), earliest_seq: 5 };
+        assert!(store.apply_server_msg(expired).is_empty());
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: chat("a", 8) });
+        assert_eq!(view(&store)["active_snapshot"], json!(chat("a", 8)));
+        assert_eq!(store.subscriptions_for_reconnect()[0].after_seq, 7);
+    }
+
+    #[test]
+    fn late_events_reach_the_previous_chat_and_ask_nothing_for_a_shortened_one() {
+        let store = MobileStateStore::default();
+        visit(&store, &["t", "b"], 0);
+        assert!(store.apply_server_msg(delta(8)).is_empty());
+        assert_eq!(kept(&store, "t"), 9);
+        visit(&store, &["c"], 0);
+        let version = store.version();
+        assert!(store.apply_server_msg(delta(9)).is_empty());
+        assert_eq!((store.version(), kept(&store, "t")), (version, 4));
+    }
+
+    #[test]
+    fn a_chat_is_not_shortened_while_a_gap_in_it_is_being_repaired() {
+        let store = MobileStateStore::default();
+        visit(&store, &["t"], 0);
+        // Event 8 is missing, so 9 is held.
+        store.apply_server_msg(delta(9));
+        visit(&store, &["b", "c"], 0);
+        assert_eq!((kept(&store, "t"), kept(&store, "b")), (8, 8));
+        // The repair only asks for the open chat, so for this one it ends here.
+        assert!(store.resync_gap_buffered().is_empty());
+        visit(&store, &["d"], 0);
+        assert_eq!((kept(&store, "t"), kept(&store, "b")), (3, 3));
+        assert_eq!(store.lock().ordered["t"].buffered_gap_len(), 0);
+    }
+
+    #[test]
+    fn shortening_changes_neither_the_version_nor_the_json() {
+        let store = MobileStateStore::default();
+        visit(&store, &["a", "b"], 0);
+        store.select_thread(Some("c".into()));
+        let before = store.drain_snapshot_arc();
+        store.lock().follow_selected(0);
+        assert_eq!(kept(&store, "a"), 3);
+        assert!(Arc::ptr_eq(&before, &store.drain_snapshot_arc()));
+        store.lock().cached_json = None;
+        assert_eq!(before, store.drain_snapshot_arc());
+    }
+
+    #[test]
+    fn a_shortened_chat_survives_a_reconnect_and_goes_with_its_thread() {
+        let store = MobileStateStore::default();
+        visit(&store, &["a", "b", "c"], 0);
+        let listed = |ids: &[&str]| hello(ids.iter().map(|id| chat(id, 0).thread).collect());
+        store.apply_server_msg(listed(&["a", "b", "c"]));
+        assert_eq!((kept(&store, "a"), open(&store, "a", 0).epoch), (3, None));
+        store.apply_server_msg(listed(&["b", "c"]));
+        let inner = store.lock();
+        assert!(!inner.ordered.contains_key("a") && !inner.awaiting_snapshot.contains("a"));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// A Mac goes on with four chats while the phone turns from one to another and loses its socket. The Mac
+        /// answers a subscription as `stream` in its `ws.rs` does.
+        #[test]
+        fn the_open_chat_always_catches_up_and_idle_ones_stay_within_their_budget(
+            budget in prop::sample::select(vec![0, snapshot_bytes(&chat("a", 7)), usize::MAX]),
+            steps in prop::collection::vec((0..3u8, 0..4usize, any::<bool>()), 1..40),
+        ) {
+            let ids = ["a", "b", "c", "d"];
+            let store = MobileStateStore::default();
+            let mut mac = ids.map(|id| OrderedThreadState::from_snapshot(chat(id, 5)));
+            let mut log = ids.map(|_| Vec::new());
+            let (mut selected, mut previous, mut subscribed) = (None, None, None);
+            // Chats whose stream has brought every event so far. Frames of those the phone left may still arrive.
+            let mut unbroken = [false; 4];
+            for (step, i, late) in steps {
+                if step == 0 {
+                    open(&store, ids[i], budget);
+                    if selected != Some(i) { (selected, previous) = (Some(i), selected); }
+                } else {
+                    let WsServerMsg::Event { mut event } = delta(mac[i].last_seq() + 1) else { unreachable!() };
+                    event.thread_id = ids[i].into();
+                    mac[i].apply_event(event.clone());
+                    log[i].push(WsServerMsg::Event { event: event.clone() });
+                    // Step 2 loses the socket before the event gets through.
+                    unbroken[i] &= step == 1 && (late || subscribed == Some(i));
+                    if unbroken[i] { prop_assert!(store.apply_server_msg(WsServerMsg::Event { event }).is_empty()); }
+                }
+                if step == 2 {
+                    store.apply_server_msg(hello(mac.iter().map(|st| st.snapshot.thread.clone()).collect()));
+                    (subscribed, unbroken) = (None, [false; 4]);
+                }
+                if let Some(i) = selected && let Some(target) = store.subscriptions_for_reconnect().pop() && subscribed != selected {
+                    (subscribed, unbroken[i]) = (selected, true);
+                    let reply = if target.epoch.is_some() { log[i][target.after_seq as usize - 7..].to_vec() } else {
+                        let expired = WsServerMsg::HistoryExpired { thread_id: target.thread_id, epoch: "a".into(), earliest_seq: 8 };
+                        vec![expired, WsServerMsg::Snapshot { snapshot: mac[i].snapshot.clone() }]
+                    };
+                    for msg in reply { prop_assert!(store.apply_server_msg(msg).is_empty()); }
+                }
+                let inner = store.lock();
+                if let Some(i) = selected { prop_assert!(inner.ordered[ids[i]].snapshot == mac[i].snapshot, "the open chat is behind"); }
+                let whole: usize = (0..4).filter(|i| selected != Some(*i) && previous != Some(*i))
+                    .filter_map(|i| inner.ordered.get(ids[i])).map(|st| snapshot_bytes(&st.snapshot))
+                    .filter(|bytes| *bytes > IDLE_TAIL_BYTES).sum();
+                prop_assert!(whole <= budget, "{whole} bytes of idle chats");
+            }
+        }
+    }
+
+    #[test]
+    fn the_drained_json_is_sized_from_the_last_one() {
+        let store = MobileStateStore::default();
+        visit(&store, &["t"], 0);
+        store.drain_snapshot_arc();
+        store.apply_server_msg(delta(8));
+        let large = store.drain_snapshot_arc();
+        assert!(large.capacity() <= large.len() + large.len() / 4);
+        {
+            let mut inner = store.lock();
+            (inner.cached_json, inner.json_len) = (None, 0);
+        }
+        assert_eq!(large, store.drain_snapshot_arc());
+        store.select_thread(None);
+        let small = store.drain_snapshot_arc();
+        assert!(small.len() < large.len() / 100 && small.capacity() <= 2 * small.len());
     }
 
     #[test]
