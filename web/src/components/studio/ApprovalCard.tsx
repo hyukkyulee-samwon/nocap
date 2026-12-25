@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ApprovalRequest, ApprovalResolution, ProviderKind } from '../../types';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
+import { sendKeyLabel, useComposerGuard } from './composerInput';
 import { UnifiedDiff } from './DiffDrawer';
 import { ProviderMark } from './ProviderControlsBar';
 
@@ -17,13 +18,16 @@ const QUIET = BASE + 'te-key';
 const STYLES: Record<Rank, string> = {
   allow: BASE + 'te-key-signal font-semibold',
   allow_session: QUIET, other: QUIET,
-  decline: BASE + 'border border-[var(--danger-border)] text-[var(--danger-ink)] transition-colors enabled:hover:bg-[var(--danger-bg)]',
-  cancel: 'ml-auto cursor-pointer rounded-[6px] px-2 py-1.5 text-[11.5px] text-[var(--ink-muted)] underline-offset-2 hover:text-[var(--ink)] hover:underline disabled:opacity-45',
+  decline: QUIET, // with data-tone="danger"
+  cancel: 'ml-auto cursor-pointer rounded-[6px] px-2 py-1.5 text-[11.5px] text-[var(--ink-muted)] underline-offset-2 hover:text-[var(--ink)] hover:underline enabled:active:bg-[var(--surface-hover)] motion-safe:enabled:active:translate-y-px disabled:cursor-default disabled:opacity-45',
 };
-const KEY_CLS = 'rounded-[4px] border border-current/25 px-1 font-mono text-[10px] font-normal';
+const KEY_CLS = 'rounded-[4px] border border-current/25 px-1 font-mono text-[10px] font-normal ';
 const INPUT_CLS = 'rounded-[6px] border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 text-[var(--ink)]';
-const OPT_CLS = 'inline-flex cursor-pointer items-center gap-1.5 border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 has-[:checked]:border-[var(--chat-accent)] has-[:checked]:bg-[var(--chat-accent-soft)] has-[:checked]:font-medium has-[:disabled]:cursor-default ';
-const MODAL_SEL = '[role="dialog"], [aria-modal="true"], dialog[open]';
+const OPT_CLS = 'inline-flex cursor-pointer items-center gap-1.5 border border-[var(--border-strong)] bg-[var(--chat-raised)] px-2.5 py-1.5 has-[:checked]:border-[var(--chat-accent)] has-[:checked]:bg-[var(--chat-accent-soft)] has-[:checked]:font-medium has-[:disabled]:cursor-default [&:active:not(:has(:disabled))]:bg-[var(--surface-hover)] motion-safe:[&:active:not(:has(:disabled))]:translate-y-px ';
+const MODAL_SEL = '[role="dialog"], [aria-modal="true"], dialog[open]', OVERLAY_SEL = '[role="listbox"], [role="menu"], [data-controls-open]';
+const FIELD_SEL = 'input, textarea, select, [contenteditable]';
+/** A second press meant for the last approval must not reach the one that replaced it. */
+const ARM_MS = 350;
 const shown = (sel: string) => Array.from(document.querySelectorAll(sel)).some(el => el.getClientRects().length > 0);
 
 export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys }: {
@@ -39,32 +43,68 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   }, [approval.options, approval.suppress_always_allow_rule, asking]);
   const complete = questions.every(q => answers[q.id]?.some(v => v.trim())), locked = disabled || op.busy || op.resolved;
   const answering = (rank: Rank) => asking && rank !== 'decline' && rank !== 'cancel', allow = choices.find(o => o.rank === 'allow'), decline = choices.find(o => o.rank === 'decline');
+  const guard = useComposerGuard(), sending = useRef(false), [away, setAway] = useState(false), active = !!hotkeys && !disabled;
   async function decide(decision: string, withAnswers: boolean) {
-    if (locked || (withAnswers && !complete)) return;
+    if (locked || sending.current || (withAnswers && !complete)) return;
     const note = planning && decision === decline?.id ? feedback.trim() : '';
+    sending.current = true; // stays set once resolved; the state above only updates on the next render
     setOp(s => ({ ...s, busy: true, error: '' }));
     try {
       await resolve({ decision, revision: approval.revision, ...(withAnswers && { answers: Object.fromEntries(questions.map(q => [q.id, (answers[q.id] ?? []).filter(v => v.trim())])) }), ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }) });
       setOp({ busy: false, resolved: true, error: '' });
-    } catch (e) { setOp(s => ({ ...s, busy: false, error: e instanceof Error ? e.message : String(e) })); }
+    } catch (e) { sending.current = false; setOp(s => ({ ...s, busy: false, error: e instanceof Error ? e.message : String(e) })); }
   }
   const heading = approval.command ? '$ ' + approval.command : approval.tool_name !== approval.title ? approval.tool_name : undefined;
   const input = asking ? undefined : approval.tool_input, formattedInput = useMemo(() => (input != null ? JSON.stringify(input, null, 2) : null), [input]);
   const proposed = input && typeof input === 'object' && !Array.isArray(input) ? input.plan : undefined;
   const plan = typeof proposed === 'string' && proposed.trim() ? proposed : approval.description;
-  const card = useRef<HTMLElement>(null), feedbackBox = useRef<HTMLInputElement>(null), latest = useRef({ decide, allow, decline, answering });
-  latest.current = { decide, allow, decline, answering };
+  const card = useRef<HTMLElement>(null), allowButton = useRef<HTMLButtonElement>(null), feedbackBox = useRef<HTMLInputElement>(null), latest = useRef({ decide, allow, decline, answering, feedback, guard });
+  useLayoutEffect(() => { latest.current = { decide, allow, decline, answering, feedback, guard }; }); // only what is on screen
   useEffect(() => {
-    if (!hotkeys) return;
-    const usable = (e: KeyboardEvent) => !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !(e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]') && !card.current?.contains(e.target)) && !document.querySelector(MODAL_SEL) && !shown('[role="listbox"], [data-controls-open]');
-    const onEnter = (e: KeyboardEvent) => { const { decide: run, allow: ok, decline: no, answering: ans } = latest.current; if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || !ok || !usable(e)) return; e.preventDefault(); e.stopPropagation(); void (no && e.target === feedbackBox.current ? run(no.id, false) : run(ok.id, ans(ok.rank))); };
-    const onEscape = (e: KeyboardEvent) => { const { decide: run, decline: no } = latest.current; if (e.key !== 'Escape' || !no || !usable(e)) return; e.preventDefault(); void run(no.id, false); };
-    window.addEventListener('keydown', onEnter, true); window.addEventListener('keydown', onEscape);
-    return () => { window.removeEventListener('keydown', onEnter, true); window.removeEventListener('keydown', onEscape); };
-  }, [hotkeys]);
+    if (!active) return;
+    const armedAt = performance.now() + ARM_MS;
+    const foreign = (el: EventTarget | null) => el instanceof Element && (!!el.closest('[data-diff-panel]') || (!!el.closest(FIELD_SEL) && !card.current?.contains(el)));
+    const usable = (e: KeyboardEvent) => performance.now() >= armedAt && !e.repeat && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !latest.current.guard.blocked()
+      && !foreign(e.target) && !foreign(document.activeElement) && !document.querySelector(MODAL_SEL) && !shown(OVERLAY_SEL);
+    // Escape counts only if it was usable before anything handled it: a menu it has just closed is gone by the bubble phase.
+    let escape: KeyboardEvent | null = null;
+    const onCapture = (e: KeyboardEvent) => {
+      escape = e.key === 'Escape' && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && usable(e) ? e : null;
+      const { decide: run, allow: ok, decline: no, answering: ans, feedback: note } = latest.current;
+      if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || !ok || !usable(e)) return;
+      const box = feedbackBox.current, focused = document.activeElement, button = focused?.closest('button');
+      if (button && button !== allowButton.current && card.current?.contains(button)) return;
+      e.preventDefault(); e.stopPropagation();
+      if (no && box && focused === box) void run(no.id, false);
+      else if (box && note.trim()) box.focus(); // approving would drop the note
+      else void run(ok.id, ans(ok.rank));
+    };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e !== escape || !usable(e)) return;
+      const field = e.target instanceof Element ? e.target.closest<HTMLElement>(FIELD_SEL) : null, { decide: run, decline: no } = latest.current;
+      if (field) { e.preventDefault(); field.blur(); }
+      else if (no) { e.preventDefault(); void run(no.id, false); }
+    };
+    // click and keyup also catch focus lost to an element that was removed, which fires no focus event.
+    const sync = () => setAway(foreign(document.activeElement)), onFocusOut = (e: FocusEvent) => setAway(foreign(e.relatedTarget)), syncOn = ['focusin', 'click', 'keyup'] as const;
+    sync();
+    window.addEventListener('keydown', onCapture, true); window.addEventListener('keydown', onEscape);
+    document.addEventListener('focusout', onFocusOut); syncOn.forEach(type => document.addEventListener(type, sync));
+    return () => {
+      window.removeEventListener('keydown', onCapture, true); window.removeEventListener('keydown', onEscape);
+      document.removeEventListener('focusout', onFocusOut); syncOn.forEach(type => document.removeEventListener(type, sync));
+    };
+  }, [active, approval.approval_id, approval.revision]);
+  // Runs with or without hotkeys: a held or modified Enter must not press the focused button or submit the form natively.
+  const onKeyDownCapture = (e: React.KeyboardEvent) => {
+    guard.formEvents.onKeyDownCapture(e);
+    if (e.key === 'Enter' && (e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && !guard.blocked() && e.target instanceof Element && e.target.closest('button, input')) e.preventDefault();
+  };
+  const hint = (label: string) => hotkeys && <kbd aria-hidden="true" className={KEY_CLS + (away ? 'opacity-40' : '')}>{label}</kbd>;
+  const keyProps = (keys: string) => (hotkeys ? { 'aria-keyshortcuts': keys, title: away ? t('Works outside text fields and the diff', '입력창·Diff 밖에서 동작') : undefined } : {});
   const toggle = (id: string, value: string, many: boolean) => setAnswers(prev => { const cur = prev[id] ?? []; return { ...prev, [id]: !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value] }; });
   const skin = SKINS[approval.provider];
-  return <section ref={card} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`@container flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
+  return <section ref={card} {...guard.formEvents} onKeyDownCapture={onKeyDownCapture} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`@container flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
     <div className="min-h-16 space-y-2 overflow-y-auto p-2.5 @[461px]:space-y-3 @[461px]:p-4">
       <header className="space-y-1.5 border-b border-dashed border-[var(--border)] pb-2.5">
         <p className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--chat-accent-ink)]"><ProviderMark provider={approval.provider} size={15}/>{planning ? t('Claude’s plan', 'Claude의 플랜') : (asking ? skin.input : skin.ask)[ko ? 1 : 0]}</p>
@@ -78,7 +118,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
           {formattedInput != null && <pre className="max-h-64 overflow-auto p-3">{formattedInput}</pre>}
         </div>}
       </>}
-      {approval.diff && <UnifiedDiff diff={approval.diff}/>}
+      {approval.diff && <UnifiedDiff diff={approval.diff} ko={ko}/>}
       {questions.map(q => {
         const many = !!q.multi_select, picked = answers[q.id] ?? [];
         return <fieldset key={q.id} disabled={locked} className="space-y-1.5">
@@ -95,14 +135,15 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     <footer className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-dashed border-[var(--border)] px-2.5 py-2 @[461px]:gap-2 @[461px]:px-4">
       {choices.map(o => {
         if (planning && o === decline) return null;
-        const withAnswers = answering(o.rank);
-        return <button key={o.id} type="button" className={STYLES[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.btn)} disabled={locked || (withAnswers && !complete)} onClick={() => void decide(o.id, withAnswers)}>
-          {labels[o.rank] || o.label}{hotkeys && o === allow && <kbd className={KEY_CLS}>⌘↵</kbd>}{hotkeys && o === decline && <kbd className={KEY_CLS}>Esc</kbd>}
+        const withAnswers = answering(o.rank), dropsNote = planning && !!feedback.trim() && o.rank !== 'decline' && o.rank !== 'cancel'; // only a decline carries the note
+        return <button key={o.id} ref={o === allow ? allowButton : undefined} type="button" data-tone={o.rank === 'decline' ? 'danger' : undefined} {...(o === allow ? keyProps('Meta+Enter Control+Enter') : o === decline ? keyProps('Escape') : {})} {...(dropsNote ? { title: t('Send or clear your note first', '작성한 수정 내용을 먼저 보내거나 지우세요') } : {})}
+          className={STYLES[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.btn)} disabled={locked || (withAnswers && !complete) || dropsNote} onClick={e => { if (e.detail < 2) void decide(o.id, withAnswers); /* a double click may land on the next approval */ }}>
+          {labels[o.rank] || o.label}{o === allow && hint(sendKeyLabel('mod_enter'))}{o === decline && hint('Esc')}
         </button>;
       })}
-      {planning && decline && <form className="flex w-full min-w-0 items-center gap-2" onSubmit={e => { e.preventDefault(); void decide(decline.id, false); }}>
+      {planning && decline && <form className="flex w-full min-w-0 items-center gap-2" onSubmit={e => guard.submit(e, () => void decide(decline.id, false))}>
         <input ref={feedbackBox} type="text" autoComplete="off" value={feedback} disabled={locked} onChange={e => setFeedback(e.target.value)} aria-label={t('What to change in the plan', '플랜에서 수정할 내용')} placeholder={t('Tell Claude what to change...', '수정할 내용을 입력하세요...')} className={`min-w-0 flex-1 placeholder:text-[var(--ink-muted)] ${INPUT_CLS}`}/>
-        <button type="submit" disabled={locked} className={`${STYLES.decline} shrink-0 ${skin.btn}`}>{labels.decline}{hotkeys && <kbd className={KEY_CLS}>Esc</kbd>}</button>
+        <button type="submit" data-tone="danger" {...keyProps('Escape')} disabled={locked} className={`${STYLES.decline} shrink-0 ${skin.btn}`}>{labels.decline}{hint('Esc')}</button>
       </form>}
     </footer>
   </section>;
