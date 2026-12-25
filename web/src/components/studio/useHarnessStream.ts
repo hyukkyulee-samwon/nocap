@@ -7,12 +7,13 @@ export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff
 const IMMEDIATE = new Set<HarnessEvent['payload']['kind']>(['turn_started', 'turn_completed', 'approval_opened', 'approval_resolved', 'thread_updated', 'error']);
 const DELTAS = new Set<HarnessEvent['payload']['kind']>(['text_delta', 'reasoning_delta', 'command_output_delta']);
 
-function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: HarnessEvent, cow: boolean, dirty?: Set<string>): StudioSnapshot {
+/** `published` is the items array React already holds. It is copied before the first write, even when an earlier event of the frame left it alone. */
+function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: HarnessEvent, cow: boolean, dirty?: Set<string>, published: ChatItem[] | undefined = snap.items): StudioSnapshot {
   const p = ev.payload, meta = { updated_at: ev.timestamp, last_seq: ev.seq };
   const thread = cow ? { ...snap.thread, ...meta } : Object.assign(snap.thread, meta);
   const next = cow ? { ...snap, thread, seq: ev.seq } : Object.assign(snap, { thread, seq: ev.seq });
   const base = { turn_id: ev.turn_id, timestamp: ev.timestamp };
-  const items = () => (cow && next.items === snap.items ? (next.items = snap.items.slice()) : next.items);
+  const items = () => (next.items === published ? (next.items = published.slice()) : next.items);
   const put = (item: ChatItem) => { const arr = items(), pos = index.get(item.id); if (pos === undefined) { index.set(item.id, arr.length); arr.push(item); } else arr[pos] = item; };
   switch (p.kind) {
     case 'thread_updated':
@@ -157,8 +158,8 @@ export function applySessionDelta(prev: RemoteSessionTranscript | null, delta: R
   };
 }
 
-function openThread(threadId: string, link: { current: Link }, sinks: ThreadSinks) {
-  let disposed = false, threadEpoch: string | undefined, current: StudioSnapshot | null = null, itemIndex = new Map<string, number>();
+export function openThread(threadId: string, link: { current: Link }, sinks: ThreadSinks) {
+  let disposed = false, threadEpoch: string | undefined, current: StudioSnapshot | null = null, published: ChatItem[] | undefined, itemIndex = new Map<string, number>();
   let frameCommitted = true, pendingReset = false, pendingMeta = false, rafId = 0, lastFlushAt = 0, synced = false, cursorTarget = 0, generation = 0;
   let fetching: Promise<void> | undefined, gapTimer: number | undefined, lagTimer: number | undefined;
   const retired = new Set<string>(), dirtyItems = new Set<string>(), gaps = new Map<number, HarnessEvent>();
@@ -168,7 +169,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   const flush = () => {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (disposed || !current) return;
-    frameCommitted = true; dirtyItems.clear(); lastFlushAt = performance.now();
+    frameCommitted = true; published = current.items; dirtyItems.clear(); lastFlushAt = performance.now();
     const isReset = pendingReset, notifyMeta = pendingMeta || isReset; pendingReset = pendingMeta = false;
     sinks.synchronized(synced && current.seq >= cursorTarget && !gaps.size); sinks.snapshot(current); sinks.remember(current.thread, isReset, !notifyMeta);
   };
@@ -185,7 +186,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
       gaps.delete(ev.seq);
       if (IMMEDIATE.has(ev.payload.kind)) immediate = true;
       if (!DELTAS.has(ev.payload.kind)) pendingMeta = true;
-      current = applyMutable(current, itemIndex, ev, frameCommitted, dirtyItems);
+      current = applyMutable(current, itemIndex, ev, frameCommitted, dirtyItems, published);
       frameCommitted = false; applied = true;
     }
     if (!gaps.size) { clearTimeout(gapTimer); gapTimer = undefined; }
@@ -194,7 +195,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
   }
   function resetCursor(epoch?: string) {
     generation++; fetching = undefined; if (threadEpoch && epoch !== threadEpoch) retired.add(threadEpoch); if (epoch) retired.delete(epoch);
-    threadEpoch = epoch; current = null; itemIndex.clear(); dirtyItems.clear(); frameCommitted = true; pendingReset = true; pendingMeta = false; cursorTarget = 0;
+    threadEpoch = epoch; current = null; published = undefined; itemIndex.clear(); dirtyItems.clear(); frameCommitted = true; pendingReset = true; pendingMeta = false; cursorTarget = 0;
     gaps.clear(); clearTimers(); unsynced(); sinks.snapshot(null);
   }
   function install(value: ThreadSnapshot) {
@@ -202,7 +203,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     if (current && !pendingReset && current.epoch === value.epoch && value.seq < current.seq) return false;
     if (threadEpoch && value.epoch !== threadEpoch) resetCursor(value.epoch);
     retired.delete(value.epoch); if (pendingReset) gaps.clear();
-    threadEpoch = value.epoch; current = value; itemIndex = new Map(value.items.map((it, i) => [it.id, i]));
+    threadEpoch = value.epoch; current = value; published = value.items; itemIndex = new Map(value.items.map((it, i) => [it.id, i]));
     dirtyItems.clear(); frameCommitted = true; cursorTarget = value.seq; synced = true;
     for (const [seq, ev] of gaps) if (seq <= value.seq || ev.epoch !== value.epoch) gaps.delete(seq);
     sinks.error(''); pendingMeta = true; drainGaps(true);
@@ -257,7 +258,7 @@ function openThread(threadId: string, link: { current: Link }, sinks: ThreadSink
     },
     error(code: string | undefined, message: string, subFail = false) { if (subFail) unsynced(); if (code === 'thread_not_found') sinks.missing(threadId); else sinks.error(message); },
     expired(epoch: string) { if (!disposed) { resetCursor(epoch); void sync(); } },
-    disconnected() { if (!disposed) { generation++; fetching = undefined; clearTimers(); sinks.synchronized(false); } },
+    disconnected() { if (!disposed) { generation++; fetching = undefined; if (!frameCommitted) flush(); clearTimers(); sinks.synchronized(false); } },
     dispose() { disposed = true; generation++; clearTimers(); },
   };
 }

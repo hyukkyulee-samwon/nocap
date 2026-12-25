@@ -277,7 +277,7 @@ export function reconcileHistory(prior: SessionMessage[], items: ChatItem[], bou
   return { prior: count === prior.length ? prior : prior.slice(0, count), items: dupes.size ? items.filter(it => !dupes.has(it.id)) : items };
 }
 
-const Divider = ({ children }: { children: ReactNode }) => <div role="separator" className="flex items-center gap-3 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--ink-muted)]"><span className="flex-1 border-t border-dashed border-[var(--border)]"/>{children}<span className="flex-1 border-t border-dashed border-[var(--border)]"/></div>;
+const Divider = ({ children }: { children: string }) => <div role="separator" aria-label={children} className="flex items-center gap-3 font-mono text-[10px] font-medium uppercase tracking-[0.04em] text-[var(--ink-muted)]"><span className="flex-1 border-t border-dashed border-[var(--border)]"/>{children}<span className="flex-1 border-t border-dashed border-[var(--border)]"/></div>;
 
 export const PriorConversation = memo(function PriorConversation({ messages, provider, ko }: { messages: SessionMessage[]; provider: ProviderKind; ko: boolean }) {
   return messages.length ? <div className="space-y-5"><Transcript messages={messages} provider={provider} ko={ko}/><Divider>{L(ko, 'Live conversation continues here', '여기서부터 라이브 대화')}</Divider></div> : null;
@@ -475,7 +475,7 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
   if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} attachments={parseAttachments(item.metadata)} timestamp={item.timestamp} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
   if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
   const switched = cliSwitch(item);
-  if (switched) return <Divider>{L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`)}</Divider>;
+  if (switched) return <Divider>{switched.from && switched.to ? L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`) : text}</Divider>;
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
   if (kind === 'error') return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]"><strong><TriangleAlert size={14} className="mr-2 inline"/>{title || L(ko, 'Error', '오류')}</strong><p className="whitespace-pre-wrap break-words">{text}</p></section>;
   return <WorkStep streaming={streaming} item={item} provider={provider} ko={ko}>{children}</WorkStep>;
@@ -484,14 +484,15 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
 const isPrompt = (it: ChatItem) => it.kind === 'message' && it.role === 'user';
 const isFocus = (it: ChatItem) => it.kind === 'artifact' && (it.title === 'focus' || rec(it.metadata)?.focus === true);
 const isCompactBoundary = (it: ChatItem) => it.kind === 'artifact' && it.title === 'compact_boundary';
-/** Where another CLI took the chat over. Everything before it, back to the previous switch, came from `from`. */
-export function cliSwitch(it: ChatItem): { from: ProviderKind; to: ProviderKind } | undefined {
-  const m = it.kind === 'artifact' && it.title === 'cli_switch' ? rec(it.metadata) : undefined, known = (v: unknown): v is ProviderKind => typeof v === 'string' && Object.hasOwn(providerNames, v);
-  return m && known(m.from) && known(m.to) ? { from: m.from, to: m.to } : undefined;
+/** Where another CLI took the chat over. Everything before it, back to the previous switch, came from `from`. A CLI this build does not know is left out, but the switch still counts. */
+export function cliSwitch(it: ChatItem): { from?: ProviderKind; to?: ProviderKind } | undefined {
+  if (it.kind !== 'artifact' || it.title !== 'cli_switch') return undefined;
+  const m = rec(it.metadata), known = (v: unknown) => (typeof v === 'string' && Object.hasOwn(providerNames, v) ? v as ProviderKind : undefined);
+  return { from: known(m?.from), to: known(m?.to) };
 }
 const isBreak = (it: ChatItem) => isPrompt(it) || isCompactBoundary(it) || !!cliSwitch(it);
 /** Switched away and back with nothing said in between. */
-const isIdleSwitch = (it: ChatItem) => { const s = cliSwitch(it); return !!s && s.from === s.to; };
+const isIdleSwitch = (it: ChatItem) => { const s = cliSwitch(it); return !!s?.from && s.from === s.to; };
 const isHiddenArtifact = (it: ChatItem) => isIdleSwitch(it) || (it.kind === 'artifact' && !isCompactBoundary(it) && !it.text?.trim()) || (it.kind === 'reasoning' && !it.text?.trim()) || (it.kind === 'plan' && !it.plan_steps?.length && !it.text?.trim());
 const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_change', 'diff', 'tool_call', 'subagent']);
 
@@ -523,9 +524,20 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
   return { count, active, failed, denied, stopped, breakdown, duration, diff: patches.join('\n') };
 }
 
-const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider, ko, streaming, children }: {
-  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; streaming: boolean; children: ReactNode;
-}) {
+/** What every node of a run needs to draw itself and its nested steps. */
+interface NodeContext { childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming: boolean; activeTurnId?: string; }
+interface ItemNodeProps extends NodeContext { item: ChatItem; bare: boolean; lead?: boolean; live?: boolean; }
+interface ActivityGroupProps extends NodeContext { items: ChatItem[]; }
+
+const isStreamingStep = (it: ChatItem, { streaming, activeTurnId }: NodeContext) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
+const sameContext = (a: NodeContext, b: NodeContext) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.streaming === b.streaming && a.activeTurnId === b.activeTurnId;
+/** `childrenMap` is new on every delta, so its nested steps are compared instead of the map. */
+export const sameItemNode = (a: ItemNodeProps, b: ItemNodeProps) => a.item === b.item && a.bare === b.bare && a.lead === b.lead && a.live === b.live && sameContext(a, b) && sameDescendants(a.item.id, a.childrenMap, b.childrenMap);
+/** Leaves out `children`, which are always new: `renderRun` must build them from these props alone. */
+export const sameActivityGroup = (a: ActivityGroupProps, b: ActivityGroupProps) => sameContext(a, b) && a.items.length === b.items.length && a.items.every((it, i) => it === b.items[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap));
+
+const ActivityGroup = memo(function ActivityGroup({ items, children, ...ctx }: ActivityGroupProps & { children: ReactNode }) {
+  const { childrenMap: descendants, provider, ko } = ctx, streaming = isStreamingStep(items[0], ctx);
   const [open, setOpen] = useState<boolean>(), panel = useId();
   const revealing = useReveal(items, setOpen);
   const { count, active, failed, denied, stopped, breakdown, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
@@ -548,7 +560,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, descendants, provider
       <div className="min-h-0 overflow-hidden">{open !== undefined && <ol className="mx-3 mb-2.5 space-y-2 border-l border-[var(--chat-card-border)] pl-3 pt-1">{Children.map(children, child => <li className="min-w-0">{child}</li>)}</ol>}</div>
     </div>
   </section>;
-});
+}, sameActivityGroup);
 
 const SubagentFold = memo(function SubagentFold({ items, ko, streaming, children }: { items: ChatItem[]; ko: boolean; streaming: boolean; children: ReactNode }) {
   const [open, setOpen] = useState(false), phases = items.map(it => phaseOf(it.status));
@@ -564,25 +576,26 @@ function sameDescendants(id: string, a: Map<string, ChatItem[]>, b: Map<string, 
   return true;
 }
 
+function renderRun(ctx: NodeContext, items: ChatItem[], bare: boolean, lead?: boolean, live?: boolean): ReactNode {
+  if (items.length === 1) return <ItemNode key={items[0].id} item={items[0]} bare={bare} lead={lead} live={live} {...ctx}/>;
+  const node = (it: ChatItem) => <ItemNode key={it.id} item={it} bare {...ctx}/>, parts: ChatItem[][] = [];
+  for (const it of items) { const last = parts[parts.length - 1]; if (last && isSubagentCall(it) && isSubagentCall(last[0])) last.push(it); else parts.push([it]); }
+  return <ActivityGroup key={items[0].id} items={items} {...ctx}>
+    {parts.map(p => p.length === 1 || p.length === items.length ? p.map(node) : <SubagentFold streaming={isStreamingStep(p[0], ctx)} key={p[0].id} items={p} ko={ctx.ko}>{p.map(node)}</SubagentFold>)}
+  </ActivityGroup>;
+}
+
+const ItemNode = memo(function ItemNode({ item, bare, lead, live, ...ctx }: ItemNodeProps) {
+  const { childrenMap, provider, ko, redacted, activeTurnId } = ctx, nested = childrenMap.get(item.id), streaming = isStreamingStep(item, ctx);
+  return <ItemAnchor id={item.id}><Block item={item} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} live={live && streaming} streaming={streaming} activeTurnId={item.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(ctx, sub, true))}</Block></ItemAnchor>;
+}, sameItemNode);
+
 const RunRow = memo(function RunRow({ run, childrenMap, provider, skin, ko, redacted, lead, live, streaming, gap, activeTurnId }: {
   /** Set when another CLI than the one that has the chat now said this. */
   skin?: ProviderKind;
   run: ChatItem[]; childrenMap: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; redacted?: boolean; lead: boolean; live: boolean; streaming: boolean; gap: string; activeTurnId?: string;
 }) {
-  const stepStreaming = (it: ChatItem) => streaming && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId);
-  const renderItem = (it: ChatItem, bare: boolean, iLead?: boolean, iLive?: boolean): ReactNode => {
-    const nested = childrenMap.get(it.id);
-    return <ItemAnchor key={it.id} id={it.id}><Block item={it} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={iLead} live={iLive && stepStreaming(it)} streaming={stepStreaming(it)} activeTurnId={it.turn_id === activeTurnId ? activeTurnId : undefined}>{nested && activityRuns(nested).map(sub => renderRun(sub, true))}</Block></ItemAnchor>;
-  };
-  const renderRun = (items: ChatItem[], bare: boolean, rLead?: boolean, rLive?: boolean): ReactNode => {
-    if (items.length === 1) return renderItem(items[0], bare, rLead, rLive);
-    const parts: ChatItem[][] = [];
-    for (const it of items) { const last = parts[parts.length - 1]; if (last && isSubagentCall(it) && isSubagentCall(last[0])) last.push(it); else parts.push([it]); }
-    return <ActivityGroup streaming={stepStreaming(items[0])} key={items[0].id} items={items} descendants={childrenMap} provider={provider} ko={ko}>
-      {parts.map(p => p.length === 1 || p.length === items.length ? p.map(it => renderItem(it, true)) : <SubagentFold streaming={stepStreaming(p[0])} key={p[0].id} items={p} ko={ko}>{p.map(it => renderItem(it, true))}</SubagentFold>)}
-    </ActivityGroup>;
-  };
-  const block = renderRun(run, false, lead, live);
+  const block = renderRun({ childrenMap, provider, ko, redacted, streaming, activeTurnId }, run, false, lead, live);
   return <div className={gap} data-provider-skin={skin}>{run[0].kind === 'message' || isCompactBoundary(run[0]) || cliSwitch(run[0]) ? block : <AssistantRow provider={provider} lead={lead} streaming={live}>{block}</AssistantRow>}</div>;
 }, (a, b) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.lead === b.lead && a.live === b.live && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.skin === b.skin && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
@@ -784,27 +797,46 @@ function turnsByLastRow(rows: ChatItem[][]) {
   return new Map(turns.map(t => [t.last, t]));
 }
 
+/** Nests items under the call that started them. An item whose parents lead back to itself stays at the top level, or nothing would draw it. */
+export function chatTree(items: ChatItem[]) {
+  const parents = new Map<string, ChatItem>(), parentIds = new Map<string, string>(), shown: ChatItem[] = [];
+  for (const it of items) {
+    if (it.kind !== 'tool_call' && it.kind !== 'subagent') continue;
+    parents.set(it.id, it); const tid = rec(it.metadata)?.tool_use_id; if (typeof tid === 'string') parents.set(tid, it);
+  }
+  let focus: string | undefined;
+  for (const it of items) {
+    if (isPrompt(it)) focus = undefined;
+    if (isFocus(it)) { focus = it.text?.trim().split('\n', 1)[0] || focus; continue; }
+    if (isHiddenArtifact(it)) continue;
+    shown.push(it);
+    const parent = it.parent_tool_use_id && parents.get(it.parent_tool_use_id);
+    if (parent) parentIds.set(it.id, parent.id);
+  }
+  // Each id is walked once: a walk stops at the first id an earlier one has settled.
+  const settled = new Set<string>();
+  for (const start of Array.from(parentIds.keys())) {
+    const walk = new Set<string>();
+    let id: string | undefined = start;
+    while (id && !settled.has(id) && !walk.has(id)) { walk.add(id); id = parentIds.get(id); }
+    while (id && walk.has(id)) { const up = parentIds.get(id); parentIds.delete(id); walk.delete(id); settled.add(id); id = up; }
+    for (const done of walk) settled.add(done);
+  }
+  const roots: ChatItem[] = [], childMap = new Map<string, ChatItem[]>();
+  for (const it of shown) {
+    const up = parentIds.get(it.id), siblings = up === undefined ? roots : childMap.get(up);
+    if (siblings) siblings.push(it); else childMap.set(up!, [it]);
+  }
+  return { roots, childMap, parentIds, focus };
+}
+
 export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection }: {
   selection?: TapeSelection;
   items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
   const [limit, setLimit] = useState(WINDOW_STEP);
   const { rows, turns, children, focus, parentIds, cwd } = useMemo(() => {
-    const parentIds = new Map<string, string>();
-    const parents = new Map<string, ChatItem>(), roots: ChatItem[] = [], childMap = new Map<string, ChatItem[]>();
-    for (const it of items) {
-      if (it.kind !== 'tool_call' && it.kind !== 'subagent') continue;
-      parents.set(it.id, it); const tid = rec(it.metadata)?.tool_use_id; if (typeof tid === 'string') parents.set(tid, it);
-    }
-    let curFocus: string | undefined;
-    for (const it of items) {
-      if (isPrompt(it)) curFocus = undefined;
-      if (isFocus(it)) { curFocus = it.text?.trim().split('\n', 1)[0] || curFocus; continue; }
-      if (isHiddenArtifact(it)) continue;
-      const parent = it.parent_tool_use_id && parents.get(it.parent_tool_use_id);
-      if (!parent || parent === it) roots.push(it);
-      else { parentIds.set(it.id, parent.id); const g = childMap.get(parent.id); if (g) g.push(it); else childMap.set(parent.id, [it]); }
-    }
+    const { roots, childMap, parentIds, focus: curFocus } = chatTree(items);
     const rows = activityRuns(roots);
     return { rows, turns: turnsByLastRow(rows), children: childMap, focus: curFocus, parentIds, cwd: items.find(it => it.cwd)?.cwd };
   }, [items]);
@@ -813,13 +845,14 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     for (let i = rows.length - 1; i >= 0; i--) { out[i] = at; at = cliSwitch(rows[i][0])?.from ?? at; }
     return out;
   }, [rows, provider]);
-  const reveal = useMemo(() => {
-    if (!selection) return null;
+  // `parentIds` is new on every delta. The key keeps the context value, and so all its readers, still while the path is the same.
+  const pathKey = useMemo(() => {
     const path = new Set<string>();
-    let id: string | undefined = selection.id;
+    let id = selection?.id;
     while (id && !path.has(id)) { path.add(id); id = parentIds.get(id); }
-    return { selection, path };
+    return JSON.stringify(Array.from(path));
   }, [selection, parentIds]);
+  const reveal = useMemo(() => (selection ? { selection, path: new Set<string>(JSON.parse(pathKey)) } : null), [selection, pathKey]);
   const targetRow = reveal ? rows.findIndex(run => run.some(item => reveal.path.has(item.id))) : -1;
   useLayoutEffect(() => {
     if (targetRow >= 0) setLimit(n => Math.max(n, rows.length - targetRow));
