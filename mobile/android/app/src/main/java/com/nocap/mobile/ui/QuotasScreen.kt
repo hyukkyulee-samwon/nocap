@@ -2842,10 +2842,14 @@ internal fun BankedResetReminderConfigurator(
     var testFailed by remember { mutableStateOf(false) }
     var testFeedbackSeq by remember { mutableIntStateOf(0) }
     LaunchedEffect(testFeedbackSeq) {
-        if (testFeedback != null) {
+        // A failure says what to fix, so it stays until the next tap or until the permission changes.
+        if (testFeedback != null && !testFailed) {
             delay(3_500)
             testFeedback = null
         }
+    }
+    LaunchedEffect(ui.notificationPermissionGranted) {
+        if (testFailed) testFeedback = null
     }
     val selected = remember(ui.bankedResetReminderMinutes) {
         BankedResetReminderRules.normalizeLeadMinutes(ui.bankedResetReminderMinutes)
@@ -2853,6 +2857,7 @@ internal fun BankedResetReminderConfigurator(
     val options = remember(selected) {
         BankedResetReminderRules.normalizeLeadMinutes(BankedResetReminderRules.PRESET_LEAD_MINUTES + selected)
     }
+    var lastIntervalHint by remember(selected) { mutableStateOf(false) }
     Surface(
         modifier.fillMaxWidth(),
         shape = RoundedCornerShape(10.dp),
@@ -2861,6 +2866,8 @@ internal fun BankedResetReminderConfigurator(
         border = BorderStroke(1.dp, tokens.border),
     ) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // First, because without it the times below are only approximate.
+            ExactAlarmAssist()
             ui.nextBankedResetReminderAtMs?.takeIf { it > System.currentTimeMillis() }?.let { nextAt ->
                 Row(
                     Modifier.fillMaxWidth(),
@@ -2888,9 +2895,24 @@ internal fun BankedResetReminderConfigurator(
                         selected = on,
                         removable = minutes !in BankedResetReminderRules.PRESET_LEAD_MINUTES,
                     ) {
-                        if (onToggleMinute != null) onToggleMinute(minutes)
-                        else onUpdate(true, if (on) selected - minutes else selected + minutes)
+                        when {
+                            // Removing it would turn reminders off and collapse this picker under the finger.
+                            on && selected.size == 1 -> lastIntervalHint = true
+                            onToggleMinute != null -> onToggleMinute(minutes)
+                            else -> onUpdate(true, if (on) selected - minutes else selected + minutes)
+                        }
                     }
+                }
+            }
+            if (lastIntervalHint) {
+                Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                    Caption(
+                        tr(
+                            "간격은 최소 1개 필요합니다. 알람을 끄려면 위 스위치를 사용하세요.",
+                            "Keep at least one interval. Use the switch above to turn reminders off.",
+                        ),
+                        maxLines = 3,
+                    )
                 }
             }
             ReminderCustomMinuteInput { minutes ->
@@ -2933,7 +2955,6 @@ internal fun BankedResetReminderConfigurator(
                     }
                 }
             }
-            ExactAlarmAssist()
         }
     }
 }
@@ -3047,7 +3068,10 @@ private fun ReminderCustomMinuteInput(onAdd: (Int) -> Unit) {
                     textStyle = type.bodySmall.copy(color = tokens.ink),
                     cursorBrush = SolidColor(tokens.ink),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    keyboardActions = KeyboardActions(
+                        // With nothing typed, Done only closes the keyboard.
+                        onDone = { if (input.isEmpty()) focusManager.clearFocus() else submit() },
+                    ),
                     decorationBox = { field ->
                         Row(
                             Modifier.heightIn(min = 38.dp).padding(horizontal = 10.dp),
@@ -3099,7 +3123,7 @@ private fun ReminderCustomMinuteInput(onAdd: (Int) -> Unit) {
     }
 }
 
-/** Offers Android 12+'s exact alarm setting while it is off. Reminders still fire without it, only less punctually. */
+/** Offers Android 12+'s exact alarm setting while it is off. Without it Android may hold a reminder for up to an hour. */
 @Composable
 internal fun ExactAlarmAssist() {
     val context = LocalContext.current
@@ -3122,8 +3146,8 @@ internal fun ExactAlarmAssist() {
             )
             Caption(
                 tr(
-                    "허용하지 않아도 일반 알람은 울리지만 절전(Doze) 중에는 지연될 수 있습니다. 15분·3분 전 알람이 정각에 울리도록 허용을 권장합니다.",
-                    "General alarms still work without this, though Doze battery saving can delay short intervals (15m/3m). Allow exact timing for punctual alerts.",
+                    "지금은 알람이 최대 1시간가량 늦게 울려 리셋권 만료를 놓칠 수 있습니다. 제시간에 울리도록 허용해 주세요.",
+                    "Reminders can arrive about an hour late right now and miss the expiry. Allow this so they fire on time.",
                 ),
                 maxLines = 4,
             )
