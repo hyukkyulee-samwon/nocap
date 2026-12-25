@@ -24,7 +24,21 @@ internal data class RelayHandoffState(
     val error: String? = null,
     val completed: Boolean = false,
     val message: String? = null,
-)
+    /** A launch from this preview got no answer, so the handoff may already exist on the Mac. */
+    val unconfirmed: Boolean = false,
+    /** The Mac will not launch this preview any more. */
+    val previewStale: Boolean = false,
+) {
+    /**
+     * Retrying launches the same preview again, which keeps the edits and lets the Mac recognise the repeat.
+     * Only without a usable preview does it ask for a new one.
+     */
+    val retryLaunches: Boolean get() = preview != null && !previewStale
+
+    companion object {
+        fun isStalePreview(code: String?): Boolean = code in setOf("preview_expired", "preview_mismatch", "preview_required")
+    }
+}
 
 private val Provider.relayName get() = if (this == Provider.Claude) "Claude" else label
 
@@ -140,17 +154,8 @@ internal fun RelayHandoffSheet(
                 OutlinedTextField(prompt, { editedPrompt = it }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
                     enabled = !state.executing, label = { Text(stringResource(R.string.relay_prompt)) })
             }
-            HorizontalDivider()
-            state.error?.let { errMsg ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(errorText(errMsg), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    TextButton(onClick = onRetry, enabled = canWrite && !state.executing) {
-                        Text(stringResource(R.string.relay_retry))
-                    }
-                }
-            }
-            Button(onClick = {
+            val canLaunch = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || prompt.isNotBlank())
+            fun launch() {
                 if (chosen != null) onContinue(RemoteRelayExecuteReq(
                     sourceThreadId = state.source.sourceThreadId, sourceProvider = preview.sourceProvider,
                     sourceSessionId = state.source.sourceSessionId, targetProvider = chosen, cwd = preview.cwd,
@@ -158,7 +163,19 @@ internal fun RelayHandoffSheet(
                     customPrompt = prompt.trim().ifEmpty { null }, preserveRemoteShared = preview.preserveRemoteShared,
                     previewId = preview.previewId,
                 ))
-            }, enabled = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || prompt.isNotBlank()),
+            }
+            HorizontalDivider()
+            state.error?.let { errMsg ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(errorText(errMsg), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { if (state.retryLaunches) launch() else onRetry() },
+                        enabled = if (state.retryLaunches) canLaunch else canWrite && !state.executing) {
+                        Text(stringResource(R.string.relay_retry))
+                    }
+                }
+            }
+            Button(onClick = ::launch, enabled = canLaunch,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp), shape = skin.buttonShape) {
                 if (state.executing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                 else Text(if (chosen == null) stringResource(R.string.relay_no_target)

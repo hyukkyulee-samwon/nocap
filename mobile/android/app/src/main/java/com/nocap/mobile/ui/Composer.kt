@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.widget.Toast
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
@@ -78,11 +80,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import java.io.File
 import java.util.Locale
-import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -114,7 +117,7 @@ internal fun Composer(
     thread: HarnessThreadSummary, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
     allowApprovals: Boolean, settings: ProviderSettings, turnSettings: ProviderSettings?, rateLimit: LiveRateLimit?,
     onSendTurn: (String, ProviderSettings?, List<AttachmentRef>) -> Boolean, onSettings: (ProviderSettings) -> Unit, studio: NocapViewModel, skin: ProviderChatSkin,
-    draftState: MutableState<TextFieldValue>, voice: VoiceController, voiceInputPaused: Boolean,
+    draft: Draft, voice: VoiceController, voiceInputPaused: Boolean,
     onSteerQueued: (String) -> Unit, onLocalCommand: (ChatCommand) -> Boolean, imeVisible: Boolean = false,
 ) {
     if (!allowWrite) {
@@ -122,7 +125,7 @@ internal fun Composer(
         return
     }
     val context = LocalContext.current
-    var value by draftState
+    var value by draft
     var manualPalette by rememberSaveable(thread.threadId) { mutableStateOf<Boolean?>(null) }
     // What a palette opened from a button lists: every command for "/", skills first for "$".
     var manualTrigger by rememberSaveable(thread.threadId) { mutableStateOf("/") }
@@ -151,16 +154,18 @@ internal fun Composer(
         }
     }
 
+    fun toast(message: Int) = Toast.makeText(context, context.getString(message), Toast.LENGTH_SHORT).show()
+    fun toastLimit() = Toast.makeText(context,
+        context.getString(R.string.attachment_error_limit, AttachmentRules.MAX_ATTACHMENTS), Toast.LENGTH_SHORT).show()
+
     fun startAudioMemoRecording() {
         if (activeRecorder != null) return
         voice.cancelListening()
-        val outputFile = File(studio.attachmentsDir(), "staged-${UUID.randomUUID()}.m4a")
-        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(context)
-        } else {
-            @Suppress("DEPRECATION") MediaRecorder()
-        }
-        val started = runCatching {
+        val outputFile = studio.newRecordingFile()
+        var recorder: MediaRecorder? = null
+        try {
+            recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
+                else @Suppress("DEPRECATION") MediaRecorder()
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -169,11 +174,10 @@ internal fun Composer(
             recorder.setOutputFile(outputFile.absolutePath)
             recorder.prepare()
             recorder.start()
-        }.isSuccess
-        if (!started) {
-            runCatching { recorder.release() }
+        } catch (_: Exception) {
+            runCatching { recorder?.release() }
             runCatching { outputFile.delete() }
-            Toast.makeText(context, context.getString(R.string.attachment_error_record), Toast.LENGTH_SHORT).show()
+            toast(R.string.attachment_error_record)
             return
         }
         recordingFile = outputFile
@@ -189,14 +193,15 @@ internal fun Composer(
         recordingFile = null
         recordingStartedMs = 0L
         recordingElapsedSec = 0
+        // Throws if nothing has been recorded yet.
         val stopped = runCatching { recorder.stop() }.isSuccess
         runCatching { recorder.release() }
         if (stopped && file != null && file.isFile && file.length() > 0L) {
             val name = "voice-memo-${System.currentTimeMillis() / 1000L}.m4a"
-            studio.stageAndUploadFile(thread.threadId, file, name, "audio/mp4")
+            if (!studio.stageAndUploadFile(thread.threadId, file, name, "audio/mp4")) toastLimit()
         } else {
             if (file != null) runCatching { file.delete() }
-            Toast.makeText(context, context.getString(R.string.attachment_error_record), Toast.LENGTH_SHORT).show()
+            toast(R.string.attachment_error_record)
         }
     }
 
@@ -207,23 +212,29 @@ internal fun Composer(
         }
     }
     DisposableEffect(thread.threadId) {
-        onDispose { releaseRecorder(deleteFile = true) }
+        onDispose {
+            releaseRecorder(deleteFile = true)
+            // The draft outlives this field, but the syllable its keyboard was composing does not.
+            draft.value = draft.value.copy(composition = null)
+        }
     }
 
-    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(8)) { uris ->
-        for (uri in uris) studio.stageAndUploadUri(thread.threadId, uri)
+    // Android cuts off the microphone in the background, so what was said by then is attached instead of lost.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { stopAndAttachAudioMemo() }
+
+    fun attachPicked(uris: List<Uri>) {
+        if (!studio.stageAndUploadUris(thread.threadId, uris)) toastLimit()
     }
-    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        for (uri in uris) studio.stageAndUploadUri(thread.threadId, uri)
-    }
+    val mediaPicker = rememberLauncherForActivityResult(
+        remember { ActivityResultContracts.PickMultipleVisualMedia(AttachmentRules.MAX_ATTACHMENTS) }, ::attachPicked)
+    val docPicker = rememberLauncherForActivityResult(remember { ActivityResultContracts.OpenMultipleDocuments() }, ::attachPicked)
     val recordPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startAudioMemoRecording()
-        else Toast.makeText(context, context.getString(R.string.attachment_permission_denied), Toast.LENGTH_SHORT).show()
+        else toast(R.string.attachment_permission_denied)
     }
 
-    val pendingAttachments = studio.attachmentsFor(thread.threadId)
-    val readyAttachments = remember(pendingAttachments) { pendingAttachments.filter { it.isReady } }
-    val hasUploading = remember(pendingAttachments) { pendingAttachments.any { it.uploading } }
+    val attachments = draft.attachments
+    val attachmentsReady = ComposerRules.attachmentsReady(attachments)
 
     val focus = remember { FocusRequester() }
     val turn = thread.activeTurnId
@@ -234,62 +245,25 @@ internal fun Composer(
     val canDictate = usable && (idle || canSteer) && !voiceInputPaused && !recordingMemo
     val provider = thread.provider
     val action = remember(value.text, provider) { ComposerRules.dispatch(value.text, provider) }
+    // Whether the last message arrived is still being worked out. Its text may yet come back to the field.
+    val settlingLastSend = studio.commandFor("composer:${thread.threadId}")?.awaitingSnapshot == true
     fun canSubmitFor(text: String, current: ChatCommand = ComposerRules.dispatch(text, provider)) = when (current) {
         // Another provider's side command is explained above the field, never sent.
         is ChatCommand.Hint -> false
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle)
-        ChatCommand.Send -> usable && when {
-            canSteer -> !hasUploading && ComposerRules.canSubmit(text)
-            idle -> ComposerRules.canSubmit(text, hasReadyAttachments = readyAttachments.isNotEmpty(), hasUploading = hasUploading)
+        ChatCommand.Send -> usable && !settlingLastSend && attachmentsReady && when {
+            canSteer -> ComposerRules.canSubmit(text)
+            idle -> ComposerRules.canSubmit(text, hasReadyAttachments = attachments.isNotEmpty())
             else -> false
-        }
-    }
-    val owner = "composer:${thread.threadId}"
-    val command = studio.commandFor(owner)
-    // The text on its way to the Mac. The field is cleared as it leaves, and gets it back if the send does not go through.
-    var pendingDraft by rememberSaveable(thread.threadId) { mutableStateOf<String?>(null) }
-    var pendingSentAttachments by remember(thread.threadId) { mutableStateOf<List<PendingAttachment>>(emptyList()) }
-    LaunchedEffect(command) {
-        val draft = pendingDraft
-        val sentAtts = pendingSentAttachments
-        fun restore() {
-            if (draft != null && draft.isNotEmpty()) {
-                // Anything typed while waiting is kept, below what failed to send.
-                val text = if (value.text.isBlank()) draft else draft + "\n" + value.text
-                value = TextFieldValue(text, TextRange(text.length))
-            }
-            if (sentAtts.isNotEmpty()) {
-                studio.restorePendingAttachments(thread.threadId, sentAtts)
-            }
-        }
-        if (command == null) {
-            // Forgotten before any answer came, by a disconnect or an app restart.
-            pendingDraft = null
-            pendingSentAttachments = emptyList()
-            restore()
-            return@LaunchedEffect
-        }
-        val ack = command.ack ?: return@LaunchedEffect
-        pendingDraft = null
-        pendingSentAttachments = emptyList()
-        if (!ack.ok) restore() else {
-            val sent = when (val message = command.message) {
-                is WsClientMsg.SendTurn -> message.prompt
-                is WsClientMsg.SteerTurn -> message.prompt
-                else -> null
-            }
-            // A send that timed out had its text put back; a late ack means it was delivered after all.
-            if (draft == null && ComposerRules.promptForSend(value.text) == sent) value = TextFieldValue()
-            studio.consumeCommand(owner, command.id)
         }
     }
 
     fun submit(overrideDraft: String? = null) {
-        val draft = overrideDraft ?: value.text
-        val current = ComposerRules.dispatch(draft, provider)
-        if (!canSubmitFor(draft, current)) return
+        val typed = overrideDraft ?: value.text
+        val current = ComposerRules.dispatch(typed, provider)
+        if (!canSubmitFor(typed, current)) return
         if (current != ChatCommand.Send) {
             if (onLocalCommand(current)) {
                 value = TextFieldValue()
@@ -297,19 +271,14 @@ internal fun Composer(
             }
             return
         }
-        val text = ComposerRules.promptForSend(draft)
-        val sendingAttachments = if (canSteer && turn != null) emptyList() else readyAttachments
+        val text = ComposerRules.promptForSend(typed)
+        val sendingAttachments = if (canSteer && turn != null) emptyList() else attachments
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
             else onSendTurn(text, turnSettings, sendingAttachments.mapNotNull { it.toRef() })
         if (queued) {
             if (canSteer && turn != null) onSteerQueued(turn)
             // Clears even mid-composition: the composing syllable was part of what was sent.
-            pendingDraft = draft
-            pendingSentAttachments = sendingAttachments
-            if (sendingAttachments.isNotEmpty()) {
-                studio.clearPendingAttachments(thread.threadId)
-            }
-            value = TextFieldValue()
+            studio.draftSent(thread.threadId, typed, sendingAttachments)
         }
     }
 
@@ -465,12 +434,19 @@ internal fun Composer(
                         onStopAndAttach = ::stopAndAttachAudioMemo,
                     )
                 }
-                if (pendingAttachments.isNotEmpty()) {
+                if (attachments.isNotEmpty()) {
                     AttachmentPreviewStrip(
-                        attachments = pendingAttachments,
+                        attachments = attachments,
                         skin = skin,
+                        onRetry = { studio.retryAttachment(thread.threadId, it) },
                         onRemove = { studio.removePendingAttachment(thread.threadId, it) },
                     )
+                    // Files put back by a failed send can join ones added since.
+                    if (attachments.size > AttachmentRules.MAX_ATTACHMENTS) {
+                        Text(stringResource(R.string.attachment_error_limit, AttachmentRules.MAX_ATTACHMENTS),
+                            Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp), color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelMedium)
+                    }
                 }
                 val textStyle = skin.prose.copy(color = skin.ink, fontSize = 15.5.sp, lineHeight = 23.sp)
                 var expandedInput by rememberSaveable(thread.threadId) { mutableStateOf(false) }
@@ -544,7 +520,7 @@ internal fun Composer(
                         val attachLabel = stringResource(R.string.attachment_add)
                         VoiceTooltip(attachLabel) {
                             IconButton(
-                                onClick = { showAttachSheet = true },
+                                onClick = { if (studio.attachmentRoom(thread.threadId) > 0) showAttachSheet = true else toastLimit() },
                                 enabled = canAttach && !dictating,
                                 modifier = Modifier.semantics { contentDescription = attachLabel },
                             ) {
@@ -592,7 +568,7 @@ internal fun Composer(
                         }
                         if (sending) {
                             ComposerButton(skin, Icons.Default.ArrowUpward, stringResource(if (canSteer) R.string.steer else R.string.send),
-                                quiet = false, enabled = submitEnabled, busy = studio.commandPending && pendingDraft != null,
+                                quiet = false, enabled = submitEnabled, busy = studio.commandPending && draft.sent != null,
                                 onClick = ::submitDisplayedText)
                         }
                     }
@@ -785,6 +761,7 @@ private fun AudioMemoRecorderBar(
 private fun AttachmentPreviewStrip(
     attachments: List<PendingAttachment>,
     skin: ProviderChatSkin,
+    onRetry: (String) -> Unit,
     onRemove: (String) -> Unit,
 ) {
     Row(
@@ -794,7 +771,7 @@ private fun AttachmentPreviewStrip(
             .padding(start = 10.dp, end = 10.dp, top = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (att in attachments) {
+        for (att in attachments) key(att.localId) {
             val isError = att.error != null
             val borderColor = if (isError) MaterialTheme.colorScheme.error else skin.chipBorder
             Surface(
@@ -802,9 +779,12 @@ private fun AttachmentPreviewStrip(
                 color = skin.chip,
                 border = BorderStroke(1.dp, borderColor),
             ) {
-                if (att.kind == "image" && att.localPath.isNotEmpty()) {
+                // A failed one needs the room to say why.
+                if (att.kind == "image" && att.localPath.isNotEmpty() && !isError) {
+                    var undecodable by remember(att.localPath) { mutableStateOf(false) }
                     val thumb by produceState<Bitmap?>(initialValue = null, att.localPath) {
-                        value = withContext(Dispatchers.IO) { decodeSampledBitmap(att.localPath, 160) }
+                        val decoded = withContext(Dispatchers.IO) { decodeSampledBitmap(att.localPath, 160) }
+                        if (decoded != null) value = decoded else undecodable = true
                     }
                     Box(Modifier.size(64.dp)) {
                         if (thumb != null) {
@@ -816,7 +796,8 @@ private fun AttachmentPreviewStrip(
                             )
                         } else {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = skin.accentInk)
+                                if (undecodable) Icon(Icons.Default.PhotoLibrary, att.name, Modifier.size(22.dp), tint = skin.accentInk)
+                                else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = skin.accentInk)
                             }
                         }
                         if (att.uploading) {
@@ -825,13 +806,6 @@ private fun AttachmentPreviewStrip(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
-                            }
-                        } else if (isError) {
-                            Box(
-                                Modifier.fillMaxSize().background(MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(Icons.Default.ErrorOutline, att.error, Modifier.size(20.dp), tint = Color.White)
                             }
                         }
                         Surface(
@@ -847,7 +821,7 @@ private fun AttachmentPreviewStrip(
                     }
                 } else {
                     Row(
-                        Modifier.height(64.dp).widthIn(min = 136.dp, max = 210.dp).padding(start = 10.dp, end = 4.dp),
+                        Modifier.height(64.dp).widthIn(min = 136.dp, max = if (isError) 270.dp else 210.dp).padding(start = 10.dp, end = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -882,9 +856,12 @@ private fun AttachmentPreviewStrip(
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (isError) MaterialTheme.colorScheme.error else skin.inkMuted,
-                                maxLines = 1,
+                                maxLines = if (isError) 2 else 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                        if (att.canRetry) IconButton(onClick = { onRetry(att.localId) }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.Refresh, stringResource(R.string.attachment_retry), Modifier.size(18.dp), tint = skin.accentInk)
                         }
                         IconButton(onClick = { onRemove(att.localId) }, modifier = Modifier.size(28.dp)) {
                             Icon(Icons.Default.Close, stringResource(R.string.attachment_remove), Modifier.size(16.dp), tint = skin.inkMuted)
@@ -911,9 +888,8 @@ private fun settingsBadge(settings: ProviderSettings, capability: ProviderCapabi
     val chosen = settings.model ?: option?.id.takeIf { settings is ProviderSettings.Antigravity }
     val model = (chosen ?: running)?.let { SettingsRules.modelName(it, names) } ?: option?.displayName
         ?: stringResource(R.string.model_default)
-    val hasEfforts = if (settings is ProviderSettings.Claude) option == null || option.supportedEfforts.isNotEmpty()
-        else option?.supportedEfforts.orEmpty().isNotEmpty()
-    val effort = (settings.effort ?: option?.defaultEffort)?.takeIf { hasEfforts }?.let { valueLabel(it) }
+    val efforts = option?.supportedEfforts ?: if (settings is ProviderSettings.Claude) SettingsRules.claudeEfforts else emptyList()
+    val effort = SettingsRules.effectiveEffort(settings.effort, efforts, option?.defaultEffort)?.let { valueLabel(it) }
     return listOfNotNull(model, effort).joinToString(" · ")
 }
 

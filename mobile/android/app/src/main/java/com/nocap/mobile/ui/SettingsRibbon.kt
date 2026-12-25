@@ -195,7 +195,6 @@ internal fun SettingsRibbon(
     } else null
     fun modelFor(id: String?) = if (id == null) inheritedModel ?: models.find { it.isDefault } else models.find { it.id == id }
     val model = modelFor(settings.model)
-    fun claudeEfforts(option: ModelOption?) = option?.supportedEfforts ?: listOf("low", "medium", "high", "xhigh", "max")
     val names = remember(models) { models.associate { it.id to it.displayName } }
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -214,7 +213,7 @@ internal fun SettingsRibbon(
     }
     val efforts = when (settings) {
         is ProviderSettings.Codex -> model?.supportedEfforts.orEmpty()
-        is ProviderSettings.Claude -> claudeEfforts(model)
+        is ProviderSettings.Claude -> model?.supportedEfforts ?: SettingsRules.claudeEfforts
         is ProviderSettings.Antigravity -> model?.supportedEfforts.orEmpty()
     }
     val effortChoices = listOf(Choice(null, defaultLabel, model?.defaultEffort?.let { valueLabel(it) })) +
@@ -226,20 +225,19 @@ internal fun SettingsRibbon(
     }, listOf(defaultModel) + modelChoices) { id ->
         val target = modelFor(id)
         onChange(when (settings) {
-            // Carry over only what the new model still supports.
+            // The chosen effort stays, for when a model that has it is picked again.
             is ProviderSettings.Codex -> settings.copy(model = id,
-                effort = settings.effort?.takeIf { it in target?.supportedEfforts.orEmpty() },
                 serviceTier = settings.serviceTier?.takeIf { tier -> target?.serviceTiers.orEmpty().any { it.id == tier } })
-            is ProviderSettings.Claude -> settings.copy(model = id, effort = settings.effort?.takeIf { it in claudeEfforts(target) })
-            is ProviderSettings.Antigravity -> settings.copy(model = id,
-                effort = settings.effort?.takeIf { it in target?.supportedEfforts.orEmpty() })
+            is ProviderSettings.Claude -> settings.copy(model = id)
+            is ProviderSettings.Antigravity -> settings.copy(model = id)
         })
     }
-    val effortSection = Section(stringResource(R.string.setting_effort), settings.effort, effortChoices) { effort ->
+    val effort = SettingsRules.effectiveEffort(settings.effort, efforts, model?.defaultEffort)
+    val effortSection = Section(stringResource(R.string.setting_effort), effort.takeIf { settings.effort != null }, effortChoices) { chosen ->
         onChange(when (settings) {
-            is ProviderSettings.Codex -> settings.copy(effort = effort)
-            is ProviderSettings.Claude -> settings.copy(effort = effort)
-            is ProviderSettings.Antigravity -> settings.copy(effort = effort)
+            is ProviderSettings.Codex -> settings.copy(effort = chosen)
+            is ProviderSettings.Claude -> settings.copy(effort = chosen)
+            is ProviderSettings.Antigravity -> settings.copy(effort = chosen)
         })
     }
 
@@ -249,7 +247,7 @@ internal fun SettingsRibbon(
     // With nothing chosen, the chip names the model the thread is actually running.
     }?.let { SettingsRules.modelName(it, names) } ?: runningModel?.takeIf { it.isNotBlank() }?.let { SettingsRules.modelName(it, names) }
         ?: model?.displayName ?: stringResource(R.string.model_default)
-    val effortLabel = (settings.effort ?: model?.defaultEffort)?.takeIf { efforts.isNotEmpty() }?.let { valueLabel(it) }
+    val effortLabel = effort?.let { valueLabel(it) }
 
     val accessSections: List<Section>
     val accessLabel: String

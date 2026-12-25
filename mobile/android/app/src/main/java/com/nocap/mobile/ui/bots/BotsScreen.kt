@@ -2,7 +2,10 @@
 
 package com.nocap.mobile.ui.bots
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -42,6 +45,28 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+
+private const val FOCUS_HIGHLIGHT_MS = 2_500L
+
+/** The list position of the deep-linked card below [leadingItems] other rows, or null while it is not on the list. */
+internal fun botsFocusIndex(ui: BotsUiState, leadingItems: Int): Int? {
+    val row = when (ui.subTab) {
+        BotsSubTab.NeedsYou -> ui.focusedNeedsYouId?.let { id ->
+            (ui.pendingNeedsYou + ui.resolvedNeedsYou).indexOfFirst { it.id == id }
+        }
+        BotsSubTab.Bots -> ui.focusedBotId?.let { id -> ui.bots.indexOfFirst { it.id == id } }
+    }
+    return row?.takeIf { it >= 0 }?.let { it + leadingItems }
+}
+
+/** A ring that fades in and out. Pending cards already look active, so they need more than that to stand out. */
+@Composable
+private fun Modifier.focusRing(focused: Boolean): Modifier {
+    val alpha by animateFloatAsState(if (focused) 1f else 0f, tween(300), label = "bots_focus_ring")
+    if (alpha == 0f) return this
+    return border(4.dp, LocalInstrumentTokens.current.signalOrange.copy(alpha = alpha), RoundedCornerShape(10.dp))
+}
 
 /**
  * Convenience entry point for `MainStudioScreen` (`home.tab == 3`).
@@ -102,6 +127,23 @@ fun BotsScreen(
     val tokens = LocalInstrumentTokens.current
     val now = remember(ui.snapshot?.generatedAt, ui.refreshing, ui.loading) { Instant.now() }
 
+    val showScopeStrip = !permissions.online || permissions.scopeMode != BotScopeMode.FullAccess
+    val showFeedback = ui.error != null || ui.notice != null
+    val focusIndex = botsFocusIndex(ui, 1 + (if (showScopeStrip) 1 else 0) + (if (showFeedback) 1 else 0))
+    LaunchedEffect(ui.focusToken, focusIndex) {
+        if (focusIndex == null) return@LaunchedEffect
+        // The rows may have arrived in this same pass. The list has to lay them out before it can scroll there.
+        withFrameNanos { }
+        listState.animateScrollToItem(focusIndex)
+    }
+    // Apart from the scroll, so a row appearing above does not restart it. A sheet over the card holds it back.
+    val focusVisible = focusIndex != null && ui.selectedSheetBot == null
+    LaunchedEffect(ui.focusToken, focusVisible) {
+        if (!focusVisible) return@LaunchedEffect
+        delay(FOCUS_HIGHLIGHT_MS)
+        controller.clearFocus(ui.focusToken)
+    }
+
     Box(modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -119,13 +161,13 @@ fun BotsScreen(
                 )
             }
 
-            if (!permissions.online || permissions.scopeMode != BotScopeMode.FullAccess) {
+            if (showScopeStrip) {
                 item(key = "bots_scope_strip") {
                     BotsScopeLockBanner(permissions = permissions, strings = strings)
                 }
             }
 
-            if (ui.error != null || ui.notice != null) {
+            if (showFeedback) {
                 item(key = "bots_feedback") {
                     BotsFeedbackStrip(
                         error = ui.error?.let(strings::errorMessage),
@@ -171,6 +213,7 @@ fun BotsScreen(
                                 privacy = privacy,
                                 nextRunText = nextRunText,
                                 lastRunText = lastRunText,
+                                highlighted = bot.id == ui.focusedBotId,
                                 isTriggering =bot.id in ui.triggeringBotIds,
                                 isToggling = bot.id in ui.togglingBotIds,
                                 isDryRunning = bot.id in ui.dryRunningBotIds,
@@ -223,7 +266,7 @@ fun BotsScreen(
                                     privacy = privacy,
                                     expiryText = null,
                                     isResponding = false,
-                                    highlighted = false,
+                                    highlighted = item.id == ui.focusedNeedsYouId,
                                     onRespond = { _, _ -> },
                                 )
                             }
@@ -460,6 +503,7 @@ private fun BotInstrumentCard(
     privacy: Boolean,
     nextRunText: String,
     lastRunText: String,
+    highlighted: Boolean,
     isTriggering: Boolean,
     isToggling: Boolean,
     isDryRunning: Boolean,
@@ -479,6 +523,7 @@ private fun BotInstrumentCard(
     val effectiveDenial = dryRun?.takeIf { !it.admitted }?.denyReason ?: bot.lastGateDenial
 
     InstrumentModule(
+        modifier = Modifier.focusRing(highlighted),
         active = statusKind == BotStatusKind.Running || statusKind == BotStatusKind.NeedsYou,
         accent = when (statusKind) {
             BotStatusKind.Running, BotStatusKind.NeedsYou -> tokens.signalOrange
@@ -672,6 +717,7 @@ private fun NeedsYouDecisionCard(
     }
 
     InstrumentModule(
+        modifier = Modifier.focusRing(highlighted),
         active = pending || highlighted,
         accent = if (pending) tokens.signalOrange else tokens.mutedInk,
         spacing = 10.dp,
