@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
-export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 
 if [ ! -f "web/dist/index.html" ]; then
   echo "Building frontend..."
@@ -17,10 +17,8 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 [[ "$TARGET_DIR" = /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
 BIN="$TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/nocap"
 
-if [ ! -x "$BIN" ]; then
-  echo "Building Rust release binary..."
-  cargo build --release
-fi
+echo "Building Rust release binary (up-to-date check)..."
+cargo build --release --locked --bin nocap
 
 PORT="${NOCAP_PORT:-4747}"
 echo "Starting nocap on http://127.0.0.1:${PORT} ..."

@@ -130,8 +130,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --workspace --all-targets --locked
+          cargo test -p chat-protocol -p nocap-mobile-core --locked
           cargo test --bins --locked
-          cargo test --test p0_p1_p2_invariants --locked
+          cargo test --test p0_p1_p2_invariants --test rust_1_101_eval --locked
 
   build-macos:
     name: Build nocap.app (macOS arm64)

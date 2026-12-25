@@ -301,6 +301,7 @@ fn decode(frame: Option<Result<Message, WsError>>) -> Result<Frame, DisconnectRe
         Message::Close(_) => return Err(DisconnectReason::ServerClose),
         _ => return Ok(Frame::Skip),
     };
+    let data = data.trim_prefix(b"\xef\xbb\xbf".as_slice());
     let Some(msg) = decode_msg(data) else { return unreadable(data); };
     if let WsServerMsg::Hello { v, .. } = &msg && *v != PROTOCOL_VERSION {
         return Err(DisconnectReason::UpdateRequired);

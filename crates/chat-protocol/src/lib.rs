@@ -716,7 +716,9 @@ impl RemoteSessionTranscript {
             let next_rest = &next.items[1..];
             let mut offset = 1usize;
             let mut remaining = self.items.get(1..).unwrap_or_default();
-            while let Some((skipped, tail)) = remaining.split_once(|item| item == first) {
+            while remaining.len() > best_keep
+                && let Some((skipped, tail)) = remaining.split_once(|item| item == first)
+            {
                 let d = offset + skipped.len();
                 // Including `first` at `self.items[d]`, at most `1 + tail.len()` items remain.
                 if tail.len() < best_keep {
@@ -989,9 +991,7 @@ impl OrderedThreadState {
                 thread.status = ThreadRunStatus::NeedsApproval;
             }
             P::ApprovalResolved { approval_id, .. } => {
-                while let Some(idx) = snap.pending_approvals.iter().rposition(|a| a.approval_id == approval_id) {
-                    snap.pending_approvals.try_remove(idx);
-                }
+                snap.pending_approvals.retain(|a| a.approval_id != approval_id);
                 thread.pending_approval_count = snap.pending_approvals.len();
                 if snap.pending_approvals.is_empty() && thread.status == ThreadRunStatus::NeedsApproval {
                     thread.status =
