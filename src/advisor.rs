@@ -528,11 +528,13 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
         reasons.push(loc(ko, "유료 구독이 종료되었습니다.", "The paid subscription has ended.").into());
     } else if s.has_usable_quota {
         // 1. Value-weighted remaining capacity / daily burn pressure
-        if let (Some(rem_val), Some(rem_tok)) = (est.remaining_weekly_value_usd, est.remaining_weekly_tokens) && rem_val > 1.0 {
+        if let (Some(rem_val), Some(rem_tok)) = (est.remaining_weekly_value_usd, est.remaining_weekly_tokens) && rem_val > 0.0 {
             let daily_usd = est.daily_burn_target_usd.unwrap_or(rem_val / 7.0);
             score += (daily_usd * 1.1).min(30.0);
-            let tok = format_tokens_short(rem_tok);
-            reasons.push(lfmt!(ko, ("{tier} · 예상 잔여 ~{tok} tok (주간 가치 ≈ ${rem_val:.0}, 일 ${daily_usd:.0} 소진 권장)"), ("{tier} · ~{tok} tok left (≈ ${rem_val:.0}/wk, burn ${daily_usd:.0}/d)")));
+            if rem_val > 1.0 {
+                let tok = format_tokens_short(rem_tok);
+                reasons.push(lfmt!(ko, ("{tier} · 예상 잔여 ~{tok} tok (주간 가치 ≈ ${rem_val:.0}, 일 ${daily_usd:.0} 소진 권장)"), ("{tier} · ~{tok} tok left (≈ ${rem_val:.0}/wk, burn ${daily_usd:.0}/d)")));
+            }
         }
 
         // 2. Banked Reset expiration & tier-weighted value
@@ -724,7 +726,9 @@ fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_
             }
         }
 
-        if score == 0.0 { score = (s.weekly_rem.or(s.session_rem).unwrap_or(50.0) * 0.15 * tier_weight).clamp(5.0, 25.0); }
+        let rem_pct = s.weekly_rem.or(s.session_rem).unwrap_or(50.0).clamp(0.0, 100.0);
+        let usable_floor = 3.5 + (rem_pct / 100.0) * 3.0 * tier_weight.min(1.3);
+        score = score.max(usable_floor);
     } else if is_session_empty && !is_weekly_empty && !s.has_usable_banked_now {
         let resume_str = s.session_win.and_then(|w| w.resets_at).filter(|r| *r > s.now).map(|r| {
             let mins = (r - s.now).num_minutes().max(1);
@@ -1051,7 +1055,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let session_mode = acc.session_5h_mode();
         let mut windows = acc.windows.clone();
         if session_mode == Session5hMode::WeeklyOnly { windows.retain(|w| !is_primary_5h_window(w)); }
-        let weekly_elapsed = find_primary_windows_at(acc.provider, &windows, now).1.is_some_and(|w| w.is_elapsed_at(now));
+        let (session_elapsed, weekly_elapsed) = {
+            let (sw, ww) = find_primary_windows_at(acc.provider, &windows, now);
+            (sw.is_some_and(|w| w.is_elapsed_at(now)), ww.is_some_and(|w| w.is_elapsed_at(now)))
+        };
         // No sync can confirm a refill for a login that stopped working, so its last known numbers stand.
         if acc.last_error.as_deref().is_some_and(is_auth_error) {
             for w in windows.iter_mut().filter(|w| w.is_elapsed_at(now)) { w.resets_at = None; }
@@ -1101,10 +1108,10 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let global_24h = active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, now));
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
-        let has_usable_banked_now = !subscription_ended && !global_24h && !weekly_elapsed && banked.iter().any(|b| {
+        let has_usable_banked_now = !subscription_ended && !global_24h && banked.iter().any(|b| {
             if b.usable_now == Some(false) { false }
-            else if is_weekly_empty { !weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true)) }
-            else if is_session_empty { b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
+            else if is_weekly_empty { !weekly_elapsed && (!weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true))) }
+            else if is_session_empty { !session_elapsed && !weekly_elapsed && b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
             else { false }
         });
         let native_app_note = match acc.native_app_note.as_deref().map(str::trim) {

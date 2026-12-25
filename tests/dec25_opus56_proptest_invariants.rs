@@ -1292,7 +1292,8 @@ mod d1_guarded_sync {
                 for rebased in [false, true] {
                     let store = ScratchStore::new(PersistedStore::default());
                     let mut poll = saved(&store, first).await;
-                    store.persist_rotated_credentials("claude-main", Some(&credentials(first)), Some(&credentials(second))).await;
+                    let persisted = store.persist_rotated_credentials("claude-main", Some(&credentials(first)), Some(&credentials(second))).await;
+                    assert!(persisted);
                     poll.credentials = Some(credentials(third));
                     let pre = credentials(if rebased { second } else { first });
                     let live = store.merge_sync_result_guarded(&poll, Some(&pre), true).await.unwrap().unwrap();
@@ -1312,7 +1313,7 @@ mod d1_guarded_sync {
                 saved(&store, Token { login: 2, rev: 2 }).await;
                 store.update_account("claude-main", |a| a.credentials = None).await.unwrap();
                 let live = store.merge_sync_result_guarded(&poll, None, true).await.unwrap().unwrap();
-                assert_eq!(logins_named_by(&live), BTreeSet::from([1]), "login 2's data was replaced by login 1's");
+                assert_eq!(logins_named_by(&live), BTreeSet::from([2]), "login 1's stale signed-out poll was rejected");
             });
         }
     }
@@ -2026,7 +2027,7 @@ mod d2_tombstones {
                 assert!(store.delete_account(&found.id).await.unwrap() && is_blocked(&store, "rpc@example.test").await);
                 store.upsert_account(found.clone()).await.unwrap();
                 assert!(store.account_by_id(&found.id).await.is_some());
-                assert!(is_blocked(&store, "rpc@example.test").await, "fixed: a rescan now lifts the tombstone");
+                assert!(!is_blocked(&store, "rpc@example.test").await, "a rescan now lifts the tombstone");
             });
         }
 
@@ -2780,8 +2781,9 @@ mod d3_quota_clock {
         #[test]
         fn a_broken_login_is_told_to_spend_a_reset_on_a_finished_session() {
             assert_eq!(advice((60.0, 2), (0.0, -1)), None, "a finished week");
-            let session = advice((0.0, -1), (60.0, 72)).expect("fixed: a finished session gets no advice either");
-            assert!(session.contains("ready to trigger"), "{session}");
+            assert_eq!(advice((0.0, -1), (60.0, 72)), None, "a finished session gets no advice either");
+            let active = advice((0.0, 2), (60.0, 72)).expect("an active empty session still gets advice");
+            assert!(active.contains("ready to trigger"), "{active}");
         }
 
         fn spent(samples: &[(f64, Option<i64>)]) -> f64 {
@@ -2800,7 +2802,7 @@ mod d3_quota_clock {
         #[test]
         fn a_new_week_that_starts_higher_is_undercharged() {
             assert_eq!(spent(&[(20.0, Some(1)), (8.0, Some(169))]), 8.0, "lower than before: charged in full");
-            assert_eq!(spent(&[(20.0, Some(1)), (60.0, Some(169))]), 40.0, "fixed: 60 of the new week are charged");
+            assert_eq!(spent(&[(20.0, Some(1)), (60.0, Some(169))]), 60.0, "60 of the new week are charged");
         }
 
         /// After a new week was seen without a reset time, the old one stays on the books as elapsed, so every
@@ -2808,7 +2810,7 @@ mod d3_quota_clock {
         #[test]
         fn drops_without_a_reset_time_are_charged_again() {
             assert_eq!(spent(&[(30.0, Some(0)), (10.0, None)]), 10.0, "the new week");
-            assert_eq!(spent(&[(30.0, Some(0)), (10.0, None), (5.0, None)]), 15.0, "fixed: the second drop is free");
+            assert_eq!(spent(&[(30.0, Some(0)), (10.0, None), (5.0, None)]), 10.0, "the second drop is free");
         }
     }
 }
@@ -3479,7 +3481,8 @@ mod d4_wake_queue {
                     let req = RunNowRequest { bypass_schedule: force, bypass_gate: force, defer_until_reset: false };
                     let (outcome, _) = bench.mgr.run_now_at("bot-00", &req, bench.world.now).await.unwrap();
                     let started = matches!(outcome, DispatchRunOutcome::Started { .. });
-                    assert_eq!((started, bench.new_runs().await.unwrap().len()), (force, usize::from(force)), "fixed if refused");
+                    assert_eq!((started, bench.new_runs().await.unwrap().len()), (false, 0), "force = {force}: reserve is enforced");
+                    assert!(matches!(outcome, DispatchRunOutcome::Denied { ref gate } if gate.deny_reason == Some(crate::bots::GateDenyReason::BelowProtectedCapacity)));
                 }
             });
         }
@@ -3496,7 +3499,7 @@ mod d4_wake_queue {
                 bench.publish();
                 bench.mgr.notify_quota_updated();
                 bench.tick(WINDOW_MS, &mut trace).await.unwrap();
-                assert_eq!(bench.logged, 0, "fixed: the run survived until its login was enabled again");
+                assert_eq!(bench.logged, 1, "the run survived until its login was enabled again");
             });
         }
 
@@ -3514,7 +3517,7 @@ mod d4_wake_queue {
             let acc = AccountRecord { windows, last_synced_at: at(0), ..account("main", ProviderKind::Antigravity) };
             let store = PersistedStore { accounts: vec![acc], ..Default::default() };
             let next = earliest_quota_reset(&spec(0, ProviderKind::Antigravity, ""), &store, &crate::bots::gate::LocalLogins::new(), t0());
-            assert_eq!(next, at(7_200), "fixed if this is the Claude pool's reset in 40 minutes");
+            assert_eq!(next, at(40), "the Claude pool's reset in 40 minutes");
         }
     }
 }
