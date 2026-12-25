@@ -11,7 +11,8 @@ import type {
   HarnessThreadSummary, ManagedWorktreeInfo, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount,
   RemoteSessionTranscript, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage,
 } from '../types';
-import { is5hSessionWindow, isAggregateWeeklyWindow, maskIdentity, resolveSession5hMode } from '../utils';
+import { maskIdentity } from '../utils';
+import { accountQuota, percent as pctText } from './ThreeChannelMixer';
 import { useCommandId, useHarnessStream, type StudioSnapshot } from './studio/useHarnessStream';
 import { CloseButton, ModalShell, useEscape } from './modalShared';
 import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
@@ -411,10 +412,21 @@ const PaneViewport = ({ scroll, chrome, ko, contentRef, className = '', children
   {chrome.find.open && <ConversationSearch scope={scroll.viewport} focusNonce={chrome.find.nonce} onClose={chrome.closeFind} onReveal={scroll.unfollow} ko={ko}/>}
 </div>;
 
+/** What an account has left: `head` is the window that limits it now, `all` is every known window. */
+function quotaOf(a: PublicAccount, ko: boolean) {
+  const { five, week } = accountQuota(a), wk = L(ko, 'Wk', '주간');
+  const useWeek = five.pct == null || (week.pct != null && week.pct <= 1), m = useWeek ? week : five;
+  return {
+    head: m.pct == null ? '' : `${useWeek ? wk : '5h'} ${pctText(m.pct)}`,
+    all: [...(five.pct == null ? [] : [`5h ${pctText(five.pct)}`]), ...(week.pct == null ? [] : [`${wk} ${pctText(week.pct)}`])].join(' · '),
+    reset: m.reset == null ? undefined : new Date(m.reset).toISOString(),
+  };
+}
+
 const ProviderPills = ({ provider, accounts, privacy, ko, onActivate, rate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void; rate?: LiveRateLimit }) => (
   <span className="flex flex-wrap items-center gap-1.5 empty:hidden">
     <AccountSwitchPill provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivate}/>
-    {rate && <span title={rate.resets_at} className={headerPill + ' max-w-full ' + providerStyle[provider].pill}>{L(ko, 'Rate limit', '사용 제한')} · {[rate.status, rate.window_label, rate.utilization].filter(v => v != null && v !== '').join(' · ')}</span>}
+    {rate && <span title={rate.resets_at} className={headerPill + ' max-w-full ' + providerStyle[provider].pill}>{L(ko, 'Rate limit', '사용 제한')} · {[rate.status, rate.window_label, rate.utilization == null ? null : L(ko, `${Math.round(Math.min(1, rate.utilization) * 100)}% used`, `${Math.round(Math.min(1, rate.utilization) * 100)}% 사용`)].filter(v => v != null && v !== '').join(' · ')}</span>}
   </span>
 );
 
@@ -1342,6 +1354,11 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const [sendLimited, setSendLimited] = useState(false);
   const scroll = usePaneScroll(false), mounted = useRef(true), requested = useRef(0), applied = useRef(0), opened = useRef(false), painted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  // One send, CLI switch or handoff at a time. The ref also stops a second click that lands before `launching` renders.
+  const busyRef = useRef(false);
+  const begin = () => { if (busyRef.current) return false; busyRef.current = true; setLaunching(true); return true; };
+  const end = () => { busyRef.current = false; if (mounted.current) setLaunching(false); };
+  const clearStaged = () => workspace.setArchivedSettingsByKey(p => { if (!(paneKey in p)) return p; const rest = { ...p }; delete rest[paneKey]; return rest; });
   const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? defaultSettingsFor(provider), settings = linkedThread?.settings ?? archivedSettings;
   // `provider` is the CLI this session belongs to; `cli` is the one that answers next.
   const cli = settings.provider, baseCap = capabilities.find(c => c.provider === provider), agyChat = provider === 'antigravity' && cli === 'antigravity';
@@ -1383,12 +1400,12 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   function enterLive(thread: HarnessThreadSummary, msgs: SessionMessage[], boundary?: HistoryBoundary, steered = false) {
     const tid = thread.thread_id, lk = 'live:' + tid; workspace.rememberPrior(tid, msgs);
     workspace.setArchiveLinks(p => (p[paneKey]?.threadId === tid && p[paneKey].capturedAt ? p : { ...p, [paneKey]: { threadId: tid, ...boundary, capturedAt: thread.updated_at } }));
-    rememberThreadArchive(tid, paneKey); workspace.migrateKey(paneKey, lk); rememberThread(thread); navigate(paneKey, lk, steered ? thread : undefined);
+    rememberThreadArchive(tid, paneKey); workspace.migrateKey(paneKey, lk); rememberThread(thread); clearStaged(); navigate(paneKey, lk, steered ? thread : undefined);
   }
   const continueInCli = async (text: string, s = archivedSettings) => {
     const prompt = text.trim(), body: CreateHarnessThreadRequest = { provider: 'antigravity', cwd: summary.cwd ?? undefined, continue_from: { provider: 'antigravity', session_id: sessionId }, settings: s, initial_prompt: prompt || undefined };
     const t = await command(body, command_id => createSessionThread({ ...body, command_id })), lk = 'live:' + t.thread_id;
-    rememberThread(t); rememberThreadArchive(t.thread_id, paneKey); workspace.migrateKey(paneKey, lk, prompt ? draft : undefined); navigate(paneKey, lk);
+    rememberThread(t); rememberThreadArchive(t.thread_id, paneKey); workspace.migrateKey(paneKey, lk, prompt ? draft : undefined); clearStaged(); navigate(paneKey, lk);
   };
   /** The open chat is busy: the message waits there as a draft. */
   const parkDraft = (thread: HarnessThreadSummary, msgs: SessionMessage[], turn: ComposedTurn) => {
@@ -1428,8 +1445,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const handleOpenApp = async (turn?: ComposedTurn, s = linkedThread?.settings ?? archivedSettings): Promise<boolean> => {
     const trimmed = turn?.prompt.trim() ?? '', hasAtt = !!turn?.attachments?.length, hasTurn = !!trimmed || hasAtt;
     const direct = usesNativeApi(s) || s.provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
-    if (launching) return false;
-    setLaunching(true);
+    if (!begin()) return false;
     setSendLimited(false);
     try {
       if (turn && hasTurn && !linkedThread && s.provider !== provider) return await sendToPickedCli(turn, s);
@@ -1447,6 +1463,8 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
             if (!(err instanceof Error) || !err.message.includes('thread_already_open')) throw err;
             thread = (await api.getHarnessThreads()).find(t => isThreadOf(t, summary));
             if (!thread || thread.provider !== s.provider || thread.settings.api_credit_account_id !== s.api_credit_account_id) throw err;
+            // Already open with its own settings: apply the ones picked here before `enterLive` drops them.
+            if (!isActiveThread(thread) && JSON.stringify(s) !== JSON.stringify(defaultSettingsFor(s.provider))) { refuseWhileMoving(thread.thread_id, ko); thread = await api.updateHarnessSettings(thread.thread_id, s); rememberThread(thread); }
           }
         }
         const steerable = !!steerTurnId(thread, cap);
@@ -1462,10 +1480,10 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       setSendLimited(quotaError(raw) || (e instanceof HttpError && e.status === 429));
       onToast(raw.startsWith('CODEX_ACTIVE_WRITER:') || raw.includes('already has an active writer') ? L(ko, 'Thread is active in Codex Desktop. Click "Open Thread in Codex".', 'Codex 앱에서 이미 열려 있습니다. [Codex 해당 스레드 열기]를 눌러 주세요.') : failText(e, ko, privacyRef.current));
       return false;
-    } finally { if (mounted.current) setLaunching(false); }
+    } finally { end(); }
   };
   const handleStopRun = async () => {
-    if (stopping) return; setStopping(true);
+    if (stopping || workspace.presentationMode) return; setStopping(true);
     try {
       if (linkedActive && linkedThread?.active_turn_id && cap?.supports_interrupt) { await interruptThread(command, linkedThread, ko); await refreshStream(); return; }
       await api.stopSessionRun({ provider, session_id: sessionId }); if (!mounted.current) return;
@@ -1476,24 +1494,30 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const cliLocked = launching || stopping || workspace.presentationMode || (linkedThread ? linkedActive || (linkedThread.pending_approval_count ?? 0) > 0 : detailIsLive);
   const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== cli && capabilities.find(c => c.provider === id)?.available);
   const switchCli = (next: ProviderKind) => void (async () => {
-    if (next === cli || cliLocked) return;
+    if (next === cli || cliLocked || busyRef.current) return;
     if (!linkedThread) { // Only staged: sending does the switch, so a pick never starts a turn.
-      workspace.setArchivedSettingsByKey(p => { if (next !== provider) return { ...p, [paneKey]: defaultSettingsFor(next) }; const rest = { ...p }; delete rest[paneKey]; return rest; });
+      if (next === provider) clearStaged(); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: defaultSettingsFor(next) }));
       setSendLimited(false);
       if (next !== provider) onToast(L(ko, `Your next message continues this chat in ${providerStyle[next].short}.`, `다음 메시지부터 ${providerStyle[next].short}에서 이 대화를 이어갑니다.`));
       return;
     }
-    setLaunching(true);
+    if (!begin()) return;
     try { rememberThread(await moveToCli(linkedThread, next, ko)); if (mounted.current) setSendLimited(false); }
     catch (e) { onToast(failText(e, ko, privacyRef.current)); }
-    finally { if (mounted.current) setLaunching(false); }
+    finally { end(); }
   })();
-  const archiveRate = useMemo(() => {
+  // `profile_label` is the Desktop profile's owner: the lowercased email, or the account id when there is no email.
+  const archiveRate = useMemo<LiveRateLimit | undefined>(() => {
     if (cli !== 'claude') return undefined;
-    const acc = accounts.filter(a => a.enabled && a.provider === 'claude').sort((a, b) => b.burn_score - a.burn_score)[0]; if (!acc) return undefined;
-    const wk = resolveSession5hMode(acc) === 'weekly_only', w = acc.windows.find(x => (wk ? isAggregateWeeklyWindow(x) : is5hSessionWindow(x)) && x.remaining_percent != null);
-    return w?.remaining_percent != null ? { status: maskIdentity(acc.label, privacy), window_label: `${wk ? L(ko, 'Wk', '주간') : L(ko, '5h remaining', '5시간 잔여')} ${Math.round(w.remaining_percent)}%`, resets_at: w.resets_at ?? undefined } : undefined;
-  }, [cli, accounts, privacy, ko]);
+    const own = accounts.filter(a => a.enabled && a.provider === 'claude').sort((a, b) => b.burn_score - a.burn_score);
+    const key = provider === 'claude' ? summary.profile_label?.trim().toLowerCase() : undefined;
+    const owner = key ? own.find(a => a.email?.trim().toLowerCase() === key || a.id.toLowerCase() === key) : undefined;
+    if (key && !owner) return undefined; // that account is not connected here: show nothing rather than another one's quota
+    const acc = owner ?? own.find(a => a.is_active_local) ?? own[0];
+    if (!acc || acc.is_active_local) return undefined; // AccountSwitchPill already shows this one
+    const q = quotaOf(acc, ko); if (!q.head) return undefined;
+    return { status: (owner ? L(ko, 'Desktop profile ', '데스크톱 프로필 ') : '') + maskIdentity(acc.label, privacy), window_label: L(ko, `${q.head} left`, `${q.head} 남음`), resets_at: q.reset };
+  }, [cli, provider, summary.profile_label, accounts, privacy, ko]);
   const activeWriter = !!detail?.last_run_error && (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') || detail.last_run_error.includes('already has an active writer'));
   const detailMessages = useMemo(() => (detail ? withAttachments(detail.messages, detail.items) : []), [detail]);
   const messages = useMemo(() => {
@@ -1542,7 +1566,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
           </> : <AnonymousTimeline items={tapeItems} selected={selection}/>}
           {effectiveActiveRun && <div className="flex flex-wrap items-center gap-2 pl-10">
             <div className="inline-flex items-center gap-2 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
-            <button type="button" disabled={stopping} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
+            <button type="button" disabled={stopping || workspace.presentationMode} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
           </div>}
           {detail?.last_run_error && <div className={`flex flex-wrap items-center justify-between gap-2 ${dangerBox}`}>
             <span className="min-w-0 flex-1 leading-relaxed">{activeWriter ? L(ko, 'Thread is active in Codex Desktop. Open it there or close it first.', 'Codex 앱에서 이미 열려 있어 충돌했습니다. Codex 앱에서 열거나 닫은 뒤 다시 시도해 주세요.') : privacy ? L(ko, 'Run failed', '실행 실패') : detail.last_run_error}</span>
@@ -1558,11 +1582,11 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? (cli === provider ? summary.model : undefined)} cap={cap} allowModelInput={!linkedThread}
       cliPicker={<CliPicker provider={cli} capabilities={linkedThread ? capabilities : capabilities.filter(c => c.provider !== provider) /* its own CLI can always be picked back */} disabled={cliLocked} ko={ko} onSwitch={switchCli}/>}
       billingDisabled={linkedActive || effectiveActiveRun || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
-      onContinueInCli={canContinueInCli ? () => { if (!launching) { setLaunching(true); void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(() => { if (mounted.current) setLaunching(false); }); } } : undefined}
+      onContinueInCli={canContinueInCli ? () => { if (begin()) void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(end); } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       onSettingsChange={async next => { if (linkedThread) rememberThread(await api.updateHarnessSettings(linkedThread.thread_id, next)); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: next })); }}
       canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={handleOpenApp}
-      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined} stopDisabled={stopping || launching || linkedThread?.status === 'stopping'}/>
+      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined} stopDisabled={stopping || linkedThread?.status === 'stopping'}/>
   </section>;
 });
 
@@ -1744,12 +1768,15 @@ function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate }: { pr
   const own = accounts.filter(a => a.provider === provider && a.enabled), cur = own.find(a => a.is_active_local), others = own.filter(a => a !== cur && a.has_credentials);
   if (!cur && !others.length) return null;
   const name = L(ko, `Switch ${providerStyle[provider].short} account`, `${providerStyle[provider].short} 계정 전환`);
-  return <label title={name} className={headerPill + ' relative inline-flex focus-within:ring-2 focus-within:ring-current ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
-    <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="max-w-32 truncate">{cur ? maskIdentity(cur.label, privacy) : L(ko, 'Choose account', '계정 선택')}</span>
+  const line = (a: PublicAccount) => [maskIdentity(a.label, privacy), quotaOf(a, ko).all].filter(Boolean).join(' · ');
+  const head = cur ? quotaOf(cur, ko).head : '';
+  const tip = [name, ...(cur ? ['✓ ' + line(cur)] : []), ...others.map(line)].join('\n');
+  return <label title={tip} className={headerPill + ' relative inline-flex focus-within:ring-2 focus-within:ring-current ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
+    <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="max-w-24 truncate">{cur ? maskIdentity(cur.label, privacy) : L(ko, 'Choose account', '계정 선택')}</span>{head && <span className="shrink-0 font-mono-num">{head}</span>}
     {others.length > 0 && <><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-60"/>
       <select aria-label={name} value={cur?.id ?? ''} className="absolute inset-0 h-full w-full cursor-pointer opacity-0" onChange={e => { const n = others.find(a => a.id === e.target.value); if (n) onActivate(n); }}>
-        {cur ? <option value={cur.id}>{maskIdentity(cur.label, privacy)} ✓</option> : <option value="" disabled hidden>{name}</option>}
-        {others.map(a => <option key={a.id} value={a.id}>{maskIdentity(a.label, privacy)}</option>)}
+        {cur ? <option value={cur.id}>{line(cur)} ✓</option> : <option value="" disabled hidden>{name}</option>}
+        {others.map(a => <option key={a.id} value={a.id}>{line(a)}</option>)}
       </select></>}
   </label>;
 }
@@ -1921,7 +1948,7 @@ const StudioComposer = memo(function StudioComposer({
   }
   const submitRef = useRef(submit); submitRef.current = submit;
   useEffect(() => { if (queuedInline.current === null) return; if (!parsed.inline || draft !== queuedInline.current || hiddenDraft) queuedInline.current = null; else if (!active && !parsed.disabled) { queuedInline.current = null; void submitRef.current(); } }, [parsed.inline, parsed.disabled, draft, hiddenDraft, active]);
-  const changeSettings = async (next: ProviderSettings) => { if (sendingRef.current) return; sendingRef.current = true; setSubmitting(true); try { await onSettingsChange(next); } catch (e) { onError(errorMessage(e)); } finally { sendingRef.current = false; setSubmitting(false); } };
+  const changeSettings = async (next: ProviderSettings) => { if (workspace.presentationMode || sendingRef.current) return; sendingRef.current = true; setSubmitting(true); try { await onSettingsChange(next); } catch (e) { onError(errorMessage(e)); } finally { sendingRef.current = false; setSubmitting(false); } };
   const tokTotal = tokenUsage && tokenUsage.total_tokens > 0 ? compactNum.format(tokenUsage.total_tokens) : '';
   const tokPct = tokenUsage?.model_context_window && tokenUsage.model_context_window > 0 ? Math.round(100 * tokenUsage.total_tokens / tokenUsage.model_context_window) + '%' : '';
   const tokDetail = tokenUsage && tokTotal ? [[L(ko, 'Input', '입력'), tokenUsage.input_tokens], [L(ko, 'Output', '출력'), tokenUsage.output_tokens], [L(ko, 'Cached', '캐시'), tokenUsage.cached_input_tokens], [L(ko, 'Reasoning', '추론'), tokenUsage.reasoning_tokens], ...(tokPct ? [[L(ko, 'Context', '컨텍스트'), tokPct + ' (' + tokenUsage.model_context_window?.toLocaleString() + ' tok)']] : [])].map(([n, v]) => n + ' ' + v.toLocaleString()).join(' · ') : '';
@@ -1955,13 +1982,13 @@ const StudioComposer = memo(function StudioComposer({
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
           {!compact && extras}
           {cliPicker}
-          <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}{sendKeyTool}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
+          <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}{sendKeyTool}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={workspace.presentationMode || billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={workspace.presentationMode || settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
           {!compact && location}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {!compact && sendKeyTool}
           {!compact && voiceTools}
-          {onStop && <ToolBtn label={L(ko, 'Stop', '중단')} disabled={stopDisabled} onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></ToolBtn>}
+          {onStop && <ToolBtn label={L(ko, 'Stop', '중단')} disabled={stopDisabled || workspace.presentationMode} onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></ToolBtn>}
           {sending && <button type="submit" title={action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : parsed.queue ? <ListPlus size={17}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
         </div>
       </div>
