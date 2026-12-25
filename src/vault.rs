@@ -662,6 +662,7 @@ const SECRET_PREFIX_GROUPS: &[(&str, &[(&str, usize)])] = &[
     ("xox", &[("xoxb-", 18), ("xoxp-", 18), ("xoxa-", 18), ("xoxr-", 18)]),
 ];
 
+#[optimize(speed)]
 fn redact_prefix_tokens<'a>(
     input: Cow<'a, str>,
     prefix: &str,
@@ -1554,36 +1555,34 @@ fn extract_codex_vault_session(
                     Some("user") => {
                         if let Some(clean) = payload.content.user_text(is_user_text_block)
                             && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+                            && last_user_text.as_deref() != Some(text.as_str())
                         {
-                            if last_user_text.as_deref() != Some(text.as_str()) {
-                                last_user_text = Some(text.clone());
-                                last_asst_text = None;
-                                pending_tools.clear();
-                                turns.push(VaultTurn {
-                                    role: "user".into(),
-                                    ts,
-                                    text,
-                                    model: None,
-                                    tools: Vec::new(),
-                                });
-                            }
+                            last_user_text = Some(text.clone());
+                            last_asst_text = None;
+                            pending_tools.clear();
+                            turns.push(VaultTurn {
+                                role: "user".into(),
+                                ts,
+                                text,
+                                model: None,
+                                tools: Vec::new(),
+                            });
                         }
                     }
                     Some("assistant") => {
                         if let Some(raw) = payload.content.assistant_text(|k| matches!(k, "output_text" | "text"))
                             && let Some(text) = sanitize_turn_text(&raw, redact_secrets, &mut redactions)
+                            && last_asst_text.as_deref() != Some(text.as_str())
                         {
-                            if last_asst_text.as_deref() != Some(text.as_str()) {
-                                last_asst_text = Some(text.clone());
-                                let attached_tools = std::mem::take(&mut pending_tools);
-                                turns.push(VaultTurn {
-                                    role: "assistant".into(),
-                                    ts,
-                                    text,
-                                    model: cur_model.clone(),
-                                    tools: attached_tools,
-                                });
-                            }
+                            last_asst_text = Some(text.clone());
+                            let attached_tools = std::mem::take(&mut pending_tools);
+                            turns.push(VaultTurn {
+                                role: "assistant".into(),
+                                ts,
+                                text,
+                                model: cur_model.clone(),
+                                tools: attached_tools,
+                            });
                         }
                     }
                     _ => {}
@@ -1593,36 +1592,34 @@ fn extract_codex_vault_session(
                 if let Some(raw) = payload.message.get()
                     && let Some(clean) = clean_human_text(raw)
                     && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+                    && last_user_text.as_deref() != Some(text.as_str())
                 {
-                    if last_user_text.as_deref() != Some(text.as_str()) {
-                        last_user_text = Some(text.clone());
-                        last_asst_text = None;
-                        pending_tools.clear();
-                        turns.push(VaultTurn {
-                            role: "user".into(),
-                            ts,
-                            text,
-                            model: None,
-                            tools: Vec::new(),
-                        });
-                    }
+                    last_user_text = Some(text.clone());
+                    last_asst_text = None;
+                    pending_tools.clear();
+                    turns.push(VaultTurn {
+                        role: "user".into(),
+                        ts,
+                        text,
+                        model: None,
+                        tools: Vec::new(),
+                    });
                 }
             }
             "event_msg" if payload_type == "agent_message" => {
                 if let Some(raw) = payload.message.get()
                     && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
+                    && last_asst_text.as_deref() != Some(text.as_str())
                 {
-                    if last_asst_text.as_deref() != Some(text.as_str()) {
-                        last_asst_text = Some(text.clone());
-                        let attached_tools = std::mem::take(&mut pending_tools);
-                        turns.push(VaultTurn {
-                            role: "assistant".into(),
-                            ts,
-                            text,
-                            model: cur_model.clone(),
-                            tools: attached_tools,
-                        });
-                    }
+                    last_asst_text = Some(text.clone());
+                    let attached_tools = std::mem::take(&mut pending_tools);
+                    turns.push(VaultTurn {
+                        role: "assistant".into(),
+                        ts,
+                        text,
+                        model: cur_model.clone(),
+                        tools: attached_tools,
+                    });
                 }
             }
             _ => {}
@@ -1860,7 +1857,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     }
 
     // LPT schedule: parse largest files first across cores
-    to_parse.sort_by(|a, b| b.stamp.len.cmp(&a.stamp.len));
+    to_parse.sort_by_key(|a| std::cmp::Reverse(a.stamp.len));
     let parsed_files = to_parse.len();
 
     let workers = std::thread::available_parallelism()
@@ -2200,13 +2197,13 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
     };
 
     let mut providers: Vec<VaultProviderStats> = by_provider.into_values().collect();
-    providers.sort_by(|a, b| b.sessions.cmp(&a.sessions));
+    providers.sort_by_key(|a| std::cmp::Reverse(a.sessions));
 
     let mut months: Vec<VaultMonthShardInfo> = by_month.into_values().collect();
     months.sort_by(|a, b| b.month.cmp(&a.month));
 
     let mut newest_first: Vec<&VaultSessionMeta> = manifest.sessions.values().collect();
-    newest_first.sort_by(|a, b| b.ended_at.cmp(&a.ended_at));
+    newest_first.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
     let recent_sessions: Vec<VaultSessionMeta> =
         newest_first.into_iter().take(20).cloned().collect();
 
@@ -2341,7 +2338,7 @@ fn search_month_shard(
         }
         if matched_turn.is_none()
             && !rec.turns.is_empty()
-            && rec.project.as_deref().is_some_and(|p| matches(p))
+            && rec.project.as_deref().is_some_and(matches)
         {
             matched_turn = Some(0);
         }
@@ -2467,7 +2464,7 @@ pub fn search_vault_at(
         }
     }
 
-    hits.sort_by(|a, b| b.turn_ts.cmp(&a.turn_ts));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.turn_ts));
     Ok(VaultSearchResponse {
         query: trimmed,
         total_hits,
@@ -2486,6 +2483,7 @@ pub fn export_vault_to_downloads(format: VaultExportFormat) -> io::Result<VaultE
     export_vault_to_dir(&default_vault_dir(), &out_dir, format)
 }
 
+#[optimize(size)]
 pub fn export_vault_to_dir(
     vault_dir: &Path,
     out_dir: &Path,

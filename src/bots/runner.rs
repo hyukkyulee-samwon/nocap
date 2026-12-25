@@ -235,11 +235,13 @@ async fn execute_bot_run_with_timeout(
     execute_bot_run_inner(req, bins, cancel_rx, timeout_dur, None).await
 }
 
+type ProxyEnv = (String, Vec<(&'static str, String)>);
+
 /// Resolves the proxy environment for an `ExpiringApiCredit` run, or why it must not run at all.
 fn api_credit_proxy_env(
     provider: ProviderKind,
     api_proxy_token: Option<&str>,
-) -> Result<(String, Vec<(&'static str, String)>), String> {
+) -> Result<ProxyEnv, String> {
     const REFUSAL: &str = "refusing to silently burn subscription CLI quota";
     if provider == ProviderKind::Antigravity {
         return Err(format!(

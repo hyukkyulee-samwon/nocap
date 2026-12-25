@@ -40,7 +40,7 @@ impl TrackerSnapshot {
     fn capture() -> Self {
         let Ok(g) = run_tracker().lock() else { return Self::default() };
         Self {
-            running: g.running.iter().filter_map(|(k, &v)| v.then(|| k.clone())).collect(),
+            running: g.running.iter().filter(|&(_, &v)| v).map(|(k, _)| k.clone()).collect(),
             errors: if g.last_error.is_empty() { HashMap::new() } else { g.last_error.clone() },
         }
     }
@@ -207,15 +207,16 @@ fn event_time(obj: &Value, fallback: DateTime<Utc>) -> DateTime<Utc> {
     parse_rfc3339_utc(obj.get("timestamp").or_else(|| obj.get("created_at")).and_then(Value::as_str), fallback)
 }
 
+#[optimize(speed)]
 fn for_each_lossy_line(bytes: &[u8], skip_first: bool, skip_last: bool, mut on_line: impl FnMut(&str)) {
     let slice = if skip_first {
-        let Some(i) = bytes.iter().position(|&b| b == b'\n') else { return }; &bytes[i + 1..]
+        let Some((_, rest)) = bytes.split_once(|&b| b == b'\n') else { return }; rest
     } else { bytes };
     let slice = if skip_last {
-        let Some(i) = slice.iter().rposition(|&b| b == b'\n') else { return }; &slice[..i]
+        let Some((head, _)) = slice.rsplit_once(|&b| b == b'\n') else { return }; head
     } else { slice };
     for raw in slice.split(|&b| b == b'\n') {
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let raw = raw.trim_suffix(b"\r");
         if raw.is_empty() { continue; }
         match std::str::from_utf8(raw) { Ok(l) => on_line(l), Err(_) => on_line(&String::from_utf8_lossy(raw)) }
     }
@@ -223,6 +224,8 @@ fn for_each_lossy_line(bytes: &[u8], skip_first: bool, skip_last: bool, mut on_l
 
 /// Text between each pair of adjacent quotes. A span equals `x` exactly when the line contains `"x"`,
 /// so several quoted needles can be tested in one pass.
+#[inline]
+#[optimize(speed)]
 fn quoted_spans(line: &str) -> impl Iterator<Item = &str> {
     let mut spans = line.split('"');
     spans.next();
@@ -230,10 +233,11 @@ fn quoted_spans(line: &str) -> impl Iterator<Item = &str> {
     spans
 }
 
+#[optimize(speed)]
 fn slice_turn_tail(buf: &[u8], full_len: u64) -> String {
     let mut slice = &buf[buf.len().saturating_sub(TURN_TAIL_BYTES)..];
     if full_len > TURN_TAIL_BYTES as u64 {
-        slice = slice.iter().position(|&b| b == b'\n').map_or(b"", |i| &slice[i + 1..]);
+        slice = slice.split_once(|&b| b == b'\n').map_or(b"", |(_, rest)| rest);
     }
     String::from_utf8_lossy(slice).into_owned()
 }
@@ -246,6 +250,7 @@ fn read_turn_tail(mut file: File, len: u64) -> io::Result<String> {
     Ok(slice_turn_tail(&buf, len))
 }
 
+#[optimize(speed)]
 fn scan_transcript(
     path: &Path, full_scan: bool, head_bytes: usize, tail_bytes: usize, want_tail: bool,
     mut pred: impl FnMut(&str) -> bool, mut on_line: impl FnMut(&str),
@@ -305,7 +310,7 @@ fn scan_transcript(
 enum OptStr<'a> { S(#[serde(borrow)] Cow<'a, str>), X(IgnoredAny) }
 
 impl OptStr<'_> {
-    fn get<'a>(opt: &'a Option<Self>) -> Option<&'a str> {
+    fn get(opt: &Option<Self>) -> Option<&str> {
         match opt { Some(Self::S(s)) => Some(s.as_ref()), _ => None }
     }
 }
@@ -974,6 +979,7 @@ fn strip_user_request_tags(raw: &str) -> String {
 
 pub(crate) fn compose_hangul(s: &str) -> String { compose_hangul_cow(s).into_owned() }
 
+#[optimize(speed)]
 fn compose_hangul_cow(s: &str) -> Cow<'_, str> {
     // Only conjoining jamo (U+1100..=U+11FF) can compose, and they all start with byte 0xE1 in UTF-8.
     if !s.as_bytes().contains(&0xE1) { return Cow::Borrowed(s); }
@@ -1074,7 +1080,7 @@ impl FileVersion {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            (m.dev() as u64, m.ino())
+            (m.dev(), m.ino())
         };
         #[cfg(not(unix))]
         let identity = (0, 0);
@@ -1325,10 +1331,14 @@ struct RevFingerprint {
     active_run: bool,
 }
 
+type SessionRevMap = HashMap<(ProviderKind, String), (RevFingerprint, u64)>;
+type SessionEntryMap = HashMap<PathBuf, (Instant, Arc<CacheEntry>)>;
+type TimedHashMapCache<T> = OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, T>>)>>;
+
 fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: OnceLock<AtomicU64> = OnceLock::new();
-    static MAP: OnceLock<Mutex<HashMap<(ProviderKind, String), (RevFingerprint, u64)>>> = OnceLock::new();
+    static MAP: OnceLock<Mutex<SessionRevMap>> = OnceLock::new();
     let counter = COUNTER.get_or_init(|| {
         let now_ms = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64);
         // Fits safely under JS Number.MAX_SAFE_INTEGER (2^53 - 1) while increasing across restarts.
@@ -1350,7 +1360,7 @@ fn next_session_revision(provider: ProviderKind, id: &str, fp: RevFingerprint) -
 }
 
 fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<CacheEntry>)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<SessionEntryMap>> = OnceLock::new();
     let mut entries = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
@@ -1693,7 +1703,7 @@ fn scan_claude_desktop_roots(home: &Path, data_dir: &Path) -> HashMap<String, Cl
 }
 
 fn load_claude_desktop_index_inner(force: bool) -> Arc<HashMap<String, ClaudeDesktopMeta>> {
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, ClaudeDesktopMeta>>)>> = OnceLock::new();
+    static CACHE: TimedHashMapCache<ClaudeDesktopMeta> = OnceLock::new();
     let mut g = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
     if !force && g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) { return Arc::clone(&g.1); }
     let Some(home) = dirs::home_dir() else { return Arc::default() };
@@ -1736,7 +1746,7 @@ fn read_claude_runtime_rows(home: &Path) -> Vec<ClaudeRuntimeRow> {
 }
 
 fn load_claude_session_statuses() -> Arc<HashMap<String, String>> {
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Arc<HashMap<String, String>>)>> = OnceLock::new();
+    static CACHE: TimedHashMapCache<String> = OnceLock::new();
     let lock = CACHE.get_or_init(Mutex::default);
     if let Ok(g) = lock.lock() && g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) { return Arc::clone(&g.1); }
     let mut statuses: HashMap<String, String> = HashMap::new();
@@ -2411,6 +2421,7 @@ fn normalize_search_text(raw: &str) -> String {
     out
 }
 
+#[optimize(speed)]
 fn normalize_search_text_into(raw: &str, out: &mut String) {
     out.clear();
     out.reserve(raw.len());
@@ -2502,6 +2513,7 @@ impl<'a> SearchQuery<'a> {
         Some(Self { phrase: normalized, compact, all_terms: (1 << terms.len()) - 1, terms })
     }
 
+    #[optimize(speed)]
     fn match_text(&self, raw: &str, norm: &mut String) -> TextMatch {
         if raw.is_empty() { return TextMatch::default(); }
         normalize_search_text_into(raw, norm);
@@ -4813,5 +4825,21 @@ mod tests {
         let ag_hit = f.search("한글폴더", Some(ProviderKind::Antigravity), 10);
         assert_eq!(ag_hit.len(), 1);
         assert_eq!(ag_hit[0].match_role, "user");
+    }
+
+    #[test]
+    fn lossy_line_scanner_and_turn_tail_handle_crlf_skip_bounds_and_invalid_utf8() {
+        let mut lines = Vec::new();
+        for_each_lossy_line(b"partial-head\r\nfirst\r\n\r\nsecond\n\xffbad\npartial-tail", true, true, |l| {
+            lines.push(l.to_owned());
+        });
+        assert_eq!(lines, vec!["first", "second", "\u{fffd}bad"]);
+
+        let mut no_nl = Vec::new();
+        for_each_lossy_line(b"single_without_newline", true, false, |l| no_nl.push(l.to_owned()));
+        assert!(no_nl.is_empty());
+
+        assert_eq!(slice_turn_tail(b"partial\nkept-1\nkept-2\n", TURN_TAIL_BYTES as u64 + 64), "kept-1\nkept-2\n");
+        assert_eq!(slice_turn_tail(b"no-newline-anywhere", TURN_TAIL_BYTES as u64 + 64), "");
     }
 }

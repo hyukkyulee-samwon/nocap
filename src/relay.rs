@@ -266,12 +266,13 @@ fn strip_diff_prefix(raw: &str) -> &str {
 fn diff_git_header_is_sensitive(rest: &str) -> bool {
     if let Some((left, right)) = rest.rsplit_once(" b/") {
         let a = left.trim().trim_matches('"').trim();
-        let a = a.strip_prefix("a/").unwrap_or(a);
+        let a = a.trim_prefix("a/");
         return is_sensitive_path(a) || is_sensitive_path(right);
     }
     rest.split_whitespace().any(|tok| is_sensitive_path(strip_diff_prefix(tok)))
 }
 
+#[optimize(speed)]
 fn filter_sensitive_diff_blocks(raw: &str) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
@@ -943,10 +944,10 @@ pub async fn execute_relay_handoff(
     if harness.is_remote() {
         if let Some(tid) = preview.source_thread_id.as_deref() {
             harness.ensure_visible(tid)?;
-        } else if let Some(sid) = preview.source_session_id.as_deref() {
-            if !harness.may_resume(preview.source_provider, sid) {
-                return Err("thread_not_found".into());
-            }
+        } else if let Some(sid) = preview.source_session_id.as_deref()
+            && !harness.may_resume(preview.source_provider, sid)
+        {
+            return Err("thread_not_found".into());
         }
     }
     if req

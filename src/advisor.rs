@@ -72,7 +72,9 @@ pub fn format_local_reset_ko_en(dt: DateTime<Utc>, ko: bool) -> String {
     let d = hours_until(at, now) / 24.0;
     (0.0..=35.0).contains(&d).then_some(d)
 }
-#[inline] pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+#[inline]
+#[optimize(speed)]
+pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
     n.is_empty() || haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
@@ -128,6 +130,7 @@ fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> Timel
 
 /// Picks (session, weekly) from one pool. Antigravity's Gemini and Claude pools are independent, so the first
 /// one with quota left wins. Per-model buckets have no window length and stand in for a missing session limit.
+#[optimize(speed)]
 fn find_primary_windows_at(provider: ProviderKind, windows: &[QuotaWindow], now: DateTime<Utc>) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
     let (mut first_s, mut first_wk) = (None, None);
     let mut families = [(None, None, None); 2];
@@ -267,6 +270,7 @@ fn peer_calibration_key(acc: &AccountRecord) -> (ProviderKind, &'static str, u32
 }
 
 #[allow(clippy::too_many_arguments)]
+#[optimize(speed)]
 fn compute_burn_plan(
     provider: ProviderKind, weekly_win: Option<&QuotaWindow>, banked: &[BankedResetCredit],
     now: DateTime<Utc>, sub_end_at: Option<DateTime<Utc>>, prepaid_usd: f64, prepaid_deadline: Option<DateTime<Utc>>,
@@ -510,6 +514,7 @@ fn reset_local_str(ur: &UpcomingGlobalReset, ko: bool) -> String {
     ur.target_at.map(|t| format_local_reset_ko_en(t, ko)).unwrap_or_else(|| loc(ko, "곧 예정", "Soon").into())
 }
 
+#[optimize(speed)]
 fn score_account(s: &AccountState<'_>, notes: &PolicyNotes, sig: &NewsSignals<'_>) -> (f64, Vec<String>, String, String) {
     let (ko, est, tier) = (s.ko, s.est, &s.est.tier_label);
     let tier_weight = (1.0 + (est.effective_monthly_usd / 200.0).ln_1p() * 0.45).clamp(0.85, 1.75);
@@ -1212,7 +1217,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         active_api_accounts: store.active_api_accounts.clone(), api_credit_summaries,
         unread_notifications_count: 0,
         protected_capacity: store.protected_capacity.iter()
-            .filter(|p| p.protected_pct > 0.0 && p.protected_until.map_or(true, |u| u > now))
+            .filter(|p| p.protected_pct > 0.0 && p.protected_until.is_none_or(|u| u > now))
             .cloned()
             .collect(),
         bots_active_runs: None,

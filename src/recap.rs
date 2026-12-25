@@ -752,6 +752,7 @@ fn task_keyword_index() -> &'static [Vec<TaskKeywordEntry>] {
     })
 }
 
+#[optimize(speed)]
 fn classify_task(text_lower: &str) -> Option<u8> {
     let index = task_keyword_index();
     let mut found = [0u64; TASK_KEYWORDS.len()];
@@ -793,6 +794,7 @@ fn is_standalone_sentence_start_ani(text: &str, byte_idx: usize) -> bool {
     }
 }
 
+#[optimize(speed)]
 fn detect_anger_hits(text: &str) -> Vec<u8> {
     let mut hits = Vec::new();
     let bytes = text.as_bytes();
@@ -952,6 +954,7 @@ fn build_human_msg_event(
 
 /// Feeds every complete line to `on_line`, stopping at the first read error and returning it.
 /// Lines delivered before the error are intact, so callers may keep them.
+#[optimize(speed)]
 pub(crate) fn for_each_line_checked<R: BufRead>(mut reader: R, mut on_line: impl FnMut(&str)) -> io::Result<()> {
     let mut buf = Vec::with_capacity(8192);
     loop {
@@ -1010,6 +1013,8 @@ pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Zero-allocation fast extractor for simple ASCII JSON string fields like `"created_at":"..."`.
+#[inline]
+#[optimize(speed)]
 fn fast_json_str<'a>(line: &'a str, key_quoted: &str) -> Option<&'a str> {
     let idx = line.find(key_quoted)?;
     let rest = line[idx + key_quoted.len()..].trim_start();
@@ -1020,6 +1025,8 @@ fn fast_json_str<'a>(line: &'a str, key_quoted: &str) -> Option<&'a str> {
 }
 
 /// Zero-allocation fast extractor for unsigned integer JSON fields like `"input_tokens":1234`.
+#[inline]
+#[optimize(speed)]
 fn fast_json_u64(line: &str, key_quoted: &str) -> u64 {
     let Some(idx) = line.find(key_quoted) else {
         return 0;
@@ -1149,13 +1156,15 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
                     }
                 }
             }
-        } else if kind == "user" && !sidechain && !is_meta && !is_subagent {
-            if let Some(content) = msg.get("content")
-                && let Some(text) = extract_claude_user_text(content)
-            {
-                let uuid = v.get("uuid").and_then(Value::as_str).map(Arc::from);
-                human_messages.push(build_human_msg_event(ts, uuid, &text));
-            }
+        } else if kind == "user"
+            && !sidechain
+            && !is_meta
+            && !is_subagent
+            && let Some(content) = msg.get("content")
+            && let Some(text) = extract_claude_user_text(content)
+        {
+            let uuid = v.get("uuid").and_then(Value::as_str).map(Arc::from);
+            human_messages.push(build_human_msg_event(ts, uuid, &text));
         }
     })?;
 
@@ -1436,11 +1445,10 @@ fn parse_codex_recap_file(
                 "message" if payload.get("role").and_then(Value::as_str) == Some("user") => {
                     if !is_subagent
                         && let Some(text) = payload.get("content").and_then(extract_codex_user_text)
+                        && last_user_text.as_deref() != Some(text.as_str())
                     {
-                        if last_user_text.as_deref() != Some(text.as_str()) {
-                            human_messages.push(build_human_msg_event(ts, None, &text));
-                            last_user_text = Some(text);
-                        }
+                        human_messages.push(build_human_msg_event(ts, None, &text));
+                        last_user_text = Some(text);
                     }
                 }
                 _ => {}
@@ -1449,11 +1457,10 @@ fn parse_codex_recap_file(
                 if !is_subagent
                     && let Some(raw) = payload.get("message").and_then(Value::as_str)
                     && let Some(text) = clean_human_text(raw)
+                    && last_user_text.as_deref() != Some(text.as_str())
                 {
-                    if last_user_text.as_deref() != Some(text.as_str()) {
-                        human_messages.push(build_human_msg_event(ts, None, &text));
-                        last_user_text = Some(text);
-                    }
+                    human_messages.push(build_human_msg_event(ts, None, &text));
+                    last_user_text = Some(text);
                 }
             }
             _ => {}
@@ -1835,6 +1842,7 @@ fn longest_streak(dates: &BTreeSet<NaiveDate>) -> u32 {
     best
 }
 
+#[optimize(size)]
 pub fn encode_recap_payload(payload: &RecapPayload) -> String {
     let json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     URL_SAFE_NO_PAD.encode(json)
@@ -1872,6 +1880,7 @@ pub fn compute_local_recap_in(
     compute_local_recap_with_cache(home, range, ctx, now_local, &cache)
 }
 
+#[optimize(size)]
 fn compute_local_recap_with_cache(
     home: &Path,
     range: RecapRange,
@@ -1913,15 +1922,16 @@ fn compute_local_recap_with_cache(
     }
 
     if !to_parse.is_empty() {
+        type ParsedRecapSlot = (usize, PathBuf, FileStamp, Arc<CachedRecapFile>);
         // LPT scheduling: parse largest transcripts first across worker threads
-        to_parse.sort_by(|a, b| b.1.stamp.len.cmp(&a.1.stamp.len));
+        to_parse.sort_by_key(|a| std::cmp::Reverse(a.1.stamp.len));
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(1, 8)
             .min(to_parse.len());
         let cursor = AtomicUsize::new(0);
-        let parsed_results: Mutex<Vec<(usize, PathBuf, FileStamp, Arc<CachedRecapFile>)>> =
+        let parsed_results: Mutex<Vec<ParsedRecapSlot>> =
             Mutex::new(Vec::with_capacity(to_parse.len()));
 
         std::thread::scope(|s| {
@@ -2027,13 +2037,19 @@ fn provider_from_str(s: &str) -> Option<ProviderKind> {
     }
 }
 
+type DayProviderStats = (u64, f64, HashSet<Arc<str>>);
+type DayProviderMap = HashMap<(NaiveDate, ProviderKind), DayProviderStats>;
+type TimelineBucket = (String, u64, u64, u64);
+type ClaudeRevisionEntry = (DateTime<Local>, u64, u64, f64, Arc<str>);
+
 /// Merges rotated/deleted daily local rollups preserved in `nocap/history.json`
 /// taking strictly positive per-(day, provider) deltas so nothing is ever double-counted.
+#[allow(clippy::too_many_arguments)]
 fn merge_archived_history(
     home: &Path,
     range: RecapRange,
     now_local: DateTime<Local>,
-    scanned_day_prov: &mut HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)>,
+    scanned_day_prov: &mut DayProviderMap,
     scanned_day_model: &HashMap<(NaiveDate, ProviderKind, Arc<str>), u64>,
     by_provider: &mut HashMap<ProviderKind, ProviderTotals>,
     by_model: &mut HashMap<Arc<str>, u64>,
@@ -2122,8 +2138,8 @@ fn merge_archived_history(
 }
 
 fn build_provider_timeline(
-    day_prov: &HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)>,
-) -> Vec<(String, u64, u64, u64)> {
+    day_prov: &DayProviderMap,
+) -> Vec<TimelineBucket> {
     let mut min_date: Option<NaiveDate> = None;
     let mut max_date: Option<NaiveDate> = None;
     for (&(d, _), (tok, _, _)) in day_prov {
@@ -2143,7 +2159,7 @@ fn build_provider_timeline(
     //  17..=84     -> weekly ("11/10")
     //  85..=210    -> half-month ("7월 상", "7월 하", ..., "12월 상") -> ~10-12 crisp bars!
     //  > 210       -> monthly ("26.07" or "7월")
-    let mut buckets: BTreeMap<(i32, u32, u32), (String, u64, u64, u64)> = BTreeMap::new();
+    let mut buckets: BTreeMap<(i32, u32, u32), TimelineBucket> = BTreeMap::new();
     let multi_year = first.year() != last.year();
 
     for (&(d, prov), (tok, _, _)) in day_prov {
@@ -2194,6 +2210,7 @@ fn build_provider_timeline(
     out
 }
 
+#[optimize(size)]
 fn aggregate_recap(
     home: &Path,
     files: &[Arc<CachedRecapFile>],
@@ -2203,7 +2220,7 @@ fn aggregate_recap(
     guard: &PrivacyGuard,
 ) -> RecapPayload {
     // Global deduplication across files for Claude revisions & duplicated tool/message IDs
-    let mut claude_msg_tokens: HashMap<Arc<str>, (DateTime<Local>, u64, u64, f64, Arc<str>)> =
+    let mut claude_msg_tokens: HashMap<Arc<str>, ClaudeRevisionEntry> =
         HashMap::new();
     let mut seen_tool_ids: HashSet<Arc<str>> = HashSet::new();
     let mut seen_msg_uuids: HashSet<Arc<str>> = HashSet::new();
@@ -2211,7 +2228,7 @@ fn aggregate_recap(
 
     let mut by_provider: HashMap<ProviderKind, ProviderTotals> = HashMap::new();
     let mut by_model: HashMap<Arc<str>, u64> = HashMap::new();
-    let mut scanned_day_prov: HashMap<(NaiveDate, ProviderKind), (u64, f64, HashSet<Arc<str>>)> =
+    let mut scanned_day_prov: DayProviderMap =
         HashMap::new();
     let mut scanned_day_model: HashMap<(NaiveDate, ProviderKind, Arc<str>), u64> = HashMap::new();
     let mut session_msg_counts: HashMap<Arc<str>, u32> = HashMap::new();
@@ -2496,7 +2513,7 @@ fn aggregate_recap(
         .filter(|(m, tok)| *tok > 0 && !m.is_empty() && m.as_ref() != "unknown")
         .map(|(m, tok)| (m.to_string(), tok))
         .collect();
-    models.sort_by(|a, b| b.1.cmp(&a.1));
+    models.sort_by_key(|a| std::cmp::Reverse(a.1));
     models.truncate(4);
 
     // Only report current monthly subscription on the 30-day window; never back-project
@@ -2520,7 +2537,7 @@ fn aggregate_recap(
         .filter(|(_, c)| **c > 0)
         .map(|(i, &c)| (TASK_CATEGORIES[i].to_owned(), c))
         .collect();
-    tasks.sort_by(|a, b| b.1.cmp(&a.1));
+    tasks.sort_by_key(|a| std::cmp::Reverse(a.1));
     tasks.truncate(5);
 
     // Top 3 anger words

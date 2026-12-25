@@ -461,6 +461,7 @@ impl ApiCreditsManager {
         }).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn sync_admin_target(
         &self, store: &Store, account_id: &str, provider: ProviderKind, cycle: &str,
         start_utc: DateTime<Utc>, end_utc: DateTime<Utc>, now: DateTime<Utc>,
@@ -1533,24 +1534,26 @@ impl Drop for NativeStreamSpendGuard {
 struct SseEventDecoder { event_name: Option<String>, line: Vec<u8>, data: String, after_cr: bool, seen_line: bool }
 
 impl SseEventDecoder {
+    #[optimize(speed)]
     fn next(&mut self, chunk: &mut &[u8]) -> Result<Option<(Option<String>, String)>, &'static str> {
         while !chunk.is_empty() {
             if self.after_cr {
                 self.after_cr = false;
                 if let Some(rest) = chunk.strip_prefix(b"\n") { *chunk = rest; continue; }
             }
-            let end = chunk.iter().position(|&b| matches!(b, b'\n' | b'\r'));
-            let (line_bytes, rest) = chunk.split_at(end.unwrap_or(chunk.len()));
+            let (line_bytes, delim_rest) = match chunk.split_once(|&b| matches!(b, b'\n' | b'\r')) {
+                Some((line_bytes, rest)) => (line_bytes, Some((chunk[line_bytes.len()], rest))),
+                None => (*chunk, None),
+            };
             if self.event_name.as_ref().map_or(0, String::len) + self.data.len() + self.line.len() + line_bytes.len() > MAX_SSE_LINE_BUF_BYTES {
                 return Err("SSE event exceeds the size limit");
             }
             self.line.extend_from_slice(line_bytes);
-            *chunk = rest;
-            let Some((&delimiter, rest)) = rest.split_first() else { break };
+            let Some((delimiter, rest)) = delim_rest else { *chunk = &[]; break };
             *chunk = rest;
             self.after_cr = delimiter == b'\r';
             let line = std::str::from_utf8(&self.line).map_err(|_| "Invalid UTF-8 in SSE stream")?;
-            let line = if self.seen_line { line } else { self.seen_line = true; line.strip_prefix('\u{feff}').unwrap_or(line) };
+            let line = if self.seen_line { line } else { self.seen_line = true; line.trim_prefix('\u{feff}') };
             if line.is_empty() {
                 self.line.clear();
                 let name = self.event_name.take();
@@ -1558,7 +1561,7 @@ impl SseEventDecoder {
                 continue;
             }
             let (field, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
+            let value = value.trim_prefix(' ');
             if field == "event" { self.event_name = Some(value.to_owned()); }
             else if field == "data" { self.data.push_str(value); self.data.push('\n'); }
             self.line.clear();
@@ -1735,13 +1738,14 @@ impl ApiUsage {
     }
 }
 
+#[optimize(speed)]
 fn drain_complete_lines(buf: &mut Vec<u8>, chunk: &[u8], mut on_line: impl FnMut(&str)) {
     if buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BUF_BYTES { buf.clear(); }
     // Buffered leftovers never contain a newline, so only the new bytes need scanning.
     let (mut start, mut scan) = (0, buf.len());
     buf.extend_from_slice(chunk);
-    while let Some(rel) = buf[scan..].iter().position(|&b| b == b'\n') {
-        let end = scan + rel + 1;
+    while let Some((line, _)) = buf[scan..].split_once(|&b| b == b'\n') {
+        let end = scan + line.len() + 1;
         if let Ok(s) = std::str::from_utf8(&buf[start..end]) { on_line(s); }
         (start, scan) = (end, end);
     }
@@ -2449,6 +2453,8 @@ pub fn build_keychain_add_line_for_service(service: &str, account_id: &str, raw_
     Ok(line)
 }
 
+#[inline]
+#[optimize(speed)]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (&x, &y)| d | (x ^ y)) == 0
 }
@@ -2690,6 +2696,7 @@ pub fn extract_json_usage(v: &Value) -> ApiUsage {
     ApiUsage::default()
 }
 
+#[optimize(speed)]
 pub fn scan_sse_usage_struct(chunk: &str) -> ApiUsage {
     let mut acc = ApiUsage::default();
     for line in chunk.lines() {
@@ -2772,7 +2779,7 @@ pub fn build_openai_models_list(store: &PersistedStore) -> Value {
     json!({"object": "list", "data": data})
 }
 
-pub fn validate_admin_key_for_provider<'a>(provider: ProviderKind, raw_key: &'a str) -> Result<&'a str, String> {
+pub fn validate_admin_key_for_provider(provider: ProviderKind, raw_key: &str) -> Result<&str, String> {
     let trimmed = raw_key.trim();
     validate_raw_key_shape(trimmed)?;
     match provider {
@@ -3780,5 +3787,26 @@ mod tests {
         assert_eq!(mgr.recent_calls().await.len(), 4);
         assert!(mgr.recent_calls().await.iter().all(|c| c.est_cost_usd > 0.0 && c.input_tokens > 0));
         let _ = std::fs::remove_file(store_path);
+    }
+
+    #[test]
+    fn sse_decoder_and_line_drain_handle_bom_split_crlf_and_unspaced_colons() {
+        let mut dec = SseEventDecoder::default();
+        let mut out = Vec::new();
+        for part in ["\u{feff}event:message\r".as_bytes(), b"\ndata: hello\r\ndata:world\n\n"] {
+            let mut slice = part;
+            while let Some(ev) = dec.next(&mut slice).unwrap() {
+                out.push(ev);
+            }
+        }
+        dec.finish().unwrap();
+        assert_eq!(out, vec![(Some("message".into()), "hello\nworld".into())]);
+
+        let mut buf = Vec::new();
+        let mut drained = Vec::new();
+        drain_complete_lines(&mut buf, b"line-a\npar", |s| drained.push(s.to_owned()));
+        drain_complete_lines(&mut buf, b"tial-b\ntail", |s| drained.push(s.to_owned()));
+        assert_eq!(drained, vec!["line-a\n", "partial-b\n"]);
+        assert_eq!(buf, b"tail");
     }
 }
