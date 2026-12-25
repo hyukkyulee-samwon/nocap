@@ -10,6 +10,11 @@ const RETRYING: &str = "codex_retry: ";
 /// How long a thread status or `error` that ends a turn waits for the `turn/completed` that normally comes right behind
 /// it, which alone knows how the turn ended.
 const SETTLE_GRACE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(2) };
+const MODELS_CACHE_VERSION: u32 = 1;
+const MODELS_TTL_SECS: i64 = 6 * 3600;
+/// An unchanged model list is written again only after this long, which moves its expiry on.
+const MODELS_REWRITE_SECS: i64 = 3600;
+const UNSUBSCRIBE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(2) };
 const APPROVAL_POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
 const SANDBOX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 
@@ -48,6 +53,26 @@ fn auth_fingerprint(path: &Path) -> Option<AuthFingerprint> {
     Some(Some(Sha256::digest(auth.to_string().as_bytes()).into()))
 }
 
+/// The models one `codex` binary listed for one login, so a restarted nocap can offer them without an `app-server`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CodexModelsCache { version: u32, key: String, probed_at_unix: i64, models: Vec<ModelOption> }
+impl CodexModelsCache { fn age(&self) -> i64 { Utc::now().timestamp().saturating_sub(self.probed_at_unix) } }
+
+/// `None` unless both the binary and the login are known. No `auth.json` can also mean a keyring login, so that is
+/// `None` too.
+fn cache_key(bin: Option<&BinaryFingerprint>, login: Option<AuthFingerprint>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let (bin, login) = (bin?, login??);
+    let mut hash = Sha256::new();
+    hash.update(login);
+    hash.update(bin.len.to_le_bytes());
+    hash.update(bin.modified?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_le_bytes());
+    hash.update(bin.path.as_os_str().as_encoded_bytes());
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `current`, `catalog`, `spawned_auth`, `cached` and `last_used` are each locked alone. `ephemeral` may be taken under
+/// `threads`.
 pub(super) struct CodexSupervisor {
     bin: PathBuf,
     current: Mutex<Connection>,
@@ -55,11 +80,65 @@ pub(super) struct CodexSupervisor {
     catalog: Mutex<Vec<ModelOption>>,
     /// The login the live `app-server` was spawned with.
     spawned_auth: Mutex<Option<AuthFingerprint>>,
+    cache_path: OnceLock<PathBuf>,
+    cached: Mutex<Option<CodexModelsCache>>,
+    /// When the `app-server` was last asked for or heard from.
+    last_used: Mutex<Instant>,
+    /// Side threads, which Codex keeps in memory only and could not resume.
+    ephemeral: Mutex<HashSet<String>>,
     pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
     pub(super) fn new(bin: PathBuf) -> Self {
-        Self { bin, current: Mutex::default(), catalog: Mutex::default(), spawned_auth: Mutex::default(), lifecycle: Default::default() }
+        Self {
+            bin, current: Mutex::default(), catalog: Mutex::default(), spawned_auth: Mutex::default(),
+            cache_path: OnceLock::new(), cached: Mutex::default(), last_used: Mutex::new(Instant::now()), ephemeral: Mutex::default(),
+            lifecycle: Default::default(),
+        }
+    }
+    fn touch(&self) { *lock(&self.last_used) = Instant::now(); }
+    fn live(&self) -> Option<Arc<Pipe>> {
+        lock(&self.current).get().and_then(|r| r.as_ref().ok().cloned()).filter(|p| p.alive())
+    }
+    /// Points the model cache at `path` and loads what it holds. Later calls change nothing.
+    fn configure_cache_path(&self, path: PathBuf) {
+        let read = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<CodexModelsCache>(&b).ok())
+            .filter(|c| c.version == MODELS_CACHE_VERSION && !c.models.is_empty() && c.models.iter().all(|m| !m.id.trim().is_empty()));
+        let mut cached = lock(&self.cached);
+        if self.cache_path.set(path).is_ok() { *cached = read; }
+    }
+    /// The cache sits next to the saved chats. `None` when nothing is saved to disk.
+    fn cache_file(&self, m: &HarnessManager) -> Option<&Path> {
+        if self.cache_path.get().is_none() {
+            self.configure_cache_path(m.inner.persistence.get()?.path.with_file_name("codex-models-cache.json"));
+        }
+        self.cache_path.get().map(PathBuf::as_path)
+    }
+    fn current_key(&self, m: &HarnessManager) -> Option<String> {
+        cache_key(binary_fingerprint(&self.bin).as_ref(), self.login(m))
+    }
+    fn cached_models(&self, m: &HarnessManager) -> Option<Vec<ModelOption>> {
+        self.cache_file(m)?;
+        let key = self.current_key(m)?;
+        let models = lock(&self.cached).as_ref()
+            .filter(|c| c.key == key && (0..MODELS_TTL_SECS).contains(&c.age()))?.models.clone();
+        lock(&self.catalog).clone_from(&models);
+        Some(models)
+    }
+    fn remember(&self, m: &HarnessManager, key: String, models: &[ModelOption]) {
+        let Some(path) = self.cache_file(m).filter(|_| !models.is_empty()) else { return };
+        let mut cached = lock(&self.cached); // Held over the write, so an older list never replaces a newer one.
+        if cached.as_ref().is_some_and(|c| c.key == key && c.models == models && (0..MODELS_REWRITE_SECS).contains(&c.age())) { return; }
+        let entry = CodexModelsCache { version: MODELS_CACHE_VERSION, key, probed_at_unix: Utc::now().timestamp(), models: models.to_vec() };
+        if let Ok(bytes) = serde_json::to_vec(&entry) { let _ = write_private_file(path, &bytes); }
+        *cached = Some(entry);
+    }
+    /// Codex just failed, so an unchanged binary no longer proves that it works.
+    fn forget_models(&self, m: &HarnessManager) {
+        if m.inner.closed.load(Ordering::Acquire) { return; }
+        let Some(path) = self.cache_file(m) else { return };
+        let mut cached = lock(&self.cached); // Held over the removal, so a list saved meanwhile is not the one deleted.
+        if cached.take().is_some() { let _ = std::fs::remove_file(path); }
     }
     fn login(&self, m: &HarnessManager) -> Option<AuthFingerprint> {
         auth_fingerprint(&auth_path(m.inner.workspace_home.as_deref())?)
@@ -67,7 +146,7 @@ impl CodexSupervisor {
     /// Whether the live `app-server` should be replaced: at once when the login changed, and when idle if only the
     /// on-disk `codex` did.
     fn outdated(&self, m: &HarnessManager) -> bool {
-        let Some(p) = lock(&self.current).get().and_then(|r| r.as_ref().ok().cloned()).filter(|p| p.alive()) else { return false };
+        let Some(p) = self.live() else { return false };
         let spawned = *lock(&self.spawned_auth);
         spawned.zip(self.login(m)).is_some_and(|(ran, now)| ran != now) || (p.outdated(&self.bin) && idle(m, &p))
     }
@@ -89,6 +168,51 @@ impl CodexSupervisor {
             if idle(m, p) { p.close().await; }
         }
     }
+    /// Marks a side thread, whose `app-server` stays up for as long as the thread is open.
+    #[allow(dead_code, reason = "called by HarnessManager::fork once the reaper is wired")]
+    pub(super) fn note_ephemeral(&self, id: &str) { lock(&self.ephemeral).insert(id.to_owned()); }
+    /// Lets Codex unload a thread nocap no longer shows. Does nothing while a chat still uses it, and never fails: at
+    /// worst the thread stays loaded until the `app-server` goes.
+    #[allow(dead_code, reason = "called by HarnessManager::discard once wired")]
+    pub(super) async fn unsubscribe_thread(&self, m: &HarnessManager, p: &Pipe, native_id: &str) {
+        // A chat being created may be resuming this very thread, and is not in `threads` until that is done.
+        let Ok(_creating) = m.inner.codex_create.try_lock() else { return };
+        let in_use = m.threads().values().any(|r| {
+            let s = &r.state.snapshot;
+            r.generation == p.generation && (s.thread.thread_id == native_id || s.thread.native_resume_id.as_deref() == Some(native_id))
+                && (!r.closing || s.thread.active_turn_id.is_some() || !s.pending_approvals.is_empty())
+        });
+        if in_use || !p.alive() { return; }
+        let id = p.next.fetch_add(1, Ordering::Relaxed);
+        let _ = p.rpc_within(id.to_string(), json!({"id":id,"method":"thread/unsubscribe","params":{"threadId":native_id}}), UNSUBSCRIBE_TIMEOUT).await;
+        lock(&self.ephemeral).remove(native_id);
+    }
+    /// Whether nothing would be lost with `p`: no request, approval or turn is open, and Codex can resume every thread
+    /// on it. One that never had a turn, or a side thread, it could not.
+    fn reapable(&self, m: &HarnessManager, p: &Pipe) -> bool {
+        if lock(&p.pending).values().any(|r| !r.sender.is_closed()) { return false; }
+        if lock(&m.inner.approvals.pending).values().any(|a| a.generation == p.generation) { return false; }
+        let threads = m.threads();
+        let mut ephemeral = lock(&self.ephemeral);
+        ephemeral.retain(|id| threads.contains_key(id));
+        !threads.iter().filter(|(_, r)| r.generation == p.generation).any(|(id, r)| {
+            let s = &r.state.snapshot;
+            // With a preamble waiting, the items may all come from another CLI.
+            let started = r.last_started.is_some() || (r.preamble.is_none() && s.items.iter().any(|i| i.turn_id.is_some()));
+            s.thread.active_turn_id.is_some() || !started || ephemeral.contains(id)
+        })
+    }
+    /// Stops an `app-server` that has been quiet for `max_idle`. The next request spawns one and resumes its thread.
+    /// Never waits for `lifecycle`: whoever holds it is using the `app-server`.
+    #[allow(dead_code, reason = "called by HarnessManager::start_reaper once wired")]
+    pub(super) async fn reap_if_idle(&self, m: &HarnessManager, max_idle: Duration) -> bool {
+        let Ok(_exclusive) = self.lifecycle.try_write() else { return false };
+        let Some(p) = self.live() else { return false };
+        let quiet = lock(&self.last_used).elapsed();
+        if quiet < max_idle || !self.reapable(m, &p) { return false; }
+        self.retire(m).await; // Checks for turns again: one that starts right now finishes on the retired process.
+        !p.alive()
+    }
     pub(super) async fn connection(&self, m: &HarnessManager) -> Result<Arc<Pipe>> {
         let cell = {
             let mut slot = lock(&self.current);
@@ -97,7 +221,7 @@ impl CodexSupervisor {
             }
             slot.clone()
         };
-        cell.get_or_init(|| async {
+        let result = cell.get_or_init(|| async {
             let login = self.login(m);
             let mut cmd = cli_command(&self.bin);
             cmd.args(["app-server", "--listen", "stdio://"])
@@ -113,10 +237,13 @@ impl CodexSupervisor {
             drop(hs);
             *lock(&self.spawned_auth) = login;
             Ok(p)
-        }).await.clone()
+        }).await.clone();
+        if result.is_ok() { self.touch(); } else { self.forget_models(m); }
+        result
     }
     async fn models(&self, m: &HarnessManager) -> Result<Vec<ModelOption>> {
         let p = self.connection(m).await?;
+        let ran = cache_key(p.binary.as_ref(), *lock(&self.spawned_auth));
         let (mut params, mut models, mut seen) = (json!({}), vec![], HashSet::new());
         loop {
             let page = call(&p, "model/list", params).await?;
@@ -135,17 +262,26 @@ impl CodexSupervisor {
             params = json!({"cursor":cursor});
         }
         lock(&self.catalog).clone_from(&models);
+        // A login or binary that changed meanwhile may offer other models than the ones just listed.
+        if let Some(key) = ran.filter(|k| self.current_key(m).as_ref() == Some(k)) { self.remember(m, key, &models); }
         Ok(models)
     }
     fn effort(&self, model: Option<&str>, wanted: Option<&str>) -> Option<String> { resolve_effort(&lock(&self.catalog), model, wanted) }
+    /// [`Self::probe_with_force`], always live: `probe_capabilities_fresh` promises that, and its caller does not yet
+    /// pass on whether it was asked to.
+    pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities { self.probe_with_force(m, true).await }
+    /// Without `force`, saved models answer while no `app-server` runs.
+    ///
     /// Callers hold a `lifecycle` read guard and run [`Self::retire_if_updated`] beforehand (without a guard).
-    pub(super) async fn probe(&self, m: &HarnessManager) -> ProviderCapabilities {
+    pub(super) async fn probe_with_force(&self, m: &HarnessManager, force: bool) -> ProviderCapabilities {
         let mut cap = capability(Provider::Codex, HarnessSurface::CodexAppServer);
         (cap.slash_commands, cap.slash_command_entries) =
             command_catalog(Provider::Codex, m.inner.workspace_home.clone(), Vec::new()).await;
         offer_side(&mut cap);
-        match self.models(m).await {
-            Err(e) => unavailable(cap, e),
+        let cached = if force || self.live().is_some() { None } else { self.cached_models(m) };
+        let models = match cached { Some(models) => Ok(models), None => self.models(m).await };
+        match models {
+            Err(e) => { self.forget_models(m); unavailable(cap, e) }
             Ok(models) => {
                 cap.models = models;
                 cap.approval_policies = APPROVAL_POLICIES.map(String::from).to_vec();
@@ -583,6 +719,7 @@ fn idle(m: &HarnessManager, p: &Pipe) -> bool {
 }
 #[optimize(speed)]
 fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
+    m.inner.codex.touch();
     if let Some(method) = v["method"].as_str() {
         if let Some(id) = v.get("id") { approval(m, p, id, method, &v["params"]); }
         else { notify(m, p, method, &v["params"]); }
@@ -942,6 +1079,11 @@ mod tests {
         let _guard = m.inner.codex.lifecycle.read().await;
         m.inner.codex.probe(m).await
     }
+    async fn probe_with(m: &HarnessManager, force: bool) -> ProviderCapabilities {
+        m.inner.codex.retire_if_updated(m).await;
+        let _guard = m.inner.codex.lifecycle.read().await;
+        m.inner.codex.probe_with_force(m, force).await
+    }
 
     #[tokio::test]
     async fn an_updated_codex_binary_retires_the_idle_app_server_on_probe() {
@@ -983,7 +1125,8 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `codex app-server` that logs each request to `wire` and answers with fixed replies.
+    /// A `codex app-server` that logs each request to `wire` and answers with fixed replies, or not at all while there is
+    /// a file `mute`.
     struct FakeCodex { dir: PathBuf, m: HarnessManager }
     impl FakeCodex {
         fn new() -> Self {
@@ -1001,6 +1144,7 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >> "$root/wire"
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   [ -n "$id" ] || continue
+  [ -f "$root/mute" ] && continue
   case "$line" in
     *'"model/list"'*) r='{models}' ;;
     *'"thread/start"'*) r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
@@ -1036,6 +1180,24 @@ done
             std::fs::create_dir_all(self.dir.join(".codex")).unwrap();
             let auth = json!({"tokens":{"account_id":account,"access_token":token,"refresh_token":token},"last_refresh":token});
             std::fs::write(self.dir.join(".codex/auth.json"), auth.to_string()).unwrap();
+        }
+        /// nocap started anew on the state its earlier runs saved. `m` saves nothing.
+        fn restarted(&self) -> HarnessManager {
+            HarnessManager::with_binaries(self.dir.join("codex"), self.dir.join("no-claude"), self.dir.join("no-agy"))
+                .with_workspace_home(self.dir.clone()).with_persistence(self.dir.join("state/harness-threads.json"))
+        }
+        fn saved_models(&self) -> PathBuf { self.dir.join("state/codex-models-cache.json") }
+        /// How many app-servers were started so far.
+        fn spawned(&self) -> usize {
+            std::fs::read_to_string(self.dir.join("wire")).unwrap_or_default().matches("\"initialize\"").count()
+        }
+        /// Whether a restarted nocap needs an app-server to list the models.
+        async fn goes_live(&self, force: bool) -> bool {
+            let (before, m) = (self.spawned(), self.restarted());
+            let cap = probe_with(&m, force).await;
+            m.shutdown().await;
+            assert_eq!((cap.unavailable_reason, cap.models.len()), (None, 2));
+            self.spawned() > before
         }
     }
     impl Drop for FakeCodex { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
@@ -1247,6 +1409,220 @@ done
         assert!(!second.alive(), "starting a turn checks the login");
         assert_eq!(f.sent("thread/resume")[0]["threadId"], "native");
         assert_eq!(f.m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("native"));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn saved_models_answer_after_a_restart_without_an_app_server() {
+        let f = FakeCodex::new();
+        f.log_in("secret-account", "secret-token");
+        let first = f.restarted();
+        let listed = probe_with(&first, false).await;
+        first.shutdown().await;
+        assert_eq!((listed.models.len(), f.spawned()), (2, 1));
+
+        let second = f.restarted();
+        let codex = &second.inner.codex;
+        let saved = probe_with(&second, false).await;
+        assert!(saved.available && codex.live().is_none());
+        assert_eq!((&saved.models, &saved.approval_policies, &saved.sandbox_modes), (&listed.models, &listed.approval_policies, &listed.sandbox_modes));
+        assert_eq!(f.spawned(), 1);
+        assert_eq!((codex.effort(Some("m"), Some("max")).as_deref(), codex.effort(Some("plain"), Some("high"))), (Some("high"), None));
+        assert_eq!(std::fs::metadata(f.saved_models()).unwrap().permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(f.saved_models()).unwrap();
+        assert!(!text.contains("secret"), "{text}");
+        second.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn saved_models_only_answer_for_the_same_login_and_binary() {
+        let f = FakeCodex::new();
+        f.log_in("a", "1");
+        assert!(f.goes_live(false).await && !f.goes_live(false).await);
+        assert!(f.goes_live(true).await, "`force` asks Codex itself");
+        f.log_in("a", "2");
+        assert!(!f.goes_live(false).await, "a token refresh is the same login");
+        f.log_in("b", "3");
+        assert!(f.goes_live(false).await && !f.goes_live(false).await, "another account has models of its own");
+
+        let auth = f.dir.join(".codex/auth.json");
+        std::fs::write(&auth, "{\"tokens\":").unwrap();
+        assert!(f.goes_live(false).await && f.goes_live(false).await, "a half-written login matches nothing");
+        std::fs::remove_file(&auth).unwrap();
+        assert!(f.goes_live(false).await && f.goes_live(false).await, "nor does a missing one, which may be in the keyring");
+        f.log_in("b", "4");
+        assert!(!f.goes_live(false).await, "an unknown login saves nothing over what is known");
+
+        let bin = f.dir.join("codex");
+        let script = std::fs::read_to_string(&bin).unwrap() + "# A later version.\n";
+        std::fs::write(&bin, script).unwrap();
+        assert!(f.goes_live(false).await && !f.goes_live(false).await);
+    }
+
+    #[tokio::test]
+    async fn stale_or_damaged_saved_models_are_listed_again() {
+        let f = FakeCodex::new();
+        f.log_in("a", "1");
+        assert!(f.goes_live(false).await);
+        let good: Value = serde_json::from_slice(&std::fs::read(f.saved_models()).unwrap()).unwrap();
+        let with = |k: &str, v: Value| { let mut c = good.clone(); c[k] = v; c.to_string() };
+        let now = Utc::now().timestamp();
+        std::fs::write(f.saved_models(), with("probed_at_unix", json!(now - MODELS_TTL_SECS + 600))).unwrap();
+        assert!(!f.goes_live(false).await, "old, but not too old");
+        for (case, saved) in [
+            ("expired", with("probed_at_unix", json!(now - MODELS_TTL_SECS))),
+            ("from the future", with("probed_at_unix", json!(now + 3600))),
+            ("another version", with("version", json!(MODELS_CACHE_VERSION + 1))),
+            ("empty", with("models", json!([]))),
+            ("cut off", good.to_string()[..40].to_owned()),
+            ("junk", "\0junk".to_owned()),
+        ] {
+            std::fs::write(f.saved_models(), saved).unwrap();
+            assert!(f.goes_live(false).await, "{case}");
+            assert!(!f.goes_live(false).await, "{case}: the new list was saved");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_codex_loses_its_saved_models() {
+        let f = FakeCodex::new();
+        f.log_in("a", "1");
+        assert!(f.goes_live(false).await);
+        let m = f.restarted();
+        assert!(probe_with(&m, false).await.available);
+        m.shutdown().await;
+        assert!(!probe_with(&m, true).await.available && f.saved_models().exists(), "nocap quitting is not a failure of Codex");
+
+        std::fs::remove_file(f.dir.join("codex")).unwrap();
+        let m = f.restarted();
+        let cap = probe_with(&m, false).await;
+        assert!(!cap.available && cap.unavailable_reason.is_some() && cap.models.is_empty());
+        assert!(!f.saved_models().exists());
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn models_are_not_saved_for_a_login_that_changed_since_the_spawn() {
+        let f = FakeCodex::new();
+        f.log_in("a", "1");
+        let m = f.restarted();
+        m.inner.codex.connection(&m).await.unwrap();
+        for (account, saved) in [("b", false), ("a", true)] {
+            f.log_in(account, "2");
+            assert_eq!(m.inner.codex.models(&m).await.unwrap().len(), 2);
+            assert_eq!(f.saved_models().exists(), saved, "{account}");
+        }
+        assert_eq!(f.spawned(), 1);
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_app_server_in_use_is_not_reaped() {
+        let f = FakeCodex::new();
+        let codex = &f.m.inner.codex;
+        let reap = || codex.reap_if_idle(&f.m, Duration::ZERO);
+        assert!(!reap().await, "nothing to reap yet");
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        let free = || codex.reapable(&f.m, &p);
+        assert!(!reap().await, "Codex cannot resume a thread that never had a turn");
+        f.m.publish_event(&id, None, Payload::ItemUpserted { item: item("theirs".into(), Some("claude-turn"), ChatItemKind::ToolCall, Value::Null) });
+        f.m.threads_mut().get_mut(&id).unwrap().preamble = Some("untold".into());
+        assert!(!reap().await, "another CLI's turns do not make the Codex thread resumable");
+        notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"t1"}}));
+        assert!(!reap().await, "a turn is running");
+        notify(&f.m, &p, "turn/completed", &json!({"threadId":id,"turn":{"id":"t1","status":"completed"}}));
+        assert!(free());
+
+        approval(&f.m, &p, &json!(7), "item/commandExecution/requestApproval", &json!({"threadId":id,"command":"ls"}));
+        assert!(!reap().await, "an approval outside a turn is open");
+        f.m.cancel_native(&p, &json!(7), None);
+        assert!(free());
+
+        let (sender, reply) = oneshot::channel();
+        lock(&p.pending).insert("request".into(), Reply { sender, starting_thread: None });
+        assert!(!reap().await, "a request awaits its reply");
+        drop(reply);
+        assert!(free(), "nobody awaits it any more");
+
+        codex.note_ephemeral(&id);
+        assert!(!reap().await, "a side thread lives in memory only");
+        lock(&codex.ephemeral).clear();
+        assert!(free());
+
+        let guard = codex.lifecycle.read().await;
+        assert!(!reap().await, "someone holds the pipe");
+        drop(guard);
+        assert!(p.alive() && reap().await && !p.alive());
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_turn_after_a_reap_resumes_its_thread_on_a_new_app_server() {
+        let f = FakeCodex::new();
+        let (first, id) = f.thread(CodexSettings::default()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+        notify(&f.m, &first, "turn/started", &json!({"threadId":id,"turn":{"id":"t1"}}));
+        notify(&f.m, &first, "turn/completed", &json!({"threadId":id,"turn":{"id":"t1","status":"completed"}}));
+        assert!(f.m.inner.codex.reap_if_idle(&f.m, Duration::ZERO).await && !first.alive());
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.last_error, None);
+
+        assert_eq!(f.m.send_turn(&id, "again", None, "again").await.unwrap().turn_id, "started");
+        let resumed = f.sent("thread/resume");
+        assert_eq!((f.spawned(), resumed.len(), &resumed[0]["threadId"]), (2, 1, &json!("native")));
+        assert_eq!(f.sent("turn/start")[0]["threadId"], "native");
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn activity_postpones_reaping() {
+        let f = FakeCodex::new();
+        let codex = &f.m.inner.codex;
+        let limit = Duration::from_secs(1);
+        let p = codex.connection(&f.m).await.unwrap();
+        // Each step sleeps past the limit, so only the activity right before the check can hold it off.
+        tokio::time::sleep(limit).await;
+        frame(&f.m, &p, json!({"method":"thread/status/changed","params":{}}));
+        assert!(!codex.reap_if_idle(&f.m, limit).await, "Codex just said something");
+        tokio::time::sleep(limit).await;
+        codex.connection(&f.m).await.unwrap();
+        assert!(!codex.reap_if_idle(&f.m, limit).await, "Codex was just asked for");
+        tokio::time::sleep(limit).await;
+        assert!(codex.reap_if_idle(&f.m, limit).await && !p.alive());
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_thread_no_chat_uses_is_unsubscribed() {
+        let f = FakeCodex::new();
+        let codex = &f.m.inner.codex;
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+        for native in ["native", id.as_str()] { codex.unsubscribe_thread(&f.m, &p, native).await; }
+        notify(&f.m, &p, "turn/started", &json!({"threadId":id,"turn":{"id":"t1"}}));
+        f.m.threads_mut().get_mut(&id).unwrap().closing = true;
+        codex.unsubscribe_thread(&f.m, &p, "native").await;
+        assert!(f.sent("thread/unsubscribe").is_empty(), "the chat is open, then closing with its turn still running");
+
+        f.m.threads_mut().remove(&id);
+        codex.note_ephemeral("native");
+        let creating = f.m.inner.codex_create.lock().await;
+        codex.unsubscribe_thread(&f.m, &p, "native").await;
+        assert!(f.sent("thread/unsubscribe").is_empty(), "a chat being created may be resuming it");
+        drop(creating);
+        codex.unsubscribe_thread(&f.m, &p, "native").await;
+        timeout(Duration::from_secs(5), async {
+            while f.sent("thread/unsubscribe").is_empty() { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.unwrap();
+        assert_eq!(f.sent("thread/unsubscribe"), [json!({"threadId":"native"})]);
+        assert!(lock(&codex.ephemeral).is_empty());
+
+        std::fs::write(f.dir.join("mute"), "").unwrap();
+        let asked = Instant::now();
+        codex.unsubscribe_thread(&f.m, &p, "unanswered").await;
+        assert!((UNSUBSCRIBE_TIMEOUT..RPC_TIMEOUT).contains(&asked.elapsed()));
+        assert!(lock(&p.pending).is_empty() && p.alive(), "a silent Codex costs nothing but the wait");
+        std::fs::remove_file(f.dir.join("mute")).unwrap();
+        call(&p, "skills/list", json!({})).await.unwrap();
         f.m.shutdown().await;
     }
 
