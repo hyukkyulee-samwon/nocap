@@ -455,13 +455,31 @@ fn trusted_bases(endpoint: &str, auth: &HeaderValue) -> Result<Vec<String>, Stri
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Repeat { Safe, OnlyIfUndelivered }
 
+enum ReplyError {
+    Transport(reqwest::Error),
+    Final(&'static str),
+}
+
+async fn remote_bytes(resp: reqwest::Response) -> Result<(reqwest::StatusCode, Vec<u8>), ReplyError> {
+    let status = resp.status();
+    let bytes = match read_bounded_body(resp, MAX_REMOTE_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(BodyError::TooLarge) => return Err(ReplyError::Final("response_too_large")),
+        Err(BodyError::Transport(err)) if status.is_success() => return Err(ReplyError::Transport(err)),
+        // An error status (particularly a denial) is definitive even without its optional detail.
+        Err(BodyError::Transport(_)) => Vec::new(),
+    };
+    Ok((status, bytes))
+}
+
 /// Tries the paths one after another, never two at once. A read moves on after any path failure.
 /// REST mutations carry no command id for the Mac to deduplicate, so they move on only when the
 /// request provably never left: no connection was made, or Cloudflare reported no attached tunnel.
-async fn send_across(
+async fn send_across<T, F: Future<Output = Result<T, ReplyError>>>(
     bases: &[String], limit: Duration, repeat: Repeat,
     request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
-) -> Result<reqwest::Response, String> {
+    receive: impl Fn(reqwest::Response) -> F,
+) -> Result<T, String> {
     let mut first_failure = None;
     for (i, base) in bases.iter().enumerate() {
         let http = Http::new(Tunnel::of(base), limit)?;
@@ -471,13 +489,22 @@ async fn send_across(
             Repeat::OnlyIfUndelivered => http.send_mutation(build).await,
         };
         let (failure, undelivered) = match sent {
-            Ok(resp) if repeat == Repeat::Safe && path_failure(resp.status()) => (Ok(resp), false),
             Ok(resp) if repeat == Repeat::OnlyIfUndelivered && resp.status().as_u16() == 530 && i + 1 < bases.len() => {
                 let status = resp.status();
                 let body = read_bounded_body(resp, MAX_PROBE_BODY_BYTES).await.unwrap_or_default();
                 (Err("http_530".to_owned()), rejected_at_edge(status, &body))
             }
-            Ok(resp) => return Ok(resp),
+            Ok(resp) => {
+                let retry_status = repeat == Repeat::Safe && path_failure(resp.status());
+                // Headers alone don't complete a read. A broken stream can still use the next path.
+                match receive(resp).await {
+                    Ok(reply) if retry_status => (Ok(reply), false),
+                    Ok(reply) => return Ok(reply),
+                    Err(ReplyError::Transport(_)) if repeat == Repeat::OnlyIfUndelivered => return Err("invalid_response".into()),
+                    Err(ReplyError::Transport(err)) => (Err(http_transport_err(&err).to_owned()), false),
+                    Err(ReplyError::Final(code)) => return Err(code.into()),
+                }
+            }
             Err(error) => (Err(http_transport_err(&error).to_owned()), error.is_connect()),
         };
         if repeat == Repeat::OnlyIfUndelivered && !undelivered { return failure; }
@@ -1669,15 +1696,23 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
         let bases = trusted_bases(ep, &auth)?;
         if provider.is_empty() || session_id.is_empty() { return Err("session_unavailable".into()); }
         let path = remote_path(&["sessions", provider, session_id])?;
-        let resp = send_across(&bases, HANDSHAKE_TIMEOUT, Repeat::Safe, |c, base| c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)).await?;
-        match resp.status().as_u16() {
+        let (status, bytes) = send_across(&bases, HANDSHAKE_TIMEOUT, Repeat::Safe, |c, base| {
+            c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)
+        }, |resp| async move {
+            let status = resp.status();
+            if status.is_success() { return remote_bytes(resp).await; }
+            if status == reqwest::StatusCode::FORBIDDEN && forbidden_revoked(resp).await {
+                return Err(ReplyError::Final("auth_revoked"));
+            }
+            Ok((status, Vec::new()))
+        }).await?;
+        match status.as_u16() {
             200..300 => {}
             401 => return Err("auth_revoked".into()),
-            403 => return Err(if forbidden_revoked(resp).await { "auth_revoked" } else { "http_403" }.into()),
             404 | 410 => return Err("session_unavailable".into()),
             s => return Err(format!("http_{s}")),
         }
-        match read_remote_json(resp).await? {
+        match serde_json::from_slice(&bytes).map_err(|_| "invalid_response")? {
             transcript @ Value::Object(_) => Ok(json!({"ok": true, "transcript": transcript})),
             _ => Err("invalid_response".into()),
         }
@@ -1695,8 +1730,10 @@ impl RemoteRequest<'_> {
         json_result(run_blocking(async {
             let auth = bearer_header(bearer)?;
             let (bases, limit) = (trusted_bases(ep, &auth)?, Duration::from_secs(timeout_secs));
-            let get = async |path: &str| send_across(&bases, limit, Repeat::Safe, |c, base| c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)).await;
-            let resp = match self {
+            let get = async |path: &str| send_across(&bases, limit, Repeat::Safe, |c, base| {
+                c.get(format!("{base}{path}")).header(AUTHORIZATION, &auth)
+            }, remote_bytes).await;
+            let (status, bytes) = match self {
                 Self::Quotas { lang, range } => {
                     let q = url::form_urlencoded::Serializer::new(String::new()).append_pair("lang", lang).append_pair("range", range).finish();
                     get(&format!("/api/remote/quotas?{q}")).await?
@@ -1711,7 +1748,7 @@ impl RemoteRequest<'_> {
                     };
                     let path = format!("/api/remote/sessions/search?{q}");
                     let first = get(&path).await?;
-                    if path_failure(first.status()) {
+                    if path_failure(first.0) {
                         sleep(Duration::from_millis(250)).await;
                         get(&path).await?
                     } else {
@@ -1720,15 +1757,9 @@ impl RemoteRequest<'_> {
                 }
                 Self::Action { route, body } => send_across(&bases, limit, Repeat::OnlyIfUndelivered, |c, base| {
                     c.post(format!("{base}/api/remote/{route}")).header(AUTHORIZATION, &auth).json(body)
-                }).await?,
+                }, remote_bytes).await?,
             };
-            let status = resp.status();
-            let body = match read_bounded_body(resp, MAX_REMOTE_BODY_BYTES).await {
-                Ok(body) => serde_json::from_slice(&body).unwrap_or(Value::Null),
-                Err(BodyError::TooLarge) => return Err("response_too_large".into()),
-                Err(BodyError::Transport(_)) => Value::Null,
-            };
-            self.parse_reply(status, body)
+            self.parse_reply(status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
         }))
     }
 
@@ -1859,7 +1890,7 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
                 .header("x-attachment-name", &name_header)
                 .header("x-attachment-mime", &content_type)
                 .body(bytes.clone())
-        }).await?;
+        }, |resp| std::future::ready(Ok(resp))).await?;
         let status = resp.status();
         match status.as_u16() {
             200..300 => {}
@@ -1891,6 +1922,36 @@ pub fn upload_remote_attachment(ep: &str, bearer: &str, file_path: &str, file_na
     }))
 }
 
+/// Each candidate writes a fresh temporary file. Only a complete download replaces the destination.
+async fn save_attachment(mut resp: reqwest::Response, dest: &std::path::Path) -> Result<u64, ReplyError> {
+    use std::io::Write;
+    let write_failed = |_| ReplyError::Final("file_write_failed");
+    if resp.content_length().is_some_and(|n| n > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
+        return Err(ReplyError::Final("attachment_too_large"));
+    }
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(write_failed)?;
+    let base_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("attachment");
+    let tmp_path = parent.join(format!(".{base_name}.tmp-{}-{}", std::process::id(), rand::random::<u64>()));
+    let mut file = std::fs::File::create(&tmp_path).map_err(write_failed)?;
+    let result = async {
+        let mut total = 0u64;
+        while let Some(chunk) = resp.chunk().await.map_err(ReplyError::Transport)? {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_ATTACHMENT_DOWNLOAD_BYTES {
+                return Err(ReplyError::Final("attachment_too_large"));
+            }
+            file.write_all(&chunk).map_err(write_failed)?;
+        }
+        file.flush().map_err(write_failed)?;
+        drop(file);
+        std::fs::rename(&tmp_path, dest).map_err(write_failed)?;
+        Ok(total)
+    }.await;
+    if result.is_err() { let _ = std::fs::remove_file(&tmp_path); }
+    result
+}
+
 pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, dest_path: &str) -> String {
     json_result(run_blocking(async {
         let auth = bearer_header(bearer)?;
@@ -1900,55 +1961,41 @@ pub fn download_remote_attachment(ep: &str, bearer: &str, attachment_id: &str, d
         if dest_trimmed.is_empty() { return Err("invalid_destination".into()); }
         let dest = std::path::Path::new(dest_trimmed);
         // The id is limited to unreserved characters above, so it needs no escaping.
-        let mut resp = send_across(&bases, ATTACHMENT_TIMEOUT, Repeat::Safe, |c, base| {
+        let result = send_across(&bases, ATTACHMENT_TIMEOUT, Repeat::Safe, |c, base| {
             c.get(format!("{base}/api/remote/attachments/{attachment_id}")).header(AUTHORIZATION, &auth)
+        }, |resp| async move {
+            if !resp.status().is_success() { return Ok(Err(resp)); }
+            save_attachment(resp, dest).await.map(Ok)
         }).await?;
-        match resp.status().as_u16() {
-            200..300 => {}
-            401 => return Err("auth_revoked".into()),
-            403 => return Err(if forbidden_revoked(resp).await { "auth_revoked" } else { "http_403" }.into()),
-            404 | 410 => return Err("attachment_not_found".into()),
-            413 => return Err("attachment_too_large".into()),
-            s => return Err(format!("http_{s}")),
+        match result {
+            Ok(total) => Ok(json!({ "ok": true, "path": dest_trimmed, "size": total })),
+            Err(resp) => Err(match resp.status().as_u16() {
+                401 => "auth_revoked".into(),
+                403 => if forbidden_revoked(resp).await { "auth_revoked" } else { "http_403" }.into(),
+                404 | 410 => "attachment_not_found".into(),
+                413 => "attachment_too_large".into(),
+                s => format!("http_{s}"),
+            }),
         }
-        if resp.content_length().is_some_and(|n| n > MAX_ATTACHMENT_DOWNLOAD_BYTES) {
-            return Err("attachment_too_large".into());
-        }
-        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(parent).map_err(|_| "file_write_failed".to_owned())?;
-        let base_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("attachment");
-        let tmp_path = parent.join(format!(".{base_name}.tmp-{}-{}", std::process::id(), rand::random::<u64>()));
-        let mut file = std::fs::File::create(&tmp_path).map_err(|_| "file_write_failed".to_owned())?;
-        let mut total: u64 = 0;
-        let write_res: Result<(), String> = async {
-            use std::io::Write;
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        total = total.saturating_add(chunk.len() as u64);
-                        if total > MAX_ATTACHMENT_DOWNLOAD_BYTES {
-                            return Err("attachment_too_large".into());
-                        }
-                        file.write_all(&chunk).map_err(|_| "file_write_failed".to_owned())?;
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Err(http_transport_err(&e).into()),
-                }
-            }
-            file.flush().map_err(|_| "file_write_failed".to_owned())?;
-            Ok(())
-        }.await;
-        drop(file);
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if std::fs::rename(&tmp_path, dest).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err("file_write_failed".into());
-        }
-        Ok(json!({ "ok": true, "path": dest_trimmed, "size": total }))
     }))
+}
+
+/// The in-memory HTTP fixtures receive the whole exchange at once. Preserve response headers
+/// and treat an early EOF as a failed exchange, just as the TCP body reader does.
+#[cfg(test)]
+pub(crate) fn fixture_response(reply: &str) -> Option<reqwest::Response> {
+    use tokio_tungstenite::tungstenite::http::Response;
+    let (head, body) = reply.split_once("\r\n\r\n")?;
+    let status = head.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
+    let mut response = Response::builder().status(status);
+    for line in head.lines().skip(1) {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") && value.trim().parse::<usize>().ok()? > body.len() {
+            return None;
+        }
+        response = response.header(name, value.trim());
+    }
+    Some(response.body(body.to_owned()).ok()?.into())
 }
 
 // Keep the loopback integration tests runnable in sandboxes that deny bind(2).
@@ -2003,10 +2050,10 @@ mod fixtures {
     // Our synthetic HTTP servers only use fixed-length, connection-close responses.
     pub async fn send(req: reqwest::Request, pin: Option<Ipv4Addr>) -> Option<reqwest::Result<reqwest::Response>> {
         let url = req.url();
-        let stream = connect(url.port())?;
+        // As in the bots fixture, let reqwest classify a refused connection before any bytes were sent.
+        let mut stream = connect(url.port())?.ok()?;
         let exchange = async {
             if pin != Some(Ipv4Addr::LOCALHOST) && url.host_str() != Some("127.0.0.1") { return None; }
-            let mut stream = stream.ok()?;
             let body = req.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
             let mut head = format!("{} {} HTTP/1.1\r\n", req.method(), &url[url::Position::BeforePath..]);
             for (name, value) in req.headers() { head.push_str(&format!("{name}: {}\r\n", value.to_str().ok()?)); }
@@ -2015,9 +2062,7 @@ mod fixtures {
             stream.write_all(body).await.ok()?;
             let mut reply = String::new();
             stream.read_to_string(&mut reply).await.ok()?;
-            let (head, body) = reply.split_once("\r\n\r\n")?;
-            let status = head.split_ascii_whitespace().nth(1)?.parse::<u16>().ok()?;
-            Some(reqwest::Response::from(Response::builder().status(status).body(body.to_owned()).ok()?))
+            fixture_response(&reply)
         };
         Some(match exchange.await {
             Some(response) => Ok(response),
@@ -3463,14 +3508,14 @@ mod tests {
 
     #[tokio::test]
     async fn remote_bootstrap_sends_if_none_match_and_handles_304_not_modified() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let mut listener = Listener::bind().await;
+        let addr = listener.addr();
         let seen_if_none_match = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let seen = seen_if_none_match.clone();
         let srv = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             for i in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut sock = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
@@ -3841,6 +3886,29 @@ mod tests {
         engine.shutdown();
         assert_eq!(trusted_bases(&stale, &auth("paired-token")).unwrap(), [stale]);
         assert!(trusted_bases("http://example.com", &auth("paired-token")).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_success_bodies_fail_over_but_oversized_replies_and_mutations_do_not() {
+        let (cut, _) = canned("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{".into()).await;
+        let payload = json!({"generated_at": "now", "hits": [], "items": []});
+        let (good, mut seen) = canned(http_reply("200 OK", &payload)).await;
+        let bases = format!("{cut}\n{good}");
+        let parse = |r: String| serde_json::from_str::<Value>(&r).unwrap();
+        assert_eq!(parse(fetch_session_transcript(&bases, "read-token", "codex", "s"))["transcript"], payload);
+        assert_eq!(parse(fetch_remote_quotas(&bases, "read-token", "ko", "30d"))["quotas"], payload);
+        assert_eq!(parse(search_remote_sessions(&bases, "read-token", "q", "", ""))["search"], payload);
+        let dest = std::env::temp_dir().join(format!("nocap-retry-{}", rand::random::<u64>()));
+        assert_eq!(parse(download_remote_attachment(&bases, "read-token", "file.bin", dest.to_str().unwrap()))["ok"], true);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), payload.to_string());
+        std::fs::remove_file(dest).unwrap();
+        assert_eq!(drain(&mut seen).len(), 4);
+
+        assert_eq!(parse(refresh_remote_quotas(&bases, "write-token", "", "", ""))["ok"], false);
+        let (big, _) = canned(http_reply("200 OK", &json!("x".repeat(MAX_REMOTE_BODY_BYTES)))).await;
+        let oversized = parse(fetch_remote_quotas(&format!("{big}\n{good}"), "read-token", "ko", "30d"));
+        assert_eq!(oversized["error"], "response_too_large");
+        assert!(seen.try_recv().is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

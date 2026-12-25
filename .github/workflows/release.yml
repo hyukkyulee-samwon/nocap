@@ -18,8 +18,9 @@ defaults:
 
 jobs:
   validate:
-    name: Validate release tag, build & test gates
-    runs-on: macos-15
+    name: Validate release tag and commit SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -105,34 +106,6 @@ jobs:
             echo "checkout_ref=${CHECKOUT_REF}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout immutable commit
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.check.outputs.checkout_ref }}
-          persist-credentials: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Build & verify web frontend
-        working-directory: web
-        run: |
-          set -euo pipefail
-          bun install --frozen-lockfile
-          bun run build
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run reproducible workspace check & test gates
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          set -euo pipefail
-          cargo check --workspace --all-targets --locked
-          cargo test --bins --locked
-          cargo test --test p0_p1_p2_invariants --locked
-
   build-macos:
     name: Build nocap.app (macOS arm64)
     needs: validate
@@ -155,9 +128,21 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install web dependencies
+      - name: Build & verify web frontend
         working-directory: web
-        run: bun install --frozen-lockfile
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Run reproducible workspace check & test gates
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked
+          cargo test --bins --locked
+          cargo test --test p0_p1_p2_invariants --locked
 
       - name: Build nocap.app
         run: |
@@ -301,22 +286,20 @@ jobs:
               MISSING_ASSETS+=("nocap-macos-arm64.zip")
             fi
 
-            SUM_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"]=="nocap-macos-arm64.zip.sha256"), ""))' "$TMP_REL")"
-            if [ -n "$SUM_URL" ]; then
-              curl -fsSL "$SUM_URL" -o "$TMP_EXISTING_SUM"
-              REMOTE_SUM="$(awk '{print $1}' "$TMP_EXISTING_SUM")"
-              if [ "$REMOTE_SUM" != "$LOCAL_SHA" ]; then
-                echo "::error::Published checksum asset nocap-macos-arm64.zip.sha256 for $TAG conflicts with artifact SHA256 ($REMOTE_SUM != $LOCAL_SHA). Refusing to overwrite immutable release."
-                exit 1
+            for SUM_NAME in nocap-macos-arm64.zip.sha256 SHA256SUMS; do
+              SUM_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"]==sys.argv[2]), ""))' "$TMP_REL" "$SUM_NAME")"
+              if [ -n "$SUM_URL" ]; then
+                curl -fsSL "$SUM_URL" -o "$TMP_EXISTING_SUM"
+                REMOTE_SUM="$(awk '{print $1}' "$TMP_EXISTING_SUM")"
+                if [ "$REMOTE_SUM" != "$LOCAL_SHA" ]; then
+                  echo "::error::Published checksum asset $SUM_NAME for $TAG conflicts with artifact SHA256 ($REMOTE_SUM != $LOCAL_SHA). Refusing to overwrite immutable release."
+                  exit 1
+                fi
+                echo "::notice::Published asset $SUM_NAME for $TAG already matches SHA256; reusing."
+              else
+                MISSING_ASSETS+=("$SUM_NAME")
               fi
-              echo "::notice::Published asset nocap-macos-arm64.zip.sha256 for $TAG already matches SHA256; reusing."
-            else
-              MISSING_ASSETS+=("nocap-macos-arm64.zip.sha256")
-            fi
-
-            if ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(not any(a["name"]=="SHA256SUMS" for a in d.get("assets",[])))' "$TMP_REL"; then
-              MISSING_ASSETS+=("SHA256SUMS")
-            fi
+            done
 
             if [ "${#MISSING_ASSETS[@]}" -gt 0 ]; then
               gh release upload "$TAG" "${MISSING_ASSETS[@]}"
