@@ -477,16 +477,34 @@ pub struct BotRuntimeState {
     pub consecutive_failures: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backoff_until: Option<DateTime<Utc>>,
+    /// When set, a quota-denied run is held (not dropped) until this post-reset wake time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until: Option<DateTime<Utc>>,
+    /// `GateDenyReason::as_str()` of the denial that caused `deferred_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_reason: Option<String>,
 }
 
 impl BotRuntimeState {
+    /// Rolls the daily counters over only when the local calendar day moves forward (or the stored
+    /// bucket is missing/malformed). A backward wall-clock jump never re-opens a spent day.
     pub fn reset_daily_if_needed(&mut self, tz: &str, now: DateTime<Utc>) {
         let today = local_day_bucket(tz, now);
-        if self.day_bucket.as_deref() != Some(today.as_str()) {
+        if self
+            .day_bucket
+            .as_deref()
+            .is_none_or(|prev| !is_valid_day_bucket(prev) || today.as_str() > prev)
+        {
             self.day_bucket = Some(today);
             self.runs_today = 0;
             self.spend_today_usd = 0.0;
         }
+    }
+
+    /// Drops any held post-reset run.
+    pub fn clear_deferral(&mut self) {
+        self.deferred_until = None;
+        self.deferred_reason = None;
     }
 
     pub fn to_view(&self, spec: BotSpec, pending_needs_you_count: usize) -> BotView {
@@ -511,6 +529,8 @@ impl BotRuntimeState {
             backoff_until: self.backoff_until,
             pending_needs_you_count,
             last_gate_denial: self.last_gate_denial,
+            deferred_until: self.deferred_until,
+            deferred_reason: self.deferred_reason.clone(),
         }
     }
 }
@@ -796,6 +816,10 @@ pub struct BotView {
     pub pending_needs_you_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_gate_denial: Option<GateDenyReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -810,6 +834,9 @@ pub struct BotsListResponse {
 pub struct RunNowRequest {
     pub bypass_schedule: bool,
     pub bypass_gate: bool,
+    /// When the gate denies the run for quota, hold it until the next reset instead of dropping it.
+    #[serde(default)]
+    pub defer_until_reset: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -924,6 +951,24 @@ pub trait BotHost: Send + Sync + 'static {
     fn api_credit_summaries(&self, now: DateTime<Utc>) -> BoxFuture<'_, Vec<ApiCreditAccountSummary>>;
     fn notify_bot_event(&self, provider: Option<ProviderKind>, title: &str, body: &str, action: &str);
     fn notify_needs_you(&self, item: &NeedsYouItem);
+
+    /// Withdraws a previously surfaced "Needs You" prompt that can no longer be acted on.
+    fn retract_needs_you(&self, _item_id: &str) {}
+
+    /// Account ids that are the live local CLI login (the principal a spawned CLI actually bills).
+    fn active_local_account_ids(&self, store: &PersistedStore) -> std::collections::HashSet<String> {
+        crate::advisor::build_dashboard(store, crate::models::NewsSnapshot::default(), "en")
+            .accounts
+            .into_iter()
+            .filter(|a| a.enabled && a.is_active_local)
+            .map(|a| a.id)
+            .collect()
+    }
+
+    /// Bearer token for nocap's local API credit proxy, when one has been provisioned.
+    fn api_proxy_token(&self) -> Option<String> {
+        crate::api_credits::read_persisted_proxy_token()
+    }
 }
 
 /// Returns whether `tz` is `"local"` (or empty, which normalizes to `"local"`), UTC/GMT,
@@ -981,6 +1026,11 @@ pub fn is_within_active_hours(hours: Option<&ActiveHours>, tz: &str, now: DateTi
     let offset = resolve_tz_offset(tz, now);
     let local_hour = now.with_timezone(&offset).hour() as u8;
     active.contains_hour(local_hour)
+}
+
+/// Whether `bucket` is a well-formed `YYYY-MM-DD` day as produced by [`local_day_bucket`].
+fn is_valid_day_bucket(bucket: &str) -> bool {
+    bucket.len() == 10 && NaiveDate::parse_from_str(bucket, "%Y-%m-%d").is_ok()
 }
 
 /// Formats the local calendar day (`YYYY-MM-DD`) in `tz` for daily quota/run rollover tracking.
