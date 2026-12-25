@@ -11,8 +11,11 @@ use chat_protocol::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::{SerializeMap, Serializer}};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{future::{Future, pending}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin, sync::Arc, time::{Duration, Instant}};
-use tokio::sync::{broadcast, watch};
+use std::{
+    collections::VecDeque, future::{Future, pending}, net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr}, pin::Pin,
+    sync::{Arc, Mutex}, time::{Duration, Instant},
+};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 
 pub type BridgeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 macro_rules! ready { ($v:expr) => { Box::pin(async move { $v }) }; }
@@ -114,13 +117,57 @@ pub struct AttachmentUpload { pub name: String, pub mime: String, pub data_base6
 #[allow(dead_code)]
 pub struct RawAttachmentUpload { pub name: String, pub mime: String, pub bytes: Vec<u8> }
 
+const QUEUE_RECEIPT_TTL: Duration = Duration::from_secs(20 * 60);
+const QUEUE_RECEIPT_CAP: usize = 256;
+
+type Digest32 = [u8; 32];
+/// Reply of a queued prompt: `None` until it succeeds. Held locked while the prompt is being queued.
+type QueueOutcome = Arc<AsyncMutex<Option<String>>>;
+
+fn digest_parts(parts: &[&str]) -> Digest32 {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+struct QueueReceipt { key: Digest32, request: Digest32, created: Instant, outcome: QueueOutcome }
+
+/// Remembers recent queue commands (oldest first) so a retried request is not queued twice.
+#[derive(Default)]
+struct QueueReceipts(Mutex<VecDeque<QueueReceipt>>);
+
+impl QueueReceipts {
+    /// Returns the shared outcome for this command, or `None` if its id already names a different request.
+    fn claim(&self, key: Digest32, request: Digest32, now: Instant) -> Option<QueueOutcome> {
+        let mut receipts = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        receipts.retain(|r| now.saturating_duration_since(r.created) < QUEUE_RECEIPT_TTL);
+        if let Some(receipt) = receipts.iter_mut().find(|r| r.key == key) {
+            if receipt.request != request {
+                // An attempt that failed and is no longer running does not reserve its id.
+                let abandoned = Arc::strong_count(&receipt.outcome) == 1
+                    && receipt.outcome.try_lock().is_ok_and(|outcome| outcome.is_none());
+                if !abandoned { return None; }
+                receipt.request = request;
+            }
+            return Some(receipt.outcome.clone());
+        }
+        while receipts.len() >= QUEUE_RECEIPT_CAP { receipts.pop_front(); }
+        let outcome = QueueOutcome::default();
+        receipts.push_back(QueueReceipt { key, request, created: now, outcome: outcome.clone() });
+        Some(outcome)
+    }
+}
+
 #[derive(Clone)]
-struct GatewayState { auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, pairing: Arc<RateLimiter> }
+struct GatewayState { auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>, pairing: Arc<RateLimiter>, queue_receipts: Arc<QueueReceipts> }
 type S = State<GatewayState>;
 type Device = Extension<AuthenticatedDevice>;
 
 pub fn build_remote_router(auth: RemoteAuthStore, bridge: Arc<dyn RemoteBridge>) -> Router {
-    let state = GatewayState { auth, bridge, pairing: Arc::new(RateLimiter::new(5, 60, Duration::from_secs(60))) };
+    let state = GatewayState { auth, bridge, pairing: Arc::new(RateLimiter::new(5, 60, Duration::from_secs(60))), queue_receipts: Arc::default() };
     let writes = Router::new()
         .route("/api/remote/threads", post(create_thread))
         .route("/api/remote/threads/{id}/turns", post(send_turn))
@@ -383,18 +430,16 @@ async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -
         "device": { "device_id": device.device_id, "allow_write": device.allow_write, "allow_approvals": device.allow_approvals },
     });
     let etag = bootstrap_etag(&payload);
-    let body = || serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-    let Ok(etag_val) = HeaderValue::from_str(&etag) else {
-        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body()).into_response();
+    let mut res = if if_none_match(&headers, &etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
     };
-    if if_none_match(&headers, &etag) {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag_val)]).into_response();
-    }
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json")), (header::ETAG, etag_val)],
-        body(),
-    ).into_response()
+    if let Ok(etag) = HeaderValue::from_str(&etag) { res.headers_mut().insert(header::ETAG, etag); }
+    // The payload is per device. Naming Accept-Encoding here also keeps CompressionLayer from adding its own Vary.
+    res.headers_mut().insert(header::VARY, HeaderValue::from_static("Authorization, Accept-Encoding"));
+    res
 }
 
 fn quota_response<T: Serialize>(result: Result<T, String>) -> Response {
@@ -451,7 +496,16 @@ async fn session_transcript(State(s): S, Path((provider, id)): Path<(String, Str
 }
 
 #[derive(Deserialize)]
-struct QueueSessionPromptReq { prompt: String }
+struct QueueSessionPromptReq { prompt: String, #[serde(default)] command_id: Option<String> }
+
+fn queue_response(result: Result<String, String>) -> Response {
+    match result {
+        Ok(message) => json(json!({ "ok": true, "message": message })),
+        Err(e) if e == "not_found" => error(StatusCode::NOT_FOUND, "session not found"),
+        Err(e) if e == "unsupported" => error(StatusCode::BAD_REQUEST, "unsupported"),
+        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
 
 async fn queue_session_prompt(
     State(s): S,
@@ -459,17 +513,31 @@ async fn queue_session_prompt(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<QueueSessionPromptReq>,
 ) -> Response {
-    let Ok(p) = serde_json::from_value::<Provider>(Value::String(provider)) else {
+    let Ok(p) = serde_json::from_value::<Provider>(Value::String(provider.clone())) else {
         return error(StatusCode::BAD_REQUEST, "invalid provider");
     };
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() { return error(StatusCode::BAD_REQUEST, "empty_prompt"); }
     if prompt.chars().count() > 16_384 { return error(StatusCode::BAD_REQUEST, "prompt_too_long"); }
-    match s.bridge.queue_session_prompt(dev, p, id, prompt).await {
-        Ok(message) => json(json!({ "ok": true, "message": message })),
-        Err(e) if e == "not_found" => error(StatusCode::NOT_FOUND, "session not found"),
-        Err(e) if e == "unsupported" => error(StatusCode::BAD_REQUEST, "unsupported"),
-        Err(e) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e }))).into_response(),
+    let Some(command_id) = req.command_id.as_deref().map(str::trim).filter(|c| !c.is_empty()) else {
+        return queue_response(s.bridge.queue_session_prompt(dev, p, id, prompt).await);
+    };
+    let key = digest_parts(&[&dev.device_id, command_id]);
+    let request = digest_parts(&[&provider, &id, &prompt]);
+    let Some(outcome) = s.queue_receipts.claim(key, request, Instant::now()) else {
+        return command_failed("command_id_conflict");
+    };
+    // Detached from the connection: a phone that drops off mid-request and retries must find the first result.
+    let queued = tokio::spawn(async move {
+        let mut outcome = outcome.lock().await;
+        if let Some(message) = outcome.as_ref() { return Ok(message.clone()); }
+        let message = s.bridge.queue_session_prompt(dev, p, id, prompt).await?;
+        *outcome = Some(message.clone());
+        Ok(message)
+    }).await;
+    match queued {
+        Ok(result) => queue_response(result),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "command failed"),
     }
 }
 
@@ -677,7 +745,8 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 
 async fn upload_attachment(State(s): S, Extension(d): Device, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     use StatusCode as C;
-    let res = if is_json_content_type(&headers) {
+    // A named body is the file itself, even when the file is JSON; only unnamed JSON is the legacy envelope.
+    let res = if !headers.contains_key("x-attachment-name") && is_json_content_type(&headers) {
         let Ok(p) = serde_json::from_slice::<AttachmentUpload>(&body) else {
             return error(C::BAD_REQUEST, "invalid request body");
         };

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
@@ -105,14 +105,82 @@ impl RecentCache {
     }
 }
 
-struct AppRemoteBridge { state: Weak<AppState>, harness: harness::HarnessManager, auth: remote::RemoteAuthStore, recent: RecentCache }
+/// Attachment ids uploaded by paired write devices, readable before any shared thread references them.
+#[derive(Default)]
+pub(crate) struct StagedUploads(Mutex<HashMap<String, (String, Instant)>>);
+impl StagedUploads {
+    /// Matches the on-disk attachment lifetime, so an id never outlives its file by design.
+    pub(crate) const TTL: Duration = desktop_harness::ATTACHMENT_TTL;
+    pub(crate) const MAX: usize = 512;
+
+    pub(crate) fn record(&self, device_id: &str, id: &str, now: Instant) {
+        let mut staged = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune(&mut staged, now);
+        while staged.len() >= Self::MAX {
+            let Some(oldest) = staged.iter().min_by_key(|(_, (_, at))| *at).map(|(id, _)| id.clone()) else { break };
+            staged.remove(&oldest);
+        }
+        staged.insert(id.to_owned(), (device_id.to_owned(), now));
+    }
+    pub(crate) fn contains(&self, id: &str, now: Instant) -> bool {
+        let mut staged = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune(&mut staged, now);
+        staged.contains_key(id)
+    }
+    fn prune(staged: &mut HashMap<String, (String, Instant)>, now: Instant) {
+        staged.retain(|_, (_, at)| now.saturating_duration_since(*at) < Self::TTL);
+    }
+}
+
+struct AppRemoteBridge {
+    state: Weak<AppState>, harness: harness::HarnessManager, auth: remote::RemoteAuthStore, recent: RecentCache,
+    attachments: PathBuf, staged_uploads: Arc<StagedUploads>,
+}
 pub fn remote_bridge(state: &Arc<AppState>) -> Arc<dyn RemoteBridge> {
+    // Shared by every bridge: the gateway builds a new one on restart, and a phone may still hold a staged upload.
+    static STAGED: LazyLock<Arc<StagedUploads>> = LazyLock::new(Arc::default);
+    remote_bridge_with(
+        Arc::downgrade(state), &state.harness, state.remote.auth.clone(), desktop_harness::attachments_dir(), STAGED.clone(),
+    )
+}
+/// Bridge over explicit parts, so attachment access can be exercised against a private directory.
+pub(crate) fn remote_bridge_with(
+    state: Weak<AppState>, harness: &harness::HarnessManager, auth: remote::RemoteAuthStore,
+    attachments: PathBuf, staged_uploads: Arc<StagedUploads>,
+) -> Arc<dyn RemoteBridge> {
     Arc::new(AppRemoteBridge {
-        harness: state.harness.remote_only(), auth: state.remote.auth.clone(),
-        state: Arc::downgrade(state), recent: RecentCache::default(),
+        state, harness: harness.remote_only(), auth, recent: RecentCache::default(), attachments, staged_uploads,
     })
 }
+
+/// Whether a thread this manager can see references `id` as an attachment.
+fn thread_references_attachment(harness: &harness::HarnessManager, id: &str) -> bool {
+    harness.list_threads().iter().any(|t| harness.get_snapshot(&t.thread_id).is_some_and(|snap| {
+        snap.items.iter().any(|item| {
+            item.metadata.get("attachments").and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|a| a.get("id").and_then(Value::as_str) == Some(id)))
+        })
+    }))
+}
+
 impl AppRemoteBridge {
+    /// Paired devices reach only attachments of currently shared threads, plus uploads staged by write devices.
+    async fn may_use_attachment(&self, dev: &AuthenticatedDevice, id: &str) -> bool {
+        if dev.allow_write && self.staged_uploads.contains(id, Instant::now()) { return true; }
+        let (harness, id) = (self.harness.clone(), id.to_owned());
+        tokio::task::spawn_blocking(move || thread_references_attachment(&harness, &id)).await.unwrap_or(false)
+    }
+    async fn store_staged(
+        &self, dev: AuthenticatedDevice,
+        store: impl FnOnce(&FsPath) -> Result<AttachmentUploadResponse, String> + Send + 'static,
+    ) -> Result<AttachmentUploadResponse, String> {
+        if !dev.allow_write { return Err("permission_denied".into()); }
+        let dir = self.attachments.clone();
+        let stored = tokio::task::spawn_blocking(move || store(&dir))
+            .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))?;
+        if let Some(id) = &stored.id { self.staged_uploads.record(&dev.device_id, id, Instant::now()); }
+        Ok(stored)
+    }
     async fn fresh_quotas(&self, lang: Option<String>, range: Option<String>) -> Result<RemoteActionReply, String> {
         Ok(RemoteActionReply { ok: true, message: None, quotas: Some(self.quotas(RemoteQuotasQuery { lang, range }).await?) })
     }
@@ -626,7 +694,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async {
             let mut alerts = self.harness.mobile_alerts().recent_alerts(harness::mobile_alerts::HISTORY_LIMIT);
             alerts.retain(|a| self.harness.alert_visible(a));
-            alerts.drain(..alerts.len().saturating_sub(32));
+            alerts.drain(..alerts.len().saturating_sub(128));
             alerts
         })
     }
@@ -758,33 +826,25 @@ impl RemoteBridge for AppRemoteBridge {
         &self, dev: AuthenticatedDevice, tid: String, prompt: String, s: Option<ProviderSettings>, ids: Vec<String>, cmd: String,
     ) -> Bf<'_, Result<Option<String>, String>> {
         Box::pin(async move {
-            let root = desktop_harness::attachments_dir();
             let mut refs = Vec::with_capacity(ids.len());
             for id in ids {
                 if !desktop_harness::valid_attachment_id(&id) { return Err("attachment_not_allowed".into()); }
-                refs.push(AttachmentRef { path: root.join(id).to_string_lossy().into_owned(), mime: None });
+                if !self.may_use_attachment(&dev, &id).await { return Err("attachment_not_found".into()); }
+                refs.push(AttachmentRef { path: self.attachments.join(id).to_string_lossy().into_owned(), mime: None });
             }
             Ok(Some(self.acting_for(&dev).send_turn_with_attachments(&tid, &prompt, s, &refs, &cmd).await?.turn_id))
         })
     }
-    fn upload_attachment(&self, _dev: AuthenticatedDevice, upload: remote::router::AttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || desktop_harness::store_remote_upload(upload))
-                .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))
-        })
+    fn upload_attachment(&self, dev: AuthenticatedDevice, upload: remote::router::AttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
+        Box::pin(self.store_staged(dev, move |dir| desktop_harness::store_remote_upload(dir, upload)))
     }
-    fn upload_attachment_raw(&self, _dev: AuthenticatedDevice, upload: remote::router::RawAttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || desktop_harness::store_remote_upload_raw(upload))
-                .await.unwrap_or_else(|_| Err("attachment_write_failed".into()))
-        })
+    fn upload_attachment_raw(&self, dev: AuthenticatedDevice, upload: remote::router::RawAttachmentUpload) -> Bf<'_, Result<AttachmentUploadResponse, String>> {
+        Box::pin(self.store_staged(dev, move |dir| desktop_harness::store_remote_upload_raw(dir, upload)))
     }
-    fn get_attachment(&self, _dev: AuthenticatedDevice, id: String, headers: HeaderMap) -> Bf<'_, Response> {
+    fn get_attachment(&self, dev: AuthenticatedDevice, id: String, headers: HeaderMap) -> Bf<'_, Response> {
         Box::pin(async move {
-            let dir = desktop_harness::attachments_dir();
-            tokio::task::spawn_blocking(move || desktop_harness::serve_attachment_file(&dir, &id, &headers))
-                .await
-                .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed"))
+            if !self.may_use_attachment(&dev, &id).await { return err_json(StatusCode::NOT_FOUND, "attachment_not_found"); }
+            desktop_harness::sweep_and_serve(self.attachments.clone(), id, headers).await
         })
     }
     fn steer_turn(&self, dev: AuthenticatedDevice, tid: String, exp: String, prompt: String, cmd: String) -> Bf<'_, Result<(), String>> {
@@ -1262,13 +1322,16 @@ pub async fn post_harness_thread_recovery_dismiss(State(state): App, Path(id): P
 pub mod desktop_harness {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use std::{fs, io::{self, Read, Seek, SeekFrom, Write}};
+    use std::{collections::VecDeque, fmt::Write as _, fs, io::{self, Seek, SeekFrom, Write}};
+    use tokio::io::AsyncReadExt;
 
     pub(crate) const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
     const MAX_ENCODED_BYTES: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
     pub const REQUEST_LIMIT: usize = MAX_ENCODED_BYTES + 16_384;
-    const ATTACHMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+    pub(crate) const ATTACHMENT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
     const SWEEP_INTERVAL_SECS: u64 = 15 * 60;
+    const STREAM_CHUNK_BYTES: u64 = 65_536;
+    const MAX_DISPLAY_NAMES: usize = 4096;
     const ATTACHMENT_CSP: &str = "default-src 'none'; media-src 'self'; img-src 'self'; sandbox";
 
     pub(crate) fn attachments_dir() -> PathBuf { std::env::temp_dir().join("nocap-attachments") }
@@ -1634,6 +1697,24 @@ pub mod desktop_harness {
         { let _ = sweep_expired_attachments(dir, ATTACHMENT_TTL); }
     }
 
+    /// Sweeps `dir` right away and then every `every`, until `owner` is dropped.
+    pub(crate) async fn sweep_while_alive<T>(owner: Weak<T>, dir: PathBuf, every: Duration, max_age: Duration) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if owner.strong_count() == 0 { return; }
+            let dir = dir.clone();
+            let _ = tokio::task::spawn_blocking(move || sweep_expired_attachments(&dir, max_age)).await;
+        }
+    }
+
+    /// Uploads stop triggering sweeps once they stop, so expired files also need a timer.
+    pub(super) fn spawn_sweeper(state: &Arc<AppState>) {
+        let every = Duration::from_secs(SWEEP_INTERVAL_SECS);
+        tokio::spawn(sweep_while_alive(Arc::downgrade(state), attachments_dir(), every, ATTACHMENT_TTL));
+    }
+
     #[derive(Deserialize)]
     pub struct CommandsQuery { provider: Provider, cwd: Option<String> }
 
@@ -1665,6 +1746,35 @@ pub mod desktop_harness {
         let stem = safe.trim_matches(['.', '_', '-']);
         let fallback = if kind == "image" { "image" } else { "file" };
         format!("{}.{ext}", if stem.is_empty() { fallback } else { stem })
+    }
+
+    /// Name shown to people: composed Unicode without path parts, control characters or bidi overrides.
+    pub(crate) fn display_filename(name: &str, ext: &str, kind: &str) -> String {
+        const TRIM: [char; 4] = ['.', ' ', '_', '-'];
+        let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+        let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
+        let clean: String = icu_normalizer::ComposingNormalizer::new_nfc().normalize(stem).chars()
+            .filter(|c| !c.is_control() && !matches!(c,
+                '/' | '\\' | '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+            .collect();
+        let capped: String = clean.trim_matches(TRIM).chars().take(100).collect();
+        let stem = capped.trim_end_matches(TRIM);
+        let fallback = if kind == "image" { "image" } else { "file" };
+        format!("{}.{ext}", if stem.is_empty() { fallback } else { stem })
+    }
+
+    /// Display names by attachment id. Files keep ASCII names, so after a restart downloads fall back to those.
+    #[derive(Default)]
+    struct DisplayNames { by_id: HashMap<String, String>, order: VecDeque<String> }
+    impl DisplayNames {
+        fn insert(&mut self, id: String, name: String) {
+            while self.order.len() >= MAX_DISPLAY_NAMES && let Some(oldest) = self.order.pop_front() { self.by_id.remove(&oldest); }
+            if self.by_id.insert(id.clone(), name).is_none() { self.order.push_back(id); }
+        }
+    }
+    fn display_names() -> std::sync::MutexGuard<'static, DisplayNames> {
+        static NAMES: LazyLock<Mutex<DisplayNames>> = LazyLock::new(Mutex::default);
+        NAMES.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn save_private(dir: &FsPath, name: &str, bytes: &[u8]) -> io::Result<(PathBuf, String)> {
@@ -1714,9 +1824,11 @@ pub mod desktop_harness {
         let safe_name = filename(name, ext, kind);
         let (path, id) = save_private(dir, &safe_name, bytes)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attachment_write_failed"))?;
+        let display_name = display_filename(name, ext, kind);
+        display_names().insert(id.clone(), display_name.clone());
         Ok(AttachmentUploadResponse {
             path: path.to_string_lossy().into_owned(),
-            name: safe_name,
+            name: display_name,
             size: bytes.len() as u64,
             id: Some(id),
             mime: Some(canonical_mime.to_owned()),
@@ -1736,17 +1848,15 @@ pub mod desktop_harness {
         store_upload_bytes(dir, &upload.name, &upload.mime, &bytes)
     }
 
-    pub(super) fn store_remote_upload(upload: remote::router::AttachmentUpload) -> Result<AttachmentUploadResponse, String> {
-        let dir = attachments_dir();
-        maybe_sweep_attachments(&dir);
-        store_upload(&dir, Upload { name: upload.name, mime: upload.mime, data_base64: upload.data_base64 })
+    pub(super) fn store_remote_upload(dir: &FsPath, upload: remote::router::AttachmentUpload) -> Result<AttachmentUploadResponse, String> {
+        maybe_sweep_attachments(dir);
+        store_upload(dir, Upload { name: upload.name, mime: upload.mime, data_base64: upload.data_base64 })
             .map_err(|(_, code)| code.to_owned())
     }
 
-    pub(super) fn store_remote_upload_raw(upload: remote::router::RawAttachmentUpload) -> Result<AttachmentUploadResponse, String> {
-        let dir = attachments_dir();
-        maybe_sweep_attachments(&dir);
-        store_upload_bytes(&dir, &upload.name, &upload.mime, &upload.bytes)
+    pub(super) fn store_remote_upload_raw(dir: &FsPath, upload: remote::router::RawAttachmentUpload) -> Result<AttachmentUploadResponse, String> {
+        maybe_sweep_attachments(dir);
+        store_upload_bytes(dir, &upload.name, &upload.mime, &upload.bytes)
             .map_err(|(_, code)| code.to_owned())
     }
 
@@ -1758,9 +1868,11 @@ pub mod desktop_harness {
             .unwrap_or(false)
     }
 
-    pub async fn attachments(headers: HeaderMap, body: axum::body::Bytes) -> Response {
-        let dir = attachments_dir();
-        if is_json_content_type(&headers) {
+    pub async fn attachments(headers: HeaderMap, body: axum::body::Bytes) -> Response { store_request(attachments_dir(), headers, body).await }
+
+    pub(crate) async fn store_request(dir: PathBuf, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+        // `X-Attachment-Name` marks a raw upload, so a `.json` file keeps its own Content-Type.
+        if !headers.contains_key("x-attachment-name") && is_json_content_type(&headers) {
             let Ok(upload) = serde_json::from_slice::<Upload>(&body) else {
                 return err_json(StatusCode::BAD_REQUEST, "invalid request body");
             };
@@ -1806,6 +1918,33 @@ pub mod desktop_harness {
             .take(120)
             .collect();
         if clean.is_empty() { "file".into() } else { clean }
+    }
+
+    /// ASCII `filename` for old clients plus the RFC 5987 UTF-8 `filename*` that current ones prefer.
+    fn content_disposition(kind: &str, id: &str) -> String {
+        let ascii = strip_uuid_prefix(id);
+        let display = display_names().by_id.get(id).cloned();
+        let mut out = format!("{kind}; filename=\"{}\"; filename*=UTF-8''", sanitize_disposition_name(ascii));
+        for b in display.as_deref().unwrap_or(ascii).bytes() {
+            if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) { out.push(char::from(b)); }
+            else { let _ = write!(out, "%{b:02X}"); }
+        }
+        out
+    }
+
+    /// Streams `len` bytes from the file's current position; a file that ends early fails instead of falling short.
+    fn stream_file(file: fs::File, len: u64) -> axum::body::Body {
+        axum::body::Body::from_stream(futures_util::stream::try_unfold(
+            (tokio::fs::File::from_std(file), len),
+            |(mut file, left)| async move {
+                if left == 0 { return Ok::<_, io::Error>(None); }
+                let mut chunk = vec![0u8; left.min(STREAM_CHUNK_BYTES) as usize];
+                let read = file.read(&mut chunk).await?;
+                if read == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                chunk.truncate(read);
+                Ok(Some((axum::body::Bytes::from(chunk), (file, left - read as u64))))
+            },
+        ))
     }
 
     fn parse_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
@@ -1890,12 +2029,7 @@ pub mod desktop_harness {
             ) || detected_mime.starts_with("audio/") || detected_mime.starts_with("video/"));
 
         let content_type = if force_download { "application/octet-stream" } else { detected_mime };
-        let disp_name = sanitize_disposition_name(strip_uuid_prefix(id));
-        let disposition = if is_inline_safe {
-            format!("inline; filename=\"{disp_name}\"")
-        } else {
-            format!("attachment; filename=\"{disp_name}\"")
-        };
+        let disposition = content_disposition(if is_inline_safe { "inline" } else { "attachment" }, id);
 
         let range_hdr = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok());
         let (status, start, end) = if let Some(raw_range) = range_hdr {
@@ -1919,17 +2053,14 @@ pub mod desktop_harness {
             (StatusCode::OK, 0, total.saturating_sub(1))
         };
 
-        let to_read = if total == 0 { 0 } else { (end - start + 1) as usize };
-        let mut buf = vec![0u8; to_read];
-        if to_read > 0 {
-            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-                return err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed");
-            }
+        let to_read = if total == 0 { 0 } else { end - start + 1 };
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed");
         }
 
         let mut resp = Response::builder()
             .status(status)
-            .body(axum::body::Body::from(buf))
+            .body(stream_file(file, to_read))
             .unwrap();
         let h = resp.headers_mut();
         h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
@@ -1952,8 +2083,11 @@ pub mod desktop_harness {
     }
 
     pub async fn get_attachment(Path(id): Path<String>, headers: HeaderMap) -> Response {
-        let dir = attachments_dir();
-        tokio::task::spawn_blocking(move || serve_attachment_file(&dir, &id, &headers))
+        sweep_and_serve(attachments_dir(), id, headers).await
+    }
+
+    pub(super) async fn sweep_and_serve(dir: PathBuf, id: String, headers: HeaderMap) -> Response {
+        tokio::task::spawn_blocking(move || { maybe_sweep_attachments(&dir); serve_attachment_file(&dir, &id, &headers) })
             .await
             .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "attachment_read_failed"))
     }
@@ -1989,8 +2123,8 @@ pub mod desktop_harness {
                 let write = || store_upload(&dir, upload(mime, STANDARD.encode(raw))).unwrap();
                 let (first, second) = (write(), write());
                 assert_ne!(first.path, second.path);
-                assert_eq!((first.name, first.size), (format!("my_screen.{ext}"), raw.len() as u64));
-                assert!(first.id.as_deref().is_some_and(valid_attachment_id));
+                assert_eq!((first.name, first.size), (format!("my screen.{ext}"), raw.len() as u64));
+                assert!(first.id.as_deref().is_some_and(|id| valid_attachment_id(id) && id.ends_with(&format!("-my_screen.{ext}"))));
                 let path = FsPath::new(&first.path);
                 assert_eq!((path.parent(), fs::metadata(path).unwrap().mode() & 0o777, fs::read(path).unwrap()),
                     (Some(dir.as_path()), 0o600, raw.to_vec()));
@@ -2250,6 +2384,7 @@ fn save_remote_disabled(path: &FsPath) {
 }
 
 pub fn spawn_remote_supervisor(state: &Arc<AppState>) -> Option<tokio::task::JoinHandle<()>> {
+    desktop_harness::spawn_sweeper(state);
     let path = remote_config_path(state)?;
     let (gateway, weak) = (state.remote.clone(), Arc::downgrade(state));
     gateway.set_desired_enabled(RemoteConfig::load(&path).is_some_and(|cfg| cfg.enabled));

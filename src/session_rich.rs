@@ -103,6 +103,17 @@ fn ag_arg_str(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(unquote_json_str)
 }
 
+/// Like [`ag_arg_str`] but keeps surrounding whitespace, which is significant in edited file content.
+fn ag_arg_content(args: &Value, key: &str) -> Option<String> {
+    let raw = args.get(key)?.as_str()?;
+    let text = if raw.trim_start().starts_with('"') {
+        serde_json::from_str::<String>(raw.trim()).unwrap_or_else(|_| raw.to_owned())
+    } else {
+        raw.to_owned()
+    };
+    (!text.is_empty()).then_some(text)
+}
+
 fn ag_arg_num(args: &Value, key: &str) -> Option<u64> {
     match args.get(key)? {
         Value::Number(n) => n.as_u64(),
@@ -141,14 +152,17 @@ fn append_hunk(out: &mut String, old: &str, new: &str) {
     fn line_count(body: Option<&str>) -> usize {
         body.map_or(0, |b| b.bytes().filter(|&c| c == b'\n').count() + 1)
     }
-    let removed = body(old);
-    let added = body(new);
-    if removed.is_none() && added.is_none() {
+    if old == new {
         return;
     }
-    let from = if removed.is_none() { 0 } else { 1 };
-    let _ = write!(out, "\n@@ -{from},{} +1,{} @@", line_count(removed), line_count(added));
-    for (prefix, body) in [('-', removed), ('+', added)] {
+    let removed = body(old);
+    let added = body(new);
+    let from = usize::from(removed.is_some());
+    let to = usize::from(added.is_some());
+    let _ = write!(out, "\n@@ -{from},{} +{to},{} @@", line_count(removed), line_count(added));
+    // Snippet edits usually omit the final newline on both sides, so it only means something when the sides differ.
+    let eof_newline_differs = !old.is_empty() && !new.is_empty() && old.ends_with('\n') != new.ends_with('\n');
+    for (prefix, raw, body) in [('-', old, removed), ('+', new, added)] {
         let Some(body) = body else { continue };
         for line in body.split('\n') {
             if out.len() > NATIVE_DIFF_MAX_BYTES {
@@ -157,6 +171,9 @@ fn append_hunk(out: &mut String, old: &str, new: &str) {
             out.push('\n');
             out.push(prefix);
             out.push_str(line);
+        }
+        if eof_newline_differs && !raw.ends_with('\n') {
+            out.push_str("\n\\ No newline at end of file");
         }
     }
 }
@@ -681,19 +698,19 @@ impl RichItemAcc {
                                             .flatten()
                                             .map(|c| {
                                                 (
-                                                    ag_arg_str(c, "TargetContent").unwrap_or_default(),
-                                                    ag_arg_str(c, "ReplacementContent").unwrap_or_default(),
+                                                    ag_arg_content(c, "TargetContent").unwrap_or_default(),
+                                                    ag_arg_content(c, "ReplacementContent").unwrap_or_default(),
                                                 )
                                             });
                                         build_unified_diff(p, edits)
                                     } else {
-                                        let old = ag_arg_str(args, "Target")
-                                            .or_else(|| ag_arg_str(args, "TargetContent"))
+                                        let old = ag_arg_content(args, "Target")
+                                            .or_else(|| ag_arg_content(args, "TargetContent"))
                                             .unwrap_or_default();
-                                        let new = ag_arg_str(args, "Replacement")
-                                            .or_else(|| ag_arg_str(args, "ReplacementContent"))
-                                            .or_else(|| ag_arg_str(args, "Content"))
-                                            .or_else(|| ag_arg_str(args, "CodeContent"))
+                                        let new = ag_arg_content(args, "Replacement")
+                                            .or_else(|| ag_arg_content(args, "ReplacementContent"))
+                                            .or_else(|| ag_arg_content(args, "Content"))
+                                            .or_else(|| ag_arg_content(args, "CodeContent"))
                                             .unwrap_or_default();
                                         build_unified_diff(p, [(old, new)])
                                     }
