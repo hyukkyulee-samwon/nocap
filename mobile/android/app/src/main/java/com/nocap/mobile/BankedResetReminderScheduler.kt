@@ -455,13 +455,17 @@ object BankedResetReminderScheduler {
         }
     }
 
+    /** Dismiss visible reminders without changing the scheduled alarms. */
+    @Synchronized
+    fun clearPosted(context: Context) = cancelNotifications(context, emptySet())
+
     @Synchronized
     fun clearAll(context: Context) {
         val prefs = prefs(context)
         val alarmManager: AlarmManager? = context.getSystemService(AlarmManager::class.java)
         prefs.load().registered.forEach { cancel(context, alarmManager, it) }
         prefs.edit().clear().apply()
-        cancelNotifications(context, emptySet())
+        clearPosted(context)
     }
 
     @Synchronized
