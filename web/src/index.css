@@ -228,6 +228,11 @@
   .status-dot, .status-dot::after, .chat-mark-streaming, .te-key, .te-key-primary, .te-key-signal { animation: none !important; transition: none !important; }
   .status-dot[data-status="working"]::after { display: none; }
   :is(.te-key, .te-key-primary, .te-key-signal):active { transform: none !important; }
+  /* Spinners keep turning: they are often the only busy signal. */
+  *:not(.animate-spin), *::before, *::after {
+    animation-duration: 0.01ms !important; animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important; transition-delay: 0ms !important;
+  }
 }
 
 /* ── 5. BASE SURFACES & HARDWARE INSTRUMENT CHROME ── */
@@ -255,7 +260,7 @@
 
   .pace-pin { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background-color: var(--ink); box-shadow: 0 0 0 1px var(--surface); z-index: 3; pointer-events: none; }
   .pace-pin::before { content: ""; position: absolute; top: -4.5px; left: 50%; transform: translateX(-50%); border-left: 3.5px solid transparent; border-right: 3.5px solid transparent; border-top: 4.5px solid var(--ink); }
-  :is(button, a, input, select, textarea, summary):focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  :is(button, a, input, select, textarea, summary, [role="button"], [role="tab"], [role="option"], [role="switch"], [role="menuitem"], [role="slider"]):focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 }
 
 /* Keep selection independent of each tape block's inset highlights. */

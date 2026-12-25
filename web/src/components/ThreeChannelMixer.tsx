@@ -161,6 +161,22 @@ function mixerRows(base: ReturnType<typeof mixerBase>, policies: ProtectedCapaci
 
 type Row = ReturnType<typeof mixerRows>[number];
 
+// Two unranked rows give Infinity - Infinity = NaN, which is falsy and falls through to burn score.
+const byAdvisor = (a: Row, b: Row) => a.index - b.index || b.account.burn_score - a.account.burn_score;
+const windowsText = (row: Row) => `${row.quota.weeklyOnly ? '' : `5H ${percent(row.five)} · `}7D ${percent(row.week)}`;
+
+// Display only: the account in use leads, then the advisor's picks, then the rest.
+function channelView(rows: Row[], ranked: Row[]): { focus?: Row; top?: Row; order: Row[] } {
+  // Duplicate Codex logins can all be active. Show the tightest enabled, open one; unknown capacity goes last.
+  const active: Row | undefined = rows.filter(row => row.account.is_active_local).sort((a, b) =>
+    Number(b.account.enabled) - Number(a.account.enabled) || Number(a.closed) - Number(b.closed)
+    || (a.available ?? Infinity) - (b.available ?? Infinity))[0];
+  const own = ranked.filter(row => rows.includes(row));
+  const top: Row | undefined = own[0];
+  const focus: Row | undefined = active ?? top ?? rows.find(row => row.account.enabled) ?? rows[0];
+  return { focus, top, order: focus ? [...new Set([focus, ...own, ...rows])] : [] };
+}
+
 function AccountLine({ row, next, props, now }: { row: Row; next: boolean; props: AdvisorHeroProps; now: number }) {
   const { account, name, rec, eligible } = row;
   const { lang, activatingId, onActivateCodex, onActivateClaude, onActivateAntigravity, onOpenClaudeApp, onOpenUsage } = props;
@@ -174,7 +190,7 @@ function AccountLine({ row, next, props, now }: { row: Row; next: boolean; props
         <button type="button" className="max-w-full cursor-pointer truncate text-xs font-bold hover:underline" onClick={() => props.onSelectAccount(account.id)}>{name}</button>
         {account.is_active_local && <ToneChip tone="ok"><HardwareLed tone="ok" size="xs" />ACTIVE</ToneChip>}
         {!account.enabled && <ToneChip tone="muted">{t('비활성', 'Disabled')}</ToneChip>}
-        <span className="font-mono-num text-(--ink-secondary)">{t('가용', 'Eligible')} {percent(eligible)}</span>
+        <span className="font-mono-num text-(--ink-secondary)">{windowsText(row)} · {t('가용', 'Eligible')} {percent(eligible)}</span>
         {rec && !props.presentationMode && <span className="text-(--ink-secondary)">{rec.tier_label}</span>}
         {days != null && days <= 14 && (
           <ToneChip tone={account.billing.auto_renew ? 'muted' : 'danger'}>
@@ -208,18 +224,21 @@ function AccountLine({ row, next, props, now }: { row: Row; next: boolean; props
   );
 }
 
-function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId, reserved, adjust, saving, previewing, lang, now, at }: {
-  provider: ProviderKind; rows: Row[]; preferred?: Row; next: boolean; expanded: boolean; onExpand: () => void; panelId: string;
+function Channel({ provider, rows, focus, top, next, expanded, onExpand, panelId, reserved, adjust, saving, previewing, lang, now, at }: {
+  provider: ProviderKind; rows: Row[]; focus?: Row; top?: Row; next: boolean; expanded: boolean; onExpand: () => void; panelId: string;
   reserved: number; adjust: (amount: number) => void; saving: boolean; previewing: boolean; lang: Lang; now: number; at: number;
 }) {
   const t = tr(lang);
   const { name } = providerMeta(provider);
-  const focus = preferred ?? rows.find(row => row.account.enabled && row.account.is_active_local)
-    ?? rows.find(row => row.account.enabled) ?? rows[0];
-  const active = rows.find(row => row.account.is_active_local);
+  const other = top && top !== focus && (next || !top.account.is_active_local) ? top : undefined;
   const running = rows.filter(row => row.account.enabled && !row.closed && (row.quota.five.reset ?? 0) > at).length;
-  const status = !rows.length ? t('미연결', 'Offline') : !focus.account.enabled ? t('비활성', 'Disabled')
-    : focus.closed ? t('종료', 'Ended') : focus.eligible == null ? t('측정 중', 'Measuring') : focus.name;
+  const state = !focus ? t('미연결', 'Offline') : !focus.account.enabled ? t('비활성', 'Disabled')
+    : focus.closed ? t('종료', 'Ended')
+    // Eligible follows the weekly window, so say when an empty 5h window is what blocks the account.
+    : focus.available != null && focus.available <= 1
+      ? (focus.week ?? 0) > 1 ? t('5H 소진', '5H depleted') : t('소진', 'Depleted')
+    : focus.eligible == null ? t('측정 중', 'Measuring') : '';
+  const status = [state, focus?.name].filter(Boolean).join(' · ');
   const hide5h = Boolean(focus?.quota.weeklyOnly);
   return (
     <article className="te-mixer-channel flex flex-col" data-provider={provider} data-next={next} data-expanded={expanded}>
@@ -234,12 +253,12 @@ function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId,
           </span>
         </span>
         <span className="mt-2 flex min-h-5 items-center gap-1 font-mono-num text-[11px]">
-          {active && <ToneChip tone="ok" title={active.name}><HardwareLed tone="ok" size="xs" />ACTIVE</ToneChip>}
+          {focus?.account.is_active_local && <ToneChip tone="ok" title={focus.name}><HardwareLed tone="ok" size="xs" />ACTIVE</ToneChip>}
           {running > 0 && <span className="inline-flex items-center gap-1 font-semibold text-(--ink-on-well)" title={t('실행 중인 5시간 타이머', 'Running 5h timers')}>
             <Activity className="size-3.5" /><span className="te-run-label">RUN</span> {running}
           </span>}
-          {!running && !active && <span className="te-label">{rows.length ? 'STANDBY' : 'EMPTY'}</span>}
-          {next && <ToneChip tone="signal" className="ml-auto">▶ NEXT</ToneChip>}
+          {!running && !focus?.account.is_active_local && <span className="te-label">{rows.length ? 'STANDBY' : 'EMPTY'}</span>}
+          {next && !other && <ToneChip tone="signal" className="ml-auto">▶ NEXT</ToneChip>}
         </span>
         <span className="mt-2.5 flex items-end justify-between gap-1.5">
           <span className="min-w-0">
@@ -248,6 +267,12 @@ function Channel({ provider, rows, preferred, next, expanded, onExpand, panelId,
           </span>
           <strong className="te-readout shrink-0 text-[28px]">{percent(focus?.eligible ?? null)}</strong>
         </span>
+        {other && <span className="mt-1.5 flex items-center gap-1 font-mono-num text-[11px] text-(--ink-secondary)">
+          {next ? <ToneChip tone="signal" className="shrink-0">▶ NEXT</ToneChip> : <span className="te-label shrink-0">{t('추천', 'Top')}</span>}
+          {at === now && Number.isFinite(other.index) && <span>#{other.index + 1}</span>}
+          <span className="min-w-0 truncate">{other.name}</span>
+          <strong className="ml-auto shrink-0 text-(--ink)">{percent(other.eligible)}</strong>
+        </span>}
       </button>
       <div className="te-well mx-2.5 flex flex-1 flex-col justify-center space-y-2.5 px-2.5 pt-2 pb-3" data-single={hide5h || undefined}>
         {!hide5h && (
@@ -318,8 +343,10 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   const rows = useMemo(() => mixerRows(base, policies, now, at), [base, policies, now, at]);
   const changed = offset > 0 && rows.some(row => recovered(row.quota.week, now, at) || recovered(row.quota.five, now, at));
   const candidates = rows.filter(row => row.candidate).sort((a, b) =>
-    (changed && (b.eligible ?? 0) - (a.eligible ?? 0)) || a.index - b.index || b.account.burn_score - a.account.burn_score);
+    (changed && (b.eligible ?? 0) - (a.eligible ?? 0)) || byAdvisor(a, b));
   const next = candidates[0];
+  const views = CHANNELS.map(provider =>
+    ({ provider, ...channelView(rows.filter(row => row.account.provider === provider), candidates) }));
   const enabled = rows.filter(row => row.account.enabled);
   const depleted = enabled.length > 0 && enabled.every(row => row.available != null && row.available <= 1);
   const tokens = enabled.reduce((sum, row) => sum + (row.account.token_estimate.total_available_tokens ?? 0), 0);
@@ -354,12 +381,11 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
       )}
       {failed && <p role="alert" className="px-3.5 pt-2 text-xs text-(--danger-ink)">{t('보호 용량을 저장하지 못해 이전 값으로 복원했습니다.', 'Could not save protection. Previous limits restored.')}</p>}
       <div className="te-mixer-bank grid gap-2 bg-(--surface-subtle)/60 p-2.5">
-        {CHANNELS.map(provider => {
-          const channelRows = rows.filter(row => row.account.provider === provider);
+        {views.map(({ provider, focus, top, order }) => {
           const selected = expanded === provider;
           return (
-            <Channel key={provider} provider={provider} rows={channelRows}
-              preferred={candidates.find(row => row.account.provider === provider)} next={next?.account.provider === provider}
+            <Channel key={provider} provider={provider} rows={order}
+              focus={focus} top={top} next={next?.account.provider === provider}
               expanded={selected} onExpand={() => setExpanded(selected ? null : provider)}
               panelId={panelId} reserved={protection(policies.find(p => p.provider === provider), at)}
               adjust={value => void adjust(provider, value)} saving={saving} previewing={offset > 0 || !!props.presentationMode} lang={lang} now={now} at={at} />
@@ -373,7 +399,7 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
             <button type="button" className={key} onClick={onAddAccount}><Plus className="size-3" />{txt.addAccount}</button>
           </div>
           <ul className="divide-y divide-dashed divide-(--border)">
-            {rows.filter(row => row.account.provider === expanded).map(row => (
+            {views.find(view => view.provider === expanded)?.order.map(row => (
               <AccountLine key={row.account.id} row={row} next={next === row} props={props} now={now} />
             ))}
           </ul>
