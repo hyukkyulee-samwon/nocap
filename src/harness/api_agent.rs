@@ -129,6 +129,7 @@ pub(super) fn workspace(cwd: Option<&str>) -> Result<PathBuf> {
     if within(&home, &root)
         || protected_with(&path, &forbidden)
         || protected_with(&root, &forbidden)
+        || in_app_data(&root, &home)
         // Projects may live below home, but an alternate mount of home is a forbidden ancestor.
         || root.ancestors().any(|p| p != home && path_identity(p).is_some_and(|id| private_ids.contains(&id)))
         || forbidden.iter().map(PathBuf::as_path).chain([home.as_path()]).flat_map(Path::ancestors)
@@ -185,9 +186,10 @@ fn user_message(provider: Provider, prompt: &str, attachments: &[Attachment]) ->
     let (openai, scope) = (provider == Provider::Codex, PrivateScope::collect());
     let (mut parts, mut notes, mut bytes) = (Vec::with_capacity(attachments.len() + 1), Vec::new(), Vec::new());
     for att in attachments {
+        if att.mime == "image/gif" && !openai { return Err("gif_unsupported_for_gemini".into()); }
         let inline_gemini = !openai
             && att.size <= API_AGENT_INLINE_MAX_BYTES
-            && ((att.mime.starts_with("image/") && att.mime != "image/gif")
+            && (att.mime.starts_with("image/")
                 || att.mime.starts_with("audio/")
                 || att.mime.starts_with("video/")
                 || att.mime == "application/pdf"

@@ -541,6 +541,11 @@ async fn watch_session(
         } else {
             WsServerMsg::SessionSnapshot { transcript: transcript.clone() }
         };
+        // The writer would drop this frame, so the client must not be sent a delta on top of it later.
+        if !watch_frame_visible(&view, generation, generation, resume_id.as_deref(), &msg) {
+            last_sent = None;
+            continue;
+        }
         last_sent = Some(transcript);
         if tx.send(Outgoing::Watch { generation, resume_id, msg }).await.is_err() { return; }
     }
@@ -921,6 +926,39 @@ mod mobile_alert_tests {
         let rebuilt = base.apply_delta(&delta).unwrap();
         assert_eq!((rebuilt.revision, rebuilt.items.len()), (2, 3));
         assert_eq!(rebuilt.items[2].id, "m2");
+
+        // A watcher whose session is hidden sends nothing, then starts over with a snapshot.
+        let hidden: HarnessThreadSummary = serde_json::from_value(json!({
+            "thread_id": "hidden", "native_resume_id": "sess-hidden", "epoch": "epoch",
+            "provider": "claude", "title": "hidden", "status": "idle",
+            "settings": ProviderSettings::default_for(Provider::Claude),
+            "pending_approval_count": 0, "last_seq": 0, "updated_at": "now", "remote_shared": true
+        })).unwrap();
+        manager.insert(hidden, "fixture".into()).unwrap();
+        manager.threads_mut().get_mut("hidden").unwrap().ready = true;
+        let count = Arc::new(AtomicU64::new(1));
+        let (c1, c2) = (count.clone(), count.clone());
+        let watcher = SessionWatcher {
+            stamp: Arc::new(move |_, id| Some(fixture_stamp(id, c1.load(Ordering::SeqCst)))),
+            load: Arc::new(move |_, p, id, _| { let n = c2.load(Ordering::SeqCst); Some(mk_tr(p, id, n, n as usize)) }),
+        };
+        let (tx, mut frames) = mpsc::channel(8);
+        let remote_watch = tokio::spawn(watch_session(manager.remote_only(), tx, watcher, Provider::Claude, "sess-hidden".into(), 9, true));
+        let share = |shared: bool| manager.modify_summary("hidden", |t| t.remote_shared = shared);
+        let mut next = async || match timeout(Duration::from_secs(5), frames.recv()).await {
+            Ok(Some(Outgoing::Watch { msg: WsServerMsg::SessionSnapshot { transcript }, .. })) => ("snapshot", transcript.items.len()),
+            Ok(Some(Outgoing::Watch { msg: WsServerMsg::SessionDelta { delta }, .. })) => ("delta", delta.items.len()),
+            other => panic!("unexpected frame {other:?}"),
+        };
+        assert_eq!(next().await, ("snapshot", 1));
+        count.store(2, Ordering::SeqCst);
+        assert_eq!(next().await, ("delta", 1));
+        share(false);
+        count.store(3, Ordering::SeqCst);
+        tokio::time::sleep(REMOTE_WATCH_POLL_INTERVAL * 2).await;
+        share(true);
+        assert_eq!(next().await, ("snapshot", 3));
+        remote_watch.abort();
 
         // Remote visibility guard must also enforce may_resume on SessionDelta.
         let private_chat: HarnessThreadSummary = serde_json::from_value(json!({
