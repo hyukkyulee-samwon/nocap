@@ -262,6 +262,7 @@ enum DeferralUpdate {
 }
 
 impl BotManager {
+    #[optimize(size)]
     pub fn load(data_dir: PathBuf, host: Arc<dyn BotHost>) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         #[cfg(unix)]
@@ -928,21 +929,10 @@ impl BotManager {
         }
     }
 
+    /// Answers a `Needs You` item. Once accepted, the response runs to the end in its own task: a
+    /// caller that goes away meanwhile (disconnect, timeout) only misses the result, and can never
+    /// leave a worktree merged on disk while its item still says `Pending`.
     pub async fn respond_needs_you(
-        &self,
-        item_id: &str,
-        req: RespondNeedsYouRequest,
-    ) -> Result<RespondNeedsYouResponse, BotError> {
-        let result = self.respond_needs_you_inner(item_id, req).await;
-        // The bot may have been disabled or deleted meanwhile; nothing else would clear an item
-        // this response failed (or declined, via snooze) to settle.
-        if self.inner.expire_after_resolve_ids().contains(item_id) {
-            let _ = self.expire_needs_you(Utc::now()).await;
-        }
-        result
-    }
-
-    async fn respond_needs_you_inner(
         &self,
         item_id: &str,
         req: RespondNeedsYouRequest,
@@ -951,10 +941,39 @@ impl BotManager {
         if action_id.is_empty() {
             return Err(BotError::Validation("action_id must not be empty".to_owned()));
         }
+        let item_guard = ResolvingItemGuard::try_acquire(&self.inner, item_id)?;
 
-        let _item_guard = ResolvingItemGuard::try_acquire(&self.inner, item_id)?;
+        let mgr = self.clone();
+        let item_id = item_id.to_owned();
+        tokio::spawn(async move {
+            let result = mgr
+                .respond_needs_you_inner(item_guard, action_id, req.note)
+                .await;
+            // The bot may have been disabled or deleted meanwhile; nothing else would clear an item
+            // this response failed (or declined, via snooze) to settle.
+            if mgr.inner.expire_after_resolve_ids().contains(&item_id) {
+                let _ = mgr.expire_needs_you(Utc::now()).await;
+            }
+            result
+        })
+        .await
+        .map_err(|e| BotError::Internal(format!("needs_you response task failed: {e}")))?
+    }
+
+    /// Settles the item claimed by `item_guard`, which is released as soon as this returns. Must not
+    /// be cancelled halfway, so it is only called from the task in [`Self::respond_needs_you`].
+    async fn respond_needs_you_inner(
+        &self,
+        item_guard: ResolvingItemGuard,
+        action_id: String,
+        note: Option<String>,
+    ) -> Result<RespondNeedsYouResponse, BotError> {
+        let item_id = item_guard.item_id.as_str();
 
         let snapshot_item = {
+            // Waits out an expiry, pause or deletion that was staged before the item was claimed but
+            // is not committed yet. Anything staged later sees the claim and leaves the item alone.
+            let _persist_guard = self.inner.persist_lock.lock().await;
             let guard = self.inner.state.lock().await;
             let item = guard
                 .bots_file
@@ -984,13 +1003,15 @@ impl BotManager {
             )));
         }
 
-        let clean_note = req
-            .note
+        let clean_note = note
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| crate::vault::redact_secrets_in_text(s).0);
 
+        // Removed only after the outcome is on disk. Merging the same worktree again is harmless but
+        // a deleted one cannot be merged, so a merge that was never recorded can simply be retried.
+        let mut worktrees_to_remove = Vec::new();
         let (next_status, message, snooze_delta) = match action_id.as_str() {
             "merge_worktree" => {
                 let wt_path = snapshot_item
@@ -1005,6 +1026,7 @@ impl BotManager {
                     })?;
                 let expected_gitfile = snapshot_item.expected_gitfile.clone();
                 let run_id = snapshot_item.run_id.clone();
+                worktrees_to_remove.push((wt_path.clone(), expected_gitfile.clone()));
                 let merge_res = tokio::task::spawn_blocking(move || {
                     runner::stage_and_commit_verified_worktree_for_merge(
                         Path::new(&wt_path),
@@ -1013,10 +1035,6 @@ impl BotManager {
                     )?;
                     let outcome =
                         crate::harness::worktree::merge_worktree_into_base(Path::new(&wt_path), None)?;
-                    let _ = runner::remove_verified_worktree_force(
-                        &wt_path,
-                        expected_gitfile.as_deref(),
-                    );
                     Ok::<String, String>(outcome.message)
                 })
                 .await
@@ -1075,11 +1093,7 @@ impl BotManager {
                     .map(|p| p.trim().to_owned())
                     .filter(|p| !p.is_empty())
                 {
-                    remove_worktrees_best_effort(vec![(
-                        wt_path,
-                        snapshot_item.expected_gitfile.clone(),
-                    )])
-                    .await;
+                    worktrees_to_remove.push((wt_path, snapshot_item.expected_gitfile.clone()));
                 }
                 (
                     NeedsYouStatus::Dismissed,
@@ -1108,7 +1122,7 @@ impl BotManager {
         };
 
         let now = Utc::now();
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = self.inner.persist_lock.lock().await;
         let (updated_item, staged) = {
             let guard = self.inner.state.lock().await;
             let mut staged = guard.bots_file.clone();
@@ -1126,7 +1140,7 @@ impl BotManager {
 
             if let Some(delta) = snooze_delta {
                 let base = item.expires_at.filter(|&exp| exp > now).unwrap_or(now);
-                item.expires_at = Some(base + delta);
+                item.expires_at = Some(models::saturating_add_utc(base, delta));
                 if clean_note.is_some() {
                     item.note = clean_note;
                 }
@@ -1152,6 +1166,8 @@ impl BotManager {
                 .refresh_pending_counter(&guard.bots_file.needs_you);
         }
         self.inner.bump_generation();
+        drop(persist_guard);
+        remove_worktrees_best_effort(worktrees_to_remove).await;
 
         Ok(RespondNeedsYouResponse {
             ok: true,
@@ -1431,9 +1447,11 @@ impl BotManager {
                 return without_hold;
             }
         }
-        DeferralUpdate::HoldUntil(
-            earliest_reset + chrono::Duration::seconds(scheduler::DEFERRED_WAKE_BUFFER_SECS),
-        )
+        // Reset times come from the providers; a bogus one must not take the scheduler loop down.
+        DeferralUpdate::HoldUntil(models::saturating_add_utc(
+            earliest_reset,
+            chrono::Duration::seconds(scheduler::DEFERRED_WAKE_BUFFER_SECS),
+        ))
     }
 
     async fn dispatch_run_inner(
@@ -2598,13 +2616,16 @@ async fn remove_worktrees_best_effort(worktrees: Vec<(String, Option<String>)>) 
     .await;
 }
 
+const ARCHIVED_MARK: &str = "\n…[archived]";
+
 fn truncate_utf8_compact(s: &mut String, max_bytes: usize) {
-    if s.len() <= max_bytes {
+    // Retention runs again and again over the same records: text it already cut stays as it is.
+    if s.trim_suffix(ARCHIVED_MARK).len() <= max_bytes {
         return;
     }
     let cut = s.floor_char_boundary(max_bytes);
     s.truncate(cut);
-    s.push_str("\n…[archived]");
+    s.push_str(ARCHIVED_MARK);
 }
 
 fn enforce_run_retention(runs: &mut Vec<BotRunRecord>) {
@@ -2755,6 +2776,7 @@ fn runtime_eq(a: &BotRuntimeState, b: &BotRuntimeState) -> bool {
         && a.deferred_reason == b.deferred_reason
 }
 
+#[optimize(size)]
 fn write_backup_file_0600(path: &Path, tag: &str, raw_bytes: Option<&[u8]>) -> Option<PathBuf> {
     use std::io::{Read, Write};
     let bytes = match raw_bytes {
@@ -2797,6 +2819,7 @@ fn write_backup_file_0600(path: &Path, tag: &str, raw_bytes: Option<&[u8]>) -> O
     Some(bak)
 }
 
+#[optimize(size)]
 fn load_json_with_backup<T>(path: &Path, label: &str) -> (T, bool)
 where
     T: serde::de::DeserializeOwned + Default,
@@ -2819,17 +2842,21 @@ where
     }
 }
 
+/// Blocking half of the `persist_*_atomic` pair; hands the payload back once it is safely on disk.
+#[optimize(size)]
+fn write_state_file<T: serde::Serialize>(target: &Path, payload: T) -> Result<T, String> {
+    crate::store::write_json_atomic_0600(target, &payload).map(|()| payload)
+}
+
 async fn persist_bots_atomic(
     path: &Path,
     payload: PersistedBotsFile,
 ) -> Result<PersistedBotsFile, BotError> {
     let target = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::store::write_json_atomic_0600(&target, &payload).map(|()| payload)
-    })
-    .await
-    .map_err(|e| BotError::Internal(format!("bots.json persist join error: {e}")))?
-    .map_err(|e| BotError::Internal(format!("failed to write bots.json: {e}")))
+    tokio::task::spawn_blocking(move || write_state_file(&target, payload))
+        .await
+        .map_err(|e| BotError::Internal(format!("bots.json persist join error: {e}")))?
+        .map_err(|e| BotError::Internal(format!("failed to write bots.json: {e}")))
 }
 
 async fn persist_runs_atomic(
@@ -2837,12 +2864,10 @@ async fn persist_runs_atomic(
     payload: PersistedBotRunsFile,
 ) -> Result<PersistedBotRunsFile, BotError> {
     let target = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::store::write_json_atomic_0600(&target, &payload).map(|()| payload)
-    })
-    .await
-    .map_err(|e| BotError::Internal(format!("bot_runs.json persist join error: {e}")))?
-    .map_err(|e| BotError::Internal(format!("failed to write bot_runs.json: {e}")))
+    tokio::task::spawn_blocking(move || write_state_file(&target, payload))
+        .await
+        .map_err(|e| BotError::Internal(format!("bot_runs.json persist join error: {e}")))?
+        .map_err(|e| BotError::Internal(format!("failed to write bot_runs.json: {e}")))
 }
 
 #[cfg(test)]
@@ -3045,11 +3070,18 @@ mod tests {
             Err(BotError::Validation(_))
         ));
 
-        // Valid creation clamps timeout, max_output_bytes, and max_runs_per_day
-        let created = mgr
-            .create_bot(sample_create_req(tmp.path().to_str().unwrap()))
-            .await
-            .unwrap();
+        // Valid creation clamps timeout, max_output_bytes, max_runs_per_day, and within_hours
+        let mut oversized = sample_create_req(tmp.path().to_str().unwrap());
+        oversized.gate.trigger = QuotaTriggerMode::ExpiringBankedReset {
+            within_hours: u32::MAX,
+        };
+        let created = mgr.create_bot(oversized).await.unwrap();
+        assert_eq!(
+            created.spec.gate.trigger,
+            QuotaTriggerMode::ExpiringBankedReset {
+                within_hours: MAX_BANKED_RESET_WITHIN_HOURS,
+            }
+        );
         assert_eq!(created.spec.name, "Health Watch");
         assert_eq!(created.spec.prompt, "Inspect build health");
         assert_eq!(created.spec.timeout_secs, MIN_TIMEOUT_SECS);
@@ -3404,6 +3436,285 @@ mod tests {
             mgr.get_bot(&bot.spec.id).await.unwrap().status,
             BotStatus::Idle
         );
+    }
+
+    /// Polls until `done` holds. The limit only catches a hang; git is slow on a busy machine.
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Takes the bot's side of a file both sides changed (`%A` is ours, `%B` the bot's), but first
+    /// reports in and holds the merge open until told to go on, or until the test is over and its
+    /// directory gone.
+    const GATED_MERGE_DRIVER: &str = r#": > "$0.started"
+i=0
+while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((i + 1)); done
+[ ! -e "$0.conflict" ] && cp "$2" "$1""#;
+
+    /// A finished bot run whose uncommitted edit to `notes.txt` waits in the inbox to be merged. The
+    /// base branch changed that file too, so git has to go through [`GATED_MERGE_DRIVER`].
+    struct MergeFixture {
+        tmp: TempDirGuard,
+        repo: PathBuf,
+        worktree: PathBuf,
+        driver: PathBuf,
+        mgr: BotManager,
+    }
+
+    impl MergeFixture {
+        const ITEM: &'static str = "ny-merge";
+
+        async fn new(prefix: &str) -> Self {
+            let tmp = TempDirGuard::new(prefix);
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("/usr/bin/git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(["-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            git(&["init", "--quiet"]);
+            std::fs::write(repo.join("notes.txt"), "start\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "--quiet", "-m", "init"]);
+
+            let driver = write_mock_cli(tmp.path(), "merge-driver", GATED_MERGE_DRIVER).codex;
+            let command = format!("'{}' %A %B", driver.display());
+            git(&["config", "merge.gated.driver", &command]);
+            std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+            std::fs::write(repo.join(".git/info/attributes"), "notes.txt merge=gated\n").unwrap();
+
+            let wt = crate::harness::worktree::create_worktree(repo.to_str().unwrap(), Some("merge"))
+                .unwrap();
+            let worktree = PathBuf::from(&wt.path);
+            std::fs::write(worktree.join("notes.txt"), "bot\n").unwrap();
+            std::fs::write(repo.join("notes.txt"), "base\n").unwrap();
+            git(&["commit", "--quiet", "-am", "meanwhile"]);
+
+            let mgr = BotManager::load(tmp.path().join("data"), TestHost::with_healthy_codex());
+            let bot = mgr
+                .create_bot(sample_create_req(repo.to_str().unwrap()))
+                .await
+                .unwrap();
+            {
+                let mut guard = mgr.inner.state.lock().await;
+                guard.bots_file.needs_you = vec![NeedsYouItem {
+                    id: Self::ITEM.to_owned(),
+                    bot_id: bot.spec.id,
+                    run_id: "r1".to_owned(),
+                    worktree_path: Some(wt.path),
+                    worktree_branch: wt.branch,
+                    expires_at: Some(Utc::now() + chrono::Duration::hours(24)),
+                    ..Default::default()
+                }];
+                mgr.inner
+                    .refresh_pending_counter(&guard.bots_file.needs_you);
+                write_state_file(&mgr.inner.bots_path, guard.bots_file.clone()).unwrap();
+            }
+            Self {
+                tmp,
+                repo,
+                worktree,
+                driver,
+                mgr,
+            }
+        }
+
+        fn marker(&self, name: &str) -> PathBuf {
+            self.driver.with_extension(name)
+        }
+
+        fn mark(&self, name: &str) {
+            std::fs::write(self.marker(name), "").unwrap();
+        }
+
+        async fn respond(&self, action_id: &str) -> Result<RespondNeedsYouResponse, BotError> {
+            let req = RespondNeedsYouRequest {
+                action_id: action_id.to_owned(),
+                note: None,
+            };
+            self.mgr.respond_needs_you(Self::ITEM, req).await
+        }
+
+        /// Asks for the merge and drops the request once git is in the middle of it, like a client
+        /// that disconnects or runs into its timeout.
+        async fn hang_up_mid_merge(&self) {
+            let started = self.marker("started");
+            tokio::select! {
+                early = self.respond("merge_worktree") => panic!("the merge was not held open: {early:?}"),
+                () = wait_until("git to start merging", || started.exists()) => {}
+            }
+        }
+
+        async fn response_finished(&self) {
+            wait_until("the response to finish", || {
+                self.mgr.inner.resolving_item_ids().is_empty()
+            })
+            .await;
+        }
+
+        async fn item(&self) -> NeedsYouItem {
+            self.mgr.inner.state.lock().await.bots_file.needs_you[0].clone()
+        }
+
+        /// The item as the next start of nocap finds it.
+        async fn item_after_restart(&self) -> NeedsYouItem {
+            let data_dir = self.tmp.path().join("data");
+            let mgr = BotManager::load(data_dir, TestHost::with_healthy_codex());
+            let guard = mgr.inner.state.lock().await;
+            guard.bots_file.needs_you[0].clone()
+        }
+
+        fn base_notes(&self) -> String {
+            std::fs::read_to_string(self.repo.join("notes.txt")).unwrap()
+        }
+
+        async fn assert_merged_and_recorded(&self) {
+            assert_eq!(self.base_notes(), "bot\n");
+            for item in [self.item().await, self.item_after_restart().await] {
+                assert_eq!(item.status, NeedsYouStatus::Resolved);
+                assert_eq!(item.resolved_action.as_deref(), Some("merge_worktree"));
+            }
+            assert_eq!(self.mgr.pending_needs_you_count_sync(), 0);
+            assert!(!self.worktree.exists(), "a merged worktree is cleaned up");
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_is_finished_and_recorded_when_the_caller_hangs_up_mid_merge() {
+        let fx = MergeFixture::new("merge-hang-up").await;
+        fx.hang_up_mid_merge().await;
+
+        // Nobody waits for the result any more, but the item stays claimed until there is one.
+        assert_eq!(fx.item().await.status, NeedsYouStatus::Pending);
+        let second = fx.respond("dismiss").await;
+        assert!(matches!(second, Err(BotError::Conflict(_))), "{second:?}");
+        let in_two_days = Utc::now() + chrono::Duration::days(2);
+        assert_eq!(fx.mgr.expire_needs_you(in_two_days).await, 0);
+        assert!(fx.worktree.exists());
+
+        fx.mark("go");
+        fx.response_finished().await;
+        fx.assert_merged_and_recorded().await;
+    }
+
+    #[tokio::test]
+    async fn merge_is_finished_and_recorded_when_the_caller_leaves_at_once() {
+        let fx = MergeFixture::new("merge-left").await;
+        fx.mark("go");
+        assert!(fx.respond("merge_worktree").now_or_never().is_none());
+        fx.response_finished().await;
+        fx.assert_merged_and_recorded().await;
+    }
+
+    #[tokio::test]
+    async fn merge_conflict_after_the_caller_left_keeps_the_item_answerable() {
+        let fx = MergeFixture::new("merge-conflict").await;
+        fx.mark("conflict");
+        fx.hang_up_mid_merge().await;
+        fx.mark("go");
+        fx.response_finished().await;
+        assert_eq!(fx.item().await.status, NeedsYouStatus::Pending);
+        assert_eq!(fx.base_notes(), "base\n");
+        assert!(fx.worktree.exists());
+
+        std::fs::remove_file(fx.marker("conflict")).unwrap();
+        assert!(fx.respond("merge_worktree").await.unwrap().ok);
+        fx.assert_merged_and_recorded().await;
+    }
+
+    #[tokio::test]
+    async fn merge_that_could_not_be_saved_can_simply_be_retried() {
+        let fx = MergeFixture::new("merge-unsaved").await;
+        fx.mark("go");
+        // A directory in its place makes replacing `bots.json` fail.
+        let bots_json = &fx.mgr.inner.bots_path;
+        let aside = fx.tmp.path().join("bots.json.aside");
+        std::fs::rename(bots_json, &aside).unwrap();
+        std::fs::create_dir(bots_json).unwrap();
+
+        let unsaved = fx.respond("merge_worktree").await;
+        assert!(matches!(unsaved, Err(BotError::Internal(_))), "{unsaved:?}");
+        assert_eq!(fx.base_notes(), "bot\n");
+        assert_eq!(fx.item().await.status, NeedsYouStatus::Pending);
+        assert!(fx.worktree.exists(), "still needed for the retry");
+
+        std::fs::remove_dir(bots_json).unwrap();
+        std::fs::rename(&aside, bots_json).unwrap();
+        assert!(fx.respond("merge_worktree").await.unwrap().ok);
+        fx.assert_merged_and_recorded().await;
+    }
+
+    #[tokio::test]
+    async fn nothing_is_merged_for_an_item_whose_expiry_is_already_being_saved() {
+        let fx = MergeFixture::new("merge-vs-expiry").await;
+        fx.mark("go");
+        let saving = fx.mgr.inner.persist_lock.lock().await;
+        let mut response = std::pin::pin!(fx.respond("merge_worktree"));
+        assert!(response.as_mut().now_or_never().is_none());
+        // Lets the response get as far as it can before the expiry lands.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        expire_item(
+            &mut fx.mgr.inner.state.lock().await.bots_file.needs_you[0],
+            Utc::now(),
+        );
+        drop(saving);
+
+        let late = response.await;
+        assert!(matches!(late, Err(BotError::Conflict(_))), "{late:?}");
+        assert!(!fx.marker("started").exists());
+        assert_eq!(fx.base_notes(), "base\n");
+    }
+
+    #[tokio::test]
+    async fn bogus_reset_time_holds_the_run_and_survives_a_restart() {
+        let tmp = TempDirGuard::new("bogus-reset");
+        let data_dir = tmp.path().join("data");
+        let host = TestHost::with_healthy_codex();
+        let last = DateTime::<Utc>::MAX_UTC;
+        {
+            let mut guard = host.store.write().unwrap();
+            let store = Arc::make_mut(&mut guard);
+            let weekly = &mut store.accounts[0].windows[0];
+            (weekly.remaining_percent, weekly.used_percent) = (Some(0.0), Some(100.0));
+            weekly.resets_at = Some(last);
+        }
+        let mgr = BotManager::load(data_dir.clone(), host.clone());
+        let mut req = sample_create_req(tmp.path().to_str().unwrap());
+        req.schedule.active_hours = None;
+        let id = mgr.create_bot(req).await.unwrap().spec.id;
+
+        let run = RunNowRequest {
+            defer_until_reset: true,
+            ..Default::default()
+        };
+        let (outcome, held_until) = mgr.run_now(&id, &run).await.unwrap();
+        assert!(matches!(outcome, DispatchRunOutcome::Denied { .. }), "{outcome:?}");
+        assert_eq!(held_until, Some(last));
+
+        let restarted = BotManager::load(data_dir, host);
+        assert_eq!(restarted.get_bot(&id).await.unwrap().deferred_until, Some(last));
+    }
+
+    #[test]
+    fn archived_text_is_cut_once_and_then_left_alone() {
+        let mut text = "가".repeat(10);
+        for _ in 0..3 {
+            truncate_utf8_compact(&mut text, 10);
+            assert_eq!(text, "가가가\n…[archived]");
+        }
     }
 
     #[tokio::test]
@@ -3851,7 +4162,8 @@ mod tests {
             } else {
                 let view = mgr.get_bot(&spec.id).await.unwrap();
                 assert_eq!(view.status, BotStatus::Paused);
-                let run = mgr.list_runs(&spec.id, 1).await.unwrap().runs.remove(0);
+                let mut runs = mgr.list_runs(&spec.id, 1).await.unwrap().runs;
+                let run = runs.try_remove(0).expect("the finished run is kept in the history");
                 assert_eq!(run.outcome, BotRunOutcome::Cancelled);
                 assert_eq!((run.needs_you_id, run.worktree_path), (None, Some(wt.path.clone())));
                 mgr.delete_bot(&spec.id).await.unwrap();
