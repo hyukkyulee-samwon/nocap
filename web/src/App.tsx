@@ -488,7 +488,9 @@ export default function App() {
   const openNotifHistory = useCallback(() => setNotifHistoryOpen(true), []);
   const openSessionsView = useCallback(() => setView('sessions'), [setView]);
   const clearPreview = useCallback(() => setPreviewOffsetMins(0), []);
-  const jumpToAnalytics = useCallback(() => document.getElementById('nocap-analytics-anchor')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), []);
+  const jumpToAnalytics = useCallback(() => document.getElementById('nocap-analytics-anchor')?.scrollIntoView({
+    behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start',
+  }), []);
   const openSettings = useCallback((tab?: SettingsTab, checkUpdate = false) => {
     setCmdkOpen(false);
     const count = accountsRef.current?.length ?? setupStatus?.accounts_count ?? 1;
@@ -1488,7 +1490,7 @@ export default function App() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => setView(id)}
-                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[5px] px-2 py-1 text-xs font-semibold sm:px-2.5 ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
+                    className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[5px] px-2 py-1 text-xs font-semibold focus-visible:-outline-offset-2 sm:px-2.5 ${active ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
                   >
                     <span className="hidden font-mono-num text-[10px] opacity-65 sm:inline">{code}</span>
                     <span>{label}</span>
@@ -1685,12 +1687,15 @@ export default function App() {
         <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} />
       </header>
 
-      {toast && !presentationMode && (
-        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
-          <HardwareLed tone="signal" size="xs" />
-          <span>{privacy ? notificationMasker(accountLabels)(toast) : toast}</span>
-        </div>
-      )}
+      {/* Always mounted: screen readers only announce changes inside an existing live region. */}
+      <div role="status" className="fixed bottom-5 right-5 z-50">
+        {toast && !presentationMode && (
+          <div className="flex items-center gap-2 rounded-[7px] border border-[var(--border-strong)] bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-ink)] shadow-xl">
+            <HardwareLed tone="signal" size="xs" />
+            <span>{privacy ? notificationMasker(accountLabels)(toast) : toast}</span>
+          </div>
+        )}
+      </div>
 
       {relaySource && <LazySlot lang={lang}>
         <RelayHandoffModal source={relaySource} ko={lang === 'ko'} privacy={privacy} onClose={() => setRelaySource(null)}
@@ -1824,6 +1829,7 @@ export default function App() {
                         <button
                           key={id}
                           type="button"
+                          aria-pressed={filter === id}
                           onClick={() => setFilter(id)}
                           className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-semibold ${filter === id ? 'te-key-primary' : 'te-key text-[var(--ink-secondary)]'}`}
                         >
@@ -1840,6 +1846,7 @@ export default function App() {
                           <button
                             key={label}
                             type="button"
+                            aria-pressed={groupByProvider === grouped}
                             onClick={() => setGroupByProvider(grouped)}
                             className={`cursor-pointer rounded-[5px] px-2.5 py-1 font-semibold ${groupByProvider === grouped ? 'te-key-primary' : 'text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'}`}
                           >
