@@ -245,7 +245,7 @@ fn api_credit_proxy_env(
             "API credit proxy token is unavailable; {REFUSAL}."
         ));
     };
-    let base = format!("http://127.0.0.1:{}/v1", crate::server_port());
+    let base = format!("http://127.0.0.1:{}/v1", crate::api_credits::server_port());
     let env = match provider {
         ProviderKind::Claude => vec![
             ("ANTHROPIC_BASE_URL", format!("{base}/anthropic")),
@@ -2596,7 +2596,7 @@ printf '%s\n' "$@" "$OPENAI_BASE_URL" "$CODEX_API_KEY"
         let (_tx, rx) = watch::channel(false);
         let exec = execute_bot_run_inner(req, &bins_with(cli), rx, Duration::from_secs(5), Some(token), None).await;
         assert_eq!(exec.record.outcome, BotRunOutcome::Success);
-        let base = format!("http://127.0.0.1:{}/v1", crate::server_port());
+        let base = format!("http://127.0.0.1:{}/v1", crate::api_credits::server_port());
         let output = exec.record.output_redacted;
         assert!(output.contains(&format!("-c\nmodel_provider=\"openai\"\n-c\nopenai_base_url=\"{base}\"")));
         assert!(output.lines().any(|line| line == base));

@@ -292,8 +292,32 @@ fn names_skill(text: &str, name: &str) -> bool {
 }
 /// `text` with Markdown code left out: a `$name` in a pasted script is a shell variable, not a skill.
 fn without_code(text: &str) -> String {
+    fn strip_containers(mut s: &str) -> &str {
+        loop {
+            s = s.trim_start_matches([' ', '\t']);
+            if let Some(rest) = s.strip_prefix('>') {
+                s = rest;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(['-', '*', '+'])
+                && rest.starts_with([' ', '\t'])
+            {
+                s = rest;
+                continue;
+            }
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits)
+                && let Some(rest) = s[digits..].strip_prefix(['.', ')'])
+                && rest.starts_with([' ', '\t'])
+            {
+                s = rest;
+                continue;
+            }
+            return s;
+        }
+    }
     fn fence(line: &str) -> Option<(char, usize, &str)> {
-        let line = line.trim_start();
+        let line = strip_containers(line);
         let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
         let rest = line.trim_start_matches(mark);
         let len = line.len() - rest.len();
@@ -331,7 +355,7 @@ fn without_code(text: &str) -> String {
             (None, None) => {
                 prose.push_str(line);
                 // A code span ends with its paragraph at the latest.
-                if line.trim().is_empty() { push_prose(&mut out, &std::mem::take(&mut prose)); }
+                if strip_containers(line).trim().is_empty() { push_prose(&mut out, &std::mem::take(&mut prose)); }
             }
         }
     }
@@ -732,7 +756,10 @@ fn settle(m: &HarnessManager, p: &Pipe, id: &str, turn: &str) {
             Some(e) => ("failed", Some(e)),
             None => (if answered { "completed" } else { "interrupted" }, None),
         };
-        r.codex_settled = Some(turn.to_owned());
+        if !r.codex_settled.iter().any(|t| t == turn) {
+            if r.codex_settled.len() >= 8 { r.codex_settled.pop_front(); }
+            r.codex_settled.push_back(turn.to_owned());
+        }
         Some(Payload::TurnCompleted { turn_id: turn.into(), status: status.into(), error })
     });
     stop_if_retired(m, p);
@@ -783,10 +810,16 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
             if method == "turn/completed" { stop_if_retired(m, p); }
             return;
         };
-        (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some() && r.codex_settled.as_deref() == turn)
+        (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some_and(|t| r.codex_settled.iter().any(|s| s == t)))
     };
     if method == "serverRequest/resolved" { m.cancel_native(p, &v["requestId"], Some(id)); return; }
-    if method == "turn/completed" && settled { stop_if_retired(m, p); return; }
+    if method == "turn/started" && let Some(t) = turn && let Some(r) = m.threads_mut().get_mut(id) {
+        r.codex_settled.retain(|s| s != t);
+    }
+    if settled && method != "turn/started" {
+        if method == "turn/completed" { stop_if_retired(m, p); }
+        return;
+    }
     let Some(upd) = update(method, v, turn, &ThreadLookup(m, id)) else { return };
     let stopped = matches!(upd, Update::SystemError | Update::NotLoaded | Update::Idle);
     let ends = stopped || matches!(upd, Update::Event(Payload::Error { .. }));

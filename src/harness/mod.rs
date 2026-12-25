@@ -1188,7 +1188,7 @@ struct ThreadRuntime {
     /// The Codex turn that is over unless its `turn/completed` or a sign that it goes on arrives first.
     codex_settling: Option<codex::Settling>,
     /// The last Codex turn ended without its `turn/completed`, which is ignored should it still arrive.
-    codex_settled: Option<String>,
+    codex_settled: VecDeque<String>,
     agy_stream: antigravity::StreamTurn,
     last_activity: Instant,
     preamble: Option<String>,
@@ -1663,7 +1663,7 @@ impl HarnessManager {
                 codex_applied,
                 pending_codex_attachments: None,
                 codex_settling: None,
-                codex_settled: None,
+                codex_settled: VecDeque::new(),
                 agy_stream: Default::default(),
                 last_activity: Instant::now(),
                 preamble,
@@ -2341,7 +2341,7 @@ impl HarnessManager {
             codex_applied,
             pending_codex_attachments: None,
             codex_settling: None,
-            codex_settled: None,
+            codex_settled: VecDeque::new(),
             agy_stream: Default::default(),
             last_activity: Instant::now(),
             preamble: None,

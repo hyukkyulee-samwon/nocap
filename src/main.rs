@@ -37,10 +37,7 @@ fn shared_http() -> &'static Client {
 }
 
 fn server_port() -> u16 {
-    static PORT: OnceLock<u16> = OnceLock::new();
-    *PORT.get_or_init(|| {
-        std::env::var("NOCAP_PORT").ok().and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p > 0).unwrap_or(4747)
-    })
+    api_credits::server_port()
 }
 
 #[derive(Clone)]
@@ -642,6 +639,10 @@ async fn run_server() {
         state: OnceLock::new(),
     });
     let bots_mgr = Arc::new(bots::BotManager::load(bots_data_dir, bot_host.clone()));
+    {
+        let bots_for_wt = Arc::clone(&bots_mgr);
+        harness_mgr.set_protected_worktrees_provider(Arc::new(move || bots_for_wt.in_use_worktree_paths()));
+    }
 
     let state = Arc::new(AppState {
         store, api_credits, http: shared_http().clone(),
