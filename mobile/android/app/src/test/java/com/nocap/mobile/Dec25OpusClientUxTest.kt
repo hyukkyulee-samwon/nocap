@@ -170,6 +170,14 @@ class Dec25OpusClientUxTest {
         assertEquals(emptyMap<Int, List<TurnChangedFile>>(), TurnChangedFilesRules.byCompletedTurnEndRow(emptyList(), true, null))
     }
 
+    @Test fun `a switch to another CLI leaves the files with the turn above it`() {
+        val switched = item("s", "artifact", turn = null, text = "Codex → Claude", title = "cli_switch")
+        val rows = listOf(listOf(user("u1")), listOf(change("a", "src/A.kt")), listOf(reply("m1")), listOf(switched))
+        val after = rows + listOf(listOf(user("u2", "t2")), listOf(change("b", "src/B.kt", "t2")))
+        assertEquals(mapOf(2 to listOf("src/A.kt")), TurnChangedFilesRules.byCompletedTurnEndRow(rows, false, null).paths())
+        assertEquals(mapOf(2 to listOf("src/A.kt"), 5 to listOf("src/B.kt")), TurnChangedFilesRules.byCompletedTurnEndRow(after, false, null).paths())
+    }
+
     @Test fun `rows without a turn id are told apart by the messages between them`() {
         val rows = listOf(
             listOf(user("u1", null)), listOf(change("a", "src/A.kt", null)), listOf(change("b", "src/B.kt", null)), listOf(reply("m1", null)),
