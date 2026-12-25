@@ -1,8 +1,11 @@
 package com.nocap.mobile.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Application
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -16,10 +19,16 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import com.nocap.mobile.BankedResetReminderRules
+import com.nocap.mobile.BankedResetReminderScheduler
+import com.nocap.mobile.BankedResetReminderTarget
+import com.nocap.mobile.MainActivity
 import com.nocap.mobile.NocapApplication
 import com.nocap.mobile.NocapConnectionService
 import com.nocap.mobile.R
@@ -374,7 +383,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         private set
     internal var requestedHomeTab by mutableStateOf(0)
         private set
-    internal var requestedHomeTabVersion by mutableStateOf(0)
+    // Saved, because the screen saves the last version it handled. Restarting at 0 after process death could
+    // give a new request a version the screen has already handled.
+    internal var requestedHomeTabVersion by mutableStateOf(saved.get<Int>(KEY_HOME_TAB_VERSION) ?: 0)
         private set
     var onRequestNotificationPermission: (() -> Unit)? = null
 
@@ -408,14 +419,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     val session = sessionState.asStateFlow()
 
     private val quotasState = MutableStateFlow(
-        QuotasUiState(
-            privacy = alertPrefs.getBoolean("quotasPrivacy", false),
-            fallbackCookOrder = runtime.state.value.cookOrder,
-            notifySessionDone = nocapApp.alertNotifier.settings.notifySessionDone,
-            notifyQuotaReset = nocapApp.alertNotifier.settings.notifyQuotaReset,
-            backgroundKeepAlive = nocapApp.alertNotifier.settings.backgroundKeepAlive,
-            notificationPermissionGranted = hasNotificationPermission(application),
-        )
+        nocapApp.alertNotifier.settings.let { initialSettings ->
+            QuotasUiState(
+                privacy = alertPrefs.getBoolean("quotasPrivacy", false),
+                fallbackCookOrder = runtime.state.value.cookOrder,
+                notifySessionDone = initialSettings.notifySessionDone,
+                notifyQuotaReset = initialSettings.notifyQuotaReset,
+                backgroundKeepAlive = initialSettings.backgroundKeepAlive,
+                notifyBankedResetReminder = initialSettings.notifyBankedResetReminder,
+                bankedResetReminderMinutes = initialSettings.bankedResetReminderMinutes,
+                nextBankedResetReminderAtMs = BankedResetReminderScheduler.nextScheduledReminderAtMs(application),
+                notificationPermissionGranted = hasNotificationPermission(application),
+            )
+        }
     )
     val quotasUi = quotasState.asStateFlow()
     private var quotasFetchJob: Job? = null
@@ -541,6 +557,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     trackUnread(prior, next)
                 }
                 if (next.connection.status == "auth_revoked") {
+                    clearAllBankedResetReminders()
                     resetQuotasState()
                     cancelNavigation()
                     markHome(true)
@@ -690,8 +707,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun openHomeTab(tab: Int) {
+        linkVersion++ // Closes dialogs left open over the inbox, as openThreadLink does.
         requestedHomeTab = tab
         requestedHomeTabVersion++
+        saved[KEY_HOME_TAB_VERSION] = requestedHomeTabVersion
         if (session.value.paired) closeInvite()
         showHome()
         if (tab == 2) loadQuotas(force = true)
@@ -805,7 +824,16 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             UnreadRules.preferencesName(device.pairedEndpoint, device.deviceId), Context.MODE_PRIVATE,
         )
         sessionState.update { it.copy(paired = true, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals) }
+        BankedResetReminderScheduler.rescheduleFromPrefs(nocapApp, nocapApp.alertNotifier.settings)
+        val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
+        quotasState.update { it.copy(nextBankedResetReminderAtMs = nextReminderAt) }
         syncBackgroundService()
+    }
+
+    /** Also removes the test reminder, whose tag the scheduler does not cancel. */
+    private fun clearAllBankedResetReminders() {
+        BankedResetReminderScheduler.clearAll(nocapApp)
+        runCatching { NotificationManagerCompat.from(nocapApp).cancel(TEST_REMINDER_TAG, TEST_REMINDER_ID) }
     }
 
     private fun retireHandle() {
@@ -814,6 +842,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         rememberedSearchSessions.clear()
         clearRecoveryState()
         lastSyncedAt = null
+        // Reminders belong to the pairing being retired. Logging out also comes through here.
+        clearAllBankedResetReminders()
         resetQuotasState()
         resetSessionSearchState()
         clearSessionWatches()
@@ -834,8 +864,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         quotasFetchJob?.cancel()
         quotasAutoRefreshJob?.cancel()
         lastQuotasFetchedAtMs = 0L
+        val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
         quotasState.update {
             it.copy(
+                nextBankedResetReminderAtMs = nextReminderAt,
                 loading = false,
                 refreshingAll = false,
                 refreshingAccountIds = emptySet(),
@@ -1050,6 +1082,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun logout() {
         if (session.value.busy) return
+        clearAllBankedResetReminders()
         disconnect()
         retireHandle()
         forgetNavigation()
@@ -2292,6 +2325,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
+    /** Reschedules the phone's own alarms. Keep it out of `quotasState.update` lambdas, which may run more than once. */
+    private fun syncBankedResetReminders(quotas: RemoteQuotas?): Long? {
+        BankedResetReminderScheduler.syncFromQuotas(nocapApp, quotas, nocapApp.alertNotifier.settings)
+        return BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
+    }
+
     fun loadQuotas(force: Boolean = false, rangeOverride: String? = null) {
         val paired = restPairing() ?: return
         val gen = quotaGeneration
@@ -2321,7 +2360,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             if (reply.ok && reply.quotas != null) {
                 confirmedQuotasRange = targetRange
                 if (foreground) lastQuotasFetchedAtMs = System.currentTimeMillis()
-                quotasState.update { it.copy(loading = false, quotas = it.mergeQuotas(reply.quotas, revision), error = null) }
+                val nextReminderAt = syncBankedResetReminders(reply.quotas)
+                quotasState.update {
+                    it.copy(
+                        loading = false,
+                        quotas = it.mergeQuotas(reply.quotas, revision),
+                        nextBankedResetReminderAtMs = nextReminderAt,
+                        error = null,
+                    )
+                }
             } else {
                 val error = reply.error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable)
                 quotasState.update { it.copy(loading = false, range = it.quotas?.range ?: confirmedQuotasRange, error = error) }
@@ -2365,8 +2412,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             val updated = reply.quotas?.takeIf { reply.ok && range == quotasState.value.range }
             val error = if (reply.ok) null else reply.error ?: reply.message ?: text(R.string.command_declined)
             if (foreground && updated != null) lastQuotasFetchedAtMs = System.currentTimeMillis()
+            val nextReminderAt = updated?.let(::syncBankedResetReminders)
             quotasState.update { cur ->
-                cur.setBusy(false).copy(quotas = updated?.let { cur.mergeQuotas(it, revision) } ?: cur.quotas, error = error)
+                cur.setBusy(false).copy(
+                    quotas = updated?.let { cur.mergeQuotas(it, revision) } ?: cur.quotas,
+                    nextBankedResetReminderAtMs = if (updated != null) nextReminderAt else cur.nextBankedResetReminderAtMs,
+                    error = error,
+                )
             }
             if (reply.ok && updated == null) loadQuotas(force = true)
         }
@@ -2459,6 +2511,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         val quotas = reply.quotas?.takeIf { it.range == cur.range } ?: cur.quotas
                         cur.copy(quotas = quotas?.copy(notificationsEnabled = enabled), togglingNotifications = false)
                     }
+                    quotasState.value.quotas?.let { merged ->
+                        val nextReminderAt = syncBankedResetReminders(merged)
+                        quotasState.update { it.copy(nextBankedResetReminderAtMs = nextReminderAt) }
+                    }
                 } else {
                     rollback(reply.error ?: reply.message ?: text(R.string.command_declined))
                 }
@@ -2473,25 +2529,159 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun updateMobileAlertPrefs(notifyDone: Boolean, notifyReset: Boolean, keepAlive: Boolean) {
-        nocapApp.alertNotifier.settings = MobileAlertSettings(
+    fun updateMobileAlertPrefs(
+        notifyDone: Boolean,
+        notifyReset: Boolean,
+        keepAlive: Boolean,
+        notifyBankedReminder: Boolean = nocapApp.alertNotifier.settings.notifyBankedResetReminder,
+        reminderMinutes: List<Int> = nocapApp.alertNotifier.settings.bankedResetReminderMinutes,
+    ) {
+        val previous = nocapApp.alertNotifier.settings
+        val normalized = BankedResetReminderRules.normalizeLeadMinutes(reminderMinutes)
+        val noIntervals = notifyBankedReminder && normalized.isEmpty()
+        // Deselecting the last interval turns reminders off. Turning them back on restores the defaults.
+        val effectiveEnabled = notifyBankedReminder && !(noIntervals && previous.notifyBankedResetReminder)
+        val effectiveMinutes = if (noIntervals && effectiveEnabled) BankedResetReminderRules.DEFAULT_LEAD_MINUTES else normalized
+        val newSettings = MobileAlertSettings(
             notifySessionDone = notifyDone,
             notifyQuotaReset = notifyReset,
             backgroundKeepAlive = keepAlive,
+            notifyBankedResetReminder = effectiveEnabled,
+            bankedResetReminderMinutes = effectiveMinutes,
         )
+        nocapApp.alertNotifier.settings = newSettings
+        BankedResetReminderScheduler.rescheduleFromPrefs(nocapApp, newSettings)
+        val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
         quotasState.update {
             it.copy(
                 notifySessionDone = notifyDone,
                 notifyQuotaReset = notifyReset,
                 backgroundKeepAlive = keepAlive,
+                notifyBankedResetReminder = effectiveEnabled,
+                bankedResetReminderMinutes = effectiveMinutes,
+                nextBankedResetReminderAtMs = nextReminderAt,
             )
         }
         runtime.onKeepAliveChanged(keepAlive)
+        if (effectiveEnabled && !previous.notifyBankedResetReminder && !hasNotificationPermission(nocapApp)) {
+            requestNotificationPermission()
+        }
     }
 
+    fun updateBankedResetReminder(
+        enabled: Boolean,
+        minutes: List<Int> = quotasState.value.bankedResetReminderMinutes,
+    ) {
+        val current = nocapApp.alertNotifier.settings
+        updateMobileAlertPrefs(
+            notifyDone = current.notifySessionDone,
+            notifyReset = current.notifyQuotaReset,
+            keepAlive = current.backgroundKeepAlive,
+            notifyBankedReminder = enabled,
+            reminderMinutes = minutes,
+        )
+    }
+
+    // The chip taps read the saved minutes, since the list a chip was composed with can lag behind quick taps.
+    fun toggleBankedReminderMinute(minute: Int) {
+        val current = nocapApp.alertNotifier.settings.bankedResetReminderMinutes
+        updateBankedResetReminder(enabled = true, minutes = if (minute in current) current - minute else current + minute)
+    }
+
+    fun addBankedReminderMinute(minute: Int) {
+        updateBankedResetReminder(enabled = true, minutes = nocapApp.alertNotifier.settings.bankedResetReminderMinutes + minute)
+    }
+
+    fun resetBankedReminderMinutesToDefault() {
+        updateBankedResetReminder(
+            enabled = true,
+            minutes = BankedResetReminderRules.DEFAULT_LEAD_MINUTES,
+        )
+    }
+
+    /**
+     * Posts one sample reminder on the real reminder channel, leaving the scheduled alarms alone.
+     * Returns false when Android would not show it, after asking for the permission if that is what is missing.
+     */
+    @SuppressLint("MissingPermission") // hasNotificationPermission checks it, and runCatching covers a late revocation.
+    fun sendTestBankedResetReminder(): Boolean {
+        if (!hasNotificationPermission(nocapApp)) {
+            requestNotificationPermission()
+            return false
+        }
+        nocapApp.alertNotifier.createChannels()
+        val manager = NotificationManagerCompat.from(nocapApp)
+        val channel = manager.getNotificationChannel(MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+        // Android drops these silently, so notify() alone would look like a success.
+        if (!manager.areNotificationsEnabled() || channel?.importance == NotificationManagerCompat.IMPORTANCE_NONE) return false
+
+        val ui = quotasState.value
+        val privacy = ui.privacy
+        val nowMs = System.currentTimeMillis()
+        val korean = Locale.getDefault().language == "ko"
+        val sampleLead = BankedResetReminderRules.normalizeLeadMinutes(ui.bankedResetReminderMinutes).lastOrNull() ?: 15
+        val target = BankedResetReminderRules.extractTargets(ui.quotas, nowMs).firstOrNull()?.let { real ->
+            // buildNotificationCopy masks only the account. The credit label and skip reason are free text from the Mac.
+            real.copy(
+                accountLabel = QuotasFormatting.maskLabel(real.accountLabel, privacy),
+                creditLabel = if (privacy) "" else real.creditLabel,
+                skipReason = if (privacy) null else real.skipReason,
+            )
+        } ?: BankedResetReminderTarget(
+            targetKey = "test/preview",
+            providerName = "OpenAI",
+            accountLabel = "",
+            creditLabel = if (korean) "리셋권" else "Banked reset",
+            expiresAtMs = nowMs + (sampleLead + 15) * 60_000L,
+            triggerAtMs = nowMs + sampleLead * 60_000L,
+            isAutoRedeemArmed = true,
+        )
+        // Preview the moment the real alarm would fire, so the title counts exactly sampleLead minutes.
+        val previewNowMs = target.deadlineAtMs - sampleLead * 60_000L
+        val (rawTitle, body) = BankedResetReminderRules.buildNotificationCopy(target, sampleLead, previewNowMs, korean, privacy)
+        val title = (if (korean) "[테스트] " else "[Test] ") + rawTitle
+
+        return runCatching {
+            val tap = Intent(nocapApp, MainActivity::class.java).apply {
+                action = MobileAlertNotifier.ACTION_OPEN_ALERT
+                data = Uri.parse("nocap://banked-reset-reminder/test")
+                putExtra(MobileAlertNotifier.EXTRA_TARGET_TAB, "quotas")
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            val contentIntent = PendingIntent.getActivity(
+                nocapApp, 0, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val notification = NotificationCompat.Builder(nocapApp, MobileAlertNotifier.CHANNEL_RESET_REMINDERS)
+                .setSmallIcon(R.drawable.ic_nocap)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent)
+                .build()
+            manager.notify(TEST_REMINDER_TAG, TEST_REMINDER_ID, notification)
+        }.isSuccess
+    }
+
+    /** Runs whenever the app returns to the foreground, so changes made in Android Settings and fired alarms show up. */
     fun refreshNotificationPermission() {
-        val granted = hasNotificationPermission(getApplication())
-        quotasState.update { if (it.notificationPermissionGranted == granted) it else it.copy(notificationPermissionGranted = granted) }
+        val granted = hasNotificationPermission(nocapApp)
+        val settings = nocapApp.alertNotifier.settings
+        // Android drops the alarms on Force Stop and when exact alarm access is revoked, so register them again.
+        // The vault answers for a pairing that is still being restored.
+        if (sessionState.value.paired || runCatching { vault.hasPairing() }.getOrDefault(false)) {
+            BankedResetReminderScheduler.rescheduleFromPrefs(nocapApp, settings)
+        }
+        val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
+        quotasState.update {
+            it.copy(
+                notificationPermissionGranted = granted,
+                notifyBankedResetReminder = settings.notifyBankedResetReminder,
+                bankedResetReminderMinutes = settings.bankedResetReminderMinutes,
+                nextBankedResetReminderAtMs = nextReminderAt,
+            )
+        }
     }
 
     fun onNotificationPermissionChanged(granted: Boolean) {
@@ -2530,7 +2720,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
         const val KEY_HOME = "home"
+        const val KEY_HOME_TAB_VERSION = "home_tab_version"
         const val SEARCH_CACHE_TTL_MS = 15_000L
+        // Kept outside the "banked_reset_reminder/" tags, which BankedResetReminderScheduler cancels.
+        const val TEST_REMINDER_TAG = "banked_reset_reminder_test"
+        const val TEST_REMINDER_ID = 1002
     }
 }
 

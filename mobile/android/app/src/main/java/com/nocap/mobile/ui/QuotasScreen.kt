@@ -5,8 +5,14 @@
 
 package com.nocap.mobile.ui
 
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -22,9 +28,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
@@ -36,18 +47,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.Role
@@ -56,13 +74,17 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.nocap.mobile.BankedResetReminderRules
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.quotas.*
@@ -104,6 +126,9 @@ data class QuotasUiState(
     val backgroundKeepAlive: Boolean = true,
     val notificationPermissionGranted: Boolean = true,
     val togglingNotifications: Boolean = false,
+    val notifyBankedResetReminder: Boolean = true,
+    val bankedResetReminderMinutes: List<Int> = BankedResetReminderRules.DEFAULT_LEAD_MINUTES,
+    val nextBankedResetReminderAtMs: Long? = null,
 )
 
 /** Legacy callers can ask for a swatch outside composition. Local JVM tests have no Android resources. */
@@ -335,14 +360,7 @@ private fun localFormatter(pattern: String): DateTimeFormatter {
     return localFormatters.getOrPut(pattern to locale) { DateTimeFormatter.ofPattern(pattern, locale) }
 }
 
-/** Human-friendly Korean/English deadline formatting — zero raw GMT+09:00 strings! */
-internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
-    val zone = ZoneId.systemDefault()
-    val instant = QuotasFormatting.instant(iso, zone) ?: return "—"
-    if (iso?.length == 10) {
-        val pattern = if (Locale.getDefault().language == "ko") "M월 d일 (E)" else "MMM d (EEE)"
-        return localFormatter(pattern).withZone(zone).format(instant)
-    }
+private fun formatHumanInstant(instant: Instant, now: Instant, zone: ZoneId = ZoneId.systemDefault()): String {
     val days = QuotasFormatting.calendarDays(now, instant, zone)
     val ko = Locale.getDefault().language == "ko"
     val pattern = when {
@@ -352,6 +370,51 @@ internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
         else -> if (ko) "M/d(E) a h:mm" else "MMM d (EEE) h:mm a"
     }
     return localFormatter(pattern).withZone(zone).format(instant)
+}
+
+/** Human-friendly Korean/English deadline formatting — zero raw GMT+09:00 strings! */
+internal fun humanTime(iso: String?, now: Instant = Instant.now()): String {
+    val zone = ZoneId.systemDefault()
+    val instant = QuotasFormatting.instant(iso, zone) ?: return "—"
+    if (iso?.length == 10) {
+        val pattern = if (Locale.getDefault().language == "ko") "M월 d일 (E)" else "MMM d (EEE)"
+        return localFormatter(pattern).withZone(zone).format(instant)
+    }
+    return formatHumanInstant(instant, now, zone)
+}
+
+internal fun humanTimeMillis(epochMs: Long?, now: Instant = Instant.now()): String =
+    if (epochMs == null) "—" else formatHumanInstant(Instant.ofEpochMilli(epochMs), now)
+
+private fun leadDuration(minutes: Int, korean: Boolean): String {
+    val clamped = minutes.coerceAtLeast(1)
+    val hours = clamped / 60
+    val rest = clamped % 60
+    return listOfNotNull(
+        hours.takeIf { it > 0 }?.let { if (korean) "${it}시간" else "${it}h" },
+        rest.takeIf { it > 0 || hours == 0 }?.let { if (korean) "${it}분" else "${it}m" },
+    ).joinToString(" ")
+}
+
+/** One reminder interval, e.g. "1시간 30분 전" / "1h 30m before". */
+internal fun formatReminderLeadMinute(
+    minutes: Int,
+    korean: Boolean = Locale.getDefault().language == "ko",
+): String = leadDuration(minutes, korean) + if (korean) " 전" else " before"
+
+/** All reminder intervals on one line, e.g. "60·30·15·3분 전" / "60·30·15·3m before". */
+internal fun formatReminderLeadSummary(
+    minutes: List<Int>,
+    korean: Boolean = Locale.getDefault().language == "ko",
+): String {
+    val normalized = BankedResetReminderRules.normalizeLeadMinutes(minutes)
+    if (normalized.isEmpty()) return if (korean) "간격 미선택" else "None"
+    val joined = if (normalized.all { it < 120 }) {
+        normalized.joinToString("·") + if (korean) "분" else "m"
+    } else {
+        normalized.joinToString(" · ") { leadDuration(it, korean) }
+    }
+    return joined + if (korean) " 전" else " before"
 }
 
 private fun humanBucketDate(key: String, granularity: String): String {
@@ -559,6 +622,11 @@ fun QuotasScreen(
     onUpdateMobileAlertPrefs: (notifyDone: Boolean, notifyReset: Boolean, keepAlive: Boolean) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     modifier: Modifier = Modifier,
+    onUpdateBankedResetReminder: (enabled: Boolean, minutes: List<Int>) -> Unit = { _, _ -> },
+    onResetBankedReminderMinutes: () -> Unit = {},
+    onSendTestBankedResetReminder: () -> Boolean = { false },
+    onToggleBankedReminderMinute: ((Int) -> Unit)? = null,
+    onAddBankedReminderMinute: ((Int) -> Unit)? = null,
 ) {
     val quotas = ui.quotas
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -797,7 +865,12 @@ fun QuotasScreen(
             mac = onToggleMacNotifications,
             prefs = onUpdateMobileAlertPrefs,
             permission = onRequestNotificationPermission,
+            updateReminder = onUpdateBankedResetReminder,
+            resetReminderMinutes = onResetBankedReminderMinutes,
             close = { showAlertSheet = false },
+            onSendTestBankedResetReminder = onSendTestBankedResetReminder,
+            onToggleMinute = onToggleBankedReminderMinute,
+            onAddMinute = onAddBankedReminderMinute,
         )
     }
     if (showPaceLegend) {
@@ -2671,7 +2744,12 @@ private fun AlertSettingsDialog(
     mac: (Boolean) -> Unit,
     prefs: (Boolean, Boolean, Boolean) -> Unit,
     permission: () -> Unit,
+    updateReminder: (Boolean, List<Int>) -> Unit,
+    resetReminderMinutes: () -> Unit,
     close: () -> Unit,
+    onSendTestBankedResetReminder: () -> Boolean = { false },
+    onToggleMinute: ((Int) -> Unit)? = null,
+    onAddMinute: ((Int) -> Unit)? = null,
 ) {
     AlertDialog(
         onDismissRequest = close,
@@ -2708,6 +2786,26 @@ private fun AlertSettingsDialog(
                 BatteryOptimizationButton(backgroundKeepAlive = ui.backgroundKeepAlive)
                 HorizontalDivider(color = colors.outlineVariant)
                 SettingSwitchRow(
+                    tr("리셋권 Mac 오픈 리마인드 알람", "Banked reset Mac-open reminders"),
+                    ui.notifyBankedResetReminder,
+                    tr(
+                        "Mac과 실시간 연결되어 있지 않거나 앱을 닫아두어도, 리셋권 자동 사용 시각 전에 휴대폰 자체 알람으로 \"Mac을 열어두세요\" 리마인드를 울려줍니다 (기본 1시간 · 30분 · 15분 · 3분 전).",
+                        "Even when disconnected from Mac or closed, fires local phone alarms before a banked reset auto-redeems to remind you to open your Mac (1h · 30m · 15m · 3m before by default).",
+                    ),
+                    subtitleMaxLines = 6,
+                ) { updateReminder(it, ui.bankedResetReminderMinutes) }
+                AnimatedVisibility(visible = ui.notifyBankedResetReminder) {
+                    BankedResetReminderConfigurator(
+                        ui,
+                        onUpdate = updateReminder,
+                        onResetMinutes = resetReminderMinutes,
+                        onSendTestBankedResetReminder = onSendTestBankedResetReminder,
+                        onToggleMinute = onToggleMinute,
+                        onAddMinute = onAddMinute,
+                    )
+                }
+                HorizontalDivider(color = colors.outlineVariant)
+                SettingSwitchRow(
                     tr("Mac 데스크톱 팝업 알림", "Mac desktop popups"),
                     ui.quotas?.notificationsEnabled == true,
                     tr("꺼도 휴대폰 쿼터 알림은 정상 발송됩니다", "Phone alerts still work when Mac popups are off"),
@@ -2720,12 +2818,325 @@ private fun AlertSettingsDialog(
     )
 }
 
+private fun canScheduleExactAlarms(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        runCatching { context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() }.getOrNull() != false
+
+/**
+ * Interval picker for the reminder alarms. The on/off switch belongs to the caller.
+ * Without [onToggleMinute] or [onAddMinute], that edit goes to [onUpdate] as a whole list built from [ui].
+ */
+@Composable
+internal fun BankedResetReminderConfigurator(
+    ui: QuotasUiState,
+    onUpdate: (enabled: Boolean, minutes: List<Int>) -> Unit,
+    onResetMinutes: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSendTestBankedResetReminder: () -> Boolean = { false },
+    onToggleMinute: ((Int) -> Unit)? = null,
+    onAddMinute: ((Int) -> Unit)? = null,
+) {
+    val tokens = LocalInstrumentTokens.current
+    var testFeedback by remember { mutableStateOf<String?>(null) }
+    var testFailed by remember { mutableStateOf(false) }
+    var testFeedbackSeq by remember { mutableIntStateOf(0) }
+    LaunchedEffect(testFeedbackSeq) {
+        if (testFeedback != null) {
+            delay(3_500)
+            testFeedback = null
+        }
+    }
+    val selected = remember(ui.bankedResetReminderMinutes) {
+        BankedResetReminderRules.normalizeLeadMinutes(ui.bankedResetReminderMinutes)
+    }
+    val options = remember(selected) {
+        BankedResetReminderRules.normalizeLeadMinutes(BankedResetReminderRules.PRESET_LEAD_MINUTES + selected)
+    }
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = tokens.surface,
+        contentColor = tokens.ink,
+        border = BorderStroke(1.dp, tokens.border),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ui.nextBankedResetReminderAtMs?.takeIf { it > System.currentTimeMillis() }?.let { nextAt ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.NotificationsActive, null, Modifier.size(16.dp))
+                    Text(
+                        tr("다음 예정 알람 · ${humanTimeMillis(nextAt)}", "Next reminder · ${humanTimeMillis(nextAt)}"),
+                        Modifier.weight(1f),
+                        style = type.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                options.forEach { minutes ->
+                    val on = minutes in selected
+                    ReminderLeadChip(
+                        label = formatReminderLeadMinute(minutes),
+                        selected = on,
+                        removable = minutes !in BankedResetReminderRules.PRESET_LEAD_MINUTES,
+                    ) {
+                        if (onToggleMinute != null) onToggleMinute(minutes)
+                        else onUpdate(true, if (on) selected - minutes else selected + minutes)
+                    }
+                }
+            }
+            ReminderCustomMinuteInput { minutes ->
+                if (onAddMinute != null) onAddMinute(minutes)
+                else onUpdate(true, BankedResetReminderRules.normalizeLeadMinutes(selected + minutes))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (selected != BankedResetReminderRules.DEFAULT_LEAD_MINUTES) {
+                        ReminderActionChip(Icons.Default.Refresh, tr("기본값 (60·30·15·3분)", "Default (60·30·15·3m)"), onResetMinutes)
+                    }
+                    ReminderActionChip(Icons.Default.Notifications, tr("테스트 리마인드 알림 보내기", "Send test reminder")) {
+                        val sent = onSendTestBankedResetReminder()
+                        testFailed = !sent
+                        // Chosen at the tap, so granting the permission meanwhile does not rewrite the message.
+                        testFeedback = when {
+                            sent -> tr(
+                                "테스트 알림을 보냈습니다. 상단 배너·알림창을 확인하세요.",
+                                "Test reminder sent — check your notification shade.",
+                            )
+                            !ui.notificationPermissionGranted -> tr(
+                                "알림 권한을 허용한 뒤 다시 눌러 주세요.",
+                                "Allow notification permission first, then tap again.",
+                            )
+                            else -> tr(
+                                "알림을 보내지 못했습니다. Android 설정에서 nocap 알림이 켜져 있는지 확인하세요.",
+                                "Could not send it. Check that nocap notifications are on in Android settings.",
+                            )
+                        }
+                        testFeedbackSeq++
+                    }
+                }
+                testFeedback?.let { message ->
+                    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                        Caption(message, color = if (testFailed) colors.error else colors.onSurfaceVariant, maxLines = 3)
+                    }
+                }
+            }
+            ExactAlarmAssist()
+        }
+    }
+}
+
+/** An action beside the interval chips. Long labels wrap inside the chip rather than clip in a narrow dialog. */
+@Composable
+private fun ReminderActionChip(icon: ImageVector, label: String, onClick: () -> Unit) {
+    val tokens = LocalInstrumentTokens.current
+    val shape = RoundedCornerShape(8.dp)
+    Surface(
+        Modifier.clip(shape).clickable(role = Role.Button, onClick = onClick),
+        shape = shape,
+        color = tokens.surface,
+        contentColor = tokens.ink,
+        border = BorderStroke(1.dp, tokens.border),
+    ) {
+        Row(
+            Modifier.heightIn(min = 32.dp).padding(horizontal = 9.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(14.dp))
+            Text(label, style = type.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun ReminderLeadChip(label: String, selected: Boolean, removable: Boolean, onToggle: () -> Unit) {
+    val tokens = LocalInstrumentTokens.current
+    val shape = RoundedCornerShape(8.dp)
+    // A clickable Surface would reserve 48dp per chip. The pointer target still extends past these bounds.
+    val action = if (removable) {
+        Modifier.clickable(onClickLabel = tr("삭제", "Remove"), role = Role.Button, onClick = onToggle)
+    } else {
+        Modifier.toggleable(selected, role = Role.Checkbox) { onToggle() }
+    }
+    Surface(
+        Modifier.clip(shape).then(action),
+        shape = shape,
+        color = if (selected) tokens.ink else tokens.surface,
+        contentColor = if (selected) tokens.surface else tokens.ink,
+        border = BorderStroke(1.dp, if (selected) tokens.ink else tokens.border),
+    ) {
+        Row(
+            Modifier.heightIn(min = 32.dp).padding(horizontal = 9.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, style = type.labelMedium, maxLines = 1, softWrap = false)
+            if (removable) Icon(Icons.Default.Close, null, Modifier.size(13.dp))
+        }
+    }
+}
+
+@Composable
+private fun ReminderCustomMinuteInput(onAdd: (Int) -> Unit) {
+    val tokens = LocalInstrumentTokens.current
+    val focusManager = LocalFocusManager.current
+    var input by rememberSaveable { mutableStateOf("") }
+    val minutes = input.toIntOrNull()
+        ?.takeIf { it in BankedResetReminderRules.MIN_LEAD_MINUTES..BankedResetReminderRules.MAX_LEAD_MINUTES }
+    val invalid = input.isNotEmpty() && minutes == null
+    val submit: () -> Unit = {
+        if (minutes != null) {
+            onAdd(minutes)
+            input = ""
+            focusManager.clearFocus()
+        }
+    }
+    val fieldLabel = tr("알람 간격 직접 입력, 분 단위", "Custom reminder interval in minutes")
+    val scope = rememberCoroutineScope()
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(invalid) {
+        // The caption appears after the focus scroll, so scroll again once it has been laid out.
+        if (invalid && focused) {
+            withFrameNanos {}
+            bringIntoViewRequester.bringIntoView()
+        }
+    }
+    Column(
+        Modifier.bringIntoViewRequester(bringIntoViewRequester),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                Modifier.weight(1f),
+                shape = RoundedCornerShape(8.dp),
+                color = tokens.well,
+                contentColor = tokens.ink,
+                border = BorderStroke(1.dp, if (invalid) colors.error else tokens.border),
+            ) {
+                BasicTextField(
+                    value = input,
+                    onValueChange = { typed -> input = typed.filter { it in '0'..'9' }.take(4) },
+                    modifier = Modifier.fillMaxWidth()
+                        .onFocusChanged { state ->
+                            focused = state.isFocused
+                            if (state.isFocused) scope.launch {
+                                delay(180) // The keyboard is still resizing the dialog.
+                                bringIntoViewRequester.bringIntoView()
+                            }
+                        }
+                        .semantics { contentDescription = fieldLabel },
+                    singleLine = true,
+                    textStyle = type.bodySmall.copy(color = tokens.ink),
+                    cursorBrush = SolidColor(tokens.ink),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    decorationBox = { field ->
+                        Row(
+                            Modifier.heightIn(min = 38.dp).padding(horizontal = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (input.isEmpty()) {
+                                    Text(
+                                        tr("+ 직접 입력 (1~1440분)", "+ Custom (1–1440m)"),
+                                        color = tokens.mutedInk,
+                                        style = type.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                field()
+                            }
+                            if (input.isNotEmpty()) {
+                                Text(tr("분 전", "m"), color = tokens.mutedInk, style = type.bodySmall, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    },
+                )
+            }
+            val buttonShape = RoundedCornerShape(8.dp)
+            val enabled = minutes != null
+            Surface(
+                Modifier.clip(buttonShape).clickable(enabled = enabled, role = Role.Button, onClick = submit),
+                shape = buttonShape,
+                color = if (enabled) tokens.ink else tokens.well,
+                contentColor = if (enabled) tokens.surface else tokens.mutedInk,
+                border = BorderStroke(1.dp, if (enabled) tokens.ink else tokens.border),
+            ) {
+                Row(
+                    Modifier.heightIn(min = 38.dp).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("추가", "Add"), style = type.labelMedium, softWrap = false, maxLines = 1)
+                }
+            }
+        }
+        if (invalid) {
+            Caption(
+                tr("1~1440분 사이로 입력하세요 (최대 24시간 전)", "Enter 1–1440 minutes (max 24h before)"),
+                color = colors.error,
+            )
+        }
+    }
+}
+
+/** Offers Android 12+'s exact alarm setting while it is off. Reminders still fire without it, only less punctually. */
+@Composable
+internal fun ExactAlarmAssist() {
+    val context = LocalContext.current
+    var canScheduleExact by remember(context) { mutableStateOf(canScheduleExactAlarms(context)) }
+    LifecycleResumeEffect(context) {
+        canScheduleExact = canScheduleExactAlarms(context)
+        onPauseOrDispose {}
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !canScheduleExact) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            AssistChip(
+                onClick = {
+                    val appUri = Uri.parse("package:${context.packageName}")
+                    runCatching { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, appUri)) }
+                        .recoverCatching { context.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)) }
+                        .recoverCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, appUri)) }
+                },
+                leadingIcon = { Icon(Icons.Default.Schedule, null, Modifier.size(16.dp)) },
+                label = { Text(tr("정확한 시각 알람 허용", "Allow exact alarm timing")) },
+            )
+            Caption(
+                tr(
+                    "허용하지 않아도 일반 알람은 울리지만 절전(Doze) 중에는 지연될 수 있습니다. 15분·3분 전 알람이 정각에 울리도록 허용을 권장합니다.",
+                    "General alarms still work without this, though Doze battery saving can delay short intervals (15m/3m). Allow exact timing for punctual alerts.",
+                ),
+                maxLines = 4,
+            )
+        }
+    }
+}
+
 @Composable
 private fun SettingSwitchRow(
     label: String,
     checked: Boolean,
     subtitle: String? = null,
     enabled: Boolean = true,
+    subtitleMaxLines: Int = 2,
     change: (Boolean) -> Unit,
 ) {
     Row(
@@ -2735,7 +3146,7 @@ private fun SettingSwitchRow(
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, style = type.bodyMedium, fontWeight = FontWeight.Medium)
-            subtitle?.let { Caption(it) }
+            subtitle?.let { Caption(it, maxLines = subtitleMaxLines) }
         }
         Switch(checked, null, enabled = enabled)
     }
