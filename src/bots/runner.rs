@@ -52,7 +52,7 @@ const MAX_DIFF_PREVIEW_BYTES: usize = 4_096;
 const TRUNCATION_NOTICE: &str = "\n[...output truncated...]";
 const STDERR_HEADER: &str = "\n--- stderr ---\n";
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct RunnerBins {
@@ -1322,9 +1322,7 @@ fn redact_captured(bytes: &[u8], truncated: bool, token: Option<&str>) -> (Strin
         text = text.trim_end_matches(char::REPLACEMENT_CHARACTER);
     }
     let (mut redacted, mut hits) = redact_secrets_in_text(&scrub_proxy_token(text, token));
-    if truncated {
-        redact_cut_key(&mut redacted, &mut hits);
-    }
+    redact_unfinished_keys(&mut redacted, &mut hits, truncated);
     (redacted, hits)
 }
 
@@ -1333,22 +1331,133 @@ fn redact_diff(raw: &str, token: Option<&str>) -> (String, u64) {
     let (mut redacted, mut hits) = redact_secrets_in_text(&scrub_proxy_token(raw, token));
     // git output over this size may already have lost its end, even if redaction made it fit again.
     let cut = raw.len() > MAX_DIFF_STORED_BYTES;
-    if cut {
-        redact_cut_key(&mut redacted, &mut hits);
-    }
+    redact_unfinished_keys(&mut redacted, &mut hits, cut);
     (truncate_utf8_with_notice(&redacted, MAX_DIFF_STORED_BYTES, cut), hits)
 }
 
+const KEY_BEGIN: &str = "-----BEGIN ";
+
 /// The redactor only knows a private key by its END line, which a cut can take away. A header it left
-/// behind in cut text therefore starts an unfinished key: drop everything from there on.
-fn redact_cut_key(text: &mut String, hits: &mut u64) {
-    if let Some(header) = text.find("PRIVATE KEY-----")
-        && let Some(begin) = text[..header].rfind("-----BEGIN ")
-    {
-        text.truncate(begin);
-        text.push_str("[REDACTED_PRIVATE_KEY]");
-        *hits += 1;
+/// behind is either the start of an unfinished key or a mere mention. When the end of `text` was `cut`
+/// off, everything from the header on is dropped unless it clearly is a mention. Otherwise only the key
+/// lines go: the previews of untracked files cut a key short in the middle of a diff.
+fn redact_unfinished_keys(text: &mut String, hits: &mut u64, cut: bool) {
+    const LABEL: &str = "PRIVATE KEY";
+    const MARK: &str = "[REDACTED_PRIVATE_KEY]";
+    let mut from = 0;
+    while let Some(label) = text[from..].find(LABEL).map(|i| from + i) {
+        let after = &text[label + LABEL.len()..];
+        // PGP says "PRIVATE KEY BLOCK".
+        let Some(body) = after.strip_prefix(" BLOCK").unwrap_or(after).strip_prefix("-----") else {
+            from = label + LABEL.len();
+            continue;
+        };
+        let body_at = text.len() - body.len();
+        // An END line has the same label, and only cut text is worth a header that spans lines.
+        let begin = text[from..label].rfind(KEY_BEGIN).map(|i| from + i).filter(|&i| {
+            let header = &text[i..label];
+            !header.contains("-----END ") && (cut || !header.contains('\n'))
+        });
+        let key = begin.and_then(|begin| {
+            let end = if cut {
+                (!is_header_mention(body)).then_some(text.len())
+            } else {
+                key_body_end(body).map(|n| body_at + n)
+            };
+            Some(begin..end?)
+        });
+        if let Some(key) = key {
+            from = key.start + MARK.len();
+            text.replace_range(key, MARK);
+            *hits += 1;
+        } else {
+            from = body_at;
+        }
     }
+}
+
+/// A line without its indentation and its diff or quote prefix.
+fn unprefixed(line: &str) -> &str {
+    line.trim().trim_start_matches([' ', '\t', '+', '-', '>'])
+}
+
+/// Whether a line can hold key data: a lone base64 word, or a long base64 run in quoted, numbered or
+/// escaped text.
+fn is_key_line(line: &str) -> bool {
+    let b64 = |b: &u8| b.is_ascii_alphanumeric() || b"+/=".contains(b);
+    let core = unprefixed(line).as_bytes();
+    !core.is_empty() && (core.iter().all(b64) || line.as_bytes().split(|b| !b64(b)).any(|run| run.len() >= 16))
+}
+
+/// Whether the text after a header, up to the next one, is prose about keys. It has no key data then, and
+/// it ends in a line of plain words, unlike a key cut too early to be recognized by its first line.
+fn is_header_mention(body: &str) -> bool {
+    let text = body.split(KEY_BEGIN).next().unwrap_or(body);
+    let plain_word = |w: &&str| {
+        w.contains(char::is_alphabetic) && !w.contains(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
+    };
+    !text.lines().any(is_key_line)
+        && text
+            .lines()
+            .rfind(|l| l.contains(char::is_alphanumeric))
+            .is_some_and(|l| l.split_whitespace().filter(plain_word).count() >= 3)
+}
+
+/// A line without its prefix, line number, opening quote and leading escaped line break.
+fn key_text(line: &str) -> &str {
+    let core = unprefixed(line);
+    let rest = core.trim_start_matches(|c: char| c.is_ascii_digit());
+    let text = rest.trim_start_matches([' ', '\t', ':', '|', '→']);
+    // Digits right before other text are data, not a line number.
+    let core = if rest.len() < core.len() && text.len() < rest.len() { text } else { core };
+    core.trim_start_matches(['"', '\'', '`'])
+        .trim_start_matches("\\r")
+        .trim_start_matches("\\n")
+}
+
+/// Whether text is only punctuation and escapes, like the `\n" +` that ends a line of a quoted key.
+fn is_filler(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).all(|word| word.len() <= 2)
+}
+
+/// The length of the base64 word a line consists of, apart from what closes its quote; otherwise 0.
+fn key_word_len(core: &str) -> usize {
+    let rest = core.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "+/=".contains(c));
+    if rest.is_empty() || (rest.starts_with(['\\', '"', '\'', '`', '<']) && is_filler(rest)) {
+        core.len() - rest.len()
+    } else {
+        0
+    }
+}
+
+/// Where the key lines right after a header end, or `None` if something else follows it.
+fn key_body_end(body: &str) -> Option<usize> {
+    // `strict` asks for a long lone word: after a header inside code, or after a blank line in the data.
+    let (mut at, mut end, mut strict) = (0, None, false);
+    for line in body.split_inclusive('\n') {
+        // The next file of a diff. Its path can look like key data.
+        if ["?? ", "+++ ", "--- ", "diff --git "].iter().any(|p| line.starts_with(p)) {
+            break;
+        }
+        let core = key_text(line);
+        let word = key_word_len(core);
+        // Proc-Type:, DEK-Info: or Version: lines and a blank one can come before the data.
+        let named = end.is_none()
+            && core
+                .split_once(": ")
+                .is_some_and(|(name, _)| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        let data = if strict { word >= 16 } else { word > 0 || is_key_line(line) };
+        if data && !named {
+            end = Some(at + line.trim_end().len());
+            strict = false;
+        } else if named || core.is_empty() || (end.is_none() && (at == 0 || strict) && is_filler(core)) {
+            strict |= end.is_some() || (at == 0 && !line.trim().is_empty());
+        } else {
+            break;
+        }
+        at += line.len();
+    }
+    end
 }
 
 /// Joins both redacted streams into at most `max_output_bytes`, with one notice if anything was cut.
@@ -1641,10 +1750,33 @@ fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, String> {
     run_git_with_bin(Path::new(git_bin()), dir, args)
 }
 
-/// Runs a hardened git query, always reaping the child. The error says how git failed (timeout,
-/// exit code, or terminating signal) without echoing any of its output.
+struct GitRunError {
+    /// Another process was in the way; the same command can succeed a moment later.
+    contended: bool,
+    message: String,
+}
+
+/// The git command in `args`, behind any leading `-c <name=value>` pairs.
+fn git_subcommand<'a>(mut args: &[&'a str]) -> &'a str {
+    while let ["-c", _, rest @ ..] = args {
+        args = rest;
+    }
+    args.first().copied().unwrap_or("command")
+}
+
+/// Runs a hardened git query, always reaping the child, and waits out locks that another git holds. The
+/// error says how git failed (timeout, exit code, or terminating signal) without echoing any of its output.
 pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<String, String> {
-    let verb = args.first().copied().unwrap_or("command");
+    let verb = git_subcommand(args);
+    worktree::retry_contended(
+        || run_git_once(bin, dir, verb, args),
+        // A merge that failed partway may not be safe to repeat.
+        |e| e.contended && verb != "merge",
+    )
+    .map_err(|e| e.message)
+}
+
+fn run_git_once(bin: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<String, GitRunError> {
     let mut cmd = std::process::Command::new(bin);
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
@@ -1662,6 +1794,11 @@ pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<
         "filter.lfs.smudge=cat",
         "-c",
         "filter.lfs.required=false",
+        // Background upkeep would hold locks and pipes after git itself is done.
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
     ])
     .arg("-C")
     .arg(dir)
@@ -1671,7 +1808,8 @@ pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<
     .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    // Only read to recognize a held lock.
+    .stderr(Stdio::piped());
     for var in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -1683,63 +1821,37 @@ pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<
         cmd.env_remove(var);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("git {verb} could not start: {e}"))?;
-    let Some(mut stdout) = child.stdout.take() else {
+    let failed = |message: String| GitRunError { contended: false, message };
+    let mut child = cmd.spawn().map_err(|e| GitRunError {
+        contended: worktree::spawn_contended(&e),
+        message: format!("git {verb} could not start: {e}"),
+    })?;
+    let deadline = Instant::now() + GIT_QUERY_TIMEOUT;
+    let Some((status, stdout, stderr)) =
+        worktree::collect_output_capped(&mut child, deadline, MAX_DIFF_STORED_BYTES + 4096)
+    else {
+        let timed_out = Instant::now() >= deadline;
         let _ = child.kill();
         let _ = child.wait();
-        return Err(format!("git {verb} has no stdout pipe"));
+        return Err(failed(if timed_out {
+            format!("git {verb} timed out after {}s", GIT_QUERY_TIMEOUT.as_secs())
+        } else {
+            format!("git {verb} wait error")
+        }));
     };
-    let deadline = Instant::now() + GIT_QUERY_TIMEOUT;
-    let reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
-        let cap = MAX_DIFF_STORED_BYTES + 4096;
-        while let Ok(n) = stdout.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            if out.len() < cap {
-                let take = n.min(cap - out.len());
-                out.extend_from_slice(&buf[..take]);
-            }
-        }
-        out
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            waited => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(match waited {
-                    Err(e) => format!("git {verb} wait error: {e}"),
-                    _ => format!(
-                        "git {verb} timed out after {}s",
-                        GIT_QUERY_TIMEOUT.as_secs()
-                    ),
-                });
-            }
-        }
-    };
-    let bytes = reader
-        .join()
-        .map_err(|_| format!("git {verb} output reader panicked"))?;
     if let Some(sig) = exit_status_signal(&status) {
-        return Err(format!("git {verb} was killed by {}", signal_name(sig)));
+        return Err(failed(format!("git {verb} was killed by {}", signal_name(sig))));
     }
     if !status.success() {
         return Err(match status.code() {
-            Some(code) => format!("git {verb} exited with code {code}"),
-            None => format!("git {verb} failed"),
+            Some(code) => GitRunError {
+                contended: worktree::is_transient(&String::from_utf8_lossy(&stderr)),
+                message: format!("git {verb} exited with code {code}"),
+            },
+            None => failed(format!("git {verb} failed")),
         });
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn git_rev_parse_head(dir: &Path) -> Option<String> {
@@ -2856,6 +2968,142 @@ echo KEPT"#,
         assert_eq!(redact_captured(mention.as_bytes(), false, None), (mention.to_owned(), 0));
     }
 
+    const RSA_HEADER: &str = "-----BEGIN RSA PRIVATE KEY-----";
+    /// As long as a real key line, and obviously not one.
+    const FAKE_LINE: &str = "FAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfakeFAKEfake";
+
+    #[test]
+    fn a_cut_key_is_dropped_whatever_surrounds_it() {
+        for before in [
+            "log\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY----- is a header\n",
+            "-----BEGIN CERTIFICATE-----\nFAKE\n",
+            "-----BEGIN -----",
+        ] {
+            for body in [
+                String::new(),
+                format!("\n{FAKE_LINE}\n{FAKE_LINE}\nFAK"),
+                "\r\nFA".to_owned(),
+                // Escaped or numbered, and cut before a line is long enough to stand out.
+                r"\nFAKEfake".to_owned(),
+                "\n2\tFAKE".to_owned(),
+                " FAKE".to_owned(),
+                format!("\n[12 lines omitted]\n\n{FAKE_LINE}\nsome words come later\n"),
+                format!("\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{}\n\nFAKE", "0F".repeat(16)),
+            ] {
+                let text = format!("{before}{RSA_HEADER}{body}");
+                let redacted = (format!("{before}[REDACTED_PRIVATE_KEY]"), 1);
+                assert_eq!(redact_captured(text.as_bytes(), true, None), redacted, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn cut_text_keeps_header_mentions_and_public_keys() {
+        for text in [
+            "Look for -----BEGIN PRIVATE KEY-----\nin the file and remove it.".to_owned(),
+            "-----BEGIN PRIVATE KEY----- is a header, 키는 아닙니다".to_owned(),
+            format!("-----BEGIN PUBLIC KEY-----\n{FAKE_LINE}\nFAK"),
+            "-----BEGIN PUBL".to_owned(),
+        ] {
+            assert_eq!(redact_captured(text.as_bytes(), true, None), (text.clone(), 0));
+        }
+    }
+
+    #[test]
+    fn an_unfinished_key_in_whole_text_loses_only_its_own_lines() {
+        // The preview of an untracked file ends inside the key, and another file follows.
+        let head = "Untracked files:\n?? notes.txt\n+++ b/notes.txt\n+";
+        let tail = "\n?? src/components/Placeholder.tsx\n+++ b/src/components/Placeholder.tsx\n+visible\n";
+        let key = format!("{RSA_HEADER}\n{}+FAKEfake", format!("+{FAKE_LINE}\n").repeat(31));
+        assert!(key.len() > 2048);
+        let redacted = (format!("{head}[REDACTED_PRIVATE_KEY]{tail}"), 1);
+        assert_eq!(redact_diff(&format!("{head}{key}{tail}"), None), redacted);
+
+        // The blank line after the encryption headers does not end the key.
+        let encrypted = format!(
+            "{RSA_HEADER}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{}\n\n{FAKE_LINE}\nFAKE==\n\nthe end\n",
+            "0F".repeat(16),
+        );
+        let pgp = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: none\n\n{FAKE_LINE}\n=FAKE\n\nthe end\n");
+        let escaped = format!(r"{RSA_HEADER}\n{FAKE_LINE}\nFAKE") + "\n\nthe end\n";
+        for text in [encrypted, pgp, escaped] {
+            let redacted = ("[REDACTED_PRIVATE_KEY]\n\nthe end\n".to_owned(), 1);
+            assert_eq!(redact_captured(text.as_bytes(), false, None), redacted, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_key_in_code_or_numbered_output_is_redacted() {
+        let tail = "\n?? b.txt\n+++ b/b.txt\n+visible\n";
+        for body in [
+            // String literals, joined or in a list.
+            format!("\\n\" +\n+  \"{FAKE_LINE}\\n\" +\n+  \"FAKEfake"),
+            format!("\",\n+  \"{FAKE_LINE}\",\n+  \"FAKEfake"),
+            format!("<br>\n+{FAKE_LINE}<br>\n+FAKEfake"),
+            format!(
+                "\n     2\tProc-Type: 4,ENCRYPTED\n     3\tDEK-Info: AES-128-CBC,{}\n     4\t\n     5\t{FAKE_LINE}\n     6\tFAKEfake",
+                "0F".repeat(16),
+            ),
+            // On one line, and cut right after the header.
+            r"\nFAKEfake".to_owned(),
+            format!("\n{FAKE_LINE}\n\n{FAKE_LINE}\n\n{FAKE_LINE}"),
+        ] {
+            let text = format!("{RSA_HEADER}{body}{tail}");
+            let redacted = (format!("[REDACTED_PRIVATE_KEY]{tail}"), 1);
+            assert_eq!(redact_captured(text.as_bytes(), false, None), redacted, "{text}");
+        }
+        // Code that only looks for a header stays readable.
+        let code = "+if text.contains(\"-----BEGIN PRIVATE KEY-----\") {\n+    return Err(UnsupportedKeyFormat);\n+}\n";
+        assert_eq!(redact_captured(code.as_bytes(), false, None), (code.to_owned(), 0));
+    }
+
+    #[test]
+    fn a_held_git_lock_is_waited_out_and_never_deleted() {
+        let dir = TempDir::new("git-lock");
+        let repo = dir.path();
+        run_git_checked(repo, &["init", "--quiet"]).unwrap();
+        fs::write(repo.join("new.txt"), "").unwrap();
+        let lock = repo.join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        let added = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                fs::remove_file(&lock).unwrap();
+            });
+            run_git_checked(repo, &["add", "new.txt"])
+        });
+        added.unwrap();
+        assert_eq!(run_git_checked(repo, &["diff", "--cached", "--name-only"]).unwrap(), "new.txt\n");
+
+        fs::write(&lock, "").unwrap();
+        assert_eq!(run_git_checked(repo, &["add", "new.txt"]).unwrap_err(), "git add exited with code 128");
+        assert!(lock.is_file());
+    }
+
+    #[test]
+    fn a_contended_merge_is_never_repeated() {
+        let dir = TempDir::new("git-retry");
+        let runs = dir.path().join("runs");
+        let git = dir.write_script(
+            "git",
+            &format!(
+                "#!/bin/sh\necho run >> '{}'\necho \"fatal: Unable to create '/r/.git/index.lock': File exists.\" >&2\nexit 128\n",
+                runs.display()
+            ),
+        );
+        let attempt = |args: &[&str]| {
+            let _ = fs::remove_file(&runs);
+            let err = run_git_with_bin(&git, dir.path(), args).unwrap_err();
+            (fs::read_to_string(&runs).unwrap().lines().count(), err)
+        };
+        let (tries, err) = attempt(&["add", "x"]);
+        assert!(tries > 1);
+        assert_eq!(err, "git add exited with code 128");
+        assert_eq!(attempt(&["-c", "a=b", "merge"]), (1, "git merge exited with code 128".to_owned()));
+    }
+
     #[tokio::test]
     async fn capture_keeps_partial_data_after_its_reader_is_aborted() {
         use tokio::io::AsyncWriteExt;
@@ -3108,6 +3356,9 @@ echo "done editing"
         fs::write(wt.join(".env"), "DB_PASSWORD=super_secret_env\n").unwrap();
         fs::write(wt.join("cert.pem"), "PEM_PRIVATE_DATA\n").unwrap();
         fs::write(wt.join("notes.txt"), "safe_note_line\n").unwrap();
+        // Longer than a preview, so its END line is not in the diff.
+        let long_key = format!("{RSA_HEADER}\n{}", format!("{FAKE_LINE}\n").repeat(40));
+        fs::write(wt.join("key-notes.txt"), long_key).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, wt.join("escape_link.txt")).unwrap();
@@ -3126,6 +3377,10 @@ echo "done editing"
         assert!(!changes.diff_text.contains("super_secret_env"));
         assert!(!changes.diff_text.contains("PEM_PRIVATE_DATA"));
         assert!(changes.diff_text.contains("safe_note_line"));
+        assert!(changes.diff_text.contains(FAKE_LINE));
+        let (diff, _) = redact_diff(&changes.diff_text, None);
+        assert!(diff.contains("[REDACTED_PRIVATE_KEY]") && diff.contains("safe_note_line"));
+        assert!(!diff.contains("FAKEfake"), "{diff}");
         assert!(read_regular_file_bounded(&wt, "../outside_secret.txt", 2048).is_none());
         assert!(read_regular_file_bounded(&wt, "/etc/passwd", 2048).is_none());
     }
