@@ -892,7 +892,7 @@ mod tests {
             active_turn_id: None, settings: ProviderSettings::Codex(settings), pending_approval_count: 0,
             epoch: m.inner.epoch.clone(), last_seq: 0, last_completed_seq: None, updated_at: now(),
             model: None, last_error: None, remote_shared: true, api_credit_route: None, parent_thread_id: None,
-            interrupted_reason: None,
+            interrupted_reason: None, cli_sessions: vec![],
         }, String::new()).unwrap();
         id
     }

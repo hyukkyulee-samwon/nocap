@@ -181,7 +181,7 @@ mod tests {
             status: chat_protocol::ThreadRunStatus::Idle, active_turn_id: None, pending_approval_count: 0,
             settings: chat_protocol::ProviderSettings::default_for(Provider::Codex), last_seq: 0,
             last_completed_seq: None, updated_at: String::new(), model: None, last_error: None,
-            api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
+            api_credit_route: None, parent_thread_id: None, interrupted_reason: None, cli_sessions: vec![],
         };
         bus.publish_relay_suggested(&thread, Provider::Claude, "private");
         assert!(bus.recent_alerts(1).is_empty());

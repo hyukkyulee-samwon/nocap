@@ -1038,7 +1038,7 @@ fn source_snapshot() -> ThreadSnapshot {
         remote_shared: false,
         api_credit_route: None,
         parent_thread_id: None,
-        interrupted_reason: None,
+        interrupted_reason: None, cli_sessions: vec![],
     };
     let message = ChatItem {
         id: "u1".into(),

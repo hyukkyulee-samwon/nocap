@@ -147,6 +147,21 @@ const Select = memo(function Select({ icon: Icon, name, value, choices, fallback
   </label>;
 });
 
+const CLIS = Object.keys(providerStyle) as ProviderKind[];
+/** Which CLI carries this chat on. */
+export const CliPicker = memo(function CliPicker({ provider, capabilities, disabled, ko, onSwitch }: {
+  provider: ProviderKind; capabilities: ProviderCapabilities[]; disabled?: boolean; ko: boolean; onSwitch: (next: ProviderKind) => void;
+}) {
+  const name = ko ? '이 대화를 이어갈 CLI' : 'CLI for this chat', missing = (id: ProviderKind) => id !== provider && capabilities.find(c => c.provider === id)?.available === false;
+  return <label title={`${name} · ${providerStyle[provider].short}`}
+    className={`relative inline-flex shrink-0 items-center gap-1 border font-medium leading-5 transition-colors focus-within:ring-1 focus-within:ring-[var(--border-strong)] ${TRIGGER[provider].shape} ${TRIGGER[provider].tone} ${disabled ? 'opacity-55' : ''}`}>
+    <ProviderMark provider={provider} size={13}/><span>{providerStyle[provider].short}</span><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-45"/>
+    <select disabled={disabled} aria-label={name} value={provider} onChange={e => onSwitch(e.target.value as ProviderKind)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
+      {CLIS.map(id => <option key={id} value={id} disabled={missing(id)}>{providerStyle[id].short}{missing(id) ? (ko ? ' (사용 불가)' : ' (unavailable)') : ''}</option>)}
+    </select>
+  </label>;
+});
+
 const CREDIT_MODELS: Record<ProviderKind, string[]> = { codex: ['gpt-5.4', 'gpt-5.2', 'gpt-5', 'gpt-4.1', 'o4-mini'], antigravity: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-pro-preview'], claude: [] };
 const XHIGH_MODELS = new Set(['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.2-codex', 'o3']);
 const STD_EFFORT_MODELS = new Set(['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-codex', 'gpt-5.1', 'gpt-5.1-codex', 'gpt-5.1-codex-mini', 'o1', 'o3-mini', 'o4-mini']);

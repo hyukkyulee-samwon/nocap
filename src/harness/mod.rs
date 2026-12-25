@@ -59,6 +59,7 @@ const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const PREAMBLE_BYTES: usize = 48 * 1024;
 const PREAMBLE_TURNS: usize = 40;
 const PREAMBLE_TURN_CHARS: usize = 4000;
+const CLI_SWITCH: &str = "cli_switch";
 const CONTINUE_PROMPT: &str = "이전 대화에 이어서 계속 진행해 주세요.";
 const LONG_TURN: Duration = Duration::from_secs(20);
 const NOTIFY_APPROVAL_MIN: Duration = Duration::from_secs(10);
@@ -374,8 +375,10 @@ fn compact_runs(text: &str) -> String {
     out
 }
 
-fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> {
-    snapshot.items.iter()
+fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> { messages_in(&snapshot.items) }
+
+fn messages_in(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = (bool, &str)> {
+    items.iter()
         .filter(|i| i.kind == ChatItemKind::Message && matches!(i.role, ChatRole::User | ChatRole::Assistant) && !i.text.trim().is_empty())
         .map(|i| (i.role == ChatRole::User, i.text.as_str()))
 }
@@ -386,34 +389,82 @@ fn prior_from_snapshot(snapshot: &ThreadSnapshot) -> host::PriorSession {
         .take(PREAMBLE_TURNS)
         .map(|(u, t)| (u, clip(t, PREAMBLE_TURN_CHARS)))
         .collect();
+    // A long chat keeps the request it began with.
+    let left_out = snapshot_messages(snapshot).count() - messages.len();
+    if let Some((_, first)) = snapshot_messages(snapshot).take(left_out).find(|(user, _)| *user) {
+        messages.push((true, clip(first, PREAMBLE_TURN_CHARS)));
+    }
     messages.reverse();
     host::PriorSession { title: snapshot.thread.title.clone(), cwd: snapshot.thread.cwd.clone(), messages }
 }
 
-fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> String {
-    let mut turns = Vec::new();
+/// The turns worth handing over, oldest first, with their place in `messages`. The last request, the last answer and
+/// the first request go in before anything else, then the rest from the newest back for as long as there is room.
+fn pick_turns(messages: &[(bool, &str)]) -> Vec<(usize, String)> {
+    let last = |user: bool| messages.iter().rposition(|(u, _)| *u == user);
+    let first_request = messages.iter().position(|(u, _)| *u);
+    let foremost: Vec<usize> = [last(true), last(false), first_request].into_iter().flatten().collect();
     let mut budget = PREAMBLE_BYTES;
-    for (user, text) in prior.messages.iter().rev().take(PREAMBLE_TURNS) {
+    let mut picked: Vec<(usize, String)> = Vec::new();
+    for at in foremost.iter().copied().chain((0..messages.len()).rev().filter(|at| !foremost.contains(at))) {
+        if picked.len() == PREAMBLE_TURNS { break; }
+        let (user, text) = messages[at];
         let text = clip(text, PREAMBLE_TURN_CHARS);
-        if text.is_empty() { continue; }
-        let turn = format!("[{}]\n{text}", if *user { "User" } else { "Assistant" });
+        if text.is_empty() || picked.iter().any(|(n, _)| *n == at) { continue; }
+        let turn = format!("[{}]\n{text}", if user { "User" } else { "Assistant" });
         if turn.len() > budget { break; }
         budget -= turn.len();
-        turns.push(compact_runs(&turn));
+        picked.push((at, compact_runs(&turn)));
     }
-    turns.reverse();
-    let mut out = format!(
-        "This chat continues an earlier {} conversation. Its recent turns follow as context. Do not answer them again.\nTitle: {}\n",
-        provider.display_name(),
-        clip(&prior.title, 120)
-    );
-    if let Some(cwd) = prior.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+    picked.sort_by_key(|(at, _)| *at);
+    picked
+}
+
+fn earlier_turns(intro: &str, title: &str, cwd: Option<&str>, messages: &[(bool, &str)]) -> String {
+    let mut out = format!("{intro}\nTitle: {}\n", clip(title, 120));
+    if let Some(cwd) = cwd.filter(|c| !c.trim().is_empty()) {
         let _ = writeln!(out, "Folder: {}", clip(cwd, 240));
     }
     out.push_str("\n--- earlier conversation ---\n");
-    out.push_str(&turns.join("\n\n"));
+    let mut next = 0;
+    for (n, (at, turn)) in pick_turns(messages).into_iter().enumerate() {
+        if n > 0 { out.push_str("\n\n"); }
+        if at > next { let _ = write!(out, "[{} earlier messages left out]\n\n", at - next); }
+        out.push_str(&turn);
+        next = at + 1;
+    }
     out.push_str("\n--- end of earlier conversation ---\n\n");
     out
+}
+
+/// What the CLI now in charge of `snapshot` has to be told before its next turn: everything after `seen`, the last chat
+/// item it knows of, or the whole chat if it is new here. `None` when it missed nothing.
+fn handover(snapshot: &ThreadSnapshot, seen: Option<&str>) -> Option<String> {
+    // Only the oldest items are ever dropped from a saved chat, so all that is left came after a missing one.
+    let from = seen.and_then(|id| snapshot.items.iter().rposition(|i| i.id == id)).map_or(0, |at| at + 1);
+    let messages: Vec<_> = messages_in(&snapshot.items[from..]).collect();
+    if messages.is_empty() { return None; }
+    let intro = if seen.is_some() {
+        "Another assistant carried this chat on since your last turn. What you missed follows as background, not as new requests. The folder already holds whatever was done."
+    } else {
+        "You are taking over this chat from another assistant. Its earlier turns follow as background, not as new requests. The folder already holds whatever was done."
+    };
+    Some(earlier_turns(intro, &snapshot.thread.title, snapshot.thread.cwd.as_deref(), &messages))
+}
+
+fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> String {
+    let messages: Vec<_> = prior.messages.iter().map(|(user, text)| (*user, text.as_str())).collect();
+    let intro = format!(
+        "This chat continues an earlier {} conversation. Its recent turns follow as context. Do not answer them again.",
+        provider.display_name()
+    );
+    earlier_turns(&intro, &prior.title, prior.cwd.as_deref(), &messages)
+}
+
+/// Whether `native` is a session of this chat, be it the one in use or one a CLI left here before another took over.
+fn owns_session(thread: &HarnessThreadSummary, provider: Provider, native: &str) -> bool {
+    (thread.provider == provider && thread.native_resume_id.as_deref() == Some(native))
+        || thread.cli_sessions.iter().any(|s| s.provider == provider && s.native_resume_id.as_deref() == Some(native))
 }
 
 fn completion_title(provider: Provider) -> String { format!("✅ {} 응답 완료", provider.display_name()) }
@@ -1541,6 +1592,8 @@ impl HarnessManager {
             let mut preamble = None;
             if api_agent::enabled(&snap.thread.settings) {
                 native_history.seed(snap.thread.provider, snapshot_messages(&snap));
+            } else if let Some(waiting) = snap.thread.cli_sessions.iter().find(|s| s.provider == snap.thread.provider) {
+                preamble = handover(&snap, waiting.seen_item_id.as_deref());
             } else if snap.thread.native_resume_id.is_none() {
                 let prior = prior_from_snapshot(&snap);
                 if !prior.messages.is_empty() {
@@ -1838,14 +1891,11 @@ impl HarnessManager {
     pub fn may_resume(&self, provider: Provider, native: &str) -> bool {
         let threads = self.threads();
         if let Some(t) = threads.get(native) {
-            return t.state.snapshot.thread.provider == provider && self.visible(t);
+            let thread = &t.state.snapshot.thread;
+            return (thread.provider == provider || owns_session(thread, provider, native)) && self.visible(t);
         }
         let native = if provider == Provider::Codex { codex_thread_id(native) } else { native };
-        !threads.values().any(|t| {
-            t.state.snapshot.thread.provider == provider
-                && t.state.snapshot.thread.native_resume_id.as_deref() == Some(native)
-                && !self.visible(t)
-        })
+        !threads.values().any(|t| owns_session(&t.state.snapshot.thread, provider, native) && !self.visible(t))
     }
 
     pub fn mobile_alerts(&self) -> &Arc<mobile_alerts::MobileAlertBus> { &self.inner.mobile_alerts }
@@ -1865,7 +1915,7 @@ impl HarnessManager {
         let native = if provider == Provider::Codex { codex_thread_id(raw) } else { raw };
         self.threads().values().any(|r| {
             let t = &r.state.snapshot.thread;
-            t.provider == provider && (t.thread_id == session_id || t.native_resume_id.as_deref() == Some(native))
+            (t.provider == provider && t.thread_id == session_id) || owns_session(t, provider, native)
         })
     }
 
@@ -1979,8 +2029,7 @@ impl HarnessManager {
         let accepted = threads.get(id).is_some_and(|r| {
             !r.closing && r.generation == p.generation
                 && !threads.iter().any(|(oid, o)| {
-                    oid != id && o.state.snapshot.thread.provider == r.state.snapshot.thread.provider
-                        && native.is_some() && o.state.snapshot.thread.native_resume_id == native
+                    oid != id && native.as_deref().is_some_and(|n| owns_session(&o.state.snapshot.thread, r.state.snapshot.thread.provider, n))
                 })
         });
         if !accepted {
@@ -2191,8 +2240,7 @@ impl HarnessManager {
         let mut threads = self.threads_mut();
         if self.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
         if threads.contains_key(&thread.thread_id) || threads.values().any(|r| {
-            let open = &r.state.snapshot.thread;
-            thread.native_resume_id.is_some() && thread.provider == open.provider && thread.native_resume_id == open.native_resume_id
+            thread.native_resume_id.as_deref().is_some_and(|n| owns_session(&r.state.snapshot.thread, thread.provider, n))
         }) {
             return Err("thread_already_open".into());
         }
@@ -2429,7 +2477,7 @@ impl HarnessManager {
             thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
             active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
             last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
-            api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
+            api_credit_route: None, parent_thread_id: None, interrupted_reason: None, cli_sessions: vec![],
         }
     }
 
@@ -2742,7 +2790,6 @@ impl HarnessManager {
             return Ok(local_turn);
         }
         let cwd = thread.cwd.as_deref();
-        let (said, used_preamble) = self.outgoing(id, prompt);
         if let ProviderSettings::Codex(settings) = &thread.settings {
             let started = async {
                 self.inner.codex.retire_if_updated(self).await;
@@ -2750,20 +2797,21 @@ impl HarnessManager {
                 let pipe = self.codex_pipe(id, cwd, settings).await?;
                 let previous = self.threads().get(id).and_then(|t| t.codex_applied.clone()).unwrap_or_default();
                 let skills = codex::mentioned_skills(&pipe, cwd, prompt).await;
+                let (said, used_preamble) = self.outgoing(id, prompt);
                 let input = codex::input(&said, &images, &skills);
                 // Before the request: Codex can echo the user message ahead of our handling of the reply.
                 if let Some(t) = self.threads_mut().get_mut(id) {
                     t.pending_codex_attachments = (!images.is_empty()).then(|| (None, images.clone()));
                 }
-                codex::start(self, &pipe, id, input, cwd, settings, &previous).await
+                codex::start(self, &pipe, id, input, cwd, settings, &previous).await.map(|turn| (turn, used_preamble))
             };
             return match started.await {
-                Ok(turn) => {
+                Ok((turn, used_preamble)) => {
                     if let Some(t) = self.threads_mut().get_mut(id) {
                         t.codex_applied = Some(settings.clone());
                         if let Some((att_turn, _)) = &mut t.pending_codex_attachments { *att_turn = Some(turn.clone()); }
-                        if used_preamble { t.preamble = None; }
                     }
+                    if used_preamble { self.handed_over(id); }
                     Ok(turn)
                 }
                 Err(e) => {
@@ -2783,11 +2831,18 @@ impl HarnessManager {
                 if resume.is_none() && self.threads().get(id).is_some_and(|r| r.last_started.is_some()) {
                     return Err("session_unavailable".into());
                 }
-                self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await?;
+                if let Err(e) = self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await {
+                    let Some(kept) = self.forget_session(id) else { return Err(e) };
+                    if self.launch_cli(id, cwd, None, &thread.settings).await.is_err() {
+                        self.recall_session(id, kept);
+                        return Err(e);
+                    }
+                }
                 thread = self.summary(id)?;
                 self.pipe(id)?
             }
         };
+        let (said, used_preamble) = self.outgoing(id, prompt);
         self.ensure_visible(id)?;
         enum OutgoingTurn { Json(Value), AcpBlocks(Vec<Value>) }
         let msg = match thread.provider {
@@ -2833,7 +2888,7 @@ impl HarnessManager {
             self.finish(id, &turn, "failed", Some(e.clone()));
             return Err(e);
         }
-        if used_preamble && let Some(t) = self.threads_mut().get_mut(id) { t.preamble = None; }
+        if used_preamble { self.handed_over(id); }
         Ok(turn)
     }
 
@@ -3012,9 +3067,18 @@ impl HarnessManager {
         let pipe = self.inner.codex.connection(self).await?;
         if !self.belongs(id, &pipe) {
             let previous = self.generation(id)?;
-            let resume = self.native_id(id);
+            let mut resume = self.native_id(id);
             let running = self.summary(id)?.model;
-            let restored = codex::open(self, &pipe, cwd, resume.as_deref(), running.as_deref(), settings).await?;
+            let mut restored = codex::open(self, &pipe, cwd, resume.as_deref(), running.as_deref(), settings).await;
+            if let Err(e) = &restored
+                && !matches!(e.as_str(), "rpc_timeout" | "write_timeout" | "transport_closed")
+                && let Some(kept) = self.forget_session(id)
+            {
+                resume = None;
+                restored = codex::open(self, &pipe, cwd, None, running.as_deref(), settings).await.map_err(|_| e.clone());
+                if restored.is_err() { self.recall_session(id, kept); }
+            }
+            let restored = restored?;
             let native = string(&restored["thread"], "id").ok_or("missing thread.id")?;
             if resume.as_ref().is_some_and(|e| e != &native) { return Err("resume_id_mismatch".into()); }
             if !self.replace_generation(id, &previous, &pipe) { return Err("thread_not_found".into()); }
@@ -3095,7 +3159,11 @@ impl HarnessManager {
         self.insert(child.clone(), pipe.generation.clone())?;
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
         if !ephemeral { codex::restore_forked(self, &child_id, &forked["thread"]["turns"]); }
-        if let Some(r) = self.threads_mut().get_mut(&child_id) { r.ready = true; }
+        {
+            let mut threads = self.threads_mut();
+            let untold = threads.get(id).and_then(|r| r.preamble.clone());
+            if let Some(r) = threads.get_mut(&child_id) { r.preamble = untold; r.ready = true; }
+        }
         self.summary(&child_id)
     }
 
@@ -3118,6 +3186,45 @@ impl HarnessManager {
             return (format!("{preamble}{prompt}"), true);
         }
         (prompt.into(), false)
+    }
+
+    /// Lets a CLI that came back to the chat start over when its old session cannot be resumed, e.g. because the CLI
+    /// has since deleted it: it is then told the whole chat. Returns what [`Self::recall_session`] needs to undo this,
+    /// or `None` if the CLI did not just come back.
+    fn forget_session(&self, id: &str) -> Option<CliSession> {
+        let mut kept = None;
+        self.publish(id, None, |r| {
+            let mut thread = r.state.snapshot.thread.clone();
+            let provider = thread.provider;
+            let waiting = thread.cli_sessions.iter_mut().find(|s| s.provider == provider && s.native_resume_id.is_some())?;
+            kept = Some(waiting.clone());
+            (waiting.native_resume_id, waiting.seen_item_id) = (None, None);
+            thread.native_resume_id = None;
+            r.preamble = handover(&r.state.snapshot, None);
+            Some(Payload::ThreadUpdated { thread })
+        });
+        kept
+    }
+    fn recall_session(&self, id: &str, kept: CliSession) {
+        self.publish(id, None, |r| {
+            let mut thread = r.state.snapshot.thread.clone();
+            let waiting = thread.cli_sessions.iter_mut().find(|s| s.provider == kept.provider)?;
+            r.preamble = handover(&r.state.snapshot, kept.seen_item_id.as_deref());
+            thread.native_resume_id = kept.native_resume_id.clone();
+            *waiting = kept;
+            Some(Payload::ThreadUpdated { thread })
+        });
+    }
+
+    /// The CLI in charge has been told what it missed.
+    fn handed_over(&self, id: &str) {
+        self.publish(id, None, |r| {
+            r.preamble = None;
+            let mut thread = r.state.snapshot.thread.clone();
+            let provider = thread.provider;
+            thread.cli_sessions.retain(|s| s.provider != provider);
+            (thread.cli_sessions.len() != r.state.snapshot.thread.cli_sessions.len()).then_some(Payload::ThreadUpdated { thread })
+        });
     }
 
     fn finish(&self, id: &str, turn: &str, status: &str, error: Option<String>) {
@@ -3283,6 +3390,90 @@ impl HarnessManager {
             }
             t.settings = settings;
         });
+        Ok(())
+    }
+
+    /// Lets another CLI carry the chat on. Every CLI keeps a session of its own in the chat: one that was here before
+    /// resumes it and is told only what it missed, a new one is told the chat so far. `settings` defaults to what that
+    /// CLI last ran with here.
+    #[allow(dead_code)] // Called by the desktop API.
+    pub async fn switch_cli(&self, id: &str, provider: Provider, settings: Option<ProviderSettings>, cmd: &str) -> Result<HarnessThreadSummary> {
+        if self.is_remote() { return Err("forbidden".into()); }
+        if settings.as_ref().is_some_and(|s| s.provider() != provider) { return Err("settings_provider_mismatch".into()); }
+        let (m, tid, args) = (self.clone(), id.to_owned(), json!(["switch", provider, settings]));
+        match self.dispatch(id, cmd, args, async move {
+            m.hand_to_cli(&tid, provider, settings).await?;
+            Ok(Receipt::Created(Box::new(m.summary(&tid)?)))
+        }).await? {
+            Receipt::Created(t) => Ok(self.project_summary(*t)),
+            _ => Err("command_id_conflict".into()),
+        }
+    }
+
+    async fn hand_to_cli(&self, id: &str, provider: Provider, settings: Option<ProviderSettings>) -> Result<()> {
+        let old = self.summary(id)?;
+        if old.provider == provider {
+            return match settings { Some(settings) => self.apply_settings(id, settings).await, None => Ok(()) };
+        }
+        let before = old.cli_sessions.iter().find(|s| s.provider == provider);
+        let settings = settings.or_else(|| before.map(|s| s.settings.clone())).unwrap_or_else(|| ProviderSettings::default_for(provider));
+        // API credit billing is turned on by itself, never as part of a switch.
+        if settings.api_credit_account_id().is_some() { return Err("unsupported_in_api_mode".into()); }
+        validate_settings(&settings)?;
+        let busy = || self.threads().get(id).is_none_or(|r| {
+            r.closing || r.state.snapshot.thread.active_turn_id.is_some() || !r.state.snapshot.pending_approvals.is_empty()
+        });
+        if busy() { return Err("turn_active".into()); }
+        let native_api = api_agent::enabled(&old.settings);
+        if old.provider != Provider::Codex && !native_api && let Ok(pipe) = self.pipe(id) {
+            // The CLI may still be writing its last turn to the transcript it will be resumed from.
+            let settled = self.threads().get(id).map(|r| r.last_activity + TRANSCRIPT_GRACE);
+            if let Some(settled) = settled { tokio::time::sleep_until(settled).await; }
+            if busy() { return Err("turn_active".into()); }
+            self.revoke_claude_api_session(id);
+            pipe.close().await;
+        }
+        let (mut left, mut marker) = (None, None);
+        self.publish(id, None, |r| {
+            let snap = &r.state.snapshot;
+            if r.closing || snap.thread.active_turn_id.is_some() || !snap.pending_approvals.is_empty() { return None; }
+            let mut thread = snap.thread.clone();
+            let mut take = |p: Provider| thread.cli_sessions.iter().position(|s| s.provider == p).map(|at| thread.cli_sessions.remove(at));
+            let (waiting, returning) = (take(old.provider), take(provider));
+            let seen_item_id = if thread.native_resume_id.is_none() || native_api { None }
+                else if r.preamble.is_some() { waiting.and_then(|s| s.seen_item_id) }
+                else { snap.items.last().map(|i| i.id.clone()) };
+            let mut kept = thread.settings.clone();
+            kept.clear_api_credit_account();
+            let (native_resume_id, model) = (thread.native_resume_id.take(), thread.model.take());
+            // A CLI may not be able to resume a session in which nothing was said.
+            let native_resume_id = native_resume_id.filter(|_| !snap.items.is_empty());
+            thread.cli_sessions.push(CliSession { provider: old.provider, native_resume_id, settings: kept, model, seen_item_id });
+            let (native, model, seen) = returning.map_or((None, None, None), |s| (s.native_resume_id, s.model, s.seen_item_id));
+            let untold = handover(snap, seen.as_deref());
+            if untold.is_some() {
+                thread.cli_sessions.push(CliSession {
+                    provider, native_resume_id: native.clone(), settings: settings.clone(), model: model.clone(), seen_item_id: seen,
+                });
+            }
+            marker = Some(cli_switch_marker(snap, old.provider, provider));
+            thread.provider = provider;
+            thread.native_resume_id = native;
+            thread.model = settings.model().map(str::to_owned).or(model);
+            thread.settings = settings;
+            thread.status = ThreadRunStatus::Idle;
+            (thread.last_error, thread.interrupted_reason, thread.api_credit_route) = (None, None, None);
+            thread.updated_at = now();
+            left = Some(std::mem::replace(&mut r.generation, uid()));
+            r.preamble = untold;
+            r.native_history = Default::default();
+            (r.sent_preamble, r.last_started, r.codex_applied, r.pending_codex_attachments) = (None, None, None, None);
+            (r.codex_settling, r.codex_settled, r.agy_stream) = (None, None, Default::default());
+            Some(Payload::ThreadUpdated { thread })
+        });
+        let left = left.ok_or("turn_active")?;
+        if let Some(pipe) = lock(&self.inner.children).get(&left) { lock(&pipe.codex_aliases).remove(id); }
+        if let Some(item) = marker.flatten() { self.publish_event(id, None, Payload::ItemUpserted { item }); }
         Ok(())
     }
 
@@ -3578,6 +3769,18 @@ fn request(thread: &str, turn: Option<String>, provider: Provider, kind: Approva
     }
 }
 
+/// Marks in the chat where another CLI took over. Switches with nothing said in between share one marker.
+fn cli_switch_marker(snapshot: &ThreadSnapshot, from: Provider, to: Provider) -> Option<ChatItem> {
+    let last = snapshot.items.last()?;
+    let shared = (last.title.as_deref() == Some(CLI_SWITCH)).then(|| serde_json::from_value(last.metadata["from"].clone()).ok()).flatten();
+    let (id, from): (String, Provider) = shared.map_or_else(|| (uid(), from), |first| (last.id.clone(), first));
+    let mut marker = item(id, None, ChatItemKind::Artifact, json!({"type":CLI_SWITCH,"from":from,"to":to}));
+    marker.title = Some(CLI_SWITCH.into());
+    marker.text = format!("{} → {}", from.display_name(), to.display_name());
+    marker.status = Some("completed".into());
+    Some(marker)
+}
+
 fn permission_subset(chosen: &Value, requested: &Value) -> bool {
     chosen.as_object().is_some_and(|f| f.iter().all(|(k, v)| requested.get(k) == Some(v)))
 }
@@ -3594,9 +3797,25 @@ mod tests {
             messages: (0..41).map(|n| (true, format!("turn {n}: {}", "abcd ".repeat(200)))).collect(),
         };
         let prompt = continuation_preamble(Provider::Codex, &prior);
-        assert!(!prompt.contains("turn 0:"));
-        assert!(prompt.contains("turn 1:") && prompt.contains("turn 40:"));
+        // The request a chat began with outlasts the turns right after it.
+        assert!(prompt.contains("turn 0:") && !prompt.contains("turn 1:"));
+        assert!(prompt.contains("[1 earlier messages left out]\n\n[User]\nturn 2:") && prompt.contains("turn 40:"));
         assert!(prompt.len() > 40_000 && prompt.len() < 48 * 1024);
+    }
+
+    #[test]
+    fn a_handover_puts_the_last_exchange_and_the_first_request_before_the_rest() {
+        let long = |n: usize| format!("answer {n} {}", "가나다 ".repeat(1100));
+        let answers: Vec<String> = (0..12).map(long).collect();
+        let mut said = vec![(false, "greeting"), (true, "build the thing")];
+        said.extend(answers.iter().map(|a| (false, a.as_str())));
+        said.insert(3, (true, "now fix it"));
+        let picked: Vec<usize> = pick_turns(&said).into_iter().map(|(at, _)| at).collect();
+        // Both requests stay although far newer answers no longer fit, and the order is that of the chat.
+        assert_eq!((picked[..2].to_vec(), *picked.last().unwrap()), (vec![1, 3], said.len() - 1));
+        assert!(picked.len() < said.len() && picked[2..].windows(2).all(|w| w[1] == w[0] + 1), "{picked:?}");
+        assert_eq!(pick_turns(&[]), []);
+        assert_eq!(pick_turns(&[(true, "only"), (false, "  ")]), [(0, "[User]\nonly".to_owned())]);
     }
 
     #[test]

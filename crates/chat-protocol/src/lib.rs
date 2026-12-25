@@ -136,6 +136,7 @@ impl ProviderSettings {
     }
     pub fn model(&self) -> Option<&str> { each_settings!(self, s => s.model.as_deref()) }
     pub fn api_credit_account_id(&self) -> Option<&str> { each_settings!(self, s => s.api_credit_account_id.as_deref()) }
+    pub fn clear_api_credit_account(&mut self) { each_settings!(self, s => s.api_credit_account_id = None) }
 }
 
 wire! {
@@ -166,6 +167,13 @@ wire! {
         pub turn_id: String, pub account_id: String,
         #[serde(default)] pub account_label: String, #[serde(default)] pub failovers: usize,
     }
+    /// The session one CLI keeps in a chat that several CLIs take turns on.
+    #[derive(Eq)]
+    pub struct CliSession {
+        pub provider: Provider, pub native_resume_id: Option<String>, pub settings: ProviderSettings, pub model: Option<String>,
+        /// The last chat item this CLI knows of. It is told what came after before its next turn.
+        pub seen_item_id: Option<String>,
+    }
     #[derive(Eq)]
     pub struct HarnessThreadSummary {
         pub thread_id: String, pub native_resume_id: Option<String>, pub provider: Provider, pub title: String,
@@ -176,6 +184,8 @@ wire! {
         pub api_credit_route: Option<ApiCreditRouteInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub interrupted_reason: Option<String>,
+        /// The CLIs that had this chat before. An entry for `provider` itself means it has not been told yet what it missed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub cli_sessions: Vec<CliSession>,
     }
     #[derive(Eq)] pub struct PlanStep { pub step: String, pub status: String, }
     pub struct ChatItem {
@@ -865,6 +875,13 @@ impl OrderedThreadState {
         thread.updated_at.clone_from(&timestamp);
         match payload {
             P::ThreadUpdated { thread: next } => {
+                if next.provider != thread.provider {
+                    // These describe the CLI that had the chat before.
+                    snap.token_usage = None;
+                    snap.rate_limit = None;
+                    snap.latest_plan.clear();
+                    snap.latest_diff = None;
+                }
                 *thread = next;
                 thread.last_seq = seq;
             }
@@ -1029,7 +1046,7 @@ mod tests {
                 pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None,
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
                 remote_shared: false, api_credit_route: None, parent_thread_id: None,
-                interrupted_reason: None,
+                interrupted_reason: None, cli_sessions: vec![],
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
             latest_plan: Vec::new(), token_usage: None, rate_limit: None,

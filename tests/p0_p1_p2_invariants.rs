@@ -373,7 +373,7 @@ fn base_snapshot(id: &str, provider: Provider, shared: bool, cwd: Option<String>
         remote_shared: shared,
         api_credit_route: None,
         parent_thread_id: None,
-        interrupted_reason: None,
+        interrupted_reason: None, cli_sessions: vec![],
     };
     ThreadSnapshot {
         epoch: thread.epoch.clone(),
