@@ -2676,14 +2676,18 @@ impl HarnessManager {
     /// Makes later `provider` turns run in fresh CLI processes, e.g. after its login changed. No thread is closed and
     /// no resume id is lost: idle processes stop now and are relaunched on demand, running turns finish first.
     /// Threads billed to an API credit account do not use the login and keep their process.
-    #[allow(dead_code)] // Called by the account switch in `main.rs`.
+    #[allow(dead_code)] // Standalone test crates include `harness` without `main.rs`.
     pub async fn retire_provider_pipes(&self, provider: Provider) {
         if provider == Provider::Codex { return self.reset_codex_runtime().await; }
         *lock(&self.inner.capability_cache) = None;
         let retired: Vec<_> = {
             let (threads, children) = (self.threads(), lock(&self.inner.children));
             threads.iter()
-                .filter(|(_, r)| r.state.snapshot.thread.provider == provider && r.state.snapshot.thread.settings.api_credit_account_id().is_none())
+                .filter(|(_, r)| {
+                    r.state.snapshot.thread.provider == provider
+                        && r.state.snapshot.thread.api_credit_route.is_none()
+                        && r.state.snapshot.thread.settings.api_credit_account_id().is_none()
+                })
                 .filter_map(|(id, r)| children.get(&r.generation).map(|p| { p.retired.store(true, Ordering::Release); id.clone() }))
                 .collect()
         };
