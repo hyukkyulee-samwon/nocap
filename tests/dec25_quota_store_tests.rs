@@ -29,7 +29,7 @@ mod routing;
 mod store;
 
 use advisor::build_dashboard_at;
-use analytics::estimate_token_cost_usd;
+use analytics::estimate_cost_usd;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use models::*;
 use proptest::prelude::*;
@@ -182,11 +182,30 @@ async fn deleted_login_stays_deleted_until_the_user_signs_in_again() {
     let reloaded: PersistedStore = serde_json::from_str(&on_disk).unwrap();
     assert!(reloaded.is_removed_login(ProviderKind::Codex, Some("ext-a"), None));
 
-    assert!(store.clear_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")).await.unwrap());
-    assert!(!removed(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")).await);
-    let generation = store.generation();
-    assert!(!store.clear_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")).await.unwrap());
-    assert_eq!(store.generation(), generation, "clearing nothing does not write");
+    let mut cleared = reloaded;
+    assert!(cleared.clear_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")));
+    assert!(!cleared.is_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")));
+    assert!(!cleared.clear_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")));
+    cleanup(&store);
+}
+
+#[tokio::test]
+async fn saving_a_login_lifts_its_tombstone_but_a_manual_entry_does_not() {
+    let store = store_with(vec![account("a", ProviderKind::Codex)]);
+    assert!(store.delete_account("a").await.unwrap());
+    let removed = async || store.is_removed_login(ProviderKind::Codex, Some("ext-a"), Some("a@example.test")).await;
+
+    let mut manual = account("manual", ProviderKind::Codex);
+    manual.email = Some("a@example.test".into());
+    manual.credentials = None;
+    store.upsert_account(manual).await.unwrap();
+    assert!(removed().await, "a manual entry holds no login");
+
+    store.upsert_account(account("b", ProviderKind::Claude)).await.unwrap();
+    assert!(removed().await, "another provider's login is unrelated");
+
+    store.upsert_account(account("a", ProviderKind::Codex)).await.unwrap();
+    assert!(!removed().await);
     cleanup(&store);
 }
 
@@ -419,6 +438,8 @@ fn token_cost_follows_the_published_price_per_model() {
     const M: u64 = 1_000_000;
     for (model, input, output, cache_read, cache_write) in [
         ("claude-fable-5-2", 8.0, 40.0, 0.2, 10.0),
+        ("claude-fable-5-1", 10.0, 50.0, 0.25, 12.5),
+        ("claude-fable-5", 10.0, 50.0, 1.0, 12.5),
         ("claude-opus-5-6", 4.0, 20.0, 0.2, 5.0),
         ("claude-opus-5-5", 4.0, 20.0, 0.2, 5.0),
         ("claude-opus-4-6-thinking", 5.0, 25.0, 0.5, 6.25),
@@ -431,9 +452,10 @@ fn token_cost_follows_the_published_price_per_model() {
         ("gemini-4-neon", 3.0, 15.0, 0.15, 3.0),
     ] {
         for (counts, expected) in [([M, 0, 0, 0], input), ([0, M, 0, 0], output), ([0, 0, M, 0], cache_read), ([0, 0, 0, M], cache_write), ([M, M, M, M], input + output + cache_read + cache_write)] {
-            let cost = estimate_token_cost_usd(model, counts[0], counts[1], counts[2], counts[3]);
+            let provider = if model.starts_with("gpt") { ProviderKind::Codex } else if model.starts_with("gemini") { ProviderKind::Antigravity } else { ProviderKind::Claude };
+            let cost = estimate_cost_usd(provider, model, counts, 1.0, false);
             assert!((cost - expected).abs() < 1e-9, "{model} {counts:?}: {cost} != {expected}");
         }
     }
-    assert_eq!(estimate_token_cost_usd("claude-opus-5-6", 0, 0, 0, 0), 0.0);
+    assert_eq!(estimate_cost_usd(ProviderKind::Claude, "claude-opus-5-6", [0; 4], 1.0, false), 0.0);
 }

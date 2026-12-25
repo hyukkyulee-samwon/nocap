@@ -161,6 +161,10 @@ impl Store {
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
         self.mutate(|s| {
+            // Saving a login again is the user's way to undo its deletion. A manual entry holds no login.
+            if let Some(c) = &account.credentials {
+                s.clear_removed_login(account.provider, c.external_account_id.as_deref(), account.email.as_deref());
+            }
             record_account_usage_delta(&mut s.usage_ledger, &account, Utc::now());
             if let Some(ex) = s.accounts.iter_mut().find(|a| a.id == account.id) { *ex = account.clone(); }
             else { s.accounts.push(account.clone()); }
@@ -258,20 +262,10 @@ impl Store {
         }).await
     }
 
-    #[allow(dead_code)] // Pending discovery wiring in main.rs.
     pub async fn is_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
         self.read_arc().is_removed_login(provider, external_id, email)
     }
 
-    #[allow(dead_code)] // Pending explicit re-login wiring in main.rs.
-    pub async fn clear_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> Result<bool, String> {
-        self.mutate_if(|s| {
-            let changed = s.clear_removed_login(provider, external_id, email);
-            (changed, changed)
-        }).await
-    }
-
-    #[allow(dead_code)] // Pending switch and failover wiring in main.rs.
     pub async fn record_switch_audit(&self, record: AccountSwitchAuditRecord) -> Result<bool, String> {
         self.mutate_if(|s| {
             let changed = s.record_switch_audit(record);

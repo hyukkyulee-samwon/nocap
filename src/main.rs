@@ -1616,6 +1616,7 @@ fn proxy_v1(kind: api_credits::ProxyKind) -> axum::routing::MethodRouter<Arc<App
 struct DashboardOut {
     #[serde(flatten)] dash: DashboardResponse,
     #[serde(skip_serializing_if = "Option::is_none")] auto_redeem_status: Option<AutoRedeemStatusSummary>,
+    auto_failover_status: AutoFailoverStatusSummary,
 }
 impl std::ops::Deref for DashboardOut { type Target = DashboardResponse; fn deref(&self) -> &DashboardResponse { &self.dash } }
 
@@ -1631,7 +1632,7 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardOut {
     dash.bots_pending_needs_you = Some(state.bots.pending_needs_you_count_sync());
     let last = state.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let auto_redeem_status = auto_redeem_status_summary(&persisted, &redeem_states, last, dash.keep_awake_for_banked_redeem, lang, now);
-    DashboardOut { dash, auto_redeem_status }
+    DashboardOut { dash, auto_redeem_status, auto_failover_status: persisted.auto_failover_status_summary() }
 }
 
 async fn evaluate_notifications_now(state: &AppState) {
@@ -1791,6 +1792,11 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
         }
         let previous = snapshot.accounts.iter().find(|a| accounts_match(a, &acc));
         if startup && previous.is_some() { continue; }
+        // A deleted account comes back only when the user asks for a scan or signs in again.
+        if startup && previous.is_none() {
+            let ext_id = acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
+            if state.store.is_removed_login(acc.provider, ext_id, acc.email.as_deref()).await { continue; }
+        }
         if let Some(prev) = previous && prev.id != acc.id && prev.source == AccountSource::OAuth {
             let _ = sync_account_serialized(state, &prev.id).await;
             updated += 1;
@@ -2732,19 +2738,19 @@ async fn activation_response(state: &Arc<AppState>, lang: &str, res: Result<(Str
 }
 async fn post_activate_codex(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
     let w = Arc::clone(&state);
-    match tokio::spawn(async move { activate_codex_internal(&w, &id).await }).await {
+    match tokio::spawn(async move { switch_active_account(&w, ProviderKind::Codex, &id, "manual").await }).await {
         Ok(r) => activation_response(&state, q.lang(), r, |e| e.contains("찾을 수 없습니다")).await,
         Err(e) => account_worker_error(e),
     }
 }
 async fn post_activate_claude(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
     let w = Arc::clone(&state);
-    let r = tokio::spawn(async move { activate_claude_internal(&w, &id).await }).await.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into()));
+    let r = tokio::spawn(async move { switch_active_account(&w, ProviderKind::Claude, &id, "manual").await }).await.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into()));
     activation_response(&state, q.lang(), r, |e| e == CLAUDE_ACCOUNT_NOT_FOUND).await
 }
 async fn post_activate_antigravity(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
     let w = Arc::clone(&state);
-    let r = tokio::spawn(async move { activate_antigravity_internal(&w, &id).await }).await.unwrap_or_else(|_| Err("Antigravity 계정 전환 작업이 중단되었습니다".into()));
+    let r = tokio::spawn(async move { switch_active_account(&w, ProviderKind::Antigravity, &id, "manual").await }).await.unwrap_or_else(|_| Err("Antigravity 계정 전환 작업이 중단되었습니다".into()));
     activation_response(&state, q.lang(), r, |e| e == ANTIGRAVITY_ACCOUNT_NOT_FOUND).await
 }
 async fn post_use_banked_reset(State(state): State<Arc<AppState>>, Path((id, credit_id)): Path<(String, String)>, Query(q): Query<LangQuery>) -> Resp {
@@ -3359,6 +3365,45 @@ async fn patch_auto_redeem_banked(State(state): State<Arc<AppState>>, Json(req):
 const CLAUDE_ACCOUNT_NOT_FOUND: &str = "Claude 계정을 찾을 수 없습니다";
 const ANTIGRAVITY_ACCOUNT_NOT_FOUND: &str = "Antigravity 계정을 찾을 수 없습니다";
 
+/// Saved accounts that match the provider's current local login, as `(id, label)`.
+async fn active_local_accounts(state: &AppState, provider: ProviderKind) -> Vec<(String, String)> {
+    let persisted = state.store.snapshot_arc().await;
+    advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en").accounts.into_iter()
+        .filter(|a| a.provider == provider && a.is_active_local).map(|a| (a.id, a.label)).collect()
+}
+
+/// Every account switch goes through here: it is recorded for the dashboard, and held bots re-check
+/// their quota at once.
+async fn switch_active_account(state: &Arc<AppState>, provider: ProviderKind, target_id: &str, trigger: &str) -> Result<(String, bool, Option<String>), String> {
+    let from = active_local_accounts(state, provider).await.into_iter().next();
+    let to_label = state.store.account_by_id(target_id).await.map(|a| a.label);
+    let res = match provider {
+        ProviderKind::Codex => activate_codex_internal(state, target_id).await,
+        ProviderKind::Claude => activate_claude_internal(state, target_id).await,
+        ProviderKind::Antigravity => activate_antigravity_internal(state, target_id).await,
+    };
+    let verified = res.is_ok() && active_local_accounts(state, provider).await.iter().any(|(id, _)| id == target_id);
+    record_switch_audit(state, provider, from, Some((target_id.to_owned(), to_label)), verified, match &res {
+        Ok(_) => ("switched", trigger.to_owned()),
+        Err(e) => ("failed", format!("{trigger}: {e}")),
+    }).await;
+    if res.is_ok() { state.bots.notify_quota_updated(); }
+    res
+}
+
+async fn record_switch_audit(
+    state: &AppState, provider: ProviderKind, from: Option<(String, String)>, to: Option<(String, Option<String>)>,
+    verified: bool, (outcome, reason): (&str, String),
+) {
+    let (from_account_id, from_label) = from.unzip();
+    let (to_account_id, to_label) = to.unzip();
+    let record = AccountSwitchAuditRecord {
+        timestamp: Utc::now(), provider, from_account_id, from_label, to_account_id, to_label: to_label.flatten(),
+        outcome: outcome.into(), reason: Some(reason), verified,
+    };
+    if let Err(e) = state.store.record_switch_audit(record).await { tracing::warn!("Account switch was not recorded: {e}"); }
+}
+
 async fn reset_harness_provider_runtime(harness: &harness::HarnessManager, provider: ProviderKind) {
     if provider == ProviderKind::Codex { harness.reset_codex_runtime().await; return; }
     let target = chat_api::map_provider(provider);
@@ -3544,7 +3589,7 @@ async fn activate_codex_internal(state: &Arc<AppState>, target_id: &str) -> Resu
     }
     providers::codex::activate_local_account(&target)?;
     state.failover_suggested.lock().await.remove(&ProviderKind::Codex);
-    state.harness.reset_codex_runtime().await;
+    reset_harness_provider_runtime(&state.harness, ProviderKind::Codex).await;
     let (restarted, note) = match providers::codex::restart_local_daemon().await { Ok(r) => (r, None), Err(e) => (false, Some(e)) };
     Ok((target.label, restarted, note))
 }
@@ -3557,23 +3602,23 @@ fn failover_primary_windows(provider: ProviderKind, windows: &[QuotaWindow]) -> 
     windows.iter().filter(|w| w.remaining_percent.is_some()).collect()
 }
 
-fn has_failover_candidate(store: &PersistedStore, _now: DateTime<Utc>) -> bool {
+fn has_failover_candidate(store: &PersistedStore, now: DateTime<Utc>) -> bool {
     [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity].into_iter().any(|p| {
         if !store.auto_failover_enabled(p) && !store.notifications.enabled { return false; }
         let mut eligible = 0usize;
         let mut any_depleted = false;
         for a in store.accounts.iter().filter(|a| a.enabled && a.provider == p && a.credentials.is_some()) {
             eligible += 1;
-            if routing::is_account_depleted_for_failover(a, None) { any_depleted = true; }
+            if routing::is_account_depleted_for_failover_at(a, None, now) { any_depleted = true; }
         }
         eligible >= 2 && any_depleted
     })
 }
 
-fn failover_suggestion_key(provider: ProviderKind, cur: &PublicAccount) -> String {
+fn failover_suggestion_key(provider: ProviderKind, cur: &PublicAccount, now: DateTime<Utc>) -> String {
     let mut parts: Vec<String> = failover_primary_windows(provider, &cur.windows)
         .into_iter()
-        .filter(|w| w.remaining_percent.is_some_and(|r| r <= 1.0))
+        .filter(|w| w.effective_remaining_pct_at(now).is_some_and(|r| r <= 1.0))
         .map(|w| format!("{}:{}", w.id, w.resets_at.map_or(0, |t| t.timestamp())))
         .collect();
     parts.sort();
@@ -3619,7 +3664,7 @@ async fn telegram_notification_keyboard(state: &AppState, action: &str, allow_re
 
 fn select_failover_backup<'a>(
     provider: ProviderKind, accounts: &'a [PublicAccount], cur: &PublicAccount,
-    active_codex_aid: Option<&str>, protected: &[ProtectedCapacityPolicy],
+    active_codex_aid: Option<&str>, protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>,
 ) -> Option<&'a PublicAccount> {
     let cur_email = cur.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let reserve_pct = protected.iter().find(|p| p.provider == provider).map(|p| p.protected_pct).unwrap_or(0.0);
@@ -3631,7 +3676,7 @@ fn select_failover_backup<'a>(
         if provider == ProviderKind::Antigravity && let (Some(ce), Some(ae)) = (cur_email, a.email.as_deref().map(str::trim).filter(|s| !s.is_empty())) && ce.eq_ignore_ascii_case(ae) {
             return false;
         }
-        let quota = routing::resolve_model_quota(a, None);
+        let quota = routing::resolve_model_quota_at(a, None, now);
         if quota.depleted { return false; }
         let eligible = quota.remaining_pct.map(|r| (r - reserve_pct).max(0.0));
         if eligible.is_some_and(|r| r <= 5.0) { return false; }
@@ -3639,9 +3684,17 @@ fn select_failover_backup<'a>(
             quota.remaining_pct.is_some_and(|r| (r - reserve_pct) > 5.0)
         } else {
             let prim = failover_primary_windows(provider, &a.windows);
-            !prim.is_empty() && prim.iter().all(|w| w.remaining_percent.is_none_or(|r| r > 5.0)) && prim.iter().any(|w| w.remaining_percent.is_some_and(|r| (r - reserve_pct) > 5.0))
+            !prim.is_empty() && prim.iter().all(|w| w.effective_remaining_pct_at(now).is_none_or(|r| r > 5.0)) && prim.iter().any(|w| w.effective_remaining_pct_at(now).is_some_and(|r| (r - reserve_pct) > 5.0))
         }
     }).max_by(|a, b| a.burn_score.partial_cmp(&b.burn_score).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Whether this depletion has not been reported in the last 6 hours. The failover pass runs every tick.
+async fn first_failover_report(state: &AppState, provider: ProviderKind, key: String, now: DateTime<Utc>) -> bool {
+    let mut reported = state.failover_suggested.lock().await;
+    let dup = reported.get(&provider).is_some_and(|(k, at)| *k == key && (now - *at) < chrono::Duration::hours(6));
+    if !dup { reported.insert(provider, (key, now)); }
+    !dup
 }
 
 async fn run_auto_failover(state: &Arc<AppState>) {
@@ -3676,24 +3729,25 @@ async fn run_auto_failover(state: &Arc<AppState>) {
             state.failover_suggested.lock().await.remove(&provider);
             continue;
         };
-        if !routing::resolve_model_quota(cur, None).depleted {
+        if !routing::resolve_model_quota_at(cur, None, now).depleted {
             state.failover_suggested.lock().await.remove(&provider);
             continue;
         }
-        let Some(backup) = select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref(), &dash.protected_capacity) else { continue };
+        let Some(backup) = select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref(), &dash.protected_capacity, now) else {
+            if auto && first_failover_report(state, provider, format!("no_backup:{}", failover_suggestion_key(provider, cur, now)), now).await {
+                let from = Some((cur.id.clone(), cur.label.clone()));
+                record_switch_audit(state, provider, from, None, false, ("skipped", "auto_failover: no_backup".into())).await;
+            }
+            continue;
+        };
         let backup_rem = failover_primary_windows(provider, &backup.windows).into_iter()
             .find(|w| is_aggregate_weekly_window(w))
             .or_else(|| failover_primary_windows(provider, &backup.windows).into_iter().next())
-            .and_then(|w| w.remaining_percent).map(|r| format!("{r:.0}% 남음")).unwrap_or_else(|| "여유 있음".into());
+            .and_then(|w| w.effective_remaining_pct_at(now)).map(|r| format!("{r:.0}% 남음")).unwrap_or_else(|| "여유 있음".into());
 
         if !auto {
-            let key = failover_suggestion_key(provider, cur);
-            let should_notify = {
-                let mut sug = state.failover_suggested.lock().await;
-                let dup = sug.get(&provider).is_some_and(|(k, at)| *k == key && (now - *at) < chrono::Duration::hours(6));
-                if dup { false } else { sug.insert(provider, (key, now)); true }
-            };
-            if should_notify {
+            let key = failover_suggestion_key(provider, cur, now);
+            if first_failover_report(state, provider, key, now).await {
                 tracing::info!("{} manual failover suggested: {} (0%) -> {} ({backup_rem})", provider.display_name(), cur.label, backup.label);
                 notifier::enqueue_notification(
                     &format!("⚡ {} 0% 한도 소진 · 수동 전환 가능", provider.display_name()),
@@ -3705,12 +3759,7 @@ async fn run_auto_failover(state: &Arc<AppState>) {
         }
 
         tracing::info!("{} auto-failover triggered: {} (0%) -> {} ({backup_rem})", provider.display_name(), cur.label, backup.label);
-        let res = match provider {
-            ProviderKind::Codex => activate_codex_internal(state, &backup.id).await,
-            ProviderKind::Claude => activate_claude_internal(state, &backup.id).await,
-            ProviderKind::Antigravity => activate_antigravity_internal(state, &backup.id).await,
-        };
-        match res {
+        match switch_active_account(state, provider, &backup.id, "auto_failover").await {
             Ok((lbl, restarted, _)) => {
                 state.failover_not_before.lock().await.insert(provider, now + chrono::Duration::minutes(30));
                 state.failover_suggested.lock().await.remove(&provider);
@@ -3903,11 +3952,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         if let Some((target_key, prefix_only)) = data.strip_prefix("cb:sw:").or_else(|| data.strip_prefix("cb:switch:")).map(|k| (k, false)).or_else(|| data.strip_prefix("cb:swp:").map(|k| (k, true))) {
             let snap = state.store.snapshot_arc().await;
             let result = match resolve_telegram_switch(&snap.accounts, target_key, prefix_only) {
-                Ok(acc) => match acc.provider {
-                    ProviderKind::Codex => activate_codex_internal(state, &acc.id).await,
-                    ProviderKind::Claude => activate_claude_internal(state, &acc.id).await,
-                    ProviderKind::Antigravity => activate_antigravity_internal(state, &acc.id).await,
-                }.map(|sw| (acc.provider.display_name(), sw)),
+                Ok(acc) => switch_active_account(state, acc.provider, &acc.id, "telegram").await.map(|sw| (acc.provider.display_name(), sw)),
                 Err(e) => Err(e.into()),
             };
             match result {
@@ -4821,9 +4866,10 @@ mod account_switch_tests {
 
         // Verify DashboardOut flattens auto_redeem_status onto the top-level JSON object
         let dash = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
-        let v = serde_json::to_value(DashboardOut { dash, auto_redeem_status: Some(summary) }).unwrap();
+        let v = serde_json::to_value(DashboardOut { dash, auto_redeem_status: Some(summary), auto_failover_status: store.auto_failover_status_summary() }).unwrap();
         assert_eq!(v["auto_redeem_status"]["armed_count"], 1);
         assert_eq!(v["auto_redeem_status"]["next_provider"], "claude");
+        assert!(v["auto_failover_status"].is_object());
 
         // 0% usage produces a skip reason
         store.accounts[0].windows[0].remaining_percent = Some(100.0);
@@ -4871,8 +4917,18 @@ mod account_switch_tests {
         mark_active(&mut dash_c, "claude-cur");
         let cur_c = dash_c.accounts.iter().find(|a| a.id == "claude-cur").unwrap();
         assert!(routing::resolve_model_quota(cur_c, None).depleted);
-        let picked = select_failover_backup(ProviderKind::Claude, &dash_c.accounts, cur_c, None, &dash_c.protected_capacity);
+        let picked = select_failover_backup(ProviderKind::Claude, &dash_c.accounts, cur_c, None, &dash_c.protected_capacity, now);
         assert_eq!(picked.map(|a| a.id.as_str()), Some("claude-bak"));
+
+        // A backup last seen at 0% counts as full once its window's reset time has passed, and only then
+        let mut dash_refilled = dash_c.clone();
+        let refilled = dash_refilled.accounts.iter_mut().find(|a| a.id == "claude-bak").unwrap();
+        refilled.windows[0].remaining_percent = Some(0.0);
+        refilled.windows[0].used_percent = Some(100.0);
+        refilled.windows[0].resets_at = Some(now + chrono::Duration::minutes(5));
+        let pick_at = |at| select_failover_backup(ProviderKind::Claude, &dash_refilled.accounts, cur_c, None, &dash_refilled.protected_capacity, at).map(|a| a.id.as_str());
+        assert_eq!(pick_at(now), None);
+        assert_eq!(pick_at(now + chrono::Duration::minutes(6)), Some("claude-bak"));
 
         // Manual mode (default): auto_failover_enabled is false, yet suggestion candidate is detected when notifications are enabled
         let mut store_manual = PersistedStore { accounts: vec![c_cur, c_bak], ..Default::default() };
@@ -4882,10 +4938,10 @@ mod account_switch_tests {
         assert!(!has_failover_candidate(&store_manual, now));
 
         // Suggestion dedup key stays stable for same reset window and changes on new reset cycle
-        let k1 = failover_suggestion_key(ProviderKind::Claude, cur_c);
+        let k1 = failover_suggestion_key(ProviderKind::Claude, cur_c, now);
         let mut cur_c_next = cur_c.clone();
         cur_c_next.windows[0].resets_at = Some(now + chrono::Duration::hours(7));
-        let k2 = failover_suggestion_key(ProviderKind::Claude, &cur_c_next);
+        let k2 = failover_suggestion_key(ProviderKind::Claude, &cur_c_next, now);
         assert_ne!(k1, k2);
 
         // Action parsing for one-click switch suggestions
@@ -4911,7 +4967,7 @@ mod account_switch_tests {
         let mut dash_a = advisor::build_dashboard(&store_a, NewsSnapshot::default(), "en");
         mark_active(&mut dash_a, "agy-cur");
         let cur_a = dash_a.accounts.iter().find(|a| a.id == "agy-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Antigravity, &dash_a.accounts, cur_a, None, &dash_a.protected_capacity).map(|a| a.id.as_str()), Some("agy-bak"));
+        assert_eq!(select_failover_backup(ProviderKind::Antigravity, &dash_a.accounts, cur_a, None, &dash_a.protected_capacity, now).map(|a| a.id.as_str()), Some("agy-bak"));
 
         // Codex: duplicate external_account_id must be skipped; spark 0% does not disqualify healthy backup
         let mut x_cur = account("codex-cur", ProviderKind::Codex);
@@ -4930,7 +4986,7 @@ mod account_switch_tests {
         let mut dash_x = advisor::build_dashboard(&store_x, NewsSnapshot::default(), "en");
         mark_active(&mut dash_x, "codex-cur");
         let cur_x = dash_x.accounts.iter().find(|a| a.id == "codex-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Codex, &dash_x.accounts, cur_x, Some("acct-1"), &dash_x.protected_capacity).map(|a| a.id.as_str()), Some("codex-bak"));
+        assert_eq!(select_failover_backup(ProviderKind::Codex, &dash_x.accounts, cur_x, Some("acct-1"), &dash_x.protected_capacity, now).map(|a| a.id.as_str()), Some("codex-bak"));
 
         // ActiveRequestGuard RAII counter test
         let counter = Arc::new(AtomicUsize::new(0));
