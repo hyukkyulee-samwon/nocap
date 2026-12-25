@@ -49,7 +49,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 2048;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// The limit for a CLI that has started work which goes on after its turn.
+const BACKGROUND_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long the output of a CLI that has exited may stay open, e.g. held by a process it left behind.
+const EXIT_GRACE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(2) };
 const REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// How long a CLI process that is about to be replaced is left alone after its last output.
 const TRANSCRIPT_GRACE: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) };
@@ -911,6 +915,14 @@ impl Drop for ClaudeProcessGroup {
     }
 }
 
+/// Whether a Claude frame reports a tool that goes on running after its result.
+fn launched_background(frame: &Value) -> bool {
+    let result = &frame["tool_use_result"];
+    frame["type"] == "user"
+        && (result["isAsync"] == true || result["status"] == "async_launched"
+            || result["backgroundTaskId"].is_string() || result["backgroundOutputPath"].is_string())
+}
+
 struct Pipe {
     codex_aliases: Mutex<HashMap<String, String>>,
     has_codex_aliases: AtomicBool,
@@ -922,6 +934,7 @@ struct Pipe {
     next: AtomicU64,
     revision: AtomicU64,
     retired: AtomicBool,
+    background: AtomicBool,
     stop: watch::Sender<bool>,
     reaped: watch::Receiver<bool>,
     stderr: Mutex<VecDeque<u8>>,
@@ -930,6 +943,15 @@ struct Pipe {
 impl Pipe {
     fn patience(&self) -> Duration { Duration::from_millis(self.patience.load(Ordering::Relaxed)) }
     fn alive(&self) -> bool { !*self.stop.borrow() }
+    /// Whether anyone still waits for a reply. Never blocks, as [`Self::reply`] can take `threads` while it holds `pending`.
+    fn in_flight(&self) -> bool {
+        let pending = match self.pending.try_lock() {
+            Ok(q) => q,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        !pending.values().all(|r| r.sender.is_closed())
+    }
     /// Whether the CLI at `bin` is no longer the one this process was launched from.
     fn outdated(&self, bin: &Path) -> bool {
         self.binary.as_ref().zip(binary_fingerprint(bin)).is_some_and(|(ran, now)| *ran != now)
@@ -983,6 +1005,8 @@ impl Pipe {
             next: AtomicU64::new(1),
             revision: AtomicU64::new(1),
             retired: AtomicBool::default(),
+            // Antigravity does not tell which of its tools go on running after a turn.
+            background: AtomicBool::new(!is_claude),
             stop,
             reaped,
             stderr: Mutex::new(VecDeque::new()),
@@ -994,12 +1018,15 @@ impl Pipe {
             if owner.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
             children.insert(pipe.generation.clone(), pipe.clone());
         }
+        owner.start_reaper();
         let bound = thread.zip(previous).is_none_or(|(id, prev)| owner.replace_generation(id, &prev, &pipe));
+        let p = pipe.clone();
         let reap = tokio::spawn(async move {
-            tokio::select! { _ = stop_child.changed() => {}, _ = child.wait() => {} }
+            let exited = tokio::select! { _ = stop_child.changed() => false, _ = child.wait() => true };
             drop(group);
             let _ = child.start_kill();
             let _ = child.wait().await;
+            if exited && timeout(EXIT_GRACE, stop_child.changed()).await.is_err() { p.stop.send_replace(true); }
         });
         let p = pipe.clone();
         let write_task = tokio::spawn(async move {
@@ -1059,6 +1086,7 @@ impl Pipe {
                         }
                     }
                 }
+                if is_claude && launched_background(&msg) { p.background.store(true, Ordering::Relaxed); }
                 frame(&HarnessManager::local(owner), &p, msg);
             };
             p.stop.send_replace(true);
@@ -1293,6 +1321,15 @@ fn cap_bytes(s: &mut String, max: usize) {
     }
 }
 
+fn cap_value(v: &mut Value, max: usize) {
+    match v {
+        Value::String(s) => cap_bytes(s, max),
+        Value::Array(a) => a.iter_mut().for_each(|v| cap_value(v, max)),
+        Value::Object(o) => o.values_mut().for_each(|v| cap_value(v, max)),
+        _ => {}
+    }
+}
+
 fn snapshot_for_disk(live: &ThreadSnapshot) -> ThreadSnapshot {
     let mut snap = ThreadSnapshot {
         thread: live.thread.clone(),
@@ -1308,6 +1345,7 @@ fn snapshot_for_disk(live: &ThreadSnapshot) -> ThreadSnapshot {
     for item in &mut snap.items {
         cap_bytes(&mut item.text, PERSIST_MAX_TEXT_BYTES);
         if let Some(d) = &mut item.diff { cap_bytes(d, PERSIST_MAX_TEXT_BYTES); }
+        cap_value(&mut item.metadata, PERSIST_MAX_TEXT_BYTES);
     }
     if let Some(d) = &mut snap.latest_diff { cap_bytes(d, PERSIST_MAX_TEXT_BYTES); }
     snap
@@ -1341,6 +1379,7 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
             }
         }
     }
+    snap.items.shrink_to_fit();
     snap
 }
 
@@ -1752,7 +1791,8 @@ impl HarnessManager {
         let mut encoded = lock(&p.encoded);
         let (order, changed) = self.collect_persisted(&encoded);
         for snap in changed {
-            let json = serde_json::to_vec(&snap).map_err(|e| format!("persist_encode: {e}"))?;
+            let mut json = serde_json::to_vec(&snap).map_err(|e| format!("persist_encode: {e}"))?;
+            json.shrink_to_fit();
             encoded.insert(snap.thread.thread_id, EncodedThread { epoch: snap.epoch, seq: snap.seq, json });
         }
         encoded.retain(|id, _| order.contains(id));
@@ -2397,8 +2437,6 @@ impl HarnessManager {
             turn_clock: None,
             alerted_turns: HashSet::new(),
         });
-        drop(threads);
-        self.start_reaper();
         Ok(())
     }
 
@@ -2779,22 +2817,24 @@ impl HarnessManager {
     }
 
     pub fn reap_idle(&self, idle: Duration) -> usize {
-        let quiet = move |t: &ThreadRuntime| {
+        let quiet = move |t: &ThreadRuntime, p: &Pipe| {
             let s = &t.state.snapshot;
-            t.ready && s.thread.provider != Provider::Codex && s.thread.active_turn_id.is_none()
-                && s.pending_approvals.is_empty() && t.last_activity.elapsed() >= idle
+            let limit = if p.background.load(Ordering::Relaxed) { idle.max(BACKGROUND_IDLE_TIMEOUT) } else { idle };
+            t.ready && !t.closing && s.thread.provider != Provider::Codex && s.thread.active_turn_id.is_none()
+                && s.pending_approvals.is_empty() && (s.thread.native_resume_id.is_some() || t.last_started.is_none())
+                && t.last_activity.elapsed() >= limit && !p.in_flight()
         };
         let mut queued = 0;
         let threads = self.threads();
         let children = lock(&self.inner.children);
         for (id, t) in threads.iter() {
-            if !quiet(t) || !children.get(&t.generation).is_some_and(|p| p.alive()) { continue; }
+            if !children.get(&t.generation).is_some_and(|p| p.alive() && quiet(t, p)) { continue; }
             let (m, tid) = (self.clone(), id.clone());
             let job: Job = Box::pin(async move {
                 let pipe = {
                     let threads = m.threads();
-                    let Some(t) = threads.get(&tid).filter(|t| quiet(t)) else { return };
-                    lock(&m.inner.children).get(&t.generation).cloned()
+                    let Some(t) = threads.get(&tid) else { return };
+                    lock(&m.inner.children).get(&t.generation).filter(|p| quiet(t, p)).cloned()
                 };
                 if let Some(pipe) = pipe {
                     m.revoke_claude_api_session(&tid);
@@ -2803,6 +2843,11 @@ impl HarnessManager {
             });
             queued += usize::from(t.job_tx().try_send(job).is_ok());
         }
+        drop(children);
+        drop(threads);
+        // A pipe whose monitor panicked. One that is only being torn down stays, as `shutdown` and `discard` wait for it.
+        let dead: Vec<_> = lock(&self.inner.children).extract_if(|_, p| p.reaped.has_changed().is_err()).collect();
+        for (_, p) in dead { p.stop.send_replace(true); }
         queued
     }
 
@@ -3300,6 +3345,7 @@ impl HarnessManager {
         let thread = self.summary(id)?;
         self.authorize_turn(&thread.settings)?;
         if question.trim().is_empty() { return Err("empty_question".into()); }
+        if let Some(r) = self.threads_mut().get_mut(id) { r.last_activity = Instant::now(); }
         let pipe = match self.pipe(id) {
             Ok(p) if thread.provider == Provider::Claude => p,
             _ => return Err(claude::SIDE_QUESTION_UNSUPPORTED.into()),
@@ -3544,6 +3590,8 @@ impl HarnessManager {
             return match settings { Some(settings) => self.apply_settings(id, settings).await, None => Ok(()) };
         }
         let before = old.cli_sessions.iter().find(|s| s.provider == provider);
+        // The full name behind an alias such as `sonnet`, unless another model is asked for now.
+        let resolved = before.filter(|s| settings.as_ref().is_none_or(|n| n.model() == s.settings.model())).and_then(|s| s.model.clone());
         let settings = settings.or_else(|| before.map(|s| s.settings.clone())).unwrap_or_else(|| ProviderSettings::default_for(provider));
         // API credit billing is turned on by itself, never as part of a switch.
         if settings.api_credit_account_id().is_some() { return Err("unsupported_in_api_mode".into()); }
@@ -3587,7 +3635,7 @@ impl HarnessManager {
             marker = Some(cli_switch_marker(snap, old.provider, provider));
             thread.provider = provider;
             thread.native_resume_id = native;
-            thread.model = settings.model().map(str::to_owned).or(model);
+            thread.model = resolved.or_else(|| settings.model().map(str::to_owned)).or(model);
             thread.settings = settings;
             thread.status = ThreadRunStatus::Idle;
             (thread.last_error, thread.interrupted_reason, thread.api_credit_route) = (None, None, None);
@@ -4364,5 +4412,97 @@ mod tests {
         assert_eq!((read(&both[0].1), read(&both[1].1)), (damaged.clone(), torn));
         assert_eq!(std::fs::metadata(&both[1].1).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn claude_chat(m: &HarnessManager, settings: ProviderSettings, model: Option<&str>) -> String {
+        let id = uid();
+        let s = HarnessManager::new_summary(id.clone(), None, Provider::Claude, "Chat".into(), None, settings, model.map(str::to_owned), true);
+        m.insert(s, uid()).unwrap();
+        m.threads_mut().get_mut(&id).unwrap().ready = true;
+        id
+    }
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+    async fn torn_down(p: &Pipe) {
+        let mut reaped = p.reaped.clone();
+        assert!(timeout(Duration::from_secs(3), reaped.wait_for(|done| *done)).await.expect("the pipe never ended").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pipe_ends_when_its_cli_exits_with_stdout_still_open() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let p = Pipe::spawn(sh("sleep 5 & exit 0"), &m, PipeOwner::Codex, |_, _, _| {}).unwrap();
+        assert!(m.inner.reaping.load(Ordering::Acquire), "a process starts the reaper");
+        torn_down(&p).await;
+        assert!(!p.alive() && !lock(&m.inner.children).contains_key(&p.generation));
+    }
+
+    #[tokio::test]
+    async fn the_reaper_spares_requests_background_work_and_unresumable_chats() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = claude_chat(&m, ProviderSettings::default_for(Provider::Claude), None);
+        let p = Pipe::spawn(sh("cat >/dev/null"), &m, PipeOwner::Claude(&id, None), |_, _, _| {}).unwrap();
+        let (sender, waiter) = oneshot::channel();
+        lock(&p.pending).insert("c1".into(), Reply { sender, starting_thread: None });
+        assert_eq!(m.reap_idle(Duration::ZERO), 0, "someone waits for a reply");
+        drop(waiter);
+
+        p.background.store(true, Ordering::Relaxed);
+        assert_eq!(m.reap_idle(Duration::ZERO), 0, "background work is under way");
+        p.background.store(false, Ordering::Relaxed);
+
+        m.threads_mut().get_mut(&id).unwrap().last_started = Some("t1".into());
+        assert_eq!(m.reap_idle(Duration::ZERO), 0, "the conversation could not be resumed");
+        m.threads_mut().get_mut(&id).unwrap().state.snapshot.thread.native_resume_id = Some("native-1".into());
+
+        assert!(p.alive() && lock(&p.pending).len() == 1);
+        assert_eq!(m.reap_idle(Duration::ZERO), 1, "nobody waits for the reply that is left");
+        torn_down(&p).await;
+        m.shutdown().await;
+    }
+
+    #[test]
+    fn background_work_is_recognised_by_its_tool_result() {
+        let user = |result: &Value| launched_background(&json!({"type":"user","tool_use_result":result}));
+        for r in [json!({"isAsync":true}), json!({"status":"async_launched"}), json!({"backgroundTaskId":"b1"}), json!({"backgroundOutputPath":"/tmp/b1"})] {
+            assert!(user(&r), "{r}");
+        }
+        for r in [json!({"stdout":"ok","isAsync":false,"status":"completed","backgroundTaskId":null}), json!("async_launched"), json!([]), Value::Null] {
+            assert!(!user(&r), "{r}");
+        }
+        assert!(!launched_background(&json!({"type":"assistant","tool_use_result":{"isAsync":true}})));
+    }
+
+    #[test]
+    fn persisted_metadata_strings_are_capped() {
+        let thread = HarnessManager::new_summary(
+            uid(), None, Provider::Claude, "Big".into(), None, ProviderSettings::default_for(Provider::Claude), None, true,
+        );
+        let big = "가".repeat(PERSIST_MAX_TEXT_BYTES);
+        let capped = &big[..big.floor_char_boundary(PERSIST_MAX_TEXT_BYTES)];
+        let meta = |text: &str| json!({"block":{"input":{"content":text,"edits":[text, "short", 7, true, null]}}});
+        let live = ThreadSnapshot {
+            epoch: thread.epoch.clone(), thread, seq: 0, pending_approvals: vec![],
+            items: vec![item("tool".into(), None, ChatItemKind::ToolCall, meta(&big))],
+            latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
+        };
+        assert!(snapshot_for_disk(&live).items[0].metadata == meta(capped), "strings are cut and the shape is kept");
+        assert!(live.items[0].metadata == meta(&big), "the open chat keeps everything");
+    }
+
+    #[tokio::test]
+    async fn a_returning_cli_keeps_its_resolved_model() {
+        const FULL: &str = "claude-sonnet-5-6";
+        let claude = |model: &str| ProviderSettings::Claude(ClaudeSettings { model: Some(model.into()), ..Default::default() });
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = claude_chat(&m, claude("sonnet"), Some(FULL));
+        for (n, (settings, shown)) in [(None, FULL), (Some(claude("sonnet")), FULL), (Some(claude("opus")), "opus")].into_iter().enumerate() {
+            m.switch_cli(&id, Provider::Codex, None, &format!("away-{n}")).await.unwrap();
+            let back = m.switch_cli(&id, Provider::Claude, settings, &format!("back-{n}")).await.unwrap();
+            assert_eq!(back.model.as_deref(), Some(shown), "return {n}");
+        }
     }
 }
