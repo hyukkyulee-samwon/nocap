@@ -207,6 +207,23 @@ mod dec25 {
     }
 
     #[test]
+    fn a_setting_saved_during_manifest_recovery_is_kept() {
+        let t = TempDir::new();
+        for i in 0..40 { t.write(&format!("home/.codex/sessions/{i}.jsonl"), codex_session(&format!("s{i}"), "prompt")); }
+        sync(&t);
+        let dir = t.path("vault");
+        for round in 0..60 {
+            let auto_sync = round % 2 == 0;
+            fs::write(dir.join("manifest.json"), format!("{{\"schema_version\":1,\"auto_sync\":{},", !auto_sync)).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| vault::get_vault_status_at(&dir));
+                s.spawn(|| vault::update_vault_settings_at(&dir, Some(auto_sync), None, None).unwrap());
+            });
+            assert_eq!(vault::load_manifest_at(&dir).auto_sync, auto_sync, "round {round}");
+        }
+    }
+
+    #[test]
     fn unreadable_transcripts_are_retried_until_they_can_be_archived() {
         let t = TempDir::new();
         let good = zst(&codex_session("z", "compressed prompt"));
@@ -403,7 +420,7 @@ mod dec25 {
         assert_eq!(harness.list_threads().len(), 2, "fixture restored");
 
         let auth = RemoteAuthStore::new();
-        let (writer, viewer) = (pair(&auth, true), pair(&auth, false));
+        let (writer, viewer, other_writer) = (pair(&auth, true), pair(&auth, false), pair(&auth, true));
         let bridge = chat_api::remote_bridge_with(Weak::new(), &harness, auth.clone(), dir.clone(), Arc::default());
         let router = build_remote_router(auth, bridge);
         let get = async |token: &str, id: &str| call(&router, token, "GET", &format!("/api/remote/attachments/{id}"), &[], "").await;
@@ -419,7 +436,7 @@ mod dec25 {
             }
         }
 
-        // A named `.json` body is the file itself, and stays staged for write devices only.
+        // A named `.json` body is the file itself, and stays staged for the device that sent it only.
         let raw = br#"{"ok":true}"#.as_slice();
         let named = [("x-attachment-name", "config.json"), ("content-type", "application/json")];
         let res = call(&router, &writer, "POST", "/api/remote/attachments", &named, raw).await;
@@ -428,7 +445,7 @@ mod dec25 {
         assert_eq!(staged["name"], "config.json");
         let staged = staged["id"].as_str().unwrap();
         assert_eq!(bytes(get(&writer, staged).await).await, raw);
-        assert_eq!(get(&viewer, staged).await.status(), StatusCode::NOT_FOUND);
+        for token in [&viewer, &other_writer] { assert_eq!(get(token, staged).await.status(), StatusCode::NOT_FOUND); }
         assert_eq!(call(&router, &viewer, "POST", "/api/remote/attachments", &named, raw).await.status(), StatusCode::FORBIDDEN);
 
         let legacy = json!({"name": "note.txt", "mime": "text/plain", "data_base64": "aGVsbG8="}).to_string();
@@ -456,12 +473,13 @@ mod dec25 {
     fn staged_uploads_expire_and_stay_bounded() {
         let (staged, start) = (StagedUploads::default(), Instant::now());
         staged.record("phone", "first", start);
-        assert!(staged.contains("first", start + StagedUploads::TTL - Duration::from_secs(1)));
-        assert!(!staged.contains("first", start + StagedUploads::TTL));
+        let almost = start + StagedUploads::TTL - Duration::from_secs(1);
+        assert!(staged.contains("phone", "first", almost) && !staged.contains("tablet", "first", almost));
+        assert!(!staged.contains("phone", "first", start + StagedUploads::TTL));
         for i in 0..=StagedUploads::MAX { staged.record("phone", &i.to_string(), start + Duration::from_millis(i as u64)); }
         let now = start + Duration::from_secs(1);
-        assert!(!staged.contains("0", now), "oldest is evicted");
-        assert!((1..=StagedUploads::MAX).all(|i| staged.contains(&i.to_string(), now)));
+        assert!(!staged.contains("phone", "0", now), "oldest is evicted");
+        assert!((1..=StagedUploads::MAX).all(|i| staged.contains("phone", &i.to_string(), now)));
     }
 
     type Bf<'a, T> = BridgeFuture<'a, T>;
@@ -469,7 +487,7 @@ mod dec25 {
 
     /// Records queued prompts; the first `failures` attempts fail.
     #[derive(Default)]
-    struct QueueBridge { queued: Mutex<Vec<String>>, failures: Mutex<usize> }
+    struct QueueBridge { queued: Mutex<Vec<String>>, failures: Mutex<usize>, looking_up: tokio::sync::Notify, found: Option<tokio::sync::Notify> }
     impl RemoteBridge for QueueBridge {
         fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async { Vec::new() }) }
         fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> { Box::pin(async { Vec::new() }) }
@@ -478,6 +496,7 @@ mod dec25 {
         fn queue_session_prompt(&self, _: AuthenticatedDevice, _: Provider, _: String, prompt: String) -> Bf<'_, Result<String, String>> {
             Box::pin(async move {
                 tokio::task::yield_now().await;
+                if let Some(found) = &self.found { self.looking_up.notify_one(); found.notified().await; }
                 let mut failures = self.failures.lock().unwrap();
                 if *failures > 0 { *failures -= 1; return Err("busy".into()); }
                 let mut queued = self.queued.lock().unwrap();
@@ -544,6 +563,24 @@ mod dec25 {
         let retry = json!({"prompt": "again", "command_id": "c2"});
         assert_eq!((queue(&phone, retry.clone()).await.0, count()), (StatusCode::CONFLICT, 4));
         assert_eq!((queue(&phone, retry).await.0, count()), (StatusCode::OK, 5));
+    }
+
+    #[tokio::test]
+    async fn revoking_a_device_stops_the_prompt_it_is_queueing() {
+        let auth = RemoteAuthStore::new();
+        let phone = pair(&auth, true);
+        let device = auth.verify_bearer(&[&format!("Bearer {phone}")]).unwrap().device_id;
+        let bridge = Arc::new(QueueBridge { found: Some(tokio::sync::Notify::new()), ..Default::default() });
+        let router = build_remote_router(auth.clone(), bridge.clone());
+        let body = json!({"prompt": "run tests", "command_id": "c1"}).to_string();
+        let send = call(&router, &phone, "POST", "/api/remote/sessions/codex/s1/queue", &[("content-type", "application/json")], body);
+        let revoke = async { bridge.looking_up.notified().await; assert!(auth.revoke_device(&device)); };
+        let (res, ()) = tokio::join!(send, revoke);
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        // The session is found only now. The request outlives its connection, but not the pairing.
+        bridge.found.as_ref().unwrap().notify_one();
+        for _ in 0..50 { tokio::task::yield_now().await; }
+        assert_eq!(bridge.queued.lock().unwrap().len(), 0);
     }
 
     #[tokio::test]

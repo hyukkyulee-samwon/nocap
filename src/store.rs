@@ -256,8 +256,18 @@ impl Store {
             let unshared = |key: &dyn Fn(&AccountRecord) -> Option<String>| {
                 key(&gone).filter(|v| !s.accounts.iter().any(|a| a.provider == gone.provider && key(a).as_ref() == Some(v)))
             };
-            let (ext_id, email) = (unshared(&ext_id), unshared(&email));
-            s.record_removed_login(gone.provider, ext_id.as_deref(), email.as_deref(), Utc::now());
+            // A Codex login is its workspace id. Another workspace on the same email was not deleted.
+            let by_id_only = gone.provider == ProviderKind::Codex && ext_id(&gone).is_some_and(|v| !v.is_empty());
+            let (ext_id, email) = (unshared(&ext_id), if by_id_only { None } else { unshared(&email) });
+            // A manual entry holds no login, so there is nothing to keep discovery from finding.
+            if gone.source != AccountSource::Manual || gone.credentials.is_some() {
+                s.record_removed_login(gone.provider, ext_id.as_deref(), email.as_deref(), Utc::now());
+            }
+            // The switch history keeps the event but not whose account it was: labels are often the email.
+            for r in &mut s.switch_audit {
+                if r.from_account_id.as_deref() == Some(id) { (r.from_account_id, r.from_label) = (None, None); }
+                if r.to_account_id.as_deref() == Some(id) { (r.to_account_id, r.to_label) = (None, None); }
+            }
             (true, true)
         }).await
     }

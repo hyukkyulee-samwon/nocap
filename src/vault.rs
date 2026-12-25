@@ -434,9 +434,15 @@ fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
             cache_manifest(path, stamp, &manifest);
             manifest
         }
-        // No manifest but shards on disk means an earlier recovery could not save one. The next sync
-        // writes it; saving here could overwrite a sync that is still in progress.
-        Ok(None) => Arc::new(rebuild_manifest_from_shards(vault_dir)),
+        Ok(None) => {
+            // A recovery in progress has moved the damaged file away and is about to save its replacement,
+            // settings included. Wait for it rather than starting over with the defaults.
+            let _guard = MANIFEST_RECOVERY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(Some(manifest)) = read_manifest_file(&path) { return Arc::new(manifest); }
+            // Still none, but shards on disk means an earlier recovery could not save one. The next sync
+            // writes it; saving here could overwrite a sync that is still in progress.
+            Arc::new(rebuild_manifest_from_shards(vault_dir))
+        }
         Err(_) => recover_corrupt_manifest(vault_dir, path),
     }
 }

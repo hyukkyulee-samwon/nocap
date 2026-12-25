@@ -531,7 +531,14 @@ async fn queue_session_prompt(
     let queued = tokio::spawn(async move {
         let mut outcome = outcome.lock().await;
         if let Some(message) = outcome.as_ref() { return Ok(message.clone()); }
-        let message = s.bridge.queue_session_prompt(dev, p, id, prompt).await?;
+        // Outliving the connection must not mean outliving the pairing.
+        let (revocations, device_id) = (s.auth.subscribe_revocations(), dev.device_id.clone());
+        if !s.auth.is_active(&device_id) { return Err("not_found".into()); }
+        let message = tokio::select! {
+            biased;
+            () = revoked(&s.auth, &device_id, revocations) => return Err("not_found".into()),
+            queued = s.bridge.queue_session_prompt(dev, p, id, prompt) => queued?,
+        };
         *outcome = Some(message.clone());
         Ok(message)
     }).await;

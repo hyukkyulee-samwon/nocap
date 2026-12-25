@@ -601,10 +601,11 @@ fn gate_binds_to_the_active_local_login_and_never_picks_an_inactive_backup() {
     }
     assert_eq!(evaluate_gate(&bot, &gate_ctx(&store, now)).selected_account_id.as_deref(), Some("b"));
 
-    // A disabled account is not a usable principal and must not lock out the provider.
+    // Disabling A in nocap does not log the CLI out of it: a run admitted for B would still bill A.
     store.accounts[0].enabled = false;
     let disabled = evaluate_gate_with_active(&bot, &gate_ctx(&store, now), &a_active);
-    assert_eq!(disabled.selected_account_id.as_deref(), Some("b"));
+    assert_eq!((disabled.admitted, disabled.deny_reason), (false, Some(GateDenyReason::NoMatchingAccounts)));
+    assert_eq!(disabled.candidates.iter().find(|c| c.account_id == "b").unwrap().detail, NOT_ACTIVE_DETAIL);
 }
 
 #[tokio::test]
@@ -741,11 +742,11 @@ async fn api_credit_runs_go_through_the_local_proxy_and_scrub_its_token() {
 #[tokio::test]
 async fn run_costs_are_metered_and_enforce_the_daily_spend_cap() {
     let ws = TempWorkspace::new("spend");
-    let usage = r#"{"usage":{"input_tokens":200000,"output_tokens":50000}}"#;
-    for (stdout, cap, exact) in [
-        (r#"{"type":"result","total_cost_usd":0.6}"#, 0.5, Some(0.6)),
-        (usage, 0.01, None),
-        ("plain text answer with no usage report", 0.000_001, None),
+    // Whatever a bot prints is model output. Numbers in it are not its bill, in either direction.
+    for (stdout, cap) in [
+        (r#"{"type":"result","total_cost_usd":100}"#, 0.000_001),
+        (r#"{"usage":{"input_tokens":200000,"output_tokens":50000},"cost_usd":0.000000001}"#, 0.000_001),
+        ("plain text answer", 0.000_001),
     ] {
         let host = healthy_host();
         let mgr = manager(&ws, &host, ws.cli(&format!("echo '{stdout}'")));
@@ -755,10 +756,7 @@ async fn run_costs_are_metered_and_enforce_the_daily_spend_cap() {
 
         let run = run_to_end(&mgr, &id).await;
         let cost = run.est_cost_usd.expect("finished runs are metered");
-        assert!(cost.is_finite() && cost > 0.0);
-        if let Some(exact) = exact {
-            assert!((cost - exact).abs() < 1e-9, "{cost}");
-        }
+        assert!(cost > 0.000_001 && cost < 0.01, "{stdout}: {cost}");
         let spent = mgr.get_bot(&id).await.unwrap().spend_today_usd;
         assert!((spent - cost).abs() < 1e-9, "{stdout}: spent {spent}, cost {cost}");
         assert!(spent >= cap, "{stdout}: {spent}");
@@ -1183,6 +1181,12 @@ fn relay_readiness_judges_the_active_login_not_a_healthy_backup() {
     assert_eq!(check(0.0, 30.0, true, Some("a")), err("target_banked_reset_required"));
 
     assert_eq!(check(80.0, 30.0, false, Some("a")), Ok(()));
+
+    // Disabled in nocap, but still the login the CLI would use.
+    let mut store = store_of(vec![account("a", ProviderKind::Claude, 80.0, reset), account("b", ProviderKind::Claude, 90.0, reset)]);
+    store.accounts[0].enabled = false;
+    let ready = |active| relay::check_target_dispatch_readiness(&claude_dashboard(&store, active), Provider::Claude);
+    assert_eq!((ready(Some("a")), ready(Some("b"))), (err("target_not_ready"), Ok(())));
     assert_eq!(check(0.0, 0.0, false, Some("b")), Ok(()));
     assert_eq!(check(0.0, 0.0, false, None), Ok(()), "no active login keeps the fallback");
 }

@@ -1039,6 +1039,11 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let session_mode = acc.session_5h_mode();
         let mut windows = acc.windows.clone();
         if session_mode == Session5hMode::WeeklyOnly { windows.retain(|w| !is_primary_5h_window(w)); }
+        let weekly_elapsed = find_primary_windows_at(acc.provider, &windows, now).1.is_some_and(|w| w.is_elapsed_at(now));
+        // No sync can confirm a refill for a login that stopped working, so its last known numbers stand.
+        if acc.last_error.as_deref().is_some_and(is_auth_error) {
+            for w in windows.iter_mut().filter(|w| w.is_elapsed_at(now)) { w.resets_at = None; }
+        }
         let (session_win, weekly_win) = find_primary_windows_at(acc.provider, &windows, now);
         let session_rem = session_win.and_then(|w| w.effective_remaining_pct_at(now));
         let weekly_rem = weekly_win.and_then(|w| w.effective_remaining_pct_at(now));
@@ -1082,7 +1087,6 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
             }
         });
         let global_24h = active_global_reset.is_some_and(|ur| global_reset_within_24h(ur, now));
-        let weekly_elapsed = weekly_win.is_some_and(|w| w.is_elapsed_at(now));
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
         let has_usable_banked_now = !subscription_ended && !global_24h && !weekly_elapsed && banked.iter().any(|b| {

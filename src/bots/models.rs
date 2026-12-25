@@ -956,11 +956,12 @@ pub trait BotHost: Send + Sync + 'static {
     fn retract_needs_you(&self, _item_id: &str) {}
 
     /// Account ids that are the live local CLI login (the principal a spawned CLI actually bills).
+    /// Disabled accounts are included: the CLI would still bill them.
     fn active_local_account_ids(&self, store: &PersistedStore) -> std::collections::HashSet<String> {
         crate::advisor::build_dashboard(store, crate::models::NewsSnapshot::default(), "en")
             .accounts
             .into_iter()
-            .filter(|a| a.enabled && a.is_active_local)
+            .filter(|a| a.is_active_local)
             .map(|a| a.id)
             .collect()
     }
