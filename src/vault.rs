@@ -336,6 +336,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         set_private_file_perms(&tmp);
         f.write_all(bytes)?;
         f.flush()?;
+        f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
@@ -376,6 +377,8 @@ fn load_manifest_shared(vault_dir: &Path) -> Arc<VaultManifest> {
         return Arc::default();
     };
     let Ok(manifest) = serde_json::from_str::<VaultManifest>(&raw) else {
+        let bak = path.with_extension(format!("json.corrupt.{}.bak", Utc::now().timestamp()));
+        let _ = fs::copy(&path, &bak);
         return Arc::default();
     };
     let manifest = Arc::new(manifest);
@@ -436,12 +439,33 @@ fn for_each_shard_line(
 }
 
 fn read_month_shard(vault_dir: &Path, month: &str) -> io::Result<Vec<VaultSessionRecord>> {
+    use std::io::BufRead;
+    let path = month_shard_path(vault_dir, month);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(&path)?;
+    let decoder = ruzstd::decoding::StreamingDecoder::new(io::BufReader::with_capacity(256 * 1024, file))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd shard init ({month}): {e}")))?;
+    let mut reader = io::BufReader::with_capacity(256 * 1024, decoder);
+    let mut buf = Vec::with_capacity(8192);
     let mut records = Vec::new();
-    for_each_shard_line(vault_dir, month, |line| {
-        if let Ok(rec) = serde_json::from_str::<VaultSessionRecord>(line) {
-            records.push(rec);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
         }
-    })?;
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let rec = serde_json::from_slice::<VaultSessionRecord>(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("corrupt shard record ({month}): {e}")))?;
+        records.push(rec);
+    }
     Ok(records)
 }
 
@@ -493,6 +517,7 @@ const SECRET_PREFIX_GROUPS: &[(&str, &[(&str, usize)])] = &[
     ("xox", &[("xoxb-", 18), ("xoxp-", 18), ("xoxa-", 18), ("xoxr-", 18)]),
 ];
 
+#[optimize(speed)]
 fn redact_prefix_tokens<'a>(
     input: Cow<'a, str>,
     prefix: &str,
@@ -558,6 +583,7 @@ fn redact_pem_blocks<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     Cow::Owned(s)
 }
 
+#[optimize(speed)]
 fn redact_bearer_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains("Bearer ") {
         return input;
@@ -590,6 +616,7 @@ fn redact_bearer_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str>
     Cow::Owned(out)
 }
 
+#[optimize(speed)]
 fn redact_telegram_bot_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains(":AA") {
         return input;
@@ -628,6 +655,7 @@ fn redact_telegram_bot_tokens<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a
     Cow::Owned(out)
 }
 
+#[optimize(speed)]
 fn redact_aws_keys<'a>(input: Cow<'a, str>, hits: &mut u64) -> Cow<'a, str> {
     if !input.contains("AKIA") {
         return input;
@@ -708,6 +736,7 @@ pub fn redact_secrets_in_text(raw: &str) -> (String, u64) {
     (cleaned.into_owned(), hits)
 }
 
+#[optimize(speed)]
 fn redact_secrets_cow(raw: Cow<'_, str>) -> (Cow<'_, str>, u64) {
     let mut hits = 0u64;
     let mut s = strip_inline_base64_data_uris(raw);
@@ -1156,36 +1185,34 @@ fn extract_codex_vault_session(
                     Some("user") => {
                         if let Some(clean) = payload.get("content").and_then(extract_codex_user_text)
                             && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+                            && last_user_text.as_deref() != Some(text.as_str())
                         {
-                            if last_user_text.as_deref() != Some(text.as_str()) {
-                                last_user_text = Some(text.clone());
-                                last_asst_text = None;
-                                pending_tools.clear();
-                                turns.push(VaultTurn {
-                                    role: "user".into(),
-                                    ts,
-                                    text,
-                                    model: None,
-                                    tools: Vec::new(),
-                                });
-                            }
+                            last_user_text = Some(text.clone());
+                            last_asst_text = None;
+                            pending_tools.clear();
+                            turns.push(VaultTurn {
+                                role: "user".into(),
+                                ts,
+                                text,
+                                model: None,
+                                tools: Vec::new(),
+                            });
                         }
                     }
                     Some("assistant") => {
                         if let Some(raw) = payload.get("content").and_then(extract_codex_assistant_text)
                             && let Some(text) = sanitize_turn_text(&raw, redact_secrets, &mut redactions)
+                            && last_asst_text.as_deref() != Some(text.as_str())
                         {
-                            if last_asst_text.as_deref() != Some(text.as_str()) {
-                                last_asst_text = Some(text.clone());
-                                let attached_tools = std::mem::take(&mut pending_tools);
-                                turns.push(VaultTurn {
-                                    role: "assistant".into(),
-                                    ts,
-                                    text,
-                                    model: cur_model.clone(),
-                                    tools: attached_tools,
-                                });
-                            }
+                            last_asst_text = Some(text.clone());
+                            let attached_tools = std::mem::take(&mut pending_tools);
+                            turns.push(VaultTurn {
+                                role: "assistant".into(),
+                                ts,
+                                text,
+                                model: cur_model.clone(),
+                                tools: attached_tools,
+                            });
                         }
                     }
                     _ => {}
@@ -1195,36 +1222,34 @@ fn extract_codex_vault_session(
                 if let Some(raw) = payload.get("message").and_then(Value::as_str)
                     && let Some(clean) = clean_human_text(raw)
                     && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+                    && last_user_text.as_deref() != Some(text.as_str())
                 {
-                    if last_user_text.as_deref() != Some(text.as_str()) {
-                        last_user_text = Some(text.clone());
-                        last_asst_text = None;
-                        pending_tools.clear();
-                        turns.push(VaultTurn {
-                            role: "user".into(),
-                            ts,
-                            text,
-                            model: None,
-                            tools: Vec::new(),
-                        });
-                    }
+                    last_user_text = Some(text.clone());
+                    last_asst_text = None;
+                    pending_tools.clear();
+                    turns.push(VaultTurn {
+                        role: "user".into(),
+                        ts,
+                        text,
+                        model: None,
+                        tools: Vec::new(),
+                    });
                 }
             }
             "event_msg" if payload_type == "agent_message" => {
                 if let Some(raw) = payload.get("message").and_then(Value::as_str)
                     && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
+                    && last_asst_text.as_deref() != Some(text.as_str())
                 {
-                    if last_asst_text.as_deref() != Some(text.as_str()) {
-                        last_asst_text = Some(text.clone());
-                        let attached_tools = std::mem::take(&mut pending_tools);
-                        turns.push(VaultTurn {
-                            role: "assistant".into(),
-                            ts,
-                            text,
-                            model: cur_model.clone(),
-                            tools: attached_tools,
-                        });
-                    }
+                    last_asst_text = Some(text.clone());
+                    let attached_tools = std::mem::take(&mut pending_tools);
+                    turns.push(VaultTurn {
+                        role: "assistant".into(),
+                        ts,
+                        text,
+                        model: cur_model.clone(),
+                        tools: attached_tools,
+                    });
                 }
             }
             _ => {}
@@ -1380,6 +1405,8 @@ fn extract_antigravity_vault_session(
     ))
 }
 
+#[inline]
+#[optimize(speed)]
 fn fast_extract_ascii_str<'a>(line: &'a str, key_quoted: &str) -> Option<&'a str> {
     let idx = line.find(key_quoted)?;
     let rest = line[idx + key_quoted.len()..].trim_start();
@@ -1487,7 +1514,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     }
 
     // LPT schedule: parse largest files first across cores
-    to_parse.sort_by(|a, b| b.stamp.len.cmp(&a.stamp.len));
+    to_parse.sort_by_key(|a| std::cmp::Reverse(a.stamp.len));
     let parsed_files = to_parse.len();
 
     let workers = std::thread::available_parallelism()
@@ -1574,10 +1601,15 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                 }
             };
 
-            if should_write {
-                let clean_bytes = serialized_len(&ex.record);
-                let first_prompt = ex
-                    .record
+            let needs_manifest_entry = should_write || !manifest.sessions.contains_key(&key);
+            if needs_manifest_entry {
+                let record_ref = if should_write {
+                    &ex.record
+                } else {
+                    shard_map.get(&key).unwrap_or(&ex.record)
+                };
+                let clean_bytes = serialized_len(record_ref);
+                let first_prompt = record_ref
                     .turns
                     .iter()
                     .find(|t| t.role == "user")
@@ -1600,15 +1632,15 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                     key.clone(),
                     VaultSessionMeta {
                         session_key: key.clone(),
-                        provider: ex.record.provider.clone(),
-                        month: ex.record.month.clone(),
-                        started_at: ex.record.started_at,
-                        ended_at: ex.record.ended_at,
-                        project: ex.record.project.clone(),
-                        models: ex.record.models.clone(),
-                        user_turns: ex.record.user_turns,
-                        assistant_turns: ex.record.assistant_turns,
-                        tool_calls: ex.record.tool_calls,
+                        provider: record_ref.provider.clone(),
+                        month: record_ref.month.clone(),
+                        started_at: record_ref.started_at,
+                        ended_at: record_ref.ended_at,
+                        project: record_ref.project.clone(),
+                        models: record_ref.models.clone(),
+                        user_turns: record_ref.user_turns,
+                        assistant_turns: record_ref.assistant_turns,
+                        tool_calls: record_ref.tool_calls,
                         raw_bytes: prev_raw.max(ex.raw_bytes),
                         clean_bytes,
                         first_prompt,
@@ -1616,6 +1648,8 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                         source_paths,
                     },
                 );
+            }
+            if should_write {
                 shard_map.insert(key, ex.record);
                 shard_changed = true;
             }
@@ -1787,13 +1821,13 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
     };
 
     let mut providers: Vec<VaultProviderStats> = by_provider.into_values().collect();
-    providers.sort_by(|a, b| b.sessions.cmp(&a.sessions));
+    providers.sort_by_key(|a| std::cmp::Reverse(a.sessions));
 
     let mut months: Vec<VaultMonthShardInfo> = by_month.into_values().collect();
     months.sort_by(|a, b| b.month.cmp(&a.month));
 
     let mut newest_first: Vec<&VaultSessionMeta> = manifest.sessions.values().collect();
-    newest_first.sort_by(|a, b| b.ended_at.cmp(&a.ended_at));
+    newest_first.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
     let recent_sessions: Vec<VaultSessionMeta> =
         newest_first.into_iter().take(20).cloned().collect();
 
@@ -1852,11 +1886,22 @@ fn make_snippet(text: &str, query_lower: &str) -> String {
     let Some(byte_pos) = lower.find(query_lower) else {
         return preview_text(text);
     };
-    // Map byte position in `lower` roughly to char index (safe for Hangul + ASCII)
-    let prefix_chars = lower[..byte_pos].chars().count();
+    // Map byte position in `lower` back to the exact character index in `text`,
+    // staying panic-free even when case-folding expands codepoints (e.g. 'İ', 'ß').
     let chars: Vec<char> = text.chars().collect();
-    let start = prefix_chars.saturating_sub(42);
-    let end = (prefix_chars + query_lower.chars().count() + 88).min(chars.len());
+    let mut lower_bytes = 0usize;
+    let mut hit_idx = chars.len();
+    for (ci, &ch) in chars.iter().enumerate() {
+        if lower_bytes >= byte_pos {
+            hit_idx = ci;
+            break;
+        }
+        for lc in ch.to_lowercase() {
+            lower_bytes += lc.len_utf8();
+        }
+    }
+    let start = hit_idx.saturating_sub(42);
+    let end = (hit_idx + query_lower.chars().count() + 88).min(chars.len());
     let mut s: String = chars[start..end].iter().collect();
     s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if start > 0 {
@@ -1909,7 +1954,7 @@ fn search_month_shard(
         }
         if matched_turn.is_none()
             && !rec.turns.is_empty()
-            && rec.project.as_deref().is_some_and(|p| matches(p))
+            && rec.project.as_deref().is_some_and(matches)
         {
             matched_turn = Some(0);
         }
@@ -2034,7 +2079,7 @@ pub fn search_vault_at(
         }
     }
 
-    hits.sort_by(|a, b| b.turn_ts.cmp(&a.turn_ts));
+    hits.sort_by_key(|a| std::cmp::Reverse(a.turn_ts));
     Ok(VaultSearchResponse {
         query: trimmed,
         total_hits,
@@ -2053,6 +2098,7 @@ pub fn export_vault_to_downloads(format: VaultExportFormat) -> io::Result<VaultE
     export_vault_to_dir(&default_vault_dir(), &out_dir, format)
 }
 
+#[optimize(size)]
 pub fn export_vault_to_dir(
     vault_dir: &Path,
     out_dir: &Path,
@@ -2361,6 +2407,20 @@ mod tests {
             assert_eq!(msgs[1]["role"], "assistant");
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snippet_handles_unicode_casefold_expansion_and_corrupt_shard_never_overwrites() {
+        let expanding = format!("{} target_needle tail", "İ".repeat(60));
+        let snippet = make_snippet(&expanding, "target_needle");
+        assert!(snippet.contains("target_needle"));
+
+        let root = temp_test_dir("corrupt-guard");
+        let vault_dir = root.join("vault");
+        ensure_private_dir(&months_dir(&vault_dir)).unwrap();
+        fs::write(month_shard_path(&vault_dir, "2026-12"), b"not valid zstd").unwrap();
+        assert!(read_month_shard(&vault_dir, "2026-12").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

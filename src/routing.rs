@@ -285,6 +285,7 @@ fn model_pool<'a>(
     }
 }
 
+#[optimize(speed)]
 pub fn resolve_model_quota(
     acc: &PublicAccount,
     requested_model: Option<&str>,
@@ -323,7 +324,7 @@ pub fn is_account_depleted_for_failover(
 fn burn_pct(est: &TokenEstimate, mins: f64) -> Option<f64> {
     let daily = est.burn_pace.as_ref()?.avg_daily_tokens;
     (daily > 0 && est.weekly_capacity_tokens > 0)
-        .then(|| 100.0 * daily as f64 / est.weekly_capacity_tokens as f64 * (mins / 1440.0))
+        .then_some(100.0 * daily as f64 / est.weekly_capacity_tokens as f64 * (mins / 1440.0))
 }
 
 fn predict(
@@ -535,6 +536,7 @@ pub(crate) fn next_recommendations<'a>(
         .map(|c| c.rec)
 }
 
+#[optimize(speed)]
 pub fn plan_execution(dash: &DashboardResponse, query: &RoutingQuery) -> ExecutionPlan {
     let mut choices = candidates(dash, query, false).peekable();
     let matched_task = choices.peek().is_some();
@@ -849,7 +851,7 @@ mod tests {
             resolve_record_model_quota(&acc, Some("sonnet")).remaining_pct,
             Some(20.0)
         );
-        acc.windows.remove(0);
+        assert!(acc.windows.try_remove(0).is_some());
         assert!(!resolve_record_model_quota(&acc, None).is_known);
     }
 

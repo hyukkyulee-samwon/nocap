@@ -45,10 +45,10 @@ async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u6
     }
     let resp = req.send().await.map_err(|e| (false, format!("Update check failed: {e}")))?;
     let status = resp.status();
-    if status == StatusCode::NOT_MODIFIED {
-        if let Some(c) = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-            return Ok(Arc::clone(&c.body));
-        }
+    if status == StatusCode::NOT_MODIFIED
+        && let Some(c) = github_cache().lock().unwrap_or_else(|e| e.into_inner()).get(url)
+    {
+        return Ok(Arc::clone(&c.body));
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return Err((true, format!("GitHub API HTTP {status}")));
@@ -543,6 +543,7 @@ impl UpdateManager {
 
     async fn set_progress(&self, msg: &str) { self.inner.write().await.progress = Some(msg.to_owned()); }
 
+    #[optimize(size)]
     async fn install_from_release_zip(&self, http: &Client, url: &str) -> Result<String, String> {
         if !url.starts_with(&format!("https://github.com/{GITHUB_REPO}/releases/download/")) {
             return Err("Refusing update from untrusted URL".into());
@@ -555,6 +556,7 @@ impl UpdateManager {
         res
     }
 
+    #[optimize(size)]
     async fn download_extract_and_schedule(&self, http: &Client, url: &str, tmp_dir: &Path) -> Result<String, String> {
         const MAX_ZIP_BYTES: u64 = 150 * 1024 * 1024;
         let zip_path = tmp_dir.join("nocap.zip");
@@ -593,6 +595,7 @@ impl UpdateManager {
         Ok("Update ready! Restarting nocap...".into())
     }
 
+    #[optimize(size)]
     async fn install_from_git_repo(&self, repo_dir: &str) -> Result<String, String> {
         let (repo, path_env) = (Path::new(repo_dir), enriched_path());
         ensure_clean_main(repo).await?;
@@ -767,6 +770,7 @@ async fn schedule_swap_and_relaunch_async(staged: Option<PathBuf>, cleanup: Opti
         .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
 }
 
+#[optimize(size)]
 fn render_relaunch_script(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path, log_path: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -844,6 +848,7 @@ rm -f "$0"
     )
 }
 
+#[optimize(size)]
 fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path) -> Result<(), String> {
     if target_app.extension().and_then(|e| e.to_str()) != Some("app") {
         return Err("Refusing swap on non-.app target path".into());
@@ -868,6 +873,7 @@ fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&P
     Ok(())
 }
 
+#[optimize(size)]
 pub async fn run_cli_update(check_only: bool) {
     let (client, mgr) = (http(), Arc::new(UpdateManager::new()));
     let st = mgr.check_for_updates(client, true).await;

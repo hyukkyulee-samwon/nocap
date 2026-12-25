@@ -137,7 +137,7 @@ pub fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
     }
     let (redacted, _) = redact_secrets_in_text(raw);
     let cleaned: String = redacted
-        .chars()
+        .into_chars()
         .filter(|&ch| ch == '\n' || ch == '\t' || !ch.is_control())
         .collect();
     let trimmed = cleaned.trim();

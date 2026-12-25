@@ -14,14 +14,14 @@ pub fn set_parent_app_accessibility(trusted: bool) { PARENT_APP_AX_TRUSTED.store
 
 #[cfg(target_os = "macos")]
 #[link(name = "ApplicationServices", kind = "framework")]
-unsafe extern "C" { fn AXIsProcessTrusted() -> bool; }
+unsafe extern "C" { fn AXIsProcessTrusted() -> u8; }
 
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
         PARENT_APP_AX_TRUSTED.load(Ordering::Relaxed)
             || std::env::var("NOCAP_PARENT_AX").as_deref() == Ok("1")
-            || unsafe { AXIsProcessTrusted() }
+            || unsafe { AXIsProcessTrusted() != 0 }
     }
     #[cfg(not(target_os = "macos"))] { true }
 }
@@ -76,6 +76,7 @@ fn xml_escape(p: &Path) -> String {
 }
 
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 fn build_launch_agent_plist(target: &Path) -> String {
     let args = if is_app_bundle(target) {
         format!("        <string>{}</string>\n        <string>--background</string>", xml_escape(&target.join("Contents/MacOS/nocap")))
@@ -139,6 +140,7 @@ fn resolve_app_bundle_for_autostart() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+#[optimize(size)]
 fn write_or_remove_launch_agent_in(home: &Path, target: Option<&Path>, enabled: bool) -> Result<(PathBuf, bool), String> {
     let plist_path = launch_agent_plist_in(home, LAUNCH_AGENT_LABEL);
     let legacy_path = launch_agent_plist_in(home, LEGACY_LAUNCH_AGENT_LABEL);
@@ -154,6 +156,7 @@ fn write_or_remove_launch_agent_in(home: &Path, target: Option<&Path>, enabled: 
     Ok((plist_path, true))
 }
 
+#[optimize(size)]
 pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
     #[cfg(not(target_os = "macos"))] { let _ = enabled; return Ok(false); }
     #[cfg(target_os = "macos")]
@@ -187,6 +190,7 @@ fn detect_installed_skills() -> Vec<String> {
     SKILL_TARGETS.iter().filter(|(_, _, s)| home.join(s).exists()).map(|(n, _, _)| (*n).to_owned()).collect()
 }
 
+#[optimize(size)]
 pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
     let (accessibility_granted, accounts_count) = (is_accessibility_trusted(), store.accounts.iter().filter(|a| a.enabled).count());
     let (cli_path, skills_installed, notifications_enabled) = (detect_cli_path(), detect_installed_skills(), store.notifications.enabled);
@@ -199,6 +203,7 @@ pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
     }
 }
 
+#[optimize(size)]
 pub async fn open_macos_settings(pane: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))] { let _ = pane; return Ok(()); }
     #[cfg(target_os = "macos")]
@@ -213,8 +218,11 @@ pub async fn open_macos_settings(pane: &str) -> Result<(), String> {
     }
 }
 
+#[optimize(size)]
 pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .map_err(|e| format!("cannot resolve executable: {e}"))?;
     let home = dirs::home_dir().ok_or("cannot resolve home directory")?;
     let local_bin = home.join(".local/bin");
     std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
@@ -240,6 +248,9 @@ pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
 }
 
 fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
+    if link == target || std::fs::canonicalize(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
     if link.exists() || link.symlink_metadata().is_ok() { let _ = std::fs::remove_file(link); }
     #[cfg(unix)] { std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string()) }
     #[cfg(not(unix))] { std::fs::copy(target, link).map(|_| ()).map_err(|e| e.to_string()) }

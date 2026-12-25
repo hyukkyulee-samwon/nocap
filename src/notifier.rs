@@ -168,7 +168,7 @@ impl NotificationHistoryInner {
             }
         }
         let mut sorted: Vec<_> = self.items.drain(..).collect();
-        sorted.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         sorted.truncate(NOTIFICATION_HISTORY_LIMIT);
         self.items = VecDeque::from(sorted);
     }
@@ -184,6 +184,7 @@ pub struct NotificationHistoryStore {
 }
 
 impl NotificationHistoryStore {
+    #[optimize(size)]
     pub fn load_at(path: PathBuf) -> Self {
         let mut items = VecDeque::new();
         let mut load_failed = false;
@@ -384,18 +385,18 @@ impl NotificationHistoryStore {
             (flipped_ids, unread, snapshot)
         };
         let updated = flipped_ids.len();
-        if let Some((seq, items)) = snapshot {
-            if let Err(e) = self.flush_snapshot(seq, items).await {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let flipped_set: HashSet<&str> = flipped_ids.iter().map(String::as_str).collect();
-                for item in &mut guard.items {
-                    if flipped_set.contains(item.id.as_str()) {
-                        item.read = false;
-                    }
+        if let Some((seq, items)) = snapshot
+            && let Err(e) = self.flush_snapshot(seq, items).await
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let flipped_set: HashSet<&str> = flipped_ids.iter().map(String::as_str).collect();
+            for item in &mut guard.items {
+                if flipped_set.contains(item.id.as_str()) {
+                    item.read = false;
                 }
-                self.revision.fetch_add(1, Ordering::Release);
-                return Err(e);
             }
+            self.revision.fetch_add(1, Ordering::Release);
+            return Err(e);
         }
         Ok((updated, unread))
     }
@@ -430,13 +431,13 @@ impl NotificationHistoryStore {
         let Some((removed, total, unread, counts, snapshot)) = outcome else {
             return Ok(None);
         };
-        if let Some((seq, items)) = snapshot {
-            if let Err(e) = self.flush_snapshot(seq, items).await {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.restore_removed(removed);
-                self.revision.fetch_add(1, Ordering::Release);
-                return Err(e);
-            }
+        if let Some((seq, items)) = snapshot
+            && let Err(e) = self.flush_snapshot(seq, items).await
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.restore_removed(removed);
+            self.revision.fetch_add(1, Ordering::Release);
+            return Err(e);
         }
         Ok(Some((total, unread, counts)))
     }
@@ -474,13 +475,13 @@ impl NotificationHistoryStore {
             (removed, total, unread, counts, snapshot)
         };
         let deleted = removed.len();
-        if let Some((seq, items)) = snapshot {
-            if let Err(e) = self.flush_snapshot(seq, items).await {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.restore_removed(removed);
-                self.revision.fetch_add(1, Ordering::Release);
-                return Err(e);
-            }
+        if let Some((seq, items)) = snapshot
+            && let Err(e) = self.flush_snapshot(seq, items).await
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.restore_removed(removed);
+            self.revision.fetch_add(1, Ordering::Release);
+            return Err(e);
         }
         Ok((deleted, total, unread, counts))
     }
@@ -522,13 +523,13 @@ impl NotificationHistoryStore {
             (removed, total, unread, counts, snapshot)
         };
         let deleted = removed.len();
-        if let Some((seq, items)) = snapshot {
-            if let Err(e) = self.flush_snapshot(seq, items).await {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.restore_removed(removed);
-                self.revision.fetch_add(1, Ordering::Release);
-                return Err(e);
-            }
+        if let Some((seq, items)) = snapshot
+            && let Err(e) = self.flush_snapshot(seq, items).await
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.restore_removed(removed);
+            self.revision.fetch_add(1, Ordering::Release);
+            return Err(e);
         }
         Ok((deleted, total, unread, counts))
     }
@@ -1184,6 +1185,7 @@ impl Notifier {
         (fired, refresh_ids)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_banked_reset_countdown(
         &self,
         st: &mut NotifierState,
@@ -1874,7 +1876,7 @@ mod tests {
         let mut st = PersistedStore { accounts: vec![agy, cb, cs], ..Default::default() };
         assert!(n.evaluate_at(&build_dashboard(&st, NewsSnapshot::default(), "ko"), &s, t0).is_empty());
         let t2 = t0 + Duration::minutes(15);
-        for i in 0..3 { st.accounts[i].windows[0].remaining_percent = Some(100.0); }
+        for acc in st.accounts.iter_mut().take(3) { acc.windows[0].remaining_percent = Some(100.0); }
         st.accounts[0].windows[0].resets_at = Some(t2 + Duration::days(7));
         st.accounts[1].api_banked_resets.clear();
         st.accounts[2].windows[0].resets_at = Some(t2 + Duration::days(7));
