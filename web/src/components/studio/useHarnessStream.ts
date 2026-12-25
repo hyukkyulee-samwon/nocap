@@ -48,6 +48,8 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
         if (terminal === 'completed') thread.last_completed_seq = ev.seq;
         thread.last_error = p.error;
+      } else if (!thread.pending_approval_count && thread.status === 'needs_approval') {
+        thread.status = 'running';
       }
       break;
     }

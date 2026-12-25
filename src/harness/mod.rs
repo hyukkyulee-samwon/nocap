@@ -2307,14 +2307,17 @@ impl HarnessManager {
                     {
                         finished = Some((thread.provider, thread.title.clone()));
                     }
-                    if thread.active_turn_id.as_ref().is_none_or(|a| a == turn_id) {
+                    let current = thread.active_turn_id.as_ref().is_none_or(|a| a == turn_id);
+                    if current {
                         retired = thread.provider != Provider::Codex
                             && lock(&self.inner.children).get(&r.generation).is_some_and(|p| p.retired.load(Ordering::Acquire));
                         r.last_started = Some(turn_id.clone());
                     }
                     for a in &r.state.snapshot.pending_approvals {
-                        if a.turn_id.as_ref() == Some(turn_id)
+                        let own = a.turn_id.as_ref() == Some(turn_id);
+                        if (own || (current && a.turn_id.is_none()))
                             && let Some(p) = lock(&self.inner.approvals.pending).remove(&a.approval_id)
+                            && own
                         {
                             p.cancelled.store(true, Ordering::Release);
                         }
@@ -2336,7 +2339,7 @@ impl HarnessManager {
             if !r.closing {
                 self.mobile_alerts().publish_thread_event(&r.state.snapshot.thread, &mut r.alerted_turns, &event.payload);
             }
-            r.state.apply_event(HarnessEvent::clone(&event));
+            r.state.apply_event_ref(&event);
             r.last_activity = Instant::now();
             // Deltas reach disk with the next non-delta event or the shutdown flush, not with a rewrite of their own.
             let is_delta = matches!(&event.payload, Payload::TextDelta { .. } | Payload::ReasoningDelta { .. } | Payload::CommandOutputDelta { .. });

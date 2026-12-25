@@ -158,7 +158,7 @@ for r in frames():
         emit(dict(id=r['id'],result=dict(thread=dict(id='defaults'),model="default-model",reasoningEffort="medium",
             sandbox=dict(type="readOnly"),approvalPolicy="untrusted")))
     elif method == 'thread/unsubscribe':
-        assert params['threadId']=='defaults'
+        assert params['threadId'] in ('defaults', t)
         emit(dict(id=r['id'],result=dict(status="unsubscribed")))
     elif method in ('thread/start','thread/resume'):
         if method == 'thread/resume':
