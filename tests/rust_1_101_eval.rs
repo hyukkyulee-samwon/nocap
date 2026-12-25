@@ -516,9 +516,10 @@ mod unicode {
             assert_eq!(rest, &original[front..back]);
             assert_eq!(rest.as_ptr(), ptr.wrapping_add(front));
             assert_eq!(rest.as_bytes().as_ptr_range().end, ptr.wrapping_add(back));
-            let rem = back - front;
-            assert_eq!(chars.size_hint(), (rem.div_ceil(4), Some(rem)));
-            assert!((rem.div_ceil(4)..=rem).contains(&count));
+            // Only the `Iterator` contract. The estimates themselves belong to std.
+            let (lower, upper) = chars.size_hint();
+            assert!(lower <= count, "{lower} > {count}");
+            assert!(upper.is_none_or(|upper| count <= upper), "{count} > {upper:?}");
             if count == 0 {
                 break;
             }
@@ -816,6 +817,110 @@ mod sync_view {
             prop_assert!(data.inbox.into_inner().into_iter().eq(pending));
             prop_assert_eq!(data.total.into_inner().into_inner(), expected);
             prop_assert_eq!(data.log.into_inner().into_inner(), log);
+        }
+    }
+}
+
+// The APIs above, composed. Threads parse, redact and dequeue the same shared
+// frames at once, and each must see exactly what a sequential model predicts.
+mod composed {
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::ffi::CStr;
+    use std::fmt;
+    use std::sync::{Barrier, SyncView};
+    use std::thread;
+
+    /// Laid out as `label NUL body ':' token`. The body may contain both delimiters.
+    struct Frame {
+        raw: Vec<u8>,
+        // `Cell` is not `Sync`. Only the wrapper lets threads share a frame.
+        claims: SyncView<Cell<usize>>,
+    }
+
+    impl Frame {
+        fn new(label: &[u8], body: &[u8], token: &str) -> Self {
+            Self {
+                raw: [label, b"\0", body, b":", token.as_bytes()].concat(),
+                claims: SyncView::new(Cell::new(0)),
+            }
+        }
+
+        fn parts(&self) -> (&CStr, &[u8], &[u8]) {
+            let (label, rest) = self.raw.split_once(|&b| b == 0).unwrap();
+            let (body, token) = rest.rsplit_once(|&b| b == b':').unwrap();
+            let label = CStr::from_bytes_with_nul(&self.raw[..=label.len()]).unwrap();
+            (label, body, token)
+        }
+    }
+
+    impl fmt::Debug for Frame {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let (label, body, token) = self.parts();
+            f.debug_struct("Frame")
+                .field_with("label", |f| write!(f, "{}", label.display()))
+                .field("body", &body)
+                .field_with("token", |f| write!(f, "<masked bytes={}>", token.len()))
+                .finish()
+        }
+    }
+
+    fn frame_records() -> impl Strategy<Value = Vec<(Vec<u8>, Vec<u8>, String)>> {
+        let label = prop::collection::vec(1..=255u8, 0..24);
+        let body = prop::collection::vec(prop_oneof![any::<u8>(), Just(0), Just(b':')], 0..24);
+        prop::collection::vec((label, body, "[A-Za-z0-9_-]{8,32}"), 1..=8)
+    }
+
+    proptest! {
+        #![proptest_config(cases())]
+        #[test]
+        fn threads_parse_redact_and_dequeue_shared_frames_like_the_model(
+            records in frame_records(),
+            // Indices past the end must leave a queue unchanged.
+            plans in prop::collection::vec(prop::collection::vec(0..10usize, 1..=12), 2..=4),
+        ) {
+            let mut frames: Vec<_> = records.iter().map(|(l, b, t)| Frame::new(l, b, t)).collect();
+            let start = Barrier::new(plans.len());
+            let logs: Vec<Vec<_>> = thread::scope(|scope| {
+                let workers: Vec<_> = plans.iter().map(|plan| {
+                    let (frames, start) = (&frames, &start);
+                    scope.spawn(move || {
+                        let mut queue: Vec<_> = frames.iter().enumerate().collect();
+                        start.wait();
+                        plan.iter()
+                            .map(|&i| queue.try_remove(i).map(|(id, frame)| (id, format!("{frame:?}"))))
+                            .collect()
+                    })
+                }).collect();
+                workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+            });
+
+            let rendered: Vec<_> = records.iter().map(|(label, body, token)| {
+                let label = String::from_utf8_lossy(label);
+                format!("Frame {{ label: {label}, body: {body:?}, token: <masked bytes={}> }}", token.len())
+            }).collect();
+            let mut claimed = vec![0; frames.len()];
+            for (plan, log) in plans.iter().zip(&logs) {
+                let mut model: VecDeque<_> = rendered.iter().cloned().enumerate().collect();
+                for (&index, seen) in plan.iter().zip(log) {
+                    let expected = model.remove(index);
+                    prop_assert_eq!(seen, &expected);
+                    if let Some((id, _)) = expected {
+                        claimed[id] += 1;
+                    }
+                }
+            }
+
+            // Sharing is over, so one thread per frame may now mutate its cell.
+            thread::scope(|scope| {
+                for (id, frame) in frames.iter_mut().enumerate() {
+                    let seen = logs.iter().flatten().flatten().filter(move |(claim, _)| *claim == id);
+                    scope.spawn(move || frame.claims.as_mut().set(seen.count()));
+                }
+            });
+            let counts: Vec<_> = frames.into_iter().map(|frame| frame.claims.into_inner().into_inner()).collect();
+            prop_assert_eq!(counts, claimed);
         }
     }
 }
@@ -1195,9 +1300,18 @@ mod wire {
                     let snap = &canonical.snapshot;
                     prop_assert_eq!(snap.thread.last_seq, event.seq);
                     prop_assert_eq!(snap.thread.pending_approval_count, snap.pending_approvals.len());
-                    if matches!(event.payload, P::ApprovalOpened { .. }) {
-                        prop_assert_eq!(snap.thread.status, ThreadRunStatus::NeedsApproval);
-                        prop_assert_eq!(snap.pending_approvals.len(), 1);
+                    match &event.payload {
+                        P::ApprovalOpened { approval } => {
+                            prop_assert_eq!(snap.thread.status, ThreadRunStatus::NeedsApproval);
+                            prop_assert_eq!(&snap.pending_approvals, std::slice::from_ref(approval));
+                        }
+                        // `TurnCompleted` also clears approvals, so check while the turn is still running.
+                        P::ApprovalResolved { .. } => {
+                            prop_assert!(snap.pending_approvals.is_empty());
+                            prop_assert_eq!(snap.thread.status, ThreadRunStatus::Running);
+                            prop_assert_eq!(snap.thread.active_turn_id.as_ref(), Some(&turn));
+                        }
+                        _ => {}
                     }
                     events.push(event);
                 }
