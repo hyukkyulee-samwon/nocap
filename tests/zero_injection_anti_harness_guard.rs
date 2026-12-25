@@ -380,6 +380,10 @@ async fn slash_prompts_only_lose_leading_whitespace() {
     let content = json!([{"type":"text","text":SENT}]);
     assert_eq!(f.wire("claude").last().unwrap()["message"]["content"], content);
     assert_eq!(user_texts(&snap), [TYPED], "the chat shows what was typed");
+    let snap = steer_held(&m, &id, TYPED).await;
+    let wire = f.wire("claude");
+    assert_eq!(wire[wire.len() - 2]["message"]["content"], content);
+    assert_eq!(user_texts(&snap), [TYPED, "hold", TYPED, "release"], "the chat shows what was typed");
 
     let id = create_codex(&m, &f).await;
     send(&m, &id, TYPED).await;
@@ -387,7 +391,20 @@ async fn slash_prompts_only_lose_leading_whitespace() {
     assert_eq!(user_texts(&snap), [SENT], "Codex reports back the message it was sent");
     let last = f.wire("codex").pop().unwrap();
     assert_eq!((&last["method"], &last["params"]["input"]), (&json!("turn/start"), &content));
+    let snap = steer_held(&m, &id, TYPED).await;
+    let wire = f.wire("codex");
+    let steer = &wire[wire.len() - 2];
+    assert_eq!((&steer["method"], &steer["params"]["input"]), (&json!("turn/steer"), &content));
+    assert_eq!(user_texts(&snap), [SENT, "hold", SENT, "release"], "Codex reports back the message it was sent");
     bounded(m.shutdown()).await;
+}
+/// Steers a held turn with `prompt`, then releases it. The CLI reads `prompt` second to last.
+async fn steer_held(m: &HarnessManager, id: &str, prompt: &str) -> ThreadSnapshot {
+    let turn = send(m, id, "hold").await;
+    for prompt in [prompt, "release"] {
+        bounded(m.steer_turn(id, &turn, prompt, &Uuid::new_v4().to_string())).await.unwrap();
+    }
+    settled(m, id).await
 }
 /// A second thread on a manager that already used the command id of [`create`].
 async fn create_codex(m: &HarnessManager, f: &Fixture) -> String {
@@ -526,7 +543,6 @@ async fn late_background_subagent_output_stays_with_its_turn() {
 }
 
 #[tokio::test]
-#[ignore = "known bug: subagent text enters the CLI handover as [Assistant]"]
 async fn handover_leaves_out_subagent_text() {
     const NEXT: &str = "carry on in Codex";
     let f = Fixture::new();
