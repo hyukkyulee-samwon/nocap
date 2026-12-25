@@ -744,7 +744,7 @@ esac
                 // Switching again finds nothing left to close.
                 c.m.retire_provider_pipes(provider).await;
                 assert_eq!(c.snapshot(&id), before, "{cli}: only the process is gone");
-                assert_eq!(c.m.list_threads(), [before.thread.clone()], "{cli}");
+                assert_eq!(c.m.list_threads(), std::slice::from_ref(&before.thread), "{cli}");
 
                 let after = c.says(&id, "second", None).await;
                 let launches = c.launches(cli);

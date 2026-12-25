@@ -1386,7 +1386,7 @@ mod d2_tombstones {
                         return false;
                     }
                     trace.hit("audit: skip outside its 15 minutes");
-                } else if new.outcome.to_ascii_lowercase() == "failed" {
+                } else if new.outcome.eq_ignore_ascii_case("failed") {
                     self.audit.remove(at);
                     trace.hit("audit: failure took over its slot");
                 }
@@ -1526,6 +1526,8 @@ mod d2_tombstones {
         (0..LANES).map(|_| decode(lanes.next_u64())).collect()
     }
 
+    type UnflushedCommit = (usize, BoxFuture<'static, Result<bool, String>>, bool);
+
     struct Lifecycle {
         store: ScratchStore,
         lists: Lists,
@@ -1534,7 +1536,7 @@ mod d2_tombstones {
         blocked: Vec<PerShape>,
         identities: Vec<Vec<Vec<(&'static str, String)>>>,
         commits: u64,
-        unflushed: Vec<(usize, BoxFuture<'static, Result<bool, String>>, bool)>,
+        unflushed: Vec<UnflushedCommit>,
     }
 
     impl Lifecycle {
