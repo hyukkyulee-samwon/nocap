@@ -128,6 +128,21 @@ fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
     run_git(cmd, limit)
 }
 
+/// `git worktree` commands read the metadata of every checkout and die on one that is just being added
+/// ("failed to read .git/worktrees/<name>/commondir"), so parallel bots can fail each other. A command
+/// that fails at once is tried again; one that took its time failed for another reason.
+fn retry_quick_failure<T>(mut run: impl FnMut() -> Option<T>) -> Option<T> {
+    for wait_ms in [10, 30, 90, 270] {
+        let started = Instant::now();
+        let done = run();
+        if done.is_some() || started.elapsed() > Duration::from_secs(1) {
+            return done;
+        }
+        thread::sleep(Duration::from_millis(wait_ms));
+    }
+    run()
+}
+
 fn run_git(mut cmd: Command, limit: Duration) -> Option<String> {
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -401,7 +416,7 @@ fn repo(cwd: &Path) -> Option<Repo> {
         };
         (toplevel.clone(), vec![wt])
     } else {
-        let listing = git(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_TIMEOUT)?;
+        let listing = retry_quick_failure(|| git(&canon_cwd, &["worktree", "list", "--porcelain", "-z"], QUERY_TIMEOUT))?;
         let mut entries = listing.split("\0\0").filter(|r| !r.is_empty());
         let main = entries.next()?;
         if main.split('\0').any(|f| f == "bare") {
@@ -665,10 +680,15 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             return Err(failed.into());
         }
         let remove_res = || unsafe { unlinkat(parent_dir.as_raw_fd(), name.as_ptr(), AT_REMOVEDIR) };
-        if !same_directory(&parent_dir, &parent)
-            || !real_directory(&path)
-            || add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch).is_none()
-        {
+        let added = retry_quick_failure(|| {
+            // A failed attempt cleans up after itself, which can include the directory made above.
+            unsafe { mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o777) };
+            if !same_directory(&parent_dir, &parent) || !real_directory(&path) {
+                return None;
+            }
+            add_in_parent(&parent_dir, &repo.common_dir, &slug, &branch)
+        });
+        if added.is_none() {
             remove_res();
             release_branch();
             return Err(failed.into());
@@ -711,7 +731,7 @@ fn remove_worktree_with_branch_flag(path: &str, branch_delete_flag: &str) -> Res
         .iter()
         .find(|w| w.is_nocap_managed && w.path == wanted)
         .ok_or("not_a_nocap_worktree")?;
-    git(&repo.root, &["worktree", "remove", "--force", &wanted], CHECKOUT_TIMEOUT)
+    retry_quick_failure(|| git(&repo.root, &["worktree", "remove", "--force", &wanted], CHECKOUT_TIMEOUT))
         .ok_or("worktree_remove_failed")?;
     if let Some(branch) = &entry.branch {
         let _ = git(&repo.root, &["branch", "--quiet", branch_delete_flag, branch], QUERY_TIMEOUT);
