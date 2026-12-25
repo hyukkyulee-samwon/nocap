@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "nocap"
-version = "1.10.0"
+version = "1.9.31"
 dependencies = [
  "axum",
  "base64 0.22.1",
