@@ -3409,15 +3409,12 @@ async fn record_switch_audit(
 }
 
 async fn reset_harness_provider_runtime(harness: &harness::HarnessManager, provider: ProviderKind) {
-    if provider == ProviderKind::Codex { harness.reset_codex_runtime().await; return; }
     let target = chat_api::map_provider(provider);
-    for t in harness.list_threads() {
-        if t.provider == target && t.active_turn_id.is_none() && t.api_credit_route.is_none() && t.settings.api_credit_account_id().is_none() {
-            let _ = harness.close_thread(&t.thread_id).await;
-        }
+    harness.retire_provider_pipes(target).await;
+    if provider != ProviderKind::Codex {
+        let h = harness.clone();
+        tokio::spawn(async move { let _ = h.probe_capabilities_fresh().await; });
     }
-    let h = harness.clone();
-    tokio::spawn(async move { let _ = h.probe_capabilities_fresh().await; });
 }
 
 async fn activate_claude_internal(state: &Arc<AppState>, target_id: &str) -> Result<(String, bool, Option<String>), String> {
@@ -5012,5 +5009,176 @@ mod account_switch_tests {
             assert_eq!(counter.load(Ordering::Relaxed), 2);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn reset_harness_provider_runtime_retires_pipes_without_deleting_open_threads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nocap-switch-retire-{}", uuid::Uuid::new_v4()));
+        let proj = dir.join("project");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let claude_bin = dir.join("claude");
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.1.500 (Claude Code)"
+  exit 0
+fi
+root=${0%/*}
+is_probe=0
+case "$*" in *--no-session-persistence*) is_probe=1 ;; esac
+if [ "$is_probe" = "0" ]; then
+  printf '%s\n' "$*" >> "$root/claude.argv"
+  printf '%s\n' "$$" > "$root/claude.pid"
+fi
+while IFS= read -r frame; do
+  id=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$frame" in
+    *'"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[]}}}\n' "$id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"system","subtype":"init","session_id":"claude-live-sess"}\n'
+      printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"live answer"}]}}\n'
+      printf '{"type":"result","subtype":"success","is_error":false,"result":"done"}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&claude_bin, script).unwrap();
+        std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mk_item = |id: &str, role: chat_protocol::ChatRole, text: &str, status: &str| {
+            serde_json::json!({
+                "id": id,
+                "turn_id": "t0",
+                "role": role,
+                "kind": "message",
+                "text": text,
+                "status": status,
+                "plan_steps": [],
+                "metadata": null,
+                "timestamp": "2026-12-25T00:00:00Z"
+            })
+        };
+        let mk_snap = |tid: &str, provider: chat_protocol::Provider, resume_id: &str, active: bool| {
+            serde_json::json!({
+                "epoch": "epoch-0",
+                "seq": 2,
+                "thread": {
+                    "thread_id": tid,
+                    "native_resume_id": resume_id,
+                    "provider": provider,
+                    "title": tid,
+                    "cwd": proj.display().to_string(),
+                    "status": if active { "running" } else { "idle" },
+                    "active_turn_id": if active { serde_json::json!("t0") } else { serde_json::Value::Null },
+                    "settings": chat_protocol::ProviderSettings::default_for(provider),
+                    "pending_approval_count": 0,
+                    "epoch": "epoch-0",
+                    "last_seq": 2,
+                    "updated_at": "2026-12-25T00:00:00Z",
+                    "remote_shared": false
+                },
+                "items": [
+                    mk_item("u1", chat_protocol::ChatRole::User, "prompt", "completed"),
+                    mk_item("a1", chat_protocol::ChatRole::Assistant, "answer", if active { "in_progress" } else { "completed" })
+                ],
+                "pending_approvals": [],
+                "latest_plan": [],
+                "turn_diffs": []
+            })
+        };
+        let persisted_path = dir.join("harness-threads.json");
+        let persisted = serde_json::json!({
+            "version": 1,
+            "threads": [
+                mk_snap("claude-interrupted", chat_protocol::Provider::Claude, "claude-recover-sess", true),
+                mk_snap("agy-idle", chat_protocol::Provider::Antigravity, "agy-idle-sess", false),
+                mk_snap("agy-interrupted", chat_protocol::Provider::Antigravity, "agy-recover-sess", true)
+            ]
+        });
+        std::fs::write(&persisted_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let harness = harness::HarnessManager::with_binaries(
+            dir.join("no-codex"),
+            &claude_bin,
+            dir.join("no-agy"),
+        )
+        .with_persistence(&persisted_path);
+
+        let live = harness
+            .create_thread(
+                chat_protocol::Provider::Claude,
+                Some(proj.display().to_string()),
+                None,
+                None,
+                Some("hello".into()),
+                "cmd-live-claude",
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while harness.get_snapshot(&live.thread_id).unwrap().thread.active_turn_id.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("live Claude turn finished");
+        let first_pid = std::fs::read_to_string(dir.join("claude.pid")).unwrap().trim().to_owned();
+        let pid_alive = |pid: &str| {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(pid_alive(&first_pid), "live Claude child pipe should be running");
+
+        reset_harness_provider_runtime(&harness, ProviderKind::Claude).await;
+        reset_harness_provider_runtime(&harness, ProviderKind::Antigravity).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pid_alive(&first_pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retired Claude pipe exited");
+
+        assert_eq!(harness.list_threads().len(), 4);
+        for (tid, resume_id, interrupted) in [
+            (live.thread_id.as_str(), "claude-live-sess", false),
+            ("claude-interrupted", "claude-recover-sess", true),
+            ("agy-idle", "agy-idle-sess", false),
+            ("agy-interrupted", "agy-recover-sess", true),
+        ] {
+            let snap = harness.get_snapshot(tid).unwrap_or_else(|| panic!("missing thread {tid}"));
+            assert_eq!(snap.thread.thread_id, tid);
+            assert_eq!(snap.thread.native_resume_id.as_deref(), Some(resume_id));
+            assert_eq!(snap.items.len(), 2, "transcript preserved for {tid}");
+            assert_eq!(
+                snap.thread.interrupted_reason.as_deref(),
+                interrupted.then_some("interrupted_by_restart"),
+                "recovery state preserved for {tid}"
+            );
+        }
+
+        harness.send_turn(&live.thread_id, "follow up", None, "cmd-follow-up").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while harness.get_snapshot(&live.thread_id).unwrap().thread.active_turn_id.is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("relaunched Claude turn finished");
+        let argv = std::fs::read_to_string(dir.join("claude.argv")).unwrap();
+        let launches: Vec<&str> = argv.lines().collect();
+        assert_eq!(launches.len(), 2);
+        assert!(!launches[0].contains("--resume="));
+        assert!(launches[1].contains("--resume=claude-live-sess"));
+
+        harness.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
