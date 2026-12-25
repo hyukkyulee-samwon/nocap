@@ -290,14 +290,11 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val quotasList = rememberLazyListState()
     val botsList = rememberLazyListState()
     val botsController = rememberBotsController(studio, state, session)
-    var handledHomeTabVersion by rememberSaveable { mutableIntStateOf(0) }
     LaunchedEffect(studio.requestedHomeTabVersion) {
         val version = studio.requestedHomeTabVersion
-        if (version == 0) {
-            if (handledHomeTabVersion != 0) handledHomeTabVersion = 0
-        } else if (version != handledHomeTabVersion) {
-            handledHomeTabVersion = version
+        if (version > 0) {
             home.tab = studio.requestedHomeTab
+            studio.consumeRequestedHomeTab(version)
         }
     }
     LaunchedEffect(home.tab, online) {
@@ -1190,6 +1187,7 @@ private fun HomeScreen(
                     onToggleBankedReminderMinute = studio::toggleBankedReminderMinute,
                     onAddBankedReminderMinute = studio::addBankedReminderMinute,
                     onRequestNotificationPermission = studio::requestNotificationPermission,
+                    linkVersion = studio.linkVersion,
                     modifier = Modifier.fillMaxSize(),
                 )
                 else -> BotsScreen(
