@@ -146,6 +146,13 @@ impl MobileAlertBus {
         });
     }
 
+    /// Stops replaying a bot approval request that can no longer be acted on to phones that reconnect.
+    pub fn retract_needs_you(&self, item_id: &str) {
+        self.lock_pruned().alerts.retain(|(_, a)| {
+            !matches!(&a.target, MobileAlertTarget::Bots { needs_you_id: Some(id), .. } if id == item_id)
+        });
+    }
+
     pub fn head_cursor(&self) -> AlertCursor {
         let h = self.lock_pruned();
         AlertCursor { stream_id: self.stream_id.clone(), seq: h.alerts.back().map_or(0, |(_, a)| a.seq) }
@@ -203,5 +210,20 @@ mod tests {
         assert_eq!((next.stream_id, next.seq), (first.stream_id, first.seq + 1));
         assert_eq!(public_text("no email"), "no email");
         assert_eq!(public_text("hi \"alice\"@ex.com!"), "hi al•••!");
+    }
+
+    #[test]
+    fn retracted_bot_requests_are_not_replayed_and_sequences_still_advance() {
+        let bus = MobileAlertBus::default();
+        let ask = |id: Option<&str>| bus.publish(MobileAlertCategory::ApprovalNeeded, None, "t", "b", MobileAlertTarget::Bots {
+            bot_id: Some("bot".into()), needs_you_id: id.map(str::to_owned),
+        });
+        let (kept, gone, run_done) = (ask(Some("keep")), ask(Some("gone")), ask(None));
+        bus.retract_needs_you("gone");
+        bus.retract_needs_you("unknown");
+        let left: Vec<_> = bus.recent_alerts(10).into_iter().map(|a| a.id).collect();
+        assert_eq!(left, [kept.id, run_done.id]);
+        assert!(!left.contains(&gone.id));
+        assert_eq!(ask(None).seq, 4);
     }
 }

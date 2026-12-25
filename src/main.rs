@@ -282,6 +282,10 @@ impl bots::BotHost for AppBotHost {
             },
         );
     }
+    fn retract_needs_you(&self, item_id: &str) {
+        notifier::retract_pending_notifications(&format!("bot_needs_you:{item_id}"));
+        self.mobile_alerts.retract_needs_you(item_id);
+    }
 }
 
 /// Updater safety gate: true while a harness turn, bot run, or `/v1/*` proxy request is in flight.
@@ -1227,7 +1231,7 @@ async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, m
             }
             InflightSlot::Leader(tx, guard) => (tx, guard),
         };
-        let (store, http, id) = (Arc::clone(&state.store), state.http.clone(), account_id.to_owned());
+        let (store, http, bots, id) = (Arc::clone(&state.store), state.http.clone(), Arc::clone(&state.bots), account_id.to_owned());
         return tokio::spawn(async move {
             let _ig = inflight_guard;
             let _g = acc_lock.lock().await;
@@ -1249,6 +1253,8 @@ async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, m
                 }
             };
             drop(_ig);
+            // Runs held for a quota reset re-check the fresh numbers now instead of at their planned wake time.
+            if attempted && result.is_some() { bots.notify_quota_updated(); }
             let _ = tx.send(Some((mode, attempted, result.clone())));
             result
         }).await.ok().flatten();

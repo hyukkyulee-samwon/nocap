@@ -404,7 +404,6 @@ impl BotManager {
 
     /// Tells the scheduler that quota was just reset or synced, so held runs are re-checked now
     /// instead of at their planned wake time. Wakes stay paced (2 per rolling 10s).
-    #[allow(dead_code, reason = "entry point for the host's quota sync loop")]
     pub fn notify_quota_updated(&self) {
         self.keep_quota_signal();
         self.inner.wake.notify_one();
