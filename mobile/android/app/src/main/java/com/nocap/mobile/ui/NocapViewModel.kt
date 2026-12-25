@@ -1534,6 +1534,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         applyDesiredWatch(retry = true)
     }
 
+    /** The queue request the open preview is waiting for. */
+    private var previewQueueRequest: Any? = null
+
     /** Queues a follow-up prompt into an active Codex Desktop/CLI thread without taking its writer lock. */
     fun queueSessionPrompt(rawPrompt: String) {
         val source = sessionState.value.previewSource ?: return
@@ -1547,6 +1550,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val commandId = draft.queueId(prompt, ::commandId)
         val request = QueuePromptReq(prompt, commandId)
         drafts.save()
+        // Not the command id: a retry of the same text reuses that.
+        val waiting = Any().also { previewQueueRequest = it }
         sessionState.update { it.copy(previewQueueing = true, previewQueueNotice = null, previewQueueError = null) }
         // Not cancelled by leaving the preview, so a prompt that did arrive is never offered as unsent.
         viewModelScope.launch {
@@ -1561,7 +1566,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 "http_0"
             }
             if (error == null) draft.queueAccepted(prompt, commandId)
-            if (sessionState.value.previewSource?.rowKey != source.rowKey) return@launch
+            // The preview may have been reopened and another prompt sent from it since.
+            if (sessionState.value.previewSource?.rowKey != source.rowKey || previewQueueRequest !== waiting) return@launch
             sessionState.update {
                 it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },
                     previewQueueError = when {
@@ -1680,7 +1686,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (command.awaitingSnapshot || turn.threadId == sideChat?.threadId) return
         val draft = drafts[turn.threadId]
         if (ack.ok) {
-            draft.delivered(turn.prompt, turn.attachments)
+            draft.delivered(turn.attachments)
             consumeCommand(owner, command.id)
         } else draft.restoreSent()
     }
