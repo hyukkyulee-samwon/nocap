@@ -3,6 +3,8 @@ import { AtSign, AudioLines, DollarSign, Ellipsis, File, FileText, Film, Folder,
 import { api, HttpError } from '../../api';
 import type { AttachmentKind, AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
 
+export { isComposerSendKey, SendKeyToggle, sendKeyLabel, useComposerGuard, useComposerSendKey, useWindowFileDropGuard, type ComposerSendKey } from './composerInput';
+
 export const sideCommandFor = (provider: ProviderKind): 'side' | 'btw' => (provider === 'codex' ? 'side' : 'btw');
 type Builtin = [[en: string, ko: string], hint?: string, aliases?: string[]];
 
@@ -222,6 +224,12 @@ export function ComposerToolbar({ tools: { provider, locked, privacy, filesAllow
 }
 
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** Per message; the server rejects more with `too_many_attachments`. */
+export const MAX_ATTACHMENTS = 8;
+const PLACEHOLDER_NAME = /^(?:image|file|attachment|upload)(?:\.[a-z0-9]{1,10})?$/i;
+/** Prefer the server's name unless it is a stand-in for a more specific (possibly non-ASCII) original. */
+const attachmentName = (server: string | null | undefined, original: string) =>
+  (original && (!server || (PLACEHOLDER_NAME.test(server) && !PLACEHOLDER_NAME.test(original))) ? original : server || original || 'file');
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic', 'heif', 'ico', 'tif', 'tiff']);
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'mkv', 'avi', 'wmv', 'flv', 'webm', 'ogv', '3gp']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'opus', 'flac', 'aac', 'wma', 'aiff', 'amr', 'caf']);
@@ -325,12 +333,26 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     urls.current.delete(id); activeIds.current.delete(id);
     setChips(p => p.filter(c => c.id !== id));
   };
-  const clearSent = useCallback(() => {
-    urls.current.forEach(u => URL.revokeObjectURL(u));
-    urls.current.clear(); activeIds.current.clear();
-    setChips([]);
+  /** Clears only the given chips, so files attached while a send was in flight stay staged. */
+  const clearSent = useCallback((ids?: readonly number[]) => {
+    const gone = new Set(ids ?? activeIds.current);
+    for (const id of gone) {
+      const u = urls.current.get(id); if (u) URL.revokeObjectURL(u);
+      urls.current.delete(id); activeIds.current.delete(id);
+    }
+    setChips(p => p.filter(c => !gone.has(c.id)));
   }, []);
+  /** Puts already uploaded files back in the composer, e.g. from a cancelled queued message. */
+  const restage = (atts: readonly AttachmentRef[]) => {
+    const back = atts.slice(0, Math.max(0, MAX_ATTACHMENTS - activeIds.current.size)).map((a): AttachmentChip => {
+      const id = ++nextId.current, name = a.name || a.path.split(/[/\\]/).pop() || 'file';
+      activeIds.current.add(id);
+      return { id, attachmentId: a.id, path: a.path, name, mime: a.mime ?? 'application/octet-stream', size: a.size ?? 0, kind: a.kind ?? inferAttachmentKind(a.mime, name) };
+    });
+    if (back.length) setChips(p => [...p, ...back]);
+  };
   async function upload(file: File) {
+    if (activeIds.current.size >= MAX_ATTACHMENTS) { onError(ko ? `첨부 파일은 메시지당 최대 ${MAX_ATTACHMENTS}개까지 추가할 수 있습니다.` : `You can attach up to ${MAX_ATTACHMENTS} files per message.`); return; }
     if (!file.size) { onError(ko ? '빈 파일은 첨부할 수 없습니다.' : 'Empty files cannot be attached.'); return; }
     if (file.size > MAX_ATTACHMENT_BYTES) { onError(ko ? '50MB 이하의 파일을 선택하세요.' : 'Choose a file up to 50 MB.'); return; }
     const id = ++nextId.current, mime = file.type || 'application/octet-stream', kind = inferAttachmentKind(file.type, file.name);
@@ -341,7 +363,7 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     try {
       const res = await api.uploadAttachmentFile(file);
       if (!activeIds.current.has(id)) return;
-      const nextMime = res.mime || mime, nextName = res.name || file.name || 'file';
+      const nextMime = res.mime || mime, nextName = attachmentName(res.name, file.name);
       setChips(p => p.map(c => (c.id === id ? { ...c, attachmentId: res.id, path: res.path, name: nextName, mime: nextMime, size: res.size ?? c.size, kind: res.kind ?? inferAttachmentKind(nextMime, nextName) } : c)));
     } catch (err) {
       if (activeIds.current.has(id)) { remove(id); onError(uploadAttachmentError(err, ko)); }
@@ -351,13 +373,17 @@ export function useComposerImages(ko: boolean, privacy: boolean, onError: (messa
     () => chips.flatMap((c): AttachmentRef[] => (c.path ? [{ path: c.path, mime: c.mime, ...(c.attachmentId ? { id: c.attachmentId } : {}), name: c.name, size: c.size, kind: c.kind }] : [])),
     [chips],
   );
+  const sentIds = useMemo(() => chips.filter(c => c.path).map(c => c.id), [chips]);
   const label = ko ? '이미지·비디오·오디오·파일 첨부' : 'Attach image, video, audio, or file';
   return {
-    pending: chips.some(c => !c.path), hasImages: chips.length > 0, hasAttachments: chips.length > 0, attachments, clearSent,
+    pending: chips.some(c => !c.path), hasImages: chips.length > 0, hasAttachments: chips.length > 0, attachments, sentIds, clearSent, restage,
     events: {
       onPaste: (e: React.ClipboardEvent) => {
         const files = Array.from(e.clipboardData.items).filter(it => it.kind === 'file');
         if (!files.length) return;
+        // Spreadsheets and rich text put a bitmap preview next to the real cells: paste the text, not a picture of it.
+        const types = e.clipboardData.types;
+        if (files.every(it => it.type.startsWith('image/')) && types.includes('text/plain') && (types.includes('text/html') || types.includes('text/rtf')) && e.clipboardData.getData('text/plain').trim()) return;
         e.preventDefault();
         for (const it of files) { const f = it.getAsFile(); if (f) void upload(f); }
       },

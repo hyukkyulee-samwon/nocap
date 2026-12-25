@@ -1,13 +1,13 @@
 import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpRight, Bot, ChevronDown, Columns2, Copy, Download, FileText, Flame,
-  Folder, FolderOpen, GitBranch, GitFork, KeyRound, Maximize2, MessageSquareDashed, Mic, MicOff, Minimize2,
+  Folder, FolderOpen, GitBranch, GitFork, KeyRound, ListPlus, Maximize2, MessageSquareDashed, Mic, MicOff, Minimize2,
   PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, X,
 } from 'lucide-react';
 import { api, HttpError, type RelayPreviewRequest } from '../api';
 import type { Lang } from '../i18n';
 import type {
-  ApiCreditAccountSummary, ApprovalRequest, BurnRecommendation, ChatItem, CreateHarnessThreadRequest, GitStatusInfo,
+  ApiCreditAccountSummary, ApprovalRequest, BurnRecommendation, ChatAttachmentMeta, ChatItem, CreateHarnessThreadRequest, GitStatusInfo,
   HarnessThreadSummary, ManagedWorktreeInfo, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount,
   RemoteSessionTranscript, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage,
 } from '../types';
@@ -18,7 +18,14 @@ import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } f
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
 import ChatItemRenderer, { itemDiff, parseAttachments, PlanCard, PriorConversation, reconcileHistory, type HistoryBoundary } from './studio/ChatItemRenderer';
-import { ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, inferAttachmentKind, sideCommandFor, useComposerImages, useComposerPicker, type ComposedTurn } from './studio/ComposerExtras';
+import {
+  ComposerToolbar, ControlsPopover, composeTurn, flattenTurn, inferAttachmentKind, isComposerSendKey, SendKeyToggle, sendKeyLabel, sideCommandFor,
+  useComposerGuard, useComposerImages, useComposerPicker, useComposerSendKey, type ComposedTurn,
+} from './studio/ComposerExtras';
+import {
+  dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, QueuedPromptStrip, queueReleased,
+  removeQueued, restoreDrafts, takeQueueText, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
+} from './studio/promptQueue';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
 import { ClaudeProfilePill, countChats, detectWorktree, OrcaHerdrSidebar, providerOrder, stripMarkdownPreview, toRows, type ChatRow } from './studio/SessionTree';
@@ -63,22 +70,6 @@ interface SessionsViewProps {
   onActivateCodex: (a: PublicAccount) => void; onOpenPairing: () => void; onToast: (msg: string) => void;
 }
 
-function useComposerGuard() {
-  const comp = useRef<EventTarget | null>(null), ime = useRef(false), tap = useRef(false);
-  const blocked = () => (comp.current instanceof Element && comp.current.isConnected) || ime.current;
-  return {
-    blocked,
-    formEvents: {
-      onCompositionStart: (e: React.CompositionEvent) => { comp.current = e.target; }, onCompositionEnd: () => { comp.current = null; },
-      onKeyDownCapture: (e: React.KeyboardEvent) => { tap.current = false; ime.current = e.nativeEvent.isComposing || e.keyCode === 229; },
-      onKeyUpCapture: () => { ime.current = false; }, onPointerDownCapture: () => { tap.current = blocked(); ime.current = false; },
-      onClickCapture: (e: React.MouseEvent) => { if (tap.current && e.target instanceof Element && e.target.closest('button[type="submit"]')) e.preventDefault(); tap.current = false; },
-      onBlur: (e: React.FocusEvent) => { if (comp.current === e.target) comp.current = null; ime.current = false; },
-    },
-    submit: (e: React.FormEvent, action: () => void) => { e.preventDefault(); if (!blocked()) action(); },
-  };
-}
-
 const fold = (t: string) => t.normalize('NFC').toLowerCase();
 const liveIdOf = (k: string | null | undefined) => (k?.startsWith('live:') ? k.slice(5) : null);
 const sessionKey = (s: SessionSummary) => `${s.provider}:${s.id}`;
@@ -87,6 +78,9 @@ const holds = (r: ChatRow, k: string | null, lid: string | null) => r.key === k 
 const usesNativeApi = (s?: ProviderSettings) => !!s?.api_credit_account_id && s.provider !== 'claude';
 const isActiveThread = (t: HarnessThreadSummary) => (!!t.active_turn_id && t.status !== 'idle' && t.status !== 'error') || t.status === 'running' || t.status === 'needs_approval' || t.status === 'stopping';
 const steerTurnId = (t?: HarnessThreadSummary, c?: ProviderCapabilities) => (c?.supports_steer && (t?.status === 'running' || t?.status === 'needs_approval') ? t.active_turn_id : undefined);
+/** The newer of the polled thread summary and the streamed snapshot. */
+const freshThread = (listed?: HarnessThreadSummary, snapshot?: StudioSnapshot | null) => (listed && (!snapshot || (listed.epoch === snapshot.epoch && listed.last_seq >= snapshot.seq)) ? listed : snapshot?.thread);
+const planSettings = (s: ProviderSettings): ProviderSettings => (s.provider === 'antigravity' ? { ...s, mode: 'plan' } : s.provider === 'claude' ? { ...s, permission_mode: 'plan' } : s);
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 class Notice extends Error {}
 
@@ -118,6 +112,17 @@ const harnessErrors: Record<string, [string, string]> = {
   native_resume_unsupported_in_api_mode: ['API credit mode cannot resume this CLI session.', 'API 크레딧 모드에서는 이 CLI 세션을 재개할 수 없습니다.'],
   api_credit_mode_desktop_only: ['Open nocap on desktop to use API credits.', 'API 크레딧은 데스크톱에서 사용해 주세요.'],
   claude_api_key_resolver_unconfigured: ['Check desktop API credit setup for Claude key.', '데스크톱 API 크레딧 설정을 확인해 주세요.'],
+  too_many_attachments: ['You can attach up to 8 files per message.', '첨부 파일은 메시지당 최대 8개까지 추가할 수 있습니다.'],
+  attachment_too_large: ['File exceeds the 50 MB limit.', '파일 크기가 50MB 제한을 초과했습니다.'],
+  attachment_not_allowed: ['This file cannot be attached.', '첨부할 수 없는 파일입니다.'],
+  attachment_not_found: ['Attachment expired. Attach the file again.', '첨부 파일이 만료되었습니다. 다시 첨부해 주세요.'],
+  unsupported_image_type: ['Unsupported image format. Attach PNG, JPEG, GIF or WebP.', '지원하지 않는 이미지 형식입니다. PNG·JPEG·GIF·WebP를 첨부해 주세요.'],
+  attachment_content_mismatch: ['File content does not match its declared type.', '파일 내용이 확장자/형식과 일치하지 않습니다.'],
+  // Listed before `attachments_unsupported`: the first code contained in the message wins.
+  slash_attachments_unsupported: ['Slash commands cannot include attachments.', '슬래시 명령에는 파일을 첨부할 수 없습니다.'],
+  attachments_unsupported: ['This chat does not accept attachments.', '이 대화에서는 파일을 첨부할 수 없습니다.'],
+  empty_attachment: ['Empty files cannot be attached.', '빈 파일은 첨부할 수 없습니다.'],
+  invalid_base64: ['The file could not be read. Attach it again.', '파일을 읽을 수 없습니다. 다시 첨부해 주세요.'],
   gif_unsupported_for_gemini: ['Gemini does not support GIFs. Attach PNG/JPEG.', 'Gemini는 GIF를 지원하지 않습니다. PNG/JPEG를 첨부해 주세요.'],
   cli_missing: ['CLI is not installed.', 'CLI가 설치되어 있지 않습니다.'], permission_denied: ['Permission denied.', '권한이 없습니다.'],
   local_only: ['Available only on the host Mac.', 'Mac 본체에서만 사용할 수 있습니다.'], restart_required: ['Restart nocap to apply changes.', 'nocap을 다시 시작해 주세요.'],
@@ -147,8 +152,25 @@ function downloadMd(name: string, md: string) {
 const formatMd = (title: string, speaker: string, msgs: SessionMessage[], privacy: boolean, meta?: { project?: string | null; model?: string | null; updatedAt?: string }) => [
   `# ${privacy ? `${speaker} Session` : title || speaker}`, '',
   ...(meta ? [`- **Provider**: ${speaker}`, ...(meta.project ? [`- **Project**: \`${privacy ? 'workspace' : meta.project}\``] : []), ...(meta.model ? [`- **Model**: \`${meta.model}\``] : []), ...(meta.updatedAt ? [`- **Updated**: ${new Date(meta.updatedAt).toLocaleString()}`] : []), '', '---', ''] : []),
-  ...msgs.flatMap(m => [m.role === 'user' ? '## User' : `## ${speaker}`, ...(meta && m.timestamp ? [`*${new Date(m.timestamp).toLocaleString()}*`] : []), '', privacy ? `[${m.role} message redacted in privacy mode]` : m.text, '']),
+  ...msgs.flatMap(m => [m.role === 'user' ? '## User' : `## ${speaker}`, ...(meta && m.timestamp ? [`*${new Date(m.timestamp).toLocaleString()}*`] : []), '', privacy ? `[${m.role} message redacted in privacy mode]` : [m.text, ...(m.attachments ?? []).map(attachmentLine)].filter(Boolean).join('\n'), '']),
 ].join('\n');
+
+const attachmentLine = (a: ChatAttachmentMeta) => `[Attached ${a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)}: ${a.path ?? a.name ?? a.id ?? 'file'}]`;
+/** Archived messages carry text only; their attachments live on the matching items. */
+function withAttachments(messages: SessionMessage[], items?: ChatItem[]): SessionMessage[] {
+  let out: SessionMessage[] | undefined, from = 0;
+  for (const item of items ?? []) {
+    if (item.kind !== 'message' || (item.role !== 'user' && item.role !== 'assistant')) continue;
+    const attachments = parseAttachments(item.metadata), text = item.text.trim(), list: SessionMessage[] = out ?? messages;
+    const at = list.findIndex((m, i) => i >= from && m.role === item.role && m.text.trim() === text);
+    if (at >= 0) from = at + 1;
+    if (!attachments.length) continue;
+    out ??= messages.slice();
+    if (at >= 0) out[at] = { ...out[at], attachments };
+    else if (!text) out.splice(from++, 0, { role: item.role, text: '', timestamp: item.timestamp, model: null, attachments });
+  }
+  return out ?? messages;
+}
 
 function buildProviderCredits(provider: ProviderKind, accounts: PublicAccount[], summaries: ApiCreditAccountSummary[], pins: Partial<Record<ProviderKind, string>>, ko: boolean, privacy: boolean) {
   const byId = new Map(summaries.filter(s => s.provider === provider).map(s => [s.account_id, s]));
@@ -406,6 +428,12 @@ function hasCurrentPlan(items: ChatItem[], activeTurnId?: string) {
   return items.some(item => item.turn_id === turn && item.kind === 'plan' && item.plan_steps?.length);
 }
 
+interface QueueApi {
+  add: (key: string, turn: ComposedTurn, plan: boolean) => void;
+  sendNow: (id: number) => void;
+  /** Keeps a draft masked in privacy mode, like the queued message it came from. */
+  maskDraft: (key: string) => void;
+}
 interface Workspace {
   presentationMode: boolean;
   agentLabels: Map<string, string>;
@@ -417,7 +445,7 @@ interface Workspace {
   refreshStream: () => Promise<void>; rememberThread: (t: HarnessThreadSummary) => void; observedModels: string[];
   creditControlsFor: (s: ProviderSettings) => CreditControls; setArchiveLinks: React.Dispatch<React.SetStateAction<Record<string, HistoryBoundary & { threadId: string }>>>;
   archivedSettingsByKey: Record<string, ProviderSettings>; setArchivedSettingsByKey: React.Dispatch<React.SetStateAction<Record<string, ProviderSettings>>>;
-  setDraftsByKey: React.Dispatch<React.SetStateAction<Record<string, string>>>; setDraftFor: (k: string, u: React.SetStateAction<string>) => void;
+  migrateKey: (from: string, to: string, sent?: string) => void; queue: QueueApi; setDraftFor: (k: string, u: React.SetStateAction<string>) => void;
   rememberPrior: (id: string, m: SessionMessage[]) => void; privacyRef: React.RefObject<boolean>; command: ReturnType<typeof useCommandId>; reloadSessions: () => void;
   watchedTranscript: RemoteSessionTranscript | null;
   watchEnded: boolean;
@@ -439,8 +467,8 @@ function usePaneChrome(
   return useMemo(() => ({
     pane, split: splitOpen, focused, sideOpen: isSide, diffOpen: isDiff, privateDraft: isPriv, sidebarOpen, wide, toggleWide, find: paneFind, closeFind,
     onFocus: () => { if (panes.current.splitOpen) opsRef.current.setFocusedPane(pane); },
-    onToggleSplit: () => { const n = panes.current; opsRef.current.setFocusedPane(n.splitOpen || n.secondaryKey ? 'a' : 'b'); opsRef.current.setSplitOpen(!n.splitOpen); },
-    onClose: hasClose ? () => { const n = panes.current; if (pane === 'b' || n.splitOpen) { if (pane === 'a') opsRef.current.setPrimaryKey(n.secondaryKey); opsRef.current.setSecondaryKey(null); opsRef.current.setSplitOpen(false); opsRef.current.setFocusedPane('a'); } else opsRef.current.setPrimaryKey(null); } : undefined,
+    onToggleSplit: () => { const n = panes.current; if (n.splitOpen) pushClosedPane(n.secondaryKey, 'b'); opsRef.current.setFocusedPane(n.splitOpen || n.secondaryKey ? 'a' : 'b'); opsRef.current.setSplitOpen(!n.splitOpen); },
+    onClose: hasClose ? () => { const n = panes.current; pushClosedPane(pane === 'a' ? n.primaryKey : n.secondaryKey, pane); if (pane === 'b' || n.splitOpen) { if (pane === 'a') opsRef.current.setPrimaryKey(n.secondaryKey); opsRef.current.setSecondaryKey(null); opsRef.current.setSplitOpen(false); opsRef.current.setFocusedPane('a'); } else opsRef.current.setPrimaryKey(null); } : undefined,
     toggleSide: () => { const k = pane === 'a' ? panes.current.primaryKey : panes.current.secondaryKey; if (k) { opsRef.current.setFocusedPane(pane); opsRef.current.toggleSide(k); } },
     runCommand: async (n, arg) => { const k = pane === 'a' ? panes.current.primaryKey : panes.current.secondaryKey; if (k) await opsRef.current.runLocal(pane, k, n, arg); },
     onToggleDiff: () => { const n = panes.current; opsRef.current.setSideKey(null); opsRef.current.setDiffOpen(v => !(v && n.focus === pane)); if (n.splitOpen) opsRef.current.setFocusedPane(pane); },
@@ -548,12 +576,27 @@ export default function SessionsView({
   }, [sessions, extraSearchSessions, pinnedSearchSessions]);
   const sessionByKey = useMemo(() => new Map(knownSessions.map(s => [sessionKey(s), s])), [knownSessions]);
   const sessionByNative = useMemo(() => { const m = new Map<string, SessionSummary>(); for (const s of knownSessions) { if (s.resume_id) m.set(`${s.provider}:${s.resume_id}`, s); m.set(`${s.provider}:${s.id}`, s); } return m; }, [knownSessions]);
+  const [restoredDrafts] = useState(restoreDrafts), queuedTurnsByKey = useQueuedTurns();
+  const [draftsByKey, setDraftsByKey] = useState(restoredDrafts.drafts), [privateDrafts, setPrivateDrafts] = useState(restoredDrafts.privateDrafts);
+  usePersistedDrafts(draftsByKey, privateDrafts, queuedTurnsByKey, presentationMode);
+  /** Moves everything unsent for a chat (draft and queue) when its key changes. */
+  const migrateKey = useCallback((from: string, to: string, sent?: string) => {
+    if (from === to) return;
+    setDraftsByKey(p => migrateDraft(p, from, to, sent)); setPrivateDrafts(p => (p[from] ? { ...p, [to]: true } : p)); migrateQueue(from, to);
+  }, []);
+  /** For a chat that can no longer run its queue: the prompts go back to the composer. */
+  const queueToDraft = useCallback((key: string) => {
+    const text = takeQueueText(key); if (!text) return;
+    setDraftsByKey(p => ({ ...p, [key]: p[key]?.trim() ? text + '\n\n' + p[key] : text })); setPrivateDrafts(p => ({ ...p, [key]: true }));
+  }, []);
   const clearMissingThread = useCallback((id: string) => {
+    const kept = readThreadArchives()[id]; if (kept) migrateKey('live:' + id, kept);
+    queueToDraft(kept ?? 'live:' + id);
     setSideSessions(prev => { const stale = Object.keys(prev).filter(k => prev[k].threadId === id); if (!stale.length) return prev; const n = { ...prev }; for (const k of stale) n[k] = { ...prev[k], threadId: undefined }; return n; });
     const archive = readThreadArchives()[id], fallback = archive && (!didInitialSelectRef.current || sessionByKey.has(archive)) ? archive : null;
     const fallBack = (k: string | null) => (k === 'live:' + id ? fallback : k);
     setPrimaryKey(fallBack); setSecondaryKey(fallBack);
-  }, [sessionByKey, setPrimaryKey, setSecondaryKey]);
+  }, [sessionByKey, setPrimaryKey, setSecondaryKey, migrateKey, queueToDraft]);
   const splitHost = useRef<HTMLDivElement>(null), [bothVisible, setBothVisible] = useState(false);
   useLayoutEffect(() => { const el = splitHost.current; if (!el) return; const upd = () => setBothVisible(el.getBoundingClientRect().width >= 640); upd(); const obs = new ResizeObserver(upd); obs.observe(el); return () => obs.disconnect(); }, []);
   const [archiveLinks, setArchiveLinks] = useState<Record<string, HistoryBoundary & { threadId: string }>>({});
@@ -592,9 +635,12 @@ export default function SessionsView({
   const showWeekly = topMode === 'weekly_only' || topMode === 'unlimited' || top?.session_remaining == null, rem = showWeekly ? top?.weekly_remaining : top?.session_remaining, pct = rem == null ? '—' : Math.round(rem) + '%';
   const topRemaining = showWeekly ? L(ko, `${pct} weekly`, `주간 ${pct}`) : `5h ${pct}`, quotaHint = topMode === 'unlimited' ? topRemaining + L(ko, ' (no 5h limit)', ' (5h 제한 없음)') : topRemaining;
   const needle = presentationMode ? '' : fold(normalizedQuery), searching = needle.length > 0;
-  const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({}), [privateDrafts, setPrivateDrafts] = useState<Record<string, boolean>>({});
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({}), [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
-  const setDraftFor = useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => { const cur = p[k] ?? '', next = typeof u === 'function' ? u(cur) : u; return next === cur ? p : { ...p, [k]: next }; }), []);
+  const setDraftFor = useCallback((k: string, u: React.SetStateAction<string>) => setDraftsByKey(p => {
+    const cur = p[k] ?? '', next = typeof u === 'function' ? u(cur) : u; if (next === cur) return p;
+    const rest = { ...p }; delete rest[k]; if (next) rest[k] = next; // most recently edited last: the saved copy keeps the newest
+    return rest;
+  }), []);
   const voice = useVoice({ ko, onError: onToast, onLiveDraft: d => { if (focusKey) setDraftFor(focusKey, d); } });
   const { commitForImmediateSend } = voice;
   useLayoutEffect(() => () => { commitForImmediateSend(); }, [focusKey, privacy, commitForImmediateSend]);
@@ -605,9 +651,14 @@ export default function SessionsView({
     const { choices, eligible } = creditData[s.provider], modelsFor = (sel?: string) => [...new Set(eligible.filter(({ account, allowance }) => (sel === 'auto' ? allowance > 0 : account.id === sel)).flatMap(e => e.verified))];
     return { apiCreditChoices: choices, apiModelChoices: modelsFor(s.api_credit_account_id), apiModelsForAccount: modelsFor };
   }, [creditData]);
+  useEffect(() => {
+    const onReopen = () => { if (!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) shortcuts.current.reopen(); };
+    window.addEventListener('nocap:reopen-closed-session', onReopen); // native macOS menu bar
+    return () => window.removeEventListener('nocap:reopen-closed-session', onReopen);
+  }, []);
   const [newChatSeed, setNewChatSeed] = useState<NewChatSeed | null>(null), lastNewSettings = useRef<ProviderSettings>(defaultSettingsFor('codex'));
   const cookProvider = useMemo(() => cookRanking.find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider, [cookRanking, stream.capabilities]);
-  const searchInputRef = useRef<HTMLInputElement | null>(null), shortcuts = useRef({ newChat: () => {}, find: () => {}, toggleSide: () => {}, canFind: false });
+  const searchInputRef = useRef<HTMLInputElement | null>(null), shortcuts = useRef({ newChat: () => {}, find: () => {}, toggleSide: () => {}, reopen: () => {}, canFind: false, canReopen: false });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
@@ -615,6 +666,7 @@ export default function SessionsView({
       if ((k === 'k' || e.code === 'KeyK') && !e.shiftKey) { e.preventDefault(); setSidebarOpen(true); setTimeout(() => { searchInputRef.current?.focus(); searchInputRef.current?.select(); }, 20); }
       else if (e.key === '\\' || e.code === 'Backslash') { e.preventDefault(); setSidebarOpen(v => !v); }
       else if (((k === 'o' || e.code === 'KeyO') && e.shiftKey) || ((k === 'n' || e.code === 'KeyN') && !e.shiftKey)) { e.preventDefault(); shortcuts.current.newChat(); }
+      else if ((k === 't' || e.code === 'KeyT') && e.shiftKey && shortcuts.current.canReopen) { e.preventDefault(); if (!e.repeat) shortcuts.current.reopen(); }
       else if ((k === 'b' || e.code === 'KeyB') && e.shiftKey && shortcuts.current.canFind) { e.preventDefault(); if (!e.repeat) shortcuts.current.toggleSide(); }
       else if ((k === 'f' || e.code === 'KeyF') && !e.shiftKey && shortcuts.current.canFind) { e.preventDefault(); shortcuts.current.find(); }
     };
@@ -674,11 +726,23 @@ export default function SessionsView({
   const place = useCallback((pane: PaneId, key: string, archiveKey?: string, focusPane = true) => {
     const now = panes.current, target = pane === 'a' ? now.primaryKey : now.secondaryKey, other = pane === 'a' ? now.secondaryKey : now.primaryKey;
     const canon = (k: string | null) => (k === archiveKey ? key : (k && linksRef.current.get(k) ? 'live:' + linksRef.current.get(k)!.thread_id : k));
-    if (liveIdOf(key)) for (const a of [archiveKey, target, other]) if (a && a !== key && canon(a) === key) { setDraftsByKey(p => migrateDraft(p, a, key)); setPrivateDrafts(p => (p[a] ? { ...p, [key]: true } : p)); }
+    if (liveIdOf(key)) for (const a of [archiveKey, target, other]) if (a && a !== key && canon(a) === key) migrateKey(a, key);
     if (pane === 'b' && !target && canon(other) === canon(key)) { setPrimaryKey(key); setSecondaryKey(null); setSplitOpen(true); setFocusedPane('b'); return; }
     if (canon(other) === canon(key)) (pane === 'a' ? setSecondaryKey : setPrimaryKey)(canon(target) === canon(key) ? null : target);
     (pane === 'a' ? setPrimaryKey : setSecondaryKey)(key); if (pane === 'b') setSplitOpen(true); if (focusPane) setFocusedPane(pane);
-  }, [setPrimaryKey, setSecondaryKey, setSplitOpen]);
+  }, [setPrimaryKey, setSecondaryKey, setSplitOpen, migrateKey]);
+  function reopenClosedSession() {
+    if (presentationMode || loading) return;
+    const now = panes.current, canon = (k: string) => { const t = linkedThreads.get(k); return t ? 'live:' + t.thread_id : k; };
+    const open = new Set([now.primaryKey, now.splitOpen ? now.secondaryKey : null].flatMap(k => (k ? [canon(k)] : [])));
+    const hit = popClosedPane(({ key: closed, pane }) => {
+      const lid = liveIdOf(closed), key = lid && stream.indexLoaded && !threadById.has(lid) ? readThreadArchives()[lid] : closed;
+      if (!key || (!liveIdOf(key) && !sessionByKey.has(key)) || open.has(canon(key))) return null;
+      return { pane, key: canon(key), archiveKey: canon(key) === key ? undefined : key };
+    });
+    if (!hit) { onToast(L(ko, 'No recently closed chats.', '최근에 닫은 대화가 없습니다.')); return; }
+    place(!now.primaryKey ? 'a' : hit.pane === 'b' && !now.splitOpen ? 'b' : now.focus, hit.key, hit.archiveKey);
+  }
   useLayoutEffect(() => {
     if (!primaryKey || !secondaryKey) return;
     if (primaryKey === secondaryKey) { setSecondaryKey(null); return; }
@@ -756,7 +820,7 @@ export default function SessionsView({
     if (row.session && row.thread) {
       const k = sessionKey(row.session), tid = row.thread.thread_id;
       setArchiveLinks(p => (p[k]?.threadId === tid ? p : { ...p, [k]: { threadId: tid } })); rememberThreadArchive(tid, k); place(pane, 'live:' + tid, k);
-      if (!priorMessagesByThreadId[tid]) api.getSessionDetail(row.session.provider, row.session.id).then(l => rememberPrior(tid, l.messages)).catch(() => {});
+      if (!priorMessagesByThreadId[tid]) api.getSessionDetail(row.session.provider, row.session.id).then(l => rememberPrior(tid, withAttachments(l.messages, l.items))).catch(() => {});
     } else place(pane, row.key);
   }
   const openNewChat = useCallback((presetProvider?: ProviderKind, presetCwd?: string | null) => {
@@ -775,7 +839,7 @@ export default function SessionsView({
   const threadsRef = useRef(stream.threads);
   useLayoutEffect(() => { threadsRef.current = stream.threads; }, [stream.threads]);
   const [deepLinkThread, setDeepLinkThread] = useState<{ threadId: string; nonce: number } | null>(null);
-  useLayoutEffect(() => { shortcuts.current = { newChat: () => openNewChat(), find: () => openFind(focus), toggleSide: () => { if (focusKey) toggleSide(focusKey); }, canFind: !!liveIdOf(focusKey) || (!!focusKey && sessionByKey.has(focusKey)) }; });
+  useLayoutEffect(() => { shortcuts.current = { newChat: () => openNewChat(), find: () => openFind(focus), toggleSide: () => { if (focusKey) toggleSide(focusKey); }, reopen: reopenClosedSession, canReopen: !presentationMode, canFind: !!liveIdOf(focusKey) || (!!focusKey && sessionByKey.has(focusKey)) }; });
   useEffect(() => {
     if (!navigation) return;
     if (navigation.kind === 'new') shortcuts.current.newChat();
@@ -817,13 +881,17 @@ export default function SessionsView({
   }, [ko, place, stream.remember, onApiSessionLaunchConsumed]);
   useEffect(() => { if (pendingApiSessionLaunch && !waitingForLaunchCwd && !apiLaunchBusy && handledApiSeq.current !== pendingApiSessionLaunch.seq) void launchApiSession(pendingApiSessionLaunch, launchCwd); }, [pendingApiSessionLaunch, launchCwd, waitingForLaunchCwd, apiLaunchBusy, launchApiSession]);
   const reloadSessionsCb = useCallback(() => void loadSessions(false), [loadSessions]);
+  const queueOps = useRef<Pick<QueueApi, 'add' | 'sendNow'>>({ add: () => {}, sendNow: () => {} });
+  const queueApi = useMemo<QueueApi>(() => ({
+    add: (key, turn, plan) => queueOps.current.add(key, turn, plan), sendNow: id => queueOps.current.sendNow(id), maskDraft: key => setPrivateDrafts(p => ({ ...p, [key]: true })),
+  }), []);
   const workspace = useMemo<Workspace>(() => ({
     presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
     voice, ko, privacy, onToast, accounts, onActivateCodex, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
-    setArchivedSettingsByKey, setDraftsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
+    setArchivedSettingsByKey, migrateKey, queue: queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
-  }), [presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+  }), [presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusDiff = useMemo(() => (diffOpen && !sideVisible && !privacy ? turnDiff(focusSnapshot) : ''), [diffOpen, sideVisible, privacy, focusSnapshot]);
   const commentOnLine = useCallback(({ file, line, comment }: DiffLineComment) => {
@@ -834,6 +902,54 @@ export default function SessionsView({
   const retryLater = () => new Notice(L(ko, 'Please try again in a moment.', '잠시 후 다시 시도하세요.'));
   const sideNotStarted = () => new Notice(L(ko, "'/side' is unavailable until the current conversation has started.", '먼저 메시지를 보낸 뒤 /side를 사용해 주세요'));
   const toastErr = useCallback((e: unknown) => onToast(failText(e, ko, privacyRef.current)), [onToast, ko, privacyRef]);
+  const threadForKey = (key: string) => { const lid = liveIdOf(key); return lid ? freshThread(threadById.get(lid), stream.snapshotsById[lid]) : linkedThreads.get(key); };
+  const capFor = (t: HarnessThreadSummary) => capForSettings(stream.capabilities.find(c => c.provider === t.provider), t.settings);
+  async function dispatchQueued(id: number) {
+    const hit = findQueued(id), thread = hit && threadForKey(hit.key);
+    if (!hit || !thread || hit.item.sending || dispatchingQueues.has(thread.thread_id)) return;
+    dispatchingQueues.add(thread.thread_id); patchQueued(id, { sending: true });
+    try {
+      let target = thread;
+      if (hit.item.plan && thread.settings.provider !== 'codex') { target = await api.updateHarnessSettings(thread.thread_id, planSettings(thread.settings)); stream.remember(target); }
+      await sendToThread(command, target, capFor(target), hit.item.turn, ko);
+      removeQueued(id, queueBaseline(thread)); void stream.refresh();
+    } catch (e) {
+      // Another device may have started a turn first: keep waiting for that one. Anything else needs the user.
+      const busy = /turn_active|turn_in_progress|turn_mismatch/.test(errorMessage(e));
+      patchQueued(id, { sending: false, forced: false, ...(busy ? { after: queueBaseline(thread) } : { held: true }) });
+      if (!busy) toastErr(e);
+    } finally { dispatchingQueues.delete(thread.thread_id); }
+  }
+  async function sendQueuedNow(id: number) {
+    const hit = findQueued(id); if (!hit || hit.item.sending) return;
+    const thread = threadForKey(hit.key);
+    if (!thread) {
+      if (!stream.indexLoaded) { onToast(retryLater().message); return; }
+      queueToDraft(hit.key); onToast(L(ko, 'Live chat ended. Queued messages moved back to the composer.', '라이브 대화가 종료되어 대기 중이던 메시지를 입력창으로 옮겼습니다.')); return;
+    }
+    const cap = capFor(thread);
+    if (!isActiveThread(thread) || steerTurnId(thread, cap)) { patchQueued(id, { held: false }, true); await dispatchQueued(id); return; }
+    patchQueued(id, { held: false, forced: true }, true); // goes out as soon as the thread is idle
+    if (thread.status === 'stopping' || !thread.active_turn_id || !cap?.supports_interrupt) return;
+    try { await interruptThread(command, thread, ko); void stream.refresh(); } catch (e) { patchQueued(id, { forced: false }); toastErr(e); }
+  }
+  useLayoutEffect(() => {
+    queueOps.current = {
+      add: (key, turn, plan) => {
+        const thread = threadForKey(key);
+        enqueueTurn(key, { turn, plan, after: thread ? queueBaseline(thread) : { epoch: '', seq: 0 }, forced: !!thread && !isActiveThread(thread) });
+      },
+      sendNow: id => void sendQueuedNow(id),
+    };
+  });
+  // Covers every queued chat, so a follow-up still goes out while its pane is closed.
+  useEffect(() => {
+    if (!stream.connected) return;
+    for (const [key, [head]] of Object.entries(queuedTurnsByKey)) {
+      const thread = threadForKey(key);
+      if (thread && !head.sending && !isActiveThread(thread) && queueReleased(head, thread)) void dispatchQueued(head.id);
+    }
+  }, [queuedTurnsByKey, threadById, linkedThreads, stream.snapshotsById, stream.connected]);
   const sideUnavailable = (key: string, s: PaneSource) => {
     const lid = s.liveId; if (s.provider !== 'codex' || !lid || sideSessions[key]?.threadId) return false;
     const snap = stream.snapshotsById[lid];
@@ -884,7 +1000,7 @@ export default function SessionsView({
     if (panes.current.focus === 'b') setPrimaryKey(key); place('b', 'live:' + tid); setSideKey(null);
   }
   async function transcriptOf(key: string): Promise<SessionMessage[]> {
-    const a = sessionByKey.get(key); if (a) return (await api.getSessionDetail(a.provider, a.id)).messages;
+    const a = sessionByKey.get(key); if (a) { const d = await api.getSessionDetail(a.provider, a.id); return withAttachments(d.messages, d.items); }
     const lid = liveIdOf(key); if (!lid) return [];
     const snap = stream.snapshotsById[lid] ?? await api.getHarnessThread(lid);
     const tl = snap.items.some(it => it.id.startsWith('hist:')) ? { prior: [], items: snap.items } : reconcileHistory(priorMessagesByThreadId[lid] ?? [], snap.items, boundaryByThreadId.get(lid));
@@ -892,8 +1008,7 @@ export default function SessionsView({
       if (it.kind !== 'message' || (it.role !== 'user' && it.role !== 'assistant')) return [];
       const atts = parseAttachments(it.metadata);
       if (!it.text && !atts.length) return [];
-      const text = [it.text, ...atts.map(a => `[Attached ${a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)}: ${a.path ?? a.name ?? a.id ?? 'file'}]`)].filter(Boolean).join('\n');
-      return [{ role: it.role, text, timestamp: it.timestamp, model: null }];
+      return [{ role: it.role, text: it.text, timestamp: it.timestamp, model: null, attachments: atts }];
     })];
   }
   async function runLocal(pane: PaneId, key: string, name: LocalCommand, argument = '') {
@@ -951,12 +1066,12 @@ export default function SessionsView({
     const key = pane === 'a' ? primaryKey : paneBKey, chrome = pane === 'a' ? chromeA : chromeB, lid = liveIdOf(key);
     if (key && lid) {
       return <LivePane key={pane + key} paneKey={key} threadId={lid} workspace={workspace} chrome={chrome} snapshot={stream.snapshotsById[lid] ?? null} synchronized={!!stream.synchronizedById[lid]}
-        streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}
+        streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}
         deepLinkNonce={deepLinkThread?.threadId === lid ? deepLinkThread.nonce : 0}/>;
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
-      return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linkedThreads.get(key)} workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} navigate={navigateArchive}/>;
+      return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linkedThreads.get(key)} workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} navigate={navigateArchive}/>;
     }
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts} cookProvider={cookProvider} onNewChat={pane === 'a' ? newChatInA : newChatInB}/>;
   }
@@ -1105,7 +1220,7 @@ function ActiveTape({ row, snapshot, privacy, onSelectItem }: {
     return () => { alive = false; window.clearTimeout(timer); };
   }, [visible, readingStream, threadId, sessionId, provider]);
   const data = snapshot ?? cached;
-  return <div ref={card} className="min-h-px">{data && <PunchedTapeStrip compact items={data.items} status={row.thread?.status ?? 'running'}
+  return <div ref={card} className="min-h-px">{data && <PunchedTapeStrip compact items={data.items} status={row.thread?.status ?? 'idle'}
     approvals={'pending_approvals' in data ? data.pending_approvals : undefined} presentationMode={privacy} onSelectItem={onSelectItem}/>}</div>;
 }
 
@@ -1114,7 +1229,7 @@ function NewChatModal({ seed, ko, privacy, capabilities, connectionError, observ
   creditControlsFor: (s: ProviderSettings) => CreditControls; cookProvider?: ProviderKind; recentCwds: string[];
   command: ReturnType<typeof useCommandId>; onClose: (s?: ProviderSettings) => void; onCreated: (t: HarnessThreadSummary, s: ProviderSettings) => void; onError: (e: unknown) => void;
 }) {
-  const guard = useComposerGuard(), [settings, setSettings] = useState<ProviderSettings>(() => seed.settings ?? defaultSettingsFor(seed.provider ?? 'codex'));
+  const guard = useComposerGuard(), [sendKey] = useComposerSendKey(), startKey = sendKeyLabel(sendKey), [settings, setSettings] = useState<ProviderSettings>(() => seed.settings ?? defaultSettingsFor(seed.provider ?? 'codex'));
   const [cwd, setCwd] = useState(seed.cwd ?? ''), [cwdError, setCwdError] = useState(seed.error ?? ''), [prompt, setPrompt] = useState('');
   const [isolate, setIsolate] = useState(false), [starting, setStarting] = useState(false), [gitCwd, setGitCwd] = useState(''), typedCwd = cwd.trim();
   useEffect(() => { const t = window.setTimeout(() => setGitCwd(typedCwd), 250); return () => clearTimeout(t); }, [typedCwd]);
@@ -1167,10 +1282,10 @@ function NewChatModal({ seed, ko, privacy, capabilities, connectionError, observ
       </div>
       <div className="space-y-1.5">
         <label htmlFor="new-chat-prompt" className="block text-[11px] font-medium text-[var(--ink-secondary)]">{L(ko, 'First prompt (optional)', '첫 프롬프트 (선택)')}</label>
-        <textarea id="new-chat-prompt" rows={3} data-autofocus disabled={starting} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (!guard.blocked() && e.key === 'Enter' && !e.shiftKey && (prompt.trim() || e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} placeholder={L(ko, 'What would you like to cook?', '어떤 작업을 시작할까요?')} className={fieldCls + ' resize-none leading-relaxed'}/>
+        <textarea id="new-chat-prompt" rows={3} data-autofocus disabled={starting} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey) && (prompt.trim() || e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} placeholder={L(ko, 'What would you like to cook?', '어떤 작업을 시작할까요?')} className={fieldCls + ' resize-none leading-relaxed'}/>
       </div>
       <div className="flex items-center justify-end gap-2 border-t border-dashed border-[var(--border)] pt-3">
-        <span className="mr-auto font-mono text-[10px] text-[var(--ink-muted)]">{L(ko, '↵ start · ⇧↵ new line · Esc close', '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기')}</span>
+        <span className="mr-auto font-mono text-[10px] text-[var(--ink-muted)]">{sendKey === 'enter' ? L(ko, '↵ start · ⇧↵ new line · Esc close', '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기') : L(ko, `${startKey} start · ↵ new line · Esc close`, `${startKey} 시작 · ↵ 줄바꿈 · Esc 닫기`)}</span>
         <button type="button" disabled={starting} onClick={() => onClose(settings)} className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium">{L(ko, 'Cancel', '취소')}</button>
         <button type="submit" disabled={starting || !cap?.available || isoBlocked} className="te-key-signal cursor-pointer rounded-[6px] px-4 py-1.5 text-xs font-semibold disabled:cursor-default disabled:opacity-40">{starting ? L(ko, 'Starting...', '시작 중...') : isolate && checkingGit ? L(ko, 'Checking Git…', 'Git 확인 중…') : isolate ? L(ko, 'Start in worktree', 'Worktree에서 시작') : L(ko, 'Start agent', '에이전트 시작')}</button>
       </div>
@@ -1193,8 +1308,8 @@ const EmptyPane = memo(function EmptyPane({ chrome, ko, loading, counts, cookPro
   </section>;
 });
 
-const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, draft, navigate }: {
-  workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary; linkedThread?: HarnessThreadSummary; draft: string;
+const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, draft, queued, navigate }: {
+  workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary; linkedThread?: HarnessThreadSummary; draft: string; queued?: QueuedTurn[];
   navigate: (fromKey: string, lk: string, steered?: HarnessThreadSummary) => void;
 }) {
   const { ko, privacy, privacyRef, onToast, accounts, command, capabilities, refreshStream, rememberThread, setDraftFor } = workspace;
@@ -1243,12 +1358,12 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   function enterLive(thread: HarnessThreadSummary, msgs: SessionMessage[], boundary?: HistoryBoundary, steered = false) {
     const tid = thread.thread_id, lk = 'live:' + tid; workspace.rememberPrior(tid, msgs);
     workspace.setArchiveLinks(p => (p[paneKey]?.threadId === tid && p[paneKey].capturedAt ? p : { ...p, [paneKey]: { threadId: tid, ...boundary, capturedAt: thread.updated_at } }));
-    rememberThreadArchive(tid, paneKey); workspace.setDraftsByKey(p => migrateDraft(p, paneKey, lk)); rememberThread(thread); navigate(paneKey, lk, steered ? thread : undefined);
+    rememberThreadArchive(tid, paneKey); workspace.migrateKey(paneKey, lk); rememberThread(thread); navigate(paneKey, lk, steered ? thread : undefined);
   }
   const continueInCli = async (text: string, s = archivedSettings) => {
     const prompt = text.trim(), body: CreateHarnessThreadRequest = { provider: 'antigravity', cwd: summary.cwd ?? undefined, continue_from: { provider: 'antigravity', session_id: sessionId }, settings: s, initial_prompt: prompt || undefined };
     const t = await command(body, command_id => createSessionThread({ ...body, command_id })), lk = 'live:' + t.thread_id;
-    rememberThread(t); rememberThreadArchive(t.thread_id, paneKey); workspace.setDraftsByKey(p => migrateDraft(p, paneKey, lk, prompt ? draft : undefined)); navigate(paneKey, lk);
+    rememberThread(t); rememberThreadArchive(t.thread_id, paneKey); workspace.migrateKey(paneKey, lk, prompt ? draft : undefined); navigate(paneKey, lk);
   };
   const handleOpenApp = async (turn?: ComposedTurn, s = linkedThread?.settings ?? archivedSettings): Promise<boolean> => {
     const trimmed = turn?.prompt.trim() ?? '', hasAtt = !!turn?.attachments?.length, hasTurn = !!trimmed || hasAtt;
@@ -1259,7 +1374,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     try {
       if (turn && hasTurn && canContinueInCli) { await continueInCli(flattenTurn(turn), s); return true; }
       if (turn && hasTurn && (direct || (archiveCanSteer && cap?.available))) {
-        const msgs = detail?.messages ?? (await api.getSessionDetail(provider, sessionId)).messages; let thread = linkedThread;
+        const source = detail ?? await api.getSessionDetail(provider, sessionId), msgs = withAttachments(source.messages, source.items); let thread = linkedThread;
         if (!thread) {
           if (!usesNativeApi(s) && !summary.resume_id) throw Error(L(ko, 'No native resume ID.', '원본 대화 ID가 없습니다.'));
           const body: CreateHarnessThreadRequest = { provider, cwd: summary.cwd ?? undefined, settings: s, initial_prompt: hasAtt ? undefined : trimmed, ...(usesNativeApi(s) ? { continue_from: { provider, session_id: sessionId } } : { resume_id: summary.resume_id ?? undefined }) };
@@ -1303,15 +1418,18 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     return w?.remaining_percent != null ? { status: maskIdentity(acc.label, privacy), window_label: `${wk ? L(ko, 'Wk', '주간') : L(ko, '5h remaining', '5시간 잔여')} ${Math.round(w.remaining_percent)}%`, resets_at: w.resets_at ?? undefined } : undefined;
   }, [provider, accounts, privacy, ko]);
   const activeWriter = !!detail?.last_run_error && (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') || detail.last_run_error.includes('already has an active writer'));
+  const detailMessages = useMemo(() => (detail ? withAttachments(detail.messages, detail.items) : []), [detail]);
   const messages = useMemo(() => {
     if (preferLive) {
-      const liveMessages = richItems.flatMap((item): SessionMessage[] =>
-        item.kind === 'message' && (item.role === 'user' || item.role === 'assistant')
-          ? [{ role: item.role, text: item.text, timestamp: item.timestamp, model: null }] : []);
-      if (liveMessages.length && (liveRevision > detailRevision || liveMessages.length >= (detail?.messages.length ?? 0))) return liveMessages;
+      const liveMessages = richItems.flatMap((item): SessionMessage[] => {
+        if (item.kind !== 'message' || (item.role !== 'user' && item.role !== 'assistant')) return [];
+        const attachments = parseAttachments(item.metadata);
+        return [{ role: item.role, text: item.text, timestamp: item.timestamp, model: null, ...(attachments.length ? { attachments } : {}) }];
+      });
+      if (liveMessages.length && (liveRevision > detailRevision || liveMessages.length >= detailMessages.length)) return liveMessages;
     }
-    return detail?.messages ?? [];
-  }, [preferLive, richItems, liveRevision, detailRevision, detail?.messages]);
+    return detailMessages;
+  }, [preferLive, richItems, liveRevision, detailRevision, detailMessages]);
   const tapeItems = useMemo(() => richItems.length || !detail ? richItems : archiveItems(detail), [richItems, detail]);
   const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
@@ -1324,7 +1442,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     <PaneHeader onRelay={relay} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={provider} nativeApi={usesNativeApi(settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
       title={workspace.agentLabels.get(paneKey) ?? (privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title))} cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at}
       status={<><ClaudeProfilePill session={summary} privacy={privacy} ko={ko} variant="row"/>
-        {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detail.messages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
+        {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detailMessages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
       {!settings.api_credit_account_id && <ProviderPills provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivateCodex={workspace.onActivateCodex} rate={provider === 'claude' ? archiveRate : undefined}/>}
       <TranscriptTools chrome={chrome} ko={ko}/>
       {messages.length > 0 && <>
@@ -1357,10 +1475,10 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       {limited && <RelayNotice onClick={relay} ko={ko}/>}
     </PaneViewport>
     {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
-      <button type="button" onClick={() => enterLive(linkedThread, detail?.messages ?? [])} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
+      <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
-    <StudioComposer workspace={workspace} chrome={chrome} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? summary.model} cap={cap} allowModelInput={!linkedThread}
+    <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? summary.model} cap={cap} allowModelInput={!linkedThread}
       billingDisabled={linkedActive || effectiveActiveRun || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
       onContinueInCli={canContinueInCli ? () => { if (!launching) { setLaunching(true); void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(() => { if (mounted.current) setLaunching(false); }); } } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
@@ -1382,13 +1500,13 @@ function ThreadFailoverBanner({ thread, ko, privacy }: { thread: HarnessThreadSu
   </div>;
 }
 
-const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, priorMessages, boundary, deepLinkNonce = 0 }: {
+const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, queued, priorMessages, boundary, deepLinkNonce = 0 }: {
   paneKey: string; threadId: string; workspace: Workspace; chrome: PaneChrome; snapshot: StudioSnapshot | null; synchronized: boolean; streamError: string;
-  listedThread?: HarnessThreadSummary; draft: string; priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; deepLinkNonce?: number;
+  listedThread?: HarnessThreadSummary; draft: string; queued?: QueuedTurn[]; priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; deepLinkNonce?: number;
 }) {
   const { ko, privacy, privacyRef, onToast, accounts, command, connected, capabilities, refreshStream, rememberThread, setDraftFor } = workspace;
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
-  const thread = listedThread && (!snapshot || (listedThread.epoch === snapshot.epoch && listedThread.last_seq >= snapshot.seq)) ? listedThread : snapshot?.thread;
+  const thread = freshThread(listedThread, snapshot);
   const cap = capForSettings(capabilities.find(c => c.provider === thread?.provider), thread?.settings), apiMode = !!thread?.settings.api_credit_account_id;
   const [sendLimited, setSendLimited] = useState(false);
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), content = useRef<HTMLDivElement>(null), pending = useRef(false);
@@ -1518,7 +1636,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       </TapeAnchor>)}
     </div></div>}
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
-    {thread && <StudioComposer workspace={workspace} chrome={chrome} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
+    {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)} onSettingsChange={async next => { rememberThread(await api.updateHarnessSettings(threadId, next)); }}
       tokenUsage={snapshot?.token_usage} canSend={ready && !busy} active={active} steering={canSteer}
       onSend={async turn => !canSend ? false : perform(async () => {
@@ -1590,8 +1708,9 @@ function parseDraft(raw: string, provider: ProviderKind, ko: boolean, nativeApi:
   })();
   const plan = cmd?.kind === 'plan' ? cmd : undefined, local = cmd?.kind === 'local' ? cmd : undefined, hint = cmd?.kind === 'hint' ? cmd.text : undefined;
   const needsTurn = !local && !hint && (!plan || !!plan.argument || hasImages), inline = !nativeApi && isInlineCommand(provider, text) && !hasImages;
-  const disabled = hidden || imgPending || submitting || (!text && !hasImages) || (!!plan && settingsDisabled) || (needsTurn && (!canSend || (active && !steering && !inline)));
-  return { text, plan, local, hint, needsTurn, inline, disabled };
+  const queue = needsTurn && active && !steering && !inline; // a follow-up waits its turn instead of being refused
+  const disabled = hidden || imgPending || submitting || (!text && !hasImages) || (!queue && ((!!plan && settingsDisabled) || (needsTurn && !canSend)));
+  return { text, plan, local, hint, needsTurn, inline, queue, disabled };
 }
 
 function VoiceWaveform({ voice }: { voice: Workspace['voice'] }) {
@@ -1609,10 +1728,10 @@ function VoiceWaveform({ voice }: { voice: Workspace['voice'] }) {
 }
 
 const StudioComposer = memo(function StudioComposer({
-  workspace, chrome, activeTurnId, settings, runningModel, cap, allowModelInput, billingDisabled, draft, setDraft, cwd, projectLabel,
+  workspace, chrome, paneKey, queued, activeTurnId, settings, runningModel, cap, allowModelInput, billingDisabled, draft, setDraft, cwd, projectLabel,
   safeCopy, desktopOnly, onContinueInCli, continueDisabled, settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, tokenUsage,
 }: {
-  workspace: Workspace; chrome: PaneChrome; settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities;
+  workspace: Workspace; chrome: PaneChrome; paneKey: string; queued?: QueuedTurn[]; settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities;
   allowModelInput?: boolean; billingDisabled: boolean; activeTurnId?: string | null; draft: string; setDraft: (v: React.SetStateAction<string>) => void;
   cwd?: string | null; projectLabel?: string | null; safeCopy?: boolean; desktopOnly?: boolean; onContinueInCli?: () => void; continueDisabled?: boolean;
   settingsDisabled: boolean; onSettingsChange: (s: ProviderSettings) => Promise<void>; tokenUsage?: TurnTokenUsage;
@@ -1632,16 +1751,16 @@ const StudioComposer = memo(function StudioComposer({
   const { voice, observedModels, ko, privacy, onToast: onNotice, privacyRef } = workspace, { focused, wide, runCommand: onCommand, privateDraft } = chrome;
   const onError = useCallback((m: string) => onNotice(failText(m, ko, privacyRef.current)), [onNotice, ko, privacyRef]);
   const creditControls = workspace.creditControlsFor(settings), provider = settings.provider, nativeApi = usesNativeApi(settings), brand = providerStyle[provider];
-  const guard = useComposerGuard(), field = useRef<HTMLTextAreaElement>(null), sendingRef = useRef(false), queuedInline = useRef<string | null>(null);
+  const guard = useComposerGuard(), [sendKey] = useComposerSendKey(), field = useRef<HTMLTextAreaElement>(null), sendingRef = useRef(false), queuedInline = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || /\[Attached (?:image|video|audio|document|file):/.test(draft)), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
-  const images = useComposerImages(ko, privacy, onError);
+  const images = useComposerImages(ko, privacy, onNotice); // its messages are fixed copy, so privacy mode need not mask them
   const parsed = parseDraft(draft, provider, ko, nativeApi, images.hasImages, hiddenDraft, images.pending, submitting, settingsDisabled, canSend, active, steering);
   const liveSteering = active && steering, steer = liveSteering && parsed.needsTurn && !parsed.inline;
-  const action = safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Steer', '방향 조정') : L(ko, 'Send', '전송');
-  const placeholder = liveSteering ? L(ko, 'Steer the running turn…', '실행 중 방향 조정…') : safeCopy ? L(ko, 'Draft a message to paste in Antigravity…', 'Antigravity에 붙여넣을 메시지…')
+  const action = safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Steer', '방향 조정') : parsed.queue ? L(ko, 'Queue', '대기열 추가') : L(ko, 'Send', '전송');
+  const placeholder = liveSteering ? L(ko, 'Steer the running turn…', '실행 중 방향 조정…') : active ? L(ko, 'Queue a follow-up…', '다음 메시지를 대기열에 추가…') : safeCopy ? L(ko, 'Draft a message to paste in Antigravity…', 'Antigravity에 붙여넣을 메시지…')
     : provider === 'claude' ? L(ko, 'Reply to Claude...', 'Claude에게 답장하기...') : provider === 'antigravity' ? L(ko, 'Ask Antigravity...', 'Antigravity에게 물어보기...') : L(ko, 'Ask Codex anything', 'Codex에게 무엇이든 물어보세요');
   const folder = privacy ? L(ko, 'Workspace', '작업공간') : projectLabel?.trim() || baseName(cwd) || cwd;
   const btn = 'inline-flex size-9 shrink-0 items-center justify-center transition-colors disabled:opacity-35 ' + brand.send;
@@ -1655,20 +1774,31 @@ const StudioComposer = memo(function StudioComposer({
     if (p.disabled) return;
     picker.dismiss(); if (p.hint) { onNotice(p.hint); return; }
     if (active && p.inline) { if (subDraft !== draft) setDraft(subDraft); queuedInline.current = subDraft; onNotice(L(ko, 'Will run when the turn finishes. Edit draft to cancel.', '현재 턴이 끝나면 명령을 실행합니다. 초안을 수정하면 취소됩니다.')); return; }
+    // Only what is staged now belongs to this message; files attached while it is being sent stay for the next one.
+    const sentChipIds = images.sentIds, prompt = !nativeApi && provider === 'antigravity' && p.text.toLowerCase() === '/quota' ? '/usage' : p.text;
+    if (p.queue) {
+      workspace.queue.add(paneKey, composeTurn(p.plan ? p.plan.argument : prompt, images.attachments), !!p.plan);
+      images.clearSent(sentChipIds); setDraft(prev => (prev === draft || prev === subDraft ? '' : prev)); return;
+    }
     sendingRef.current = true; setSubmitting(true);
     try {
-      if (p.local) { const side = p.local.name === 'side'; await onCommand(p.local.name, side ? flattenTurn({ prompt: p.local.argument, attachments: images.attachments }) : p.local.argument); if (side) images.clearSent(); }
+      if (p.local) { const side = p.local.name === 'side'; await onCommand(p.local.name, side ? flattenTurn({ prompt: p.local.argument, attachments: images.attachments }) : p.local.argument); if (side) images.clearSent(sentChipIds); }
       else {
         let nextS: ProviderSettings | undefined;
-        if (p.plan && settings.provider !== 'codex') { nextS = settings.provider === 'antigravity' ? { ...settings, mode: 'plan' } : { ...settings, permission_mode: 'plan' }; await onSettingsChange(nextS); onNotice(L(ko, 'Switched to plan mode.', '계획 모드로 전환했습니다.')); }
-        const prompt = !nativeApi && provider === 'antigravity' && p.text.toLowerCase() === '/quota' ? '/usage' : p.text;
+        if (p.plan && settings.provider !== 'codex') { nextS = planSettings(settings); await onSettingsChange(nextS); onNotice(L(ko, 'Switched to plan mode.', '계획 모드로 전환했습니다.')); }
         const turn = composeTurn(p.plan ? p.plan.argument : prompt, images.attachments);
         if ((turn.prompt || turn.attachments) && !await onSend(turn, nextS)) return;
-        images.clearSent();
+        images.clearSent(sentChipIds);
       }
       setDraft(prev => (prev === draft || prev === subDraft ? '' : prev));
     } catch (e) { if (e instanceof Notice) onNotice(e.message); else onError(errorMessage(e)); }
     finally { sendingRef.current = false; setSubmitting(false); }
+  }
+  function cancelQueued(id: number) {
+    const item = removeQueued(id); if (!item || draft.trim() || images.hasAttachments) return;
+    // Nothing else is being written, so hand the message back for editing.
+    if (privacy) workspace.queue.maskDraft(paneKey);
+    setDraft((item.plan ? '/plan ' : '') + item.turn.prompt); images.restage(item.turn.attachments ?? []); field.current?.focus();
   }
   const submitRef = useRef(submit); submitRef.current = submit;
   useEffect(() => { if (queuedInline.current === null) return; if (!parsed.inline || draft !== queuedInline.current || hiddenDraft) queuedInline.current = null; else if (!active && !parsed.disabled) { queuedInline.current = null; void submitRef.current(); } }, [parsed.inline, parsed.disabled, draft, hiddenDraft, active]);
@@ -1678,6 +1808,7 @@ const StudioComposer = memo(function StudioComposer({
   const tokDetail = tokenUsage && tokTotal ? [[L(ko, 'Input', '입력'), tokenUsage.input_tokens], [L(ko, 'Output', '출력'), tokenUsage.output_tokens], [L(ko, 'Cached', '캐시'), tokenUsage.cached_input_tokens], [L(ko, 'Reasoning', '추론'), tokenUsage.reasoning_tokens], ...(tokPct ? [[L(ko, 'Context', '컨텍스트'), tokPct + ' (' + tokenUsage.model_context_window?.toLocaleString() + ' tok)']] : [])].map(([n, v]) => n + ' ' + v.toLocaleString()).join(' · ') : '';
   const extras = !workspace.presentationMode && (nativeApi ? images.button : <ComposerToolbar tools={picker.tools} attach={images.button}/>);
   const location = !workspace.presentationMode && cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill + (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}><FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span></span>;
+  const sendKeyTool = !workspace.presentationMode && <SendKeyToggle ko={ko}/>;
   const voiceTools = !workspace.presentationMode && (
     <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft); field.current?.focus(); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
   );
@@ -1688,6 +1819,7 @@ const StudioComposer = memo(function StudioComposer({
         <span>{L(ko, 'Antigravity desktop chat · Sending continues in CLI with context', 'Antigravity 앱 대화 · 메시지를 보내면 맥락을 담아 CLI로 이어갑니다')}</span>
         <button type="button" disabled={continueDisabled || hiddenDraft || images.pending || submitting} onClick={() => { if (parsed.text || images.hasImages) void submit(); else onContinueInCli(); }} className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45">{L(ko, 'Continue in CLI', 'CLI에서 이어가기')} <ArrowUpRight size={12}/></button>
       </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
+      {!!queued?.length && <QueuedPromptStrip items={queued} active={active} ko={ko} privacy={privacy} readOnly={workspace.presentationMode} onSendNow={workspace.queue.sendNow} onCancel={cancelQueued}/>}
       {!workspace.presentationMode && images.previews}
       {listening && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-[6px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-3 pr-1.5 text-xs text-[var(--ink-secondary)]">
         <VoiceWaveform voice={voice}/><span role="status">{voice.starting ? L(ko, 'Starting mic…', '마이크 준비 중…') : L(ko, 'Listening…', '듣고 있어요…')}</span>
@@ -1698,18 +1830,19 @@ const StudioComposer = memo(function StudioComposer({
         placeholder={workspace.presentationMode ? 'DEMO MODE' : hiddenDraft ? L(ko, 'Turn off privacy mode to edit this draft.', '프라이버시 모드를 꺼 주세요.') : placeholder}
         className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
         onChange={e => { if (listening) voice.commitForImmediateSend(); picker.onEdit(e.currentTarget); }} onSelect={e => picker.onSelect(e.currentTarget)} onBlur={picker.dismiss}
-        onKeyDown={e => { if (!guard.blocked() && !picker.onKeyDown(e) && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}/>
+        onKeyDown={e => { if (!guard.blocked() && !picker.onKeyDown(e) && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}/>
       {!workspace.presentationMode && picker.popup}
       <div className="mt-1.5 flex items-end gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
           {!compact && extras}
-          <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
+          <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}{sendKeyTool}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
           {!compact && location}
         </div>
-        <div className="flex shrink-0 gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!compact && sendKeyTool}
           {!compact && voiceTools}
           {onStop && <ToolBtn label={L(ko, 'Stop', '중단')} disabled={stopDisabled} onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></ToolBtn>}
-          {sending && <button type="submit" title={action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
+          {sending && <button type="submit" title={action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : parsed.queue ? <ListPlus size={17}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
         </div>
       </div>
     </form>

@@ -8,7 +8,7 @@ import { TEXT, tr, type Lang } from '../i18n';
 import {
   computeHeatLevel, computeWindowPacePin, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney,
   formatShortDate, formatTokens, formatUserFriendlyError, hasAccountWeeklyRoom, is5hSessionWindow,
-  isAggregateWeeklyWindow, maskIdentity, providerMeta, RelativeTime, resolveSession5hMode,
+  isAggregateWeeklyWindow, isWindowResetElapsed, maskIdentity, providerMeta, RelativeTime, resolveSession5hMode,
 } from '../utils';
 import { AccountPerksStrip, fmtUsd } from './AccountPerksStrip';
 import { HardwareLed, LedMeter, MiniSpectrumMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
@@ -36,10 +36,46 @@ export function useAccountTimer(id: string) {
   return useSyncExternalStore(subscribeTimers, () => timers.get(id));
 }
 
+// View-only reset clock: one 30s interval shared by every mounted card. It pauses while the page is hidden and
+// ticks at once on visibility/focus, so waking from sleep never shows a pre-reset 0% until the next poll.
+let resetClockNow = Date.now();
+let resetClockTimer: ReturnType<typeof setInterval> | undefined;
+const resetClockListeners = new Set<() => void>();
+function tickResetClock() {
+  resetClockNow = Date.now();
+  resetClockListeners.forEach(notify => notify());
+}
+function syncResetClock() {
+  clearInterval(resetClockTimer);
+  resetClockTimer = undefined;
+  if (!resetClockListeners.size || document.hidden) return;
+  resetClockTimer = setInterval(tickResetClock, 30_000);
+  tickResetClock();
+}
+function onResetClockFocus() { if (!document.hidden) tickResetClock(); }
+function subscribeResetClock(listener: () => void) {
+  resetClockListeners.add(listener);
+  if (resetClockListeners.size === 1) {
+    document.addEventListener('visibilitychange', syncResetClock);
+    window.addEventListener('focus', onResetClockFocus);
+    syncResetClock();
+  }
+  return () => {
+    resetClockListeners.delete(listener);
+    if (resetClockListeners.size) return;
+    document.removeEventListener('visibilitychange', syncResetClock);
+    window.removeEventListener('focus', onResetClockFocus);
+    syncResetClock();
+  };
+}
+export function useResetExpiryClock() {
+  return useSyncExternalStore(subscribeResetClock, () => resetClockNow);
+}
+
 export function canStartTimer(account: PublicAccount, w: PublicAccount['windows'][number], now: number) {
   return account.enabled && resolveSession5hMode(account) !== 'weekly_only' && w.id !== 'manual-session'
     && is5hSessionWindow(w) && (!w.resets_at || Date.parse(w.resets_at) <= now)
-    && hasAccountWeeklyRoom(account, w) && (account.has_credentials || account.provider === 'antigravity')
+    && hasAccountWeeklyRoom(account, w, now) && (account.has_credentials || account.provider === 'antigravity')
     && w.remaining_percent !== null && w.remaining_percent >= 99;
 }
 
@@ -64,13 +100,13 @@ const RENEWAL_SRC_TIP: Record<string, [string, string]> = {
 };
 const menuItemCls = 'flex w-full cursor-pointer items-center justify-between gap-1 px-3 py-2 text-left font-medium transition-colors hover:bg-[var(--surface-hover)]';
 
-function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly }: {
-  account: PublicAccount; lang: Lang; onEdit: () => void; isWeeklyOnly: boolean;
+function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly, nowMs }: {
+  account: PublicAccount; lang: Lang; onEdit: () => void; isWeeklyOnly: boolean; nowMs: number;
 }) {
   const { billing, extra_credits_balance: balance, provider } = account;
   const t = tr(lang);
   const primaryAtZero = account.windows.some(w =>
-    w.remaining_percent !== null && w.remaining_percent <= 1 && (isAggregateWeeklyWindow(w) || (!isWeeklyOnly && is5hSessionWindow(w))));
+    w.remaining_percent !== null && w.remaining_percent <= 1 && !isWindowResetElapsed(w, nowMs) && (isAggregateWeeklyWindow(w) ||(!isWeeklyOnly && is5hSessionWindow(w))));
   const baseCls = 'inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--warn-border)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--warn-ink)]';
   const filledCls = `${baseCls} bg-[var(--warn-bg)]`;
   const promo = billing.manual_promo_credits_usd ?? 0;
@@ -164,9 +200,12 @@ export const AccountCard = memo(function AccountCard({
   const session5hMode = resolveSession5hMode(account);
   const isWeeklyOnly = session5hMode === 'weekly_only';
   const quotaRows = isWeeklyOnly ? account.windows.filter(w => w.id !== 'manual-session' && !is5hSessionWindow(w)) : account.windows;
-  const primaryCodexAtZero = account.provider === 'codex' && account.windows.some(w => isAggregateWeeklyWindow(w) && w.remaining_percent !== null && w.remaining_percent <= 1);
-
+  useResetExpiryClock(); // re-render on the shared tick; the exact time is read below so fresh data is never judged by an old tick
   const nowMs = Date.now();
+  const depletedWindows = account.windows.filter(w => w.remaining_percent !== null && w.remaining_percent <= 1);
+  const primaryCodexAtZero = account.provider === 'codex' && depletedWindows.some(w => isAggregateWeeklyWindow(w) && !isWindowResetElapsed(w, nowMs));
+  // Every exhausted window has since reset, so a limit-dependent reset credit is not usable until a sync says so again.
+  const limitsAwaitingSync = depletedWindows.length > 0 && depletedWindows.every(w => isWindowResetElapsed(w, nowMs));
   const resets = account.banked_resets.map(br => {
     const canAutoRedeem = Boolean(
       autoRedeemLeadMins && autoRedeemLeadMins > 0 && account.enabled && account.source !== 'manual' && br.expires_at
@@ -461,6 +500,7 @@ export const AccountCard = memo(function AccountCard({
             const pct = w.remaining_percent !== null ? Math.round(w.remaining_percent) : null;
             const is5hWin = is5hSessionWindow(w);
             const canStart5h = canStartTimer(account, w, nowMs);
+            const resetting = isWindowResetElapsed(w, nowMs) && (w.remaining_percent === null || w.remaining_percent < 99);
             const startingThis = startingSet?.has(w.id) ?? false;
             const pacePin = computeWindowPacePin(w);
             const paceDiff = pacePin !== null && pct !== null ? pct - pacePin : null;
@@ -488,6 +528,10 @@ export const AccountCard = memo(function AccountCard({
                         {startingThis || autoStart5hEnabled ? <RefreshCw className="h-2.5 w-2.5 animate-spin" /> : <Play className="h-2.5 w-2.5 fill-current" />}
                         {startingThis ? t('시동 중...', 'Starting...') : autoStart5hEnabled ? t('자동 시동 중...', 'Auto-starting...') : t('5h 시동', 'Start 5h')}
                       </button>
+                    ) : resetting ? (
+                      <ToneChip tone="ok" title={t('리셋 시각이 지났습니다. 다음 동기화에서 새 잔량을 확인합니다.', 'The reset time has passed. The next sync will confirm the new balance.')}>
+                        {t('리셋 중…', 'Resetting…')}
+                      </ToneChip>
                     ) : (
                       <>
                         {paceDiff !== null && Math.abs(paceDiff) >= 8 && (
@@ -498,17 +542,17 @@ export const AccountCard = memo(function AccountCard({
                         {w.resets_at && <span className="text-[11px] text-[var(--ink-muted)]"><Countdown iso={w.resets_at} lang={lang} /></span>}
                       </>
                     )}
-                    <span className="w-9 text-right text-xs font-bold text-[var(--ink)]">{w.remaining_percent != null && w.remaining_percent > 0 && w.remaining_percent < 1 ? '<1%' : pct !== null ? `${pct}%` : '—'}</span>
+                    <span className="w-9 text-right text-xs font-bold text-[var(--ink)]">{resetting ? '—' : w.remaining_percent != null && w.remaining_percent > 0 && w.remaining_percent < 1 ? '<1%' : pct !== null ? `${pct}%` : '—'}</span>
                   </div>
                 </div>
                 <LedMeter
-                  pct={w.remaining_percent}
+                  pct={resetting ? null : w.remaining_percent}
                   pacePin={pacePin}
                   provider={account.provider}
-                  color={w.remaining_percent === null ? 'var(--ink-muted)' : undefined}
+                  color={resetting || w.remaining_percent === null ? 'var(--ink-muted)' : undefined}
                   segments={18}
                   height={is5hWin ? 'sm' : 'md'}
-                  glow={heatLevel >= 3 && (pct ?? 0) > 0}
+                  glow={!resetting && heatLevel >= 3 && (pct ?? 0) > 0}
                   className="mt-1"
                 />
               </div>
@@ -575,8 +619,9 @@ export const AccountCard = memo(function AccountCard({
             {showResets && (
               <div className="space-y-1.5 border-t border-dashed bg-[var(--surface)] px-3 py-2" style={{ borderColor: earliestUrgent ? 'var(--danger-border)' : 'var(--border)' }}>
                 {resets.map(br => {
+                  const awaitingSync = isClaude && limitsAwaitingSync && br.usable_now === true && br.use_requires_limit !== false;
                   const redeemable = (account.provider === 'codex' && br.source === 'codex_api')
-                    || (isClaude && br.source === 'claude_api' && (br.usable_now === true || br.use_requires_limit === false));
+                    || (isClaude && br.source === 'claude_api' && !awaitingSync && (br.usable_now === true || br.use_requires_limit === false));
                   return (
                     <div key={br.id} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -619,7 +664,7 @@ export const AccountCard = memo(function AccountCard({
                             {redeemingCreditId === br.id ? t('적용 중...', 'Applying...') : t('사용', 'Redeem')}
                           </button>
                         )}
-                        {isClaude && br.source === 'claude_api' && br.usable_now !== true && br.use_requires_limit !== false && (
+                        {isClaude && br.source === 'claude_api' && (br.usable_now !== true || awaitingSync) && br.use_requires_limit !== false && (
                           <span
                             title={isWeeklyOnly ? t('주간 한도 소진 시 사용 가능', 'Available when weekly quota is exhausted') : t('5시간 또는 주간 한도가 0%에 도달하면 자동으로 사용 버튼이 활성화됩니다', 'Unlocks automatically when your 5h or weekly quota hits 0%')}
                             className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-muted)]"
@@ -754,7 +799,7 @@ export const AccountCard = memo(function AccountCard({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2 font-mono-num">
-          <ExtraCreditsBadge isWeeklyOnly={isWeeklyOnly} account={account} lang={lang} onEdit={() => actions.onEdit(account)} />
+          <ExtraCreditsBadge nowMs={nowMs} isWeeklyOnly={isWeeklyOnly} account={account} lang={lang} onEdit={() => actions.onEdit(account)} />
           {account.billing.monthly_cost !== null && account.billing.currency !== 'USD' && (
             <span>{formatMoney(account.billing.monthly_cost, account.billing.currency)}/mo ·</span>
           )}

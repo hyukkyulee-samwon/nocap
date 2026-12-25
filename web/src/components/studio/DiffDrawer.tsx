@@ -1,8 +1,9 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Copy, MessageSquarePlus, Plus, X } from 'lucide-react';
+import { isComposerSendKey, sendKeyLabel, useComposerGuard, useComposerSendKey } from './composerInput';
 
 export type DiffLineComment = { file: string; line: string; comment: string; lineNumber: number; oldLineNumber?: number; newLineNumber?: number };
-type DiffRow = { line: string; kind: 'header' | 'meta' | 'add' | 'remove' | 'context'; oldLineNumber?: number; newLineNumber?: number };
+type DiffRow = { line: string; kind: 'header' | 'meta' | 'add' | 'remove' | 'context' | 'eof'; oldLineNumber?: number; newLineNumber?: number };
 type ParsedFile = { file: string; added: number; removed: number; rows: DiffRow[] };
 type StatData = { added: number; removed: number; lines: number };
 type CommentHandler = (payload: DiffLineComment) => void;
@@ -14,7 +15,7 @@ const iconBtn = 'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[5p
 const plusBtn = 'grid size-4 place-items-center rounded-[4px] bg-[var(--chat-accent)] text-[var(--chat-send-ink)] shadow-sm transition-opacity focus-visible:opacity-100 group-hover/line:opacity-100 ';
 const chipCls = 'inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2 font-mono text-[11px] text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--ink)]';
 const hdrBar = 'shrink-0 border-b border-dashed border-[var(--chat-header-border)] bg-[var(--chat-header-bg)]';
-const rowTone: Record<DiffRow['kind'], string> = { add: 'bg-[var(--ok-bg)] text-[var(--ok-ink)]', remove: 'bg-[var(--danger-bg)] text-[var(--danger-ink)]', context: '', header: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]', meta: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]' };
+const rowTone: Record<DiffRow['kind'], string> = { add: 'bg-[var(--ok-bg)] text-[var(--ok-ink)]', remove: 'bg-[var(--danger-bg)] text-[var(--danger-ink)]', context: '', header: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]', meta: 'bg-[var(--chat-code-head)] font-semibold text-[var(--ink-secondary)]', eof: 'italic text-[10.5px] text-[var(--ink-muted)]' };
 
 function lru<V>(cache: Map<string, V>, key: string, max: number, compute: () => V): V {
   const hit = cache.get(key); if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return hit; }
@@ -45,6 +46,7 @@ const parseDiff = (diff: string) => lru(parseCache, diff, 16, () => {
       sec ??= start('');
       const h = line.startsWith('@@') && hunkHeader.exec(line), row: DiffRow = { line, kind: 'meta' };
       if (h) { oldL = +h[1]; oldR = +(h[2] ?? 1); newL = +h[3]; newR = +(h[4] ?? 1); awaitP = false; }
+      else if (line[0] === '\\') row.kind = 'eof'; // "\ No newline at end of file" annotates the previous line; it is not one.
       else if (line[0] === '+' || line[0] === '-' || line[0] === ' ') {
         awaitP = false; row.kind = line[0] === '+' ? 'add' : line[0] === '-' ? 'remove' : 'context';
         if (row.kind !== 'add') { row.oldLineNumber = oldL++; if (oldR) oldR--; }
@@ -66,8 +68,8 @@ export const diffStat = (diff: string) => lru(statCache, diff, 64, () => {
     let nl = diff.indexOf('\n', pos);
     const end = nl < 0 ? len : nl, lineEnd = end > pos && diff.charCodeAt(end - 1) === 13 ? end - 1 : end;
     if (nl < 0 && pos === len) break;
-    lines++;
     const ch = pos < lineEnd ? diff.charCodeAt(pos) : 0;
+    if (ch !== 92) lines++; // "\ No newline at end of file" is a note, not a diff line
     if (ch === 100 && diff.startsWith('diff ', pos)) oldR = newR = 0;
     else if (!oldR && !newR && ch === 45 && diff.startsWith('--- ', pos) && nl >= 0 && diff.startsWith('+++ ', nl + 1)) { pos = nl + 1; nl = diff.indexOf('\n', pos); lines++; if (nl < 0) break; pos = nl + 1; continue; }
     else if (ch === 64 && diff.startsWith('@@', pos)) { const m = hunkHeader.exec(diff.slice(pos, lineEnd)); if (m) { oldR = +(m[2] ?? 1); newR = +(m[4] ?? 1); } }
@@ -87,11 +89,11 @@ function Stat({ added, removed, lines, className = '' }: StatData & { className?
 export const DiffStat = memo(function DiffStat({ diff, className = '' }: { diff: string; className?: string }) { return <Stat {...useMemo(() => diffStat(diff), [diff])} className={className}/>; });
 
 function CommentInput({ ko, onSubmit, onCancel }: { ko: boolean; onSubmit: (c: string) => void; onCancel: () => void }) {
-  const [draft, setDraft] = useState('');
-  return <span className="sticky left-0 flex w-full items-center gap-2 border-y border-[var(--chat-card-border)] bg-[var(--chat-raised)] px-3 py-1.5 font-[family-name:var(--chat-font)]">
+  const [draft, setDraft] = useState(''), guard = useComposerGuard(), [sendKey] = useComposerSendKey(), keyName = sendKeyLabel(sendKey);
+  return <span {...guard.formEvents} className="sticky left-0 flex w-full items-center gap-2 border-y border-[var(--chat-card-border)] bg-[var(--chat-raised)] px-3 py-1.5 font-[family-name:var(--chat-font)]">
     <MessageSquarePlus size={13} aria-hidden="true" className="shrink-0 text-[var(--chat-accent-ink)]"/>
-    <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} aria-label={ko ? '줄 코멘트' : 'Line comment'} placeholder={ko ? '코멘트 입력 후 Enter → 채팅 입력창에 바로 삽입' : 'Comment, then Enter → inserted into the chat composer'}
-      onKeyDown={e => { if (e.nativeEvent.isComposing) return; if (e.key === 'Enter') { e.preventDefault(); if (draft.trim()) onSubmit(draft.trim()); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); } }}
+    <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} aria-label={ko ? '줄 코멘트' : 'Line comment'} placeholder={ko ? `코멘트 입력 후 ${keyName} → 채팅 입력창에 바로 삽입` : `Comment, then ${keyName} → inserted into the chat composer`}
+      onKeyDown={e => { if (guard.blocked()) return; if (e.key === 'Enter') { e.preventDefault(); if (isComposerSendKey(e, sendKey) && draft.trim()) onSubmit(draft.trim()); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); } }}
       className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"/>
     <button type="button" onClick={onCancel} aria-label={ko ? '취소' : 'Cancel'} className="grid size-5 shrink-0 place-items-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={12}/></button>
   </span>;

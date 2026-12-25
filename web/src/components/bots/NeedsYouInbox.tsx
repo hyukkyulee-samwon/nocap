@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -64,6 +64,7 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
         const isAdd = line.startsWith('+') && !line.startsWith('+++');
         const isDel = line.startsWith('-') && !line.startsWith('---');
         const isHunk = line.startsWith('@@') || line.startsWith('diff --git');
+        const isNote = line.startsWith('\\'); // e.g. "\ No newline at end of file"
         return (
           <div
             key={i}
@@ -73,7 +74,9 @@ export const UnifiedDiffView = memo(function UnifiedDiffView({
                 ? 'te-chip rounded-[2px] border-0 px-1.5 whitespace-pre'
                 : isHunk
                   ? 'px-1.5 font-semibold text-[var(--ink-muted)] whitespace-pre'
-                  : 'px-1.5 text-[var(--ink-on-well)] whitespace-pre'
+                  : isNote
+                    ? 'px-1.5 italic text-[10.5px] text-[var(--ink-muted)] whitespace-pre'
+                    :'px-1.5 text-[var(--ink-on-well)] whitespace-pre'
             }
           >
             {line || ' '}
@@ -130,6 +133,29 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
   const t = botsTr(lang);
   const ko = lang === 'ko';
   const blindMergeBlocked = privacy && !presentationMode;
+
+  // Widen to the full history once per highlight, so a later manual switch back to "pending" sticks.
+  const widenedFor = useRef<string | null>(null);
+  const highlightMissing = highlightId != null && !items.some(i => i.id === highlightId);
+  useEffect(() => {
+    if (highlightId == null) { widenedFor.current = null; return; }
+    if (loading || filter !== 'pending' || !highlightMissing || widenedFor.current === highlightId) return;
+    widenedFor.current = highlightId;
+    onFilterChange('all');
+  }, [filter, highlightId, highlightMissing, loading, onFilterChange]);
+
+  // Reveal the highlighted card once, when it first appears; polling and re-renders never steal focus back.
+  const highlightRef = useRef<HTMLElement | null>(null);
+  const revealedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (highlightId == null) { revealedFor.current = null; return; }
+    const el = highlightRef.current;
+    if (highlightMissing || !el || revealedFor.current === highlightId) return;
+    revealedFor.current = highlightId;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
+    el.focus({ preventScroll: true });
+  }, [highlightId, highlightMissing]);
 
   return (
     <section className="space-y-3">
@@ -191,8 +217,10 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
             return (
               <article
                 key={item.id}
+                ref={isHighlighted ? highlightRef : undefined}
+                tabIndex={isHighlighted ? -1 : undefined}
                 data-active={isHighlighted ? 'true' : undefined}
-                className="bento-card min-w-0 space-y-3 p-4"
+                className="bento-card min-w-0 space-y-3 p-4 outline-none"
               >
                 {/* Header */}
                 <div className="flex flex-wrap items-start justify-between gap-2">

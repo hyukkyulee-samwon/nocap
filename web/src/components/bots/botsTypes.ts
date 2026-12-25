@@ -91,6 +91,15 @@ export interface BotView {
   backoff_until: string | null;
   pending_needs_you_count: number;
   last_gate_denial?: GateDenyReason | null;
+  /** Set while the bot is queued until a quota reset. Older payloads nest it under `runtime`. */
+  deferred_until?: string | null;
+  deferred_reason?: string | null;
+  runtime?: { deferred_until?: string | null; deferred_reason?: string | null } | null;
+}
+
+/** When a bot is waiting for a quota reset, the time it is queued for. A bot that is already running is not queued. */
+export function botDeferredUntil(bot: Pick<BotView, 'status' | 'deferred_until' | 'runtime'>): string | null {
+  return bot.status === 'running' ? null : bot.deferred_until ?? bot.runtime?.deferred_until ?? null;
 }
 
 export interface BotsListResponse {

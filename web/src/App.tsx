@@ -18,6 +18,7 @@ import { autoRedeemAttempt, demoAutoRedeem, notificationMasker, TimelineStrip } 
 import { AccountCard, type AccountCardActions } from './components/AccountCard';
 import { LogoMark } from './components/Logo';
 import { CommandPalette, HardwareLed, type CommandItem } from './components/InstrumentPrimitives';
+import { useWindowFileDropGuard } from './components/studio/composerInput';
 import type { SettingsTab } from './components/SetupGuideModal';
 
 const NewsPanel = lazy(() => import('./components/NewsPanel').then(m => ({ default: m.NewsPanel })));
@@ -107,7 +108,7 @@ function reuseIfUnchanged<T>(prev: T, next: T): T {
 
 const DASH_KEYS = [
   'summary', 'protected_capacity', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
-  'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'service_status', 'api_credit_summaries', 'active_api_accounts',
+  'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'auto_failover_status', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
 const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count', 'bots_active_runs', 'bots_pending_needs_you'] as const;
 
@@ -200,6 +201,9 @@ function demoDashboard(data: DashboardResponse, lang: Lang): DashboardResponse {
       ...e, account_label: labels.get(e.account_id ?? '') ?? '', title: e.kind.replaceAll('_', ' '), detail: '', policy_note: null,
     })),
     auto_redeem_status: data.auto_redeem_status && demoAutoRedeem(data.auto_redeem_status, lang),
+    auto_failover_status: data.auto_failover_status && {
+      ...data.auto_failover_status, last_reason: null, last_from_label: null, last_to_label: null, recent_events: [],
+    },
     protected_capacity: data.protected_capacity?.map(p => ({ ...p, note: null })),
   };
 }
@@ -378,6 +382,7 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
 interface ConfirmState{ title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
 
 export default function App() {
+  useWindowFileDropGuard();
   const [recapOpen, setRecapOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
