@@ -1659,15 +1659,21 @@ async fn interrupt_marks_running_command_failed_and_terminates_background_work()
     // bwrap reports namespace-relative pids. Darwin's child is visible here.
     #[cfg(target_os = "macos")]
     bounded(async {
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        while unsafe { kill(pid, 0) } == 0 {
+        while darwin_pid_alive(pid) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
     assert!(pid > 0);
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_pid_alive(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: POSIX `kill(pid, 0)` probes process liveness without delivering a signal.
+    unsafe { kill(pid, 0) == 0 }
 }
 
 #[test]
@@ -1717,10 +1723,7 @@ fn process_guard_reaps_a_fixture_worker_in_a_separate_session() {
     let status = parent.wait().unwrap();
     assert!(!status.success());
     let deadline = Instant::now() + Duration::from_secs(2);
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    while unsafe { kill(worker, 0) } == 0 {
+    while darwin_pid_alive(worker) {
         assert!(Instant::now() < deadline, "worker survived process guard");
         std::thread::sleep(Duration::from_millis(10));
     }

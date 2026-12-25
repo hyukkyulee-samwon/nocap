@@ -364,10 +364,28 @@ wire! {
         #[serde(default)] pub hits: Vec<RemoteSessionSearchHit>,
         #[serde(default)] pub truncated: bool,
     }
-    pub struct RemotePairingInvite {
-        pub invite_id: String, pub endpoint: String, pub code: String, pub pair_uri: String, pub expires_at: String,
-    }
     pub struct SubscribeTarget { pub thread_id: String, pub epoch: Option<String>, #[serde(default)] pub after_seq: u64, }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemotePairingInvite {
+    pub invite_id: String,
+    pub endpoint: String,
+    pub code: String,
+    pub pair_uri: String,
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for RemotePairingInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemotePairingInvite")
+            .field("invite_id", &self.invite_id)
+            .field("endpoint", &self.endpoint)
+            .field_with("code", |f| f.write_str("<redacted>"))
+            .field_with("pair_uri", |f| f.write_str("<redacted>"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -666,15 +684,27 @@ pub enum ApplyOutcome {
 
 /// Deterministic ordered event reducer shared between the Mac daemon and Android Rust core.
 /// Guarantees exact-once, contiguous application per `(epoch, seq)` with bounded out-of-order buffering.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OrderedThreadState {
     pub snapshot: ThreadSnapshot,
     gap_buffer: BTreeMap<u64, HarnessEvent>,
 }
 
+impl std::fmt::Debug for OrderedThreadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrderedThreadState")
+            .field("snapshot", &self.snapshot)
+            .field_with("gap_buffer_seqs", |f| {
+                f.debug_list().entries(self.gap_buffer.keys()).finish()
+            })
+            .finish()
+    }
+}
+
 impl RemoteSessionTranscript {
     /// Computes an incremental delta from `self` to `next`, returning `None` when no prefix
     /// (with optional rolling-window front eviction) can be reused.
+    #[optimize(speed)]
     pub fn diff_to(&self, next: &RemoteSessionTranscript) -> Option<RemoteSessionDelta> {
         if self.id != next.id || self.provider != next.provider {
             return None;
@@ -683,19 +713,22 @@ impl RemoteSessionTranscript {
         let (mut best_drop, mut best_keep) = (0usize, k0);
         if k0 < next.items.len() && !next.items.is_empty() {
             let first = &next.items[0];
-            for d in 1..self.items.len() {
-                // No later offset can match more than the items that remain.
-                if self.items.len() - d <= best_keep {
+            let next_rest = &next.items[1..];
+            let mut offset = 1usize;
+            let mut remaining = self.items.get(1..).unwrap_or_default();
+            while let Some((skipped, tail)) = remaining.split_once(|item| item == first) {
+                let d = offset + skipped.len();
+                // Including `first` at `self.items[d]`, at most `1 + tail.len()` items remain.
+                if tail.len() < best_keep {
                     break;
                 }
-                if &self.items[d] != first {
-                    continue;
-                }
-                let kd = self.items[d..].iter().zip(&next.items).take_while(|(a, b)| a == b).count();
+                let kd = 1 + tail.iter().zip(next_rest).take_while(|(a, b)| a == b).count();
                 if kd > best_keep {
                     best_drop = d;
                     best_keep = kd;
                 }
+                offset = d + 1;
+                remaining = tail;
             }
         }
         if best_keep == 0 {
@@ -743,6 +776,7 @@ impl RemoteSessionTranscript {
 
     /// Applies `delta` without cloning retained items. Returns whether the transcript changed, or
     /// `None` (leaving `self` untouched) when `delta` targets another baseline.
+    #[optimize(speed)]
     pub fn apply_delta_in_place(&mut self, delta: RemoteSessionDelta) -> Option<bool> {
         let keep = self.delta_keep_range(&delta)?;
         let unchanged = self.revision == delta.revision
@@ -777,6 +811,7 @@ impl RemoteSessionTranscript {
     }
 
     /// Applies `delta` onto `self`, verifying exact base revision, item count, and slice bounds.
+    #[optimize(speed)]
     pub fn apply_delta(&self, delta: &RemoteSessionDelta) -> Option<RemoteSessionTranscript> {
         let keep = self.delta_keep_range(delta)?;
         let mut items = Vec::with_capacity(delta.keep_len + delta.items.len());
@@ -815,6 +850,7 @@ impl OrderedThreadState {
     pub fn epoch(&self) -> &str { &self.snapshot.epoch }
     pub fn buffered_gap_len(&self) -> usize { self.gap_buffer.len() }
 
+    #[optimize(speed)]
     pub fn apply_event(&mut self, event: HarnessEvent) -> ApplyOutcome {
         if event.thread_id != self.snapshot.thread.thread_id {
             return ApplyOutcome::DuplicateIgnored;
@@ -855,6 +891,7 @@ impl OrderedThreadState {
         ApplyOutcome::Applied(applied)
     }
 
+    #[optimize(speed)]
     fn apply_contiguous(&mut self, event: HarnessEvent) {
         use HarnessEventPayload as P;
         let HarnessEvent { seq, turn_id, timestamp, payload, .. } = event;
@@ -952,7 +989,9 @@ impl OrderedThreadState {
                 thread.status = ThreadRunStatus::NeedsApproval;
             }
             P::ApprovalResolved { approval_id, .. } => {
-                snap.pending_approvals.retain(|a| a.approval_id != approval_id);
+                while let Some(idx) = snap.pending_approvals.iter().rposition(|a| a.approval_id == approval_id) {
+                    snap.pending_approvals.try_remove(idx);
+                }
                 thread.pending_approval_count = snap.pending_approvals.len();
                 if snap.pending_approvals.is_empty() && thread.status == ThreadRunStatus::NeedsApproval {
                     thread.status =
@@ -979,10 +1018,12 @@ fn new_item(id: String, turn_id: Option<String>, role: ChatRole, kind: ChatItemK
 }
 
 /// Streaming targets the newest items, so reverse scan is O(1) per delta on long threads.
+#[optimize(speed)]
 fn find_item<'a>(items: &'a mut [ChatItem], id: &str) -> Option<&'a mut ChatItem> {
     items.iter_mut().rev().find(|i| i.id == id)
 }
 
+#[optimize(speed)]
 fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
     match find_item(items, &item.id) {
         Some(existing) => *existing = item,
@@ -992,6 +1033,7 @@ fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
 
 type DeltaShape = (ChatRole, ChatItemKind, Option<&'static str>, Option<&'static str>);
 
+#[optimize(speed)]
 fn append_delta(items: &mut Vec<ChatItem>, id: String, delta: String, turn_id: Option<String>, timestamp: String, shape: DeltaShape) {
     if let Some(item) = find_item(items, &id) {
         item.text.push_str(&delta);
@@ -1412,5 +1454,62 @@ mod tests {
         })).unwrap();
         assert_eq!(legacy, WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "sess-1".into(), supports_delta: false });
         assert!(to_value(&legacy).unwrap().get("supports_delta").is_none());
+    }
+
+    #[test]
+    fn rust_1_101_split_once_try_remove_and_debug_field_with() {
+        // Repeated false-start anchor in `diff_to` exercises `<[ChatItem]>::split_once` across multiple hops.
+        let base_items = vec![
+            transcript_item("i0", "intro"),
+            transcript_item("anchor", "same"),
+            transcript_item("other", "short"),
+            transcript_item("anchor", "same"),
+            transcript_item("i4", "keep-a"),
+            transcript_item("i5", "keep-b"),
+        ];
+        let next_items = vec![
+            transcript_item("anchor", "same"),
+            transcript_item("i4", "keep-a"),
+            transcript_item("i5", "keep-b"),
+            transcript_item("i6", "tail"),
+        ];
+        let base = sample_transcript(20, "active", base_items);
+        let next = sample_transcript(21, "active", next_items);
+        let delta = base.diff_to(&next).unwrap();
+        assert_eq!((delta.drop_prefix, delta.keep_len, delta.items.len()), (3, 3, 1));
+        assert_eq!(base.apply_delta(&delta).unwrap(), next);
+
+        // `OrderedThreadState` custom `Debug` (`field_with`) and `ApprovalResolved` (`Vec::try_remove`).
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t1", "ep1"));
+        assert_eq!(state.apply_event(delta_event("t1", "ep1", 3, "later")), ApplyOutcome::BufferedOutOfOrder);
+        let dbg = format!("{state:?}");
+        assert!(dbg.contains("gap_buffer_seqs: [3]"), "unexpected debug output: {dbg}");
+
+        let approval = |id: &str| -> ApprovalRequest {
+            from_value(json!({
+                "approval_id": id, "thread_id": "t1", "turn_id": "turn-1", "provider": "codex",
+                "kind": "command_execution", "title": "Run", "revision": 1, "created_at": ""
+            }))
+            .unwrap()
+        };
+        let mut open1 = delta_event("t1", "ep1", 1, "");
+        open1.payload = HarnessEventPayload::ApprovalOpened { approval: approval("ap-1") };
+        assert_eq!(state.apply_event(open1), ApplyOutcome::Applied(1));
+        let mut resolve1 = delta_event("t1", "ep1", 2, "");
+        resolve1.payload = HarnessEventPayload::ApprovalResolved { approval_id: "ap-1".into(), decision: "accept".into() };
+        assert_eq!(state.apply_event(resolve1), ApplyOutcome::Applied(2));
+        assert!(state.snapshot.pending_approvals.is_empty());
+        assert_eq!(state.snapshot.thread.pending_approval_count, 0);
+        assert_eq!(state.snapshot.items[0].text, "later");
+
+        let invite = RemotePairingInvite {
+            invite_id: "inv-1".into(),
+            endpoint: "https://example.trycloudflare.com".into(),
+            code: "secret-invite-code".into(),
+            pair_uri: "nocap://pair?code=secret-invite-code".into(),
+            expires_at: "2026-12-25T00:00:00Z".into(),
+        };
+        let invite_dbg = format!("{invite:?}");
+        assert!(invite_dbg.contains("code: <redacted>") && !invite_dbg.contains("secret-invite-code"));
     }
 }

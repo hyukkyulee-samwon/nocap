@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "../src/harness/mod.rs"]
 mod harness;
 
@@ -2439,7 +2440,7 @@ async fn claude_accepts_for_the_session_steers_mid_turn_and_notifies() {
     assert_eq!(options(&first), ["accept", "accept_session", "decline", "cancel"]);
     // Whoever looked away is told, without the arguments of the command.
     let notice = ("🔐 Claude Code 승인 필요".to_string(), "git status".to_string());
-    assert_eq!(notifier::sent(&id), [notice.clone()]);
+    assert_eq!(notifier::sent(&id), std::slice::from_ref(&notice));
 
     // Claude asks again when the next git command falls outside its suggested rule.
     m.resolve_approval(&first.approval_id, decision(&first, "accept_session"))
@@ -3070,7 +3071,7 @@ impl Upload {
 }
 impl Drop for Upload {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        drop(fs::remove_file(&self.0));
     }
 }
 fn attachment(path: &str) -> AttachmentRef {
