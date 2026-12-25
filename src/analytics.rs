@@ -206,6 +206,9 @@ pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f
     // (input, output, cache read, 5m cache write), first match wins. Claude, astra and sol checked 2026-12-25
     // against platform.claude.com/docs/en/about-claude/pricing and developers.openai.com/api/docs/pricing.
     const CLAUDE: &[(&[&str], (f64, f64, f64, f64))] = &[
+        (&["fable-5-2"], (8.0, 40.0, 0.2, 10.0)),
+        (&["fable-5-1"], (10.0, 50.0, 0.25, 12.5)),
+        (&["fable-5"], (10.0, 50.0, 1.0, 12.5)),
         (&["fable"], (8.0, 40.0, 0.2, 10.0)),
         (&["opus-4-1", "opus-4-0", "claude-3-opus"], (15.0, 75.0, 1.5, 18.75)),
         (&["opus-5-5", "opus-5-6"], (4.0, 20.0, 0.2, 5.0)),
@@ -229,20 +232,6 @@ pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f
         ProviderKind::Antigravity if ["claude", "opus", "fable", "sonnet", "haiku"].iter().any(|k| m.contains(k)) => pick(CLAUDE, (3.0, 15.0, 0.3, 3.75)),
         ProviderKind::Antigravity => pick(AG, (1.25, 10.0, 0.31, 1.25)),
     }
-}
-
-/// Standard-tier API cost for callers that know only the model name.
-#[allow(dead_code)] // Pending call sites outside this module (api_credits.rs, main.rs).
-pub fn estimate_token_cost_usd(model: &str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
-    let lower = model.to_ascii_lowercase();
-    let provider = if ["claude", "fable", "opus", "sonnet", "haiku"].iter().any(|k| lower.contains(k)) {
-        ProviderKind::Claude
-    } else if ["gemini", "neon", "hydrogen", "flash"].iter().any(|k| lower.contains(k)) {
-        ProviderKind::Antigravity
-    } else {
-        ProviderKind::Codex
-    };
-    estimate_cost_usd(provider, model, [input, output, cache_read, cache_write], 1.0, false)
 }
 
 pub fn codex_tier_multiplier(tier: &str) -> (f64, Option<&'static str>) {

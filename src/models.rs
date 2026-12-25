@@ -612,7 +612,6 @@ pub struct AccountSwitchAuditRecord {
     pub verified: bool,
 }
 
-#[allow(dead_code)] // Pending DashboardOut wiring in main.rs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoFailoverStatusSummary {
     #[serde(default)] pub enabled_providers: Vec<ProviderKind>,
@@ -658,14 +657,12 @@ impl PersistedStore {
     }
 
     /// True when either identity was deleted. Callers check this only for logins that are not in `accounts`.
-    #[allow(dead_code)] // Pending discovery wiring in main.rs.
     pub fn is_removed_login(&self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
         removed_login_hashes(provider, external_id, email).any(|hash| {
             self.removed_login_grants.iter().any(|g| g.provider == provider && g.identity_sha256 == hash)
         })
     }
 
-    #[allow(dead_code)] // Pending explicit re-login wiring in main.rs.
     pub fn clear_removed_login(&mut self, provider: ProviderKind, external_id: Option<&str>, email: Option<&str>) -> bool {
         let before = self.removed_login_grants.len();
         for hash in removed_login_hashes(provider, external_id, email) {
@@ -676,7 +673,6 @@ impl PersistedStore {
 
     /// Returns false when a repeated skip was folded into the provider's previous record. The failover pass
     /// visits every provider each tick, so repeats are compared per provider to keep skips from evicting switches.
-    #[allow(dead_code)] // Pending switch and failover wiring in main.rs.
     pub fn record_switch_audit(&mut self, record: AccountSwitchAuditRecord) -> bool {
         let is_skip = record.outcome.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("skip"));
         if is_skip && let Some(prev) = self.switch_audit.iter().rev().find(|r| r.provider == record.provider)
@@ -692,7 +688,6 @@ impl PersistedStore {
     }
 
     /// `recent_events` is newest first.
-    #[allow(dead_code)] // Pending DashboardOut wiring in main.rs.
     pub fn auto_failover_status_summary(&self) -> AutoFailoverStatusSummary {
         let last = self.switch_audit.back();
         AutoFailoverStatusSummary {
