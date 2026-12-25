@@ -1,0 +1,172 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
+import { ListPlus, Paperclip, SendHorizontal, X } from 'lucide-react';
+import type { HarnessThreadSummary } from '../../types';
+import { flattenTurn, type ComposedTurn } from './ComposerExtras';
+
+/* ---------- Follow-up prompts queued while a turn runs ---------- */
+
+export interface QueuedTurn {
+  id: number; turn: ComposedTurn;
+  /** Switch to plan mode before sending (`/plan <prompt>`). */
+  plan?: boolean;
+  /** The thread's last cleanly completed turn when this was queued. A later one releases it; a stopped or failed turn does not. */
+  after: { epoch: string; seq: number };
+  /** Sending failed: wait for "Send now". */
+  held?: boolean;
+  /** "Send now" while a turn was running: send as soon as the thread is idle, however that turn ended. */
+  forced?: boolean;
+  sending?: boolean;
+}
+export type QueuedTurns = Record<string, QueuedTurn[]>;
+
+// Lives outside React so a queue, and a send already in flight, survive leaving and re-entering the Sessions view.
+let queues: QueuedTurns = {}, nextQueuedId = 0;
+const queueListeners = new Set<() => void>();
+const subscribeQueues = (fn: () => void) => { queueListeners.add(fn); return () => { queueListeners.delete(fn); }; };
+/** Queue keys with a send in flight. */
+export const dispatchingQueues = new Set<string>();
+export const readQueues = () => queues;
+export const useQueuedTurns = () => useSyncExternalStore(subscribeQueues, readQueues);
+
+function writeQueue(key: string, items: QueuedTurn[] | undefined) {
+  if (items === queues[key]) return;
+  const next = { ...queues };
+  if (items?.length) next[key] = items; else delete next[key];
+  queues = next; queueListeners.forEach(fn => fn());
+}
+export const queueBaseline = (t: HarnessThreadSummary): QueuedTurn['after'] => ({ epoch: t.epoch, seq: t.last_completed_seq ?? 0 });
+export const enqueueTurn = (key: string, item: Omit<QueuedTurn, 'id'>) => writeQueue(key, [...(queues[key] ?? []), { ...item, id: ++nextQueuedId }]);
+/** Ids are unique across queues, so an entry is found even if its queue moved to another key meanwhile. */
+export function findQueued(id: number): { key: string; item: QueuedTurn } | undefined {
+  for (const [key, items] of Object.entries(queues)) { const item = items.find(q => q.id === id); if (item) return { key, item }; }
+}
+export function patchQueued(id: number, patch: Partial<QueuedTurn>, toFront = false) {
+  const hit = findQueued(id); if (!hit) return;
+  const item = { ...hit.item, ...patch }, items = queues[hit.key];
+  writeQueue(hit.key, toFront ? [item, ...items.filter(q => q.id !== id)] : items.map(q => (q.id === id ? item : q)));
+}
+/** Drops an entry. With `after`, the rest of its queue now waits for the turn that entry just started. */
+export function removeQueued(id: number, after?: QueuedTurn['after']) {
+  const hit = findQueued(id); if (!hit) return undefined;
+  writeQueue(hit.key, queues[hit.key].filter(q => q.id !== id).map(q => (after ? { ...q, after, held: false } : q)));
+  return hit.item;
+}
+export function migrateQueue(from: string, to: string) {
+  const moving = queues[from]; if (!moving?.length || from === to) return;
+  writeQueue(from, undefined); writeQueue(to, [...(queues[to] ?? []), ...moving]);
+}
+/** Empties a queue and returns its prompts as plain draft text. */
+export function takeQueueText(key: string): string {
+  const text = queueText(queues[key]); writeQueue(key, undefined); return text;
+}
+const queueText = (items: QueuedTurn[] | undefined) => (items ?? []).map(q => (q.plan ? '/plan ' : '') + flattenTurn(q.turn)).join('\n\n');
+
+/** Whether the head of a queue may go out now that its thread is idle. */
+export const queueReleased = (head: QueuedTurn, thread: HarnessThreadSummary) => !!head.forced
+  || (!head.held && thread.status !== 'error' && thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq);
+
+const stripBtn = 'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-45';
+
+export function QueuedPromptStrip({ items, active, ko, privacy, readOnly, onSendNow, onCancel }: {
+  items: QueuedTurn[]; active: boolean; ko: boolean; privacy: boolean; readOnly: boolean; onSendNow: (id: number) => void; onCancel: (id: number) => void;
+}) {
+  return <ul aria-label={ko ? '대기 중인 메시지' : 'Queued messages'} className="mb-2 max-h-28 space-y-1 overflow-y-auto">{items.map((q, i) => {
+    const files = q.turn.attachments?.length ?? 0, going = q.sending || q.forced;
+    const text = privacy ? (ko ? `메시지 ${i + 1} · 내용 숨김` : `Message ${i + 1} · hidden`) : (q.plan ? '/plan ' : '') + q.turn.prompt || (ko ? '첨부 파일' : 'Attachments');
+    const state = going ? (ko ? '전송 중…' : 'Sending…') : active ? (ko ? '대기 중' : 'Queued') : (ko ? '보류됨' : 'On hold');
+    return <li key={q.id} aria-busy={q.sending} className="flex min-w-0 items-center gap-2 rounded-[6px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-2 pr-1 text-xs text-[var(--ink-secondary)]">
+      <ListPlus size={13} aria-hidden="true" className="shrink-0 opacity-70"/>
+      <span className="shrink-0 font-mono-num text-[10px] text-[var(--ink-muted)]">{state}</span>
+      <span className="min-w-0 flex-1 truncate text-[var(--ink)]" title={privacy ? undefined : text}>{text}</span>
+      {files > 0 && <span className="inline-flex shrink-0 items-center gap-0.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]" title={ko ? `첨부 ${files}개` : `${files} attachment${files === 1 ? '' : 's'}`}><Paperclip size={11} aria-hidden="true"/>{files}</span>}
+      {!readOnly && <>
+        <button type="button" disabled={going} onClick={() => onSendNow(q.id)} className={stripBtn} title={active ? (ko ? '실행 중인 턴을 중단하고 바로 보냅니다' : 'Stops the running turn and sends this') : undefined}><SendHorizontal size={11} aria-hidden="true"/>{ko ? '지금 보내기' : 'Send now'}</button>
+        <button type="button" disabled={q.sending} onClick={() => onCancel(q.id)} className={stripBtn}><X size={11} aria-hidden="true"/>{ko ? '취소' : 'Cancel'}</button>
+      </>}
+    </li>;
+  })}</ul>;
+}
+
+/* ---------- Unsent drafts that survive a reload ---------- */
+
+const DRAFTS_KEY = 'nocap-sessions-drafts-v1', MAX_DRAFTS = 60;
+/** `queued` holds prompts that were still queued: a reload brings them back as draft text, never as an automatic send. */
+interface StoredDraft { text: string; private?: boolean; queued?: string }
+type StoredDrafts = Record<string, StoredDraft>;
+
+function readStoredDrafts(): StoredDrafts {
+  const out: StoredDrafts = {};
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}');
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [key, value] of Object.entries(raw)) {
+      const d = value as Partial<StoredDraft> | null, text = typeof d?.text === 'string' ? d.text : '', queued = typeof d?.queued === 'string' ? d.queued : '';
+      if (text || queued) out[key] = { text, ...(d?.private === true ? { private: true } : {}), ...(queued ? { queued } : {}) };
+    }
+  } catch { /* unreadable storage: start empty */ }
+  return out;
+}
+
+/** Applies only what changed here, so two open windows do not erase each other's drafts. */
+function writeStoredDrafts(prev: StoredDrafts, next: StoredDrafts) {
+  const same = (a?: StoredDraft, b?: StoredDraft) => a?.text === b?.text && !!a?.private === !!b?.private && (a?.queued ?? '') === (b?.queued ?? '');
+  const gone = Object.keys(prev).filter(k => !next[k]), changed = Object.entries(next).filter(([k, d]) => !same(prev[k], d));
+  if (!gone.length && !changed.length) return;
+  const disk = readStoredDrafts();
+  for (const k of gone) delete disk[k];
+  for (const [k, d] of changed) { delete disk[k]; disk[k] = d; }
+  const entries = Object.entries(disk).slice(-MAX_DRAFTS);
+  try { if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries))); else localStorage.removeItem(DRAFTS_KEY); } catch { /* storage full or blocked */ }
+}
+
+/** False only until the first mount of this page load: after that the in-memory queues are the truth, not the stored copy. */
+let queuesAreCurrent = false;
+
+export function restoreDrafts(): { drafts: Record<string, string>; privateDrafts: Record<string, boolean> } {
+  const drafts: Record<string, string> = {}, privateDrafts: Record<string, boolean> = {};
+  for (const [key, d] of Object.entries(readStoredDrafts())) {
+    const lost = queuesAreCurrent ? '' : d.queued ?? '', text = [lost, d.text].filter(Boolean).join('\n\n');
+    if (!text) continue;
+    drafts[key] = text;
+    // Queued prompts are always masked in privacy mode, so they stay masked once they are draft text.
+    if (d.private || lost) privateDrafts[key] = true;
+  }
+  return { drafts, privateDrafts };
+}
+
+/** Saves drafts shortly after an edit, and immediately when the page or view goes away. Never writes while `paused`. */
+export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts: Record<string, boolean>, queued: QueuedTurns, paused: boolean) {
+  const saved = useRef<StoredDrafts | null>(null), latest = useRef({ drafts, privateDrafts, queued, paused });
+  saved.current ??= readStoredDrafts();
+  useLayoutEffect(() => { latest.current = { drafts, privateDrafts, queued, paused }; });
+  const flush = useCallback(() => {
+    const now = latest.current; if (now.paused) return;
+    const next: StoredDrafts = {};
+    for (const key of new Set([...Object.keys(now.queued), ...Object.keys(now.drafts)])) {
+      const text = now.drafts[key]?.trim() ? now.drafts[key] : '', waiting = queueText(now.queued[key]);
+      if (text || waiting) next[key] = { text, ...(now.privateDrafts[key] ? { private: true } : {}), ...(waiting ? { queued: waiting } : {}) };
+    }
+    writeStoredDrafts(saved.current ?? {}, next); saved.current = next;
+  }, []);
+  useEffect(() => { if (paused) return; const t = window.setTimeout(flush, 300); return () => clearTimeout(t); }, [drafts, privateDrafts, queued, paused, flush]);
+  useEffect(() => { queuesAreCurrent = true; window.addEventListener('pagehide', flush); return () => { window.removeEventListener('pagehide', flush); flush(); }; }, [flush]);
+}
+
+/* ---------- Recently closed panes (⌘⇧T) ---------- */
+
+const CLOSED_KEY = 'nocap-sessions-closed-mru', MAX_CLOSED = 15;
+export interface ClosedPane { key: string; pane: 'a' | 'b' }
+
+function readClosed(): ClosedPane[] {
+  try {
+    const raw: unknown = JSON.parse(sessionStorage.getItem(CLOSED_KEY) || '[]');
+    return Array.isArray(raw) ? raw.flatMap((e): ClosedPane[] => (typeof e?.key === 'string' && e.key ? [{ key: e.key, pane: e.pane === 'b' ? 'b' : 'a' }] : [])).slice(-MAX_CLOSED) : [];
+  } catch { return []; }
+}
+const writeClosed = (stack: ClosedPane[]) => { try { sessionStorage.setItem(CLOSED_KEY, JSON.stringify(stack.slice(-MAX_CLOSED))); } catch { /* session only */ } };
+export const pushClosedPane = (key: string | null, pane: 'a' | 'b') => { if (key) writeClosed([...readClosed().filter(e => e.key !== key), { key, pane }]); };
+/** Most recently closed pane that `resolve` can still open. Entries it rejects are dropped for good. */
+export function popClosedPane<T>(resolve: (entry: ClosedPane) => T | null): T | null {
+  const stack = readClosed();
+  while (stack.length) { const hit = resolve(stack.pop()!); if (hit !== null) { writeClosed(stack); return hit; } }
+  writeClosed(stack); return null;
+}

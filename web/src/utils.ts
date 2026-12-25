@@ -45,9 +45,18 @@ export function resolveSession5hMode(
   return 'unknown';
 }
 
-export function hasAccountWeeklyRoom(acc: Pick<PublicAccount, 'provider' | 'windows'>, targetWindow: QuotaWindow): boolean {
+/** View-only: the window's reset time has passed, so its last polled reading predates the reset. */
+export function isWindowResetElapsed(w: QuotaWindow, nowMs: number): boolean {
+  if (!w.resets_at) return false;
+  const at = Date.parse(w.resets_at);
+  return Number.isFinite(at) && at <= nowMs;
+}
+
+/** With `nowMs`, a depleted weekly window whose reset time has passed no longer blocks (its 0% is pre-reset). */
+export function hasAccountWeeklyRoom(acc: Pick<PublicAccount, 'provider' | 'windows'>, targetWindow: QuotaWindow, nowMs?: number): boolean {
   const pool = /3p|claude/i;
   return !acc.windows.some(w => isAggregateWeeklyWindow(w) && w.remaining_percent !== null && w.remaining_percent <= 1 &&
+    !(nowMs !== undefined && isWindowResetElapsed(w, nowMs)) &&
     (acc.provider !== 'antigravity' || pool.test(w.label) === pool.test(targetWindow.label)));
 }
 

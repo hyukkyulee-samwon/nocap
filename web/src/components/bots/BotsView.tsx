@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
+  Clock,
   Inbox,
   Layers,
   Loader2,
@@ -8,6 +9,8 @@ import {
   Presentation,
   RefreshCw,
   Shield,
+  Undo2,
+  X,
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
 import { HttpError } from '../../api';
@@ -17,10 +20,11 @@ import { BOTS_TEXT, botsTr, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
 import { ModalShell, Notice, useEscape, useLatest } from '../modalShared';
 import { BotCard } from './BotCard';
-import { BotEditorModal, type BotEditorSeed } from './BotEditorModal';
+import { BotEditorModal, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
 import { botsApi } from './botsApi';
 import {
+  botDeferredUntil,
   FALLBACK_BOT_TEMPLATES,
   maskBotName,
   type BotsNavigation,
@@ -98,6 +102,7 @@ export function BotsView({
 
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [editorSeed, setEditorSeed] = useState<BotEditorSeed | null>(null);
+  const [discardedDraft, setDiscardedDraft] = useState<BotDraftSnapshot | null>(null);
   const [runsTargetId, setRunsTargetId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ bot: BotView; index: number } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -186,6 +191,20 @@ export function BotsView({
     }
     onNavigated?.(navigation);
   }, [navigation, onNavigated]);
+
+  // The Undo offer expires on its own, and an open editor supersedes it.
+  useEffect(() => {
+    if (!discardedDraft) return;
+    if (editorSeed) { setDiscardedDraft(null); return; }
+    const timer = window.setTimeout(() => setDiscardedDraft(null), 20_000);
+    return () => window.clearTimeout(timer);
+  }, [discardedDraft, editorSeed]);
+  const restoreDiscardedDraft = () => {
+    if (!discardedDraft) return;
+    const { seed, form, name, description, cwd, prompt } = discardedDraft;
+    setEditorSeed({ ...seed, draft: form ?? { name, description, cwd, prompt } });
+    setDiscardedDraft(null);
+  };
 
   const setBotBusy = useCallback(
     (botId: string, state: 'run' | 'dry_run' | 'toggle' | 'delete' | null) => {
@@ -407,7 +426,12 @@ export function BotsView({
         );
         await loadFleet(true);
       } catch (e) {
-        onToast(safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.')));
+        if (e instanceof HttpError && e.status === 409) {
+          onToast(t('이미 다른 곳에서 처리된 항목입니다. 목록을 갱신했습니다.', 'Already resolved elsewhere. Refreshed inbox.'));
+          void loadFleet(true);
+        } else {
+          onToast(safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.')));
+        }
       } finally {
         needsYouInFlightRef.current.delete(item.id);
         setNeedsYouBusyKeys(prev => {
@@ -424,11 +448,13 @@ export function BotsView({
   const summary = useMemo(() => {
     let armed = 0;
     let gated = 0;
+    let queued = 0;
     for (const b of bots) {
       if (b.spec.enabled) armed++;
       if (b.status === 'blocked_by_gate') gated++;
+      if (botDeferredUntil(b)) queued++;
     }
-    return { armed, running: activeRunCount, gated, needsYou: pendingNeedsYouCount };
+    return { armed, running: activeRunCount, gated, queued, needsYou: pendingNeedsYouCount };
   }, [activeRunCount, bots, pendingNeedsYouCount]);
 
   const filteredBots = useMemo(() => {
@@ -463,6 +489,12 @@ export function BotsView({
                 <Shield className="h-3 w-3" aria-hidden />
                 <span>{txt.zeroInjectionBadge}</span>
               </ToneChip>
+              {summary.queued > 0 && (
+                <ToneChip tone="signal">
+                  <Clock className="h-3 w-3" aria-hidden />
+                  <span>{t(`쿼터 리셋 대기열 ${summary.queued}`, `${summary.queued} queued for quota reset`)}</span>
+                </ToneChip>
+              )}
             </div>
             <h1 className="text-base font-bold tracking-tight text-[var(--ink)] sm:text-lg">
               {txt.deckTitle}
@@ -746,7 +778,34 @@ export function BotsView({
           onClose={() => setEditorSeed(null)}
           onSaveCreate={handleSaveCreate}
           onSaveUpdate={handleSaveUpdate}
+          onDiscardDraft={setDiscardedDraft}
         />
+      )}
+
+      {/* Undo strip: names no bot, so it is safe under privacy masking. */}
+      {discardedDraft && !presentationMode && active && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] shadow-xl"
+        >
+          <span>{t('저장하지 않은 변경 사항을 버렸습니다.', 'Unsaved changes discarded.')}</span>
+          <button
+            type="button"
+            onClick={restoreDiscardedDraft}
+            className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-semibold"
+          >
+            <Undo2 className="h-3.5 w-3.5" aria-hidden />
+            <span>{t('복원', 'Undo')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDiscardedDraft(null)}
+            aria-label={txt.btnClose}
+            className="te-key inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-muted)]"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden />
+          </button>
+        </div>
       )}
 
       <BotRunsDrawer

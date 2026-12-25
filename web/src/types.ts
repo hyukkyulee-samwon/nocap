@@ -61,6 +61,28 @@ export interface NotificationHistoryMutationResponse {
 export interface AutoStart5hSettings { enabled: boolean; active_start_hour: number; active_end_hour: number; claude: boolean; antigravity: boolean; codex: boolean; }
 export interface AutoRedeemBankedSettings { enabled: boolean; lead_minutes: number; claude: boolean; codex: boolean; }
 export interface AutoFailoverSettings { enabled: boolean; codex: boolean; claude: boolean; antigravity: boolean; }
+export interface AccountSwitchAuditRecord {
+  timestamp: string;
+  provider: ProviderKind;
+  from_account_id?: string | null;
+  from_label?: string | null;
+  to_account_id?: string | null;
+  to_label?: string | null;
+  outcome: string;
+  reason?: string | null;
+  verified?: boolean | null;
+}
+export interface AutoFailoverStatusSummary {
+  enabled_providers: ProviderKind[];
+  last_event_at?: string | null;
+  last_outcome?: string | null;
+  last_reason?: string | null;
+  last_provider?: ProviderKind | null;
+  last_from_label?: string | null;
+  last_to_label?: string | null;
+  last_verified?: boolean | null;
+  recent_events?: AccountSwitchAuditRecord[];
+}
 export interface AutoRedeemStatusSummary {
   armed_count: number; keep_awake_active: boolean; next_credit_label?: string | null; next_account_label?: string | null;
   next_provider?: ProviderKind | null; next_expires_at?: string | null; next_trigger_at?: string | null; next_usable_now?: boolean | null;
@@ -288,6 +310,7 @@ export interface DashboardResponse {
   accounts: PublicAccount[]; news: NewsSnapshot; promo_events: PromoEvent[]; notifications: NotificationSettings;
   auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; auto_failover?: AutoFailoverSettings; keep_awake_for_banked_redeem?: boolean;
   auto_redeem_status?: AutoRedeemStatusSummary | null;
+  auto_failover_status?: AutoFailoverStatusSummary | null;
   auto_failover_codex?: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; service_status: ServiceStatusItem[];
   default_country?: CountryCode | string | null; resolved_default_country?: CountryCode | string;
   active_api_accounts?: Partial<Record<ProviderKind, string>>; api_credit_summaries?: ApiCreditAccountSummary[];
@@ -306,7 +329,7 @@ export interface SessionSummary {
   updated_at: string; revision?: number; status: 'active' | 'recent' | 'idle'; live_activity?: string | null; turn_completed?: boolean;
   message_count: number; model: string | null; native_app: string; is_background_worker?: boolean; cli_resumable?: boolean;
 }
-export interface SessionMessage { role: 'user' | 'assistant'; text: string; timestamp: string | null; model: string | null; }
+export interface SessionMessage { role: 'user' | 'assistant'; text: string; timestamp: string | null; model: string | null; attachments?: ChatAttachmentMeta[]; }
 export interface SessionDetail {
   summary: SessionSummary; messages: SessionMessage[]; items?: ChatItem[]; latest_plan?: PlanStep[];
   revision?: number; active_run: boolean; last_run_error: string | null;
@@ -317,6 +340,28 @@ export interface RemoteSessionTranscript {
   live_activity?: string | null; updated_at?: string | null; revision?: number;
   latest_plan?: PlanStep[]; items: ChatItem[];
 }
+/** `session_delta` frame: the client keeps `items[drop_prefix .. drop_prefix + keep_len]` of its baseline and appends `items`. */
+export interface RemoteSessionDelta {
+  id: string;
+  provider: ProviderKind;
+  title: string;
+  cwd?: string | null;
+  project?: string | null;
+  cli_resumable?: boolean;
+  status?: 'active' | 'recent' | 'idle' | string;
+  turn_completed?: boolean;
+  active_run?: boolean;
+  live_activity?: string | null;
+  updated_at?: string | null;
+  revision?: number;
+  latest_plan?: PlanStep[];
+  base_revision?: number;
+  base_item_count: number;
+  drop_prefix: number;
+  keep_len: number;
+  items: ChatItem[];
+}
+export type SessionDelta = RemoteSessionDelta;
 export interface OpenNativeAppResp {
   ok: boolean; app_opened: string; target_pid?: number | null; deep_linked?: boolean;
   copied_prompt: boolean; auto_pasted: boolean; auto_sent: boolean; paste_hint: string | null;
@@ -471,7 +516,7 @@ export interface CreateHarnessThreadRequest {
 }
 export type WsClientMsg =
   | { op: 'subscribe'; targets: SubscribeTarget[] } | { op: 'unsubscribe'; thread_ids: string[] }
-  | { op: 'watch_session'; provider: ProviderKind; session_id: string } | { op: 'unwatch_session'; provider: ProviderKind; session_id: string }
+  | { op: 'watch_session'; provider: ProviderKind; session_id: string; supports_delta?: boolean } | { op: 'unwatch_session'; provider: ProviderKind; session_id: string }
   | ({ op: 'create_thread'; command_id: string } & CreateHarnessThreadRequest) | { op: 'close_thread'; command_id: string; thread_id: string }
   | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; attachments?: AttachmentRef[] }
   | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string }
@@ -485,7 +530,7 @@ export interface MobileAlert {
 }
 export type WsServerMsg =
   | { op: 'hello'; v: number; epoch: string; capabilities: ProviderCapabilities[]; cook_order: CookOrderProjection[]; threads: HarnessThreadSummary[] }
-  | { op: 'snapshot'; snapshot: ThreadSnapshot } | { op: 'session_snapshot'; transcript: RemoteSessionTranscript } | { op: 'event'; event: HarnessEvent }
+  | { op: 'snapshot'; snapshot: ThreadSnapshot } | { op: 'session_snapshot'; transcript: RemoteSessionTranscript } | { op: 'session_delta'; delta: RemoteSessionDelta } | { op: 'event'; event: HarnessEvent }
   | { op: 'history_expired'; thread_id: string; epoch: string; earliest_seq: number }
   | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string }
   | { op: 'cook_order_updated'; cook_order: CookOrderProjection[] } | { op: 'mobile_alert'; alert: MobileAlert }

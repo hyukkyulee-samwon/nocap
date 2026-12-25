@@ -1,7 +1,8 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
+import { BrokenImage, ImageLightbox } from './ImageLightbox';
 
 interface Props { text: string; compact?: boolean; ko?: boolean }
 
@@ -54,7 +55,7 @@ function CodeBlock({ className, children, ko }: { className?: string; children?:
 }
 
 function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string; title?: string; ko: boolean }) {
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(false), [failed, setFailed] = useState(false), [zoomed, setZoomed] = useState(false);
   const remote = /^[\x00-\x20]*(?:https?:|[/\\]{2})/i.test(src.replace(/[\t\r\n]/g, ''));
   if (remote && !loaded) {
     return (
@@ -64,7 +65,20 @@ function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string
       </button>
     );
   }
-  return <img src={src} alt={alt} title={title} referrerPolicy="no-referrer" />;
+  if (failed) return <BrokenImage name={alt || undefined} ko={ko} attachment={false} />;
+  // An image inside a link keeps acting as that link.
+  const open = (e: MouseEvent<HTMLImageElement> | KeyboardEvent<HTMLImageElement>) => {
+    if (e.currentTarget.closest('a')) return;
+    e.preventDefault(); e.stopPropagation(); setZoomed(true);
+  };
+  return (
+    <>
+      <img src={src} alt={alt} title={title} referrerPolicy="no-referrer" role="button" tabIndex={0} className="cursor-zoom-in"
+        aria-label={`${alt ? `${alt} · ` : ''}${ko ? '클릭하여 확대' : 'Click to expand'}`}
+        onClick={open} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') open(e); }} onError={() => { setZoomed(false); setFailed(true); }} />
+      {zoomed && <ImageLightbox items={[{ src, name: alt || title || (ko ? '이미지' : 'Image') }]} ko={ko} onClose={() => setZoomed(false)} />}
+    </>
+  );
 }
 
 const MIN_CHUNK = 1000;
