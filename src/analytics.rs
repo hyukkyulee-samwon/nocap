@@ -201,6 +201,7 @@ fn merge_daily_scan_into_history(
 
 // Pricing, multipliers, and fast date/string helpers
 
+#[optimize(speed)]
 pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f64, f64, f64) {
     type PricingRow = (&'static [&'static str], (f64, f64, f64, f64));
     let m = model.to_ascii_lowercase();
@@ -235,6 +236,7 @@ pub fn model_pricing_per_million(provider: ProviderKind, model: &str) -> (f64, f
     }
 }
 
+#[optimize(speed)]
 pub fn codex_tier_multiplier(tier: &str) -> (f64, Option<&'static str>) {
     match tier.trim().to_ascii_lowercase().as_str() {
         "priority" | "fast" => (2.0, Some("Fast 2×")),
@@ -244,6 +246,7 @@ pub fn codex_tier_multiplier(tier: &str) -> (f64, Option<&'static str>) {
     }
 }
 
+#[optimize(speed)]
 pub fn claude_speed_multiplier(speed: Option<&str>, service_tier: Option<&str>, inference_geo: Option<&str>) -> (f64, Option<&'static str>) {
     let (sp, st) = (speed.unwrap_or("").trim(), service_tier.unwrap_or("").trim());
     let (mut mult, label) = if sp.eq_ignore_ascii_case("fast") || st.eq_ignore_ascii_case("priority") { (2.0, Some("Fast 2×")) }
@@ -253,12 +256,14 @@ pub fn claude_speed_multiplier(speed: Option<&str>, service_tier: Option<&str>, 
     (mult, label)
 }
 
+#[optimize(speed)]
 pub(crate) fn estimate_cost_usd(provider: ProviderKind, model: &str, [i, o, cr, cw]: [u64; 4], speed: f64, long_ctx: bool) -> f64 {
     let (ip, op, crp, cwp) = model_pricing_per_million(provider, model);
     let (ilc, olc) = if long_ctx { (2.0, 1.5) } else { (1.0, 1.0) };
     (i as f64 * ip * ilc + o as f64 * op * olc + cr as f64 * crp * ilc + cw as f64 * cwp * ilc) / 1_000_000.0 * speed
 }
 
+#[optimize(speed)]
 pub(crate) fn clean_model_name(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() { return "unknown".into(); }
@@ -272,6 +277,7 @@ fn project_name_from_cwd(cwd: Option<&str>) -> Option<String> {
     Path::new(cwd?.trim()).file_name()?.to_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+#[optimize(speed)]
 fn parse_ymd(s: &str) -> Option<NaiveDate> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' { return None; }
@@ -279,6 +285,7 @@ fn parse_ymd(s: &str) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt((d(0)? * 1000 + d(1)? * 100 + d(2)? * 10 + d(3)?) as i32, d(5)? * 10 + d(6)?, d(8)? * 10 + d(9)?)
 }
 
+#[optimize(speed)]
 fn ymd_buf(date: NaiveDate) -> [u8; 10] {
     let (y, m, d) = (date.year().clamp(0, 9999) as u32, date.month(), date.day());
     [b'0' + (y / 1000) as u8, b'0' + ((y / 100) % 10) as u8, b'0' + ((y / 10) % 10) as u8, b'0' + (y % 10) as u8,
@@ -353,15 +360,21 @@ fn collect_jsonl_files(root: &Path, depth: usize, out: &mut Vec<(PathBuf, FileSt
     }
 }
 
-struct TranscriptLines<R> { reader: R, buf: String, bytes_read: u64, ended_with_nl: bool, failed: bool }
+/// Reads lines as raw bytes, so a malformed one costs at most itself, never the rest of the transcript.
+struct TranscriptLines<R> { reader: R, buf: Vec<u8>, bytes_read: u64, ended_with_nl: bool, failed: bool }
 impl<R: BufRead> TranscriptLines<R> {
-    fn new(reader: R) -> Self { Self { reader, buf: String::new(), bytes_read: 0, ended_with_nl: true, failed: false } }
+    fn new(reader: R) -> Self { Self { reader, buf: Vec::new(), bytes_read: 0, ended_with_nl: true, failed: false } }
     #[optimize(speed)]
-    fn next(&mut self) -> Option<&str> {
+    fn next(&mut self) -> Option<Cow<'_, str>> {
         self.buf.clear();
-        match self.reader.read_line(&mut self.buf) {
+        match self.reader.read_until(b'\n', &mut self.buf) {
             Ok(0) => None,
-            Ok(n) => { self.bytes_read += n as u64; self.ended_with_nl = self.buf.ends_with('\n'); Some(&self.buf) }
+            Ok(n) => {
+                // Counted on the raw bytes, because lossy decoding changes the length.
+                self.bytes_read += n as u64; self.ended_with_nl = self.buf.ends_with(b"\n");
+                let line = self.buf.trim_suffix(b"\n").trim_suffix(b"\r");
+                Some(std::str::from_utf8(line).map_or_else(|_| String::from_utf8_lossy(line), Cow::Borrowed))
+            }
             Err(_) => { self.failed = true; None }
         }
     }
@@ -384,15 +397,18 @@ impl DailyRun {
             key, charges: Vec::new(), tokens: 0, usd: 0.0, earliest: None, latest: None, undated: false, superseded: Vec::new(),
         }
     }
+    #[optimize(speed)]
     fn push(&mut self, c: Charge) {
         if let Some(t) = c.timestamp { self.earliest = Some(self.earliest.map_or(t, |p| p.min(t))); self.latest = self.latest.max(Some(t)); }
         else { self.undated = true; }
         self.tokens = self.tokens.saturating_add(c.tokens); self.usd += c.usd; self.charges.push(c);
     }
+    #[optimize(speed)]
     fn first_in_window(&self, cutoff: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
         if self.earliest >= cutoff { return self.earliest; }
         self.charges.iter().filter_map(|c| c.timestamp).filter(|&t| Some(t) >= cutoff).min()
     }
+    #[optimize(speed)]
     fn add_matching(&self, days: &mut BTreeMap<String, DailyArchive>, day: &str, provider: ProviderKind, cutoff: Option<DateTime<Utc>>) {
         if self.earliest.is_none_or(|t| Some(t) >= cutoff) && self.superseded.is_empty() {
             self.add_totals(days, day, provider, self.tokens, self.usd); return;
@@ -403,6 +419,7 @@ impl DailyRun {
         }
         self.add_totals(days, day, provider, tok, usd);
     }
+    #[optimize(speed)]
     fn add_totals(&self, days: &mut BTreeMap<String, DailyArchive>, day_key: &str, provider: ProviderKind, tokens: u64, usd: f64) {
         if tokens == 0 { return; }
         let day = days.entry(day_key.to_owned()).or_default();
@@ -426,6 +443,7 @@ struct CachedFileRollup {
 }
 
 impl CachedFileRollup {
+    #[optimize(speed)]
     fn push(&mut self, provider: ProviderKind, key: Attribution, charge: Charge, new_ids: Option<&mut Vec<Arc<str>>>) {
         if let Some(id) = &charge.message {
             if self.message_ids.insert(id.clone()) {
@@ -437,6 +455,7 @@ impl CachedFileRollup {
         }
         self.runs.last_mut().unwrap().push(charge);
     }
+    #[optimize(speed)]
     fn resolve_local_revisions(&mut self) {
         if !self.internal_revisions { return; }
         for run in &mut self.runs { run.superseded.clear(); }
@@ -463,6 +482,7 @@ enum ParserState {
     Antigravity { mtime_day: String },
 }
 
+#[optimize(speed)]
 fn parse_rfc3339_utc(s: Option<&str>) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s?).ok().map(|t| t.with_timezone(&Utc))
 }
@@ -482,7 +502,7 @@ impl ParserState {
             Self::Claude { cwd_seen, project, is_subagent } => {
                 while let Some(line) = lines.next() {
                     if !line.contains("\"usage\"") && (!line.contains("\"cwd\"") || (*cwd_seen && !line.contains("\\u"))) { continue; }
-                    let Ok(v) = serde_json::from_str::<ClaudeLine<'_>>(line) else { continue };
+                    let Ok(v) = serde_json::from_str::<ClaudeLine<'_>>(&line) else { continue };
                     if !*cwd_seen && let Some(cwd) = v.cwd.as_deref() {
                         *cwd_seen = true;
                         *project = project_name_from_cwd(Some(cwd)).unwrap_or_else(|| "Claude".into());
@@ -511,7 +531,7 @@ impl ParserState {
                 while let Some(line) = lines.next() {
                     if !line.contains("\"token_count\"") && !line.contains("\"session_meta\"")
                         && !line.contains("\"turn_context\"") && !line.contains("\"thread_settings_applied\"") { continue; }
-                    let Ok(v) = serde_json::from_str::<CodexLine<'_>>(line) else { continue };
+                    let Ok(v) = serde_json::from_str::<CodexLine<'_>>(&line) else { continue };
                     let ts = parse_rfc3339_utc(v.timestamp.as_deref());
                     if session_day.is_none() && let Some(t) = ts { *session_day = Some(ymd_str(t.date_naive())); }
                     let (top, Some(p)) = (v.kind.as_deref().unwrap_or(""), v.payload) else { continue };
@@ -552,7 +572,7 @@ impl ParserState {
                 *mtime_day = new_day.clone();
                 while let Some(line) = lines.next() {
                     if !line.contains("_tokens") { continue; }
-                    let Ok(v) = serde_json::from_str::<AgLine<'_>>(line) else { continue };
+                    let Ok(v) = serde_json::from_str::<AgLine<'_>>(&line) else { continue };
                     let counts = [v.input_tokens.unwrap_or(0), v.output_tokens.unwrap_or(0), v.cache_read_tokens.unwrap_or(0), v.cache_write_tokens.unwrap_or(0)];
                     let tokens: u64 = counts.iter().sum();
                     if tokens == 0 { continue; }
@@ -595,12 +615,14 @@ struct TranscriptCache {
 }
 
 impl TranscriptCache {
+    #[optimize(speed)]
     fn register_id(&mut self, id: &Arc<str>) {
         let c = self.message_files.entry(id.clone()).or_default();
         *c += 1;
         if *c == 2 { self.shared_ids.insert(id.clone()); }
     }
 
+    #[optimize(speed)]
     fn forget(&mut self, entry: CachedTranscript) {
         self.data_gen = self.data_gen.wrapping_add(1);
         for id in &entry.rollup.message_ids {
@@ -682,6 +704,7 @@ impl TranscriptCache {
         days
     }
 
+    #[optimize(speed)]
     fn aggregate(
         &self, selected: &[(ProviderKind, Arc<CachedFileRollup>)], today: NaiveDate, cutoff: Option<DateTime<Utc>>,
     ) -> (BTreeMap<String, DailyArchive>, Option<DateTime<Utc>>) {
@@ -1286,7 +1309,7 @@ mod tests {
     struct TranscriptFixture(PathBuf);
     impl TranscriptFixture {
         fn new() -> Self { Self(std::env::temp_dir().join(format!("nocap-analytics-{}", uuid::Uuid::new_v4()))) }
-        fn write(&self, rel: &str, data: &str) -> PathBuf {
+        fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
             let p = self.0.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(&p, data).unwrap(); p
         }
     }
@@ -1318,7 +1341,7 @@ mod tests {
         let output = format!(r#"{{"cwd":"/fixture","type":"tool_result","content":"{}"}}"#, "x".repeat(3900));
         let transcript = format!("{usage}\n{output}\n").repeat(64);
         for n in 0..32 { fx.write(&format!(".claude/projects/example/{n}.jsonl"), &transcript); }
-        let active = fx.write(".claude/projects/example/active.jsonl", &format!("{usage}\n"));
+        let active = fx.write(".claude/projects/example/active.jsonl", format!("{usage}\n"));
         let (now, mut cache) = (fixture_now(), TranscriptCache::default());
         let t0 = Instant::now(); let cold = cache.scan(&fx.0, now, None); let cold_t = t0.elapsed();
         let t1 = Instant::now(); let warm = cache.scan(&fx.0, now, Some(35)); let warm_t = t1.elapsed();
@@ -1342,7 +1365,7 @@ mod tests {
         let fx = TranscriptFixture::new();
         let c1 = r#"{"cwd":"/repo/app","timestamp":"2026-12-05T10:00:00Z","message":{"id":"m1","model":"claude-sonnet-4","usage":{"input_tokens":100,"output_tokens":50}}}"#;
         let fill = format!(r#"{{"cwd":"/repo/app","type":"tool_result","content":"{}"}}"#, "y".repeat(4000));
-        let cpath = fx.write(".claude/projects/app/s.jsonl", &format!("{c1}\n{}\n", fill.repeat(100)));
+        let cpath = fx.write(".claude/projects/app/s.jsonl", format!("{c1}\n{}\n", fill.repeat(100)));
         let xpath = fx.write(".codex/sessions/s.jsonl", concat!(
             r#"{"timestamp":"2026-12-05T09:00:00Z","type":"session_meta","payload":{"cwd":"/repo/cdx"}}"#, "\n",
             r#"{"timestamp":"2026-12-05T09:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-astra","service_tier":"priority"}}"#, "\n",
@@ -1378,6 +1401,58 @@ mod tests {
         eprintln!("report cache hit: {:?}", t.elapsed());
         assert_eq!((hit.overall_utilization_pct, hit.generated_at), (r1.overall_utilization_pct, now + Duration::seconds(5)));
         assert!(rc.get(ReportKey { history_rev: 2, ..k1 }, now).is_none());
+    }
+
+    #[test]
+    fn invalid_utf8_costs_only_its_own_line_and_keeps_offsets_exact() {
+        type Row = fn(&str, u64) -> String;
+        let providers: [(&str, Row); 3] = [
+            (".claude/projects/app/s.jsonl", |note, n| format!(r#"{{"timestamp":"2026-12-05T10:00:00Z","message":{{"id":"m{n}","usage":{{"output_tokens":{n}}},"content":"{note}"}}}}"#)),
+            (".codex/sessions/s.jsonl", |note, n| format!(r#"{{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{n}}}}},"note":"{note}"}}}}"#)),
+            (".gemini/antigravity/brain/a/.system_generated/logs/transcript.jsonl", |note, n| format!(r#"{{"created_at":"2026-12-05T10:00:00Z","output_tokens":{n},"content":"{note}"}}"#)),
+        ];
+        // `@` stands for a byte that is not UTF-8. Usage rows: whole, a bad byte in the text, cut off by a crash, whole.
+        let log = |row: Row, n: u64| -> Vec<u8> {
+            let cut = row("cut off @", n * 4);
+            let text = format!("{}\n@@ raw tool output \"usage\" \"token_count\" \"_tokens\"\n{}\n{}\n{}\n", row("", n), row("a @ b", n * 2), &cut[..=cut.find('@').unwrap()], row("", n * 8));
+            text.bytes().map(|b| if b == b'@' { 0xff } else { b }).collect()
+        };
+        let (fx, now, mut cache) = (TranscriptFixture::new(), fixture_now(), TranscriptCache::default());
+        let paths = providers.map(|(rel, row)| fx.write(rel, log(row, 1)));
+        let on_disk = || paths.iter().map(|p| fs::metadata(p).unwrap().len()).sum::<u64>();
+        let tokens = |days: &BTreeMap<String, DailyArchive>| [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Antigravity].map(|p| days["2026-12-05"].providers[&p].local_tokens);
+        // Codex rows carry running totals, so its last one stands for them all. The second scan finds nothing to read again.
+        for _ in 0..2 {
+            assert_eq!(tokens(&cache.scan(&fx.0, now, None)), [1 + 2 + 8, 8, 1 + 2 + 8]);
+            assert_eq!((cache.parses, cache.bytes_read), (3, on_disk()));
+        }
+        for (path, (_, row)) in paths.iter().zip(providers) {
+            fs::OpenOptions::new().append(true).open(path).unwrap().write_all(&log(row, 16)).unwrap();
+        }
+        let resumed = cache.scan(&fx.0, now, None);
+        assert_eq!(tokens(&resumed), [(1 + 2 + 8) * 17, 128, (1 + 2 + 8) * 17]);
+        assert_eq!((cache.parses, cache.incremental_resumes, cache.bytes_read), (6, 3, on_disk()));
+        let cold = TranscriptCache::default().scan(&fx.0, now, None);
+        assert_eq!(serde_json::to_value(&*resumed).unwrap(), serde_json::to_value(&*cold).unwrap());
+    }
+
+    #[test]
+    fn transcript_lines_decode_raw_bytes_and_still_report_read_errors() {
+        // Starts with a whole character and ends inside one, with no newline after it.
+        let raw = b"\xed\x95\x9c\r\n\xfftail\n\nend \xed\x95".as_slice();
+        for capacity in [1, 4, 64 * 1024] {
+            let mut lines = TranscriptLines::new(BufReader::with_capacity(capacity, raw));
+            for expected in ["한", "\u{fffd}tail", "", "end \u{fffd}"] { assert_eq!(lines.next().as_deref(), Some(expected)); }
+            assert!(lines.next().is_none());
+            assert_eq!((lines.bytes_read, lines.ended_with_nl, lines.failed), (raw.len() as u64, false, false));
+        }
+        // An unreadable file, unlike a malformed line, must still be retried on the next scan.
+        struct Unreadable;
+        impl std::io::Read for Unreadable { fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(std::io::Error::other("unreadable")) } }
+        let mut lines = TranscriptLines::new(BufReader::new(std::io::Read::chain(b"whole\npart".as_slice(), Unreadable)));
+        assert_eq!(lines.next().as_deref(), Some("whole"));
+        assert!(lines.next().is_none());
+        assert_eq!((lines.bytes_read, lines.failed), (6, true));
     }
 
     #[test]
