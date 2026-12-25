@@ -217,6 +217,7 @@
     <string name="codex_queue_send">Queue message</string>
     <string name="codex_queue_sent">Queued message to the live Codex thread on your Mac.</string>
     <string name="codex_queue_failed">Could not queue message to Codex.</string>
+    <string name="codex_queue_requires_https">Queueing a message requires an HTTPS connection to your Mac.</string>
     <string name="opening_chat">Opening…</string>
     <string name="read_only_hint">Read-only — turn on chat permission on your Mac</string>
     <string name="plan_feedback_hint">What should Claude change in the plan? (optional)</string>
@@ -495,6 +496,9 @@
     <string name="attachment_error_upload">Could not upload attachment.</string>
     <string name="attachment_error_read">Could not read the selected file.</string>
     <string name="attachment_error_record">Could not record audio memo.</string>
+    <string name="attachment_error_limit">A message can carry up to %1$d attachments.</string>
+    <string name="attachment_error_again">Needs to be uploaded again.</string>
+    <string name="attachment_retry">Upload again</string>
     <string name="attachment_play">Play</string>
     <string name="attachment_pause">Pause</string>
     <string name="attachment_share">Share</string>

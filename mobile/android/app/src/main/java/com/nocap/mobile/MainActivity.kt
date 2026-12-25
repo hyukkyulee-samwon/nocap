@@ -16,6 +16,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
@@ -31,6 +32,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_APPROVAL_ID = "approval_id"
+        const val EXTRA_BOT_ID = "bot_id"
+        const val EXTRA_NEEDS_YOU_ID = "needs_you_id"
+        private const val STUDIO = "studio"
     }
 
     private val studio by lazy { ViewModelProvider(this)[NocapViewModel::class.java] }
@@ -72,12 +76,17 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(session.paired) {
                     if (session.paired) maybePromptNotificationPermissionOnce()
                 }
+                // Above the branches below, so a detour through the pairing screen returns to the studio as it was.
+                val screens = rememberSaveableStateHolder()
+                LaunchedEffect(session.ready, session.paired) {
+                    if (session.ready && !session.paired) screens.removeState(STUDIO)
+                }
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                         when {
                             !session.ready -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                             !session.paired || session.openPairing -> PairingScreen(session, state.connection.status, studio)
-                            else -> MainStudioScreen(state, session, studio)
+                            else -> screens.SaveableStateProvider(STUDIO) { MainStudioScreen(state, session, studio) }
                         }
                     }
                 }
@@ -103,6 +112,8 @@ class MainActivity : ComponentActivity() {
         studio.setForeground(false)
         networkWatcher.stop()
         super.onStop()
+        // Last, since stopping also ends a dictation or a recording, and that adds to the draft.
+        studio.flushDrafts()
     }
 
     override fun onDestroy() {
@@ -162,7 +173,13 @@ class MainActivity : ComponentActivity() {
             val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri)
             when {
                 thread != null -> studio.openThreadLink(thread)
-                targetTab == "bots" -> studio.openHomeTab(3)
+                targetTab == "bots" -> {
+                    studio.openHomeTab(3)
+                    studio.bots.focusDeepLink(
+                        botId = intent.getStringExtra(EXTRA_BOT_ID),
+                        needsYouId = intent.getStringExtra(EXTRA_NEEDS_YOU_ID),
+                    )
+                }
                 targetTab == "quotas" -> studio.openHomeTab(2)
                 targetTab == "inbox" -> studio.openHomeTab(0)
                 viewUri != null && intent.data?.host == "pair" -> {

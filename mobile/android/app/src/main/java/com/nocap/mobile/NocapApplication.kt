@@ -10,9 +10,11 @@ import com.nocap.mobile.core.NativeCore
 import com.nocap.mobile.core.PairingRecord
 import com.nocap.mobile.core.WireJson
 import com.nocap.mobile.core.reusing
+import com.nocap.mobile.ui.DraftStore
 import com.nocap.mobile.ui.MobileAlertNotifier
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +31,25 @@ import kotlinx.coroutines.withContext
 
 internal val VAULT_DELAYED_RETRY_BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
 internal const val BACKGROUND_SLEEP_GRACE_MS = 15_000L
+internal const val BACKGROUND_COMMAND_RECHECK_MS = 1_000L
+internal const val BACKGROUND_COMMAND_MAX_DEFER_MS = 60_000L
 internal const val NETWORK_UNPARK_SUPPRESS_MS = 2_000L
+
+/**
+ * How long to wait before looking again at suspending the connection, or null to suspend now. A command the
+ * Mac has not acknowledged holds it open past [graceMs], but never longer than [maxDeferMs] in the background.
+ */
+internal fun backgroundSuspendDelayMs(
+    elapsedMs: Long,
+    commandPending: Boolean,
+    graceMs: Long = BACKGROUND_SLEEP_GRACE_MS,
+    recheckMs: Long = BACKGROUND_COMMAND_RECHECK_MS,
+    maxDeferMs: Long = BACKGROUND_COMMAND_MAX_DEFER_MS,
+): Long? = when {
+    elapsedMs < graceMs -> graceMs - elapsedMs
+    !commandPending || elapsedMs >= maxDeferMs -> null
+    else -> minOf(recheckMs, maxDeferMs - elapsedMs)
+}
 
 internal fun shouldSuppressNetworkCallbackAfterUnpark(
     nowMs: Long,
@@ -132,6 +152,9 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private var vaultUnavailable: Boolean = false
     private var submittedEndpoints = emptySet<String>()
     private var activeForegroundThreadKey: String? = null
+
+    /** Whether the UI is waiting for the Mac to acknowledge a command. Called on the main thread. */
+    var commandPending: (() -> Boolean)? = null
 
     init {
         // Serialize writes without delaying state drains or touching the Keystore on the main thread.
@@ -250,10 +273,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
             BackgroundDisposition.ScheduleSleep -> {
                 NocapConnectionService.syncServiceState(app, false, app.alertNotifier.settings)
                 if (!backgroundSuspended && backgroundSleepJob?.isActive != true) {
-                    backgroundSleepJob = scope.launch {
-                        delay(BACKGROUND_SLEEP_GRACE_MS)
-                        suspendForBackground()
-                    }
+                    scheduleBackgroundSleep(BACKGROUND_SLEEP_GRACE_MS)
                 }
             }
             BackgroundDisposition.AlreadyManualDisconnect,
@@ -263,6 +283,17 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
             }
         }
         return false
+    }
+
+    private fun scheduleBackgroundSleep(graceMs: Long) {
+        val startedAtMs = SystemClock.elapsedRealtime()
+        backgroundSleepJob = scope.launch {
+            while (true) {
+                val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
+                delay(backgroundSuspendDelayMs(elapsedMs, commandPending?.invoke() == true, graceMs) ?: break)
+            }
+            suspendForBackground()
+        }
     }
 
     private fun suspendForBackground() {
@@ -295,8 +326,8 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         } else {
             if (!appForeground) {
                 backgroundSleepJob?.cancel()
-                backgroundSleepJob = null
-                suspendForBackground()
+                // Suspends right away unless a command is still waiting for the Mac.
+                scheduleBackgroundSleep(graceMs = 0L)
             }
         }
         val paired = device != null && !manualDisconnect && !backgroundSuspended && !terminal
@@ -569,6 +600,11 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
 class NocapApplication : Application() {
     val alertNotifier by lazy { MobileAlertNotifier(this) }
     internal val coreRuntime by lazy { ProcessCoreRuntime(this) }
+
+    /** Unsent messages. Device-to-device transfer would copy filesDir, but leaves noBackupFilesDir out. */
+    internal val drafts by lazy {
+        DraftStore(File(noBackupFilesDir, "drafts.json"), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+    }
 
     /** Invoked on the main thread. The owner clears the callback when it stops observing. */
     var onStopBackgroundRequested: (() -> Unit)? = null

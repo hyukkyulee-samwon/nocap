@@ -79,8 +79,8 @@ internal object Markdown {
 
     /**
      * Reads a text that grows, as a streaming reply does, without reading its settled start again.
-     * The result always equals [Markdown.parse]; blocks that more text can no longer change keep
-     * their instance from one call to the next.
+     * The result always equals [Markdown.parse], also when the text is rewritten instead of extended;
+     * blocks that more text can no longer change keep their instance from one call to the next.
      */
     class Growing {
         private var source = ""
@@ -88,18 +88,17 @@ internal object Markdown {
         // The blocks before [settledEnd], a character offset into [source] where another block starts.
         private var settled: List<MdBlock> = emptyList()
         private var settledEnd = 0
+        // The lines up to here are what ended the last settled block. Without them a paragraph would run on
+        // into whatever took their place, so a text that differs before this point is read from the start.
+        private var guardEnd = 0
 
         fun parse(text: String): List<MdBlock> {
             if (text == source) return result
             if ('\r' in text) {
-                settled = emptyList()
-                settledEnd = 0
+                unsettle()
                 result = Markdown.parse(text)
             } else {
-                if (!text.regionMatches(0, source, 0, settledEnd)) {
-                    settled = emptyList()
-                    settledEnd = 0
-                }
+                if (!text.regionMatches(0, source, 0, guardEnd)) unsettle()
                 val lines = text.substring(settledEnd).split('\n')
                 val starts = ArrayList<Int>()
                 val tail = blocks(lines, 0, starts)
@@ -110,10 +109,17 @@ internal object Markdown {
                 if (open > 0) {
                     settled = settled + tail.subList(0, open)
                     for (index in 0 until starts[open]) settledEnd += lines[index].length + 1
+                    guardEnd = settledEnd + lines[starts[open]].length + 1 + lines[starts[open] + 1].length + 1
                 }
             }
             source = text
             return result
+        }
+
+        private fun unsettle() {
+            settled = emptyList()
+            settledEnd = 0
+            guardEnd = 0
         }
     }
 

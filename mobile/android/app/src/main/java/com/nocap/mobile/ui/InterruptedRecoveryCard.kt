@@ -37,7 +37,7 @@ import kotlinx.serialization.json.jsonObject
 /**
  * Pure, JVM-testable rules for manual interrupted session recovery:
  * - Never auto-resends on mount or reconnect
- * - Always mints a fresh non-empty UUID `command_id` on explicit user action
+ * - Mints a fresh non-empty UUID `command_id` on explicit user action, except to retry one that was never confirmed
  * - Strictly gates Resume and Dismiss mutations on `canWrite` (`View only` sees summary + disabled controls)
  */
 internal object RecoveryRules {
@@ -97,6 +97,18 @@ internal object RecoveryRules {
         customPrompt?.trim()?.takeIf { it.isNotEmpty() }
             ?: suggestedPrompt?.trim()?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_SUGGESTED_RESUME_PROMPT
+
+    /**
+     * The id of the unconfirmed attempt when this is the same request again, so the Mac answers it once.
+     * The Mac refuses an id it has seen with another prompt, so an edited prompt needs a new one.
+     */
+    fun retryCommandId(state: ThreadRecoveryState, customPrompt: String?): String? = state.lastCommandId?.takeIf {
+        state.unconfirmedPrompt != null &&
+            state.unconfirmedPrompt == resolvePrompt(customPrompt, state.context?.suggestedResumePrompt)
+    }
+
+    /** A bare 5xx comes from the tunnel, not the Mac, and says nothing about whether the request got through. */
+    fun isUnconfirmed(error: String?): Boolean = error?.startsWith("http_5") == true
 
     fun buildRecoverRequest(
         customPrompt: String?,

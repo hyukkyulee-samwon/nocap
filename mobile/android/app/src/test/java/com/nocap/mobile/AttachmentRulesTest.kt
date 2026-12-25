@@ -1,5 +1,6 @@
 package com.nocap.mobile
 
+import android.media.ExifInterface
 import com.nocap.mobile.core.AttachmentRef
 import com.nocap.mobile.core.AttachmentRules
 import com.nocap.mobile.core.ChatAttachment
@@ -8,6 +9,8 @@ import com.nocap.mobile.core.WireJson
 import com.nocap.mobile.core.WsClientMsg
 import com.nocap.mobile.core.toWireJson
 import com.nocap.mobile.ui.ComposerRules
+import com.nocap.mobile.ui.PendingAttachment
+import com.nocap.mobile.ui.PhotoTurn
 import com.nocap.mobile.ui.TranscriptRules
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -146,5 +149,62 @@ class AttachmentRulesTest {
         val textOnly = WsClientMsg.SendTurn(commandId = "c2", threadId = "t1", prompt = "hi")
         val textObj = WireJson.parseToJsonElement(textOnly.toWireJson()).jsonObject
         assertNull(textObj["attachments"])
+    }
+
+    private fun ready(id: String) =
+        PendingAttachment(id, "$id.png", "image/png", 1, "image", "/$id", "$id-remote.png", uploading = false, uploadedAtMs = 1_000)
+
+    @Test
+    fun aMessageWaitsForEveryOneOfItsFiles() {
+        assertTrue(ComposerRules.attachmentsReady(emptyList()))
+        assertTrue(ComposerRules.attachmentsReady(listOf(ready("a"), ready("b"))))
+        assertFalse(ComposerRules.attachmentsReady(listOf(ready("a"), ready("b").copy(uploading = true))))
+        // Sent without it, a failed file would be lost without a word.
+        assertFalse(ComposerRules.attachmentsReady(listOf(ready("a"), ready("b").copy(error = "failed"))))
+        assertFalse(ComposerRules.attachmentsReady(listOf(ready("a").copy(remoteId = null))))
+    }
+
+    @Test
+    fun aMessageTakesNoMoreFilesThanTheMacDoes() {
+        val full = List(AttachmentRules.MAX_ATTACHMENTS) { ready("f$it") }
+        assertEquals(8, full.size)
+        assertTrue(ComposerRules.attachmentsReady(full))
+        assertFalse(ComposerRules.attachmentsReady(full + ready("one more")))
+    }
+
+    @Test
+    fun onlyAFailureThatMayPassOffersARetry() {
+        assertFalse(ready("a").canRetry)
+        assertTrue(ready("a").copy(error = "offline").canRetry)
+        assertFalse(ready("a").copy(error = "too large", retryable = false).canRetry)
+        assertEquals("empty_file", AttachmentRules.sizeProblem(0))
+        assertNull(AttachmentRules.sizeProblem(AttachmentRules.MAX_UPLOAD_BYTES))
+        assertEquals("attachment_too_large", AttachmentRules.sizeProblem(AttachmentRules.MAX_UPLOAD_BYTES + 1))
+    }
+
+    @Test
+    fun anUploadTheMacIsAboutToDeleteHasExpired() {
+        assertFalse(ready("a").expired(1_000 + AttachmentRules.UPLOAD_LIFETIME_MS))
+        assertTrue(ready("a").expired(1_001 + AttachmentRules.UPLOAD_LIFETIME_MS))
+        assertFalse(ready("a").copy(remoteId = null).expired(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun everyExifOrientationIsTurnedUpright() {
+        // Where the photo's first pixel row and column ended up, as EXIF defines the eight values.
+        assertNull(PhotoTurn.of(ExifInterface.ORIENTATION_UNDEFINED))
+        assertNull(PhotoTurn.of(ExifInterface.ORIENTATION_NORMAL))
+        val corners = mapOf(2 to "right top", 3 to "right bottom", 4 to "left bottom", 5 to "left top", 6 to "right top",
+            7 to "right bottom", 8 to "left bottom")
+        for ((orientation, corner) in corners) {
+            val turn = PhotoTurn.of(orientation)!!
+            // The top left corner, on a square around the origin with y pointing down.
+            var x = -1
+            var y = -1
+            repeat((turn.degrees / 90).toInt()) { x = -y.also { y = x } }
+            if (turn.mirrored) x = -x
+            assertEquals("$orientation", corner, (if (x < 0) "left " else "right ") + if (y < 0) "top" else "bottom")
+            assertEquals("$orientation", orientation >= 5, turn.degrees % 180 != 0f)
+        }
     }
 }

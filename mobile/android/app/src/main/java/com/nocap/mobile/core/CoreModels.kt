@@ -206,6 +206,8 @@ data class ThreadRecoveryState(
     @SerialName("dismissed_marker") val dismissedMarker: String? = null,
     @SerialName("loaded_marker") val loadedMarker: String? = null,
     @SerialName("last_command_id") val lastCommandId: String? = null,
+    /** The prompt sent with [lastCommandId], while it is unknown whether the Mac received it. */
+    @SerialName("unconfirmed_prompt") val unconfirmedPrompt: String? = null,
     val error: String? = null,
     @SerialName("allow_write") val allowWrite: Boolean = true,
     val offline: Boolean = false,
@@ -297,9 +299,20 @@ data class ChatAttachment(
 )
 
 object AttachmentRules {
+    /** The most files the Mac takes with one message. */
+    const val MAX_ATTACHMENTS: Int = 8
     const val MAX_UPLOAD_BYTES: Long = 50L * 1024L * 1024L
     const val MAX_DOWNLOAD_BYTES: Long = 55L * 1024L * 1024L
     const val MAX_ID_LENGTH: Int = 180
+    /** The Mac deletes an upload after 24 hours. One this old is sent again rather than sent along just as it goes. */
+    const val UPLOAD_LIFETIME_MS: Long = 20L * 60 * 60 * 1000
+
+    /** The Mac's code for refusing a file of this size, or null if it takes it. */
+    fun sizeProblem(bytes: Long): String? = when {
+        bytes <= 0L -> "empty_file"
+        bytes > MAX_UPLOAD_BYTES -> "attachment_too_large"
+        else -> null
+    }
 
     fun validId(id: String): Boolean =
         id.isNotEmpty() &&

@@ -217,6 +217,7 @@
     <string name="codex_queue_send">메시지 보내기</string>
     <string name="codex_queue_sent">Mac Codex 라이브 대화 대기열에 메시지를 보냈습니다.</string>
     <string name="codex_queue_failed">Codex 대화에 메시지를 보내지 못했습니다.</string>
+    <string name="codex_queue_requires_https">메시지를 대기열에 보내려면 Mac과 HTTPS로 연결되어야 합니다.</string>
     <string name="opening_chat">여는 중…</string>
     <string name="read_only_hint">읽기 전용 — Mac에서 채팅 권한을 켜세요</string>
     <string name="plan_feedback_hint">Claude가 계획에서 어떤 부분을 수정하면 좋을까요? (선택 사항)</string>
@@ -490,6 +491,9 @@
     <string name="attachment_error_upload">첨부 파일을 업로드하지 못했습니다.</string>
     <string name="attachment_error_read">선택한 파일을 읽지 못했습니다.</string>
     <string name="attachment_error_record">음성 메모를 녹음하지 못했습니다.</string>
+    <string name="attachment_error_limit">메시지 하나에 첨부 파일을 최대 %1$d개까지 보낼 수 있습니다.</string>
+    <string name="attachment_error_again">다시 업로드해야 합니다.</string>
+    <string name="attachment_retry">다시 업로드</string>
     <string name="attachment_play">재생</string>
     <string name="attachment_pause">일시정지</string>
     <string name="attachment_share">공유</string>
