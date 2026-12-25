@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
@@ -81,10 +83,14 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -132,7 +138,7 @@ internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     externalWorking: Boolean = false, externalActivity: String? = null,
     showWorkingFooter: Boolean = true, live: Boolean = true,
-    loadAttachment: suspend (String) -> File? = { null },
+    loadAttachment: AttachmentLoader = AttachmentLoader.None,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rowMemory = remember { RowMemory() }
@@ -402,7 +408,7 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
 private fun ChatRow(
     steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
     isWorking: Boolean, streamingReply: StreamingReply,
-    loadAttachment: suspend (String) -> File?, onToggle: () -> Unit,
+    loadAttachment: AttachmentLoader, onToggle: () -> Unit,
 ) {
     val item = steps.first()
     if (item.isFromUser) {
@@ -456,7 +462,7 @@ private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: B
 private fun ChatItemBody(
     item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
     streamingReply: StreamingReply,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     when (item.kind) {
         "message" -> {
@@ -498,7 +504,7 @@ private fun UserMessage(
     text: String,
     attachments: List<ChatAttachment>,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     Box(Modifier.fillMaxWidth(), contentAlignment = if (skin.userAlignEnd) Alignment.CenterEnd else Alignment.CenterStart) {
         // A fixed inset on the far side keeps the reader's turns visibly their own on a narrow phone.
@@ -524,6 +530,34 @@ private fun UserMessage(
     }
 }
 
+/** Where a transcript gets the files of its messages. [cached] looks only on this phone; calling the loader also downloads. */
+@Stable
+internal class AttachmentLoader(val cached: suspend (String) -> File?, private val download: suspend (String) -> File?) {
+    suspend operator fun invoke(id: String): File? = download(id)
+
+    companion object {
+        val None = AttachmentLoader({ null }, { null })
+    }
+}
+
+/** How a photo has to be turned to show as it was taken: clockwise, and then mirrored left to right. */
+internal data class PhotoTurn(val degrees: Float, val mirrored: Boolean) {
+    companion object {
+        /** [orientation] is the photo's EXIF value. Null if it needs no turning. */
+        fun of(orientation: Int): PhotoTurn? = when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> PhotoTurn(0f, true)
+            ExifInterface.ORIENTATION_ROTATE_180 -> PhotoTurn(180f, false)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> PhotoTurn(180f, true)
+            ExifInterface.ORIENTATION_TRANSPOSE -> PhotoTurn(90f, true)
+            ExifInterface.ORIENTATION_ROTATE_90 -> PhotoTurn(90f, false)
+            ExifInterface.ORIENTATION_TRANSVERSE -> PhotoTurn(270f, true)
+            ExifInterface.ORIENTATION_ROTATE_270 -> PhotoTurn(270f, false)
+            else -> null
+        }
+    }
+}
+
+/** Reads a photo at no more than [maxDimPx] a side, the right way up. BitmapFactory itself ignores the EXIF orientation. */
 internal fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
@@ -533,7 +567,17 @@ internal fun decodeSampledBitmap(path: String, maxDimPx: Int): Bitmap? = runCatc
     while (largest / sample > maxDimPx) {
         sample *= 2
     }
-    BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    val decoded = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    // Not every format has EXIF data to read.
+    val orientation = runCatching {
+        ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val turn = PhotoTurn.of(orientation) ?: return decoded
+    val matrix = Matrix().apply {
+        postRotate(turn.degrees)
+        if (turn.mirrored) postScale(-1f, 1f)
+    }
+    Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true).also { if (it !== decoded) decoded.recycle() }
 }.getOrNull()
 
 internal fun extractVideoThumbnail(file: File): Bitmap? {
@@ -590,7 +634,7 @@ private fun shareAttachmentFile(context: Context, file: File, mime: String, name
 private fun AttachmentGallery(
     attachments: List<ChatAttachment>,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (att in attachments) {
@@ -608,7 +652,7 @@ private fun AttachmentGallery(
 private fun ImageAttachmentView(
     att: ChatAttachment,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     val context = LocalContext.current
     var showLightbox by rememberSaveable(att.id) { mutableStateOf(false) }
@@ -727,26 +771,23 @@ private fun ImageAttachmentView(
 private fun VideoAttachmentView(
     att: ChatAttachment,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showPlayer by rememberSaveable(att.id) { mutableStateOf(false) }
-    var activeFile by remember(att.id) { mutableStateOf<File?>(null) }
     var loading by remember(att.id) { mutableStateOf(false) }
-    val preview by produceState<Pair<File?, Bitmap?>?>(initialValue = null, att.id) {
-        val file = loadAttachment(att.id)
-        val frame = if (file != null) withContext(Dispatchers.IO) { extractVideoThumbnail(file) } else null
-        value = file to frame
+    // Scrolling past a video only looks for a copy on this phone. At up to 50 MB, a download waits for a tap.
+    var file by remember(att.id) { mutableStateOf<File?>(null) }
+    LaunchedEffect(att.id) { loadAttachment.cached(att.id)?.let { file = it } }
+    val frame by produceState<Bitmap?>(initialValue = null, file) {
+        value = file?.let { withContext(Dispatchers.IO) { extractVideoThumbnail(it) } }
     }
-    val file = activeFile ?: preview?.first
-    val frame = preview?.second
     val shape = RoundedCornerShape(10.dp)
 
     Surface(
         onClick = {
             if (file != null) {
-                activeFile = file
                 showPlayer = true
             } else if (!loading) {
                 loading = true
@@ -754,7 +795,7 @@ private fun VideoAttachmentView(
                     val loaded = loadAttachment(att.id)
                     loading = false
                     if (loaded != null) {
-                        activeFile = loaded
+                        file = loaded
                         showPlayer = true
                     } else {
                         Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
@@ -772,17 +813,15 @@ private fun VideoAttachmentView(
                 Modifier.fillMaxWidth().height(136.dp).background(Color.Black.copy(alpha = 0.85f)),
                 contentAlignment = Alignment.Center,
             ) {
-                if (frame != null) {
+                frame?.let {
                     Image(
-                        bitmap = frame.asImageBitmap(),
+                        bitmap = it.asImageBitmap(),
                         contentDescription = att.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
-                } else {
-                    Icon(Icons.Default.Videocam, null, Modifier.size(36.dp), tint = Color.White.copy(alpha = 0.65f))
                 }
-                if (loading || preview == null) {
+                if (loading) {
                     CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp, color = Color.White)
                 } else {
                     Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.62f)) {
@@ -818,7 +857,17 @@ private fun VideoAttachmentView(
         }
     }
 
-    if (showPlayer && file != null) {
+    file?.takeIf { showPlayer }?.let { video ->
+        // Where to go on after the app was left. Until then the video starts by itself.
+        var pausedAtMs by rememberSaveable { mutableIntStateOf(-1) }
+        var player by remember { mutableStateOf<VideoView?>(null) }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+            player?.let {
+                // Zero if the video is not loaded, such as right after coming back.
+                pausedAtMs = it.currentPosition.takeIf { at -> at > 0 } ?: maxOf(pausedAtMs, 0)
+                it.pause()
+            }
+        }
         Dialog(
             onDismissRequest = { showPlayer = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -839,7 +888,7 @@ private fun VideoAttachmentView(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    TextButton(onClick = { openAttachmentExternally(context, file, att.mime) }) {
+                    TextButton(onClick = { openAttachmentExternally(context, video, att.mime) }) {
                         Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp), tint = Color.White)
                         Spacer(Modifier.width(4.dp))
                         Text(stringResource(R.string.attachment_open_external), color = Color.White, style = MaterialTheme.typography.labelMedium)
@@ -853,11 +902,14 @@ private fun VideoAttachmentView(
                                 val controller = MediaController(ctx)
                                 controller.setAnchorView(this)
                                 setMediaController(controller)
-                                setVideoURI(Uri.fromFile(file))
-                                setOnPreparedListener { start() }
+                                setVideoURI(Uri.fromFile(video))
+                                // Also called on return to the app, which gives the view a new surface.
+                                setOnPreparedListener { if (pausedAtMs < 0) start() else seekTo(pausedAtMs) }
+                                player = this
                             }
                         },
                         onRelease = { view ->
+                            player = null
                             runCatching { view.stopPlayback() }
                         },
                     )
@@ -871,7 +923,7 @@ private fun VideoAttachmentView(
 private fun AudioAttachmentView(
     att: ChatAttachment,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -881,13 +933,23 @@ private fun AudioAttachmentView(
     var durationMs by remember(att.id) { mutableIntStateOf(0) }
     var positionMs by remember(att.id) { mutableIntStateOf(0) }
     var player by remember(att.id) { mutableStateOf<MediaPlayer?>(null) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+
+    fun releasePlayer() {
+        val current = player ?: return
+        player = null
+        playing = false
+        runCatching { current.stop() }
+        runCatching { current.release() }
+    }
 
     DisposableEffect(att.id) {
-        onDispose {
-            runCatching { player?.stop() }
-            runCatching { player?.release() }
-            player = null
-        }
+        onDispose { releasePlayer() }
+    }
+    // An app that is not on screen should neither play on nor hold a decoder. Play carries on from the same place.
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        positionMs = runCatching { player?.currentPosition }.getOrNull() ?: positionMs
+        releasePlayer()
     }
 
     LaunchedEffect(playing, player) {
@@ -912,36 +974,39 @@ private fun AudioAttachmentView(
         if (loading) return
         loading = true
         scope.launch {
-            val file = cachedFile ?: loadAttachment(att.id)
-            if (file == null) {
-                loading = false
-                Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            cachedFile = file
-            val created = withContext(Dispatchers.IO) {
-                runCatching {
-                    MediaPlayer().apply {
-                        setDataSource(file.absolutePath)
-                        prepare()
-                    }
-                }.getOrNull()
-            }
-            loading = false
-            if (created == null) {
+            val created = MediaPlayer()
+            try {
+                val file = cachedFile ?: loadAttachment(att.id)
+                if (file == null) {
+                    Toast.makeText(context, context.getString(R.string.attachment_load_failed), Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                cachedFile = file
+                withContext(Dispatchers.IO) {
+                    created.setDataSource(file.absolutePath)
+                    created.prepare()
+                }
+                durationMs = created.duration.coerceAtLeast(0)
+                // The app may have been left during the download.
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+                created.setOnCompletionListener {
+                    playing = false
+                    positionMs = 0
+                    runCatching { it.seekTo(0) }
+                }
+                if (positionMs > 0) created.seekTo(positionMs)
+                created.start()
+                player = created
+                playing = true
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
                 Toast.makeText(context, context.getString(R.string.attachment_open_failed), Toast.LENGTH_SHORT).show()
-                return@launch
+            } finally {
+                loading = false
+                // Not handed over, whether it failed or was scrolled away meanwhile.
+                if (player !== created) created.release()
             }
-            created.setOnCompletionListener {
-                playing = false
-                positionMs = 0
-                runCatching { it.seekTo(0) }
-            }
-            durationMs = created.duration.coerceAtLeast(0)
-            positionMs = 0
-            player = created
-            created.start()
-            playing = true
         }
     }
 
@@ -1008,7 +1073,7 @@ private fun AudioAttachmentView(
 private fun FileAttachmentCard(
     att: ChatAttachment,
     skin: ProviderChatSkin,
-    loadAttachment: suspend (String) -> File?,
+    loadAttachment: AttachmentLoader,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

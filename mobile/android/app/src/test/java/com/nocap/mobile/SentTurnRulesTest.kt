@@ -1,5 +1,6 @@
 package com.nocap.mobile
 
+import com.nocap.mobile.core.AttachmentRef
 import com.nocap.mobile.core.ChatItem
 import com.nocap.mobile.core.ConnectionStatus
 import com.nocap.mobile.core.HarnessThreadSummary
@@ -7,8 +8,10 @@ import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.ThreadSnapshot
 import com.nocap.mobile.core.WireJson
+import com.nocap.mobile.core.WsClientMsg
 import com.nocap.mobile.core.defaultSettings
 import com.nocap.mobile.ui.SentTurnRules
+import com.nocap.mobile.ui.userTurn
 import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +41,14 @@ class SentTurnRulesTest {
             message("reply", "On it", role = "assistant"), message("tool", "", role = "assistant", kind = "command"),
         ))
         assertTrue("surrounding space is not part of the prompt", delivered(message("new", "Fix it\n"), prompt = " Fix it"))
+    }
+
+    @Test fun steeringIsLookedForLikeATurnWithoutFiles() {
+        val steer = WsClientMsg.SteerTurn("c", "t", "turn", "Fix it").userTurn!!
+        assertEquals(Triple("t", "Fix it", 0), Triple(steer.threadId, steer.prompt, steer.attachments.size))
+        val file = AttachmentRef("a.png")
+        assertEquals(listOf(file), WsClientMsg.SendTurn("c", "t", "", attachments = listOf(file)).userTurn!!.attachments)
+        assertNull(WsClientMsg.CloseThread("c", "t").userTurn)
     }
 
     @Test fun textAndAttachmentCountMustBothMatch() {

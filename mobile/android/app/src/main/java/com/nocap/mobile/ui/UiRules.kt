@@ -43,6 +43,25 @@ internal object SettingsRules {
         }
     }
 
+    // Highest first, as the Mac ranks them.
+    private val efforts = listOf("persistent", "ultra", "max", "xhigh", "high", "medium", "low", "minimal")
+
+    /** What a Claude model has unless the Mac says otherwise. */
+    val claudeEfforts = listOf("low", "medium", "high", "xhigh", "max")
+
+    /**
+     * The effort a turn runs with. The [saved] one is kept through a change of model, so the model may not have it:
+     * then the Mac uses the next lower one it does have, or else the next higher. Null if the model has no efforts.
+     */
+    fun effectiveEffort(saved: String?, supported: List<String>, default: String?): String? {
+        if (supported.isEmpty()) return null
+        if (saved == null || saved in supported) return saved ?: default
+        val rank = efforts.indexOf(saved)
+        if (rank < 0) return default
+        return efforts.drop(rank + 1).firstOrNull { it in supported }
+            ?: efforts.take(rank).lastOrNull { it in supported } ?: default
+    }
+
     /** Last-resort label for a value the app has no name for: "some-new_mode" becomes "Some new mode". */
     fun prettify(slug: String): String {
         val words = slug.replace(Regex("([a-z0-9])([A-Z])"), "$1 $2").replace('-', ' ').replace('_', ' ').trim()

@@ -75,6 +75,10 @@ object PairingUriParser {
         return host.endsWith(".ts.net") || isPrivateIpv4(host, allowLoopback = false)
     }
 
+    /** A temporary Cloudflare address. The Mac gets another one every time it opens a tunnel. */
+    internal fun isQuickTunnel(endpoint: String): Boolean =
+        validEndpointOrNull(endpoint)?.let { URI(it).host.endsWith(".trycloudflare.com", ignoreCase = true) } == true
+
     private fun isPrivateTransportHost(host: String): Boolean {
         if (host == "localhost" || host == "10.0.2.2") return true
         if (host.startsWith('[') && '%' !in host) {
