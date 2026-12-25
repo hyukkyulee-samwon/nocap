@@ -13,7 +13,7 @@ if [[ "${1:-}" == --self-test ]]; then
   touch "$fixture/target/release/nocap" "$fixture/nocap.app/original"
   echo 'version = "0.0.1"' > "$fixture/Cargo.toml"
   bun() { :; }
-  cargo() { :; }
+  cargo() { [[ "$1 $2 $3" == "build --release --locked" ]] || return 1; }
   osascript_marker="$fixture/osascript.called"
   osascript() {
     touch "$osascript_marker"
@@ -60,7 +60,7 @@ else
 fi
 
 echo "[2/3] Building Rust release binary..."
-(cd "$ROOT" && cargo build --release)
+(cd "$ROOT" && cargo build --release --locked)
 
 echo "[3/3] Packaging nocap.app (native macOS Menu Bar + App Window)..."
 STAGING="$(mktemp -d "${APP}.staging.XXXXXXXX")"
