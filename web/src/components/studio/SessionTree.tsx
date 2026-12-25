@@ -69,21 +69,22 @@ export function countChats(sessions: SessionSummary[], linked: Map<string, Harne
   c.all = c.antigravity + c.claude + c.codex; return c;
 }
 
-export const ClaudeProfilePill = memo(function ClaudeProfilePill({ session, privacy, ko, variant = 'header' }: { session: SessionSummary; privacy: boolean; ko: boolean; variant?: 'header' | 'row' }) {
+export const ClaudeProfilePill = memo(function ClaudeProfilePill({ session, privacy, ko, variant = 'header', className = 'shrink-0' }: { session: SessionSummary; privacy: boolean; ko: boolean; variant?: 'header' | 'row'; className?: string }) {
   const label = session.profile_label?.trim(); if (session.provider !== 'claude' || !label) return null;
   const display = privacy ? (ko ? '전용 프로필' : 'Isolated profile') : label;
-  return <span title={display} className={'min-w-0 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] font-mono text-[var(--ink-secondary)] ' + (variant === 'row' ? 'max-w-[38%] shrink-0 px-1.5 text-[10px] font-normal leading-4' : 'block w-fit max-w-48 px-2 py-0.5 text-[11px]')}>{display}</span>;
+  return <span title={display} className={'min-w-0 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] font-mono text-[var(--ink-secondary)] ' + (variant === 'row' ? 'max-w-[38%] px-1.5 text-[10px] font-normal leading-4 ' + className : 'block w-fit max-w-48 px-2 py-0.5 text-[11px]')}>{display}</span>;
 });
 
 const Chev = ({ open, size = 12 }: { open: boolean; size?: number }) => <ChevronRight size={size} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform ' + (open ? 'rotate-90' : '')}/>;
 const hoverRow = 'cursor-pointer rounded-[6px] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
-const pill = 'inline-flex shrink-0 items-center gap-0.5 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1 font-mono text-[10px] font-normal leading-4 text-[var(--ink-muted)]';
-const rowBtn = `flex w-full items-center gap-1.5 rounded-[6px] border border-transparent py-[5px] px-1.5 text-left text-[12.5px] leading-snug text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] aria-[current=true]:border-[var(--border-strong)] aria-[current=true]:bg-[var(--surface)] aria-[current=true]:font-medium aria-[current=true]:text-[var(--ink)] aria-[current=true]:shadow-[0_1px_0_rgba(0,0,0,0.04)] data-[split]:text-[var(--ink)]`;
+const pill = 'inline-flex min-w-0 shrink items-center gap-0.5 truncate rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1 font-mono text-[10px] font-normal leading-4 text-[var(--ink-muted)]';
+const rowBtn = `flex w-full min-w-0 overflow-hidden items-center gap-1.5 rounded-[6px] border border-transparent py-[5px] px-1.5 text-left text-[12.5px] leading-snug text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] aria-[current=true]:border-[var(--border-strong)] aria-[current=true]:bg-[var(--surface)] aria-[current=true]:font-medium aria-[current=true]:text-[var(--ink)] aria-[current=true]:shadow-[0_1px_0_rgba(0,0,0,0.04)] data-[split]:text-[var(--ink)]`;
 const actBtn = 'cursor-pointer rounded-[5px] p-0.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 const hoverBar = 'opacity-0 transition-opacity focus-visible:opacity-100 [@media(hover:none)]:opacity-100 pointer-events-none group-hover/row:pointer-events-auto group-focus-within/row:pointer-events-auto [@media(hover:none)]:pointer-events-auto absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-px rounded-[5px] border border-[var(--border)] bg-[var(--bg)] px-0.5 shadow-xs group-focus-within/row:opacity-100 group-hover/row:opacity-100';
 
 // CLIs this chat ran on before its current one, in the order it last left them. One with no session was only passed through.
-const relayOf = (t?: HarnessThreadSummary) => (t?.cli_sessions ?? []).filter(s => s.native_resume_id && s.provider !== t?.provider).map(s => s.provider);
+// Only the last visit of each CLI counts: relayText takes the final entry as the one right before the current CLI.
+const relayOf = (t?: HarnessThreadSummary): ProviderKind[] => [...new Set((t?.cli_sessions ?? []).filter(s => s.native_resume_id && s.provider !== t?.provider).map(s => s.provider).reverse())].reverse().slice(-2);
 const relayText = (from: ProviderKind[], to: ProviderKind, ko: boolean) => { const n = from.map(p => providerStyle[p].short), last = n.pop(); return `${ko ? 'CLI 전환' : 'CLI switch'}: ${last} → ${providerStyle[to].short}${n.length ? ` (${ko ? '이전' : 'earlier'}: ${n.join(', ')})` : ''}`; };
 type Pane = 'main' | 'split';
 const PaneMark = ({ pane, ko, className }: { pane: Pane; ko: boolean; className: string }) => { const l = pane === 'split' ? (ko ? '분할 창에 열림' : 'Open in split pane') : (ko ? '기본 창에 열림' : 'Open in main pane');
@@ -104,7 +105,7 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
     <button type="button" aria-current={selected ? 'true' : undefined} data-split={pane === 'split' || undefined} onClick={onClick} title={privacy ? undefined : title} className={rowBtn}>
       <span className="flex w-2 shrink-0 justify-center"><StatusDot status={status} ko={ko}/></span>
       <ProviderMark provider={row.provider} size={13} className="text-[var(--ink)]"/>
-      <span className="min-w-0 flex-1">
+      <span className="min-w-12 flex-1 @[240px]:min-w-24">
         <span className="block truncate">{title}</span>
         {!privacy && row.matchSnippet && (
           <span className="mt-0.5 flex items-center gap-1 truncate font-mono text-[10px] font-normal text-[var(--ink-muted)]">
@@ -116,10 +117,10 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
         )}
       </span>
       {relayLbl && <span role="img" aria-label={relayLbl} title={relayLbl} className={'shrink-0 items-center gap-0.5 text-[var(--ink-secondary)] ' + tight}>{relay.map(p => <ProviderMark key={p} provider={p} size={11}/>)}</span>}
-      {projectLabel && <span className={pill + ' max-w-[34%]'}>{projectLabel}</span>}
+      {projectLabel && <span className={pill + ' max-w-[34%]'}><span className="truncate">{projectLabel}</span></span>}
       {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? 'worktree' : wt.slug}</span></span>}
-      {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}>{ko ? 'Mac 앱' : 'Mac app'}</span>}
-      {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row"/>}
+      {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}><span className="truncate">{ko ? 'Mac 앱' : 'Mac app'}</span></span>}
+      {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row" className={wt ? 'hidden shrink @[240px]:block' : 'shrink'}/>}
       {row.approvals > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{row.approvals}</span>}
       {pane && <PaneMark pane={pane} ko={ko} className={pane === 'main' ? tight : 'flex'}/>}
       <time dateTime={row.updatedAt} className={'shrink-0 font-mono-num text-[10.5px] font-normal text-[var(--ink-muted)] ' + (hasActions ? 'group-focus-within/row:invisible group-hover/row:invisible' : '')}>{timeLabel}</time>
@@ -188,9 +189,10 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
   }, [rows, active, index]);
   const actionsRef = useRef<ActionsRef>({ onOpen, onOpenSplit, onOpenNative, onRemoveWorktree, rowByKey: index.rowByKey });
   useLayoutEffect(() => { actionsRef.current = { onOpen, onOpenSplit, onOpenNative, onRemoveWorktree, rowByKey: index.rowByKey }; });
-  const selectedKeys = new Set<string>(), splitKeys = new Set<string>(); let firstSel: string | undefined;
-  for (const r of rows) { if (isSelected(r)) { selectedKeys.add(r.key); firstSel ??= r.key; } if (isSplit?.(r)) splitKeys.add(r.key); }
-  useEffect(() => setAutoFolded(p => (p.size ? new Set() : p)), [searching, firstSel]);
+  const selectedKeys = new Set<string>(), splitKeys = new Set<string>(); let firstSel: string | undefined, firstSplit: string | undefined;
+  for (const r of rows) { if (isSelected(r)) { selectedKeys.add(r.key); firstSel ??= r.key; } if (isSplit?.(r)) { splitKeys.add(r.key); firstSplit ??= r.key; } }
+  const openKeys = splitKeys.size ? new Set([...selectedKeys, ...splitKeys]) : selectedKeys; // rows open in either pane are never folded away
+  useEffect(() => setAutoFolded(p => (p.size ? new Set() : p)), [searching, firstSel, firstSplit]);
   const now = Date.now(), labelFor = (root: string | null) => (!root ? (ko ? GENERAL : 'No workspace') : privacy ? 'workspace' : index.labels.get(root)!.name);
   const inboxSecs: [AgentStatus, ChatRow[]][] = [['needs_you', index.inbox.needsYou], ['working', index.inbox.working], ['done', index.inbox.done]];
   const inboxTotal = index.inbox.needsYou.length + index.inbox.working.length + index.inbox.done.length;
@@ -221,17 +223,17 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
       </div>
       {!groups.length && <p className="te-well rounded-[7px] border-dashed py-8 text-center font-mono text-[11px] text-[var(--ink-muted)]">{searching ? (ko ? '검색 결과가 없습니다.' : 'No chats match your search.') : (ko ? '대화 없음' : 'No chats yet')}</p>}
       <div className="space-y-0.5">{groups.map((g, rank) => {
-        const name = labelFor(g.root), hasSel = selectedKeys.size > 0 && g.rows.some(r => selectedKeys.has(r.key)), reveal = searching || hasSel;
+        const name = labelFor(g.root), hasSel = openKeys.size > 0 && g.rows.some(r => openKeys.has(r.key)), reveal = searching || hasSel;
         const open = reveal ? !autoFolded.has(g.key) : !(folded[g.key] ?? !(rank < OPEN_DEFAULT || g.status !== 'idle'));
-        const showAll = searching || unfolded.has(g.key) || g.recent.length <= ROWS_SHOWN + 1, shown = showAll ? g.recent : g.recent.filter((r, i) => i < ROWS_SHOWN || selectedKeys.has(r.key));
-        const revArch = searching || (selectedKeys.size > 0 && g.archived.some(r => selectedKeys.has(r.key))), archKey = 'archive:' + g.key, archOpen = revArch ? !autoFolded.has(archKey) : archives.has(g.key);
+        const showAll = searching || unfolded.has(g.key) || g.recent.length <= ROWS_SHOWN + 1, shown = showAll ? g.recent : g.recent.filter((r, i) => i < ROWS_SHOWN || openKeys.has(r.key));
+        const revArch = searching || (openKeys.size > 0 && g.archived.some(r => openKeys.has(r.key))), archKey = 'archive:' + g.key, archOpen = revArch ? !autoFolded.has(archKey) : archives.has(g.key);
         const provider = newChatProvider ?? g.rows[0].provider, loc = (!privacy && g.pathHint) || name, addLbl = ko ? `${loc}에서 ${providerStyle[provider].short} 새 대화` : `New ${providerStyle[provider].short} chat in ${loc}`;
         return <div key={g.key}>
           <div className="group/proj flex items-center rounded-[6px] transition-colors hover:bg-[var(--surface-hover)]">
             <button type="button" aria-expanded={open} onClick={() => (reveal ? setAutoFolded(toggleIn(g.key)) : setFolded(p => ({ ...p, [g.key]: open })))} title={g.key === GENERAL_KEY || privacy ? undefined : g.cwd ?? g.name} className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[6px] px-1 py-1.5 text-left">
               <Chev open={open}/><FolderGit2 size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-              <span className={'truncate text-[12.5px] text-[var(--ink)] ' + (hasSel && !open ? 'font-semibold' : 'font-medium')}>{name}</span>
-              {!privacy && g.pathHint && <span className="truncate font-mono text-[10px] text-[var(--ink-secondary)]">{g.pathHint}</span>}
+              <span className={(!privacy && g.pathHint ? 'max-w-[60%] ' : '') + 'min-w-0 truncate text-[12.5px] text-[var(--ink)] ' + (hasSel && !open ? 'font-semibold' : 'font-medium')}>{name}</span>
+              {!privacy && g.pathHint && <span className="min-w-0 shrink-[9999] truncate font-mono text-[10px] text-[var(--ink-secondary)]">{g.pathHint}</span>}
               {g.status !== 'idle' && <StatusDot status={g.status} ko={ko}/>}
               {g.needsYouCount > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{g.needsYouCount}</span>}
               <span className="ml-auto shrink-0 pl-1 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{g.rows.length}</span>
@@ -240,7 +242,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
           </div>
           {open && <ul className="mb-1.5 ml-[11px] space-y-px border-l border-dashed border-[var(--border)] pl-1.5">
             {shown.map(r => renderRow(r, index.statusByKey.get(r.key) ?? 'idle'))}
-            {!showAll && <li><button type="button" onClick={() => setUnfolded(p => (p.has(g.key) ? p : new Set(p).add(g.key)))} className={`w-full py-1 pl-[26px] pr-1.5 text-left font-mono text-[11px] text-[var(--ink-muted)] ${hoverRow}`}>{ko ? `더 보기 (+${g.recent.length - shown.length})` : `Show more (+${g.recent.length - shown.length})`}</button></li>}
+            {shown.length < g.recent.length && <li><button type="button" onClick={() => setUnfolded(p => (p.has(g.key) ? p : new Set(p).add(g.key)))} className={`w-full py-1 pl-[26px] pr-1.5 text-left font-mono text-[11px] text-[var(--ink-muted)] ${hoverRow}`}>{ko ? `더 보기 (+${g.recent.length - shown.length})` : `Show more (+${g.recent.length - shown.length})`}</button></li>}
             {g.archived.length > 0 && <li>
               <button type="button" aria-expanded={archOpen} onClick={() => (revArch ? setAutoFolded(toggleIn(archKey)) : setArchives(toggleIn(g.key)))} className={`flex w-full items-center gap-1.5 px-1.5 py-1 text-left text-[11.5px] text-[var(--ink-muted)] ${hoverRow}`}>
                 <span className="flex w-2 shrink-0 justify-center"><Chev open={archOpen} size={11}/></span><Archive size={12} aria-hidden="true" className="shrink-0"/><span className="truncate">{ko ? '과거 아카이브' : 'Archive'}</span><span className="ml-auto font-mono-num text-[10.5px]">{g.archived.length}</span>
