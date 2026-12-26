@@ -13,16 +13,43 @@ interface Props {
   ko: boolean;
   privacy: boolean;
   onClose: () => void;
-  onCreated: (threadId: string) => void;
+  onResult: (threadId: string | null, error?: string) => void;
 }
 
-export default function RelayHandoffModal({ source, ko, privacy, onClose, onCreated }: Props) {
+interface RelayDraft {
+  source: RelayPreviewRequest;
+  preview: RelayPreview;
+  target?: ProviderKind;
+  included: string[];
+  prompt: string;
+  isolate: boolean;
+}
+
+export function relayDraftForSource(draft: RelayDraft | undefined, source: RelayPreviewRequest) {
+  const old = draft?.source;
+  return old && old.source_thread_id === source.source_thread_id && old.source_provider === source.source_provider
+    && old.source_session_id === source.source_session_id ? draft : undefined;
+}
+
+export function mergeRelayDraft(previous: RelayDraft | undefined, source: RelayPreviewRequest, preview: RelayPreview): RelayDraft {
+  const draft = relayDraftForSource(previous, source);
+  const choices = new Map(draft?.preview.sections.map(s => [s.id, draft.included.includes(s.id)]));
+  const candidates = preview.target_candidates, desired = source.target_provider ?? preview.recommended_target;
+  return {
+    source, preview,
+    target: draft?.target && candidates.includes(draft.target) ? draft.target : candidates.includes(desired) ? desired : candidates[0],
+    included: preview.sections.filter(s => choices.get(s.id) ?? s.included).map(s => s.id),
+    prompt: draft?.prompt ?? preview.suggested_prompt,
+    isolate: draft?.isolate ?? false,
+  };
+}
+
+export default function RelayHandoffModal({ source, ko, privacy, onClose, onResult }: Props) {
   const t = tr(ko);
-  const [preview, setPreview] = useState<RelayPreview | null>(null);
-  const [target, setTarget] = useState<ProviderKind>();
-  const [included, setIncluded] = useState<string[]>([]);
-  const [prompt, setPrompt] = useState('');
-  const [isolate, setIsolate] = useState(false);
+  const [draft, setDraft] = useState<RelayDraft>(), [ready, setReady] = useState(false);
+  const preview = ready ? relayDraftForSource(draft, source)?.preview : null;
+  const { target, included = [], prompt = '', isolate = false } = draft ?? {};
+  const edit = (patch: Partial<RelayDraft>) => setDraft(d => d && { ...d, ...patch });
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -30,18 +57,15 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
   useEscape(true, onClose, () => executing.current);
 
   useEffect(() => {
+    setDraft(prev => relayDraftForSource(prev, source));
+    setReady(false);
     if (privacy) return;
     let current = true;
     setError('');
-    setPreview(null);
-    setIsolate(false);
     api.previewRelayHandoff(source).then(p => {
       if (!current) return;
-      const desired = source.target_provider ?? p.recommended_target;
-      setTarget(p.target_candidates.includes(desired) ? desired : p.target_candidates[0]);
-      setIncluded(p.sections.filter(s => s.included).map(s => s.id));
-      setPrompt(p.suggested_prompt);
-      setPreview(p);
+      setDraft(prev => mergeRelayDraft(prev, source, p));
+      setReady(true);
     }).catch(e => { if (current) setError(e instanceof Error ? e.message : String(e)); });
     return () => { current = false; };
   }, [source, attempt, privacy]);
@@ -65,31 +89,35 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
         preview_id: preview.preview_id,
       });
       if (!reply.ok || !reply.thread_id) throw Error(reply.message || t('다음 대화를 열 수 없습니다.', 'No successor thread was returned.'));
-      onCreated(reply.thread_id);
+      onResult(reply.thread_id);
     } catch (e) {
       executing.current = false;
       setBusy(false);
+      const reportError = (message: string) => {
+        setError(message);
+        onResult(null, message);
+      };
       const raw = e instanceof Error ? e.message : String(e);
       if (raw.includes('preview_expired')) {
-        setError(t('미리보기가 만료되었습니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Preview expired. Refresh the handoff preview and confirm again.'));
+        reportError(t('미리보기가 만료되었습니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Preview expired. Refresh the handoff preview and confirm again.'));
       } else if (raw.includes('preview_required')) {
-        setError(t('인계 미리보기가 필요합니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Handoff preview is required. Refresh the preview and confirm again.'));
+        reportError(t('인계 미리보기가 필요합니다. 최신 상태로 다시 불러온 뒤 계속해 주세요.', 'Handoff preview is required. Refresh the preview and confirm again.'));
       } else if (raw.includes('preview_mismatch')) {
-        setError(t('원본 대화 정보가 미리보기와 일치하지 않습니다. 다시 불러온 뒤 계속해 주세요.', 'Source session no longer matches this preview. Refresh and confirm again.'));
+        reportError(t('원본 대화 정보가 미리보기와 일치하지 않습니다. 다시 불러온 뒤 계속해 주세요.', 'Source session no longer matches this preview. Refresh and confirm again.'));
       } else if (raw.includes('target_protected_capacity')) {
-        setError(t('선택한 제공자의 보호된 용량(Protected Capacity) 한도에 도달했습니다. 다른 제공자를 선택하거나 보호 설정을 조정해 주세요.', 'Target provider is reserved by Protected Capacity. Choose another provider or adjust your reserve policy.'));
+        reportError(t('선택한 제공자의 보호된 용량(Protected Capacity) 한도에 도달했습니다. 다른 제공자를 선택하거나 보호 설정을 조정해 주세요.', 'Target provider is reserved by Protected Capacity. Choose another provider or adjust your reserve policy.'));
       } else if (raw.includes('target_banked_reset_required')) {
-        setError(t('선택한 제공자의 쿼터가 소진되어 Banked Reset 사용이 필요합니다. 먼저 리셋을 적용하거나 다른 제공자를 선택해 주세요.', 'Target provider quota is exhausted and requires a Banked Reset. Redeem a reset first or choose another provider.'));
+        reportError(t('선택한 제공자의 쿼터가 소진되어 Banked Reset 사용이 필요합니다. 먼저 리셋을 적용하거나 다른 제공자를 선택해 주세요.', 'Target provider quota is exhausted and requires a Banked Reset. Redeem a reset first or choose another provider.'));
       } else if (raw.includes('target_not_ready')) {
-        setError(t('선택한 제공자의 사용 가능한 쿼터가 없습니다. 다른 제공자를 선택하거나 쿼터 상태를 확인해 주세요.', 'Target provider has no launchable quota right now. Choose another provider or check quota status.'));
+        reportError(t('선택한 제공자의 사용 가능한 쿼터가 없습니다. 다른 제공자를 선택하거나 쿼터 상태를 확인해 주세요.', 'Target provider has no launchable quota right now. Choose another provider or check quota status.'));
       } else if (raw.includes('same_provider')) {
-        setError(t('원본과 다른 AI 제공자를 선택해 주세요.', 'Choose a different target provider.'));
+        reportError(t('원본과 다른 AI 제공자를 선택해 주세요.', 'Choose a different target provider.'));
       } else if (raw.includes('not_a_git_repo')) {
-        setError(t('Git 저장소가 아니라 Worktree를 만들 수 없습니다. 옵션을 끄고 다시 시도하세요.', 'Workspace is not a Git repo. Uncheck isolated worktree and retry.'));
+        reportError(t('Git 저장소가 아니라 Worktree를 만들 수 없습니다. 옵션을 끄고 다시 시도하세요.', 'Workspace is not a Git repo. Uncheck isolated worktree and retry.'));
       } else if (raw.includes('relay_dispatch_failed')) {
-        setError(t('대상 에이전트를 시작하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'Could not start the target agent. Try again.'));
+        reportError(t('대상 에이전트를 시작하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'Could not start the target agent. Try again.'));
       } else {
-        setError(raw);
+        reportError(raw);
       }
     }
   }
@@ -133,7 +161,7 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
         </div>
         <div role="group" aria-label={t('대상 제공자', 'Target provider')}>
           <div className="grid grid-cols-3 gap-1.5">{providers.map(id =>
-            <button key={id} type="button" aria-pressed={target === id} disabled={!preview.target_candidates.includes(id)} onClick={() => setTarget(id)}
+            <button key={id} type="button" aria-pressed={target === id} disabled={!preview.target_candidates.includes(id)} onClick={() => edit({ target: id })}
               className="flex cursor-pointer flex-wrap items-center justify-center gap-1 rounded-[7px] border border-[var(--border-strong)] px-1 py-2 font-medium hover:bg-[var(--surface-hover)] aria-pressed:border-[var(--signal)] aria-pressed:bg-[var(--surface-subtle)] disabled:cursor-default disabled:opacity-40">
               <ProviderMark provider={id} size={14}/>{providerStyle[id].short}
             </button>)}</div>
@@ -148,7 +176,7 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
               <input type="checkbox" className="mt-0.5 accent-[var(--signal)]" aria-label={section.title || section.kind}
                 checked={included.includes(section.id)} onChange={e => {
                   const checked = e.currentTarget.checked;
-                  setIncluded(prev => checked ? [...prev, section.id] : prev.filter(id => id !== section.id));
+                  edit({ included: checked ? [...included, section.id] : included.filter(id => id !== section.id) });
                 }}/>
               <details className="min-w-0 flex-1">
                 <summary className="cursor-pointer break-words font-medium">{section.title || section.kind}
@@ -160,10 +188,10 @@ export default function RelayHandoffModal({ source, ko, privacy, onClose, onCrea
           </div>
         </div>
         <label className="block font-medium">{t('추가 지시문 · 항상 전달됨', 'Handoff prompt · Always included')}
-          <textarea rows={4} value={prompt} onChange={e => setPrompt(e.target.value)} className={modalWell + ' mt-1.5 block w-full resize-y p-2.5 font-normal leading-relaxed'}/>
+          <textarea rows={4} value={prompt} onChange={e => edit({ prompt: e.target.value })} className={modalWell + ' mt-1.5 block w-full resize-y p-2.5 font-normal leading-relaxed'}/>
         </label>
         <label className="flex items-center gap-2">
-          <input type="checkbox" className="accent-[var(--signal)]" checked={isolate} onChange={e => setIsolate(e.currentTarget.checked)}/>
+          <input type="checkbox" className="accent-[var(--signal)]" checked={isolate} onChange={e => edit({ isolate: e.currentTarget.checked })}/>
           <GitBranch size={13}/>{t('격리된 Git Worktree 생성', 'Create isolated git worktree')}
         </label>
       </fieldset>

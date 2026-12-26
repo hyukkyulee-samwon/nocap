@@ -67,7 +67,8 @@ async fn fetch_github_json_cached(client: &Client, url: &str, ua: &str, secs: u6
         return Ok(Arc::clone(&c.body));
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err((true, format!("GitHub API HTTP {status}")));
+        // GitHub also answers 403 at its hourly limit. The settings page shows its rate-limit text for these words.
+        return Err((true, format!("GitHub API HTTP {} (too many requests)", status.as_u16())));
     }
     if !status.is_success() {
         return Err((false, format!("GitHub API HTTP {status}")));
@@ -117,6 +118,16 @@ pub struct UpdateStatus {
     pub checked_at: Option<DateTime<Utc>>,
 }
 
+impl UpdateStatus {
+    fn notification_version(&self) -> String {
+        if self.update_kind.as_deref() == Some("commit") {
+            self.latest_commit.clone().unwrap_or_else(|| "latest".into())
+        } else {
+            self.latest_version.as_ref().map_or_else(|| "latest".into(), |v| format!("v{v}"))
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdatePrefsReq {
     pub auto_check: Option<bool>,
@@ -130,6 +141,7 @@ type UpdateAttempt = DropGuard<Arc<UpdateManager>, fn(Arc<UpdateManager>)>;
 pub struct UpdateManager {
     /// A std lock, because `UpdateAttempt` has to clear `updating` from `drop`, which cannot await.
     inner: StdMutex<UpdateStatus>,
+    prefs_write: StdMutex<()>,
     busy_check: StdMutex<Option<BusyCheck>>,
     github: GithubOrigin,
 }
@@ -140,18 +152,23 @@ fn load_prefs() -> UpdaterPrefs {
     prefs_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-async fn save_prefs_async(prefs: UpdaterPrefs) {
-    let Some(p) = prefs_path() else { return };
-    if let Some(parent) = p.parent() { let _ = tokio::fs::create_dir_all(parent).await; }
-    if let Ok(raw) = serde_json::to_string_pretty(&prefs) { let _ = tokio::fs::write(p, raw).await; }
+fn is_nocap_repo(p: &Path) -> bool {
+    if !p.join(".git").exists() { return false; }
+    let Ok(manifest) = std::fs::read_to_string(p.join("Cargo.toml")) else { return false };
+    let mut package = false;
+    for line in manifest.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.starts_with('[') { package = line == "[package]"; }
+        else if package && let Some((key, value)) = line.split_once('=') && key.trim() == "name" {
+            return matches!(value.trim(), "\"nocap\"" | "'nocap'");
+        }
+    }
+    false
 }
-
-fn is_nocap_repo(p: &Path) -> bool { p.join(".git").exists() && p.join("Cargo.toml").exists() }
 
 fn detect_repo_dir() -> Option<PathBuf> {
     let src = option_env!("NOCAP_UPDATE_SOURCE_REPO").unwrap_or(BUILD_REPO_DIR);
     if !src.is_empty() && is_nocap_repo(Path::new(src)) { return Some(PathBuf::from(src)); }
-    if let Ok(cwd) = std::env::current_dir() && is_nocap_repo(&cwd) { return Some(cwd); }
     std::env::current_exe().ok()?.ancestors().find(|a| is_nocap_repo(a)).map(Path::to_path_buf)
 }
 
@@ -453,6 +470,7 @@ impl UpdateManager {
                 repo_dir: repo.map(|p| p.display().to_string()), prefs,
                 updating: false, progress: None, last_error: None, checked_at: None,
             }),
+            prefs_write: StdMutex::new(()),
             busy_check: StdMutex::new(None),
             github,
         }
@@ -471,6 +489,7 @@ impl UpdateManager {
 
     fn should_auto_install(&self, st: &UpdateStatus) -> bool {
         st.update_available
+            && st.prefs.auto_check
             && st.prefs.auto_install_releases
             && st.update_kind.as_deref() == Some("release")
             && st.download_url.is_some()
@@ -481,15 +500,25 @@ impl UpdateManager {
     #[inline]
     pub async fn status(&self) -> UpdateStatus { self.state().clone() }
 
-    pub async fn set_prefs(&self, req: UpdatePrefsReq) -> UpdateStatus {
-        let (prefs, snap) = {
-            let mut g = self.state();
-            if let Some(v) = req.auto_check { g.prefs.auto_check = v; }
-            if let Some(v) = req.auto_install_releases { g.prefs.auto_install_releases = v; }
-            (g.prefs.clone(), g.clone())
-        };
-        save_prefs_async(prefs).await;
-        snap
+    pub async fn set_prefs(self: &Arc<Self>, req: UpdatePrefsReq) -> std::io::Result<UpdateStatus> {
+        self.save_prefs_async(req, prefs_path()).await
+    }
+
+    async fn save_prefs_async(self: &Arc<Self>, req: UpdatePrefsReq, path: Option<PathBuf>) -> std::io::Result<UpdateStatus> {
+        let path = path.ok_or(std::io::ErrorKind::NotFound)?;
+        let manager = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            // Serialize partial writes without blocking status reads or exposing uncommitted preferences.
+            let _writer = manager.prefs_write.lock().unwrap_or_else(|e| e.into_inner());
+            let mut prefs = manager.state().prefs.clone();
+            if let Some(v) = req.auto_check { prefs.auto_check = v; }
+            if let Some(v) = req.auto_install_releases { prefs.auto_install_releases = v; }
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+            crate::providers::atomic_write_private(&path, &serde_json::to_vec_pretty(&prefs)?)?;
+            let mut state = manager.state();
+            state.prefs = prefs;
+            Ok(state.clone())
+        }).await?
     }
 
     pub async fn check_for_updates(&self, http: &Client, force: bool) -> UpdateStatus {
@@ -502,6 +531,7 @@ impl UpdateManager {
         let ua = format!("nocap/{CURRENT_VERSION}");
         let (mut latest_version, mut release_notes, mut download_url, mut checksums_url, mut last_error, mut rate_limited) = (None, None, None, None, None, false);
         let mut release_url = Some(self.github.releases_url());
+        let mut commit_error = None;
 
         match fetch_github_json_cached(http, &self.github.api_url("releases/latest"), &ua, 8).await {
             Ok(val) => {
@@ -517,6 +547,7 @@ impl UpdateManager {
                 rate_limited = rl;
                 if let Some((v, r, d, sums)) = fetch_latest_release_via_redirect(&self.github, &ua).await {
                     (latest_version, release_url, download_url, checksums_url) = (Some(v), Some(r), Some(d), Some(sums));
+                    commit_error = Some(err_msg);
                 } else {
                     last_error = Some(err_msg);
                 }
@@ -531,6 +562,7 @@ impl UpdateManager {
         let (mut latest_commit, mut has_commit) = (None, false);
         if !rate_limited && !has_rel && let Some(ref rd) = repo_dir && CURRENT_COMMIT != "unknown"
             && let Ok(val) = fetch_github_json_cached(http, &self.github.api_url("commits/main"), &ua, 6).await
+                .inspect_err(|(_, e)| commit_error = Some(e.clone()))
             && let Some(sha) = val.get("sha").and_then(Value::as_str)
         {
             let short: String = sha.chars().take(7).collect();
@@ -546,6 +578,10 @@ impl UpdateManager {
             }
             latest_commit = Some(short);
         }
+        // A repository install is up to date only once its newest commit is known.
+        if !has_rel && latest_commit.is_none() && repo_dir.is_some() && CURRENT_COMMIT != "unknown" {
+            last_error = last_error.or(commit_error);
+        }
 
         let can_apply_rel = download_url.is_some() || repo_dir.is_some();
         let update_available = (has_rel && can_apply_rel) || has_commit;
@@ -560,7 +596,7 @@ impl UpdateManager {
     pub async fn run_background_check(self: &Arc<Self>, http: &Client, notify_enabled: bool) {
         if !self.state().prefs.auto_check { return; }
         let st = self.check_for_updates(http, true).await;
-        if !st.update_available { return; }
+        if !st.prefs.auto_check || !st.update_available { return; }
         let wants_auto = st.prefs.auto_install_releases && st.update_kind.as_deref() == Some("release") && st.download_url.is_some() && st.repo_dir.is_none();
         if wants_auto {
             if !self.should_auto_install(&st) {
@@ -572,7 +608,7 @@ impl UpdateManager {
             return;
         }
         if notify_enabled {
-            let ver = st.latest_version.as_deref().map(|v| format!("v{v}")).or(st.latest_commit).unwrap_or_else(|| "latest".into());
+            let ver = st.notification_version();
             notifier::enqueue_notification(&format!("nocap {ver} available"), "Click to open Settings and install the latest version.", "open_update");
         }
     }
@@ -597,8 +633,9 @@ impl UpdateManager {
         let check = tokio::spawn(async move {
             let st = attempt.check_for_updates(&http, true).await;
             if !st.update_available {
+                let reason = st.last_error.clone().unwrap_or_else(|| "Already up to date".into());
                 DropGuard::dismiss(attempt).finish_update(st.last_error.map_or(Ok(None), Err));
-                return Err("Already up to date".into());
+                return Err(reason);
             }
             attempt.set_progress("Preparing update...").await;
             let started = attempt.status().await;
@@ -877,13 +914,24 @@ async fn schedule_swap_and_relaunch_async(staged: Option<PathBuf>, cleanup: Opti
         .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
 }
 
+fn standalone_executable(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n == "nocap")
+        && !exe.ancestors().any(|a| a.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("app")))
+}
+
+fn standalone_server_pid(exe: &Path, arg_count: usize) -> Option<u32> {
+    // start.sh execs nocap without arguments. Never target a CLI invocation such as `nocap update`.
+    (arg_count == 1 && standalone_executable(exe)).then(std::process::id)
+}
+
 #[optimize(size)]
-fn render_relaunch_script(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path, log_path: &Path) -> String {
+fn render_relaunch_script(staged_app: Option<&Path>, cleanup_path: Option<&Path>, target_app: &Path, log_path: &Path, standalone_pid: Option<u32>) -> String {
     format!(
         r#"#!/bin/sh
 exec >'{log}' 2>&1
 set -x
 APP='{app}'; STAGED='{staged}'; CLEANUP='{cleanup}'; UID_NUM="$(/usr/bin/id -u)"
+STANDALONE_PID={standalone_pid}
 sleep 0.35
 PARENT_DIR="$(/usr/bin/dirname "$APP")"
 [ -n "$STAGED" ] && [ ! -w "$PARENT_DIR" ] && [ ! -w "$APP" ] && {{ echo "Target not writable"; exit 1; }}
@@ -901,16 +949,23 @@ has_app_gui() {{
   done
   return 1
 }}
+main_server_pids() {{
+  /usr/bin/pgrep -u "$UID_NUM" -x nocap-server 2>/dev/null || true
+  # Only the server that spawned this script, and only while it is still our parent.
+  if [ "$STANDALONE_PID" -gt 1 ] && [ "$(/bin/ps -p "$$" -o ppid=)" -eq "$STANDALONE_PID" ]; then
+    echo "$STANDALONE_PID"
+  fi
+}}
 stop_main_servers() {{
   sig="$1"
-  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap-server 2>/dev/null || true); do
+  for p in $(main_server_pids); do
     cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
     case "$cmd" in *--tunnel-sidecar*) continue ;; esac
     /bin/kill "$sig" "$p" 2>/dev/null || true
   done
 }}
 has_main_server() {{
-  for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap-server 2>/dev/null || true); do
+  for p in $(main_server_pids); do
     cmd="$(/bin/ps -ww -p "$p" -o command= 2>/dev/null || true)"
     case "$cmd" in *--tunnel-sidecar*) continue ;; esac
     return 0
@@ -952,6 +1007,7 @@ rm -f "$0"
         staged = staged_app.map(shell_escape_single).unwrap_or_default(),
         cleanup = cleanup_path.map(shell_escape_single).unwrap_or_default(),
         log = shell_escape_single(log_path),
+        standalone_pid = standalone_pid.unwrap_or_default(),
     )
 }
 
@@ -963,7 +1019,8 @@ fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&P
     let script_path = std::env::temp_dir().join(format!("nocap-relaunch-{}.sh", uuid::Uuid::new_v4()));
     let log_dir = dirs::home_dir().map(|h| h.join("Library/Logs/nocap")).unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&log_dir);
-    let script = render_relaunch_script(staged_app, cleanup_path, target_app, &log_dir.join("relaunch.log"));
+    let standalone = std::env::current_exe().ok().and_then(|exe| standalone_server_pid(&exe, std::env::args_os().len()));
+    let script = render_relaunch_script(staged_app, cleanup_path, target_app, &log_dir.join("relaunch.log"), standalone);
     {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -980,17 +1037,51 @@ fn schedule_swap_and_relaunch(staged_app: Option<&Path>, cleanup_path: Option<&P
     Ok(())
 }
 
+async fn server_executable(pid: u32) -> Option<PathBuf> {
+    let out = Command::new("/bin/ps").args(["-ww", "-p", &pid.to_string(), "-o", "comm="]).output().await.ok()?;
+    out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// `latest` is the installed commit, or the version after a release install.
+async fn standalone_restart_notice(port: u16, latest: Option<String>, executable: impl AsyncFnOnce(u32) -> Option<PathBuf>) -> Option<String> {
+    // Health identifies a local process for a warning, but does not authenticate an install destination.
+    #[derive(Deserialize)]
+    struct Health { ok: bool, app: String, version: String, commit: String, pid: u32 }
+    let client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5)).build().ok()?;
+    let resp = client.get(format!("http://127.0.0.1:{port}/api/health")).send().await.ok()?;
+    if resp.status() != StatusCode::OK { return None; }
+    let h: Health = resp.json().await.ok()?;
+    if !h.ok || h.app != "nocap" || h.pid <= 1 || latest.is_some_and(|l| l == h.commit || l == h.version)
+        || !standalone_executable(&executable(h.pid).await?) { return None; }
+    // A release install leaves the checkout alone, so start.sh needs the pull to build the new version.
+    let notice = |lang| crate::tr(lang,
+        "The server started with start.sh is still running the old version. Stop it, run git pull, then run ./start.sh again.",
+        "start.sh로 실행한 서버는 아직 이전 버전입니다. 서버를 중지하고 git pull을 실행한 뒤 ./start.sh를 다시 실행해 주세요.");
+    Some(format!("{} / {}", notice("ko"), notice("en")))
+}
+
 #[optimize(size)]
 pub async fn run_cli_update(check_only: bool) {
     let (client, mgr) = (http(), Arc::new(UpdateManager::new()));
     let st = mgr.check_for_updates(client, true).await;
     println!("nocap v{} ({}) — latest: {} ({})", st.current_version, st.current_commit, st.latest_version.as_deref().unwrap_or("unknown"), st.latest_commit.as_deref().unwrap_or("—"));
-    if !st.update_available { println!("Already up to date!"); return; }
+    if !st.update_available {
+        if let Some(e) = st.last_error { eprintln!("{e}"); std::process::exit(1); }
+        println!("Already up to date!");
+        return;
+    }
     if let Some(notes) = &st.release_notes { println!("\nRelease notes:\n{}", notes.lines().take(8).collect::<Vec<_>>().join("\n")); }
     if check_only { println!("\nRun `nocap update` to install the latest version."); return; }
     println!("\nInstalling update...");
+    let latest = st.latest_commit.clone().or_else(|| st.latest_version.clone());
     match mgr.install_selected(client, st, false).await {
-        Ok(Some(msg)) => println!("{msg}"),
+        Ok(Some(msg)) => {
+            println!("{msg}");
+            if let Some(notice) = standalone_restart_notice(crate::server_port(), latest, server_executable).await {
+                eprintln!("{notice}");
+            }
+        }
         Ok(None) => {}
         Err(e) => { eprintln!("Update failed: {e}"); std::process::exit(1); }
     }
@@ -1001,6 +1092,52 @@ mod tests {
     use super::*;
     use axum::response::{IntoResponse, Response};
     use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::Notify};
+
+    #[test]
+    fn update_repo_requires_the_nocap_package_name() {
+        let dir = std::env::temp_dir().join(format!("nocap-repo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        for (manifest, expected) in [
+            ("[package]\nname = \"other\"", false),
+            ("[package]\nname = \"other\"\n[dependencies.nocap]\nname = \"nocap\"", false),
+            ("[workspace]\n[dependencies.nocap]\nname = \"nocap\"", false),
+            ("[package]\nname = \"nocap\"", true),
+            ("[workspace]\n[package] # main\n name=\"nocap\" # local", true),
+        ] {
+            std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+            assert_eq!(is_nocap_repo(&dir), expected, "{manifest}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn preferences_only_change_after_a_successful_save() {
+        let mgr = Arc::new(UpdateManager::with_prefs(UpdaterPrefs::default()));
+        let dir = std::env::temp_dir().join(format!("nocap-prefs-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("updater.json");
+        let disable = || UpdatePrefsReq { auto_check: Some(false), auto_install_releases: None };
+        std::fs::create_dir_all(&path).unwrap();
+        for (target, lang, prefix) in [(None, "en", "Could not save update preferences."), (Some(path.clone()), "ko", "업데이트 설정을 저장하지 못했습니다.")] {
+            let failed = mgr.save_prefs_async(disable(), target).await;
+            assert!(failed.is_err() && mgr.status().await.prefs.auto_check);
+            let reason = failed.as_ref().unwrap_err().to_string();
+            let reply = crate::update_prefs_response(failed, lang);
+            assert_eq!(reply.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), serde_json::json!({"error":format!("{prefix} {reason}")}));
+        }
+        std::fs::remove_dir(&path).unwrap();
+        let saved = mgr.save_prefs_async(disable(), Some(path.clone())).await;
+        let reply = crate::update_prefs_response(saved, "en");
+        assert_eq!(reply.status(), StatusCode::OK);
+        let json: Value = serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(json["prefs"]["auto_check"], false);
+        assert_eq!(json["prefs"]["auto_install_releases"], true);
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(), json["prefs"]);
+        let bad = mgr.save_prefs_async(UpdatePrefsReq { auto_check: None, auto_install_releases: Some(false) }, Some(path.join("bad"))).await;
+        assert!(bad.is_err() && mgr.status().await.prefs.auto_install_releases);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn clean_update_worktree_excludes_ignored_files_and_refuses_hidden_index_changes() {
@@ -1153,6 +1290,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_notice_names_the_available_commit() {
+        let mut st = release_manager().status().await;
+        st.latest_version = Some("1.9.32".into());
+        st.latest_commit = Some("abcdef1".into());
+        assert_eq!(st.notification_version(), "v1.9.32");
+        st.update_kind = Some("commit".into());
+        assert_eq!(st.notification_version(), "abcdef1");
+    }
+
+    #[tokio::test]
+    async fn pausing_checks_also_stops_a_pending_automatic_restart() {
+        let mgr = release_manager();
+        assert!(mgr.should_auto_install(&mgr.status().await));
+        mgr.state().prefs.auto_check = false;
+        assert!(mgr.schedule_release(true, async { panic!("checks paused") }).await.unwrap().is_none());
+        assert!(mgr.schedule_release(false, async { Ok(()) }).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn busy_check_after_download_defers_only_automatic_swap() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mgr = release_manager();
@@ -1188,6 +1344,42 @@ mod tests {
         let mut mgr = release_manager();
         mgr.github = GithubOrigin { api: format!("{web}/api"), web };
         Arc::new(mgr)
+    }
+
+    #[tokio::test]
+    async fn failed_apply_check_returns_the_lookup_error_and_allows_retry() {
+        let mgr = manager_on_fake_github(|_, _| async { StatusCode::SERVICE_UNAVAILABLE.into_response() }).await;
+        let client = Client::new();
+        for _ in 0..2 {
+            let err = mgr.apply_update(&client).await.unwrap_err();
+            let st = mgr.status().await;
+            assert_eq!(err, "GitHub API HTTP 503 Service Unavailable");
+            assert_eq!(st.last_error.as_ref(), Some(&err));
+            assert!(!st.updating && !st.update_available && st.progress.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn repository_install_is_up_to_date_only_after_its_commit_check() {
+        if CURRENT_COMMIT == "unknown" { return; }
+        for (release, commit, expected) in [
+            (StatusCode::OK, StatusCode::OK, "Already up to date"),
+            (StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE, "GitHub API HTTP 503 Service Unavailable"),
+            // The redirect still finds the release, but nobody asks for the commit.
+            (StatusCode::FORBIDDEN, StatusCode::OK, "GitHub API HTTP 403 (too many requests)"),
+        ] {
+            let mgr = manager_on_fake_github(move |_, path| async move {
+                let (status, body) = match path.as_str() {
+                    p if p.ends_with("/commits/main") => (commit, serde_json::json!({ "sha": format!("{CURRENT_COMMIT:0<40}") })),
+                    p if p.starts_with("/api/") => (release, serde_json::json!({ "tag_name": "v0.0.1" })),
+                    _ => return (StatusCode::FOUND, [(header::LOCATION, format!("https://github.com/{GITHUB_REPO}/releases/tag/v0.0.1"))]).into_response(),
+                };
+                (status, axum::Json(body)).into_response()
+            }).await;
+            mgr.state().repo_dir = Some("/nonexistent".into());
+            assert_eq!(mgr.apply_update(&Client::new()).await.unwrap_err(), expected);
+            assert_eq!(mgr.status().await.last_error.as_deref(), Some(expected).filter(|e| e.starts_with("GitHub")));
+        }
     }
 
     #[tokio::test]
@@ -1329,6 +1521,52 @@ mod tests {
         assert!(err.contains("untrusted URL"), "{err}");
     }
 
+    #[tokio::test]
+    async fn cli_warns_only_for_a_healthy_standalone_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route("/api/health", axum::routing::get(|| async {
+            axum::Json(serde_json::json!({"ok":true, "app":"nocap", "pid":123, "version":"1.0.0", "commit":"aaaaaaa"}))
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let notice = async |latest: &str, exe: &str| standalone_restart_notice(port, Some(latest.into()), async |pid| {
+            assert_eq!(pid, 123);
+            Some(exe.into())
+        }).await;
+        let server = "/repo/target/release/nocap";
+        for latest in ["bbbbbbb", "1.0.1"] {
+            let text = notice(latest, server).await.unwrap();
+            assert_eq!(text.lines().count(), 1);
+            for part in ["이전 버전", "old version", "git pull", "./start.sh"] { assert!(text.contains(part), "{text}"); }
+        }
+        for (latest, exe) in [
+            ("aaaaaaa", server), ("1.0.0", server), ("bbbbbbb", "other"),
+            ("bbbbbbb", "/Applications/nocap.app/Contents/Resources/nocap-server"), ("bbbbbbb", "/Applications/nocap.app/Contents/MacOS/nocap"),
+        ] {
+            assert!(notice(latest, exe).await.is_none(), "{latest} {exe}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_targets_only_the_standalone_server_that_scheduled_it() {
+        let exe = Path::new("/repo/target/release/nocap");
+        assert_eq!(standalone_server_pid(exe, 1), Some(std::process::id()));
+        assert_eq!(standalone_server_pid(exe, 2), None);
+        assert_eq!(standalone_server_pid(Path::new("/nocap.app/Contents/Resources/nocap-server"), 1), None);
+        let script = render_relaunch_script(None, None, Path::new("/nocap.app"), Path::new("/log"), Some(123));
+        assert!(std::process::Command::new("/bin/sh").args(["-n", "-c", &script]).status().unwrap().success());
+        let selection = &script[script.find("main_server_pids()").unwrap()..script.find("stop_main_servers()").unwrap()];
+        let selection = selection.replace("/usr/bin/pgrep", "false").replace("/bin/ps", "mock_parent");
+        for (parent, expected) in [(123, "123\n"), (1, "")] {
+            let cmd = format!("STANDALONE_PID=123\nmock_parent() {{ echo {parent}; }}\n{selection}\nmain_server_pids");
+            let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        assert_eq!(script.matches("for p in $(main_server_pids)").count(), 2);
+    }
+
     #[test]
     fn relaunch_script_preserves_tunnel_sidecar_while_stopping_main_server() {
         let script = render_relaunch_script(
@@ -1336,7 +1574,9 @@ mod tests {
             Some(Path::new("/tmp/cleanup")),
             Path::new("/Applications/nocap.app"),
             Path::new("/tmp/relaunch.log"),
+            None,
         );
+        assert!(script.contains("STANDALONE_PID=0\n"));
         assert!(!script.contains("pkill -u \"$UID_NUM\" -x nocap"));
         assert!(!script.contains("pkill -u \"$UID_NUM\" -9 -x nocap"));
         assert!(script.contains("*/Contents/MacOS/nocap*)"));

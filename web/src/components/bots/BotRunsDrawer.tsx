@@ -35,6 +35,7 @@ export interface BotRunsDrawerProps {
   presentationMode: boolean;
   onClose: () => void;
   onOpenNeedsYouItem?: (needsYouId: string) => void;
+  onToast?: (msg: string) => void;
 }
 
 function outcomeTone(outcome: BotRunOutcome): Tone {
@@ -75,6 +76,7 @@ export function BotRunsDrawer({
   presentationMode,
   onClose,
   onOpenNeedsYouItem,
+  onToast,
 }: BotRunsDrawerProps) {
   const txt = BOTS_TEXT[lang];
   const t = botsTr(lang);
@@ -90,18 +92,18 @@ export function BotRunsDrawer({
 
   const botId = bot?.spec.id ?? null;
 
-  const loadRuns = useCallback(async () => {
+  const loadRuns = useCallback(async (quiet = false) => {
     if (!botId) return;
     const seq = ++runsReqSeqRef.current;
-    setLoading(true);
-    setError(null);
+    if (!quiet) setLoading(true);
     try {
       const list = await botsApi.listRuns(botId, 30);
       if (seq !== runsReqSeqRef.current) return;
       setRuns(list);
+      setError(null);
       setSelectedId(cur => (cur && list.some(r => r.id === cur) ? cur : list[0]?.id ?? null));
     } catch (e) {
-      if (seq !== runsReqSeqRef.current) return;
+      if (quiet || seq !== runsReqSeqRef.current) return;
       const fallback = t('실행 기록을 불러오지 못했습니다.', 'Could not load bot run history.');
       setError(!privacy && e instanceof Error && e.message ? e.message : fallback);
     } finally {
@@ -124,6 +126,16 @@ export function BotRunsDrawer({
     void loadRuns();
   }, [botId, loadRuns]);
 
+  // A run that starts or ends while the drawer is open shows up without a manual refresh.
+  const running = bot?.status === 'running';
+  const runsMark = bot ? `${bot.spec.id}|${running}|${bot.last_run_at ?? ''}` : null;
+  const loadedMark = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = loadedMark.current;
+    loadedMark.current = runsMark;
+    if (runsMark && previous && previous !== runsMark && previous.split('|')[0] === botId) void loadRuns(true);
+  }, [botId, loadRuns, runsMark]);
+
   useEscape(open, onClose);
   if (!bot) return null;
 
@@ -136,7 +148,7 @@ export function BotRunsDrawer({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      /* clipboard denied */
+      onToast?.(t('클립보드에 복사하지 못했습니다.', 'Could not copy to the clipboard.'));
     }
   };
 
@@ -164,6 +176,12 @@ export function BotRunsDrawer({
 
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
         {error && <Notice tone="danger" className="mb-3 mt-0">{error}</Notice>}
+        {running && (
+          <div role="status" className="te-well mb-3 flex items-center gap-2 px-3 py-2 text-xs font-semibold text-[var(--ink-secondary)]">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />
+            <span>{t('실행 중입니다. 끝나면 여기에 기록이 추가됩니다.', 'Running now. The result appears here when it ends.')}</span>
+          </div>
+        )}
 
         {loading && runs.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-16 font-mono-num text-xs text-[var(--ink-muted)]">

@@ -128,18 +128,32 @@ pub async fn restart_local_daemon() -> Result<bool, String> {
 pub fn decode_jwt_claims(jwt: &str) -> Option<Value> { jwt_claims(jwt) }
 fn jwt_exp(jwt: &str) -> Option<i64> { decode_jwt_claims(jwt)?.get("exp")?.as_i64() }
 
-fn pull_active_local_creds(account: &mut AccountRecord) -> bool {
-    let Some(live) = read_local_auth_credentials() else { return false };
-    if live.external_account_id.is_none()
-        || live.external_account_id.as_deref() != account.credentials.as_ref().and_then(|c| c.external_account_id.as_deref())
-    {
-        return false;
+pub(crate) fn id_token_email(token: Option<&str>) -> Option<String> {
+    str_at(token.and_then(decode_jwt_claims).as_ref(), "/email").map(str::to_owned)
+}
+
+fn different_users(a: Option<&str>, b: Option<&str>) -> bool {
+    // Most polls see the same pair that was saved on the previous poll.
+    a != b && id_token_email(a).zip(id_token_email(b)).is_some_and(|(x, y)| !x.eq_ignore_ascii_case(&y))
+}
+
+fn access_expiry(c: &AccountCredentials) -> Option<i64> {
+    c.access_token.as_deref().and_then(jwt_exp).or(c.expires_at)
+}
+
+pub(crate) fn pull_active_local_creds(saved: &mut AccountCredentials, live: AccountCredentials) -> bool {
+    let Some(aid) = nonempty(live.external_account_id.as_deref()) else { return false };
+    if nonempty(saved.external_account_id.as_deref()) != Some(aid) { return false; }
+    if different_users(saved.id_token.as_deref(), live.id_token.as_deref()) { return false; }
+    let expiry = access_expiry(&live);
+    // A stale pair still identifies the active workspace. LocalAuto must leave its refresh to the CLI.
+    if expiry.zip(access_expiry(saved)).is_some_and(|(local, vault)| local < vault) { return true; }
+    if nonempty(live.access_token.as_deref()).is_some() {
+        saved.access_token = live.access_token;
+        saved.expires_at = expiry;
     }
-    let mut merged = account.credentials.clone().unwrap_or_else(|| live.clone());
-    if live.access_token.is_some() { merged.access_token = live.access_token; }
-    if nonempty(live.refresh_token.as_deref()).is_some() { merged.refresh_token = live.refresh_token; }
-    if nonempty(live.id_token.as_deref()).is_some() { merged.id_token = live.id_token; }
-    account.credentials = Some(merged);
+    if nonempty(live.refresh_token.as_deref()).is_some() { saved.refresh_token = live.refresh_token; }
+    if nonempty(live.id_token.as_deref()).is_some() { saved.id_token = live.id_token; }
     true
 }
 
@@ -152,11 +166,11 @@ fn extract_creds(account: &AccountRecord) -> Result<(String, String), String> {
 }
 
 async fn prepare_creds(client: &Client, account: &mut AccountRecord, fail_on_refresh: bool) -> Result<(String, String, bool), String> {
-    let active_local = pull_active_local_creds(account);
+    let active_local = account.credentials.as_mut().zip(read_local_auth_credentials()).is_some_and(|(saved, live)| pull_active_local_creds(saved, live));
     let self_refresh = (account.source == AccountSource::OAuth || !active_local)
         && account.credentials.as_ref().and_then(|c| nonempty(c.refresh_token.as_deref())).is_some();
     if self_refresh {
-        let exp = account.credentials.as_ref().and_then(|c| c.expires_at.or_else(|| c.access_token.as_deref().and_then(jwt_exp)));
+        let exp = account.credentials.as_ref().and_then(access_expiry);
         if exp.is_some_and(|e| e <= Utc::now().timestamp() + 120) {
             let res = refresh_oauth_token(client, account).await;
             if fail_on_refresh { res?; }
@@ -307,12 +321,14 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
     if body.id_token.is_some() { c.id_token = body.id_token; }
     c.expires_at = Some(Utc::now().timestamp() + body.expires_in);
     // The old refresh token is now spent: keep ~/.codex/auth.json in lockstep when it holds this same account.
-    if account.source == AccountSource::OAuth && let Some(path) = local_auth_path()
-        && let Err(e) = mirror_refreshed_tokens_to_auth_json(&path, c)
-    {
+    if account.source == AccountSource::OAuth { mirror_oauth_tokens(c); }
+    Ok(())
+}
+
+pub fn mirror_oauth_tokens(creds: &AccountCredentials) {
+    if let Some(path) = local_auth_path() && let Err(e) = mirror_refreshed_tokens_to_auth_json(&path, creds) {
         tracing::warn!("Codex auth.json 토큰 동기화 실패: {e}");
     }
-    Ok(())
 }
 
 /// Writes rotated tokens into `auth.json` iff it belongs to the same ChatGPT account (other fields preserved).
@@ -322,6 +338,7 @@ fn mirror_refreshed_tokens_to_auth_json(path: &Path, creds: &AccountCredentials)
     let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(&prev) else { return Ok(false) };
     if root.get("tokens").and_then(|t| account_id_from_tokens(t, None)).as_deref() != Some(aid) { return Ok(false); }
     let Some(Value::Object(tokens)) = root.get_mut("tokens") else { return Ok(false) };
+    if different_users(tokens.get("id_token").and_then(Value::as_str), creds.id_token.as_deref()) { return Ok(false); }
     for (key, val) in [("access_token", &creds.access_token), ("refresh_token", &creds.refresh_token), ("id_token", &creds.id_token)] {
         if let Some(v) = nonempty(val.as_deref()) { tokens.insert(key.into(), json!(v)); }
     }
@@ -350,7 +367,7 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
         {
             account.billing.next_renewal_date = Some(dt.format("%Y-%m-%d").to_string());
             account.billing.renewal_day = Some(dt.day() as u8);
-            account.billing.auto_renew = auto_renew;
+            account.billing.sync_auto_renew(auto_renew, false);
             account.billing.renewal_source = Some("api".into());
             if account.billing.currency.is_none() && let Some(cur) = str_at(Some(sub), "/entitlement/billing_currency") {
                 account.billing.currency = Some(cur.to_owned());
@@ -358,7 +375,8 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
             return;
         }
         if !auto_renew {
-            (account.billing.auto_renew, account.billing.renewal_source) = (false, Some("api".into()));
+            account.billing.sync_auto_renew(false, false);
+            account.billing.renewal_source = Some("api".into());
             return;
         }
     }
@@ -369,7 +387,8 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
     {
         account.billing.renewal_day = Some(dt.day() as u8);
         account.billing.next_renewal_date = (dt.date_naive() >= Local::now().date_naive()).then(|| dt.format("%Y-%m-%d").to_string());
-        (account.billing.auto_renew, account.billing.renewal_source) = (true, Some("api".into()));
+        account.billing.sync_auto_renew(true, false);
+        account.billing.renewal_source = Some("api".into());
     }
 }
 
@@ -574,6 +593,62 @@ mod tests {
         assert!(acc.api_banked_resets.is_empty());
     }
 
+    fn fake_jwt(claims: Value) -> String {
+        format!("test.{}.sig", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn active_workspace_rejects_older_pairs_and_adopts_the_live_expiry() {
+        let now = Utc::now().timestamp();
+        let pair = |days: i64| AccountCredentials {
+            external_account_id: Some("workspace".into()), access_token: Some(fake_jwt(json!({"exp": now + days * 86400}))),
+            refresh_token: Some(format!("refresh-{days}")), id_token: Some(format!("id-{days}")), ..Default::default()
+        };
+        let mut saved = pair(10);
+        saved.expires_at = Some(now - 2 * 86400);
+        let original = saved.clone();
+        assert!(pull_active_local_creds(&mut saved, pair(-1)));
+        assert_eq!(saved, original);
+        assert!(pull_active_local_creds(&mut saved, pair(11)));
+        assert_eq!(saved, AccountCredentials { expires_at: Some(now + 11 * 86400), ..pair(11) });
+        let equal = AccountCredentials { access_token: Some("opaque".into()), expires_at: saved.expires_at, ..pair(12) };
+        assert!(pull_active_local_creds(&mut saved, equal.clone()));
+        assert_eq!(saved, equal);
+        assert!(pull_active_local_creds(&mut saved, pair(-1)));
+        assert_eq!(saved, equal);
+        let opaque = AccountCredentials { access_token: Some("unreadable".into()), ..pair(13) };
+        assert!(pull_active_local_creds(&mut saved, opaque.clone()));
+        assert_eq!(saved, opaque);
+    }
+
+    #[test]
+    fn sign_in_mirrors_only_the_same_workspace_and_person() {
+        let path = std::env::temp_dir().join(format!("nocap-codex-signin-{}.json", uuid::Uuid::new_v4()));
+        let creds = AccountCredentials {
+            external_account_id: Some("workspace".into()), id_token: Some(fake_jwt(json!({"email": "user@example.test"}))),
+            access_token: Some("new".into()), refresh_token: Some("rotated".into()), ..Default::default()
+        };
+        for (id, email, replace) in [("other", "user", false), ("workspace", "other", false), ("workspace", "USER", true)] {
+            let token = fake_jwt(json!({"email": format!("{email}@example.test")}));
+            let mut saved = creds.clone();
+            let local = AccountCredentials {
+                external_account_id: Some(id.into()), id_token: Some(token.clone()), access_token: Some("old".into()), ..Default::default()
+            };
+            assert_eq!(pull_active_local_creds(&mut saved, local), replace);
+            if !replace { assert_eq!(saved, creds); }
+            let original = json!({"tokens": {"account_id": id, "id_token": token,
+                "access_token": "old", "refresh_token": "expired"}}).to_string();
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(mirror_refreshed_tokens_to_auth_json(&path, &creds), Ok(replace));
+            let current = std::fs::read_to_string(&path).unwrap();
+            if replace {
+                let v: Value = serde_json::from_str(&current).unwrap();
+                assert_eq!(v["tokens"], json!({"account_id": id, "id_token": creds.id_token, "access_token": "new", "refresh_token": "rotated"}));
+            } else { assert_eq!(current, original); }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn refresh_mirrors_rotated_tokens_only_into_matching_auth_json() {
         let dir = std::env::temp_dir().join(format!("nocap-codex-mirror-{}", uuid::Uuid::new_v4().simple()));
@@ -608,6 +683,19 @@ mod tests {
         let sub = json!({ "entitlement": { "renews_at": "2026-12-13T12:00:00+00:00", "cancels_at": null, "billing_currency": "USD" }, "will_renew": true });
         apply_subscription_billing(Some(&sub), &mut acc);
         assert_eq!((acc.billing.renewal_source.as_deref(), acc.billing.auto_renew, acc.billing.renewal_day, acc.billing.next_renewal_date.as_deref(), acc.billing.currency.as_deref()), (Some("api"), true, Some(13), Some("2026-12-13"), Some("USD")));
+
+        acc.billing.apply_edit(Some(false), None);
+        apply_subscription_billing(Some(&json!({"active_until": "2027-01-14T12:00:00Z", "will_renew": true})), &mut acc);
+        assert_eq!((acc.billing.next_renewal_date.as_deref(), acc.billing.auto_renew), (Some("2027-01-14"), false));
+
+        acc.billing.apply_edit(Some(true), None);
+        let cancelled = json!({"active_until": "2027-01-14T12:00:00Z", "will_renew": false});
+        apply_subscription_billing(Some(&cancelled), &mut acc);
+        assert!(acc.billing.auto_renew && acc.billing.manual_auto_renew);
+        acc.billing.reset_renewal();
+        apply_subscription_billing(Some(&cancelled), &mut acc);
+        assert!(!acc.billing.auto_renew && !acc.billing.manual_auto_renew);
+        assert_eq!(acc.billing.renewal_source.as_deref(), Some("api"));
 
         (acc.billing.renewal_day, acc.billing.next_renewal_date, acc.billing.renewal_source) = (Some(5), Some("2026-12-05".into()), Some("manual".into()));
         apply_subscription_billing(Some(&sub), &mut acc);

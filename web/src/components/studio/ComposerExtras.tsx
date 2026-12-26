@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { AtSign, AudioLines, DollarSign, Ellipsis, File, FileText, Film, Folder, Image as ImageIcon, Paperclip, Settings, Slash, X } from 'lucide-react';
 import { api, HttpError } from '../../api';
-import type { AttachmentKind, AttachmentRef, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
+import type { AttachmentKind, AttachmentRef, AttachmentUploadResponse, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
+import type { SideChatSession } from './SideChatPanel';
 
 export { isComposerSendKey, SendKeyToggle, sendKeyLabel, useComposerGuard, useComposerSendKey, useWindowFileDropGuard, type ComposerSendKey } from './composerInput';
 
 export const sideCommandFor = (provider: ProviderKind): 'side' | 'btw' => (provider === 'codex' ? 'side' : 'btw');
+export function sidePromotion(session: SideChatSession | undefined, provider: ProviderKind) {
+  if (session?.threadId) return { threadId: session.threadId };
+  const last = session?.provider === provider ? session.exchanges.at(-1) : undefined;
+  return last ? { question: last.question } : null;
+}
 type Builtin = [[en: string, ko: string], hint?: string, aliases?: string[]];
 
 const S: Record<string, Builtin> = {
@@ -76,14 +82,14 @@ function catalog(key: string, provider: ProviderKind, cwd?: string) {
 
 interface Suggestion { text: string; description: string; group: keyof typeof SOURCE_LABEL | 'file'; directory?: boolean; hint?: string; aliases?: string[]; alias?: string; }
 
-function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | undefined, commands: SlashCommandInfo[] | undefined, ko: boolean, privacy: boolean) {
+export function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | undefined, commands: SlashCommandInfo[] | undefined, ko: boolean, privacy: boolean) {
   const known = BUILTINS[provider], options = new Map<string, Suggestion>();
   const add = (name: string, trigger: string, group: keyof typeof SOURCE_LABEL, info?: SlashCommandInfo) => {
     const bare = name.replace(/^[/$]/, ''), text = trigger + bare;
     if (!bare || (trigger === '$' && provider !== 'codex') || (privacy && group !== 'builtin')) return;
     if (group === 'builtin' && (FOREIGN[provider].includes(bare) || (provider === 'antigravity' && !Object.hasOwn(known, bare)) || (trigger === '/' && info?.execution === 'local' && !known[bare]))) return;
     const local = group === 'builtin' && trigger === '/' ? known[bare] : undefined;
-    options.set(text, { text, group, description: (ko && local?.[0][1]) || info?.description || local?.[0][0] || '', hint: info?.argument_hint || local?.[1], aliases: info?.aliases?.length ? info.aliases : local?.[2] });
+    options.set(text, { text, group, description: (ko && local?.[0][1]) || info?.description || local?.[0][0] || '', hint: local ? local[1] : info?.argument_hint, aliases: info?.aliases?.length ? info.aliases : local?.[2] });
   };
   for (const name of Object.keys(known)) add(name, '/', 'builtin');
   const entries = commands?.length ? commands : cap?.slash_command_entries;
@@ -310,6 +316,44 @@ export const flattenTurn = ({ prompt, attachments = [] }: ComposedTurn) =>
 
 interface AttachmentChip { id: number; attachmentId?: string; name: string; mime: string; size: number; kind: AttachmentKind; preview?: string; path?: string }
 
+// A send or upload can finish after the archive composer has been replaced by the live one.
+export function createAttachmentStore(revoke = (url: string) => URL.revokeObjectURL(url)) {
+  const panes = new Map<string, AttachmentChip[]>(), empty: AttachmentChip[] = [], listeners = new Set<() => void>();
+  let nextId = 0;
+  const read = (key: string) => panes.get(key) ?? empty;
+  const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
+  const notify = () => listeners.forEach(fn => fn());
+  const add = (key: string, chip: Omit<AttachmentChip, 'id'>) => {
+    const id = ++nextId; panes.set(key, [...read(key), { ...chip, id }]); notify(); return id;
+  };
+  const finish = (id: number, res: AttachmentUploadResponse) => {
+    for (const [key, chips] of panes) {
+      const chip = chips.find(c => c.id === id); if (!chip) continue;
+      const mime = res.mime || chip.mime, name = attachmentName(res.name, chip.name);
+      panes.set(key, chips.map(c => c !== chip ? c : { ...c, attachmentId: res.id, path: res.path, name, mime, size: res.size ?? c.size, kind: res.kind ?? inferAttachmentKind(mime, name) }));
+      notify(); return;
+    }
+  };
+  const clearSent = (ids: readonly number[]) => {
+    if (!ids.length) return false;
+    const gone = new Set(ids); let changed = false;
+    for (const [key, chips] of panes) {
+      if (!chips.some(c => gone.has(c.id))) continue;
+      const kept = chips.filter(c => !gone.has(c.id));
+      if (kept.length) panes.set(key, kept); else panes.delete(key);
+      for (const c of chips) if (gone.has(c.id) && c.preview) revoke(c.preview);
+      changed = true;
+    }
+    if (changed) notify(); return changed;
+  };
+  const migrate = (from: string, to: string) => {
+    const moving = panes.get(from); if (!moving || from === to) return;
+    panes.delete(from); panes.set(to, [...read(to), ...moving]); notify();
+  };
+  return { read, keys: () => panes.keys(), subscribe, add, finish, clearSent, remove: (id: number) => clearSent([id]), migrate };
+}
+export const composerAttachments = createAttachmentStore();
+
 function chipIcon(chip: AttachmentChip, privacy: boolean) {
   if (chip.kind === 'image') {
     return privacy || !chip.preview
@@ -322,53 +366,28 @@ function chipIcon(chip: AttachmentChip, privacy: boolean) {
   return <Paperclip size={14} aria-hidden="true" className="shrink-0 text-[var(--ink-secondary)]"/>;
 }
 
-/** `locked`: this composer is about to be replaced by the live chat's, which would drop anything attached now. */
-export function useComposerImages(ko: boolean, privacy: boolean, onError: (message: string) => void, locked = false) {
-  const input = useRef<HTMLInputElement>(null), nextId = useRef(0), activeIds = useRef(new Set<number>()), urls = useRef(new Map<number, string>()), [chips, setChips] = useState<AttachmentChip[]>([]);
-  useEffect(() => {
-    const u = urls.current, a = activeIds.current;
-    return () => { u.forEach(url => URL.revokeObjectURL(url)); u.clear(); a.clear(); };
-  }, []);
-  const remove = (id: number) => {
-    const u = urls.current.get(id); if (u) URL.revokeObjectURL(u);
-    urls.current.delete(id); activeIds.current.delete(id);
-    setChips(p => p.filter(c => c.id !== id));
-  };
-  /** Clears only the given chips, so files attached while a send was in flight stay staged. */
-  const clearSent = useCallback((ids?: readonly number[]) => {
-    const gone = new Set(ids ?? activeIds.current);
-    for (const id of gone) {
-      const u = urls.current.get(id); if (u) URL.revokeObjectURL(u);
-      urls.current.delete(id); activeIds.current.delete(id);
-    }
-    setChips(p => p.filter(c => !gone.has(c.id)));
-  }, []);
+export function useComposerImages(paneKey: string, ko: boolean, privacy: boolean, onError: (message: string) => void, locked = false) {
+  const input = useRef<HTMLInputElement>(null), { read, subscribe, add, finish, remove, clearSent } = composerAttachments;
+  const chips = useSyncExternalStore(subscribe, () => read(paneKey));
   /** Puts already uploaded files back in the composer, e.g. from a cancelled queued message. */
   const restage = (atts: readonly AttachmentRef[]) => {
-    const back = atts.slice(0, Math.max(0, MAX_ATTACHMENTS - activeIds.current.size)).map((a): AttachmentChip => {
-      const id = ++nextId.current, name = a.name || a.path.split(/[/\\]/).pop() || 'file';
-      activeIds.current.add(id);
-      return { id, attachmentId: a.id, path: a.path, name, mime: a.mime ?? 'application/octet-stream', size: a.size ?? 0, kind: a.kind ?? inferAttachmentKind(a.mime, name) };
-    });
-    if (back.length) setChips(p => [...p, ...back]);
+    for (const a of atts.slice(0, Math.max(0, MAX_ATTACHMENTS - read(paneKey).length))) {
+      const name = a.name || a.path.split(/[/\\]/).pop() || 'file';
+      add(paneKey, { attachmentId: a.id, path: a.path, name, mime: a.mime ?? 'application/octet-stream', size: a.size ?? 0, kind: a.kind ?? inferAttachmentKind(a.mime, name) });
+    }
   };
   async function upload(file: File) {
     if (locked) { onError(ko ? '대화를 여는 중입니다. 열린 뒤에 첨부해 주세요.' : 'The chat is opening. Attach the file once it is open.'); return; }
-    if (activeIds.current.size >= MAX_ATTACHMENTS) { onError(ko ? `첨부 파일은 메시지당 최대 ${MAX_ATTACHMENTS}개까지 추가할 수 있습니다.` : `You can attach up to ${MAX_ATTACHMENTS} files per message.`); return; }
+    if (read(paneKey).length >= MAX_ATTACHMENTS) { onError(ko ? `첨부 파일은 메시지당 최대 ${MAX_ATTACHMENTS}개까지 추가할 수 있습니다.` : `You can attach up to ${MAX_ATTACHMENTS} files per message.`); return; }
     if (!file.size) { onError(ko ? '빈 파일은 첨부할 수 없습니다.' : 'Empty files cannot be attached.'); return; }
     if (file.size > MAX_ATTACHMENT_BYTES) { onError(ko ? '50MB 이하의 파일을 선택하세요.' : 'Choose a file up to 50 MB.'); return; }
-    const id = ++nextId.current, mime = file.type || 'application/octet-stream', kind = inferAttachmentKind(file.type, file.name);
+    const mime = file.type || 'application/octet-stream', kind = inferAttachmentKind(file.type, file.name);
     const preview = kind === 'image' ? URL.createObjectURL(file) : undefined;
-    activeIds.current.add(id);
-    if (preview) urls.current.set(id, preview);
-    setChips(p => [...p, { id, preview, name: file.name || 'file', mime, size: file.size, kind }]);
+    const id = add(paneKey, { preview, name: file.name || 'file', mime, size: file.size, kind });
     try {
-      const res = await api.uploadAttachmentFile(file);
-      if (!activeIds.current.has(id)) return;
-      const nextMime = res.mime || mime, nextName = attachmentName(res.name, file.name);
-      setChips(p => p.map(c => (c.id === id ? { ...c, attachmentId: res.id, path: res.path, name: nextName, mime: nextMime, size: res.size ?? c.size, kind: res.kind ?? inferAttachmentKind(nextMime, nextName) } : c)));
+      finish(id, await api.uploadAttachmentFile(file));
     } catch (err) {
-      if (activeIds.current.has(id)) { remove(id); onError(uploadAttachmentError(err, ko)); }
+      if (remove(id)) onError(uploadAttachmentError(err, ko));
     }
   }
   const attachments = useMemo(

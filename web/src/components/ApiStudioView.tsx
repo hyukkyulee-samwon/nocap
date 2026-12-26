@@ -12,7 +12,7 @@ import type {
 } from '../types';
 import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
-import { primaryStyle, tr, useLatest } from './modalShared';
+import { isModalOpen, preventRepeatedEnter, primaryStyle, tr, useLatest } from './modalShared';
 import { HardwareLed, HorizontalVuBar, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 import { isComposerSendKey, SendKeyToggle, sendKeyLabel, useComposerGuard, useComposerSendKey } from './studio/composerInput';
 
@@ -25,6 +25,7 @@ type CardBusy = null | 'save' | 'test' | 'delete' | 'reset' | 'open' | 'adminSav
 interface ChatTurn { id: string; userPrompt: string; mode: StudioMode; results: StudioResultItem[] }
 interface ActiveRunState { prompt: string; mode: StudioMode; cols: number }
 interface CardActions {
+  blockDemo: () => boolean;
   applyResult: (status: ApiCreditsStatusResponse, dashboard: DashboardResponse) => void;
   refreshQuiet: () => void;
   onPinChange: (accountId: string, pinned: boolean) => Promise<void>;
@@ -44,10 +45,18 @@ const DEFAULT_MODELS: Record<ProviderKind, readonly string[]> = {
   antigravity: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-pro-preview'],
 };
 const KEY_PREFIX: Record<ProviderKind, string> = { codex: 'sk-proj-...', claude: 'sk-ant-...', antigravity: 'AIza...' };
-const IMAGE_SIZES: readonly [ImageSize, string][] = [['1024x1024', '1024×1024'], ['1536x1024', '1536×1024 (16:10)'], ['1024x1536', '1024×1536 (Portrait)']];
+const IMAGE_SIZES: readonly [ImageSize, string][] = [['1024x1024', '1024×1024'], ['1536x1024', '1536×1024 (3:2)'], ['1024x1536', '1024×1536 (2:3)']];
 const IMAGE_QUALITIES: readonly [ImageQuality, string, string][] = [
-  ['low', '저비용 (~$0.01)', 'Low (~$0.01)'], ['medium', '표준 (~$0.04)', 'Medium (~$0.04)'], ['high', '고화질 (~$0.17)', 'High (~$0.17)'],
+  ['low', '저비용', 'Low'], ['medium', '표준', 'Medium'], ['high', '고화질', 'High'],
 ];
+export function imagePrice(quality: ImageQuality, size: ImageSize) {
+  const unit = { low: 0.011, medium: 0.042, high: 0.167 }[quality];
+  return (unit * (size === '1024x1024' ? 1 : 1.5)).toFixed(2);
+}
+export function claudeOnlyChat(route: string, model: string, provider: ProviderKind | null, ready: Record<ProviderKind, number>) {
+  if (route !== 'auto') return provider === 'claude';
+  return /^claude/i.test(model.trim()) || (ready.claude > 0 && !ready.codex && !ready.antigravity);
+}
 const EMPTY_ACCOUNTS: ApiCreditPoolAccount[] = [];
 const EMPTY_CALLS: RecentApiCall[] = [];
 
@@ -83,7 +92,19 @@ const gridColsFor = (n: number) => (n > 1 ? (n === 2 ? 'grid-cols-1 md:grid-cols
 const toggleSet = (setter: Dispatch<SetStateAction<Set<string>>>, id: string, on: boolean) =>
   setter((prev) => { if (prev.has(id) === on) return prev; const n = new Set(prev); if (on) n.add(id); else n.delete(id); return n; });
 
-function buildRunRequest(
+export function studioNotice(notice: StudioResultItem['notice'], text: string, ko: boolean): string {
+  const t = tr(ko);
+  switch (notice) {
+    case 'max_tokens': return text.trim() ? t('길이 제한에 걸려 답변이 중간에 끊겼습니다.', 'The answer was cut off at the length limit.')
+      : t('길이 제한을 생각하는 데 모두 써서 답변이 없습니다.', 'Thinking used up the length limit, so there is no answer.');
+    case 'refusal': return t('모델이 답변을 거절했습니다.', 'The model declined to answer.');
+    case 'blocked': return t('서비스의 안전 필터가 답변을 막았습니다.', "The provider's safety filter blocked the answer.");
+    case 'incomplete': return t('답변이 끝까지 오지 않았습니다.', 'The answer ended early.');
+    default: return '';
+  }
+}
+
+export function buildRunRequest(
   cfg: {
     mode: StudioMode; selectedRoute: string; selectedModel: string; webSearch: boolean;
     showSystem: boolean; systemPrompt: string; imageSize: ImageSize; imageQuality: ImageQuality;
@@ -130,7 +151,7 @@ function SmBtn({
   title?: string; ariaLabel?: string; ariaPressed?: boolean; className?: string; children: ReactNode;
 }) {
   return (
-    <button type="button" onClick={onClick} disabled={disabled || busy} title={title} aria-label={ariaLabel} aria-pressed={ariaPressed} className={className} style={style}>
+    <button type="button" onClick={onClick} onKeyDown={preventRepeatedEnter} disabled={disabled || busy} title={title} aria-label={ariaLabel} aria-pressed={ariaPressed} className={className} style={style}>
       {busy && <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden />}{children}
     </button>
   );
@@ -163,10 +184,14 @@ const CopyBtn = memo(function CopyBtn({
   );
 });
 
+export function studioDeleteStep(blocked: boolean, armed: 'key' | 'admin' | null, which: 'key' | 'admin') {
+  return blocked ? 'block' : armed === which ? 'delete' : 'confirm';
+}
+
 const AccountCard = memo(function AccountCard({
-  acc, lang, privacy, isPinned, pinBusy, syncingBalance, canNativeWebBalanceSync, installedBrowsers, actions,
+  acc, lang, privacy, presentationMode, isPinned, pinBusy, syncingBalance, canNativeWebBalanceSync, installedBrowsers, actions,
 }: {
-  acc: ApiCreditPoolAccount; lang: Lang; privacy: boolean; isPinned: boolean; pinBusy: boolean;
+  acc: ApiCreditPoolAccount; lang: Lang; privacy: boolean; presentationMode: boolean; isPinned: boolean; pinBusy: boolean;
   syncingBalance: boolean; canNativeWebBalanceSync: boolean; installedBrowsers: InstalledBrowser[]; actions: CardActions;
 }) {
   const ko = lang === 'ko';
@@ -196,7 +221,7 @@ const AccountCard = memo(function AccountCard({
     op: NonNullable<CardBusy>, fn: () => Promise<T>, okMsg: (res: T) => string, errPair: [string, string],
     opts?: { onErr?: (msg: string) => void; refreshOnErr?: boolean; after?: () => void },
   ) => {
-    if (busy === op) return;
+    if (actions.blockDemo() || busy === op) return;
     setBusy(op);
     try {
       const res = await fn();
@@ -211,6 +236,7 @@ const AccountCard = memo(function AccountCard({
   };
 
   const handleSaveKey = (verify: boolean) => {
+    if (actions.blockDemo()) return;
     const trimmed = keyDraft.trim();
     if (!trimmed) { setKeyError(t('API 키를 붙여넣어 주세요.', 'Please paste an API key.')); return; }
     setKeyError(null);
@@ -224,8 +250,10 @@ const AccountCard = memo(function AccountCard({
 
   /** 2-click guard: first click arms (3.5s), second click confirms. */
   const confirmed = (which: 'key' | 'admin') => {
+    const step = studioDeleteStep(actions.blockDemo(), confirming, which);
+    if (step === 'block') return false;
     if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
-    if (confirming === which) { setConfirming(null); return true; }
+    if (step === 'delete') { setConfirming(null); return true; }
     setConfirming(which);
     confirmTimerRef.current = window.setTimeout(() => setConfirming(null), 3500);
     return false;
@@ -244,6 +272,7 @@ const AccountCard = memo(function AccountCard({
   };
 
   const handleSaveAdminKey = () => {
+    if (actions.blockDemo()) return;
     const raw = adminDraft.trim();
     if (!raw) return;
     setAdminError(null);
@@ -257,6 +286,7 @@ const AccountCard = memo(function AccountCard({
   };
 
   const handleSelectBrowser = async (nextBrowser: string) => {
+    if (actions.blockDemo()) return;
     const prev = browserOverride;
     const seq = ++browserSeqRef.current;
     setBrowserOverride(nextBrowser);
@@ -275,7 +305,7 @@ const AccountCard = memo(function AccountCard({
   };
 
   const handleOpenKeyPage = async () => {
-    if (busy === 'open') return;
+    if (actions.blockDemo() || busy === 'open') return;
     setBusy('open');
     try {
       const res = await api.openAccountApiKeysPage(acc.account_id, browserOverride);
@@ -408,13 +438,14 @@ const AccountCard = memo(function AccountCard({
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span style={SECONDARY}>{t('공식 Costs API 자동 동기화 (Keychain 보관 · 일반 키와 별도)', 'Official Costs API auto-sync (Keychain · separate from inference key)')}</span>
                 {acc.admin_keys_url && (
-                  <a href={acc.admin_keys_url} target="_blank" rel="noreferrer" className="inline-flex shrink-0 items-center gap-0.5 font-semibold underline hover:opacity-80" style={INK}>
+                  <a href={presentationMode ? undefined : acc.admin_keys_url} target="_blank" rel="noreferrer"
+                    onClick={presentationMode ? actions.blockDemo : undefined} className="inline-flex shrink-0 items-center gap-0.5 font-semibold underline hover:opacity-80" style={INK}>
                     {t('발급', 'Create')}<ExternalLink className="h-2.5 w-2.5" />
                   </a>
                 )}
               </div>
               <div className="flex items-center gap-1.5">
-                <input type="password" autoComplete="off" spellCheck={false} value={adminDraft} onChange={(e) => setAdminDraft(e.target.value)}
+                <input type="password" autoComplete="off" spellCheck={false} {...studioInput(adminDraft, presentationMode)} onChange={(e) => setAdminDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') handleSaveAdminKey(); if (e.key === 'Escape') setAdminOpen(false); }}
                   placeholder={acc.provider === 'codex' ? 'sk-admin-...' : 'sk-ant-admin...'}
                   className="min-w-0 flex-1 rounded-[5px] border px-2 py-1 font-mono text-[11px] outline-none"
@@ -477,7 +508,7 @@ const AccountCard = memo(function AccountCard({
             <div className={editing ? 'space-y-2' : 'flex items-center gap-1.5'}>
               <input ref={inputRefCb} type="password" autoFocus={editing} autoComplete="off" spellCheck={false}
                 aria-label={editing ? t('API 키 입력', 'API key input') : t('API 키 붙여넣기', 'Paste API key')}
-                value={keyDraft} onChange={(e) => { setKeyDraft(e.target.value); if (keyError) setKeyError(null); }}
+                {...studioInput(keyDraft, presentationMode)} onChange={(e) => { setKeyDraft(e.target.value); if (keyError) setKeyError(null); }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && busy !== 'save' && (editing || keyDraft.trim())) { e.preventDefault(); handleSaveKey(editing ? verifyBeforeSave : true); }
                   if (editing && e.key === 'Escape') cancelEdit();
@@ -561,6 +592,7 @@ const TurnRow = memo(function TurnRow({
                   </div>
                 )}
                 {r.text && <div className="text-xs leading-relaxed"><LazyMarkdownContent text={r.text} ko={ko} compact /></div>}
+                {r.notice && <p className="mt-2 text-xs" style={{ color: 'var(--warn-ink)' }}>{studioNotice(r.notice, r.text, ko)}</p>}
                 {r.citations.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-dashed pt-2" style={B_COLOR}>
                     {r.citations.filter((c) => /^https?:\/\//i.test(c.url)).map((c, ci) => (
@@ -607,14 +639,18 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
   );
 });
 
+export const shouldRestorePromptFocus = (modalOpen: boolean, active: EventTarget | null, body: EventTarget) => !modalOpen && (!active || active === body);
+export const studioInput = (value: string, presentationMode: boolean, running = false) => ({ value: presentationMode ? '' : value, readOnly: presentationMode || running });
+
 const PromptComposer = memo(function PromptComposer({
-  ko, mode, running, readyCount, hasCodexReady, compareCount, onSubmit, onAbort,
+  ko, mode, running, presentationMode, readyCount, hasCodexReady, compareCount, onSubmit, onAbort,
 }: {
-  ko: boolean; mode: StudioMode; running: boolean; readyCount: number; hasCodexReady: boolean; compareCount: number;
+  ko: boolean; mode: StudioMode; running: boolean; presentationMode: boolean; readyCount: number; hasCodexReady: boolean; compareCount: number;
   onSubmit: (text: string) => Promise<boolean>; onAbort: () => void;
 }) {
   const t = tr(ko);
-  const [prompt, setPrompt] = useState('');
+  const [draft, setPrompt] = useState('');
+  const prompt = studioInput(draft, presentationMode, running);
   const guard = useComposerGuard();
   const [sendKey] = useComposerSendKey();
   const keyName = sendKeyLabel(sendKey);
@@ -622,13 +658,18 @@ const PromptComposer = memo(function PromptComposer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const wasRunningRef = useRef(false);
   useEffect(() => {
-    if (wasRunningRef.current && !running) window.setTimeout(() => textareaRef.current?.focus(), 0);
+    const finished = wasRunningRef.current && !running;
     wasRunningRef.current = running;
-  }, [running]);
+    if (!finished || presentationMode) return;
+    const timer = window.setTimeout(() => {
+      if (shouldRestorePromptFocus(isModalOpen(), document.activeElement, document.body)) textareaRef.current?.focus();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [running, presentationMode]);
 
   const submit = async () => {
-    const text = prompt.trim();
-    if (!text || running) return;
+    const text = prompt.value.trim();
+    if (!text || prompt.readOnly) return;
     if (await onSubmit(text)) setPrompt('');
   };
 
@@ -645,17 +686,18 @@ const PromptComposer = memo(function PromptComposer({
 
   return (
     <form {...guard.formEvents} onSubmit={(e) => guard.submit(e, () => void submit())} className="te-well flex items-end gap-2 rounded-[9px] p-2.5 transition-colors focus-within:border-[var(--border-strong)]">
-      <textarea ref={textareaRef} rows={2} value={prompt} onChange={(e) => setPrompt(e.target.value)}
+      <textarea ref={textareaRef} rows={2} {...prompt} onChange={(e) => setPrompt(e.target.value)}
         onKeyDown={(e) => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); void submit(); } }}
-        readOnly={running} disabled={disabled} placeholder={placeholder}
+        disabled={disabled} placeholder={placeholder}
         className="min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none disabled:opacity-50" style={INK} />
       <SendKeyToggle ko={ko} compact className="mb-1" />
+      {/* A distinct key lets focus return to the body when Stop disappears. */}
       {running ? (
-        <button type="button" onClick={onAbort} className="te-key inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold" style={WARN_KEY}>
+        <button key="stop" type="button" onClick={onAbort} className="te-key inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold" style={WARN_KEY}>
           <Square className="h-3 w-3 fill-current" />{t('중단', 'Stop')}
         </button>
       ) : (
-        <button type="submit" disabled={!prompt.trim() || disabled || (mode === 'compare' && compareCount === 0)}
+        <button type="submit" disabled={!prompt.value.trim() || disabled || (mode === 'compare' && compareCount === 0)}
           className="te-key-signal inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-3.5 text-xs font-semibold disabled:cursor-default disabled:opacity-45">
           <Send className="h-3.5 w-3.5" />{t('실행', 'Run')}
         </button>
@@ -727,6 +769,17 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
   );
 });
 
+export function callSourceLabel(source: string, ko: boolean): string {
+  const t = tr(ko);
+  switch (source) {
+    case 'claude_harness': case 'session_openai_api': case 'session_gemini_api': return t('세션', 'Session');
+    case 'bot_run': return t('봇', 'Bot');
+    case 'proxy': return t('프록시', 'Proxy');
+    case 'studio': return t('스튜디오', 'Studio');
+    default: return 'API';
+  }
+}
+
 const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { calls: RecentApiCall[]; ko: boolean; privacy: boolean }) {
   const t = tr(ko);
   return (
@@ -734,7 +787,7 @@ const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { 
       <div className="border-b border-dashed pb-3" style={B_COLOR}>
         <span className="te-label">TELEMETRY · CALL LOG</span>
         <h2 className="mt-1 text-xs font-semibold">{t('최근 API 크레딧 호출 로그', 'Recent API Credit Calls')}</h2>
-        <p className="mt-0.5 text-[11px]" style={MUTED}>{t('스튜디오 · 로컬 프록시 · Claude 세션 API 모드 호출 집계 (프롬프트 미저장)', 'Tracked across Studio, Local Proxy, and Claude API mode (no prompts saved)')}</p>
+        <p className="mt-0.5 text-[11px]" style={MUTED}>{t('스튜디오 · 로컬 프록시 · 세션 API 모드 · 봇 호출 집계 (프롬프트 미저장)', 'Tracked across Studio, Local Proxy, API-mode sessions and bots (no prompts saved)')}</p>
       </div>
       <div className="mt-3 max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
         {calls.length === 0 ? (
@@ -746,7 +799,7 @@ const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { 
                 <HardwareLed tone="custom" color={providerMeta(call.provider).dotColor} size="xs" />
                 <span className="truncate font-mono text-[11px] font-semibold">{call.model || maskIdentity(call.account_label, privacy)}</span>
                 <span className="rounded-[4px] border px-1 py-px font-mono text-[11px]" style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)', color: 'var(--ink-muted)' }}>
-                  {call.source === 'claude_harness' ? t('Claude 세션', 'Session') : call.source === 'proxy' ? t('프록시', 'Proxy') : t('스튜디오', 'Studio')}
+                  {callSourceLabel(call.source, ko)}
                 </span>
                 {call.failovers > 0 && <ToneChip tone="warn"><Zap className="h-2.5 w-2.5" />{call.failovers}</ToneChip>}
               </div>
@@ -765,10 +818,20 @@ const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { 
   );
 });
 
+export function balanceLoadNotice(error: string | null, hasStatus: boolean, ko: boolean) {
+  if (!error) return null;
+  const t = tr(ko);
+  return hasStatus
+    ? { retry: false, message: t('잔액을 갱신하지 못해 마지막으로 확인한 잔액을 표시합니다.', 'Could not update balances. Showing the last known balances.') }
+    : { retry: true, message: error };
+}
+
 export interface ApiStudioViewProps {
   active?: boolean;
   lang: Lang;
   privacy: boolean;
+  presentationMode?: boolean;
+  onDemoBlocked?: () => void;
   browsers?: InstalledBrowser[];
   onToast: (message: string) => void;
   onDashboardUpdated: (dashboard: DashboardResponse) => void;
@@ -781,8 +844,30 @@ export interface ApiStudioViewProps {
   onApiKeySetupConsumed?: (seq: number) => void;
 }
 
+type StudioDemo = Pick<ApiStudioViewProps, 'presentationMode' | 'onDemoBlocked'>;
+
+export function studioActionBlocked({ presentationMode, onDemoBlocked }: StudioDemo) {
+  if (!presentationMode) return false;
+  onDemoBlocked?.();
+  return true;
+}
+
+export function abortStudioRun(demo: StudioDemo, controller: AbortController | null) {
+  if (!studioActionBlocked(demo)) controller?.abort();
+}
+
+export function syncWebBalance(demo: StudioDemo, acc: ApiCreditPoolAccount, onStart: (id: string) => void,
+  host: Pick<Window, '__nocapNativeApiCreditBalance' | 'webkit' | 'open'> = window) {
+  if (studioActionBlocked(demo)) return;
+  const handler = host.__nocapNativeApiCreditBalance && host.webkit?.messageHandlers?.nocapApiCreditBalance;
+  if (handler) {
+    onStart(acc.account_id);
+    handler.postMessage({ accountId: acc.account_id, provider: acc.provider, email: acc.email ?? null, interactive: true });
+  } else if (acc.balance_url) host.open(acc.balance_url, '_blank', 'noopener,noreferrer');
+}
+
 export default function ApiStudioView({
-  active = true, lang, privacy, browsers, onToast, onDashboardUpdated, onOpenSessions,
+  active = true, lang, privacy, presentationMode = false, onDemoBlocked, browsers, onToast, onDashboardUpdated, onOpenSessions,
   apiCreditPins, apiPinBusyId, apiCreditRevision, onApiPinChange, apiKeySetupTarget, onApiKeySetupConsumed,
 }: ApiStudioViewProps) {
   const ko = lang === 'ko';
@@ -791,6 +876,7 @@ export default function ApiStudioView({
   const [status, setStatus] = useState<ApiCreditsStatusResponse | null>(() => cachedStatus);
   const [loading, setLoading] = useState(() => !cachedStatus);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const balanceNotice = balanceLoadNotice(loadError, !!status, ko);
   const [refreshing, setRefreshing] = useState(false);
   const [loadedStatusSeq, setLoadedStatusSeq] = useState(0);
   const [fetchedBrowsers, setFetchedBrowsers] = useState<InstalledBrowser[]>(() => cachedBrowsers ?? []);
@@ -805,13 +891,15 @@ export default function ApiStudioView({
   const [webSearch, setWebSearch] = useState(false);
   const [showSystem, setShowSystem] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
+  const system = studioInput(systemPrompt, presentationMode);
   const [compareProviders, setCompareProviders] = useState<ProviderKind[]>([...PROVIDERS]);
   const [imageSize, setImageSize] = useState<ImageSize>('1024x1024');
   const [imageQuality, setImageQuality] = useState<ImageQuality>('medium');
   const [activeRun, setActiveRun] = useState<ActiveRunState | null>(null);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
 
-  const latest = useLatest({ onToast, onDashboardUpdated, privacy, ko, lang, onApiPinChange, turns });
+  const latest = useLatest({ onToast, onDashboardUpdated, privacy, ko, lang, onApiPinChange, turns, presentationMode, onDemoBlocked });
+  const blockDemo = useCallback(() => studioActionBlocked(latest.current), [latest]);
   const accountCardRefs = useRef(new Map<string, HTMLDivElement>());
   const keyInputRefs = useRef(new Map<string, HTMLInputElement>());
   const consumedKeySetupSeq = useRef<number | null>(null);
@@ -835,7 +923,7 @@ export default function ApiStudioView({
     applyStatus(s); latest.current.onDashboardUpdated(d);
   }, [applyStatus, latest]);
 
-  const loadStatus = useCallback(async (quiet = false, force = false) => {
+  const loadStatus = useCallback(async (quiet = false, force = false, background = false) => {
     if (!force && cachedStatus && Date.now() - cachedStatusAt < STATUS_STALE_MS) { setLoading(false); return; }
     const seq = ++statusSeqRef.current;
     if (!quiet) setLoading(true); else setRefreshing(true);
@@ -843,9 +931,11 @@ export default function ApiStudioView({
       const next = await api.getApiCreditsStatus();
       if (seq === statusSeqRef.current) { cachedStatus = next; cachedStatusAt = Date.now(); setStatus(next); setLoadedStatusSeq(seq); setLoadError(null); }
     } catch (e) {
+      if (seq !== statusSeqRef.current) return;
       const msg = safeErr(e, 'API 크레딧 상태를 불러오지 못했습니다.', 'Failed to load API credit status.');
-      if (!quiet && seq === statusSeqRef.current) setLoadError(msg);
-      latest.current.onToast(msg);
+      setLoadError(msg);
+      // A server that stays down would otherwise raise a toast on every poll.
+      if (!background) latest.current.onToast(msg);
     } finally { if (seq === statusSeqRef.current) { setLoading(false); setRefreshing(false); } }
   }, [safeErr, latest]);
 
@@ -858,9 +948,9 @@ export default function ApiStudioView({
     const needsSetup = Boolean(apiKeySetupTarget && consumedKeySetupSeq.current !== apiKeySetupTarget.seq && !accountCardRefs.current.has(apiKeySetupTarget.accountId));
     const force = revChanged || needsSetup || !cachedStatus;
     if (force) activationStatusSeqRef.current = statusSeqRef.current + 1;
-    void loadStatus(Boolean(cachedStatus), force);
-    const poll = window.setInterval(() => { if (!document.hidden) void loadStatus(true, true); }, 30_000);
-    const onVis = () => { if (!document.hidden) void loadStatus(true, false); };
+    void loadStatus(Boolean(cachedStatus), force, Boolean(cachedStatus));
+    const poll = window.setInterval(() => { if (!document.hidden) void loadStatus(true, true, true); }, 30_000);
+    const onVis = () => { if (!document.hidden) void loadStatus(true, false, true); };
     document.addEventListener('visibilitychange', onVis);
     return () => { window.clearInterval(poll); document.removeEventListener('visibilitychange', onVis); };
   }, [active, apiCreditRevision, apiKeySetupTarget, loadStatus]);
@@ -938,6 +1028,10 @@ export default function ApiStudioView({
     return readyAccounts.find((a) => a.account_id === selectedRoute)?.provider ?? null;
   }, [selectedRoute, readyAccounts]);
 
+  const searchDisabled = mode === 'compare' ? activeCompareProviders.length === 1 && activeCompareProviders[0] === 'claude'
+    : claudeOnlyChat(selectedRoute, selectedModel, activeChatProvider, readyByProvider);
+  const searchTitle = t('OpenAI·Gemini에만 적용됩니다', 'Applies to OpenAI and Gemini only');
+  const searchOn = webSearch && !searchDisabled;
   const modelChoices = useMemo(() => {
     if (!activeChatProvider) return [];
     const seen = new Set<string>(); const out: string[] = [];
@@ -952,9 +1046,11 @@ export default function ApiStudioView({
   const handleCopyError = useCallback(() => { latest.current.onToast(latest.current.ko ? '클립보드 복사에 실패했습니다.' : 'Clipboard copy failed.'); }, [latest]);
 
   const cardActions = useMemo<CardActions>(() => ({
+    blockDemo,
     applyResult,
     refreshQuiet: () => { void loadStatus(true, true); },
     onPinChange: async (accountId, pinned) => {
+      if (blockDemo()) return;
       if (latest.current.onApiPinChange) { await latest.current.onApiPinChange(accountId, pinned); return; }
       toggleSet(setLocalPinBusyIds, accountId, true);
       try {
@@ -965,14 +1061,9 @@ export default function ApiStudioView({
       } catch (e) { latest.current.onToast(safeErr(e, 'API 우선순위를 변경하지 못했습니다.', 'Failed to change API priority.')); }
       finally { toggleSet(setLocalPinBusyIds, accountId, false); }
     },
-    onSyncWebBalance: (acc) => {
-      const handler = window.webkit?.messageHandlers?.nocapApiCreditBalance;
-      if (canNativeWebBalanceSync && handler) {
-        toggleSet(setSyncingBalanceIds, acc.account_id, true);
-        handler.postMessage({ accountId: acc.account_id, provider: acc.provider, email: acc.email ?? null, interactive: true });
-      } else if (acc.balance_url) window.open(acc.balance_url, '_blank', 'noopener,noreferrer');
-    },
+    onSyncWebBalance: (acc) => syncWebBalance(latest.current, acc, id => toggleSet(setSyncingBalanceIds, id, true)),
     onSyncAdminCosts: async (acc) => {
+      if (blockDemo()) return;
       toggleSet(setSyncingBalanceIds, acc.account_id, true);
       try {
         const res = await api.syncAccountApiCredits(acc.account_id, latest.current.lang);
@@ -988,10 +1079,10 @@ export default function ApiStudioView({
     safeErr,
     registerCardRef: (id, n) => { if (n) accountCardRefs.current.set(id, n); else accountCardRefs.current.delete(id); },
     registerKeyInputRef: (id, n) => { if (n) keyInputRefs.current.set(id, n); else keyInputRefs.current.delete(id); },
-  }), [applyResult, loadStatus, latest, safeErr, canNativeWebBalanceSync, handleCopyError]);
+  }), [applyResult, loadStatus, latest, safeErr, blockDemo, handleCopyError]);
 
   const handleDiscoverLocalKeys = async () => {
-    if (discoveringKeys) return;
+    if (blockDemo() || discoveringKeys) return;
     setDiscoveringKeys(true);
     try {
       const res = await api.discoverLocalApiKeys(lang);
@@ -1007,6 +1098,7 @@ export default function ApiStudioView({
   };
 
   const handleRefreshAllCredits = async () => {
+    if (kpiStats.hasAdminKey && blockDemo()) return;
     if (refreshing || syncingAllBalances) return;
     if (!kpiStats.hasAdminKey) { void loadStatus(true, true); return; }
     setSyncingAllBalances(true); setRefreshing(true);
@@ -1032,6 +1124,7 @@ export default function ApiStudioView({
 
   const runCfg = useLatest({ mode, selectedRoute, selectedModel, webSearch, showSystem, systemPrompt, imageSize, imageQuality, hasCodexReady, activeCompareProviders, readyAccounts });
   const handleRun = useCallback(async (text: string): Promise<boolean> => {
+    if (blockDemo()) return false;
     const trimmed = text.trim(); const cfg = runCfg.current;
     if (!trimmed || runningRef.current) return false;
     if (cfg.mode === 'image' && !cfg.hasCodexReady) { latest.current.onToast(latest.current.ko ? '이미지 생성은 OpenAI API 키가 필요합니다.' : 'Image generation requires an OpenAI API key.'); return false; }
@@ -1041,7 +1134,7 @@ export default function ApiStudioView({
     const controller = new AbortController();
     abortRef.current = controller;
     try {
-      const res = await api.runApiStudio(buildRunRequest(cfg, trimmed, latest.current.turns), controller.signal);
+      const res = await api.runApiStudio(buildRunRequest(cfg, trimmed, latest.current.turns), controller.signal, latest.current.lang);
       applyStatus(res.status);
       setTurns((prev) => [...prev, { id: crypto.randomUUID?.() ?? String(Date.now()), userPrompt: trimmed, mode: cfg.mode, results: res.results }]);
       return true;
@@ -1049,9 +1142,9 @@ export default function ApiStudioView({
       latest.current.onToast(controller.signal.aborted ? (latest.current.ko ? '실행을 중단했습니다.' : 'Request cancelled.') : safeErr(e, 'API 실행에 실패했습니다.', 'API request failed.'));
       return false;
     } finally { abortRef.current = null; runningRef.current = false; setActiveRun(null); }
-  }, [runCfg, latest, applyStatus, safeErr]);
+  }, [runCfg, latest, applyStatus, safeErr, blockDemo]);
 
-  const handleAbort = useCallback(() => { abortRef.current?.abort(); }, []);
+  const handleAbort = useCallback(() => abortStudioRun(latest.current, abortRef.current), [latest]);
   const openaiProxyUrl = status?.proxy_openai_base_url ?? 'http://127.0.0.1:4747/v1';
   const anthropicProxyUrl = status?.proxy_anthropic_base_url ?? 'http://127.0.0.1:4747/v1/anthropic';
   const quickPrompts = useMemo(() => (mode === 'image'
@@ -1096,6 +1189,9 @@ export default function ApiStudioView({
           </div>
         </div>
 
+        {balanceNotice && !balanceNotice.retry && (
+          <p role="status" className="mt-3 text-xs text-[var(--warn-ink)]">{balanceNotice.message}</p>
+        )}
         {/* 4-Column Recessed Telemetry Strip */}
         <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
           {[
@@ -1133,15 +1229,15 @@ export default function ApiStudioView({
             </div>
             {loading && <Loader2 role="status" aria-label={t('불러오는 중', 'Loading')} className="h-3.5 w-3.5 animate-spin" style={MUTED} />}
           </div>
-          {loadError && !status && (
+          {balanceNotice?.retry && (
             <div data-tone="warn" className="te-chip flex flex-wrap items-center justify-between gap-2 rounded-[7px] border px-3.5 py-3 text-xs">
-              <span>{loadError}</span>
+              <span>{balanceNotice.message}</span>
               <button type="button" onClick={() => void loadStatus(false, true)} className="te-key cursor-pointer rounded-[6px] px-2.5 py-1 text-[11px] font-semibold" style={WARN_KEY}>{t('다시 시도', 'Retry')}</button>
             </div>
           )}
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
             {accounts.map((acc) => (
-              <AccountCard key={acc.account_id} acc={acc} lang={lang} privacy={privacy}
+              <AccountCard key={acc.account_id} acc={acc} lang={lang} privacy={privacy} presentationMode={presentationMode}
                 isPinned={apiCreditPins !== undefined ? apiCreditPins[acc.provider] === acc.account_id : status?.active_api_accounts?.[acc.provider] === acc.account_id || Boolean(acc.is_active_api_credit)}
                 pinBusy={apiPinBusyId === acc.account_id || localPinBusyIds.has(acc.account_id)}
                 syncingBalance={syncingBalanceIds.has(acc.account_id)} canNativeWebBalanceSync={canNativeWebBalanceSync}
@@ -1171,9 +1267,9 @@ export default function ApiStudioView({
                   <option value="">{t('기본 권장 모델', 'Default model')}</option>
                   {modelChoices.map((m) => <option key={m} value={m}>{m}</option>)}
                 </select>
-                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch}
-                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-xs font-medium"
-                  style={webSearch ? OK_KEY : undefined} title={t('OpenAI Responses 웹 검색 / Google Search Grounding 활성화', 'Enable OpenAI Web Search / Google Grounding')}>
+                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={searchOn} disabled={searchDisabled} title={searchTitle}
+                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40"
+                  style={searchOn ? OK_KEY : undefined}>
                   <Globe className="h-3.5 w-3.5" />{t('웹 검색', 'Web search')}
                 </button>
               </>
@@ -1193,8 +1289,8 @@ export default function ApiStudioView({
                     </button>
                   );
                 })}
-                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={webSearch}
-                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs font-medium" style={webSearch ? OK_KEY : undefined}>
+                <button type="button" onClick={() => setWebSearch((v) => !v)} aria-pressed={searchOn} disabled={searchDisabled} title={searchTitle}
+                  className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40" style={searchOn ? OK_KEY : undefined}>
                   <Globe className="h-3.5 w-3.5" />{t('웹 검색', 'Web')}
                 </button>
               </div>
@@ -1205,17 +1301,17 @@ export default function ApiStudioView({
                   {IMAGE_SIZES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>
                 <select aria-label="Image quality" value={imageQuality} onChange={(e) => setImageQuality(e.target.value as ImageQuality)} className={C_SEL} style={SUBTLE_CTRL}>
-                  {IMAGE_QUALITIES.map(([id, k, e]) => <option key={id} value={id}>{ko ? k : e}</option>)}
+                  {IMAGE_QUALITIES.map(([id, k, e]) => <option key={id} value={id}>{t(k, e)} (~${imagePrice(id, imageSize)})</option>)}
                 </select>
               </>
             )}
             {mode !== 'image' && (
               <button type="button" aria-pressed={showSystem} onClick={() => setShowSystem((v) => !v)}
-                className="te-key cursor-pointer rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium" style={showSystem || systemPrompt.trim() ? OK_KEY : MUTED_KEY}>
-                {t('시스템 지시', 'System')}{systemPrompt.trim() ? ' •' : ''}
+                className="te-key cursor-pointer rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium" style={showSystem || system.value.trim() ? OK_KEY : MUTED_KEY}>
+                {t('시스템 지시', 'System')}{system.value.trim() ? ' •' : ''}
               </button>
             )}
-            {turns.length > 0 && (
+            {!presentationMode && turns.length > 0 && (
               <button type="button" onClick={() => setTurns([])} className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-medium" style={MUTED_KEY}>
                 <RotateCcw className="h-3 w-3" />{t('비우기', 'Clear')}
               </button>
@@ -1225,14 +1321,16 @@ export default function ApiStudioView({
 
         {showSystem && mode !== 'image' && (
           <div className="mt-3">
-            <input type="text" value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)}
+            <input type="text" {...system} onChange={(e) => setSystemPrompt(e.target.value)}
               placeholder={t('시스템 프롬프트 (선택 사항)', 'Optional system instructions')}
               className="w-full rounded-[7px] border px-3 py-2 text-xs outline-none" style={SUBTLE_CTRL} />
           </div>
         )}
 
         <div className="mt-4 space-y-4">
-          {turns.length === 0 && !activeRun ? (
+          {presentationMode ? (
+            <p className="te-well rounded-[9px] px-4 py-8 text-center text-xs" style={SECONDARY}>{t('데모 모드에서는 대화와 입력 내용이 숨겨집니다.', 'Conversation and drafts are hidden in demo mode.')}</p>
+          ) : turns.length === 0 && !activeRun ? (
             <div className="te-well rounded-[9px] border-dashed px-4 py-8 text-center">
               {readyAccounts.length === 0 ? (
                 <div className="mx-auto max-w-md space-y-2">
@@ -1264,7 +1362,7 @@ export default function ApiStudioView({
               <div ref={transcriptEndRef} />
             </div>
           )}
-          <PromptComposer ko={ko} mode={mode} running={running} readyCount={readyAccounts.length} hasCodexReady={hasCodexReady} compareCount={activeCompareProviders.length} onSubmit={handleRun} onAbort={handleAbort} />
+          <PromptComposer ko={ko} mode={mode} running={running} presentationMode={presentationMode} readyCount={readyAccounts.length} hasCodexReady={hasCodexReady} compareCount={activeCompareProviders.length} onSubmit={handleRun} onAbort={handleAbort} />
         </div>
       </section>
 

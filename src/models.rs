@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -85,6 +85,16 @@ pub(crate) fn is_auth_error(error: &str) -> bool {
     !lower.contains("http 5")
         && !["시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error"].iter().any(|s| lower.contains(s))
         && ["401", "403", "토큰", "refresh", "unauthorized"].iter().any(|s| lower.contains(s))
+}
+
+/// Only explicit sign-in failures warrant asking the user to reconnect.
+pub(crate) fn login_rejected(error: &str) -> bool {
+    if is_rate_limit_error(error) { return false; }
+    let lower = error.to_ascii_lowercase();
+    !["http 5", "시간이 초과", "연결할 수 없습니다", "timed out", "timeout", "connection refused", "dns error", "토큰 갱신을 보류"]
+        .iter().any(|s| lower.contains(s))
+        && ["http 401", "토큰 갱신 거부 (http 400", "재로그인", "oauth 토큰이 없습니다", "claude api http 403"]
+            .iter().any(|s| lower.contains(s))
 }
 
 #[inline]
@@ -283,6 +293,7 @@ pub struct BillingInfo {
     pub renewal_day: Option<u8>, pub next_renewal_date: Option<String>, pub monthly_cost: Option<f64>,
     pub currency: Option<String>, pub plan_name: Option<String>, pub custom_weekly_tokens: Option<u64>,
     pub auto_renew: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] pub manual_auto_renew: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub renewal_source: Option<String>,
     pub extra_credits_is_prepaid: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub manual_promo_credits_usd: Option<f64>,
@@ -294,9 +305,79 @@ impl Default for BillingInfo {
     fn default() -> Self {
         Self {
             renewal_day: None, next_renewal_date: None, monthly_cost: None, currency: None, plan_name: None,
-            custom_weekly_tokens: None, auto_renew: true, renewal_source: None, extra_credits_is_prepaid: false,
+            custom_weekly_tokens: None, auto_renew: true, manual_auto_renew: false, renewal_source: None, extra_credits_is_prepaid: false,
             manual_promo_credits_usd: None, manual_promo_credits_expires_at: None, country: None,
         }
+    }
+}
+
+impl BillingInfo {
+    pub(crate) fn stored_renewal_date(&self) -> Option<NaiveDate> {
+        NaiveDate::parse_from_str(self.next_renewal_date.as_deref()?.trim(), "%Y-%m-%d").ok()
+    }
+
+    pub(crate) fn next_renewal_from_day(&self, today: NaiveDate) -> Option<NaiveDate> {
+        let day = self.renewal_day?.clamp(1, 31) as u32;
+        let in_month = |date: NaiveDate| (1..=day).rev().find_map(|d| date.with_day(d));
+        let candidate = in_month(today)?;
+        if candidate >= today { Some(candidate) } else { in_month(today.checked_add_months(chrono::Months::new(1))?) }
+    }
+
+    pub(crate) fn pin_manual_end_date(&mut self, today: NaiveDate) -> bool {
+        if self.auto_renew || self.next_renewal_date.is_some()
+            || !(self.manual_auto_renew || self.renewal_source.as_deref() == Some("manual")) { return false; }
+        let Some(end) = self.next_renewal_from_day(today) else { return false };
+        self.next_renewal_date = Some(end.to_string());
+        true
+    }
+
+    pub fn apply_edit(&mut self, auto_renew: Option<bool>, billing: Option<Self>) {
+        self.apply_edit_at(auto_renew, billing, Local::now().date_naive());
+    }
+
+    pub(crate) fn apply_edit_at(&mut self, auto_renew: Option<bool>, billing: Option<Self>, today: NaiveDate) {
+        let saved_date = self.next_renewal_date.clone();
+        if let Some(mut b) = billing {
+            let date_changed = b.renewal_day != self.renewal_day || b.next_renewal_date != self.next_renewal_date;
+            // A saved date hides the day, so a date that only came from the old day must not outlive a new one.
+            if b.renewal_day.is_some() && b.renewal_day != self.renewal_day && b.next_renewal_date == self.next_renewal_date
+                && self.stored_renewal_date().is_some_and(|d| self.next_renewal_from_day(today) == Some(d))
+            {
+                b.next_renewal_date = None;
+            }
+            // An open editor may still hold the renewal choice from before the last sync.
+            b.auto_renew = self.auto_renew;
+            b.manual_auto_renew = self.manual_auto_renew;
+            if b.renewal_day.is_none() && b.next_renewal_date.is_none() {
+                b.renewal_source = None;
+            } else if b.renewal_source.is_none() {
+                b.renewal_source = if date_changed { Some("manual".into()) } else { self.renewal_source.clone() };
+            }
+            *self = b;
+        }
+        if let Some(value) = auto_renew && value != self.auto_renew {
+            // A past date typed in this edit is the real end; only an untouched one is outdated.
+            if !value && self.renewal_day.is_some() && self.next_renewal_date == saved_date
+                && self.stored_renewal_date().is_some_and(|d| d < today)
+            {
+                self.next_renewal_date = None;
+            }
+            self.auto_renew = value;
+            self.manual_auto_renew = true;
+        }
+        self.pin_manual_end_date(today);
+    }
+
+    pub fn reset_renewal(&mut self) {
+        self.renewal_day = None;
+        self.next_renewal_date = None;
+        self.renewal_source = None;
+        self.manual_auto_renew = false;
+    }
+
+    pub fn sync_auto_renew(&mut self, value: bool, force: bool) {
+        if force { self.manual_auto_renew = false; }
+        if !self.manual_auto_renew { self.auto_renew = value; }
     }
 }
 
@@ -384,7 +465,7 @@ impl Default for TelegramSettings {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicTelegramStatus {
-    pub enabled: bool, pub connected: bool, pub pairing: bool, pub bot_username: Option<String>,
+    pub enabled: bool, pub connected: bool, pub pairing: bool, #[serde(default)] pub pairing_expired: bool, pub bot_username: Option<String>,
     pub deep_link: Option<String>, pub chat_label: Option<String>, pub chat_id_masked: Option<String>,
     pub notify_alerts: bool, pub notify_sessions: bool, pub allow_remote_commands: bool, pub last_error: Option<String>,
 }
@@ -523,6 +604,8 @@ pub struct ApiCreditVaultMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_synced_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_sync_error: Option<String>,
     #[serde(default)] pub live_baseline_local_spent_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub live_first_admin_spent_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub live_latest_admin_spent_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -843,6 +926,26 @@ impl PersistedStore {
 #[cfg(test)]
 mod session_mode_tests {
     use super::*;
+
+    #[test]
+    fn login_warning_requires_a_rejected_or_missing_login() {
+        for error in [
+            "Claude API HTTP 401 Unauthorized", "Claude API HTTP 403 Forbidden", "Claude OAuth 토큰이 없습니다",
+            "Claude 토큰 갱신 거부 (HTTP 400 Bad Request)", "Claude refresh token이 없어 재로그인이 필요합니다",
+            "Refresh token이 없어 재로그인이 필요합니다", "Codex 토큰 갱신 거부 (HTTP 400 Bad Request)",
+            "Codex 토큰 갱신 거부 (HTTP 401 Unauthorized)", "Antigravity OAuth 토큰이 없습니다",
+            "Google refresh token 없음 — 재로그인 필요", "Google 토큰 갱신 거부 (HTTP 400 Bad Request)",
+        ] {
+            assert!(login_rejected(error), "{error}");
+        }
+        for error in [
+            "Claude API HTTP 429 Too Many Requests", "HTTP 503", "요청 시간이 초과되었습니다", "토큰 갱신을 보류했습니다",
+            "Google 토큰 갱신 거부 (HTTP 503)", "Claude API HTTP 400 Bad Request", "HTTP 403 Forbidden",
+            "OAuth refresh failed: connection refused", "refresh timeout", "rate limit",
+        ] {
+            assert!(!login_rejected(error), "{error}");
+        }
+    }
 
     #[test]
     fn oauth_refresh_outages_are_not_login_rejections() {

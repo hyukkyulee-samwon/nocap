@@ -47,7 +47,11 @@ struct StoreInner {
     commit: StdMutex<CommitQueue>,
 }
 
-pub struct Store { inner: Arc<StoreInner> }
+pub struct Store {
+    inner: Arc<StoreInner>,
+    failover_policy: tokio::sync::Mutex<()>,
+    on_session_done_change: Option<Box<dyn Fn(bool) + Send + Sync>>,
+}
 
 impl Store {
     pub fn load() -> Self {
@@ -95,14 +99,22 @@ impl Store {
             data.ledger_version = 2;
             dirty = true;
         }
-        if !load_failed && dedup_codex_accounts(&mut data) { dirty = true; }
+        let mut account_moves = Vec::new();
+        if !load_failed {
+            account_moves = merge_codex_duplicates(&mut data);
+            dirty |= !account_moves.is_empty();
+            let today = chrono::Local::now().date_naive();
+            for acc in &mut data.accounts { dirty |= acc.billing.pin_manual_end_date(today); }
+        }
         let prev_pins = data.active_api_accounts.len();
         data.active_api_accounts.retain(|provider, id| {
             data.accounts.iter().any(|a| a.id == *id && a.enabled && a.provider == *provider)
                 && data.api_credit_vaults.get(id).is_some_and(|m| m.has_key)
         });
         dirty |= data.active_api_accounts.len() != prev_pins;
-        if dirty && !load_failed { let _ = write_json_atomic_0600(&path, &data); }
+        if dirty && !load_failed && write_json_atomic_0600(&path, &data).is_ok() {
+            crate::analytics::move_startup_history(&dir.join("history.json"), &account_moves);
+        }
         if load_failed {
             // An orphan may be the only good copy left. Under a `.bak` name, later sweeps leave it alone.
             for tmp in stale_store_tmps(&dir, TMP_QUARANTINE_AGE) {
@@ -129,17 +141,23 @@ impl Store {
                 load_failed: AtomicBool::new(load_failed), legacy_pending,
                 commit: StdMutex::new(CommitQueue { staged: None, next_seq: 0, flushing: false, waiters: Vec::new() }),
             }),
+            failover_policy: tokio::sync::Mutex::new(()), on_session_done_change: None,
         }
     }
 
     fn read_arc(&self) -> Arc<PersistedStore> { Arc::clone(&*self.inner.data.read().unwrap_or_else(|e| e.into_inner())) }
     pub fn store_path(&self) -> &PathBuf { &self.inner.path }
+    pub(crate) fn load_failed(&self) -> bool { self.inner.load_failed.load(Ordering::Acquire) }
     pub async fn snapshot(&self) -> PersistedStore { (*self.read_arc()).clone() }
     pub async fn snapshot_arc(&self) -> Arc<PersistedStore> { self.read_arc() }
     pub fn generation(&self) -> u64 { self.inner.generation.load(Ordering::Acquire) }
     pub async fn telegram_settings(&self) -> TelegramSettings { self.read_arc().telegram.clone() }
     pub async fn notifications_enabled(&self) -> bool { self.read_arc().notifications.enabled }
-    pub async fn session_done_enabled(&self) -> bool { let g = self.read_arc(); g.notifications.enabled && g.notifications.session_done }
+    pub fn session_done_enabled(&self) -> bool { let g = self.read_arc(); g.notifications.enabled && g.notifications.session_done }
+    pub fn bind_session_done(&mut self, apply: impl Fn(bool) + Send + Sync + 'static) {
+        apply(self.session_done_enabled());
+        self.on_session_done_change = Some(Box::new(apply));
+    }
     pub async fn account_by_id(&self, id: &str) -> Option<AccountRecord> { self.read_arc().accounts.iter().find(|a| a.id == id).cloned() }
     pub async fn enabled_account_ids(&self) -> Vec<String> { self.read_arc().accounts.iter().filter(|a| a.enabled).map(|a| a.id.clone()).collect() }
 
@@ -174,18 +192,41 @@ impl Store {
         self.mutate_try(|s| Ok(f(s)), std::convert::identity).await
     }
 
-    pub async fn upsert_account(&self, mut account: AccountRecord) -> Result<AccountRecord, String> {
-        sanitize_account(&mut account);
+    pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+        self.mutate(|s| upsert_account_in(s, account)).await
+    }
+
+    pub async fn save_oauth_account(&self, synced: AccountRecord, explicit_label: bool) -> Result<(AccountRecord, Vec<String>), String> {
         self.mutate(|s| {
-            // Saving a login again is the user's way to undo its deletion. A manual entry holds no login.
-            if account.source != AccountSource::Manual || account.credentials.is_some() {
-                let ext_id = account.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
-                s.clear_removed_login(account.provider, ext_id, account.email.as_deref());
+            let mut prior = s.accounts.iter().find(|a| a.id == synced.id).cloned();
+            let locals: Vec<_> = s.accounts.extract_if(.., |a| a.source == AccountSource::LocalAuto && a.id != synced.id
+                && !has_saved_key(&s.api_credit_vaults, &a.id) && same_login(a, &synced)).collect();
+            let mut removed = Vec::new();
+            for local in locals {
+                move_account_history(s, &local.id, &synced.id);
+                removed.push(local.id.clone());
+                if let Some(keep) = &mut prior { fill_account_gaps(keep, &local); }
+                else { prior = Some(local); }
             }
-            record_account_usage_delta(&mut s.usage_ledger, &account, Utc::now());
-            if let Some(ex) = s.accounts.iter_mut().find(|a| a.id == account.id) { *ex = account.clone(); }
-            else { s.accounts.push(account.clone()); }
-            account
+            let account = if let Some(mut keep) = prior {
+                keep.id = synced.id.clone();
+                keep.source = AccountSource::OAuth;
+                // Without an e-mail the new label is a stopgap ("Codex 계정"), which says less than the old address.
+                if explicit_label || !has_custom_label(&keep) && (synced.label.contains('@') || !keep.label.contains('@')) { keep.label = synced.label.clone(); }
+                // A workspace can be shared. Never give a different user the prior user's cached grants.
+                if synced.last_error.is_some() && synced.last_synced_at.is_none()
+                    && keep.email.as_deref().zip(synced.email.as_deref()).is_none_or(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
+                    && login_id(&keep).zip(login_id(&synced)).is_none_or(|(a, b)| a == b)
+                {
+                    keep.credentials = synced.credentials;
+                    if synced.email.is_some() { keep.email = synced.email; }
+                    keep.last_error = synced.last_error;
+                } else {
+                    merge_synced_fields(&mut keep, &synced);
+                }
+                keep
+            } else { synced };
+            (upsert_account_in(s, account), removed)
         }).await
     }
 
@@ -213,36 +254,7 @@ impl Store {
                 ex.credentials.as_ref() == pre_sync_creds || ex.credentials == synced.credentials
             };
             if check_pre_creds && !same_login { return (Some(ex.clone()), false); }
-            ex.windows = synced.windows.clone();
-            if synced.last_error.is_none() && synced.is_weekly_only() {
-                ex.windows.retain(|w| !matches!(w.id.as_str(), "manual-session" | "five_hour"));
-            }
-            ex.api_banked_resets = synced.api_banked_resets.clone();
-            ex.extra_credits_balance = synced.extra_credits_balance;
-            ex.profile_stats = synced.profile_stats.clone();
-            ex.last_synced_at = synced.last_synced_at;
-            ex.last_error = synced.last_error.clone();
-            if synced.plan.is_some() { ex.plan = synced.plan.clone(); }
-            if synced.email.is_some() { ex.email = synced.email.clone(); }
-            if synced.credentials.is_some() {
-                ex.credentials = synced.credentials.clone();
-            }
-            let src = ex.billing.renewal_source.as_deref();
-            let merge_billing = match synced.billing.renewal_source.as_deref() {
-                Some("api") => src != Some("manual"),
-                Some("api_anchor") => matches!(src, None | Some("api_anchor")),
-                _ => false,
-            };
-            if merge_billing {
-                ex.billing.renewal_day = synced.billing.renewal_day;
-                ex.billing.next_renewal_date = synced.billing.next_renewal_date.clone();
-                ex.billing.auto_renew = synced.billing.auto_renew;
-                ex.billing.renewal_source = synced.billing.renewal_source.clone();
-                if ex.billing.currency.is_none() && synced.billing.currency.is_some() { ex.billing.currency = synced.billing.currency.clone(); }
-            }
-            if matches!(ex.label.as_str(), "Claude 로컬 계정" | "Claude Code 로컬 계정" | "Codex 로컬 계정" | "Antigravity 로컬 계정") && synced.label != ex.label {
-                ex.label = synced.label.clone();
-            }
+            merge_synced_fields(ex, synced);
             let merged = ex.clone();
             record_account_usage_delta(&mut s.usage_ledger, &merged, Utc::now());
             (Some(merged), true)
@@ -256,10 +268,6 @@ impl Store {
                 .map(|a| a.credentials = post_creds.cloned()).is_some();
             (changed, changed)
         }).await.unwrap_or(false)
-    }
-
-    pub async fn dedup_codex_now(&self) -> Result<bool, String> {
-        self.mutate_if(|s| { let d = dedup_codex_accounts(s); (d, d) }).await
     }
 
     pub async fn update_account<F: FnOnce(&mut AccountRecord)>(&self, id: &str, f: F) -> Result<Option<AccountRecord>, String> {
@@ -366,7 +374,11 @@ impl Store {
     pub async fn delete_promo_event(&self, id: &str) -> Result<bool, String> {
         self.mutate_if(|s| { let n = s.promo_events.len(); s.promo_events.retain(|e| e.id != id); let r = s.promo_events.len() < n; (r, r) }).await
     }
-    pub async fn update_notifications(&self, v: NotificationSettings) -> Result<NotificationSettings, String> { self.mutate(|s| { s.notifications = v.clone(); v }).await }
+    pub async fn update_notifications(&self, v: NotificationSettings) -> Result<NotificationSettings, String> {
+        let saved = self.mutate(|s| { s.notifications = v.clone(); v }).await?;
+        if let Some(apply) = &self.on_session_done_change { apply(self.session_done_enabled()); }
+        Ok(saved)
+    }
     pub async fn update_auto_start_5h(&self, mut v: AutoStart5hSettings) -> Result<AutoStart5hSettings, String> {
         (v.active_start_hour, v.active_end_hour) = (v.active_start_hour.min(23), v.active_end_hour.min(23));
         self.mutate(|s| { s.auto_start_5h = v.clone(); v }).await
@@ -374,6 +386,10 @@ impl Store {
     pub async fn update_auto_redeem_banked(&self, mut v: AutoRedeemBankedSettings) -> Result<AutoRedeemBankedSettings, String> {
         v.lead_minutes = v.normalized_lead_minutes();
         self.mutate(|s| { s.auto_redeem_banked = v.clone(); v }).await
+    }
+    // A settings save must not finish between the final policy check and the local login write.
+    pub(crate) async fn lock_failover_policy(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.failover_policy.lock().await
     }
     pub async fn update_protected_capacity(&self, policies: Vec<crate::models::ProtectedCapacityPolicy>) -> Result<Vec<crate::models::ProtectedCapacityPolicy>, String> {
         let mut by_provider: Vec<crate::models::ProtectedCapacityPolicy> = Vec::new();
@@ -387,9 +403,11 @@ impl Store {
                 by_provider.push(p);
             }
         }
+        let _guard = self.lock_failover_policy().await;
         self.mutate(|s| { s.protected_capacity = by_provider.clone(); by_provider }).await
     }
     pub async fn update_auto_failover(&self, v: AutoFailoverSettings) -> Result<AutoFailoverSettings, String> {
+        let _guard = self.lock_failover_policy().await;
         self.mutate(|s| {
             s.auto_failover = v.clone();
             s.auto_failover_codex = v.provider_enabled(ProviderKind::Codex);
@@ -397,6 +415,7 @@ impl Store {
         }).await
     }
     pub async fn set_auto_failover_codex(&self, v: bool) -> Result<bool, String> {
+        let _guard = self.lock_failover_policy().await;
         self.mutate(|s| {
             s.auto_failover.codex = v;
             if v { s.auto_failover.enabled = true; }
@@ -562,48 +581,177 @@ pub fn history_archive_path() -> PathBuf {
     env_data_dir().unwrap_or_else(|| dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("nocap")).join("history.json")
 }
 
+fn upsert_account_in(s: &mut PersistedStore, mut account: AccountRecord) -> AccountRecord {
+    sanitize_account(&mut account);
+    // Saving a login again is the user's way to undo its deletion. A manual entry holds no login.
+    if account.source != AccountSource::Manual || account.credentials.is_some() {
+        let ext_id = account.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
+        s.clear_removed_login(account.provider, ext_id, account.email.as_deref());
+    }
+    record_account_usage_delta(&mut s.usage_ledger, &account, Utc::now());
+    if let Some(ex) = s.accounts.iter_mut().find(|a| a.id == account.id) { *ex = account.clone(); }
+    else { s.accounts.push(account.clone()); }
+    account
+}
+
+fn merge_synced_fields(ex: &mut AccountRecord, synced: &AccountRecord) {
+    ex.windows = synced.windows.clone();
+    if synced.last_error.is_none() && synced.is_weekly_only() {
+        ex.windows.retain(|w| !matches!(w.id.as_str(), "manual-session" | "five_hour"));
+    }
+    ex.api_banked_resets = synced.api_banked_resets.clone();
+    ex.extra_credits_balance = synced.extra_credits_balance;
+    ex.profile_stats = synced.profile_stats.clone();
+    ex.last_synced_at = synced.last_synced_at;
+    ex.last_error = synced.last_error.clone();
+    if synced.plan.is_some() { ex.plan = synced.plan.clone(); }
+    if synced.email.is_some() { ex.email = synced.email.clone(); }
+    if synced.credentials.is_some() {
+        ex.credentials = synced.credentials.clone();
+    }
+    let src = ex.billing.renewal_source.as_deref();
+    let merge_billing = match synced.billing.renewal_source.as_deref() {
+        Some("api") => src != Some("manual"),
+        Some("api_anchor") => matches!(src, None | Some("api_anchor")),
+        _ => false,
+    };
+    if merge_billing {
+        ex.billing.renewal_day = synced.billing.renewal_day;
+        ex.billing.sync_auto_renew(synced.billing.auto_renew, false);
+        ex.billing.renewal_source = synced.billing.renewal_source.clone();
+        if ex.billing.auto_renew || synced.billing.next_renewal_date.is_some() {
+            ex.billing.next_renewal_date = synced.billing.next_renewal_date.clone();
+        } else if ex.billing.next_renewal_date.is_none() {
+            ex.billing.pin_manual_end_date(chrono::Local::now().date_naive());
+        }
+        if ex.billing.currency.is_none() && synced.billing.currency.is_some() { ex.billing.currency = synced.billing.currency.clone(); }
+    }
+    if matches!(ex.label.as_str(), "Claude 로컬 계정" | "Claude Code 로컬 계정" | "Codex 로컬 계정" | "Antigravity 로컬 계정") && synced.label != ex.label {
+        ex.label = synced.label.clone();
+    }
+}
+
+fn login_id(a: &AccountRecord) -> Option<&str> {
+    a.credentials.as_ref()?.external_account_id.as_deref().map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
+    if a.provider != b.provider { return false; }
+    let same_id = login_id(a).is_some_and(|id| Some(id) == login_id(b));
+    let same_email = a.email.as_deref().zip(b.email.as_deref()).is_some_and(|(a, b)| !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim()));
+    match a.provider {
+        ProviderKind::Codex => same_id,
+        ProviderKind::Antigravity => same_email,
+        ProviderKind::Claude => same_email && same_id,
+    }
+}
+
+fn has_saved_key(vaults: &HashMap<String, ApiCreditVaultMeta>, id: &str) -> bool {
+    vaults.get(id).is_some_and(|v| v.has_key || v.has_admin_key)
+}
+
+fn has_custom_label(a: &AccountRecord) -> bool {
+    let label = a.label.trim();
+    !matches!(label, "" | "Claude 로컬 계정" | "Claude Code 로컬 계정" | "Codex 로컬 계정" | "OpenAI Codex 로컬 계정" | "Antigravity 로컬 계정")
+        && !a.email.as_deref().is_some_and(|e| label.eq_ignore_ascii_case(e.trim()))
+}
+
+/// Whether the note is one that nocap itself writes: `new_account`, or the edit dialog when it saves an untouched one.
+fn has_default_note(a: &AccountRecord) -> bool {
+    a.native_app_note.as_deref().map(str::trim).is_none_or(|note| {
+        matches!(note, "" | "Codex 앱 / CLI" | "Claude Code / 웹" | "Antigravity 앱 (Neon / Claude)") || note == a.provider.default_native_app()
+    })
+}
+
+fn fill_account_gaps(keep: &mut AccountRecord, dup: &AccountRecord) {
+    if keep.source == AccountSource::LocalAuto && dup.source == AccountSource::LocalAuto { keep.enabled &= dup.enabled; }
+    if !has_custom_label(keep) && has_custom_label(dup) { keep.label = dup.label.clone(); }
+    if keep.email.is_none() { keep.email = dup.email.clone(); }
+    if has_default_note(keep) && !has_default_note(dup) { keep.native_app_note = dup.native_app_note.clone(); }
+    if keep.preferred_browser.is_none() { keep.preferred_browser = dup.preferred_browser.clone(); }
+    if (keep.task_tags.is_empty() || keep.task_tags == keep.provider.default_task_tags()) && !dup.task_tags.is_empty() { keep.task_tags = dup.task_tags.clone(); }
+    for reset in &dup.manual_banked_resets {
+        if !keep.manual_banked_resets.iter().any(|r| r.id == reset.id) { keep.manual_banked_resets.push(reset.clone()); }
+    }
+    for perk in &dup.claimed_perks {
+        if !keep.claimed_perks.contains(perk) { keep.claimed_perks.push(perk.clone()); }
+    }
+    let (a, b) = (&mut keep.billing, &dup.billing);
+    // A price keeps its own currency. None stands for US dollars.
+    if a.monthly_cost.is_none() && (b.monthly_cost.is_some() || a.currency.is_none()) {
+        a.monthly_cost = b.monthly_cost;
+        a.currency = b.currency.clone();
+    }
+    a.custom_weekly_tokens = a.custom_weekly_tokens.or(b.custom_weekly_tokens);
+    if a.country.is_none() { a.country = b.country.clone(); }
+    if a.plan_name.is_none() { a.plan_name = b.plan_name.clone(); }
+    if a.manual_promo_credits_usd.is_none() {
+        a.manual_promo_credits_usd = b.manual_promo_credits_usd;
+        a.manual_promo_credits_expires_at = b.manual_promo_credits_expires_at.clone();
+    }
+    if a.renewal_source.is_none() && a.renewal_day.is_none() && a.next_renewal_date.is_none()
+        || matches!(a.renewal_source.as_deref(), Some("api" | "api_anchor")) && b.renewal_source.as_deref() == Some("manual")
+    {
+        a.renewal_day = b.renewal_day;
+        a.next_renewal_date = b.next_renewal_date.clone();
+        a.renewal_source = b.renewal_source.clone();
+        // Whether the plan renews or ends on that date belongs to the date.
+        if b.renewal_day.is_some() || b.next_renewal_date.is_some() { a.sync_auto_renew(b.auto_renew, false); }
+    }
+    if !a.manual_auto_renew && b.manual_auto_renew { a.auto_renew = b.auto_renew; a.manual_auto_renew = true; }
+    a.extra_credits_is_prepaid |= b.extra_credits_is_prepaid;
+}
+
+fn move_account_history(s: &mut PersistedStore, old: &str, new: &str) {
+    if let Some(ledger) = s.usage_ledger.remove(old) { s.usage_ledger.entry(new.to_owned()).or_insert(ledger); }
+    // `delete_account` takes the name of a deleted account out of the switch history by its id.
+    for r in &mut s.switch_audit {
+        for id in [&mut r.from_account_id, &mut r.to_account_id] { if id.as_deref() == Some(old) { *id = Some(new.to_owned()); } }
+    }
+    // Also without a key the record holds what this credit month has cost so far.
+    if let Some(meta) = s.api_credit_vaults.remove(old) { s.api_credit_vaults.entry(new.to_owned()).or_insert(meta); }
+    s.active_api_accounts.retain(|_, v| v.as_str() != old);
+}
+
+#[cfg(test)]
 pub fn dedup_codex_accounts(store: &mut PersistedStore) -> bool {
+    !merge_codex_duplicates(store).is_empty()
+}
+
+fn merge_codex_duplicates(store: &mut PersistedStore) -> Vec<(String, String)> {
     let mut by_ext: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, acc) in store.accounts.iter().enumerate().filter(|(_, a)| a.provider == ProviderKind::Codex) {
-        if let Some(ext) = acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ext) = login_id(acc) {
             by_ext.entry(ext.to_owned()).or_default().push(idx);
         }
     }
     let mut remove_indices = Vec::new();
+    let mut moves = Vec::new();
     for indices in by_ext.into_values().filter(|v| v.len() > 1) {
         let keeper = *indices.iter().max_by_key(|&&i| {
             let a = &store.accounts[i];
             let score = (a.source == AccountSource::OAuth) as u8 * 10 + a.billing.monthly_cost.is_some() as u8 * 4 + (!a.manual_banked_resets.is_empty()) as u8 * 2;
-            (score, store.api_credit_vaults.get(&a.id).is_some_and(|v| v.has_key))
+            (score, has_saved_key(&store.api_credit_vaults, &a.id))
         }).unwrap();
         for &idx in &indices {
-            if idx == keeper || store.api_credit_vaults.get(&store.accounts[idx].id).is_some_and(|v| v.has_key) { continue; }
+            if idx == keeper || has_saved_key(&store.api_credit_vaults, &store.accounts[idx].id) { continue; }
             let dup = store.accounts[idx].clone();
             let keep = &mut store.accounts[keeper];
-            if keep.email.is_none() { keep.email = dup.email; }
-            if keep.billing.monthly_cost.is_none() && dup.billing.monthly_cost.is_some() {
-                let keep_country = keep.billing.country.clone();
-                keep.billing = dup.billing;
-                if keep.billing.country.is_none() { keep.billing.country = keep_country; }
-            } else if keep.billing.country.is_none() && dup.billing.country.is_some() {
-                keep.billing.country = dup.billing.country;
-            }
-            for p in dup.claimed_perks { if !keep.claimed_perks.contains(&p) { keep.claimed_perks.push(p); } }
+            fill_account_gaps(keep, &dup);
             if let (Some(kc), Some(dc)) = (keep.credentials.as_mut(), dup.credentials) {
                 if kc.refresh_token.as_deref().unwrap_or("").is_empty() { kc.refresh_token = dc.refresh_token; }
                 if kc.id_token.as_deref().unwrap_or("").is_empty() { kc.id_token = dc.id_token; }
             }
-            store.usage_ledger.remove(&dup.id);
-            store.api_credit_vaults.remove(&dup.id);
-            store.active_api_accounts.retain(|_, v| v != &dup.id);
+            let keep_id = keep.id.clone();
+            move_account_history(store, &dup.id, &keep_id);
+            moves.push((dup.id, keep_id));
             remove_indices.push(idx);
         }
     }
-    if remove_indices.is_empty() { return false; }
     remove_indices.sort_unstable_by(|a, b| b.cmp(a));
     remove_indices.dedup();
     for idx in remove_indices { let _ = store.accounts.try_remove(idx); }
-    true
+    moves
 }
 
 fn clear_non_finite(v: &mut Option<f64>) {
@@ -637,6 +785,8 @@ fn sanitize_persisted_store(store: &mut PersistedStore) {
         clear_non_finite(&mut meta.live_remaining_usd);
         clear_non_finite(&mut meta.live_total_usd);
         zero_non_finite(&mut meta.live_baseline_local_spent_usd);
+        clear_non_finite(&mut meta.live_first_admin_spent_usd);
+        clear_non_finite(&mut meta.live_latest_admin_spent_usd);
     }
     for p in &mut store.protected_capacity {
         zero_non_finite(&mut p.protected_pct);
@@ -741,6 +891,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn load_pins_only_user_selected_end_dates_and_saves_them_once() {
+        let base = temp_base();
+        let path = base.join("store.json");
+        let account = |id: &str, source: &str, manual_auto_renew, auto_renew| {
+            let mut acc = make_acc(0.0, Utc::now());
+            acc.id = id.into();
+            acc.billing = BillingInfo { renewal_day: Some(15), renewal_source: Some(source.into()), manual_auto_renew, auto_renew, ..Default::default() };
+            acc
+        };
+        let accounts = vec![
+            account("legacy", "manual", false, false),
+            account("toggled", "api_anchor", true, false),
+            account("provider", "api_anchor", false, false),
+            account("renewing", "manual", true, true),
+        ];
+        let end = accounts[0].billing.next_renewal_from_day(chrono::Local::now().date_naive()).unwrap().to_string();
+        write_json_atomic_0600(&path, &PersistedStore { accounts, ledger_version: 2, ..Default::default() }).unwrap();
+        let dates = |s: &PersistedStore| s.accounts.iter().map(|a| a.billing.next_renewal_date.clone()).collect::<Vec<_>>();
+        let first = Store::load_from_dir(base.clone(), None).snapshot().await;
+        assert_eq!(dates(&first), [Some(end.clone()), Some(end), None, None]);
+        let disk: PersistedStore = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(dates(&disk), dates(&first));
+        let second = Store::load_from_dir(base.clone(), None).snapshot().await;
+        assert_eq!(dates(&second), dates(&first));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
     async fn load_persists_only_enabled_existing_keyed_pins() {
         for (exists, enabled, has_key, valid) in [(false, true, true, false), (true, false, true, false), (true, true, false, false), (true, true, true, true)] {
             let base = std::env::temp_dir().join(format!("nocap-pin-test-{}", uuid::Uuid::new_v4()));
@@ -760,6 +938,163 @@ mod tests {
             assert_eq!(disk.active_api_accounts, pins);
             std::fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    fn login(id: &str, provider: ProviderKind, source: AccountSource, org: Option<&str>) -> AccountRecord {
+        AccountRecord {
+            id: id.into(), provider, source, email: Some("me@example.test".into()), label: "me@example.test".into(),
+            credentials: Some(AccountCredentials { external_account_id: org.map(str::to_owned), ..Default::default() }),
+            ..make_acc(10.0, Utc::now())
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_keeps_last_known_quota_when_the_first_refresh_fails() {
+        let mut prior = login("local", ProviderKind::Codex, AccountSource::LocalAuto, Some("ws"));
+        let last = Utc::now() - Duration::minutes(30);
+        prior.last_synced_at = Some(last);
+        prior.extra_credits_balance = Some(8.0);
+        prior.api_banked_resets.push(serde_json::from_value(serde_json::json!({
+            "id": "reset", "label": "Reset", "source": "codex_api", "expires_at": null
+        })).unwrap());
+        let store = fixture_store(prior);
+        let mut synced = login("oauth", ProviderKind::Codex, AccountSource::OAuth, Some("ws"));
+        synced.credentials.as_mut().unwrap().access_token = Some("new".into());
+        synced.windows.clear();
+        synced.last_error = Some("HTTP 429".into());
+        let (saved, removed) = store.save_oauth_account(synced.clone(), false).await.unwrap();
+        assert_eq!(removed, ["local"]);
+        assert_eq!(saved.credentials, synced.credentials);
+        assert_eq!(saved.last_error, synced.last_error);
+        assert_eq!((saved.last_synced_at, saved.extra_credits_balance), (Some(last), Some(8.0)));
+        assert_eq!(saved.windows[0].used_percent, Some(10.0));
+        assert_eq!(saved.api_banked_resets[0].id, "reset");
+        let retry = fixture_store(saved);
+        let fresh = AccountRecord { last_error: None, last_synced_at: Some(Utc::now()), ..synced.clone() };
+        let (fresh, _) = retry.save_oauth_account(fresh, false).await.unwrap();
+        assert!(fresh.api_banked_resets.is_empty() && fresh.windows.is_empty());
+        std::fs::remove_file(retry.store_path()).unwrap();
+        synced.email = Some("other@example.test".into());
+        let (other, _) = store.save_oauth_account(synced, false).await.unwrap();
+        assert!(other.api_banked_resets.is_empty() && other.windows.is_empty());
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn a_manual_end_is_pinned_when_sync_first_finds_the_billing_day() {
+        let mut saved = make_acc(10.0, Utc::now());
+        saved.billing.apply_edit(Some(false), None);
+        let mut synced = saved.clone();
+        synced.billing.renewal_source = Some("api_anchor".into());
+        synced.billing.renewal_day = Some(31);
+        let end = synced.billing.next_renewal_from_day(chrono::Local::now().date_naive()).unwrap();
+        merge_synced_fields(&mut saved, &synced);
+        assert_eq!(saved.billing.stored_renewal_date(), Some(end));
+        assert!(!saved.billing.auto_renew);
+    }
+
+    #[tokio::test]
+    async fn sign_in_leaves_other_or_unknown_claude_organizations_alone() {
+        for (old, new) in [(Some("a"), Some("b")), (Some("a"), None), (None, Some("b")), (None, None)] {
+            let store = fixture_store(login("local", ProviderKind::Claude, AccountSource::LocalAuto, old));
+            let synced = login("claude-oauth-uuid", ProviderKind::Claude, AccountSource::OAuth, new);
+            assert!(store.save_oauth_account(synced, false).await.unwrap().1.is_empty());
+            assert_eq!(store.snapshot_arc().await.accounts.len(), 2);
+            std::fs::remove_file(store.store_path()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_does_not_remove_manual_or_keyed_rows_or_another_workspace() {
+        let local = |id, org| login(id, ProviderKind::Codex, AccountSource::LocalAuto, Some(org));
+        let mut data = PersistedStore {
+            accounts: vec![login("manual", ProviderKind::Codex, AccountSource::Manual, Some("ws")),
+                local("key", "ws"), local("admin", "ws"), local("other", "ws-2"), local("old", "ws")], ..Default::default()
+        };
+        data.api_credit_vaults.insert("key".into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+        data.api_credit_vaults.insert("admin".into(), ApiCreditVaultMeta { has_admin_key: true, ..Default::default() });
+        let store = Store::test_fixture(data);
+        let mut synced = login("codex-oauth-ws", ProviderKind::Codex, AccountSource::OAuth, Some("ws"));
+        synced.label = "new@example.test".into();
+        synced.email = Some(synced.label.clone());
+        let (saved, removed) = store.save_oauth_account(synced, false).await.unwrap();
+        assert_eq!(removed, ["old"]);
+        assert_eq!(saved.label, "new@example.test");
+        let snap = store.snapshot_arc().await;
+        assert_eq!(snap.accounts.len(), 5);
+        assert!(snap.api_credit_vaults["key"].has_key && snap.api_credit_vaults["admin"].has_admin_key);
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn existing_oauth_edits_and_ledger_win_and_a_dialog_label_overrides_both_rows() {
+        let mut local = login("local", ProviderKind::Antigravity, AccountSource::LocalAuto, None);
+        local.label = "Old".into();
+        local.billing.monthly_cost = Some(20.0);
+        local.preferred_browser = Some("firefox".into());
+        let synced = login("oauth", ProviderKind::Antigravity, AccountSource::OAuth, None);
+        let mut prior = synced.clone();
+        prior.label = "Personal".into();
+        prior.billing.monthly_cost = Some(30.0);
+        prior.windows[0].used_percent = Some(8.0);
+        let mut data = PersistedStore::default();
+        for row in [&local, &prior] { record_account_usage_delta(&mut data.usage_ledger, row, Utc::now()); }
+        for (id, spent_usd) in [("local", 5.0), ("oauth", 7.0)] { data.api_credit_vaults.insert(id.into(), ApiCreditVaultMeta { spent_usd, ..Default::default() }); }
+        data.accounts = vec![local.clone(), prior];
+        let store = Store::test_fixture(data);
+        let (saved, removed) = store.save_oauth_account(synced.clone(), false).await.unwrap();
+        assert_eq!(removed, ["local"]);
+        assert_eq!((saved.label.as_str(), saved.billing.monthly_cost, saved.preferred_browser.as_deref()), ("Personal", Some(30.0), Some("firefox")));
+        let snap = store.snapshot_arc().await;
+        assert_eq!((snap.accounts.len(), snap.usage_ledger.len(), snap.usage_ledger["oauth"].seed_used_pct), (1, 1, 8.0));
+        assert_eq!((snap.api_credit_vaults.len(), snap.api_credit_vaults["oauth"].spent_usd), (1, 7.0));
+        store.upsert_account(local).await.unwrap();
+        let mut typed = synced;
+        typed.label = "New label".into();
+        assert_eq!(store.save_oauth_account(typed, true).await.unwrap().0.label, "New label");
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn startup_moves_only_the_archived_rows_of_merged_codex_logins() {
+        let base = temp_base();
+        let accounts = vec![
+            login("old", ProviderKind::Codex, AccountSource::LocalAuto, Some("ws")),
+            login("codex-oauth-ws", ProviderKind::Codex, AccountSource::OAuth, Some("ws")),
+        ];
+        write_json_atomic_0600(&base.join("store.json"), &PersistedStore { accounts, ledger_version: 2, ..Default::default() }).unwrap();
+        let path = base.join("history.json");
+        let row = serde_json::json!({"provider":"codex","monthly_sub_usd_snapshot":100.0});
+        write_json_atomic_0600(&path, &serde_json::json!({
+            "schema_version":3, "updated_at":"2026-12-05T10:00:00Z",
+            "days":{"2026-12-05":{"accounts":{"old":row,"codex-oauth-ws":row,"codex-local-ws":row}}}
+        })).unwrap();
+        let store = Store::load_from_dir(base.clone(), None);
+        assert_eq!(store.read_arc().accounts.len(), 1);
+        let archive: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(archive["days"]["2026-12-05"]["accounts"], serde_json::json!({"codex-oauth-ws":row,"codex-local-ws":row}));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn codex_dedup_keeps_local_edits_and_moves_history_when_the_oauth_row_has_gaps() {
+        let mut local = login("local", ProviderKind::Codex, AccountSource::LocalAuto, Some("ws"));
+        local.label = "Work".into();
+        local.preferred_browser = Some("firefox".into());
+        local.task_tags = vec!["custom".into()];
+        local.native_app_note = Some("Office".into());
+        let mut data = PersistedStore::default();
+        record_account_usage_delta(&mut data.usage_ledger, &local, Utc::now());
+        let spent = ApiCreditVaultMeta { cycle_key: Some("2026-12-05".into()), spent_usd: 95.0, ..Default::default() };
+        data.api_credit_vaults.insert("local".into(), spent.clone());
+        data.accounts = vec![local, login("oauth", ProviderKind::Codex, AccountSource::OAuth, Some("ws"))];
+        assert!(dedup_codex_accounts(&mut data));
+        let kept = &data.accounts[0];
+        assert_eq!((kept.id.as_str(), kept.label.as_str()), ("oauth", "Work"));
+        assert_eq!((kept.native_app_note.as_deref(), kept.preferred_browser.as_deref()), (Some("Office"), Some("firefox")));
+        assert_eq!(kept.task_tags, ["custom"]);
+        assert_eq!((data.usage_ledger.len(), data.usage_ledger["oauth"].seed_used_pct), (1, 10.0));
+        assert_eq!(data.api_credit_vaults, HashMap::from([("oauth".to_owned(), spent)]), "a deleted key's spending stays with the login");
     }
 
     #[test]
@@ -922,6 +1257,15 @@ mod tests {
     }
 
     fn temp_base() -> PathBuf { std::env::temp_dir().join(format!("nocap-store-test-{}", uuid::Uuid::new_v4())) }
+
+    #[test]
+    fn load_failure_distinguishes_a_missing_store_from_damaged_data() {
+        let dir = temp_base();
+        assert!(!Store::load_from_dir(dir.clone(), None).load_failed());
+        std::fs::write(dir.join("store.json"), b"{").unwrap();
+        assert!(Store::load_from_dir(dir.clone(), None).load_failed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Indented, unlike what the app writes, so a copy can be told apart from a rewrite.
     #[cfg(unix)]

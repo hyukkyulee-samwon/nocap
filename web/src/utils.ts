@@ -111,6 +111,16 @@ export function isWeeklyOnlyManualPlan(provider: ProviderKind, plan: string): bo
     (provider === 'codex' && /^(?:chatgpt\s+|codex\s+)?pro(?:\s+max)?$/i.test(plan.trim()));
 }
 
+/** What the server decides once a manual account's plan becomes `plan` (AccountRecord::session_5h_mode in src/models.rs). */
+export function changedPlanIsWeeklyOnly(account: Pick<PublicAccount, 'provider' | 'windows'>, plan: string): boolean {
+  const name = plan.trim().toLowerCase().replaceAll('×', 'x');
+  if (account.provider === 'claude' && name.includes('ultra')) return true;
+  if (account.windows.some(is5hSessionWindow) || !account.windows.some(isAggregateWeeklyWindow)) return false;
+  if (account.provider === 'claude') return /20x|200/.test(name);
+  return account.provider === 'codex' && !name.includes('plus')
+    && (/promax|pro[ _]max|500|200|codex pro/.test(name) || /^pro(?: |$)| pro$/.test(name));
+}
+
 export function resolveSession5hMode(
   acc: Pick<PublicAccount, 'provider' | 'plan' | 'billing' | 'windows' | 'session_5h_mode' | 'last_error'>,
 ): Session5hMode {
@@ -119,6 +129,13 @@ export function resolveSession5hMode(
   if (acc.provider === 'claude' && [acc.plan, acc.billing.plan_name].some(p => p && isWeeklyOnlyManualPlan('claude', p))) return 'weekly_only';
   if (acc.provider === 'codex' && acc.windows.some(isAggregateWeeklyWindow) && !acc.windows.some(is5hSessionWindow)) return 'weekly_only';
   return 'unknown';
+}
+
+/** Same rule as `is_auth_error` in src/models.rs: the saved login stopped working, not a busy or unreachable server. */
+export function isAuthError(error: string | null | undefined): boolean {
+  return !!error && !/429|too many requests|rate limit/i.test(error)
+    && !/http 5|시간이 초과|연결할 수 없습니다|timed out|timeout|connection refused|dns error/i.test(error)
+    && /401|403|토큰|refresh|unauthorized/i.test(error);
 }
 
 /** View-only: the window's reset time has passed, so its last polled reading predates the reset. */
@@ -143,17 +160,24 @@ const IANA_SHORT_TZ: Record<string, string> = {
   'Asia/Dubai': 'GST',
 };
 
-let tzShort: string | undefined;
-/** Cached: the zone never changes within a page lifetime and Intl lookups are costly. */
-export function getLocalTimeZoneShort(): string {
-  if (tzShort) return tzShort;
+const zoneNames = new Map<string, string>();
+let localZone: string | undefined;
+export function shortTimeZoneName(date: Date, zone: string, offsetMinutes: number): string {
+  if (IANA_SHORT_TZ[zone]) return IANA_SHORT_TZ[zone];
+  const key = `${zone}:${offsetMinutes}`;
+  const cached = zoneNames.get(key);
+  if (cached) return cached;
+  const name = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'short' })
+    .formatToParts(date).find(p => p.type === 'timeZoneName')?.value || zone || 'Local';
+  zoneNames.set(key, name);
+  return name;
+}
+
+export function getLocalTimeZoneShort(date = new Date()): string {
   try {
-    const iana = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    tzShort = IANA_SHORT_TZ[iana] ||
-      new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date()).find(p => p.type === 'timeZoneName')?.value ||
-      iana || 'Local';
-  } catch { tzShort = 'Local'; }
-  return tzShort;
+    localZone ??= Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return shortTimeZoneName(date, localZone, date.getTimezoneOffset());
+  } catch { return 'Local'; }
 }
 
 const ko = (lang: Lang) => lang === 'ko';
@@ -190,7 +214,7 @@ export function formatShortDate(iso: string | null | undefined, lang: Lang = 'en
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   const s = dtf(lang, false).format(d);
-  return showTz ? `${s} ${getLocalTimeZoneShort()}` : s;
+  return showTz ? `${s} ${getLocalTimeZoneShort(d)}` : s;
 }
 
 export function formatCalendarDate(iso: string | null | undefined, lang: Lang = 'en'): string {
@@ -208,6 +232,10 @@ export function formatRelativeTime(iso: string | null | undefined, lang: Lang = 
   if (mins < 60) return k ? `${mins}분 전` : `${mins}m ago`;
   if (hrs < 24) return k ? `${hrs}시간 전` : `${hrs}h ago`;
   return k ? `${Math.floor(hrs / 24)}일 전` : `${Math.floor(hrs / 24)}d ago`;
+}
+
+export function privateChatTitle(providerName: string, ko: boolean) {
+  return ko ? `${providerName} 대화` : `${providerName} chat`;
 }
 
 const ALIAS_WORDS = ['work', 'personal', 'studio', 'dev', 'main', 'team', 'lab', 'ops', 'home', 'desk', 'pixel', 'cloud', 'north', 'river', 'maple', 'orbit'];
@@ -287,58 +315,70 @@ export function providerMeta(provider: ProviderKind) {
 
 export interface FriendlyError { title: string; hint?: string; isNetwork: boolean }
 
-const ERROR_RULES: [RegExp, boolean, string, string, string, string][] = [
+type ErrorRule = [RegExp, boolean, string, string, string, string];
+const SIGN_IN_EXPIRED: ErrorRule = [
+  /http 401|401 unauthorized|재로그인/i, false, '로그인 인증이 만료되었습니다', 'Sign-in session expired',
+  '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.', 'Sign in again in the app, then run Discover Local or reconnect the account.',
+];
+const ERROR_RULES: ErrorRule[] = [
   [/timed out|timeout|응답 시간이 초과/i, true, '서버 응답 시간이 초과되었습니다', 'Connection timed out',
     '인터넷 연결이나 VPN 상태를 확인한 뒤 다시 시도해 주세요.', 'Check your internet connection or VPN and try again.'],
   [/error sending request|dns error|failed to lookup address|connection refused|connection reset|network is unreachable|failed to fetch|networkerror|서버에 연결할 수 없습니다/i,
     true, '인터넷 연결을 확인해 주세요', 'Check your internet connection',
     '서버에 연결하지 못했습니다. Wi-Fi · 네트워크 · VPN 상태를 확인한 뒤 다시 시도해 주세요.', 'Could not reach the server. Check your Wi-Fi, network, or VPN and retry.'],
-  [/http 401|401 unauthorized|재로그인/i, false, '로그인 인증이 만료되었습니다', 'Sign-in session expired',
-    '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.', 'Sign in again in the app, then run Discover Local or reconnect the account.'],
+  SIGN_IN_EXPIRED,
   [/http 429|too many requests/i, false, '요청 한도를 잠시 초과했습니다 (429)', 'Rate limited (429)',
     '잠시 후 다시 새로고침해 주세요.', 'Too many requests — please retry in a moment.'],
   [/http 5[02][0-9]/i, false, '서비스 서버 일시 장애', 'Upstream server temporarily unavailable',
     '상대방 서버가 일시적으로 응답하지 않습니다. 잠시 후 다시 시도해 주세요.', 'The provider returned a temporary server error. Please retry shortly.'],
 ];
+function friendlyError([, isNetwork, tk, te, hk, he]: ErrorRule, lang: Lang): FriendlyError {
+  return ko(lang) ? { isNetwork, title: tk, hint: hk } : { isNetwork, title: te, hint: he };
+}
 /** Translates raw Rust/reqwest/HTTP errors into clear Korean or English messages. */
 export function formatUserFriendlyError(raw: string, lang: Lang): FriendlyError {
   const rule = ERROR_RULES.find(([re]) => re.test(raw));
-  if (!rule) return { isNetwork: false, title: raw };
-  const [, isNetwork, tk, te, hk, he] = rule;
-  return ko(lang) ? { isNetwork, title: tk, hint: hk } : { isNetwork, title: te, hint: he };
+  return rule ? friendlyError(rule, lang) : { isNetwork: false, title: raw };
+}
+
+export function formatAccountError(raw: string, lang: Lang): FriendlyError {
+  return /토큰 갱신 거부 \(HTTP 400\b|OAuth 토큰이 없습니다|Claude API HTTP 403\b/i.test(raw)
+    ? friendlyError(SIGN_IN_EXPIRED, lang) : formatUserFriendlyError(raw, lang);
 }
 
 // ── Shared clock ────────────────────────────────────────────────────────────
 // One interval per cadence for the whole app; only the leaf components that
 // read `useNow` re-render on a tick, and ticks pause while the tab is hidden.
-type Ticker = { now: number; subs: Set<() => void>; id?: ReturnType<typeof setInterval> };
-const tickers = new Map<number, Ticker>();
+const tickers = new Map<number, ReturnType<typeof createTicker>>();
 const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
-function ticker(ms: number): Ticker {
+function createTicker(ms: number) {
+  let now = Date.now(), id: ReturnType<typeof setInterval> | undefined;
+  const subs = new Set<() => void>();
+  const emit = () => { now = Date.now(); subs.forEach(fn => fn()); };
+  const subscribe = (fn: () => void) => {
+    if (!subs.size) {
+      now = Date.now();
+      id = setInterval(() => { if (!hidden()) emit(); }, ms);
+    }
+    subs.add(fn);
+    return () => { if (subs.delete(fn) && !subs.size) clearInterval(id); };
+  };
+  return { subscribe, getSnapshot: () => now, emit };
+}
+export function ticker(ms: number) {
   let t = tickers.get(ms);
-  if (!t) tickers.set(ms, (t = { now: Date.now(), subs: new Set() }));
+  if (!t) tickers.set(ms, (t = createTicker(ms)));
   return t;
 }
-function emit(t: Ticker) { t.now = Date.now(); t.subs.forEach(fn => fn()); }
 if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => { if (!hidden()) tickers.forEach(emit); });
+  document.addEventListener('visibilitychange', () => { if (!hidden()) tickers.forEach(t => t.emit()); });
 }
 
 /** Current time (ms), refreshed every `ms` while the tab is visible. */
 export function useNow(ms = 60_000): number {
-  const t = ticker(ms);
-  return useSyncExternalStore(
-    fn => {
-      t.subs.add(fn);
-      if (!t.id) t.id = setInterval(() => { if (!hidden()) emit(t); }, ms);
-      return () => {
-        t.subs.delete(fn);
-        if (!t.subs.size && t.id) { clearInterval(t.id); t.id = undefined; }
-      };
-    },
-    () => t.now,
-  );
+  const { subscribe, getSnapshot } = ticker(ms);
+  return useSyncExternalStore(subscribe, getSnapshot);
 }
 
 /** Leaf countdown text: the only thing that re-renders on each tick. */

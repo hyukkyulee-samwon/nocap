@@ -79,25 +79,13 @@ pub(crate) fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     n.is_empty() || haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
-    (1..=day).rev().find_map(|d| NaiveDate::from_ymd_opt(year, month, d))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(year, month, 1).unwrap())
-}
-
 fn compute_next_renewal(billing: &BillingInfo, today: NaiveDate) -> (Option<NaiveDate>, Option<i64>) {
-    if let Some(date) = billing.next_renewal_date.as_deref()
-        .and_then(|raw| NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").ok())
-    {
+    if let Some(date) = billing.stored_renewal_date() {
         let days = (date - today).num_days();
         if days >= 0 || !billing.auto_renew { return (Some(date), Some(days)); }
     }
-    let Some(day) = billing.renewal_day else { return (None, None) };
-    let day = day.clamp(1, 31) as u32;
-    let cand = clamp_day(today.year(), today.month(), day);
-    let next = if cand >= today { cand }
-        else if today.month() == 12 { clamp_day(today.year() + 1, 1, day) }
-        else { clamp_day(today.year(), today.month() + 1, day) };
-    (Some(next), Some((next - today).num_days()))
+    let next = billing.next_renewal_from_day(today);
+    (next, next.map(|d| (d - today).num_days()))
 }
 
 fn local_end_of_day_utc_date(date: NaiveDate) -> Option<DateTime<Utc>> {
@@ -165,6 +153,46 @@ fn find_primary_windows_at(provider: ProviderKind, windows: &[QuotaWindow], now:
             rank
         })
         .unwrap_or((first_s, first_wk))
+}
+
+pub(crate) const AUTO_REDEEM_MIN_USED_PERCENT: f64 = 1.0;
+const CLAUDE_CLEAR_KEYS: &[&str] = &["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_overage_included", "seven_day_cowork", "seven_day_oauth_apps"];
+
+fn window_used_percent(w: &QuotaWindow) -> Option<f64> { w.used_percent.or_else(|| w.remaining_percent.map(|r| (100.0 - r).clamp(0.0, 100.0))).map(|u| u.clamp(0.0, 100.0)) }
+pub(crate) fn is_non_resettable_overage_window(w: &QuotaWindow) -> bool { w.id.eq_ignore_ascii_case("claude-extra-usage") || w.label.to_ascii_lowercase().contains("extra usage") }
+
+fn window_matches_claude_clear_key(w: &QuotaWindow, clear_key: &str) -> bool {
+    if is_non_resettable_overage_window(w) { return false; }
+    let (id, label) = (w.id.to_ascii_lowercase(), w.label.to_ascii_lowercase());
+    match clear_key {
+        "five_hour" => id == "five_hour" || is_primary_5h_window(w),
+        "seven_day" => id == "seven_day" || is_aggregate_weekly_window(w),
+        "seven_day_opus" => id == "seven_day_opus" || id.contains("opus") || label.contains("opus"),
+        "seven_day_sonnet" => id == "seven_day_sonnet" || id.contains("sonnet") || label.contains("sonnet"),
+        "seven_day_overage_included" => id.contains("fable") || id.contains("overage_included") || label.contains("fable"),
+        "seven_day_cowork" => id == "seven_day_cowork" || id.contains("cowork") || label.contains("cowork"),
+        "seven_day_oauth_apps" => id == "seven_day_oauth_apps" || id.contains("oauth") || label.contains("oauth"),
+        other => { let n = other.to_ascii_lowercase(); id == n || id.contains(&n) || label.contains(&n) }
+    }
+}
+
+pub(crate) fn credit_clears_exhausted_windows<'a>(provider: ProviderKind, credit: &BankedResetCredit, mut exhausted: impl Iterator<Item = &'a QuotaWindow>) -> bool {
+    provider != ProviderKind::Claude || !credit.clears.iter().any(|k| CLAUDE_CLEAR_KEYS.contains(&k.as_str()))
+        || exhausted.all(|w| credit.clears.iter().any(|k| window_matches_claude_clear_key(w, k)))
+}
+
+pub(crate) fn credit_redeemable_usage_windows(account: &AccountRecord, credit: &BankedResetCredit) -> Vec<(String, f64)> {
+    let mut ordered = account.windows.clone();
+    sort_windows_for_display(&mut ordered);
+    let candidates: Vec<&QuotaWindow> = match account.provider {
+        ProviderKind::Claude if !credit.clears.is_empty() => {
+            let m: Vec<_> = ordered.iter().filter(|w| credit.clears.iter().any(|k| window_matches_claude_clear_key(w, k))).collect();
+            if m.is_empty() && credit.clears.iter().any(|k| !CLAUDE_CLEAR_KEYS.contains(&k.as_str())) { ordered.iter().filter(|w| !is_non_resettable_overage_window(w)).collect() } else { m }
+        }
+        ProviderKind::Claude | ProviderKind::Codex => ordered.iter().filter(|w| !is_non_resettable_overage_window(w)).collect(),
+        ProviderKind::Antigravity => Vec::new(),
+    };
+    candidates.into_iter().filter_map(|w| window_used_percent(w).filter(|&u| u >= AUTO_REDEEM_MIN_USED_PERCENT).map(|u| (w.label.clone(), u))).collect()
 }
 
 pub(crate) fn claude_weekly_only_reason(ko: bool) -> &'static str {
@@ -494,7 +522,7 @@ struct AccountState<'a> {
     acc: &'a AccountRecord, now: DateTime<Utc>, ko: bool,
     session_mode: Session5hMode, session_win: Option<&'a QuotaWindow>, weekly_win: Option<&'a QuotaWindow>,
     session_rem: Option<f64>, weekly_rem: Option<f64>, banked: &'a [BankedResetCredit], est: &'a TokenEstimate,
-    next_renewal_date: Option<NaiveDate>, next_renewal_iso: Option<&'a str>, renewal_days_left: Option<i64>,
+    next_renewal_date: Option<NaiveDate>, renewal_days_left: Option<i64>,
     sub_end_at: Option<DateTime<Utc>>, subscription_ended: bool,
     earliest_banked_hours: Option<f64>, claude_cutoff_banked_count: usize, surviving_banked_count: usize,
     extra_balance: f64, prepaid_usd: f64, prepaid_deadline: Option<DateTime<Utc>>,
@@ -909,8 +937,10 @@ fn push_account_timeline(s: &AccountState<'_>, notes: &PolicyNotes, perks: &Acco
         });
     }
     if !s.subscription_ended {
-        timeline.extend(crate::perks::perk_credit_expiry_events(s.acc, perks, s.next_renewal_iso, s.now, ko));
-        timeline.extend(crate::perks::google_api_grant_reminder_events(s.acc, perks, s.next_renewal_iso, s.now, ko));
+        let today = s.now.with_timezone(&Local).date_naive();
+        let credit_date = s.next_renewal_date.map(|d| crate::api_credits::monthly_credit_date(&s.acc.billing, d, today, true).to_string());
+        timeline.extend(crate::perks::perk_credit_expiry_events(s.acc, perks, credit_date.as_deref(), s.now, ko));
+        timeline.extend(crate::perks::google_api_grant_reminder_events(s.acc, perks, credit_date.as_deref(), s.now, ko));
     }
 }
 
@@ -1107,7 +1137,8 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let weekly_12h = weekly_win.and_then(|w| w.resets_at).is_some_and(|r| r > now && (r - now).num_minutes() <= 12 * 60);
         let claude_cutoff_soon = claude_cutoff_banked_count > 0 && sub_end_at.is_some_and(|at| hours_until(at, now) <= 48.0);
         let has_usable_banked_now = !subscription_ended && !global_24h && banked.iter().any(|b| {
-            if b.usable_now == Some(false) { false }
+            let exhausted = session_win.filter(|_| is_session_empty).into_iter().chain(weekly_win.filter(|_| is_weekly_empty));
+            if b.usable_now == Some(false) || !credit_clears_exhausted_windows(acc.provider, b, exhausted) { false }
             else if is_weekly_empty { !weekly_elapsed && (!weekly_12h || (claude_cutoff_soon && b.cutoff_by_subscription == Some(true))) }
             else if is_session_empty { !session_elapsed && !weekly_elapsed && b.usable_now == Some(true) && effective_banked_expiry(b).is_some_and(|e| hours_until(e, now) <= 24.0) }
             else { false }
@@ -1119,7 +1150,7 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
 
         let state = AccountState {
             acc, now, ko, session_mode, session_win, weekly_win, session_rem, weekly_rem,
-            banked: &banked, est: &token_est, next_renewal_date, next_renewal_iso: next_renewal_iso.as_deref(),
+            banked: &banked, est: &token_est, next_renewal_date,
             renewal_days_left, sub_end_at, subscription_ended, earliest_banked_hours,
             claude_cutoff_banked_count, surviving_banked_count, extra_balance, prepaid_usd, prepaid_deadline,
             has_usable_quota, has_usable_banked_now, missing_primary_quota, active_global_reset, native_app_note: &native_app_note,
@@ -1344,7 +1375,7 @@ mod tests {
     #[test]
     fn perk_credit_expiry_uses_the_renewal_and_only_monthly_credits() {
         let mut store = PersistedStore { default_country: Some("US".into()), ..Default::default() };
-        for (id, p, plan, days) in [("codex", Codex, "Pro 200", 2), ("claude", Claude, "Ultra", 35), ("google", Antigravity, "20 TB", 7), ("ended", Codex, "Pro 200", 0), ("disabled", Claude, "Ultra", 2), ("later", Codex, "Pro 200", 36)] {
+        for (id, p, plan, days) in [("codex", Codex, "Pro 200", 2), ("claude", Claude, "Ultra", 35), ("google", Antigravity, "20 TB", 7), ("ended", Codex, "Pro 200", 0), ("disabled", Claude, "Ultra", 2)] {
             let mut acc = make_account_at(policy_now(), id, p, plan, 50.0, 96, &[]);
             acc.enabled = id != "disabled";
             acc.billing.auto_renew = id != "ended";
@@ -1352,12 +1383,116 @@ mod tests {
             store.accounts.push(acc);
         }
         let d = build_dashboard_at(&store, NewsSnapshot::default(), "en", policy_now());
-        for (id, perk, days, val) in [("codex", "openai_api_credits", 2, Some(200.0)), ("claude", "claude_api_credits", 35, Some(200.0)), ("google", "google_flow_credits", 7, None)] {
+        for (id, perk, days, val) in [("codex", "openai_api_credits", 2, Some(200.0)), ("claude", "claude_api_credits", 4, Some(200.0)), ("google", "google_flow_credits", 7, None)] {
             let (e, date) = (event(&d, id, "perk_credit_expiry"), billing_iso(days));
             assert_eq!((&e.id, e.at, e.value_usd), (&format!("tl-perk-{id}-{perk}-{date}"), local_end_of_day_utc(&date).unwrap(), val));
         }
         assert_eq!(d.accounts.iter().find(|a| a.id == "google").unwrap().perks.monthly_api_credit_usd, 40.0);
         assert_eq!(d.timeline.iter().filter(|e| e.kind == "perk_credit_expiry").count(), 3);
+
+        // The 35-day cutoff applies to the credit deadline itself, before any subscription dates are considered.
+        let claude = &store.accounts[1];
+        let perks = &d.accounts.iter().find(|a| a.id == claude.id).unwrap().perks;
+        let reminders = |days| crate::perks::perk_credit_expiry_events(claude, perks, Some(&billing_iso(days)), policy_now(), false);
+        assert_eq!(reminders(35)[0].at, local_end_of_day_utc(&billing_iso(35)).unwrap());
+        assert!(reminders(36).is_empty());
+    }
+
+    #[test]
+    fn yearly_renewal_stays_separate_from_monthly_perk_deadlines_through_expiry_day() {
+        let expiry = local_end_of_day_utc("2027-08-15").unwrap();
+        let mut store = PersistedStore { default_country: Some("US".into()), ..Default::default() };
+        for (id, provider, plan) in [("codex", Codex, "Pro 200"), ("google", Antigravity, "20 TB")] {
+            let mut acc = make_account_at(expiry, id, provider, plan, 50.0, 96, &[]);
+            acc.billing.next_renewal_date = Some("2027-09-15".into());
+            store.accounts.push(acc);
+        }
+        for days in [5, 2, 0] {
+            let now = expiry - Duration::days(days);
+            let dash = build_dashboard_at(&store, NewsSnapshot::default(), "en", now);
+            assert_eq!(event(&dash, "codex", "perk_credit_expiry").at, expiry);
+            assert_eq!(event(&dash, "google", "perk_grant_expiry").at, expiry);
+            if days == 5 {
+                assert!(!dash.timeline.iter().any(|e| e.kind == "renewal"));
+            } else {
+                assert_eq!(event(&dash, "codex", "renewal").at.date_naive().to_string(), "2027-09-15");
+            }
+            assert_eq!(dash.accounts[0].next_renewal_iso.as_deref(), Some("2027-09-15"));
+            assert_eq!(dash.accounts[0].renewal_days_left, Some(31 + days));
+        }
+    }
+
+    #[test]
+    fn day_only_no_renew_stays_ended_after_the_displayed_date() {
+        let mut acc = make_account("manual", Claude, "Pro", 80.0, 96, &[]);
+        acc.source = AccountSource::Manual;
+        acc.billing.renewal_day = Some(31);
+        let today = Local::now().date_naive();
+        let end = compute_next_renewal(&acc.billing, today).0.unwrap();
+        assert_eq!(acc.billing.next_renewal_from_day(NaiveDate::from_ymd_opt(2028, 2, 1).unwrap()), NaiveDate::from_ymd_opt(2028, 2, 29));
+        acc.billing.apply_edit(Some(false), None);
+        assert_eq!(acc.billing.next_renewal_date, Some(end.to_string()));
+        let after = local_end_of_day_utc_date(end).unwrap() + Duration::hours(12);
+        let dash = build_dashboard_at(&PersistedStore { accounts: vec![acc.clone()], ..Default::default() }, NewsSnapshot::default(), "en", after);
+        assert_eq!((dash.accounts[0].renewal_days_left, dash.summary.total_available_tokens), (Some(-1), 0));
+        assert!(dash.recommendations.is_empty());
+        acc.billing.apply_edit(Some(true), None);
+        let later = after.with_timezone(&Local).date_naive();
+        let displayed = compute_next_renewal(&acc.billing, later).0.unwrap();
+        assert!(displayed > end);
+        acc.billing.apply_edit_at(Some(false), None, later);
+        assert_eq!(acc.billing.next_renewal_date, Some(displayed.to_string()));
+        let dash = build_dashboard_at(&PersistedStore { accounts: vec![acc], ..Default::default() }, NewsSnapshot::default(), "en", after);
+        assert!(dash.summary.total_available_tokens > 0 && !dash.recommendations.is_empty());
+    }
+
+    #[test]
+    fn a_new_renewal_day_replaces_only_the_date_the_old_day_gave() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 10).unwrap();
+        let saved = |renewing| BillingInfo {
+            renewal_day: Some(15), next_renewal_date: Some("2027-01-15".into()), auto_renew: renewing, manual_auto_renew: true, ..Default::default()
+        };
+        let edit = |renewing: bool, day: Option<u8>, date: &str| {
+            let mut billing = saved(renewing);
+            billing.apply_edit_at(None, Some(BillingInfo { renewal_day: day, next_renewal_date: Some(date.into()), ..Default::default() }), today);
+            (compute_next_renewal(&billing, today).0.map(|d| d.to_string()), billing.next_renewal_date)
+        };
+        let on = |shown: &str, stored: Option<&str>| (Some(shown.to_string()), stored.map(str::to_string));
+        assert_eq!(edit(false, Some(20), "2027-01-15"), on("2027-01-20", Some("2027-01-20")));
+        assert_eq!(edit(true, Some(20), "2027-01-15"), on("2027-01-20", None));
+        // A date chosen in the same edit, or an unchanged day, stays.
+        assert_eq!(edit(false, Some(20), "2027-01-28"), on("2027-01-28", Some("2027-01-28")));
+        assert_eq!(edit(false, Some(15), "2027-01-15"), on("2027-01-15", Some("2027-01-15")));
+        // So does the date when only the day is cleared: no new day replaces it.
+        for renewing in [false, true] {
+            assert_eq!(edit(renewing, None, "2027-01-15"), on("2027-01-15", Some("2027-01-15")));
+        }
+        let mut chosen = BillingInfo { next_renewal_date: Some("2027-03-01".into()), ..saved(false) };
+        chosen.apply_edit_at(None, Some(BillingInfo { renewal_day: Some(20), ..chosen.clone() }), today);
+        assert_eq!(chosen.next_renewal_date.as_deref(), Some("2027-03-01"));
+    }
+
+    #[test]
+    fn cancellation_only_replaces_a_past_date_on_a_renewing_monthly_plan() {
+        let today = NaiveDate::from_ymd_opt(2027, 1, 16).unwrap();
+        for (day, date, renewing, expected) in [
+            (Some(15), "2027-01-15", true, "2027-02-15"),
+            (Some(15), "2027-03-01", true, "2027-03-01"),
+            (Some(15), "2027-01-16", true, "2027-01-16"),
+            (None, "2027-01-15", true, "2027-01-15"),
+            (Some(15), "2027-01-15", false, "2027-01-15"),
+        ] {
+            let mut billing = BillingInfo { renewal_day: day, next_renewal_date: Some(date.into()), auto_renew: renewing, ..Default::default() };
+            billing.apply_edit_at(Some(false), None, today);
+            assert_eq!(billing.next_renewal_date.as_deref(), Some(expected));
+        }
+        // The editor always sends its date: an untouched one is outdated, a typed one is the real end.
+        for (sent, expected) in [("2027-01-15", "2027-02-15"), ("2027-01-10", "2027-01-10")] {
+            let mut billing = BillingInfo { renewal_day: Some(15), next_renewal_date: Some("2027-01-15".into()), ..Default::default() };
+            let edit = BillingInfo { next_renewal_date: Some(sent.into()), ..billing.clone() };
+            billing.apply_edit_at(Some(false), Some(edit), today);
+            assert_eq!(billing.next_renewal_date.as_deref(), Some(expected));
+        }
     }
 
     #[test]

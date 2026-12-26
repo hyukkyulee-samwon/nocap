@@ -52,18 +52,24 @@ pub fn mask_chat_id(chat_id: i64) -> String {
     if s.len() <= 4 { "••••".into() } else { format!("{}•••{}", &s[..2], &s[s.len() - 2..]) }
 }
 
+pub fn pairing_token<'a>(sent: &'a str, stored: Option<&'a str>) -> Option<&'a str> {
+    [Some(sent), stored].into_iter().flatten().map(str::trim).find(|s| !s.is_empty())
+}
+
 pub fn build_public_status(
     cfg: &TelegramSettings,
-    pairing: bool,
     pairing_nonce: Option<&str>,
     last_error: Option<String>,
 ) -> PublicTelegramStatus {
-    let connected = cfg.bot_token.as_deref().is_some_and(|s| !s.is_empty()) && cfg.chat_id.is_some();
-    let deep_link = cfg.bot_username.as_deref().filter(|s| !s.is_empty()).map(|u| {
-        pairing_nonce.filter(|n| !n.is_empty()).map_or_else(|| format!("https://t.me/{u}"), |n| format!("https://t.me/{u}?start={n}"))
+    let has_token = cfg.bot_token.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let connected = has_token && cfg.chat_id.is_some();
+    let nonce = pairing_nonce.filter(|n| has_token && !connected && !n.is_empty());
+    let pairing_expired = has_token && !connected && nonce.is_none();
+    let deep_link = cfg.bot_username.as_deref().filter(|s| !s.is_empty() && !pairing_expired).map(|u| {
+        nonce.map_or_else(|| format!("https://t.me/{u}"), |n| format!("https://t.me/{u}?start={n}"))
     });
     PublicTelegramStatus {
-        enabled: cfg.enabled, connected, pairing, bot_username: cfg.bot_username.clone(), deep_link,
+        enabled: cfg.enabled, connected, pairing: nonce.is_some(), pairing_expired, bot_username: cfg.bot_username.clone(), deep_link,
         chat_label: cfg.chat_label.clone(), chat_id_masked: cfg.chat_id.map(mask_chat_id),
         notify_alerts: cfg.notify_alerts, notify_sessions: cfg.notify_sessions,
         allow_remote_commands: cfg.allow_remote_commands, last_error,
@@ -224,6 +230,52 @@ pub const TELEGRAM_CALLBACK_DATA_MAX_BYTES: usize = 64;
 
 pub fn is_authorized_remote_command(cfg: &TelegramSettings, chat_id: i64) -> bool {
     cfg.enabled && cfg.allow_remote_commands && cfg.chat_id == Some(chat_id)
+}
+
+#[derive(Default)]
+pub struct UpdateCursor {
+    token: String,
+    offset: i64,
+    drained: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum UpdateRequest {
+    Wait,
+    Drain,
+    Poll(i64, u64),
+}
+
+impl UpdateCursor {
+    pub fn next_request(&mut self, cfg: &TelegramSettings, pairing: bool) -> UpdateRequest {
+        let token = cfg.bot_token.as_deref().unwrap_or_default().trim();
+        if self.token != token { *self = Self { token: token.to_owned(), ..Default::default() }; }
+        if token.is_empty() || (!cfg.enabled && !pairing) {
+            self.drained = false;
+            UpdateRequest::Wait
+        } else if pairing || cfg.chat_id.is_none() {
+            UpdateRequest::Poll(self.offset, 5)
+        } else if !self.drained {
+            UpdateRequest::Drain
+        } else {
+            UpdateRequest::Poll(self.offset, 25)
+        }
+    }
+
+    pub fn token(&self) -> &str { &self.token }
+
+    pub fn finish_drain(&mut self, result: Result<Vec<Value>, String>) -> Result<(), String> {
+        let stale = result?;
+        if let Some(uid) = stale.last().and_then(|u| u.get("update_id")).and_then(Value::as_i64) {
+            self.offset = uid + 1;
+        }
+        self.drained = true;
+        Ok(())
+    }
+
+    pub fn advance(&mut self, update: &Value) {
+        if let Some(uid) = update.get("update_id").and_then(Value::as_i64) { self.offset = self.offset.max(uid + 1); }
+    }
 }
 
 /// Compact deterministic Telegram `callback_data` (22 bytes, well under Telegram's 64-byte cap)
@@ -542,6 +594,59 @@ mod tests {
     }
 
     const FIXTURE_TOKEN: &str = "123456:FIXTURE-not-a-real-bot-token";
+
+    #[test]
+    fn pairing_token_prefers_input_and_can_renew_without_resending_it() {
+        assert_eq!(pairing_token(" new ", Some(FIXTURE_TOKEN)), Some("new"));
+        assert_eq!(pairing_token("", Some(FIXTURE_TOKEN)), Some(FIXTURE_TOKEN));
+        assert_eq!(pairing_token(" ", None), None);
+        assert_eq!(pairing_token("", Some(" ")), None);
+    }
+
+    #[test]
+    fn pairing_link_requires_a_live_code_until_connected() {
+        let mut cfg = TelegramSettings::default();
+        let empty = build_public_status(&cfg, None, None);
+        assert!(!empty.connected && !empty.pairing && !empty.pairing_expired);
+        cfg.bot_token = Some(FIXTURE_TOKEN.into());
+        cfg.bot_username = Some("fixture".into());
+        let live = build_public_status(&cfg, Some("code"), None);
+        assert!(live.pairing && !live.pairing_expired && !live.connected);
+        assert_eq!(live.deep_link.as_deref(), Some("https://t.me/fixture?start=code"));
+        assert!(!json!(live).to_string().contains(FIXTURE_TOKEN));
+        let expired = build_public_status(&cfg, None, None);
+        assert!(!expired.pairing && expired.pairing_expired && !expired.connected && expired.deep_link.is_none());
+        cfg.chat_id = Some(7);
+        let connected = build_public_status(&cfg, None, None);
+        assert!(!connected.pairing && !connected.pairing_expired && connected.connected);
+        assert_eq!(connected.deep_link.as_deref(), Some("https://t.me/fixture"));
+    }
+
+    #[test]
+    fn remote_poll_waits_for_a_successful_drain_on_start_reenable_and_token_change() {
+        use UpdateRequest::*;
+        let mut cfg = TelegramSettings { enabled: true, bot_token: Some(FIXTURE_TOKEN.into()), chat_id: Some(7), ..Default::default() };
+        let mut cursor = UpdateCursor::default();
+        assert_eq!(cursor.next_request(&cfg, false), Drain);
+        assert_eq!(cursor.finish_drain(Err("offline".into())), Err("offline".into()));
+        assert_eq!(cursor.next_request(&cfg, false), Drain);
+        cursor.finish_drain(Ok(vec![json!({"update_id": 42})])).unwrap();
+        assert_eq!(cursor.next_request(&cfg, false), Poll(43, 25));
+        cursor.advance(&json!({"update_id": 44}));
+        assert_eq!(cursor.next_request(&cfg, false), Poll(45, 25));
+        cfg.enabled = false;
+        assert_eq!(cursor.next_request(&cfg, false), Wait);
+        cfg.enabled = true;
+        assert_eq!(cursor.next_request(&cfg, false), Drain);
+        cursor.finish_drain(Ok(vec![])).unwrap();
+        assert_eq!(cursor.next_request(&cfg, false), Poll(45, 25));
+        cfg.bot_token = Some("different".into());
+        assert_eq!(cursor.next_request(&cfg, false), Drain);
+        assert_eq!(cursor.next_request(&cfg, true), Poll(0, 5));
+        assert_eq!(cursor.next_request(&cfg, false), Drain);
+        cursor.finish_drain(Ok(vec![])).unwrap();
+        assert_eq!(cursor.next_request(&cfg, false), Poll(0, 25));
+    }
 
     #[test]
     fn scrub_token_covers_plain_encoded_short_and_empty_tokens() {

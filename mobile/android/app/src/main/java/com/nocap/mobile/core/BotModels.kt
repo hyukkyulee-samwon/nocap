@@ -354,6 +354,12 @@ data class RemoteNeedsYouItem(
     val statusKind: NeedsYouStatusKind get() = NeedsYouStatusKind.fromWire(status)
     val isPending: Boolean get() = statusKind == NeedsYouStatusKind.Pending
 
+    fun needsConfirmation(actionId: String): Boolean = when (actionId) {
+        "merge_worktree" -> true
+        "discard_worktree", "dismiss" -> !worktreeBranch.isNullOrBlank()
+        else -> false
+    }
+
     fun sanitized(): RemoteNeedsYouItem = copy(
         wireProject = project,
         wireCwd = null,

@@ -58,18 +58,12 @@ fn launch_agent_plist_in(home: &Path, label: &str) -> PathBuf {
     home.join("Library/LaunchAgents").join(format!("{label}.plist"))
 }
 
-fn launch_agent_plist_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| launch_agent_plist_in(&h, LAUNCH_AGENT_LABEL))
-}
-
-fn legacy_launch_agent_plist_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| launch_agent_plist_in(&h, LEGACY_LAUNCH_AGENT_LABEL))
+fn launch_at_login_enabled_in(home: &Path) -> bool {
+    [LAUNCH_AGENT_LABEL, LEGACY_LAUNCH_AGENT_LABEL].iter().any(|label| launch_agent_plist_in(home, label).exists())
 }
 
 pub fn is_launch_at_login_enabled() -> bool {
-    cfg!(target_os = "macos")
-        && (launch_agent_plist_path().is_some_and(|p| p.exists())
-            || legacy_launch_agent_plist_path().is_some_and(|p| p.exists()))
+    cfg!(target_os = "macos") && dirs::home_dir().as_deref().is_some_and(launch_at_login_enabled_in)
 }
 
 #[cfg(target_os = "macos")]
@@ -99,69 +93,50 @@ fn build_launch_agent_plist(target: &Path) -> String {
     )
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn launchctl_gui_domain() -> String {
-    unsafe extern "C" { fn getuid() -> u32; }
-    format!("gui/{}", unsafe { getuid() })
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn launchctl_bootout(domain: &str, label: &str) {
-    let _ = std::process::Command::new("/bin/launchctl")
-        .args(["bootout", &format!("{domain}/{label}")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn launchctl_bootstrap(domain: &str, plist_path: &Path) {
-    match std::process::Command::new("/bin/launchctl")
-        .arg("bootstrap")
-        .arg(domain)
-        .arg(plist_path)
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) if !out.status.success() => {
-            tracing::warn!(
-                "launchctl bootstrap {} failed (status={}): {}",
-                plist_path.display(),
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Err(e) => tracing::warn!("launchctl bootstrap error: {e}"),
-        _ => {}
-    }
+#[cfg(target_os = "macos")]
+fn resolve_app_bundle_for_autostart(exe: &Path) -> PathBuf {
+    let apps = PathBuf::from("/Applications/nocap.app");
+    if apps.is_dir() { return apps; }
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if let Some(app) = exe.ancestors().find(|a| is_app_bundle(a)) { return app.to_path_buf(); }
+    exe.ancestors().nth(3).map(|r| r.join("nocap.app")).filter(|p| p.is_dir()).unwrap_or(exe)
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_app_bundle_for_autostart() -> Option<PathBuf> {
-    let apps = PathBuf::from("/Applications/nocap.app");
-    if apps.is_dir() { return Some(apps); }
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors().find(|a| is_app_bundle(a)).map(Path::to_path_buf)
-        .or_else(|| exe.ancestors().nth(3).map(|r| r.join("nocap.app")).filter(|p| p.is_dir()))
-        .or(Some(exe))
+fn launch_agent_program(plist: &str) -> Option<PathBuf> {
+    let (_, args) = plist.split_once("<key>ProgramArguments</key>")?;
+    let (array, _) = args.split_once("</array>")?;
+    let (_, first) = array.split_once("<string>")?;
+    let (path, _) = first.split_once("</string>")?;
+    (!path.is_empty()).then(|| PathBuf::from(path.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")))
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_launch_agent_in(home: &Path, target: &Path) -> Result<(), String> {
+    if !launch_agent_plist_in(home, LEGACY_LAUNCH_AGENT_LABEL).try_exists().map_err(|e| e.to_string())? {
+        let plist = launch_agent_plist_in(home, LAUNCH_AGENT_LABEL);
+        if !plist.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+        let xml = std::fs::read_to_string(plist).map_err(|e| e.to_string())?;
+        let program = launch_agent_program(&xml).ok_or("missing login item ProgramArguments")?;
+        if program.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    }
+    write_or_remove_launch_agent_in(home, Some(target))
 }
 
 #[cfg(target_os = "macos")]
 #[optimize(size)]
-fn write_or_remove_launch_agent_in(home: &Path, target: Option<&Path>, enabled: bool) -> Result<(PathBuf, bool), String> {
+fn write_or_remove_launch_agent_in(home: &Path, target: Option<&Path>) -> Result<(), String> {
     let plist_path = launch_agent_plist_in(home, LAUNCH_AGENT_LABEL);
     let legacy_path = launch_agent_plist_in(home, LEGACY_LAUNCH_AGENT_LABEL);
-    if legacy_path.exists() { let _ = std::fs::remove_file(&legacy_path); }
-    if !enabled {
-        if plist_path.exists() { std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?; }
-        return Ok((plist_path, false));
+    if let Some(target) = target {
+        let plist = build_launch_agent_plist(target);
+        if let Some(p) = plist_path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
+        std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
+    } else if plist_path.exists() {
+        std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
     }
-    let target = target.ok_or("cannot resolve nocap.app path")?;
-    let plist = build_launch_agent_plist(target);
-    if let Some(p) = plist_path.parent() { std::fs::create_dir_all(p).map_err(|e| e.to_string())?; }
-    std::fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
-    Ok((plist_path, true))
+    if legacy_path.exists() { std::fs::remove_file(&legacy_path).map_err(|e| e.to_string())?; }
+    Ok(())
 }
 
 #[optimize(size)]
@@ -170,21 +145,10 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         let home = dirs::home_dir().ok_or("cannot resolve home directory")?;
-        #[cfg(not(test))]
-        let domain = launchctl_gui_domain();
-        #[cfg(not(test))]
-        {
-            launchctl_bootout(&domain, LEGACY_LAUNCH_AGENT_LABEL);
-            launchctl_bootout(&domain, LAUNCH_AGENT_LABEL);
-        }
-        let target = enabled.then(resolve_app_bundle_for_autostart).flatten();
-        let (plist_path, active) = write_or_remove_launch_agent_in(&home, target.as_deref(), enabled)?;
-        #[cfg(not(test))]
-        if active {
-            launchctl_bootstrap(&domain, &plist_path);
-        }
-        let _ = &plist_path;
-        Ok(active)
+        // launchd reads this at login. Loading or unloading the job now can replace or stop a live app.
+        let target = if enabled { Some(resolve_app_bundle_for_autostart(&std::env::current_exe().map_err(|e| e.to_string())?)) } else { None };
+        write_or_remove_launch_agent_in(&home, target.as_deref())?;
+        Ok(enabled)
     }
 }
 
@@ -282,8 +246,8 @@ pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
         }
     }
     #[cfg(all(target_os = "macos", not(test)))]
-    if legacy_launch_agent_plist_path().is_some_and(|p| p.exists()) {
-        let _ = set_launch_at_login(true);
+    if let Err(e) = refresh_launch_agent_in(&home, &resolve_app_bundle_for_autostart(&exe)) {
+        tracing::warn!("Could not repair nocap login item: {e}");
     }
     Ok((primary_link.display().to_string(), installed))
 }
@@ -335,8 +299,9 @@ mod tests {
         let legacy = launch_agent_plist_in(&tmp, LEGACY_LAUNCH_AGENT_LABEL);
         std::fs::write(&legacy, "legacy").unwrap();
 
-        let (plist, active) = write_or_remove_launch_agent_in(&tmp, Some(Path::new("/Applications/nocap.app")), true).unwrap();
-        assert!(active);
+        let plist = launch_agent_plist_in(&tmp, LAUNCH_AGENT_LABEL);
+        write_or_remove_launch_agent_in(&tmp, Some(Path::new("/Applications/nocap.app"))).unwrap();
+        assert!(launch_at_login_enabled_in(&tmp));
         assert_eq!(plist.file_name().and_then(|n| n.to_str()), Some("local.nocap.app.plist"));
         assert!(!legacy.exists(), "legacy com.nocap.app.plist must be removed");
         let content = std::fs::read_to_string(&plist).unwrap();
@@ -344,9 +309,48 @@ mod tests {
         assert!(!content.contains("com.nocap.app"));
         assert!(content.contains("/Applications/nocap.app/Contents/MacOS/nocap"));
 
-        let (_, active_off) = write_or_remove_launch_agent_in(&tmp, None, false).unwrap();
-        assert!(!active_off && !plist.exists());
+        write_or_remove_launch_agent_in(&tmp, None).unwrap();
+        assert!(!launch_at_login_enabled_in(&tmp) && !plist.exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setup_respects_disabled_login_and_updates_a_moved_bundle() {
+        let home = std::env::temp_dir().join(format!("nocap-login-{}", uuid::Uuid::new_v4()));
+        let plist = launch_agent_plist_in(&home, LAUNCH_AGENT_LABEL);
+        let legacy = launch_agent_plist_in(&home, LEGACY_LAUNCH_AGENT_LABEL);
+        let old = home.join("Applications/<nocap> & &lt;.app");
+        let moved = home.join("New & Moved.app");
+        let server = home.join("target/release/nocap");
+        std::fs::create_dir_all(old.join("Contents/MacOS")).unwrap();
+        std::fs::write(old.join("Contents/MacOS/nocap"), "app").unwrap();
+        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+        std::fs::write(&server, "server").unwrap();
+
+        refresh_launch_agent_in(&home, &server).unwrap();
+        assert!(!launch_at_login_enabled_in(&home));
+        write_or_remove_launch_agent_in(&home, Some(&old)).unwrap();
+        let original = std::fs::read(&plist).unwrap();
+        refresh_launch_agent_in(&home, &server).unwrap();
+        assert_eq!(std::fs::read(&plist).unwrap(), original);
+
+        std::fs::rename(&old, &moved).unwrap();
+        refresh_launch_agent_in(&home, &moved).unwrap();
+        let out = std::process::Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-"]).arg(&plist).output().unwrap();
+        assert!(out.status.success());
+        let job: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(job["ProgramArguments"], serde_json::json!([moved.join("Contents/MacOS/nocap"), "--background"]));
+        assert_eq!(job["RunAtLoad"], true);
+        assert_eq!(job["KeepAlive"], false);
+
+        write_or_remove_launch_agent_in(&home, None).unwrap();
+        refresh_launch_agent_in(&home, &moved).unwrap();
+        assert!(!launch_at_login_enabled_in(&home));
+        std::fs::write(&legacy, "legacy").unwrap();
+        refresh_launch_agent_in(&home, &moved).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), build_launch_agent_plist(&moved));
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

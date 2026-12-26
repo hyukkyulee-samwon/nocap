@@ -41,6 +41,13 @@ class MobileAlertRulesTest {
             statuses.zipWithNext(MobileAlertRules::enteredRepair))
     }
 
+    @Test fun remindersClearOnlyOnEntryIntoAuthRevoked() {
+        val statuses = listOf("connected", "repair_required", "update_required", "disconnected",
+            "auth_revoked", "auth_revoked", "connected", "auth_revoked")
+        assertEquals(listOf(false, false, false, true, false, false, true),
+            statuses.zipWithNext(MobileAlertRules::enteredAuthRevoked))
+    }
+
     private fun alert(
         seq: Int,
         category: MobileAlertCategory = MobileAlertCategory.SessionDone,
@@ -59,6 +66,24 @@ class MobileAlertRulesTest {
             MobileAlertCategory.QuotaReset -> MobileAlertTarget("quotas")
         },
     )
+
+    @Test fun chatAndInboxAlertsUseThePhoneLanguageAndKeepBotAndQuotaDetails() {
+        for (kind in listOf("thread", "inbox")) {
+            val done = alert(11).copy(target = MobileAlertTarget(kind))
+            val approval = done.copy(category = MobileAlertCategory.ApprovalNeeded)
+            assertEquals("작업 완료" to "응답이 완료되었습니다.", MobileAlertRules.alertText(done, true))
+            assertEquals("Task finished" to "The reply is ready.", MobileAlertRules.alertText(done, false))
+            assertEquals("승인 요청" to "승인할 요청이 있습니다.", MobileAlertRules.alertText(approval, true))
+            assertEquals("Approval needed" to "A request is waiting for your approval.", MobileAlertRules.alertText(approval, false))
+        }
+        val bot = alert(12, MobileAlertCategory.ApprovalNeeded).copy(target = MobileAlertTarget("bots"), body = "Review changes")
+        val quota = alert(13, MobileAlertCategory.QuotaReset).copy(body = "5h reset")
+        for (detail in listOf(bot, quota, quota.copy(target = MobileAlertTarget("inbox")))) {
+            for (korean in listOf(true, false)) {
+                assertEquals(detail.title to detail.body, MobileAlertRules.alertText(detail, korean))
+            }
+        }
+    }
 
     @Test fun firstEnrollmentSeedsHeadAndTenRecentIdsWithoutPosting() {
         val history = (1..10).map { alert(it) }

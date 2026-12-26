@@ -597,10 +597,6 @@ fn local_config_path(home: &Path) -> PathBuf {
     if matches!(primary.try_exists(), Ok(false)) { home.join(".claude/.claude.json") } else { primary }
 }
 
-pub fn read_active_local_identity() -> (Option<String>, Option<String>) {
-    let id = read_active_local_full_identity();
-    (id.org_uuid, id.email)
-}
 pub fn read_active_local_full_identity() -> ActiveLocalIdentity {
     dirs::home_dir().map(|h| effective_local_identity_at(&local_config_path(&h))).unwrap_or_default()
 }
@@ -941,6 +937,10 @@ pub fn matches_active_local_identity(account: &AccountRecord, active: &ActiveLoc
     local_identity_match(account, active) == LocalIdentityMatch::Match
 }
 
+pub(crate) fn conflicts_with_local_identity(account: &AccountRecord, active: &ActiveLocalIdentity) -> bool {
+    local_identity_match(account, active) == LocalIdentityMatch::Mismatch
+}
+
 #[derive(PartialEq, Eq)]
 enum LocalIdentityMatch { Match, Mismatch, Unknown }
 
@@ -1248,11 +1248,13 @@ fn apply_profile_billing(profile: &Value, account: &mut AccountRecord) {
         !billing_fields(&secs, &["subscription_status", "status"]).any(|v| nonempty(v.as_str()).is_some()) && account.billing.auto_renew
     });
     if let Some(d) = exact_billing_date(&secs, auto_renew) {
-        (account.billing.renewal_day, account.billing.next_renewal_date, account.billing.auto_renew, account.billing.renewal_source) = (Some(d.day() as u8), Some(d.to_string()), auto_renew, Some("api".into()));
+        account.billing.sync_auto_renew(auto_renew, false);
+        (account.billing.renewal_day, account.billing.next_renewal_date, account.billing.renewal_source) = (Some(d.day() as u8), Some(d.to_string()), Some("api".into()));
         return;
     }
     if !matches!(account.billing.renewal_source.as_deref(), None | Some("api_anchor")) { return; }
-    account.billing.auto_renew = auto_renew;
+    account.billing.sync_auto_renew(auto_renew, false);
+    if !account.billing.auto_renew && account.billing.next_renewal_date.is_some() { return; }
     if let Some(dt) = org.get("subscription_created_at").and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
         if profile.pointer("/account/created_at").and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).is_some_and(|a| (dt - a).num_seconds().abs() <= 120) {
             if account.billing.renewal_source.as_deref() == Some("api_anchor") {
@@ -2512,6 +2514,16 @@ mod tests {
         let mut acc = fixture_account();
         apply_profile_billing(&prof, &mut acc);
         assert_eq!(acc.billing.renewal_source.as_deref(), Some("api_anchor"));
+        let mut toggled = acc.clone();
+        toggled.billing.apply_edit(Some(false), None);
+        let end = toggled.billing.next_renewal_date.clone().unwrap();
+        toggled.billing.apply_edit(None, Some(crate::models::BillingInfo {
+            country: Some("KR".into()), auto_renew: true, ..toggled.billing.clone()
+        }));
+        apply_profile_billing(&prof, &mut toggled);
+        assert_eq!(toggled.billing.next_renewal_date, Some(end));
+        apply_profile_billing(&json!({"organization":{"subscription_status":"active","next_billing_date":"2027-01-07"}}), &mut toggled);
+        assert_eq!((toggled.billing.next_renewal_date.as_deref(), toggled.billing.auto_renew), (Some("2027-01-07"), false));
         prof["account"] = json!({"created_at": "2024-08-15T10:58:00Z"});
         apply_profile_billing(&prof, &mut acc);
         assert_eq!((acc.billing.renewal_source, acc.billing.renewal_day, acc.billing.next_renewal_date), (None, None, None));

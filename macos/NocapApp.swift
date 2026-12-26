@@ -21,10 +21,27 @@ struct TRPendingNotification: Decodable {
             || action == "bot_run_done" || action.hasPrefix("bot_run_done:")
     }
 
+    var isChatAction: Bool { action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") }
+
+    /// The popover hides chat, bot and account names in privacy mode, so a notification must not spell them out either.
+    func displayText(privacyMode: Bool, accounts: [TRAccount]?) -> (title: String, body: String) {
+        guard privacyMode else { return (title, body) }
+        if isBotAction || isChatAction {
+            // The title reads "<event> · <project or bot>"; the body is the opening prompt, a command or a run summary.
+            return (title.components(separatedBy: " · ")[0], body.isEmpty ? "" : t("클릭해서 확인하세요.", "Click to open."))
+        }
+        // The first notification drain can finish before the dashboard supplies account names.
+        if accounts == nil && action != "open_update" {
+            return ("nocap", t("클릭해서 확인하세요.", "Click to open."))
+        }
+        let labels = (accounts ?? []).map { (label: $0.label, provider: $0.provider) }
+        return (maskedAccountText(labels, title), maskedAccountText(labels, body))
+    }
+
     var threadIdentifier: String {
         if isBotAction { return "nocap.bots" }
         if title.contains("리셋권") { return "nocap.auto_redeem" }
-        if action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") { return "nocap.session" }
+        if isChatAction { return "nocap.session" }
         if action == "open_update" || action.hasPrefix("switch_account:") || title.contains("자동 페일오버") { return "nocap.system" }
         return "nocap.quota"
     }
@@ -68,7 +85,7 @@ struct TRNeedsYouItem: Decodable, Identifiable, Equatable {
         } else {
             "Bot decision needed"
         }
-        return nativeDisplayText(combined, maskEmails: true)
+        return maskedEmails(combined)
     }
 }
 struct TRBotSpecSummary: Decodable { let enabled: Bool? }
@@ -96,7 +113,11 @@ struct TRBillingInfo: Decodable { let plan_name, renewal_source: String? }
 struct TRTokenEstimate: Decodable { let tier_label: String; let weekly_capacity_tokens: UInt64; let remaining_weekly_tokens: UInt64? }
 struct TRBanked: Decodable { let id: String }
 struct TRSetupStatus: Decodable { let launch_at_login: Bool }
-struct TRUpdateStatus: Decodable { let latest_version: String?; let update_available, updating: Bool }
+struct TRUpdateStatus: Decodable {
+    let latest_version, latest_commit, update_kind, last_error, progress: String?
+    let update_available, updating: Bool
+    var versionLabel: String? { update_kind == "commit" ? latest_commit : latest_version.map { "v\($0)" } }
+}
 struct TRRemoteDevice: Decodable { let device_id: String; let last_seen_at: String?; let connected: Bool? }
 struct TRRemoteStatus: Decodable {
     let enabled, listening: Bool; let port: Int?
@@ -353,9 +374,40 @@ func parseISO8601Date(_ raw: String?) -> Date? {
     return date
 }
 
-private func nativeDisplayText(_ text: String, maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> String {
-    guard maskEmails, text.contains("@") else { return text }
+private let prefersKorean = Locale.preferredLanguages.first?.hasPrefix("ko") == true
+private func t(_ ko: String, _ en: String) -> String { prefersKorean ? ko : en }
+
+/// The popover always hides emails, even while privacy mode is off.
+private func maskedEmails(_ text: String) -> String {
+    guard text.contains("@") else { return text }
     return emailMaskRegex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1***@$2")
+}
+
+private func nativeDisplayText(_ text: String, maskEmails: Bool = UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true) -> String {
+    guard maskEmails else { return text }
+    var text = maskedEmails(text)
+    // A folder name may contain spaces, so everything up to the end of the line or a quote is hidden.
+    if text.contains("/Users/") || text.contains("/home/") {
+        text = text.replacingOccurrences(of: #"/(?:Users|home)/[^\n"')]+"#, with: "~/•••", options: .regularExpression)
+    }
+    return text
+}
+
+private func maskedAccountText(_ accounts: [(label: String, provider: String)], _ text: String) -> String {
+    // Provider names identify nobody. A plain email already has its own mask.
+    let named = accounts.filter { account in
+        guard text.contains(account.label) else { return false }
+        guard account.label.contains("@") else {
+            return MixerChannel(rawValue: account.label.lowercased()) == nil && !account.label.allSatisfy(\.isWhitespace)
+        }
+        let range = NSRange(account.label.startIndex..., in: account.label)
+        return emailMaskRegex.firstMatch(in: account.label, options: .anchored, range: range)?.range != range
+    }.sorted { $0.label.count > $1.label.count }
+    // Emails first: a label inside an address would split it and leave the rest readable.
+    return named.reduce(nativeDisplayText(text, maskEmails: true)) { text, acc in
+        let label = "(?<![A-Za-z0-9])\(NSRegularExpression.escapedPattern(for: maskedEmails(acc.label)))(?![A-Za-z0-9])"
+        return text.replacingOccurrences(of: label, with: "\(providerShortCode(acc.provider)) Account", options: .regularExpression)
+    }
 }
 
 func providerShortCode(_ p: String) -> String { p == "codex" ? "C" : p == "claude" ? "L" : p == "antigravity" ? "A" : "" }
@@ -562,9 +614,12 @@ func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
     -> (title: String, detail: String, keepAwake: Bool, recentOutcome: String?)? {
     let ar = dash.auto_redeem_status
     let armed = ar?.armed_count ?? 0, keepAwake = (ar?.keep_awake_active ?? false) || (dash.keep_awake_for_banked_redeem ?? false)
+    var labels = dash.accounts.map { (label: $0.label, provider: $0.provider) }
+    if let next = ar?.next_account_label { labels.append((next, ar?.next_provider ?? "")) }
+    if let last = ar?.last_attempt_account_label { labels.append((last, ar?.last_attempt_provider ?? "")) }
     func display(_ parts: [String?]) -> String {
         let text = parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        return nativeDisplayText(text, maskEmails: maskEmails)
+        return maskEmails ? maskedAccountText(labels, text) : text
     }
     let age = parseISO8601Date(ar?.last_attempt_at).map { now.timeIntervalSince($0) }
     let recentOutcome: String? = if let age, (0...21600).contains(age) { ar?.last_attempt_outcome } else { nil }
@@ -600,7 +655,7 @@ func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
         detail += "\nLast auto-redeem succeeded"
         if let note = ar?.last_attempt_detail ?? ar?.last_attempt_credit_label, !note.isEmpty { detail += " · \(note)" }
     }
-    return (display(parts), nativeDisplayText(detail, maskEmails: maskEmails), keepAwake, recentOutcome)
+    return (display(parts), display([detail]), keepAwake, recentOutcome)
 }
 
 private func autoRedeemBannerStyle(armed: Int, keepAwake: Bool, recentOutcome: String?) -> (color: Color, icon: String) {
@@ -686,8 +741,12 @@ final class RadarStore: ObservableObject {
     @Published var errorText: String?
     @Published var launchAtLogin = false
     @Published var updateAvailable = false
-    @Published var latestVersion: String?
-    @Published var isUpdating = false
+    @Published var updateVersionLabel: String?
+    @Published private(set) var isUpdating = false {
+        didSet { if oldValue != isUpdating { onUpdatingChange?(isUpdating) } }
+    }
+    @Published private(set) var updateError: String?
+    @Published private(set) var updateReady = false
     @Published private(set) var remote: TRRemoteStatus?
     @Published var remoteBusy = false
     @Published var remoteError: String?
@@ -712,7 +771,9 @@ final class RadarStore: ObservableObject {
     private let cache = ConditionalFetchCache(), failureLimit = 4
     private var timer: Timer?, cadence: PollCadence = .paused, lastPollDate = Date.distantPast
     private var latestRequestID: UInt64 = 0, remoteSeq = PollSequence()
+    private var updateSeq = PollSequence(), updateFailures = 0
     private var fetchingActivity = false, fetchingBots = false, fetchingNeedsYou = false, fetchingRemote = false, pendingRemote = false
+    private var pendingActivity = false, pendingBots = false
     private var inFlightRegular = false, inFlightForce = false, pendingRegular = false
     private var hasActiveTurn = false, keepAwakeForBankedRedeem = false, hasArmedBankedRedeem = false
     private var lastKnownDesiredRemote = false, lastKnownDesiredRemoteAt: Date?
@@ -823,6 +884,12 @@ final class RadarStore: ObservableObject {
         }
     }
 
+    func refreshActivityBeforeSleep() {
+        // An in-flight poll may predate the turn that just started. Take one fresh sample before polling pauses.
+        pendingActivity = fetchingActivity; pendingBots = fetchingBots
+        fetchThreadActivity(); fetchBotActivity()
+    }
+
     func fetchThreadActivity() {
         // Share one conditional request when opening the popover coincides with a poll.
         guard !fetchingActivity else { return }
@@ -844,6 +911,7 @@ final class RadarStore: ObservableObject {
                     self.applyThreadActivity([])
                 }
             }
+            if self.pendingActivity { self.pendingActivity = false; self.fetchThreadActivity() }
         }
     }
 
@@ -874,6 +942,7 @@ final class RadarStore: ObservableObject {
                 guard let self else { return }
                 self.fetchingBots = false
                 self.applyBotsOutcome(out)
+                if self.pendingBots { self.pendingBots = false; self.fetchBotActivity() }
             }
         }
         if !fetchingNeedsYou {
@@ -1032,18 +1101,50 @@ final class RadarStore: ObservableObject {
     }
 
     func fetchUpdateStatus() {
-        cachedGet("update/status", key: "update") { [weak self] (out: ConditionalFetchCache.Outcome<TRUpdateStatus>) in
-            guard let self, case .updated(let d) = out else { return }
-            if self.updateAvailable != d.update_available { self.updateAvailable = d.update_available }
-            if self.latestVersion != d.latest_version { self.latestVersion = d.latest_version }
-            if self.isUpdating != d.updating { self.isUpdating = d.updating; self.onUpdatingChange?(d.updating) }
-        }
+        if !isUpdating { requestUpdate(apply: false) }
     }
 
     func applyUpdate() {
-        if !isUpdating { isUpdating = true; onUpdatingChange?(true) }
-        sendJSON("update/apply") { [weak self] _, _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { self?.cache.invalidate("update"); self?.fetchUpdateStatus() }
+        guard !isUpdating else { return }
+        updateError = nil; updateReady = false; updateFailures = 0; isUpdating = true
+        requestUpdate(apply: true)
+    }
+
+    private func requestUpdate(apply: Bool) {
+        let id = updateSeq.next()
+        let path = apply ? "update/apply?lang=\(prefersKorean ? "ko" : "en")" : "update/status"
+        sendJSON(path, method: apply ? "POST" : "GET", timeout: apply ? 30 : 8) { [weak self] data, http, error in
+            guard let self, self.updateSeq.current == id else { return }
+            self.receiveUpdate(apply: apply, data: data, status: http?.statusCode, error: error)
+            if self.isUpdating {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, self.updateSeq.current == id else { return }
+                    self.requestUpdate(apply: false)
+                }
+            }
+        }
+    }
+
+    fileprivate func receiveUpdate(apply: Bool, data: Data?, status: Int?, error: Error?) {
+        let ok = error == nil && (200...299).contains(status ?? 0)
+        if ok, let data, let result = try? JSONDecoder().decode(TRUpdateStatus.self, from: data) {
+            updateFailures = 0
+            updateAvailable = result.update_available; updateVersionLabel = result.versionLabel
+            // Idle background checks also write last_error. Only surface a failure after seeing an update run.
+            if result.updating || result.last_error == nil { updateError = nil }
+            else if isUpdating { updateError = result.last_error }
+            updateReady = !result.updating && !result.update_available && result.last_error == nil && result.progress != nil
+            isUpdating = result.updating
+        } else if apply && ok {
+            isUpdating = true
+        } else if apply || isUpdating {
+            updateFailures += 1
+            guard apply || updateFailures >= failureLimit else { return }
+            let reason = data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["error"] as? String }
+            updateError = reason.flatMap { $0.isEmpty ? nil : $0 } ?? error?.localizedDescription
+                ?? (apply ? t("업데이트를 시작하지 못했습니다.", "Could not start the update.")
+                          : t("업데이트 상태를 확인하지 못했습니다.", "Could not check update status."))
+            isUpdating = false
         }
     }
 
@@ -1131,12 +1232,21 @@ final class RadarStore: ObservableObject {
         onStatusChange?()
     }
 
+    private func setIconOnly(_ enabled: Bool) {
+        guard iconOnly != enabled else { return }
+        iconOnly = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.iconOnlyKey)
+        onStatusChange?()
+    }
+
+    func studioSavedMenuBarMode() {
+        // Studio already saved the text mode. Read it back without issuing a competing PATCH.
+        setIconOnly(false)
+        if inFlightForce { pendingRegular = true } else { refresh(forceBackend: false) }
+    }
+
     func setMenuBarMode(_ mode: String) {
-        if iconOnly != (mode == "icon") {
-            iconOnly = mode == "icon"
-            UserDefaults.standard.set(iconOnly, forKey: Self.iconOnlyKey)
-            onStatusChange?()
-        }
+        setIconOnly(mode == "icon")
         guard mode != "icon", dashboard?.menu_bar_mode != mode else { return }
         sendJSON("prefs", method: "PATCH", body: ["menu_bar_mode": mode]) { [weak self] _, _, _ in self?.refresh(forceBackend: false) }
     }
@@ -1508,7 +1618,7 @@ private struct ApprovalQueue: View {
                                 Text(MixerChannel(rawValue: thread.provider)?.code ?? "AI")
                                     .padding(.vertical, 2).frame(width: 32)
                                     .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
-                                Text(privacyMode ? "\(MixerChannel(rawValue: thread.provider)?.code ?? "AI") Approval" : nativeDisplayText(thread.title, maskEmails: true))
+                                Text(privacyMode ? "\(MixerChannel(rawValue: thread.provider)?.code ?? "AI") Approval" : maskedEmails(thread.title))
                                     .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 0)
                                 Text("\(thread.count)").fixedSize()
@@ -1628,7 +1738,7 @@ private struct InterruptedQueue: View {
                                 Text(code)
                                     .padding(.vertical, 2).frame(width: 32)
                                     .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
-                                Text(privacyMode ? "\(code) Session" : nativeDisplayText(thread.title, maskEmails: true))
+                                Text(privacyMode ? "\(code) Session" : maskedEmails(thread.title))
                                     .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 0)
                                 Text(thread.reasonLabel).foregroundStyle(.secondary).fixedSize()
@@ -1692,14 +1802,20 @@ private struct MixerSettings: View {
                 if store.isUpdating {
                     ProgressView().controlSize(.small)
                     Text("Updating…")
+                } else if store.updateReady {
+                    Text("Restarting…")
                 } else if store.updateAvailable {
-                    Button("Update\(store.latestVersion.map { " to v\($0)" } ?? "")") { store.applyUpdate() }
+                    Button("Update\(store.updateVersionLabel.map { " to \($0)" } ?? "")") { store.applyUpdate() }
                 } else {
                     Button("Check for Updates…", action: onCheckUpdates)
                 }
                 Spacer()
                 Button("Browser", action: onOpenBrowser)
                 Button("Settings…", action: onOpenSettings).help("Studio settings (⌘,)")
+            }
+            if let error = store.updateError, !error.isEmpty {
+                let message = nativeDisplayText(error)
+                Text(message).foregroundStyle(NocapPalette.red).lineLimit(4).fixedSize(horizontal: false, vertical: true).help(message)
             }
         }
         .toggleStyle(.switch).controlSize(.small).font(.system(size: 11, weight: .medium))
@@ -1919,7 +2035,8 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
     let kind: Kind; let accountId: String; let email: String?; let interactive: Bool
     var onFinished: (([String: Any]?) -> Void)?
     private var expectedOrgUuid: String?, triedGoogleOneFallback = false, redirectedToTarget = false
-    private var window: NSWindow?, statusLabel: NSTextField?, webView: WKWebView?
+    private var window: NSWindow?, statusLabel: NSTextField?
+    fileprivate private(set) var webView: WKWebView?
     private var pollTimer: Timer?, timeoutWorkItem: DispatchWorkItem?, parseTask: URLSessionDataTask?
     private var matchedResult: [String: Any]?, isCompleted = false, inFlightParse = false, notFoundChecks = 0
 
@@ -1937,7 +2054,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
     }
 
     private var accountKey: String { email.flatMap { $0.isEmpty ? nil : $0 } ?? accountId }
-    private var emailSuffix: String { email.flatMap { $0.isEmpty ? nil : " — \($0)" } ?? "" }
+    private var emailSuffix: String { email.flatMap { $0.isEmpty ? nil : " — \(nativeDisplayText($0))" } ?? "" }
     private var providerDisplay: String {
         switch kind {
         case .google: return "Google"; case .claude: return "Claude"
@@ -1962,8 +2079,8 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
             return "https://console.cloud.google.com/billing"
         }
     }
-    private var initialBanner: String {
-        let em = email.flatMap { $0.isEmpty ? nil : $0 }
+    fileprivate var initialBanner: String {
+        let em = email.flatMap { $0.isEmpty ? nil : nativeDisplayText($0) }
         switch kind {
         case .google: return "🔐 \(em ?? "Google") 계정으로 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
         case .claude: return em.map { "🔐 \($0) 계정으로 claude.ai에 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다" } ?? "🔐 claude.ai에 로그인하면 결제일을 자동으로 읽어 창이 닫힙니다"
@@ -2008,9 +2125,15 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
             let t = DispatchWorkItem { [weak self] in self?.finish(result: nil) }
             timeoutWorkItem = t; DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: t)
         }
-        if let url = URL(string: targetURLString) { wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)) }
+        reloadPage()
         let poll = Timer.scheduledTimer(withTimeInterval: 1.3, repeats: true) { [weak self] _ in self?.inspectCurrentPageIfReady() }
         poll.tolerance = 0.25; pollTimer = poll
+    }
+
+    func reloadPage() {
+        guard let wv = webView else { return }
+        if wv.backForwardList.currentItem != nil { wv.reload() }
+        else if let url = URL(string: targetURLString) { wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)) }
     }
 
     private func shouldAbortSilent(to url: URL) -> Bool {
@@ -2057,6 +2180,16 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
     func windowWillClose(_ n: Notification) { if !isCompleted { finish(result: nil) } }
     func cancel() { finish(result: nil) }
     deinit { pollTimer?.invalidate(); timeoutWorkItem?.cancel() }
+
+    func webPayload(_ result: [String: Any]?) -> [String: Any] {
+        var payload = result ?? ["status": "cancelled"]
+        payload["account_id"] = accountId
+        payload["interactive"] = interactive
+        if case .apiCredit = kind {
+            payload.removeValue(forKey: "dashboard"); payload.removeValue(forKey: "status_snapshot")
+        }
+        return payload
+    }
 
     private func finish(result: [String: Any]?) {
         guard !isCompleted else { return }
@@ -2110,11 +2243,12 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
         }
     }
 
-    private func handleNotFound(_ obj: [String: Any], limit: Int, message: String) {
+    fileprivate func handleNotFound(_ obj: [String: Any], limit: Int, message: String) {
         notFoundChecks += 1
         if notFoundChecks >= limit {
             guard interactive else { finish(result: obj); return }
             statusLabel?.stringValue = message
+            if case .apiCredit = kind { pollTimer?.fireDate = Date().addingTimeInterval(5) }
         }
     }
 
@@ -2148,7 +2282,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
                     if st == "matched" { self.markMatched(obj, banner: "✅ 결제일 자동 연동 완료! (\(obj["next_renewal_date"] as? String ?? ""))") }
                     else if st == "email_mismatch" {
                         if !self.interactive { self.finish(result: nil) }
-                        else { self.statusLabel?.stringValue = "⚠️ 현재 \(obj["detected_email"] as? String ?? "") 로그인됨 — 우측 상단에서 \(obj["expected_email"] as? String ?? "") 계정을 선택해 주세요" }
+                        else { self.statusLabel?.stringValue = nativeDisplayText("⚠️ 현재 \(obj["detected_email"] as? String ?? "") 로그인됨 — 우측 상단에서 \(obj["expected_email"] as? String ?? "") 계정을 선택해 주세요") }
                     } else if ready == "complete" {
                         self.notFoundChecks += 1
                         if !self.triedGoogleOneFallback && self.notFoundChecks >= 3 {
@@ -2199,7 +2333,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
                         self.notFoundChecks = 0; self.expectedOrgUuid = obj["expected_org_uuid"] as? String ?? self.expectedOrgUuid
                         let exp = obj["expected_email"] as? String ?? self.email ?? self.expectedOrgUuid ?? self.accountId
                         let det = [obj["detected_email"], obj["detected_org_uuid"], payload["detected_email"], payload["detected_org_uuid"]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? "?"
-                        self.statusLabel?.stringValue = "⚠️ 다른 Claude 계정(\(det))으로 로그인되어 있습니다 — \(exp) 계정으로 전환해 주세요"
+                        self.statusLabel?.stringValue = nativeDisplayText("⚠️ 다른 Claude 계정(\(det))으로 로그인되어 있습니다 — \(exp) 계정으로 전환해 주세요")
                     case "not_found" where complete:
                         self.handleNotFound(obj, limit: 5, message: "ℹ️ Claude 결제 설정에서 재결제일을 찾지 못했습니다. 구독 정보를 확인해 주세요")
                     default: break
@@ -2208,7 +2342,6 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
             }
 
         case .apiCredit(let provider):
-            guard notFoundChecks < 8 else { return }
             let js = """
             const {protocol,pathname}=location;
             if(protocol!=='https:'||/^\\/(login|signin|oauth|auth)/i.test(pathname))return null;
@@ -2219,9 +2352,10 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
             if(provider==='claude'){
               const [account,orgs]=await Promise.all([fetchJSON('/api/account'),fetchJSON('/api/organizations')]);
               detectedEmail=account?.email_address||account?.email||'';
-              const list=Array.isArray(orgs)?orgs.filter(o=>typeof o?.uuid==='string'&&o.uuid):[];
-              const org=list.find(o=>Array.isArray(o.capabilities)&&o.capabilities.includes('api'))||list[0];
-              if(org?.uuid){const p='/api/organizations/'+encodeURIComponent(org.uuid);for(const s of ['/prepaid/credits','/credits','/billing/credits']){const d=await fetchJSON(p+s);if(d&&typeof d==='object'&&Object.keys(d).length){jsonPayload=d;break;}}}
+              const list=Array.isArray(orgs)?orgs:[];
+              const apiOrgs=list.filter(o=>Array.isArray(o?.capabilities)&&o.capabilities.includes('api'));
+              const org=apiOrgs.length===1?apiOrgs[0]:list.length===1?list[0]:null;
+              if(typeof org?.uuid==='string'&&org.uuid){const p='/api/organizations/'+encodeURIComponent(org.uuid);for(const s of ['/prepaid/credits','/credits','/billing/credits']){const d=await fetchJSON(p+s);if(d&&typeof d==='object'&&Object.keys(d).length){jsonPayload=d;break;}}}
             }
             const bodyText=document.body?(document.body.innerText||'').slice(0,16000):'';
             detectedEmail||=pickEmail(bodyText,expectedEmail);
@@ -2248,7 +2382,7 @@ final class BillingSyncController: NSObject, WKNavigationDelegate, WKUIDelegate,
                     case "email_mismatch":
                         guard self.interactive else { self.finish(result: obj); return }
                         self.notFoundChecks = 0
-                        self.statusLabel?.stringValue = "⚠️ 다른 계정(\(obj["detected_email"] as? String ?? "?"))으로 로그인되어 있습니다 — \(obj["expected_email"] as? String ?? self.email ?? self.accountId) 계정으로 전환해 주세요"
+                        self.statusLabel?.stringValue = nativeDisplayText("⚠️ 다른 계정(\(obj["detected_email"] as? String ?? "?"))으로 로그인되어 있습니다 — \(obj["expected_email"] as? String ?? self.email ?? self.accountId) 계정으로 전환해 주세요")
                     case "not_found" where complete:
                         self.handleNotFound(obj, limit: 8, message: "ℹ️ 크레딧 잔액을 찾지 못했습니다 — Credit Grants / Billing 화면을 열어두면 자동 인식합니다")
                     default: break
@@ -2538,7 +2672,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     private var activeDownloads: [WKDownload] = [], exportDestinations: [ObjectIdentifier: ExportDestination] = [:], cancelledDownloads = Set<ObjectIdentifier>()
 
     var checkBackend: ((@escaping (BackendHealth) -> Void) -> Void)?
-    var onDashboardFinished, onSyncRequested, onBackendUnreachable: (() -> Void)?
+    var onDashboardFinished, onSyncRequested, onMenuBarModeSaved, onBackendUnreachable: (() -> Void)?
     var onBillingRequested: ((BillingSyncController.Kind, String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
 
@@ -2552,6 +2686,11 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     func loadDashboard(in webView: WKWebView) { webView.load(URLRequest(url: NocapEndpoint.base, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)) }
     private func openSafeExternal(_ url: URL) { if let s = url.scheme?.lowercased(), s == "https" || s == "http" { NSWorkspace.shared.open(url) } }
 
+    static func isStudioMenuBarMode(_ value: Any?) -> Bool {
+        guard let mode = value as? String else { return false }
+        return ["overall", "providers", "cook_first", "urgent_reset"].contains(mode)
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let originURL = message.frameInfo.request.url, NocapEndpoint.isLocalURL(originURL) else { return }
         let body = message.body as? [String: Any], interactive = body?["interactive"] as? Bool ?? true, email = body?["email"] as? String
@@ -2562,6 +2701,9 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         } else if message.name == "nocapSync", body?["action"] as? String == "setPrivacy" {
             let enabled = body?["enabled"] as? Bool ?? false
             DispatchQueue.main.async { UserDefaults.standard.set(enabled, forKey: "nocap-privacy") }
+        } else if message.name == "nocapSync", body?["action"] as? String == "setMenuBarMode" {
+            guard Self.isStudioMenuBarMode(body?["mode"]) else { return }
+            DispatchQueue.main.async { [weak self] in self?.onMenuBarModeSaved?() }
         } else if message.name == "nocapSync" {
             DispatchQueue.main.async { [weak self] in self?.onSyncRequested?() }
         } else if message.name == "nocapGoogleBilling" {
@@ -2723,7 +2865,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 // MARK: - AppDelegate
 
 enum PendingWebAction: Equatable {
-    case openThread(String), switchAccount(String), newChat, reopenClosedSession, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
+    case openThread(String), switchAccount(String), newChat, commandPalette, reopenClosedSession, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
     case bots(tab: String, id: String?)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
@@ -2739,6 +2881,7 @@ enum PendingWebAction: Equatable {
         case .openThread(let id): ("__nocapOpenThread", lit(id))
         case .switchAccount(let id): ("__nocapSwitchAccount", lit(id))
         case .newChat: ("__nocapNewChat", "")
+        case .commandPalette: ("__nocapOpenCommandPalette", "")
         case .pairing: ("__nocapOpenPairing", "")
         case .sessions: ("__nocapOpenView", "'sessions'")
         case .notifications: ("__nocapOpenNotifications", "")
@@ -2794,7 +2937,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var isSuspended: Bool { isSystemAsleep || isScreenAsleep || isSessionLocked }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let background = CommandLine.arguments.contains("--background"), hadDuplicates = terminateDuplicateInstances()
+        let background = CommandLine.arguments.contains("--background"), others = otherInstances()
+        guard Self.acceptLaunch(background: background, others: others, terminate: { $0.terminate() }) else {
+            NSApp.terminate(nil); return
+        }
         setupMainMenu(); setupNativeNotifications(); setupStatusBar(); observeWorkspaceLifecycle()
         store.onStatusChange = { [weak self] in self?.updateStatusBar() }
         store.onConnectionLost = { [weak self] in
@@ -2806,7 +2952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         store.onRemoteNeedsPairing = { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) }
         observeNetworkPath()
 
-        backendQueue.asyncAfter(deadline: .now() + (hadDuplicates ? 0.25 : 0.0)) { [weak self] in
+        backendQueue.asyncAfter(deadline: .now() + (others.isEmpty ? 0.0 : 0.25)) { [weak self] in
             guard let self else { return }
             self.ensureBackendRunningLocked()
             DispatchQueue.main.async {
@@ -2832,8 +2978,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             workspaceObservers.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in if let self { f(self) } })
         }
         on(NSWorkspace.willSleepNotification) { $0.isSystemAsleep = true; $0.refreshAdaptivePolling() }
-        on(NSWorkspace.screensDidSleepNotification) { $0.isScreenAsleep = true; $0.refreshAdaptivePolling() }
-        on(NSWorkspace.sessionDidResignActiveNotification) { $0.isSessionLocked = true; $0.refreshAdaptivePolling() }
+        on(NSWorkspace.screensDidSleepNotification) { $0.isScreenAsleep = true; $0.store.refreshActivityBeforeSleep(); $0.refreshAdaptivePolling() }
+        on(NSWorkspace.sessionDidResignActiveNotification) { $0.isSessionLocked = true; $0.store.refreshActivityBeforeSleep(); $0.refreshAdaptivePolling() }
         on(NSWorkspace.screensDidWakeNotification) { $0.isScreenAsleep = false; $0.refreshAdaptivePolling(immediateIfStale: true); $0.drainPendingNotifications(); $0.pumpSilentSyncQueue() }
         on(NSWorkspace.sessionDidBecomeActiveNotification) { $0.isSessionLocked = false; $0.refreshAdaptivePolling(immediateIfStale: true); $0.drainPendingNotifications(); $0.pumpSilentSyncQueue() }
         on(NSWorkspace.didWakeNotification) { me in
@@ -2947,8 +3093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 guard let self, let controller, self.activeSyncs[key] === controller else { return }
                 self.activeSyncs.removeValue(forKey: key)
                 if self.activeSilentSyncKey == key { self.activeSilentSyncKey = nil }
-                var payload = result ?? ["status": "cancelled"]
-                payload["account_id"] = accountId
+                let payload = controller.webPayload(result)
                 let matched = payload["status"] as? String == "matched" || ({ if case .google = kind { return result != nil }; return false })()
                 if matched {
                     if case .apiCredit = kind {
@@ -2962,9 +3107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 switch kind {
                 case .google: jsCb = "__nocapOnGoogleBillingSynced"
                 case .claude: jsCb = "__nocapOnClaudeBillingSynced"
-                case .apiCredit:
-                    jsCb = "__nocapOnApiCreditBalanceSynced"
-                    payload.removeValue(forKey: "dashboard"); payload.removeValue(forKey: "status_snapshot")
+                case .apiCredit: jsCb = "__nocapOnApiCreditBalanceSynced"
                 }
                 if let data = try? JSONSerialization.data(withJSONObject: payload), let json = String(data: data, encoding: .utf8) {
                     self.webView?.evaluateJavaScript("typeof window.\(jsCb) === 'function' && window.\(jsCb)(\(json));", completionHandler: nil)
@@ -3059,13 +3202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }.resume()
     }
 
-    static func notificationBatch(_ items: [TRPendingNotification], maskEmails: Bool)
+    static func notificationBatch(_ items: [TRPendingNotification], privacyMode: Bool, accounts: [TRAccount]? = nil)
         -> (requests: [UNNotificationRequest], live: [[String: String]]) {
         var requests: [UNNotificationRequest] = [], live: [[String: String]] = []
         let latestOpenSessions = items.last(where: { $0.action == "open_sessions" })?.id
         for item in items {
-            let title = nativeDisplayText(item.title, maskEmails: maskEmails)
-            let body = nativeDisplayText(item.body, maskEmails: maskEmails)
+            let (title, body) = item.displayText(privacyMode: privacyMode, accounts: accounts)
             live.append(["id": item.id, "title": title, "body": body, "action": item.action])
             guard item.action != "open_sessions" || item.id == latestOpenSessions else { continue }
 
@@ -3090,8 +3232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return (requests, live)
     }
 
+    private func notificationBatch(_ items: [TRPendingNotification]) -> (requests: [UNNotificationRequest], live: [[String: String]]) {
+        Self.notificationBatch(items, privacyMode: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true, accounts: store.dashboard?.accounts)
+    }
+
     private func deliverNotifications(_ items: [TRPendingNotification]) {
-        let batch = Self.notificationBatch(items, maskEmails: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true)
+        let batch = notificationBatch(items)
         let center = UNUserNotificationCenter.current()
         for request in batch.requests { center.add(request, withCompletionHandler: nil) }
         if isSuspended {
@@ -3111,7 +3257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func forwardLiveNotificationsToWebView(_ items: [TRPendingNotification]) {
-        let batch = Self.notificationBatch(items, maskEmails: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true)
+        let batch = notificationBatch(items)
         if let webView, let url = webView.url, NocapEndpoint.isLocalURL(url),
            let data = try? JSONEncoder().encode(batch.live), let json = String(data: data, encoding: .utf8) {
             webView.evaluateJavaScript("window.__nocapOnLiveNotifications && window.__nocapOnLiveNotifications(\(json))", completionHandler: nil)
@@ -3273,9 +3419,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
             let ok = (resp as? HTTPURLResponse).map { (200...299).contains($0.statusCode) } ?? false
             let json = ok ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
-            let pid: pid_t? = (json?["ok"] as? Bool) == true ? (json?["target_pid"] as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? pid_t(exactly: $0) : nil } : nil
+            let opened = (json?["ok"] as? Bool) == true
+            let pid: pid_t? = opened ? (json?["target_pid"] as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? pid_t(exactly: $0) : nil } : nil
             DispatchQueue.main.async {
                 if let pid { self?.focusApps(bundleId: bundleId.isEmpty ? nil : bundleId, pid: pid) }
+                else if provider == "claude" && !opened { self?.enqueueWebAction(.sessions) }
                 else if !bundleId.isEmpty && provider != "claude" { self?.focusApps(bundleId: bundleId) }
                 completion()
             }
@@ -3344,7 +3492,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         m.addItem(menu("Edit", [it("Undo", Selector(("undo:")), "z"), it("Redo", Selector(("redo:")), "z", [.command, .shift]), sep,
                                 it("Cut", #selector(NSText.cut(_:)), "x"), it("Copy", #selector(NSText.copy(_:)), "c"),
                                 it("Paste", #selector(NSText.paste(_:)), "v"), it("Select All", #selector(NSText.selectAll(_:)), "a")]))
-        m.addItem(menu("View", [it("New Chat", #selector(newChatFromMenu), "n"),
+        m.addItem(menu("View", [it("Command Palette…", #selector(commandPaletteFromMenu), "k"), sep,
+                                it("New Chat", #selector(newChatFromMenu), "n"),
                                 it("Reopen Closed Session", #selector(reopenClosedSessionFromMenu), "T", [.command, .shift]), sep,
                                 it("Reload", #selector(reloadWebView), "r"), sep,
                                 it("Actual Size", #selector(zoomActualSize), "0"), it("Zoom In", #selector(zoomIn), "+"),
@@ -3354,19 +3503,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         m.addItem(win); NSApp.mainMenu = m; NSApp.windowsMenu = win.submenu
     }
 
-    @objc private func reloadWebView() { guard let wv = webView else { openDashboardWindow(); return }; if wv.url.map(NocapEndpoint.isLocalURL) != true { webDelegate.loadDashboard(in: wv) } else { wv.reload() } }
+    private var menuWebView: WKWebView? {
+        guard let key = NSApp.keyWindow, key !== mainWindow else { return webView }
+        return (key.delegate as? BillingSyncController)?.webView
+    }
+    @objc private func reloadWebView() {
+        if let key = NSApp.keyWindow, key !== mainWindow {
+            (key.delegate as? BillingSyncController)?.reloadPage()
+            return
+        }
+        guard let wv = webView else { openDashboardWindow(); return }
+        if wv.url.map(NocapEndpoint.isLocalURL) != true { webDelegate.loadDashboard(in: wv) }
+        else { wv.reload() }
+    }
     @objc private func newChatFromMenu() { enqueueWebAction(.newChat) }
+    // The page answers ⌘K itself while it has the keyboard focus, so the key equivalent only gets here when it does not.
+    @objc private func commandPaletteFromMenu() { enqueueWebAction(.commandPalette) }
     // WebKit offers ⌘⇧T to the page first and only forwards it here when the page did not call preventDefault(), so it runs once.
     @objc private func reopenClosedSessionFromMenu() {
         if let e = NSApp.currentEvent, e.type == .keyDown, e.isARepeat { return }
         enqueueWebAction(.reopenClosedSession)
     }
-    @objc private func zoomIn() { setPageZoom((webView?.pageZoom ?? 1.0) * 1.1) }
-    @objc private func zoomOut() { setPageZoom((webView?.pageZoom ?? 1.0) / 1.1) }
-    @objc private func zoomActualSize() { setPageZoom(1.0) }
+    @objc private func zoomIn() { setPageZoom { $0 * 1.1 } }
+    @objc private func zoomOut() { setPageZoom { $0 / 1.1 } }
+    @objc private func zoomActualSize() { setPageZoom { _ in 1.0 } }
     @objc private func openSettingsFromMenu() { enqueueWebAction(.settings("general", checkUpdate: false)) }
     @objc private func checkForUpdatesFromMenu() { enqueueWebAction(.settings("general", checkUpdate: true)) }
-    private func setPageZoom(_ z: CGFloat) { guard let wv = webView else { return }; let c = min(max(z, 0.5), 3.0); wv.pageZoom = c; UserDefaults.standard.set(Double(c), forKey: Self.pageZoomKey) }
+    private func setPageZoom(_ change: (CGFloat) -> CGFloat) {
+        guard let wv = menuWebView else { return }
+        let zoom = min(max(change(wv.pageZoom), 0.5), 3.0)
+        wv.pageZoom = zoom
+        if wv === webView { UserDefaults.standard.set(Double(zoom), forKey: Self.pageZoomKey) }
+    }
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -3453,6 +3621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         webDelegate.onDashboardFinished = { [weak self] in self?.runWebHook() }
         webDelegate.onSyncRequested = { [weak self] in self?.store.refresh(forceBackend: false); self?.store.refreshKeepAwakeSignals(); self?.drainPendingNotifications() }
+        webDelegate.onMenuBarModeSaved = { [weak self] in self?.store.studioSavedMenuBarMode() }
         webDelegate.onBillingRequested = { [weak self] kind, id, em, inter in self?.startBillingSync(kind: kind, accountId: id, email: em, interactive: inter) }
         webDelegate.onBackendBroken = { [weak self] done in guard let self else { done(); return }; self.backendQueue.async { self.ensureBackendRunningLocked(); done() } }
         webDelegate.onBackendUnreachable = { [weak self] in
@@ -3486,11 +3655,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     // MARK: Backend Supervision (background queue only)
 
-    private func terminateDuplicateInstances() -> Bool {
+    private func otherInstances() -> [NSRunningApplication] {
         let myPid = ProcessInfo.processInfo.processIdentifier, bid = Bundle.main.bundleIdentifier ?? "local.nocap.app"
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid).filter { $0.processIdentifier != myPid }
-        others.forEach { $0.terminate() }
-        return !others.isEmpty
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bid).filter { $0.processIdentifier != myPid && !$0.isTerminated }
+    }
+
+    static func acceptLaunch<T>(background: Bool, others: [T], terminate: (T) -> Void) -> Bool {
+        if background && !others.isEmpty { return false }
+        others.forEach(terminate)
+        return true
     }
 
     private func shouldAbortBackendWork() -> Bool { backendStateLock.lock(); defer { backendStateLock.unlock() }; return isTerminating }
@@ -3609,7 +3782,7 @@ private func testMixer() throws {
     precondition(store.pendingApprovalThreads.map(\.id) == ["first", "second"])
     let second = store.pendingApprovalThreads[1]
     precondition(second.provider == "claude" && second.count == 1)
-    precondition(nativeDisplayText(second.title, maskEmails: true) == "Check u***@example.org")
+    precondition(maskedEmails(second.title) == "Check u***@example.org")
     precondition(PendingWebAction.openThread(second.id).script.contains(#"__nocapOpenThread("second")"#))
     store.applyThreadActivity([])
     precondition(store.pendingApprovalCount == 0 && !store.isKeepAwakeNeeded && updates == 2)
@@ -3630,7 +3803,7 @@ private func testMixer() throws {
     precondition(store.interruptedThreads.map(\.id) == ["int-restart", "int-closed", "int-legacy"])
     precondition(store.interruptedThreads.map(\.reasonLabel) == ["Restart", "Disconnected", "Restart"])
     precondition(store.interruptedThreads[1].title == "Untitled thread")
-    precondition(nativeDisplayText(store.interruptedThreads[0].title, maskEmails: true) == "Deploy d***@example.org")
+    precondition(maskedEmails(store.interruptedThreads[0].title) == "Deploy d***@example.org")
     precondition(PendingWebAction.openThread(store.interruptedThreads[0].id).script.contains(#"__nocapOpenThread("int-restart")"#))
     store.applyThreadActivity(interruptedBatch)
     precondition(store.interruptedCount == 3 && store.runningAgentCount == 1 && store.isKeepAwakeNeeded && updates == 3)
@@ -3666,6 +3839,9 @@ private func testMixer() throws {
     precondition(store.needsYouItems[1].displayTitle(privacyMode: false) == "Audit")
     precondition(store.needsYouItems[1].displayTitle(privacyMode: true) == "CLD Needs You")
     precondition(!store.needsYouItems[0].displayTitle(privacyMode: false).contains("/Users/secret"))
+    // With privacy mode off only emails are hidden: a title that names a file stays readable.
+    let fileItem = try decoder.decode(TRNeedsYouItem.self, from: Data(#"{"id":"ny-3","title":"Fix /Users/ops/app/main.rs for ops@example.org"}"#.utf8))
+    precondition(fileItem.displayTitle(privacyMode: false) == "Fix /Users/ops/app/main.rs for o***@example.org")
 
     // Hard safety invariant: once active_run_count drops to 0, pending Needs You items + interrupted threads MUST NOT hold keep-awake.
     let finishedBots = try decoder.decode(TRBotsListResponse.self, from: Data(#"""
@@ -3784,8 +3960,78 @@ private func testMixer() throws {
     }
 }
 
+private func testLoginAndBilling() {
+    var stopped: [Int] = []
+    func launch(_ background: Bool, _ others: [Int]) -> Bool {
+        AppDelegate.acceptLaunch(background: background, others: others) { stopped.append($0) }
+    }
+    precondition(launch(true, []) && !launch(true, [1]) && stopped.isEmpty)
+    precondition(launch(false, [1, 2]) && stopped == [1, 2])
+    for mode in ["overall", "providers", "cook_first", "urgent_reset"] {
+        precondition(WebNavigationDelegate.isStudioMenuBarMode(mode))
+    }
+    for invalid: Any? in [nil, 1, "icon", "top", "unknown", ["overall"]] {
+        precondition(!WebNavigationDelegate.isStudioMenuBarMode(invalid))
+    }
+
+    for interactive in [true, false] {
+        let sync = BillingSyncController(kind: .apiCredit(provider: "codex"), accountId: "a", email: nil, interactive: interactive)
+        var finished = false
+        sync.onFinished = { _ in finished = true }
+        for _ in 0..<(interactive ? 12 : 8) { sync.handleNotFound(["status": "not_found"], limit: 8, message: "") }
+        precondition(finished == !interactive)
+        let named = BillingSyncController(kind: .claude(expectedOrgUuid: nil), accountId: "a", email: "dev@example.org", interactive: interactive)
+        let privacy = UserDefaults.standard.object(forKey: "nocap-privacy")
+        for hidden in [true, false] {
+            UserDefaults.standard.set(hidden, forKey: "nocap-privacy")
+            precondition(named.initialBanner.contains(hidden ? "d***@example.org" : "dev@example.org"))
+        }
+        UserDefaults.standard.set(privacy, forKey: "nocap-privacy")
+        let billing = BillingSyncController(kind: .google, accountId: "a", email: nil, interactive: interactive)
+        for payload in [billing.webPayload(nil), billing.webPayload(["status": "matched", "interactive": !interactive])] {
+            precondition(payload["account_id"] as? String == "a" && payload["interactive"] as? Bool == interactive)
+        }
+    }
+}
+
+private func testUpdateResponses() {
+    let store = RadarStore()
+    var changes: [Bool] = []
+    store.onUpdatingChange = { changes.append($0) }
+    func reply(_ status: Int, _ body: String, apply: Bool = false) {
+        store.receiveUpdate(apply: apply, data: Data(body.utf8), status: status, error: nil)
+    }
+    let running = #"{"update_available":true,"updating":true,"latest_version":"2"}"#
+    let idle = #"{"update_available":true,"updating":false}"#
+    let checkFailed = #"{"update_available":false,"updating":false,"last_error":"Offline"}"#
+    reply(200, #"{"update_available":true,"updating":false,"update_kind":"commit","latest_version":"1.9.32","latest_commit":"abcdef1"}"#)
+    precondition(store.updateVersionLabel == "abcdef1")
+    reply(200, checkFailed)
+    precondition(store.updateError == nil)
+    reply(202, "", apply: true)
+    reply(409, #"{"error":"Busy"}"#, apply: true)
+    precondition(!store.isUpdating && store.updateError == "Busy" && changes == [true, false])
+    reply(200, idle)
+    precondition(store.updateError == nil)
+    reply(200, running, apply: true)
+    reply(503, "")
+    reply(200, running)
+    precondition(store.isUpdating && store.updateError == nil && store.updateVersionLabel == "v2")
+    reply(200, #"{"update_available":true,"updating":false,"last_error":"Download failed"}"#)
+    precondition(store.updateAvailable && store.updateError == "Download failed" && changes == [true, false, true, false])
+    reply(200, checkFailed)
+    precondition(store.updateError == "Download failed")
+    reply(200, idle)
+    precondition(store.updateError == nil)
+    reply(200, running, apply: true)
+    reply(200, #"{"update_available":false,"updating":false,"progress":"Restarting"}"#)
+    precondition(store.updateReady && !store.isUpdating && !store.updateAvailable && store.updateError == nil)
+}
+
 private func testNativeShell() throws {
     try testMixer()
+    testLoginAndBilling()
+    testUpdateResponses()
     let valid = #"{"app":"nocap","ok":true,"pid":42}"#
     precondition(NocapHealth.verified(Data(valid.utf8))?.pid == 42)
     for bad in ["<html></html>", "[]", #"{"ok":true}"#, valid.replacingOccurrences(of: "nocap", with: "other"),
@@ -3800,6 +4046,17 @@ private func testNativeShell() throws {
     var activity = PollSequence(), remote = PollSequence()
     let idle = activity.next(), remoteID = remote.next(), active = activity.next()
     precondition(idle != activity.current && active == activity.current && remoteID == remote.current)
+
+    let turnStore = RadarStore()
+    var asleepCadence: [RadarStore.PollCadence] = []
+    turnStore.onKeepAwakeChange = { keep in
+        asleepCadence.append(resolvedPollCadence(isSystemAsleep: false, isScreenAsleep: true, isSessionLocked: false,
+                                                 isUIVisible: false, isKeepAwakeNeeded: keep, keepAwakeForBankedRedeem: false))
+    }
+    turnStore.applyThreadActivity([])
+    turnStore.applyThreadActivity(try JSONDecoder().decode([TRThreadActivity].self, from: Data(#"[{"thread_id":"a","status":"running"}]"#.utf8)))
+    turnStore.applyThreadActivity([])
+    precondition(asleepCadence == [.paused, .idleKeepAwake, .paused])
 
     func remoteFixture(_ json: String) throws -> TRRemoteStatus {
         try JSONDecoder().decode(TRRemoteStatus.self, from: Data(json.utf8))
@@ -3908,6 +4165,7 @@ private func testNativeShell() throws {
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:") == nil)
     precondition(AppDelegate.switchAccountID(fromAction: "open_dashboard") == nil)
     precondition(PendingWebAction.switchAccount("claude-bak").script.contains("__nocapSwitchAccount"))
+    precondition(PendingWebAction.commandPalette.script == "typeof window.__nocapOpenCommandPalette === 'function' ? (window.__nocapOpenCommandPalette(), true) : false")
     let reopenScript = PendingWebAction.reopenClosedSession.script
     precondition(reopenScript.contains("nocap:reopen-closed-session") && reopenScript.contains("__nocapOpenView('sessions')"))
     let botsFleetScript = PendingWebAction.bots(tab: "bots", id: nil).script
@@ -3925,15 +4183,43 @@ private func testNativeShell() throws {
 
     let botNotices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
     [
-        {"id":"b1","title":"Bot Needs You · dev@example.org","body":"Worktree ready","action":"bot_needs_you:ny-42"},
+        {"id":"b1","title":"Needs You · dev@example.org","body":"Worktree ready","action":"bot_needs_you:ny-42"},
         {"id":"b2","title":"리셋권 Bot Done","body":"0 issues","action":"bot_run_done:bot-7"},
         {"id":"b3","title":"Bots Fleet","body":"","action":"open_bots"}
     ]
     """#.utf8))
-    let botBatch = AppDelegate.notificationBatch(botNotices, maskEmails: true)
+    let botBatch = AppDelegate.notificationBatch(botNotices, privacyMode: true)
     precondition(botBatch.requests.map(\.content.threadIdentifier) == ["nocap.bots", "nocap.bots", "nocap.bots"])
     precondition(botBatch.requests.allSatisfy { $0.content.categoryIdentifier == "NOCAP_BOTS" })
-    precondition(botBatch.requests[0].content.title == "Bot Needs You · d***@example.org")
+    precondition(botBatch.requests[0].content.title == "Needs You" && !botBatch.live[0]["body"]!.contains("Worktree"))
+    precondition(AppDelegate.notificationBatch(botNotices, privacyMode: false).requests[0].content.title == "Needs You · dev@example.org")
+
+    // Privacy mode hides what the popover hides: opening prompts, commands, projects, account names and home folders.
+    let privateNotices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"p1","title":"✅ Claude 응답 완료","body":"Draft the Orion announcement","action":"open_thread:a"},
+        {"id":"p2","title":"✅ Claude Code 작업 완료 · orion","body":"\"Orion\" 응답 완료","action":"open_session_chat","session_target":{"provider":"claude","session_id":"s"}},
+        {"id":"p3","title":"⚡ Codex 0% 한도 소진 · 수동 전환 가능","body":"Client Atlas 한도 소진 — 예비 계정 Atlas로 전환할까요?","action":"switch_account:codex:b"},
+        {"id":"p4","title":"Codex · Client Atlas","body":"Codex Atlases","action":"open_dashboard"},
+        {"id":"p5","title":"Codex · orion.Atlas@example.org","body":"","action":"open_dashboard"}
+    ]
+    """#.utf8))
+    let atlas = try ["Atlas", "Client Atlas", "Codex"].map { label in
+        try JSONDecoder().decode(TRAccount.self, from: Data(#"{"id":"\#(label)","provider":"codex","label":"\#(label)","enabled":true,"token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":1},"windows":[],"banked_resets":[]}"#.utf8))
+    }
+    let shown = AppDelegate.notificationBatch(privateNotices, privacyMode: true, accounts: atlas).requests.map(\.content)
+    precondition(shown.map(\.title) == ["✅ Claude 응답 완료", "✅ Claude Code 작업 완료", "⚡ Codex 0% 한도 소진 · 수동 전환 가능", "Codex · C Account", "Codex · o***@example.org"])
+    precondition(!shown.contains { ($0.title + $0.body).localizedCaseInsensitiveContains("orion") } && !shown[0].body.isEmpty)
+    precondition(shown[2].body == "C Account 한도 소진 — 예비 계정 C Account로 전환할까요?" && shown[3].body == "Codex Atlases")
+    let early = AppDelegate.notificationBatch(privateNotices, privacyMode: true)
+    precondition(!early.requests.contains { ($0.content.title + $0.content.body).contains("Atlas") })
+    precondition(!early.live.contains { ($0["title"]! + $0["body"]!).contains("Atlas") })
+    precondition(early.requests[2].content.categoryIdentifier == "NOCAP_FAILOVER")
+    for label in ["Atlas @ Work", "Atlas (alice@example.org)"] {
+        precondition(maskedAccountText([(label, "codex")], "Reset · \(label)") == "Reset · C Account")
+    }
+    precondition(AppDelegate.notificationBatch(privateNotices, privacyMode: false, accounts: atlas).live.map { $0["body"] } == privateNotices.map(\.body))
+    precondition(nativeDisplayText("Update target is not writable: /Users/alex/Private Project/nocap.app", maskEmails: true) == "Update target is not writable: ~/•••")
 
     let notices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
     [
@@ -3947,7 +4233,7 @@ private func testNativeShell() throws {
         {"id":"8","title":"Chat","body":"","action":"open_session_chat","session_target":{"provider":"codex","session_id":"fixture"}}
     ]
     """#.utf8))
-    let batch = AppDelegate.notificationBatch(notices, maskEmails: true)
+    let batch = AppDelegate.notificationBatch(notices, privacyMode: true, accounts: [])
     precondition(batch.requests.map(\.content.threadIdentifier) == ["nocap.auto_redeem", "nocap.quota", "nocap.system",
                                                                    "nocap.system", "nocap.session", "nocap.session", "nocap.session"])
     precondition(batch.requests[0].trigger == nil && batch.requests[4].identifier == "6")
@@ -4005,6 +4291,21 @@ private func testNativeShell() throws {
     precondition(armedCopy.title.contains("armed ×1") && armedCopy.detail.contains("lid-close"))
     precondition(armedCopy.detail.contains("Last auto-redeem succeeded · Reset for b***@example.org"))
     precondition(autoRedeemBannerStyle(armed: 1, keepAwake: false, recentOutcome: armedCopy.recentOutcome).color == NocapPalette.amber)
+    for count in [0, 1] {
+        let json = #"""
+        {"recommendations":[],"accounts":[],"auto_redeem_status":{
+            "armed_count":\#(count),"keep_awake_active":false,"next_account_label":"Client Acme","next_provider":"claude",
+            "last_attempt_at":"2026-12-10T09:55:00Z","last_attempt_outcome":"redeemed","last_attempt_provider":"claude",
+            "last_attempt_account_label":"Client Acme","last_attempt_detail":"Reset for Client Acme"
+        }}
+        """#
+        let dash = try JSONDecoder().decode(TRDashboard.self, from: Data(json.utf8))
+        let masked = autoRedeemPopoverCopy(dash, now: nowRef, maskEmails: true)!
+        let visible = autoRedeemPopoverCopy(dash, now: nowRef, maskEmails: false)!
+        precondition(!masked.title.contains("Acme") && !masked.detail.contains("Acme"))
+        precondition(masked.title.contains("L Account") && masked.detail.contains("L Account"))
+        precondition(visible.title.contains("Client Acme") && visible.detail.contains("Client Acme"))
+    }
     for (outcome, color) in [("failed", NocapPalette.red), ("missed", NocapPalette.red), ("skipped", NocapPalette.amber)] {
         let dash = try attemptDashboard(armed: 0, outcome: outcome, provider: "claude")
         let result = autoRedeemPopoverCopy(dash, now: nowRef, maskEmails: true)!

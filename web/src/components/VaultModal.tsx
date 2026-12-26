@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Archive,
   ArrowLeft,
@@ -15,13 +15,16 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { CloseButton, ModalShell, modalBody, modalHeader, useEscape } from './modalShared';
+import { CloseButton, ModalShell, modalBody, modalHeader, tr, useEscape } from './modalShared';
 import { api } from '../api';
+import { privateChatTitle } from '../utils';
 import type { Lang } from '../i18n';
 import type {
+  ProviderKind,
   VaultSearchResponse,
   VaultSessionRecord,
   VaultStatusResponse,
+  VaultSyncResult,
   VaultTurn,
 } from '../types';
 
@@ -30,9 +33,36 @@ interface Props {
   onClose: () => void;
   onToast?: (msg: string) => void;
   lang: Lang;
+  privacy: boolean;
 }
 
 type VaultTab = 'browse' | 'months';
+type VaultProvider = 'all' | ProviderKind;
+type VaultSearch = { q: string; provider: VaultProvider; limit: number; result?: VaultSearchResponse; error?: string };
+
+export function recentVaultSessions<T extends { provider: string }>(sessions: T[], provider: VaultProvider) {
+  return sessions.filter((s) => provider === 'all' || s.provider === provider).slice(0, 20);
+}
+
+export function vaultSearchRequest(query: string, provider: VaultProvider): VaultSearch | null {
+  const q = query.trim();
+  return q ? { q, provider, limit: 40 } : null;
+}
+
+export function finishVaultSearch(current: VaultSearch | null, request: VaultSearch, answer: VaultSearchResponse | string) {
+  if (current !== request) return current;
+  return typeof answer === 'string' ? { ...request, error: answer } : { ...request, result: answer };
+}
+
+// The modal unmounts on close, but the server keeps archiving.
+let pendingSync: Promise<VaultSyncResult> | null = null;
+export function syncVaultOnce(start = api.syncVault) {
+  return pendingSync ??= start().finally(() => { pendingSync = null; });
+}
+
+export function shouldBootstrapVault(status: Pick<VaultStatusResponse, 'auto_sync' | 'total_sessions' | 'last_sync_at'>, following: boolean, bootstrapped: boolean) {
+  return status.auto_sync && !following && !bootstrapped && status.total_sessions === 0 && !status.last_sync_at;
+}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -47,6 +77,18 @@ function providerLabel(p: string): string {
   if (p === 'codex') return 'Codex';
   if (p === 'antigravity') return 'Antigravity';
   return p;
+}
+
+export function vaultMarkdown(session: VaultSessionRecord) {
+  return [
+    `# ${providerLabel(session.provider)} Session (${session.started_at})`,
+    session.project ? `Project: ${session.project}` : '',
+    session.models.length ? `Models: ${session.models.join(', ')}` : '',
+    '',
+    ...session.turns.map((turn) =>
+      `### ${turn.role === 'user' ? 'User' : `Assistant${turn.model ? ` (${turn.model})` : ''}`} · ${turn.ts}\n\n${turn.text}\n`,
+    ),
+  ].filter(Boolean).join('\n');
 }
 
 function providerColor(p: string): string {
@@ -112,68 +154,96 @@ const SessionTurns = memo(function SessionTurns({ turns, provider, ko }: { turns
   );
 });
 
-export default function VaultModal({ open, onClose, onToast, lang }: Props) {
+export default function VaultModal({ open, onClose, onToast, lang, privacy }: Props) {
   const ko = lang === 'ko';
+  const t = tr(ko);
   const [status, setStatus] = useState<VaultStatusResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [syncing, setSyncing] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(!!pendingSync);
   const [savingSettings, setSavingSettings] = useState(false);
   const [exporting, setExporting] = useState<'sft_jsonl' | 'archive_jsonl' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [vaultError, setError] = useState<string | null>(null);
+  const [failureToast, setFailureToast] = useState<{ text: string } | null>(null);
 
   const [tab, setTab] = useState<VaultTab>('browse');
   const [query, setQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<'all' | 'claude' | 'codex' | 'antigravity'>('all');
-  const [searching, setSearching] = useState(false);
-  const [searchRes, setSearchRes] = useState<VaultSearchResponse | null>(null);
+  const [providerFilter, setProviderFilter] = useState<VaultProvider>('all');
+  const [search, setSearch] = useState<VaultSearch | null>(null);
+  const searching = !!search && !search.result && search.error === undefined;
+  const searchRes = search?.result;
 
   const [selectedSession, setSelectedSession] = useState<VaultSessionRecord | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
   const [copiedSession, setCopiedSession] = useState(false);
 
   const autoBootstrappedRef = useRef(false);
-  const closeLocked = syncing || savingSettings || !!exporting;
+  const statusSeq = useRef(0);
+  const closeLocked = savingSettings || !!exporting;
+  const settingsDisabled = savingSettings || syncing || loadingSession || !!exporting;
 
-  const runSync = useCallback(async (force = false, silent = false) => {
+  const runSync = useCallback(async (silent = false) => {
+    if (!silent && pendingSync) return;
+    const seq = statusSeq.current;
     setSyncing(true);
     setError(null);
+    let res: VaultSyncResult;
     try {
-      const res = await api.syncVault(force);
-      setStatus(res.status);
-      if (!silent) {
-        const msg = ko
-          ? `볼트 동기화 완료: 신규 ${res.new_sessions} · 갱신 ${res.updated_sessions} · 총 ${res.status.total_sessions.toLocaleString()}세션 (${formatBytes(res.status.compressed_disk_bytes)} · ${res.sync_ms}ms)`
-          : `Vault synced: +${res.new_sessions} new, ${res.updated_sessions} updated, ${res.status.total_sessions.toLocaleString()} sessions (${formatBytes(res.status.compressed_disk_bytes)} · ${res.sync_ms}ms)`;
-        onToast?.(msg);
-      }
+      res = await syncVaultOnce();
     } catch (e) {
-      setError(e instanceof Error ? e.message : ko ? '동기화 실패' : 'Sync failed');
+      const message = t('볼트 동기화에 실패했습니다.', 'Vault sync failed.');
+      if (seq === statusSeq.current) setError(e instanceof Error ? e.message : message);
+      else if (!silent) onToast?.(message);
+      return;
     } finally {
-      setSyncing(false);
+      if (seq === statusSeq.current) setSyncing(false);
+    }
+    if (seq === statusSeq.current) {
+      ++statusSeq.current; // A status read started during sync may still return the older archive.
+      setStatus(res.status);
+      setLoading(false);
+      setError(null);
+    }
+    if (!silent) {
+      const msg = ko
+        ? `볼트 동기화 완료: 신규 ${res.new_sessions} · 갱신 ${res.updated_sessions} · 총 ${res.status.total_sessions.toLocaleString()}세션 (${formatBytes(res.status.compressed_disk_bytes)} · ${res.sync_ms}ms)`
+        : `Vault synced: +${res.new_sessions} new, ${res.updated_sessions} updated, ${res.status.total_sessions.toLocaleString()} sessions (${formatBytes(res.status.compressed_disk_bytes)} · ${res.sync_ms}ms)`;
+      onToast?.(msg);
     }
   }, [ko, onToast]);
 
   const loadStatus = useCallback(async () => {
+    const seq = ++statusSeq.current;
+    const following = !!pendingSync;
     setLoading(true);
     setError(null);
+    if (following) void runSync(true);
+    else setSyncing(false);
     try {
       const st = await api.getVaultStatus();
+      if (seq !== statusSeq.current) return;
       setStatus(st);
-      if (st.total_sessions === 0 && !st.last_sync_at && !autoBootstrappedRef.current) {
+      if (shouldBootstrapVault(st, following, autoBootstrappedRef.current)) {
         autoBootstrappedRef.current = true;
-        void runSync(false, true);
+        void runSync(true);
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : ko ? '볼트 상태 조회 실패' : 'Failed to load vault');
+      if (seq === statusSeq.current) setError(e instanceof Error ? e.message : ko ? '볼트 상태 조회 실패' : 'Failed to load vault');
     } finally {
-      setLoading(false);
+      if (seq === statusSeq.current) setLoading(false);
     }
   }, [ko, runSync]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return;
     void loadStatus();
+    return () => { ++statusSeq.current; };
   }, [open, loadStatus]);
+
+  useEffect(() => {
+    if (!failureToast) return;
+    const timer = window.setTimeout(() => setFailureToast(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [failureToast]);
 
   useEscape(open, () => {
     if (selectedSession) setSelectedSession(null);
@@ -181,11 +251,13 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   }, () => closeLocked);
 
   const handleToggleSetting = async (key: 'auto_sync' | 'redact_secrets', nextVal: boolean) => {
-    if (!status) return;
+    if (!status || settingsDisabled) return;
     setSavingSettings(true);
     try {
       const updated = await api.updateVaultSettings({ [key]: nextVal });
       setStatus(updated);
+      // Invalidate both displayed snippets and any outstanding unmasked search.
+      if (key === 'redact_secrets') setSearch(null);
       onToast?.(
         key === 'auto_sync'
           ? ko
@@ -202,23 +274,24 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
     }
   };
 
-  const handleSearch = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setSearchRes(null);
-      return;
-    }
-    setSearching(true);
+  const handleSearch = async (text: string, provider = providerFilter) => {
+    const request = vaultSearchRequest(text, provider);
+    setSearch(request);
     setError(null);
+    if (!request) return;
+    let answer: VaultSearchResponse | string;
     try {
-      const res = await api.searchVault(trimmed, providerFilter, 40);
-      setSearchRes(res);
+      answer = await api.searchVault(request.q, request.provider, request.limit);
     } catch (err) {
-      setError(err instanceof Error ? err.message : ko ? '검색 실패' : 'Search failed');
-    } finally {
-      setSearching(false);
+      answer = err instanceof Error && err.message ? err.message : t('검색 실패', 'Search failed');
     }
+    setSearch(current => finishVaultSearch(current, request, answer));
+  };
+
+  const handleProviderChange = (provider: VaultProvider) => {
+    if (provider === providerFilter) return;
+    setProviderFilter(provider);
+    if (search) void handleSearch(search.q, provider);
   };
 
   const handleOpenSession = async (sessionKey: string) => {
@@ -253,44 +326,37 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
   };
 
   const handleOpenFolder = async () => {
-    try {
-      await api.openVaultFolder();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleCopySessionMarkdown = async () => {
-    if (!selectedSession) return;
-    const md = [
-      `# ${providerLabel(selectedSession.provider)} Session (${selectedSession.started_at})`,
-      selectedSession.project ? `Project: ${selectedSession.project}` : '',
-      selectedSession.models.length ? `Models: ${selectedSession.models.join(', ')}` : '',
-      '',
-      ...selectedSession.turns.map((t) =>
-        `### ${t.role === 'user' ? 'User' : `Assistant${t.model ? ` (${t.model})` : ''}`} · ${t.ts}\n\n${t.text}\n`,
-      ),
-    ]
-      .filter(Boolean)
-      .join('\n');
-    try {
-      await navigator.clipboard.writeText(md);
-      setCopiedSession(true);
-      onToast?.(ko ? '대화 내용을 마크다운으로 복사했습니다.' : 'Copied conversation as Markdown.');
-      setTimeout(() => setCopiedSession(false), 1800);
-    } catch {
-      // ignore
-    }
+    const result = await api.openVaultFolder().catch(() => null);
+    if (!result?.ok) setFailureToast({ text: t('볼트 폴더를 열지 못했습니다.', 'Could not open the vault folder.') });
   };
 
   if (!open) return null;
 
-  const filteredRecent = (status?.recent_sessions ?? []).filter(
-    (s) => providerFilter === 'all' || s.provider === providerFilter,
-  );
+  const error = vaultError || (!selectedSession && tab === 'browse' && search?.error);
+  const filteredRecent = recentVaultSessions(status?.recent_sessions ?? [], providerFilter);
+  const hiddenChat = (provider: string) => privateChatTitle(providerLabel(provider), ko);
+
+  const handleCopySessionMarkdown = async () => {
+    if (!selectedSession || privacy) return;
+    try {
+      await navigator.clipboard.writeText(vaultMarkdown(selectedSession));
+      setCopiedSession(true);
+      onToast?.(ko ? '대화 내용을 마크다운으로 복사했습니다.' : 'Copied conversation as Markdown.');
+      setTimeout(() => setCopiedSession(false), 1800);
+    } catch {
+      setCopiedSession(false);
+      setFailureToast({ text: t('대화 내용을 마크다운으로 복사하지 못했습니다.', 'Could not copy the conversation as Markdown.') });
+    }
+  };
 
   return (
     <ModalShell framed className="max-w-4xl" onClose={onClose} canClose={() => !closeLocked} label={ko ? '개인 AI 볼트' : 'Personal AI Vault'}>
+        {/* The app toast is behind the portalled backdrop. */}
+        {failureToast && (
+          <div role="alert" className="pointer-events-none fixed bottom-5 right-5 z-10 max-w-[90vw] rounded-[7px] border border-(--border-strong) bg-(--btn-primary-bg) px-3.5 py-2 text-xs font-semibold text-(--btn-primary-ink) shadow-xl">
+            {failureToast.text}
+          </div>
+        )}
         <header className={modalHeader + ' flex-wrap justify-between'}>
           <div className="flex items-center gap-2.5">
             <div
@@ -323,8 +389,8 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={syncing}
-              onClick={() => void runSync(false)}
+              disabled={loading || syncing || savingSettings}
+              onClick={() => void runSync()}
               className="te-key-primary inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
             >
               {syncing ? (
@@ -343,7 +409,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
             <button
               type="button"
               onClick={handleOpenFolder}
-              title={status?.vault_dir || ''}
+              title={privacy ? undefined : status?.vault_dir}
               className="te-key inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-xs font-medium cursor-pointer"
             >
               <FolderOpen className="h-3.5 w-3.5" />
@@ -363,14 +429,14 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                 color: 'var(--danger-ink)',
               }}
             >
-              {error}
+              {privacy ? t('볼트 작업을 완료하지 못했습니다.', 'Could not complete the vault operation.') : error}
             </div>
           )}
 
           {loading && !status ? (
             <div className="flex items-center justify-center py-12 text-xs" style={{ color: 'var(--ink-muted)' }}>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              {ko ? '볼트 상태 불러오는 중...' : 'Loading vault status...'}
+              {syncing ? t('볼트 동기화 중…', 'Syncing vault…') : t('볼트 상태 불러오는 중...', 'Loading vault status...')}
             </div>
           ) : selectedSession ? (
             /* Session Reader View */
@@ -402,14 +468,14 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       className="rounded-md px-2 py-0.5 font-medium"
                       style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
                     >
-                      {selectedSession.project}
+                      {privacy ? 'workspace' : selectedSession.project}
                     </span>
                   )}
                   <span style={{ color: 'var(--ink-muted)' }}>
                     {formatShortTime(selectedSession.started_at, ko)} · {selectedSession.turns.length}
                     {ko ? '턴' : ' turns'}
                   </span>
-                  <button
+                  {!privacy && <button
                     type="button"
                     onClick={() => void handleCopySessionMarkdown()}
                     className="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer"
@@ -421,11 +487,12 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                   >
                     {copiedSession ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
                     {copiedSession ? (ko ? '복사됨' : 'Copied') : 'Markdown'}
-                  </button>
+                  </button>}
                 </div>
               </div>
 
-              <SessionTurns turns={selectedSession.turns} provider={selectedSession.provider} ko={ko} />
+              {privacy ? <p className="text-xs">{hiddenChat(selectedSession.provider)}</p>
+                : <SessionTurns turns={selectedSession.turns} provider={selectedSession.provider} ko={ko} />}
             </div>
           ) : status ? (
             <>
@@ -544,25 +611,25 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer has-disabled:cursor-not-allowed select-none">
                     <input
                       type="checkbox"
-                      disabled={savingSettings}
+                      disabled={settingsDisabled}
                       checked={status.auto_sync}
                       onChange={(e) => void handleToggleSetting('auto_sync', e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer"
+                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer disabled:cursor-not-allowed"
                     />
                     <span className="font-medium">
                       {ko ? '30분 자동 백업' : 'Auto-archive (30m)'}
                     </span>
                   </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer has-disabled:cursor-not-allowed select-none">
                     <input
                       type="checkbox"
-                      disabled={savingSettings}
+                      disabled={settingsDisabled}
                       checked={status.redact_secrets}
                       onChange={(e) => void handleToggleSetting('redact_secrets', e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer"
+                      className="h-3.5 w-3.5 accent-[var(--ink)] cursor-pointer disabled:cursor-not-allowed"
                     />
                     <span className="font-medium">
                       {ko ? 'API 키·토큰 자동 가림' : 'Redact API keys'}
@@ -575,7 +642,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <button
                   type="button"
-                  disabled={exporting !== null || status.total_sessions === 0}
+                  disabled={savingSettings || exporting !== null || status.total_sessions === 0}
                   onClick={() => void handleExport('sft_jsonl')}
                   className="te-key flex items-center justify-between gap-3 rounded-[8px] px-3.5 py-3 text-left cursor-pointer disabled:opacity-45"
                 >
@@ -603,7 +670,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
 
                 <button
                   type="button"
-                  disabled={exporting !== null || status.total_sessions === 0}
+                  disabled={savingSettings || exporting !== null || status.total_sessions === 0}
                   onClick={() => void handleExport('archive_jsonl')}
                   className="te-key flex items-center justify-between gap-3 rounded-[8px] px-3.5 py-3 text-left cursor-pointer disabled:opacity-45"
                 >
@@ -656,7 +723,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                         <button
                           key={p}
                           type="button"
-                          onClick={() => setProviderFilter(p)}
+                          onClick={() => handleProviderChange(p)}
                           className={providerFilter === p ? 'te-key-primary rounded-[5px] px-2 py-1 text-[11px] font-semibold cursor-pointer' : 'te-key rounded-[5px] px-2 py-1 text-[11px] font-medium cursor-pointer'}
                         >
                           {p === 'all' ? (ko ? '전체' : 'All') : providerLabel(p)}
@@ -668,7 +735,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
 
                 {tab === 'browse' ? (
                   <div className="space-y-2.5">
-                    <form onSubmit={(e) => void handleSearch(e)} className="flex gap-2">
+                    <form onSubmit={(e) => { e.preventDefault(); void handleSearch(query); }} className="flex gap-2">
                       <div className="relative flex-1">
                         <Search
                           className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2"
@@ -679,7 +746,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                           value={query}
                           onChange={(e) => {
                             setQuery(e.target.value);
-                            if (!e.target.value.trim()) setSearchRes(null);
+                            if (!e.target.value.trim()) void handleSearch('');
                           }}
                           placeholder={
                             ko
@@ -707,11 +774,16 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                       </div>
                     )}
 
-                    {searchRes ? (
+                    {searching ? (
+                      <div role="status" className="flex items-center gap-2 text-xs" style={{ color: 'var(--ink-muted)' }}>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        {t('검색 중...', 'Searching...')}
+                      </div>
+                    ) : searchRes ? (
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                           <span>
-                            {ko
+                            {privacy ? t(`검색 결과 ${searchRes.total_hits}건`, `${searchRes.total_hits} hits`) : ko
                               ? `"${searchRes.query}" 검색 결과 ${searchRes.total_hits}건 (${searchRes.searched_months}개월 · ${searchRes.search_ms}ms)`
                               : `${searchRes.total_hits} hits for "${searchRes.query}" (${searchRes.searched_months} months · ${searchRes.search_ms}ms)`}
                           </span>
@@ -719,7 +791,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                             type="button"
                             onClick={() => {
                               setQuery('');
-                              setSearchRes(null);
+                              void handleSearch('');
                             }}
                             className="underline cursor-pointer"
                           >
@@ -738,6 +810,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                             <button
                               key={`${h.session_key}-${h.turn_ts}`}
                               type="button"
+                              disabled={savingSettings || loadingSession}
                               onClick={() => void handleOpenSession(h.session_key)}
                               className="w-full rounded-[8px] border px-3.5 py-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer"
                               style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
@@ -754,7 +827,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                                       className="rounded px-1.5 py-0.5 text-[10px]"
                                       style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
                                     >
-                                      {h.project}
+                                      {privacy ? 'workspace' : h.project}
                                     </span>
                                   )}
                                   {h.source_deleted && (
@@ -772,7 +845,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                                 </span>
                               </div>
                               <p className="mt-1 line-clamp-2 text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                                {h.snippet}
+                                {privacy ? hiddenChat(h.provider) : h.snippet}
                               </p>
                             </button>
                           ))
@@ -788,19 +861,18 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                             className="rounded-[7px] border px-4 py-6 text-center text-xs"
                             style={{ borderColor: 'var(--border)', color: 'var(--ink-muted)' }}
                           >
-                            {syncing
-                              ? ko
-                                ? '첫 동기화를 진행하고 있습니다...'
-                                : 'Running initial archive sync...'
-                              : ko
-                                ? '보관된 대화가 아직 없습니다. 상단 "지금 동기화"를 눌러 시작하세요.'
-                                : 'No archived conversations yet. Click "Sync Now" to archive.'}
+                            {status.total_sessions > 0
+                              ? t('이 AI의 보관된 대화가 없습니다.', 'No archived conversations from this AI.')
+                              : syncing
+                                ? t('첫 동기화를 진행하고 있습니다...', 'Running initial archive sync...')
+                                : t('보관된 대화가 아직 없습니다. 상단 "지금 동기화"를 눌러 시작하세요.', 'No archived conversations yet. Click "Sync Now" to archive.')}
                           </div>
                         ) : (
                           filteredRecent.map((s) => (
                             <button
                               key={s.session_key}
                               type="button"
+                              disabled={savingSettings || loadingSession}
                               onClick={() => void handleOpenSession(s.session_key)}
                               className="w-full rounded-[8px] border px-3.5 py-2.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] cursor-pointer"
                               style={{ backgroundColor: 'var(--surface-subtle)', borderColor: 'var(--border)' }}
@@ -817,7 +889,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                                       className="rounded px-1.5 py-0.5 text-[10px]"
                                       style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
                                     >
-                                      {s.project}
+                                      {privacy ? 'workspace' : s.project}
                                     </span>
                                   )}
                                   {s.source_deleted && (
@@ -834,7 +906,7 @@ export default function VaultModal({ open, onClose, onToast, lang }: Props) {
                                 </span>
                               </div>
                               <p className="mt-1 truncate text-xs" style={{ color: 'var(--ink-secondary)' }}>
-                                {s.first_prompt || s.session_key}
+                                {privacy ? hiddenChat(s.provider) : s.first_prompt || s.session_key}
                               </p>
                             </button>
                           ))

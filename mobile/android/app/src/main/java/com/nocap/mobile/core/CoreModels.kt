@@ -26,6 +26,7 @@ enum class Provider(val label: String) {
 sealed interface ProviderSettings {
     val model: String?
     val effort: String?
+    val apiCreditAccountId: String?
 
     @Serializable @SerialName("codex")
     data class Codex(
@@ -34,6 +35,7 @@ sealed interface ProviderSettings {
         @SerialName("service_tier") val serviceTier: String? = null,
         @SerialName("approval_policy") val approvalPolicy: String? = null,
         @SerialName("sandbox_mode") val sandboxMode: String? = null,
+        @SerialName("api_credit_account_id") override val apiCreditAccountId: String? = null,
     ) : ProviderSettings
 
     @Serializable @SerialName("claude")
@@ -42,6 +44,7 @@ sealed interface ProviderSettings {
         override val effort: String? = null,
         @SerialName("permission_mode") val permissionMode: String? = null,
         @SerialName("allowed_tools") val allowedTools: List<String> = emptyList(),
+        @SerialName("api_credit_account_id") override val apiCreditAccountId: String? = null,
     ) : ProviderSettings
 
     @Serializable @SerialName("antigravity")
@@ -49,7 +52,14 @@ sealed interface ProviderSettings {
         override val model: String? = null,
         override val effort: String? = null,
         val mode: String? = null,
+        @SerialName("api_credit_account_id") override val apiCreditAccountId: String? = null,
     ) : ProviderSettings
+}
+
+internal fun ProviderSettings.withoutApiCredits(): ProviderSettings = when (this) {
+    is ProviderSettings.Codex -> copy(apiCreditAccountId = null)
+    is ProviderSettings.Claude -> copy(apiCreditAccountId = null)
+    is ProviderSettings.Antigravity -> copy(apiCreditAccountId = null)
 }
 
 fun Provider.defaultSettings(): ProviderSettings = when (this) {

@@ -318,14 +318,12 @@
 
 .no-theme-transition, .no-theme-transition *, .no-theme-transition *::before, .no-theme-transition *::after { transition: none !important; }
 
-.ws-split-host { container-type: inline-size; container-name: ws; }
+/* Not a container query: inside one, WebKit resets the chat's scroll position when a row is replaced. */
 .ws-split-grid { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .ws-split-grid.is-split > .ws-pane-unfocused { display: none; }
-@container ws (min-width: 640px) {
-  .ws-split-grid.is-split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .ws-split-grid.is-split > .ws-pane-unfocused { display: grid; }
-  .ws-split-grid.is-split > .ws-pane-b { border-left: 1px solid var(--border); }
-}
+.ws-split-grid.is-split.is-wide { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.ws-split-grid.is-split.is-wide > .ws-pane-unfocused { display: grid; }
+.ws-split-grid.is-split.is-wide > .ws-pane-b { border-left: 1px solid var(--border); }
 
 /* Fixed channel bank. Size to the panel, which can sit beside the news feed. */
 .te-mixer { container: mixer / inline-size; width: 100%; }

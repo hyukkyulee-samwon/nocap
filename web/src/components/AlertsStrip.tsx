@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { ArrowUpRight } from 'lucide-react';
-import type { DashboardSummary, UsageAnalytics } from '../types';
+import type { AnalyticsRange, DashboardSummary, UsageAnalytics } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import { formatMoney, formatTokens } from '../utils';
 import { HardwareLed } from './InstrumentPrimitives';
@@ -12,6 +12,27 @@ interface Props {
   onJumpToValue?: () => void;
 }
 
+export function reportRange(raw?: string | null): AnalyticsRange {
+  return raw === '90d' || raw === '365d' || raw === 'all' ? raw : '30d';
+}
+
+export function utilizationKpi(analytics: Props['analytics'], lang: Lang) {
+  if (analytics?.overall_utilization_pct == null) return null;
+  const t = tr(lang);
+  const range = reportRange(analytics.range);
+  const period = { '30d': t('최근 30일', '30d'), '90d': t('최근 90일', '90d'), '365d': t('최근 1년', '1y'), all: t('전체 기간', 'All-time') }[range];
+  const cost = analytics.period_subscription_usd ?? (range === '30d' ? analytics.monthly_subscription_usd : null);
+  const used = analytics.total_utilized_usd;
+  const amount = used != null ? formatMoney(Math.round(used), 'USD') : null;
+  const total = cost != null ? formatMoney(Math.round(cost), 'USD') : null;
+  return {
+    label: t(`${period} 본전 달성률`, `${period} Quota Utilization`),
+    value: `${Math.round(analytics.overall_utilization_pct)}%`,
+    sub: amount && total ? t(`${total} 중 ${amount} 활용`, `${amount} of ${total} used`)
+      : amount ? t(`${amount} 활용`, `${amount} used`) : null,
+  };
+}
+
 export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang, onJumpToValue }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
@@ -20,8 +41,7 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
     summary.monthly_cost_usd > 0 && formatMoney(summary.monthly_cost_usd, 'USD'),
   ].filter(Boolean).join(' + ') || '—';
 
-  const avgUtil = analytics?.overall_utilization_pct ?? null;
-  const usedUsd = analytics?.total_utilized_usd ?? null;
+  const usage = utilizationKpi(analytics, lang);
   const ending7d = summary.ending_subscriptions_7d ?? 0;
   const endingCount = ending7d > 0 ? ending7d : (summary.ending_subscriptions_14d ?? 0);
   const endingDays = ending7d > 0 ? 7 : 14;
@@ -29,15 +49,14 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
     + (ending7d > 0 && summary.upcoming_renewals_7d > 0
       ? t(` · 재결제 ${summary.upcoming_renewals_7d}건`, ` · ${summary.upcoming_renewals_7d} renewing`) : '');
 
+  const plural = summary.total_accounts === 1 ? '' : 's';
   const cells = [
     {
-      label: avgUtil !== null ? t('이번 달 본전 달성률', 'Quota Utilization') : txt.monthlyCost,
-      value: avgUtil !== null ? `${Math.round(avgUtil)}%` : costText,
+      label: usage?.label ?? txt.monthlyCost,
+      value: usage?.value ?? costText,
       unit: '',
-      sub: avgUtil !== null && usedUsd !== null
-        ? t(`${costText} 중 $${Math.round(usedUsd)} 활용`, `$${Math.round(usedUsd)} of ${costText} used`)
-        : t(`활성 플랜 ${summary.total_accounts}개`, `${summary.total_accounts} active plans`),
-      alert: false, positive: avgUtil !== null, clickable: Boolean(onJumpToValue),
+      sub: usage?.sub ?? t(`활성 플랜 ${summary.total_accounts}개`, `${summary.total_accounts} active plan${plural}`),
+      alert: false, positive: !!usage, clickable: Boolean(onJumpToValue),
     },
     {
       label: t('리셋 전 남은 가치', txt.totalAvailable),
@@ -46,7 +65,7 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
       unit: summary.total_available_value_usd <= 0 && summary.total_available_tokens > 0 ? 'tok' : '',
       sub: summary.total_available_tokens > 0
         ? t(`총 ~${formatTokens(summary.total_available_tokens)} tok 가용`, `~${formatTokens(summary.total_available_tokens)} tok available`)
-        : `${summary.total_accounts} ${t('계정', 'accounts')}`,
+        : `${summary.total_accounts} ${t('계정', `account${plural}`)}`,
       alert: false, positive: false, clickable: false,
     },
     {
@@ -69,7 +88,7 @@ export const AlertsStrip = memo(function AlertsStrip({ summary, analytics, lang,
       value: `${summary.upcoming_renewals_7d}`, unit: t('건', ''),
       sub: summary.upcoming_renewals_7d > 0
         ? t('결제 전 잔여 확인', 'Check unused quota')
-        : `${costText} · ${t(`플랜 ${summary.total_accounts}개`, `${summary.total_accounts} plans`)}`,
+        : `${costText} · ${t(`플랜 ${summary.total_accounts}개`, `${summary.total_accounts} plan${plural}`)}`,
       alert: summary.upcoming_renewals_7d > 0, positive: false, clickable: false,
     },
   ];

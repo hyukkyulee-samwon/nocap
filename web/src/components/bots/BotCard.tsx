@@ -1,4 +1,4 @@
-import { memo, useMemo, type ReactNode } from 'react';
+import { memo, useCallback, useMemo, type ReactNode } from 'react';
 import {
   Clock,
   FolderGit2,
@@ -30,6 +30,7 @@ import {
   botStatusLabel,
   gateDenyDetail,
   gateDenyLabel,
+  gateResultLabel,
 } from '../../botsI18n';
 import { HardwareLed, LedMeter, ToneChip, type Tone } from '../InstrumentPrimitives';
 import {
@@ -42,6 +43,7 @@ import {
   type BotStatus,
   type BotView,
   type DryRunResponse,
+  type GateDecision,
 } from './botsTypes';
 
 /** Everything the card reads from an account. A new read must be added here and in BotsView. */
@@ -131,7 +133,11 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
 
   let tone: 'warn' | 'danger' | undefined;
   let line: ReactNode;
-  if (!bot.spec.enabled) {
+  if (bot.status === 'running') {
+    line = bot.spec.enabled
+      ? t('실행 중입니다.', 'Running now.')
+      : t('일시정지됨. 현재 실행은 끝까지 진행됩니다.', 'Paused. The current run will still finish.');
+  } else if (!bot.spec.enabled) {
     line = (
       <>
         <div>{t('일시정지됨. 예약 실행이 꺼져 있습니다.', 'Paused. Scheduled runs are off.')}</div>
@@ -141,8 +147,6 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
         )}
       </>
     );
-  } else if (bot.status === 'running') {
-    line = t('실행 중입니다.', 'Running now.');
   } else if (bot.backoff_until && Date.parse(bot.backoff_until) > now) {
     tone = 'warn';
     line = (
@@ -202,6 +206,13 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
   );
 }
 
+export function dryRunCandidate({ candidates, selected_account_id, admitted, deny_reason }: GateDecision) {
+  const selected = candidates.find(c => c.account_id === selected_account_id);
+  if (selected) return selected;
+  if (admitted) return candidates.find(c => c.admitted);
+  return candidates.find(c => deny_reason && c.deny_reason === deny_reason) ?? candidates[0];
+}
+
 export const BotCard = memo(function BotCard({
   bot,
   index,
@@ -224,31 +235,20 @@ export const BotCard = memo(function BotCard({
   const t = botsTr(lang);
   const { spec } = bot;
 
-  // Derive live gauge preview from either latest dryRunResult or matching dashboard accounts
-  const meterState = useMemo(() => {
-    const accountName = (id: string, label: string) => {
+  const accountName = useCallback(
+    (id: string, label: string) => {
       if (!presentationMode) return maskIdentity(label, privacy);
       const i = accounts.findIndex(a => a.id === id);
       return i < 0 ? 'AGENT' : `AGENT ${String(i + 1).padStart(2, '0')}`;
-    };
-    if (dryRunResult && dryRunResult.candidates.length > 0) {
-      const chosen =
-        dryRunResult.candidates.find(c => c.account_id === dryRunResult.selected_account_id) ??
-        dryRunResult.candidates.find(c => c.admitted) ??
-        dryRunResult.candidates.find(c => c.deny_reason === dryRunResult.deny_reason) ??
-        dryRunResult.candidates[0];
-      const floor = chosen.protected_pct + chosen.safety_margin_pct;
-      return {
-        provider: chosen.provider,
-        accountLabel: accountName(chosen.account_id, chosen.label),
-        remainingPct: chosen.remaining_pct,
-        floorPct: floor,
-        admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
-        surplusPct: chosen.surplus_pct,
-        ageSecs: chosen.quota_age_secs,
-      };
-    }
+    },
+    [accounts, presentationMode, privacy],
+  );
 
+  // The gauge follows the live accounts. A dry run keeps its own numbers in the snapshot below it.
+  const dryRunPick = dryRunResult && dryRunCandidate(dryRunResult);
+  const judged5h = dryRunPick?.deny_reason === 'session_5h_headroom_low';
+  const judgedPct = judged5h ? dryRunPick?.session_5h_remaining_pct : dryRunPick?.remaining_pct;
+  const meterState = useMemo(() => {
     // The gate only admits the account the local CLI is signed in to, unless the bot runs on API credit.
     const signedIn = new Set(accounts.filter(acc => acc.is_active_local).map(acc => acc.provider));
     const usesApiCredit = spec.gate.trigger.kind === 'expiring_api_credit';
@@ -289,10 +289,8 @@ export const BotCard = memo(function BotCard({
       remainingPct: best?.rem ?? null,
       floorPct: floor,
       admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
-      surplusPct: best?.surplus ?? null,
-      ageSecs: null as number | null,
     };
-  }, [accounts, dryRunResult, presentationMode, privacy, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
+  }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
 
   const displayName = maskBotName(spec.name, index, presentationMode);
   const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);
@@ -455,26 +453,29 @@ export const BotCard = memo(function BotCard({
             >
               <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono-num">
                 <span>
-                  <span className="font-bold">{dryRunResult.admitted ? txt.simAdmitted : txt.simDenied}</span>
+                  <span className="font-bold">{gateResultLabel(dryRunResult, lang)}</span>
                   {' · '}
                   <RelativeTime iso={dryRunResult.evaluated_at} lang={lang} />
                 </span>
                 {dryRunResult.admitted && dryRunResult.selected_provider && (
                   <span className="min-w-0 max-w-full truncate">
                     {providerMeta(dryRunResult.selected_provider).name}
-                    {meterState.accountLabel ? ` · ${meterState.accountLabel}` : ''}
-                    {meterState.surplusPct != null ? ` (+${Math.round(meterState.surplusPct)}%)` : ''}
-                    {meterState.ageSecs != null ? ` · ${formatAgeSecs(meterState.ageSecs, lang)}` : ''}
+                    {dryRunPick ? ` · ${accountName(dryRunPick.account_id, dryRunPick.label)}` : ''}
+                    {dryRunPick?.surplus_pct != null ? ` (+${Math.round(dryRunPick.surplus_pct)}%)` : ''}
+                    {dryRunPick?.quota_age_secs != null ? ` · ${formatAgeSecs(dryRunPick.quota_age_secs, lang)}` : ''}
+                  </span>
+                )}
+                {!dryRunResult.admitted && dryRunPick && (
+                  <span className="flex min-w-0 max-w-full items-center gap-1.5">
+                    <span className="truncate">{accountName(dryRunPick.account_id, dryRunPick.label)}</span>
+                    <span className="shrink-0">{judged5h ? txt.simCol5h : txt.simColRem} {judgedPct != null ? `${Math.round(judgedPct)}%` : '—'}</span>
                   </span>
                 )}
               </div>
               {!dryRunResult.admitted && dryRunResult.deny_reason && (
                 <div className="text-[10.5px]">
                   {dryRunResult.deny_reason === 'no_matching_accounts' && dryRunResult.candidates.length > 0 ? (
-                    t(
-                      '일치하는 계정은 있지만 로컬 CLI가 다른 계정으로 로그인되어 있습니다.',
-                      'A matching account exists, but your local CLI is signed in to a different one.',
-                    )
+                    txt.otherAccountSignedIn
                   ) : (
                     <>
                       <span className="font-semibold">{gateDenyLabel(dryRunResult.deny_reason, lang)}: </span>
@@ -564,9 +565,9 @@ export const BotCard = memo(function BotCard({
 
           <button
             type="button"
-            disabled={presentationMode || anyBusy}
+            disabled={presentationMode || anyBusy || bot.status === 'running'}
             onClick={() => onDelete(bot)}
-            title={presentationMode ? txt.demoReadOnlyBanner : txt.btnDelete}
+            title={presentationMode ? txt.demoReadOnlyBanner : bot.status === 'running' ? txt.deleteWhileRunning : txt.btnDelete}
             aria-label={txt.btnDelete}
             className="te-key inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--danger-ink)] disabled:cursor-not-allowed disabled:opacity-45"
           >

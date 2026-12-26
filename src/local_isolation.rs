@@ -298,7 +298,17 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
             }
         } else if exe.eq_ignore_ascii_case("codex") {
             let (mut rc, mut exec_srv, mut rem) = (false, false, false);
-            for t in tokens.take_while(|&t| t != "--") { rc |= t == "remote-control"; exec_srv |= t == "exec-server"; rem |= t == "--remote" || t.starts_with("--remote="); }
+            let mut opts = tokens.take_while(|&t| t != "--");
+            for t in opts.clone() { exec_srv |= t == "exec-server"; rem |= t == "--remote" || t.starts_with("--remote="); }
+            // ps loses quoting, so later words can be part of a local prompt.
+            while let Some(arg) = opts.next() {
+                if !arg.starts_with('-') { rc = arg == "remote-control"; break; }
+                if matches!(arg, "-c" | "--config" | "--enable" | "--disable" | "--remote" | "--remote-auth-token-env"
+                    | "--env" | "-i" | "--image" | "-m" | "--model" | "--local-provider" | "-p" | "--profile"
+                    | "-s" | "--sandbox" | "-C" | "--cd" | "--add-dir" | "-a" | "--ask-for-approval") {
+                    let _ = opts.next();
+                }
+            }
             if rc { parsed.codex_remote.push(pid); }
             else if exec_srv && rem {
                 if first.contains("ChatGPT.app/") { parsed.codex_app_local_executor.push(pid); }
@@ -306,8 +316,19 @@ fn parse_remote_pids_from_ps(ps_out: &str) -> ParsedRemotePids {
             }
         } else if exe.eq_ignore_ascii_case("agy") {
             let mut opts = tokens.take_while(|&t| t != "--");
-            if opts.any(|t| matches!(t, "remote-control" | "--remote-control" | "--remote-agent") || t.starts_with("--remote-control=")) {
-                parsed.antigravity_remote.push(pid);
+            while let Some(arg) = opts.next() {
+                let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+                if matches!(flag, "-p" | "--print" | "--prompt" | "-i" | "--prompt-interactive") { break; }
+                if matches!(arg, "remote-control" | "--remote-control" | "--remote-agent") || arg.starts_with("--remote-control=") {
+                    parsed.antigravity_remote.push(pid);
+                    break;
+                }
+                if !arg.starts_with('-') { break; }
+                if matches!(arg, "--add-dir" | "--agent" | "--conversation" | "-r" | "--resume" | "--effort"
+                    | "--hub-port" | "--input-format" | "--output-format" | "--json-schema" | "--log-file"
+                    | "--mode" | "--model" | "--print-timeout" | "--project" | "--settings") {
+                    let _ = opts.next();
+                }
             }
         }
     }
@@ -462,6 +483,23 @@ mod tests {
   96002 /usr/local/bin/agy remote-control start\n";
         let p = parse_remote_pids_from_ps(ps);
         assert_eq!((p.claude_desktop_pids, p.claude_remote, p.codex_app_local_executor, p.codex_remote, p.antigravity_remote), (vec![79895], vec![95001, 95002, 95003, 95004], vec![90951], vec![90952, 90953], vec![96002]));
+
+        let p = parse_remote_pids_from_ps("\
+  101 codex exec fix the remote-control panel\n\
+  102 codex fix the remote-control panel\n\
+  103 codex exec -C /work/my remote-control repo -- x\n\
+  104 agy -p fix remote-control code\n\
+  105 codex -c a=b remote-control start\n\
+  106 agy --remote-control\n\
+  107 codex --profile remote-control exec x\n\
+  108 agy --model remote-control --print --remote-agent\n\
+  109 agy fix --remote-control=true\n\
+  110 agy --project /work remote-control start\n\
+  111 agy --model fast --remote-agent\n\
+  112 agy --remote-control=true\n\
+  113 agy --prompt=fix remote-control code\n");
+        assert_eq!(p.codex_remote, vec![105]);
+        assert_eq!(p.antigravity_remote, vec![106, 110, 111, 112]);
     }
 
     #[test]

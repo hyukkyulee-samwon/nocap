@@ -87,7 +87,6 @@ data class SessionUi(
     val previewError: String? = null,
     /** True when a Codex session is currently open in Codex Desktop/CLI on Mac (writer lock held). */
     val previewActiveWriter: Boolean = false,
-    val previewQueueing: Boolean = false,
     val previewQueueNotice: String? = null,
     val previewQueueError: String? = null,
     /** Synced Mac native transcript when viewing an idle HarnessThread whose Mac session is newer or active. */
@@ -212,9 +211,10 @@ internal data class SideChatSession(
     }
 }
 
-internal fun HarnessThreadSummary.branchMessage(id: String, question: String? = null) =
-    WsClientMsg.CreateThread(id, provider, cwd, settings = settings, initialPrompt = question,
-        continueFrom = ContinueFrom(provider, threadId))
+internal fun HarnessThreadSummary.branchMessage(id: String, allowApprovals: Boolean, question: String? = null) =
+    WsClientMsg.CreateThread(id, provider, cwd,
+        settings = SettingsRules.forApprovalScope(settings.withoutApiCredits(), allowApprovals),
+        initialPrompt = question, continueFrom = ContinueFrom(provider, threadId))
 
 /** The live thread already running [recent], if any: reopening it would be refused as `thread_already_open`. */
 internal fun List<HarnessThreadSummary>.liveThreadFor(recent: RemoteRecentSession): HarnessThreadSummary? {
@@ -616,6 +616,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 if (ack != null && ack != prior.lastCommandAck) {
                     val message = acknowledge(ack)
+                    if (message is WsClientMsg.CreateThread && connected && prior.epoch == next.epoch) {
+                        // Also if the user has gone elsewhere: the preview's row is hidden once its chat is live.
+                        val resumed = pendingResumeSession?.takeIf { it.providerKind == message.provider && it.resumeId == message.resumeId }
+                        val live = if (ack.ok) ack.threadId else message.resumeId?.takeIf { ack.error == "thread_already_open" }
+                            ?.let { next.threads.liveThreadFor(message.provider, it)?.threadId }
+                        if (resumed != null && live != null) movePreviewDraft(resumed, live)
+                    }
                     if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && prior.epoch == next.epoch) {
                         if (ack.ok && ack.threadId != null) {
                             pendingResumeSession = null
@@ -1414,15 +1421,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun resumeSession(recent: RemoteRecentSession): Boolean {
         if (recent.providerKind == null) return false
         state.value.threads.liveThreadFor(recent)?.let {
+            movePreviewDraft(recent, it.threadId)
             selectThread(it.threadId)
             return true
         }
-        if (!recent.cliResumable) {
-            openSessionPreview(recent)
-            return true
-        }
-        if (recent.providerKind == Provider.Codex && recent.isActive) {
-            openSessionPreview(recent, activeWriterOnMac = true)
+        val activeWriter = recent.cliResumable && recent.providerKind == Provider.Codex && recent.isActive
+        if (!recent.cliResumable || activeWriter || drafts.all[queueKey(recent)]?.queueing == true) {
+            openSessionPreview(recent, activeWriterOnMac = activeWriter)
             return true
         }
         return resumeInCli(recent)
@@ -1433,10 +1438,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val provider = recent.providerKind ?: return false
         rememberSearchSession(recent)
         state.value.threads.liveThreadFor(recent)?.let {
+            movePreviewDraft(recent, it.threadId)
             selectThread(it.threadId)
             return true
         }
-        if (!recent.cliResumable || commandPending) return false
+        if (!recent.cliResumable || commandPending || drafts.all[queueKey(recent)]?.queueing == true) return false
         val allowApprovals = sessionState.value.effectiveAllowApprovals(state.value)
         val settings = SettingsRules.forApprovalScope(provider.defaultSettings(), allowApprovals)
         val sent = submit(CREATE) { WsClientMsg.CreateThread(it, provider, recent.cwd, resumeId = recent.resumeId, settings = settings) }
@@ -1527,49 +1533,45 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update {
             it.copy(
                 previewSource = recent, previewTranscript = null, previewError = null,
-                previewActiveWriter = activeWriterOnMac, previewQueueing = false,
+                previewActiveWriter = activeWriterOnMac,
                 previewQueueNotice = null, previewQueueError = null, homeVisible = false,
             )
         }
         applyDesiredWatch(retry = true)
     }
 
-    /** The queue request the open preview is waiting for. */
-    private var previewQueueRequest: Any? = null
-
     /** Queues a follow-up prompt into an active Codex Desktop/CLI thread without taking its writer lock. */
     fun queueSessionPrompt(rawPrompt: String) {
         val source = sessionState.value.previewSource ?: return
         val provider = source.providerKind ?: return
         val prompt = rawPrompt.trim()
-        if (prompt.isEmpty() || sessionState.value.previewQueueing) return
+        if (prompt.isEmpty()) return
         val ui = state.value
         if (!sessionState.value.effectiveAllowWrite(ui) || ui.connection.status != "connected") return
         val paired = platformPairing() ?: return
         val draft = queueDraft(source)
-        val commandId = draft.queueId(prompt, ::commandId)
-        val request = QueuePromptReq(prompt, commandId)
-        drafts.save()
-        // Not the command id: a retry of the same text reuses that.
-        val waiting = Any().also { previewQueueRequest = it }
-        sessionState.update { it.copy(previewQueueing = true, previewQueueNotice = null, previewQueueError = null) }
         // Not cancelled by leaving the preview, so a prompt that did arrive is never offered as unsent.
         viewModelScope.launch {
+            val commandId = draft.beginQueue(prompt, ::commandId) ?: return@launch
             val error = try {
-                requestPairedHttpsJson(
+                drafts.save()
+                sessionState.update { it.copy(previewQueueNotice = null, previewQueueError = null) }
+                val reply = requestPairedHttpsJson(
                     paired, "POST", "/api/remote/sessions/${provider.wireName}/${encodedPathSegment(source.id)}/queue",
-                    WireJson.encodeToString(request), connectTimeoutMs = 15_000, readTimeoutMs = 25_000,
-                ).error
+                    WireJson.encodeToString(QueuePromptReq(prompt, commandId)), connectTimeoutMs = 15_000, readTimeoutMs = 25_000,
+                )
+                if (reply.error == null) draft.queueAccepted(prompt, commandId)
+                reply.error
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
                 "http_0"
+            } finally {
+                draft.endQueue()
             }
-            if (error == null) draft.queueAccepted(prompt, commandId)
-            // The preview may have been reopened and another prompt sent from it since.
-            if (sessionState.value.previewSource?.rowKey != source.rowKey || previewQueueRequest !== waiting) return@launch
+            if (sessionState.value.previewSource?.rowKey != source.rowKey || !paired.samePairing(device)) return@launch
             sessionState.update {
-                it.copy(previewQueueing = false, previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },
+                it.copy(previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },
                     previewQueueError = when {
                         error == null -> null
                         error == "https_required" -> text(R.string.codex_queue_requires_https)
@@ -1593,7 +1595,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update {
             it.copy(
                 previewSource = null, previewTranscript = null, previewError = null,
-                previewActiveWriter = false, previewQueueing = false,
+                previewActiveWriter = false,
                 previewQueueNotice = null, previewQueueError = null,
             )
         }
@@ -1604,7 +1606,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update {
             it.copy(
                 previewSource = null, previewTranscript = null, previewError = null,
-                previewActiveWriter = false, previewQueueing = false,
+                previewActiveWriter = false,
                 previewQueueNotice = null, previewQueueError = null,
                 syncedMacKey = null, syncedMacTranscript = null,
             )
@@ -1612,7 +1614,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         applyDesiredWatch()
     }
 
-    internal fun forkThread(parent: HarnessThreadSummary) = submit(CREATE) { parent.branchMessage(it) }
+    internal fun forkThread(parent: HarnessThreadSummary) = submit(CREATE) {
+        parent.branchMessage(it, session.value.effectiveAllowApprovals(state.value))
+    }
 
     internal fun openSideChat(parent: HarnessThreadSummary, question: String = ""): Boolean {
         if (sideChat != null || parent.threadId != state.value.selectedThreadId) return false
@@ -1628,7 +1632,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (side.returning || commandPending || question.isBlank()) return false
         val id = side.threadId
         if (id != null) return id == state.value.selectedThreadId && sendTurn(id, question, null)
-        val sent = submit(SIDE_CREATE) { side.parent.branchMessage(it, question) }
+        val sent = submit(SIDE_CREATE) {
+            side.parent.branchMessage(it, session.value.effectiveAllowApprovals(state.value), question)
+        }
         sideChat = side.copy(createId = commands.getValue(SIDE_CREATE).id)
         return sent
     }
@@ -1670,6 +1676,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun queueDraft(session: RemoteRecentSession): Draft = drafts[queueKey(session)]
     private fun queueKey(session: RemoteRecentSession) = "preview:" + session.rowKey
 
+    /** Text typed below a preview follows it into its live chat once any queue request settles. */
+    internal fun movePreviewDraft(recent: RemoteRecentSession, threadId: String) {
+        drafts.moveText(queueKey(recent), threadId)
+    }
+
     /** The composer's message is on its way. Its text and files wait in the draft until the Mac says how that went. */
     internal fun draftSent(threadId: String, text: String, attachments: List<PendingAttachment>) {
         val command = commands["composer:$threadId"] ?: return
@@ -1688,7 +1699,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (ack.ok) {
             draft.delivered(turn.attachments)
             consumeCommand(owner, command.id)
-        } else draft.restoreSent()
+        } else if (command.uncertain) draft.restoreSent()
+        else draft.refused(ack.error, turn.attachments, text(R.string.attachment_error_again))
     }
 
     /** Follows up messages whose confirmation was lost with the app or the pairing: the chat's next snapshot shows if they arrived. */
@@ -2033,7 +2045,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun continueRelayHandoff(request: RemoteRelayExecuteReq) {
         val current = relay ?: return
         val preview = current.preview ?: return
-        if (commandPending || current.completed || request.sourceThreadId != current.source.sourceThreadId ||
+        if (commandPending || !current.canLaunchPreview || request.sourceThreadId != current.source.sourceThreadId ||
             request.sourceSessionId != current.source.sourceSessionId || request.targetProvider == preview.sourceProvider) return
         requestRelay(current.copy(executing = true, error = null), "/api/remote/relay/execute", WireJson.encodeToString(request)) { json ->
             val reply = WireJson.decodeFromJsonElement<RemoteRelayExecuteReply>(json)

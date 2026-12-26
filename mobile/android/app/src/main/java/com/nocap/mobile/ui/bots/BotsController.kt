@@ -70,13 +70,16 @@ data class BotsCredentials(
 )
 
 @Immutable
+data class BotNotice(val message: String?, val actionId: String? = null)
+
+@Immutable
 data class BotsUiState(
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val snapshot: RemoteBotsSnapshot? = null,
     val subTab: BotsSubTab = BotsSubTab.Bots,
     val error: String? = null,
-    val notice: String? = null,
+    val notice: BotNotice? = null,
     val triggeringBotIds: Set<String> = emptySet(),
     val togglingBotIds: Set<String> = emptySet(),
     val dryRunningBotIds: Set<String> = emptySet(),
@@ -495,7 +498,7 @@ class BotsController(
                         triggeringBotIds = cur.triggeringBotIds - botId,
                         dryRunsByBotId = updatedDryRuns,
                         snapshot = updatedSnapshot,
-                        notice = startedNotice,
+                        notice = startedNotice?.let { BotNotice(it) },
                         error = null,
                     )
                 }
@@ -559,7 +562,7 @@ class BotsController(
                     cur.copy(
                         togglingBotIds = cur.togglingBotIds - botId,
                         snapshot = updatedSnapshot,
-                        notice = toggledNotice,
+                        notice = toggledNotice?.let { BotNotice(it) },
                         error = null,
                     )
                 }
@@ -584,7 +587,6 @@ class BotsController(
         itemId: String,
         actionId: String,
         note: String = "",
-        resolvedNotice: String? = null,
     ): Boolean {
         if (!permissions.canRespondNeedsYou) {
             if (permissions.online && !permissions.allowApprovals) {
@@ -623,7 +625,7 @@ class BotsController(
                     cur.copy(
                         respondingItemIds = cur.respondingItemIds - itemId,
                         snapshot = updatedSnapshot,
-                        notice = reply.message?.takeIf { it.isNotBlank() } ?: resolvedNotice,
+                        notice = BotNotice(reply.message, actionId),
                         error = null,
                     )
                 }

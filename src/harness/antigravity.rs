@@ -375,7 +375,7 @@ impl AntigravityManager {
                 p.send(msg).await
             }
         }.await;
-        if let Err(e) = &sent { finish_failed(m, id, turn, e); }
+        if let Err(e) = &sent { m.finish_failed(id, turn, e); }
         sent
     }
 }
@@ -424,14 +424,6 @@ async fn send_ack(p: &Pipe, ack: Result<oneshot::Receiver<Result<()>>>) -> Resul
 fn spawn_send(p: &Arc<Pipe>, msg: Value) {
     let p = p.clone();
     tokio::spawn(async move { let _ = p.send(msg).await; });
-}
-
-fn finish_failed(m: &HarnessManager, id: &str, turn: &str, error: &str) {
-    m.publish(id, Some(turn), |r| {
-        (r.state.snapshot.thread.active_turn_id.as_deref() == Some(turn)).then(|| Payload::TurnCompleted {
-            turn_id: turn.into(), status: "failed".into(), error: Some(error.into()),
-        })
-    });
 }
 
 async fn acp_rpc(p: &Pipe, method: &str, params: Value) -> Result<Value> {
@@ -587,7 +579,7 @@ fn acp_frame(m: &HarnessManager, p: &Arc<Pipe>, id: &str, frame: Value, stream: 
         if let Some(ack) = next {
             let (m, id, p) = (m.clone(), id.to_owned(), p.clone());
             tokio::spawn(async move {
-                if let Err(e) = send_ack(&p, ack).await { finish_failed(&m, &id, &turn, &e); p.close().await; }
+                if let Err(e) = send_ack(&p, ack).await { m.finish_failed(&id, &turn, &e); p.close().await; }
             });
             return;
         }
@@ -1674,6 +1666,46 @@ mod tests {
         assert!(f.terminal(&id, &turn) == "completed" && Arc::ptr_eq(&original, &f.m.pipe(&id).unwrap()));
         assert_eq!(f.wire()[3], json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"native"}}));
         f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn billing_round_trip_resumes_interrupted_first_acp_turn() {
+        for mode in ["live", "restart", "legacy"] {
+            let mut f = FakeAgy::new(format!("{}recv\n{}recv\n{}", handshake(),
+                update("agent_message_chunk", json!({"content":{"text":"working"}})), reply(3, json!({"stopReason":"cancelled"}))));
+            f.db("antigravity");
+            let path = f.home.join("threads.json");
+            f.m.configure_persistence(path.clone());
+            let cwd = f.home.join("project").display().to_string();
+            let id = f.m.create_thread(Provider::Antigravity, Some(cwd), None, None, None, "create").await.unwrap().thread_id;
+            let prompt = "word ".repeat(960) + "final instruction";
+            let turn = f.m.send_turn(&id, &prompt, None, "first").await.unwrap().turn_id;
+            f.until(&id, |s| s.items.iter().any(|i| i.text == "working")).await;
+            f.m.interrupt_turn(&id, Some(&turn), "stop").await.unwrap();
+            assert!(f.wait_idle(&id).await.thread.last_completed_seq.is_none());
+            assert_eq!(f.terminal(&id, &turn), "interrupted");
+            let paid = AntigravitySettings { api_credit_account_id: Some("auto".into()), ..Default::default() };
+            f.m.update_settings(&id, ProviderSettings::Antigravity(paid)).await.unwrap();
+            f.m.update_settings(&id, ProviderSettings::default_for(Provider::Antigravity)).await.unwrap();
+            if mode != "live" {
+                f.m.shutdown().await;
+                if mode == "legacy" {
+                    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    saved.as_object_mut().unwrap().remove("unstarted_sessions");
+                    std::fs::write(&path, saved.to_string()).unwrap();
+                }
+                f.m = HarnessManager::with_binaries("no-codex", "no-claude", f.home.join("agy"))
+                    .with_workspace_home(f.home.clone()).with_persistence(&path);
+            }
+            f.m.send_turn(&id, "continue", None, "next").await.unwrap();
+            f.until(&id, |s| s.items.iter().filter(|i| i.text == "working").count() == 2).await;
+            let wire = f.wire();
+            assert_eq!(wire[1]["method"], "session/new");
+            assert_eq!(wire[2]["params"]["prompt"][0]["text"], prompt);
+            assert_eq!(wire[5]["method"], "session/resume");
+            assert_eq!(wire[5]["params"]["sessionId"], "native");
+            f.m.shutdown().await;
+        }
     }
 
     #[tokio::test]

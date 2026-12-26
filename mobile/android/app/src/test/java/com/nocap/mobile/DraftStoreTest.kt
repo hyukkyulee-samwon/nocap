@@ -131,6 +131,58 @@ class DraftStoreTest {
         assertEquals(2, draft.attachments.size)
     }
 
+    @Test fun onlyMissingAttachmentsOfTheRefusedMessageNeedAnotherUpload() {
+        val store = open()
+        val sent = listOf(attachment("photo"), attachment("second"))
+        val later = attachment("later")
+        val cases = listOf("attachment_not_found", "attachment_not_found: detail", "turn_active", null)
+        for ((index, refusal) in cases.withIndex()) {
+            val draft = store["chat-$index"]
+            draft.text = "fix it"
+            draft.attachments = sent
+            draft.send(turn(draft.text, *sent.toTypedArray()))
+            draft.attachments += later
+            if (refusal == null) draft.restoreSent()
+            else draft.refused(refusal, sent.mapNotNull { it.toRef() }, "Upload again")
+        }
+        store.stop()
+        for (saved in listOf(store, open())) {
+            for (index in cases.indices) {
+                val draft = saved["chat-$index"]
+                assertEquals("fix it", draft.text)
+                assertNull(draft.sent)
+                assertEquals(3, draft.attachments.size)
+                for ((i, original) in sent.withIndex()) {
+                    val file = draft.attachments[i]
+                    if (index < 2) {
+                        assertTrue(file.canRetry)
+                        assertNull(file.remoteId)
+                        assertEquals(original.localPath, file.localPath)
+                        assertEquals(original.copy(remoteId = null, error = "Upload again"), file)
+                    } else {
+                        assertTrue(file.isReady)
+                        assertEquals(original, file)
+                    }
+                }
+                assertEquals(later, draft.attachments.last())
+                assertTrue(draft.attachments.last().isReady)
+            }
+        }
+    }
+
+    @Test fun aLateMissingFileRefusalOnlyExpiresTheOriginalUpload() {
+        val draft = open()["a"]
+        val photo = attachment("photo")
+        draft.send(turn("fix it", photo))
+        draft.restoreSent()
+        assertTrue(draft.attachments.single().isReady)
+        draft.attachments += attachment("later")
+        draft.refused("attachment_not_found", listOfNotNull(photo.toRef()), "Upload again")
+        assertEquals("fix it", draft.text)
+        assertTrue(draft.attachments.first().canRetry)
+        assertTrue(draft.attachments.last().isReady)
+    }
+
     @Test fun aLateConfirmationTakesBackARestoredMessageUnlessItWasEdited() {
         val photo = attachment("photo")
         val refs = listOf(AttachmentRef("photo-remote.png", "image/png"))
@@ -181,6 +233,71 @@ class DraftStoreTest {
             assertEquals("next", draft.text)
             assertEquals(emptyList<PendingAttachment>(), draft.attachments)
         }
+    }
+
+    @Test fun takingOverMovesOnlyPreviewTextAndKeepsExistingDraftFirst() {
+        val store = open()
+        val preview = "preview:codex:1"
+        store[preview].text = "  question"
+        store.moveText(preview, "empty")
+        assertEquals("", store[preview].text)
+        assertEquals("  question", store["empty"].text)
+
+        val sent = turn("on its way", attachment("sent"))
+        val draft = store["a"]
+        draft.send(sent)
+        draft.text = "first"
+        draft.attachments += attachment("photo")
+        store[preview].text = "second"
+        store.moveText(preview, "a")
+        assertEquals("", store[preview].text)
+        store.stop()
+
+        val next = open()
+        assertEquals("", next[preview].text)
+        assertEquals("  question", next["empty"].text)
+        val target = next["a"]
+        assertEquals("first\nsecond", target.text)
+        assertEquals(listOf(attachment("photo")), target.attachments)
+        assertEquals(sent, target.sent)
+        val before = target.toSaved()
+        next[preview].text = "  "
+        next.moveText(preview, "a")
+        assertEquals(before, target.toSaved())
+        assertEquals("  ", next[preview].text)
+    }
+
+    @Test fun reopeningAQueueingPreviewKeepsOnlyUnsentTextOnTakeover() {
+        val store = open()
+        for (accepted in listOf(false, true)) {
+            val key = "preview:codex:$accepted"
+            val live = "chat-$accepted"
+            val draft = store[key]
+            draft.text = "follow up"
+            val id = checkNotNull(draft.beginQueue(draft.text) { "command" })
+            assertNull(store[key].beginQueue("another prompt") { "second" })
+            store.moveText(key, live)
+            assertEquals("", store[live].text)
+            store[live].text = "existing"
+            if (accepted) draft.queueAccepted("follow up", id)
+            draft.endQueue()
+            assertEquals("", store[key].text)
+            assertEquals(if (accepted) "existing" else "existing\nfollow up", store[live].text)
+            assertEquals("next", store[key].beginQueue("new prompt") { "next" })
+            draft.endQueue()
+        }
+    }
+
+    @Test fun aLateConfirmationLeavesTheMovedPreviewText() {
+        val store = open()
+        val draft = store["a"]
+        draft.send(turn("unconfirmed"))
+        draft.restoreSent()
+        store["preview:codex:1"].text = "next"
+        store.moveText("preview:codex:1", "a")
+        assertEquals("unconfirmed\nnext", draft.text)
+        draft.delivered(emptyList())
+        assertEquals("next", draft.text)
     }
 
     @Test fun aQueuedPromptKeepsItsIdUntilTheMacTookItOrItChanged() {

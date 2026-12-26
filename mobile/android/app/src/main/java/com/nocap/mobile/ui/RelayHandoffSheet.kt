@@ -7,9 +7,11 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -29,16 +31,34 @@ internal data class RelayHandoffState(
     /** The Mac will not launch this preview any more. */
     val previewStale: Boolean = false,
 ) {
-    /**
-     * Retrying launches the same preview again, which keeps the edits and lets the Mac recognise the repeat.
-     * Only without a usable preview does it ask for a new one.
-     */
-    val retryLaunches: Boolean get() = preview != null && !previewStale
+    /** Retry can use the same preview until the Mac reports it stale. */
+    val canLaunchPreview: Boolean get() = preview != null && !previewStale && !executing && !completed
 
     companion object {
         fun isStalePreview(code: String?): Boolean = code in setOf("preview_expired", "preview_mismatch", "preview_required")
     }
 }
+
+/** The Mac appends selected sections separately from the editable prompt. */
+internal data class RelayDraft(val prompt: String, val included: Set<String>) {
+    fun withSection(id: String, include: Boolean) = copy(included = if (include) included + id else included - id)
+
+    companion object {
+        val saver = listSaver<RelayDraft, String>(
+            save = { listOf(it.prompt) + it.included },
+            restore = { RelayDraft(it.first(), it.drop(1).toSet()) },
+        )
+    }
+}
+
+internal fun RemoteRelayPreview.handoffRequest(
+    source: RemoteRelayPreviewReq, target: Provider, included: Set<String>, prompt: String,
+) = RemoteRelayExecuteReq(
+    sourceThreadId = source.sourceThreadId, sourceProvider = sourceProvider,
+    sourceSessionId = source.sourceSessionId, targetProvider = target, cwd = cwd,
+    includedSectionIds = sections.map { it.id }.filter { it in included },
+    customPrompt = prompt, preserveRemoteShared = preserveRemoteShared, previewId = previewId,
+)
 
 private val Provider.relayName get() = if (this == Provider.Claude) "Claude" else label
 
@@ -90,24 +110,17 @@ internal fun RelayHandoffSheet(
             val target = Provider.entries.firstOrNull { it.name == targetName && it in candidates }
                 ?: preview.recommendedTarget.takeIf { it in candidates }
                 ?: candidates.firstOrNull()
-            var includedList by rememberSaveable(saveKey) {
-                mutableStateOf(ArrayList(preview.sections.filter { it.included }.map { it.id }))
+            var draft by rememberSaveable(saveKey, stateSaver = RelayDraft.saver) {
+                mutableStateOf(RelayDraft(preview.suggestedPrompt, preview.sections.filter { it.included }.map { it.id }.toSet()))
             }
-            val included = remember(includedList) { includedList.toSet() }
-            // Keep the original suggestion intact so rechecking an excerpt restores its text.
-            var editedPrompt by rememberSaveable(saveKey) { mutableStateOf<String?>(null) }
-            val prompt = editedPrompt ?: remember(preview, included) {
-                preview.sections.fold(preview.suggestedPrompt) { text, section ->
-                    if (section.id in included || section.content.isBlank()) text else text.replace(section.content, "")
-                }
-            }
+            val (prompt, included) = draft
             val chosen = target
             Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${preview.sourceProvider.relayName} · ${preview.sourceLabel}", style = MaterialTheme.typography.titleMedium)
                 preview.cwd?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = skin.inkMuted) }
                 Text(listOfNotNull(preview.gitBranch ?: preview.gitRevision?.take(10),
-                    stringResource(R.string.diff_files, preview.changedFiles.size),
+                    pluralStringResource(R.plurals.diff_files, preview.changedFiles.size, preview.changedFiles.size),
                     stringResource(R.string.relay_redactions, preview.totalRedactions)).joinToString(" · "),
                     style = MaterialTheme.typography.labelMedium, color = skin.inkMuted)
                 if (preview.changedFiles.isNotEmpty()) {
@@ -135,9 +148,7 @@ internal fun RelayHandoffSheet(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox,
                             enabled = !state.executing) { include ->
-                            val nextSet = if (include) included + section.id else included - section.id
-                            includedList = ArrayList(nextSet)
-                            if (!include && section.content.isNotBlank()) editedPrompt = editedPrompt?.replace(section.content, "")
+                            draft = draft.withSection(section.id, include)
                         }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Checkbox(checked, null, enabled = !state.executing)
                             Text(section.localizedTitle(), style = MaterialTheme.typography.bodyMedium)
@@ -151,26 +162,20 @@ internal fun RelayHandoffSheet(
                         else CodeBlock(section.content, wrap = true)
                     }
                 }
-                OutlinedTextField(prompt, { editedPrompt = it }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
+                OutlinedTextField(prompt, { draft = draft.copy(prompt = it) }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
                     enabled = !state.executing, label = { Text(stringResource(R.string.relay_prompt)) })
             }
-            val canLaunch = canWrite && chosen != null && !state.executing && (included.isNotEmpty() || prompt.isNotBlank())
+            val canLaunch = canWrite && chosen != null && state.canLaunchPreview && (included.isNotEmpty() || prompt.isNotBlank())
             fun launch() {
-                if (chosen != null) onContinue(RemoteRelayExecuteReq(
-                    sourceThreadId = state.source.sourceThreadId, sourceProvider = preview.sourceProvider,
-                    sourceSessionId = state.source.sourceSessionId, targetProvider = chosen, cwd = preview.cwd,
-                    includedSectionIds = preview.sections.map { it.id }.filter { it in included },
-                    customPrompt = prompt.trim().ifEmpty { null }, preserveRemoteShared = preview.preserveRemoteShared,
-                    previewId = preview.previewId,
-                ))
+                if (chosen != null) onContinue(preview.handoffRequest(state.source, chosen, included, prompt))
             }
             HorizontalDivider()
             state.error?.let { errMsg ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(errorText(errMsg), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                    TextButton(onClick = { if (state.retryLaunches) launch() else onRetry() },
-                        enabled = if (state.retryLaunches) canLaunch else canWrite && !state.executing) {
+                    TextButton(onClick = { if (state.previewStale) onRetry() else launch() },
+                        enabled = if (state.previewStale) canWrite && !state.executing else canLaunch) {
                         Text(stringResource(R.string.relay_retry))
                     }
                 }

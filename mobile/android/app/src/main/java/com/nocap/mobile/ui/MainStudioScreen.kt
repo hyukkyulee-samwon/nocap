@@ -74,6 +74,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -234,6 +235,12 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         linkedThread?.let { t ->
             state.recentSessions.firstOrNull { listOf(t).liveThreadFor(it) != null }
                 ?: rememberedMacSession
+        }
+    }
+    // Another device may have opened the chat, hiding its preview row.
+    if (thread != null && matchingMacSession != null) {
+        LaunchedEffect(studio, thread.threadId, matchingMacSession.id) {
+            studio.movePreviewDraft(matchingMacSession, thread.threadId)
         }
     }
     val macKey = if (linkedThread?.status == "idle" && matchingMacSession != null)
@@ -523,19 +530,20 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         if (preview != null && previewProvider != null) {
                             key(preview.rowKey) {
                                 chatStates.SaveableStateProvider("preview:" + preview.rowKey) {
+                                    val draft = studio.queueDraft(preview)
                                     SessionPreview(
                                         preview, previewProvider, previewTranscript,
                                         session.previewError.takeIf { previewTranscript == null }, skin,
                                         effectiveAllowWrite, canWrite, live,
                                         activeWriterOnMac = session.previewActiveWriter,
-                                        queueing = session.previewQueueing,
+                                        queueing = draft.queueing,
                                         queueNotice = session.previewQueueNotice,
                                         queueError = session.previewQueueError,
                                         onRetry = { studio.openSessionPreview(preview, activeWriterOnMac = session.previewActiveWriter) },
                                         onResumeInCli = { studio.resumeInCli(it) },
                                         onQueuePrompt = studio::queueSessionPrompt,
                                         voice = voice, imeVisible = imeVisible,
-                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = studio.queueDraft(preview).plainText,
+                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = draft.plainText,
                                         loadAttachment = studio.attachmentFiles,
                                     ) {
                                         // Same place as in a live chat: right above the input.
@@ -1710,7 +1718,8 @@ private fun ProjectCard(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     for (provider in Provider.entries) if (provider in group.providers) BrandDot(provider)
-                    Text(stringResource(R.string.project_chats_count, group.liveThreads.size + group.recentSessions.size),
+                    val chatCount = group.liveThreads.size + group.recentSessions.size
+                    Text(pluralStringResource(R.plurals.project_chats_count, chatCount, chatCount),
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1)
                     if (group.status == AgentInboxStatus.Idle) Text("· " + stringResource(R.string.status_idle),
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1)
@@ -1836,7 +1845,7 @@ private fun ColumnScope.SessionPreview(
                     if (cliResumable && allowWrite) {
                         TextButton(
                             onClick = { onResumeInCli(source.copy(cliResumable = cliResumable)) },
-                            enabled = canWrite,
+                            enabled = canWrite && !queueing,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         ) {
                             Text(stringResource(R.string.codex_take_over), style = MaterialTheme.typography.labelSmall)
@@ -1886,7 +1895,7 @@ private fun ColumnScope.SessionPreview(
             verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (!allowWrite) Text(stringResource(R.string.read_only_hint), color = amber(), style = MaterialTheme.typography.bodySmall)
             if (cliResumable) {
-                Button(onClick = { onResumeInCli(source.copy(cliResumable = cliResumable)) }, enabled = canWrite, shape = skin.buttonShape,
+                Button(onClick = { onResumeInCli(source.copy(cliResumable = cliResumable)) }, enabled = canWrite && !queueing, shape = skin.buttonShape,
                     modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().heightIn(min = 52.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowForward, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))

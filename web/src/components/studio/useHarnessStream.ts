@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
-import type { ChatItem, CookOrderProjection, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, ProviderSettings, RemoteSessionDelta, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
+import type { ChatItem, CookOrderProjection, CreateHarnessThreadRequest, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, ProviderSettings, RemoteSessionDelta, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
 
 const noIds: string[] = [];
 export type StudioSnapshot = Omit<ThreadSnapshot, 'latest_diff'> & { latest_diff?: string | null };
@@ -94,23 +94,41 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
 export const applyHarnessEvent = (previous: StudioSnapshot, event: HarnessEvent): StudioSnapshot =>
   applyMutable(previous, new Map(previous.items.map((it, i) => [it.id, i])), event, true);
 
-export function useCommandId() {
-  const uncertain = useRef(new Map<string, string>());
-  return useCallback(async function run<T>(intent: unknown, send: (id: string) => Promise<T>) {
-    const key = JSON.stringify(intent);
-    const id = uncertain.current.get(key) ?? (crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''));
-    uncertain.current.set(key, id);
-    if (uncertain.current.size > 32) uncertain.current.delete(uncertain.current.keys().next().value!);
+const newCommandId = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+type TurnRoute = { create: CreateHarnessThreadRequest } | { steer: string } | { flattened: boolean } | { sideSettings: ProviderSettings | undefined };
+export function createCommands() {
+  const uncertain = new Set<{ id: string; scope: string; intent: string; route?: TurnRoute }>();
+  const find = (scope: string, key: string) => {
+    for (const sent of uncertain) if (sent.scope === scope && sent.intent === key) return sent;
+  };
+  const previous = (scope: string, intent: unknown) => uncertain.size ? find(scope, JSON.stringify(intent))?.route : undefined;
+  const pendingCreate = (scope: string, match: (body: CreateHarnessThreadRequest) => boolean) => {
+    for (const sent of uncertain) {
+      if (sent.scope === scope && sent.route && 'create' in sent.route && match(sent.route.create)) return sent.route.create;
+    }
+  };
+  const forget = (scope: string) => { for (const sent of uncertain) if (sent.scope === scope) uncertain.delete(sent); };
+  /** Unsent text that moves to another place takes its attempt along, even one that is still on its way. */
+  const migrate = (from: string, to: string) => { for (const sent of uncertain) if (sent.scope === from) sent.scope = to; };
+  async function run<T>(scope: string, intent: unknown, send: (id: string) => Promise<T>, route?: TurnRoute) {
+    const key = JSON.stringify(intent), sent = find(scope, key) ?? { id: newCommandId(), scope, intent: key, route };
+    uncertain.add(sent);
+    if (uncertain.size > 32) uncertain.delete(uncertain.keys().next().value!);
     try {
       let res: T;
-      try { res = await send(id); } catch (e) { if (!(e instanceof TypeError)) throw e; res = await send(id); }
-      uncertain.current.delete(key); return res;
+      try { res = await send(sent.id); } catch (e) { if (!(e instanceof TypeError)) throw e; res = await send(sent.id); }
+      if (uncertain.has(sent)) forget(sent.scope);
+      return res;
     } catch (e) {
-      if (e instanceof HttpError && e.status < 500) uncertain.current.delete(key);
+      if (e instanceof HttpError && e.status < 500) uncertain.delete(sent);
       throw e;
     }
-  }, []);
+  }
+  return Object.assign(run, { forget, migrate, previous, pendingCreate });
 }
+// Queues and drafts outlive the Sessions view. Their receipts must do the same.
+const pageCommands = createCommands();
+export const useCommandId = () => pageCommands;
 
 declare global { interface Window { __nocapReconnect?: () => void; } }
 interface Link { send(msg: WsClientMsg): void; ready(): boolean; close(): void; }
@@ -120,7 +138,7 @@ interface ThreadSinks { snapshot(v: StudioSnapshot | null): void; synchronized(v
 type LooseSettings = Partial<Record<'provider' | 'model' | 'effort' | 'service_tier' | 'approval_policy' | 'sandbox_mode' | 'permission_mode' | 'mode' | 'api_credit_account_id', string>> & { allowed_tools?: string[] };
 const listEq = (a: readonly string[] = noIds, b: readonly string[] = noIds) => a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 /** Polled summaries are fresh JSON every time, so nested values are compared by field instead of by reference. */
-const settingsEq = (x: ProviderSettings, y: ProviderSettings) => {
+export const settingsEq = (x?: ProviderSettings, y?: ProviderSettings) => {
   if (x === y) return true;
   if (!x || !y) return false;
   const a: LooseSettings = x, b: LooseSettings = y;
@@ -225,7 +243,7 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     }).finally(() => { if (ver === generation) fetching = undefined; }));
   }
   return {
-    threadId, sync,
+    threadId, sync, seq: () => current?.seq ?? 0,
     receive(ev: HarnessEvent) {
       if (disposed || retired.has(ev.epoch)) return;
       if (ev.v !== 1) { link.current.close(); return; }
@@ -242,10 +260,10 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
       cursorTarget = adv?.last_seq ?? 0; threadEpoch = adv?.epoch ?? current?.epoch;
       if (!adv) sinks.missing(threadId); else if (current && synced) { subscribe(); sinks.synchronized(!gaps.size && current.seq >= cursorTarget); } else void sync();
     },
-    index(list: HarnessThreadSummary[]) {
+    index(list: HarnessThreadSummary[], askedAt = current?.seq ?? 0) {
       if (disposed) return;
       const head = list.find(t => t.thread_id === threadId); if (!head) { sinks.missing(threadId); return; }
-      if (!current || !synced || head.epoch !== current.epoch || head.last_seq < current.seq) void sync();
+      if (!current || !synced || head.epoch !== current.epoch || head.last_seq < Math.min(askedAt, current.seq)) void sync();
       else if (head.last_seq > current.seq) {
         // Only a turn that is still streaming may catch up by itself; a finished one syncs right away.
         if (!(synced && link.current.ready() && head.status === 'running')) { clearTimeout(lagTimer); lagTimer = undefined; void sync(); }
@@ -273,20 +291,50 @@ const without = <T,>(rec: Record<string, T>, ids: string[]) => {
 
 export interface WatchedSessionTarget { provider: ProviderKind; sessionId: string; }
 
+export function createCapabilityLoader(load: typeof api.getHarnessCapabilities, publish: (caps: ProviderCapabilities[]) => void, report: (error: string) => void, greeted: () => boolean) {
+  let loadedAt = -Infinity, pending: Promise<void> | undefined;
+  let accounts: string | undefined, generation = 0;
+  const accept = (caps: ProviderCapabilities[]) => {
+    pending = undefined; loadedAt = Date.now(); publish(caps); report('');
+  };
+  const refresh = (probe = false) => {
+    if (!probe && Date.now() - loadedAt < 5 * 60_000) return;
+    if (!pending) {
+      const req = load(accounts).then(caps => { if (pending === req) accept(caps); }, e => {
+        if (pending === req) { pending = undefined; if (!greeted()) report(String(e)); }
+      });
+      pending = req;
+    }
+    if (probe) return pending;
+  };
+  const setAccounts = (ids: string) => {
+    if (accounts === undefined) { if (ids) accounts = ids; return; }
+    if (accounts === ids) return;
+    accounts = ids; generation++; pending = undefined; loadedAt = -Infinity;
+    refresh();
+  };
+  const hello = (caps: ProviderCapabilities[], requested = generation) => { if (requested === generation) accept(caps); };
+  return { refresh, setAccounts, hello, get generation() { return generation; }, dispose: () => { pending = undefined; } };
+}
+
 export function useHarnessStream(
   threadId: string | null,
   extraThreadIds?: string[] | ((id: string) => void),
   onMissing?: (id: string) => void,
   isVisible?: (thread: HarnessThreadSummary) => boolean,
   watchedSession?: WatchedSessionTarget | null,
+  activeIds = '',
 ) {
   const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds, missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]), [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]), [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
   const [snapshotsById, setSnapshots] = useState<Record<string, StudioSnapshot>>({}), [syncedById, setSynced] = useState<Record<string, boolean>>({}), [errorsById, setErrors] = useState<Record<string, string>>({});
   const [watchEnded, setWatchEnded] = useState(false);
   const [watchedTranscript, setWatchedTranscript] = useState<RemoteSessionTranscript | null>(null);
-  const [connected, setConnected] = useState(false), [connectionError, setConnectionError] = useState(''), [indexLoaded, setIndexLoaded] = useState(false);
-  const refreshRef = useRef<() => Promise<void>>(async () => {}), refresh = useCallback(() => refreshRef.current(), []);
+  const [connected, setConnected] = useState(false), [socketError, setConnectionError] = useState(''), [indexLoaded, setIndexLoaded] = useState(false);
+  const [capsError, setCapsError] = useState(''), connectionError = socketError || capsError;
+  const capsRef = useRef<ReturnType<typeof createCapabilityLoader> | null>(null), currentIds = useRef(activeIds);
+  useLayoutEffect(() => { currentIds.current = activeIds; capsRef.current?.setAccounts(activeIds); }, [activeIds]);
+  const refreshRef = useRef<(probe: boolean) => Promise<void>>(async () => {}), refresh = useCallback((probe = false) => refreshRef.current(probe), []);
   const linkRef = useRef<Link>(offline), sessionsRef = useRef(new Map<string, ReturnType<typeof openThread>>()), missingRef = useRef(missingHandler);
   const watchTargetRef = useRef<WatchedSessionTarget | null>(null), sentWatchRef = useRef<WatchedSessionTarget | null>(null);
   /** Synchronous mirror of `watchedTranscript`: deltas arriving within one render must chain onto each other. */
@@ -324,24 +372,26 @@ export function useHarnessStream(
   const remember = useCallback((t: HarnessThreadSummary) => { listVersion.current++; noteThread(t); }, [noteThread]);
   const openKey = Array.from(new Set(threadId ? [threadId, ...extras] : extras)).join('\n'), openIds = useMemo(() => (openKey ? openKey.split('\n') : noIds), [openKey]);
   useEffect(() => {
-    let disposed = false, socket: WebSocket | undefined, greeted = false, serverEpoch: string | undefined, capsVer = 0, retry = 0, lastRecv = Date.now();
+    let disposed = false, socket: WebSocket | undefined, greeted = false, serverEpoch: string | undefined, retry = 0, lastRecv = Date.now();
     let reconnTimer: number | undefined, probeTimer: number | undefined, indexReq: Promise<void> | undefined;
     const sessions = sessionsRef.current, send = (m: WsClientMsg) => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(m)); };
     const loadIndex = () => {
       if (indexReq) return indexReq;
-      const ver = listVersion.current, before = indexRef.current, asked = Array.from(sessions.values());
+      const ver = listVersion.current, before = new Map(indexRef.current), asked = Array.from(sessions.values(), s => [s, s.seq()] as const);
       return (indexReq = api.getHarnessThreads().then(list => {
         if (disposed || ver !== listVersion.current) return;
         const merged = new Map(list.map(t => [t.thread_id, t]));
         for (const [id, newer] of indexRef.current) { const p = merged.get(id); if (before.get(id) !== newer && (!p || newer.epoch !== p.epoch || newer.last_seq >= p.last_seq)) merged.set(id, newer); }
         const latest = Array.from(merged.values()); replaceIndex(latest); setIndexLoaded(true);
-        for (const s of asked) if (sessions.get(s.threadId) === s) s.index(latest);
+        for (const [s, askedAt] of asked) if (sessions.get(s.threadId) === s) s.index(latest, askedAt);
       }).catch(() => {}).finally(() => { indexReq = undefined; }));
     };
-    const loadCaps = async () => { const v = ++capsVer; try { const c = await api.getHarnessCapabilities(); if (!disposed && v === capsVer) setCapabilities(c); } catch (e) { if (!disposed && v === capsVer) setConnectionError(String(e)); } };
+    const caps = createCapabilityLoader(api.getHarnessCapabilities, setCapabilities, setCapsError, () => greeted);
+    capsRef.current = caps; caps.setAccounts(currentIds.current);
     const down = () => { greeted = false; sentWatchRef.current = null; for (const s of sessions.values()) s.disconnected(); setSynced({}); setConnected(false); };
     const connect = () => {
       if (disposed) return;
+      const generation = caps.generation;
       const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/chat');
       socket = ws; lastRecv = Date.now();
       ws.onmessage = ({ data }) => {
@@ -352,8 +402,8 @@ export function useHarnessStream(
           const changed = serverEpoch !== undefined && serverEpoch !== msg.epoch;
           if (changed) { commitWatched(null); setWatchEnded(false); }
           endResync();
-          serverEpoch = msg.epoch; retry = 0; ++listVersion.current; ++capsVer; greeted = true;
-          setCapabilities(msg.capabilities); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
+          serverEpoch = msg.epoch; retry = 0; ++listVersion.current; greeted = true;
+          caps.hello(msg.capabilities, generation); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
           for (const s of Array.from(sessions.values())) s.hello(msg.threads, changed);
           const wt = watchTargetRef.current;
           if (wt) { setWatchEnded(false); sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId, supports_delta: true }); }
@@ -393,16 +443,16 @@ export function useHarnessStream(
       void loadIndex();
     };
     linkRef.current = { send, ready: () => greeted && socket?.readyState === WebSocket.OPEN, close: () => socket?.close() };
-    refreshRef.current = async () => { await Promise.all([loadIndex(), loadCaps(), ...Array.from(sessions.values(), s => s.sync())]); };
+    refreshRef.current = async probe => { await Promise.all([loadIndex(), caps.refresh(probe), ...Array.from(sessions.values(), s => s.sync())]); };
     const onVis = () => { if (!document.hidden) reconnectNow(); };
     window.__nocapReconnect = reconnectNow; document.addEventListener('visibilitychange', onVis);
-    void loadIndex(); void loadCaps(); connect();
+    void loadIndex(); caps.refresh(); connect();
     const indexTimer = window.setInterval(() => { if (!document.hidden) void loadIndex(); }, 5000);
     const heartbeat = window.setInterval(() => { if (Date.now() - lastRecv > 45000) replace(); else send({ op: 'ping', ts: Date.now() }); }, 15000);
     return () => {
       disposed = true; document.removeEventListener('visibilitychange', onVis);
       clearInterval(indexTimer); clearInterval(heartbeat); clearTimeout(reconnTimer); clearTimeout(probeTimer);
-      socket?.close(); linkRef.current = offline; refreshRef.current = async () => {};
+      socket?.close(); caps.dispose(); capsRef.current = null; linkRef.current = offline; refreshRef.current = async () => {};
       if (window.__nocapReconnect === reconnectNow) delete window.__nocapReconnect;
     };
   }, [noteThread, replaceIndex, commitWatched, endResync, requestResync]);
@@ -439,7 +489,7 @@ export function useHarnessStream(
     }
   }, [watchProvider, watchId, commitWatched, endResync]);
   useEffect(() => () => { clearTimeout(resync.current.timer); const s = sessionsRef.current, ids = Array.from(s.keys()); for (const x of s.values()) x.dispose(); s.clear(); if (ids.length) linkRef.current.send({ op: 'unsubscribe', thread_ids: ids }); const w = sentWatchRef.current; if (w) { linkRef.current.send({ op: 'unwatch_session', provider: w.provider, session_id: w.sessionId }); sentWatchRef.current = null; } }, []);
-  useEffect(() => { setConnectionError(''); }, [openKey]);
+  useEffect(() => { setConnectionError(''); setCapsError(''); }, [openKey]);
   const lastSeenSeq = useRef(new Map<string, { epoch: string; seq: number }>()), [unreadDoneIds, setUnread] = useState<Set<string>>(() => new Set());
   useLayoutEffect(() => {
     const seen = lastSeenSeq.current, nextSeen = new Map<string, { epoch: string; seq: number }>(), finished = new Set<string>(), clear = new Set<string>();

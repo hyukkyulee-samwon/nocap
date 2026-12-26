@@ -3,7 +3,7 @@ import { Activity, ArrowLeftRight, ChevronDown, Clock3, ExternalLink, Layers3, P
 import type { BurnRecommendation, ProtectedCapacityPolicy, ProviderKind, PublicAccount, QuotaWindow } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import {
-  formatCountdown, formatTokens, is5hSessionWindow, isAggregateWeeklyWindow,
+  formatCountdown, formatTokens, is5hSessionWindow, isAggregateWeeklyWindow, isAuthError, isWindowResetElapsed,
   maskIdentity, providerMeta, resolveSession5hMode, useNow,
 } from '../utils';
 import type { AdvisorHeroProps } from './AdvisorHero';
@@ -44,17 +44,18 @@ export function usePlayhead(controlled?: number | null) {
 export const offsetLabel = (mins: number) => `+${Math.floor(mins / 60)}h ${mins % 60}m`;
 export const percent = (n: number | null) => n == null ? '—' : n > 0 && n < 1 ? '<1%' : `${Math.round(n)}%`;
 
-function quotaWindow(window: QuotaWindow | undefined, fallback: number | null | undefined, duration: number) {
+function quotaWindow(window: QuotaWindow | undefined, fallback: number | null | undefined, duration: number, refills: boolean) {
   const raw = window?.remaining_percent ?? fallback;
   const resetsAt = window?.resets_at ? Date.parse(window.resets_at) : NaN;
   return {
     pct: raw == null ? null : Math.max(0, Math.min(100, raw)),
     reset: Number.isFinite(resetsAt) ? resetsAt : null,
     duration: (window?.window_seconds || duration) * 1000,
+    refills,
   };
 }
 
-export function accountQuota(account: PublicAccount, rec?: BurnRecommendation) {
+export function accountQuota(account: PublicAccount, rec?: BurnRecommendation, now?: number) {
   const weeklyOnly = (rec?.session_5h_mode ?? resolveSession5hMode(account)) === 'weekly_only';
   const sessions = weeklyOnly ? [] : account.windows.filter(is5hSessionWindow);
   const weeks = account.windows.filter(isAggregateWeeklyWindow);
@@ -64,10 +65,12 @@ export function accountQuota(account: PublicAccount, rec?: BurnRecommendation) {
       session: sessions.find(w => pattern.test(`${w.id} ${w.label}`)),
       week: weeks.find(w => pattern.test(`${w.id} ${w.label}`)),
     })).filter(pool => pool.session || pool.week);
+    const refills = !isAuthError(account.last_error);
+    const remaining = (w: QuotaWindow) => refills && now != null && isWindowResetElapsed(w, now) ? 100 : w.remaining_percent;
     const isDepleted = (p: typeof pools[number]) =>
-      [p.session, p.week].some(w => w != null && w.remaining_percent !== null && w.remaining_percent <= 1);
+      [p.session, p.week].some(w => w != null && (remaining(w) ?? Infinity) <= 1);
     const hasKnownRoom = (p: typeof pools[number]) =>
-      !isDepleted(p) && [p.session, p.week].some(w => w != null && w.remaining_percent !== null && w.remaining_percent > 1);
+      !isDepleted(p) && [p.session, p.week].some(w => w != null && (remaining(w) ?? 0) > 1);
     const pool = pools.find(hasKnownRoom) ?? pools.find(p => !isDepleted(p)) ?? pools[0];
     if (pool) {
       return makeQuota(account, rec, weeklyOnly, pool.session, pool.week);
@@ -80,21 +83,23 @@ function makeQuota(account: PublicAccount, rec: BurnRecommendation | undefined, 
   const end = account.next_renewal_iso ?? account.billing.next_renewal_date;
   const cutoff = !account.billing.auto_renew && end
     ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(end) ? end + 'T23:59:59.999' : end) : Infinity;
+  // No sync can confirm a refill for a login that stopped working, so its last known numbers stand (as in the advisor).
+  const refills = !isAuthError(account.last_error);
   return {
     weeklyOnly, cutoff, enabled: account.enabled,
-    five: quotaWindow(session, weeklyOnly ? null : rec?.session_remaining, 5 * 3600),
-    week: quotaWindow(week, rec?.weekly_remaining, 7 * 86400),
+    five: quotaWindow(session, weeklyOnly ? null : rec?.session_remaining, 5 * 3600, refills),
+    week: quotaWindow(week, rec?.weekly_remaining, 7 * 86400, refills),
   };
 }
 
 type Quota = ReturnType<typeof accountQuota>;
 type Meter = Quota['week'];
-const recovered = (meter: Meter, now: number, at: number) => meter.reset != null && meter.reset > now && meter.reset <= at;
+const recovered = (meter: Meter, at: number) => meter.refills && meter.reset != null && meter.reset <= at;
 
 // Project only announced windows. No assumed usage, repeated 5h starts or banked redemption.
-export function projectQuota(quota: Quota, now: number, at: number) {
+export function projectQuota(quota: Quota, now: number, at = now) {
   const closed = at >= quota.cutoff;
-  const remaining = (meter: Meter) => closed ? 0 : recovered(meter, now, at) ? 100 : meter.pct;
+  const remaining = (meter: Meter) => closed ? 0 : recovered(meter, at) ? 100 : meter.pct;
   const five = quota.weeklyOnly ? null : remaining(quota.five);
   const week = remaining(quota.week);
   const available = !quota.enabled ? null : five == null ? week : week == null ? five : Math.min(five, week);
@@ -117,7 +122,7 @@ function WindowMeter({ label, meter, value, provider, now, at, reserved, lang }:
   const reset = meter?.reset;
   const resetIn = reset != null ? reset - at : 0;
   const pin = meter && resetIn > 0 ? Math.min(100, resetIn / meter.duration * 100) : null;
-  const countdown = meter && recovered(meter, now, at) ? t('충전 예상', 'Refilled')
+  const countdown = meter && recovered(meter, at) ? t(recovered(meter, now) ? '충전됨' : '충전 예상', 'Refilled')
     : reset != null && resetIn > 0 ? formatCountdown(new Date(reset).toISOString(), lang, at)
     : label === '5H' && value != null && value >= 99 ? t('대기', 'Idle') : '—';
   return (
@@ -133,14 +138,13 @@ function WindowMeter({ label, meter, value, provider, now, at, reserved, lang }:
   );
 }
 
-// Everything here is independent of the clock and the preview playhead.
-function mixerBase(accounts: PublicAccount[], recommendations: BurnRecommendation[], privacy: boolean, presentationMode?: boolean) {
+function mixerBase(accounts: PublicAccount[], recommendations: BurnRecommendation[], now: number, privacy: boolean, presentationMode?: boolean) {
   const aliases = presentationMode ? channelAliases(accounts) : undefined;
   const ranked = new Map(recommendations.map((rec, index) => [rec.account_id, { rec, index }]));
   return accounts.map(account => {
     const { rec, index = Infinity } = ranked.get(account.id) ?? {};
     const name = aliases ? aliases.get(account.id)! : maskIdentity(account.label, privacy);
-    return { account, rec, index, quota: accountQuota(account, rec), name };
+    return { account, rec, index, quota: accountQuota(account, rec, now), name };
   });
 }
 
@@ -152,7 +156,7 @@ function mixerRows(base: ReturnType<typeof mixerBase>, policies: ProtectedCapaci
     const reserved = protection(policy, at);
     const reserveBase = projection.week ?? projection.five;
     const eligible = reserveBase == null ? null : Math.max(0, reserveBase - reserved);
-    const restored = recovered(quota.week, now, at) || recovered(quota.five, now, at);
+    const restored = recovered(quota.week, at) || recovered(quota.five, at);
     const usable = account.enabled && !closed && (available == null ? reserved === 0 : available > 1 && (eligible == null || eligible > 0));
     return { account, rec, index, quota, ...projection, name, eligible,
       candidate: usable && (!!rec || (restored && available != null)) };
@@ -338,10 +342,10 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   };
 
   // Live routing keeps advisor order. Re-rank future capacity only after a window changes.
-  const base = useMemo(() => mixerBase(accounts, recommendations, props.privacy, props.presentationMode),
-    [accounts, recommendations, props.privacy, props.presentationMode]);
+  const base = useMemo(() => mixerBase(accounts, recommendations, now, props.privacy, props.presentationMode),
+    [accounts, recommendations, now, props.privacy, props.presentationMode]);
   const rows = useMemo(() => mixerRows(base, policies, now, at), [base, policies, now, at]);
-  const changed = offset > 0 && rows.some(row => recovered(row.quota.week, now, at) || recovered(row.quota.five, now, at));
+  const changed = offset > 0 && rows.some(({ quota }) => [quota.week, quota.five].some(m => recovered(m, at) && !recovered(m, now)));
   const candidates = rows.filter(row => row.candidate).sort((a, b) =>
     (changed && (b.eligible ?? 0) - (a.eligible ?? 0)) || byAdvisor(a, b));
   const next = candidates[0];

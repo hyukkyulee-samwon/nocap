@@ -16,12 +16,13 @@ import {
 import type { Lang } from '../../i18n';
 import { HttpError } from '../../api';
 import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
+import { shortcutOf } from '../../shortcuts';
 import { isAggregateWeeklyWindow, providerAccent } from '../../utils';
-import { botOutcomeLabel, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
+import { botOutcomeLabel, botPauseWarnings, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
 import { isModalOpen, ModalShell, Notice, useEscape, useLatest } from '../modalShared';
 import { BotCard, type BotCardAccount } from './BotCard';
-import { BotEditorModal, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
+import { BotEditorModal, BotPauseDialog, canRestoreBotDraft, restoreBotDraft, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
 import { botsApi } from './botsApi';
 import {
@@ -39,10 +40,12 @@ import {
 } from './botsTypes';
 import {
   CARD_FOCUS_RING,
+  decisionNotes,
   foldSearchText,
   isCardFocusVisible,
   NeedsYouInbox,
   needsYouSearchText,
+  type NeedsYouHighlight,
   type NeedsYouInboxHandle,
 } from './NeedsYouInbox';
 import { TemplatePickerModal } from './TemplatePickerModal';
@@ -52,6 +55,8 @@ export interface BotsViewProps {
   lang: Lang;
   privacy: boolean;
   presentationMode: boolean;
+  discardedDraft: BotDraftSnapshot | null;
+  setDiscardedDraft: (draft: BotDraftSnapshot | null) => void;
   accounts: PublicAccount[];
   protectedCapacity?: ProtectedCapacityPolicy[];
   navigation?: BotsNavigation | null;
@@ -62,6 +67,17 @@ export interface BotsViewProps {
 
 type BotsTab = 'bots' | 'needs_you';
 type ProviderFilter = 'all' | 'auto' | ProviderKind;
+
+export function botLinkTargets(nav: BotsNavigation) {
+  const target = nav.targetId ?? null;
+  return nav.tab === 'needs_you'
+    ? { runs: null, decision: target }
+    : { runs: target, decision: null };
+}
+
+export function inboxItems<T extends Pick<NeedsYouItem, 'status'>>(items: T[], filter: 'pending' | 'all') {
+  return filter === 'pending' ? items.filter(i => i.status === 'pending') : items;
+}
 
 const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 const INTERACTIVE = `button, a, summary, [role="button"], ${EDITABLE}`;
@@ -74,6 +90,64 @@ const RESPONSE_TOASTS: Record<string, [ko: string, en: string]> = {
   dismiss: ['항목을 닫았습니다.', 'Dismissed.'],
   snooze_4h: ['4시간 더 보관합니다.', 'Kept for 4 more hours.'],
 };
+
+export function botWorktreeError(raw: string, lang: Lang, privacy: boolean): string | undefined {
+  const t = botsTr(lang);
+  // The API may replace a sensitive path and its trailing punctuation with [path].
+  const files = !privacy && /^(?:merge_conflict|would_overwrite_ignored): (.+?);? (?:merge aborted|nothing was merged)/.exec(raw)?.[1];
+  const suffix = files && files !== '[path]' ? ' · ' + files : '';
+  switch (raw.split(':', 1)[0]) {
+    case 'base_branch_not_checked_out': {
+      const base = !privacy && /^base_branch_not_checked_out: check out (.+) first$/.exec(raw)?.[1];
+      return base && base !== '[path]' ? t(`먼저 ${base} 브랜치를 체크아웃해 주세요.`, `Check out ${base} first.`)
+        : t('기준 브랜치를 먼저 체크아웃해 주세요.', 'Check out the base branch first.');
+    }
+    case 'base_branch_unknown':
+      return t('이 작업이 시작된 브랜치를 알 수 없어 병합하지 않았습니다. 브랜치는 그대로 있으니 Git에서 직접 병합해 주세요.',
+        'Not merged: nocap does not know which branch this work was started from. The branch is still there; merge it yourself with git.');
+    case 'invalid_base_branch':
+      return t('병합 대상 브랜치가 올바르지 않아 병합하지 않았습니다. Git에서 대상 브랜치를 확인해 주세요.', 'Not merged: invalid destination branch. Check the branch in Git.');
+    case 'base_dirty':
+      return raw.startsWith('base_dirty: git status failed')
+        ? t('병합 대상 브랜치의 상태를 확인하지 못해 병합하지 않았습니다. Git 상태를 확인한 뒤 다시 시도해 주세요.', 'Not merged: could not check the destination. Check git status and retry.')
+        : t('병합하지 않았습니다. 병합 대상 브랜치를 체크아웃한 폴더에서 변경 사항을 커밋하거나 스태시한 뒤 다시 시도해 주세요.',
+          'Not merged: commit or stash changes where the destination branch is checked out, then retry.');
+    case 'would_overwrite_ignored':
+      return t('병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요.',
+        'Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry.') + suffix;
+    case 'merge_conflict':
+      return t('충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요.', 'Merge canceled. Resolve the conflicts in Git and retry.') + suffix;
+    case 'merge_signing_failed':
+      return t('병합 커밋에 서명하지 못해 병합하지 않았습니다. GPG 설정을 확인하거나 터미널에서 병합해 주세요.',
+        'Not merged: the merge commit could not be signed. Check your GPG setup, or merge in a terminal.');
+    case 'merge_failed':
+      return t('병합하지 못했습니다. Git 상태를 확인하거나 터미널에서 병합해 주세요.', 'Merge failed. Check git status or merge in a terminal.');
+    case 'worktree_sensitive_only':
+      return t('민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요.', 'Not merged: only sensitive files remain. Review them in the worktree.');
+    case 'worktree_dirty':
+      return t('병합하지 않았습니다. 워크트리의 Git 상태와 변경 사항을 확인한 뒤 다시 시도해 주세요.', 'Not merged. Check git status and review the worktree changes before retrying.');
+    case 'worktree_autocommit_failed':
+      return t('변경 사항을 자동으로 커밋하지 못해 병합하지 않았습니다. 워크트리에서 직접 커밋한 뒤 다시 시도해 주세요.', 'Not merged: automatic commit failed. Commit the changes in the worktree and retry.');
+    case 'tampered_worktree_gitfile':
+      return t('워크트리의 Git 정보가 바뀌어 있어 병합하지 않고 워크트리와 브랜치를 삭제했습니다.', 'Not merged: the worktree’s Git metadata had been changed, so nocap deleted the worktree and its branch.');
+    case 'not_a_nocap_worktree':
+      return t('nocap 워크트리인지 확인할 수 없어 병합하지 않았습니다. Git에서 브랜치를 확인해 주세요.', 'Not merged: could not verify the nocap worktree. Check the branch in Git.');
+    case 'worktree_not_found':
+    case 'cwd_not_found':
+      return t('워크트리 폴더를 찾지 못해 병합하지 않았습니다. Git에서 브랜치를 확인해 주세요.', 'Not merged: worktree folder not found. Check the branch in Git.');
+    case 'worktree_create_failed':
+      return t('임시 워크트리를 만들지 못해 병합하지 않았습니다. 폴더 권한과 디스크 공간을 확인해 주세요.', 'Not merged: could not create a temporary worktree. Check folder permissions and disk space.');
+    case 'not_a_git_repo':
+    case 'git_repo_has_no_commits':
+      return t('병합할 저장소나 커밋을 찾지 못했습니다. Git에서 저장소와 커밋을 확인해 주세요.', 'Not merged: check that the folder is a Git repository with commits.');
+    case 'git_unavailable':
+      return t('Git을 사용할 수 없어 병합하지 않았습니다. Git이 정상적으로 실행되는지 확인한 뒤 다시 시도해 주세요.', 'Not merged: Git is unavailable. Check that Git runs and retry.');
+    case 'worktree_inspection_failed':
+      return t('워크트리 상태를 확인하지 못해 병합하지 않았습니다. Git 상태를 확인한 뒤 다시 시도해 주세요.', 'Not merged: could not inspect the worktree. Check git status and retry.');
+    default:
+      if (/^git (?:symbolic-ref|status|rev-list) /.test(raw)) return t('Git 명령이 실패해 병합하지 않았습니다. Git 상태를 확인한 뒤 다시 시도해 주세요.', 'Not merged: a Git command failed. Check git status and retry.');
+  }
+}
 
 /** The text a bot can be found by. Whatever the masks hide stays out of it. */
 function botSearchText(bot: BotView, index: number, lang: Lang, privacy: boolean, presentationMode: boolean): string {
@@ -109,6 +183,8 @@ export function BotsView({
   lang,
   privacy,
   presentationMode,
+  discardedDraft,
+  setDiscardedDraft,
   accounts,
   protectedCapacity,
   navigation,
@@ -133,10 +209,13 @@ export function BotsView({
   const [templates, setTemplates] = useState<readonly BotTemplate[]>(FALLBACK_BOT_TEMPLATES);
 
   const [needsYouFilter, setNeedsYouFilter] = useState<'pending' | 'all'>('pending');
+  const currentFilter = useLatest(needsYouFilter);
   const [needsYouItems, setNeedsYouItems] = useState<NeedsYouItem[]>([]);
-  const [highlightNeedsYouId, setHighlightNeedsYouId] = useState<string | null>(null);
+  const [highlight, setHighlight] = useState<NeedsYouHighlight | null>(null);
+  const highlightSeq = useRef(0);
 
   const [loading, setLoading] = useState(true);
+  const [fleetLoaded, setFleetLoaded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -146,10 +225,10 @@ export function BotsView({
 
   const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [editorSeed, setEditorSeed] = useState<BotEditorSeed | null>(null);
-  const [discardedDraft, setDiscardedDraft] = useState<BotDraftSnapshot | null>(null);
   const [runsTargetId, setRunsTargetId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ bot: BotView; index: number } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [pauseTargetId, setPauseTargetId] = useState<string | null>(null);
   const [cliInfoOpen, setCliInfoOpen] = useState(false);
   const cliInfoId = useId();
 
@@ -178,10 +257,11 @@ export function BotsView({
       try {
         const [fleetRes, nyRes] = await Promise.all([
           botsApi.listBots(),
-          botsApi.listNeedsYou(needsYouFilter),
+          botsApi.listNeedsYou(currentFilter.current),
         ]);
         if (seq !== fleetReqSeqRef.current) return;
         setBots(prev => reuseUnchanged(prev, fleetRes.bots, b => b.spec.id));
+        setFleetLoaded(true);
         setActiveRunCount(fleetRes.active_run_count);
         const pending = nyRes.pending_count ?? fleetRes.pending_needs_you_count;
         setPendingNeedsYouCount(pending);
@@ -201,8 +281,13 @@ export function BotsView({
         }
       }
     },
-    [needsYouFilter, safeErr, t],
+    [currentFilter, safeErr, t],
   );
+
+  // A poll from a previous mount can finish after a new note was started.
+  useEffect(() => {
+    if (!loading && !loadError) decisionNotes.prune(needsYouItems);
+  }, [loading, loadError, needsYouItems]);
 
   // Initial templates fetch (best-effort; falls back cleanly to FALLBACK_BOT_TEMPLATES)
   useEffect(() => {
@@ -229,32 +314,36 @@ export function BotsView({
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [active, hasActiveRuns, loadFleet]);
+  }, [active, hasActiveRuns, loadFleet, needsYouFilter]);
 
   const switchTab = useCallback((next: BotsTab) => {
     setTab(next);
     setFocusedCard(null);
+    // Coming back to the inbox later must not jump to an old item again.
+    if (next !== 'needs_you') setHighlight(null);
   }, []);
 
   /** Opens the inbox on one item. A search left over from before must not hide it. */
   const revealNeedsYou = useCallback(
     (id: string | null) => {
       setQuery('');
-      setHighlightNeedsYouId(id);
+      setHighlight(id == null ? null : { id, seq: ++highlightSeq.current });
       switchTab('needs_you');
     },
     [switchTab],
   );
 
   // Handle incoming deep-link navigation (`window.__nocapOpenBots` / notifications)
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!navigation) return;
-    if (navigation.tab === 'needs_you') {
-      revealNeedsYou(navigation.targetId ?? null);
-    } else {
-      switchTab('bots');
-      if (navigation.targetId) setRunsTargetId(navigation.targetId);
-    }
+    const { runs, decision } = botLinkTargets(navigation);
+    setTemplatePickerOpen(false);
+    setEditorSeed(null);
+    setDeleteTarget(null);
+    setPauseTargetId(null);
+    setRunsTargetId(runs);
+    if (navigation.tab === 'needs_you') revealNeedsYou(decision);
+    else switchTab('bots');
     onNavigated?.(navigation);
   }, [navigation, onNavigated, revealNeedsYou, switchTab]);
 
@@ -263,17 +352,23 @@ export function BotsView({
     if (privacy || presentationMode) setQuery('');
   }, [privacy, presentationMode]);
 
+  const runsTargetBot = useMemo(
+    () => (runsTargetId ? bots.find(b => b.spec.id === runsTargetId) ?? null : null),
+    [bots, runsTargetId],
+  );
+  // A notification can replace the editor with a run drawer that covers Undo.
+  const undoReady = !!discardedDraft && canRestoreBotDraft(discardedDraft.seed.mode, fleetLoaded, !!runsTargetBot);
   // The Undo offer expires on its own, and an open editor supersedes it.
   useEffect(() => {
-    if (!discardedDraft) return;
+    if (!discardedDraft || presentationMode || !active) return;
     if (editorSeed) { setDiscardedDraft(null); return; }
+    if (!undoReady) return;
     const timer = window.setTimeout(() => setDiscardedDraft(null), 20_000);
     return () => window.clearTimeout(timer);
-  }, [discardedDraft, editorSeed]);
+  }, [discardedDraft, editorSeed, undoReady, presentationMode, active, setDiscardedDraft]);
   const restoreDiscardedDraft = () => {
-    if (!discardedDraft) return;
-    const { seed, form, name, description, cwd, prompt } = discardedDraft;
-    setEditorSeed({ ...seed, draft: form ?? { name, description, cwd, prompt } });
+    if (!discardedDraft || !undoReady) return;
+    setEditorSeed(restoreBotDraft(discardedDraft, bots));
     setDiscardedDraft(null);
   };
 
@@ -412,9 +507,14 @@ export function BotsView({
   }, []);
 
   const handleToggleEnabled = useCallback(
-    async (bot: BotView) => {
+    async (bot: BotView, confirmed = false) => {
       if (presentationMode) return;
       const id = bot.spec.id;
+      // Pausing expires what is waiting for a decision and keeps a running result out of the inbox.
+      if (!confirmed && bot.spec.enabled && botPauseWarnings(bot, lang).length) {
+        setPauseTargetId(id);
+        return;
+      }
       const label = botDisplayLabel(bot);
       const nextEnabled = !bot.spec.enabled;
       setBotBusy(id, 'toggle');
@@ -434,7 +534,7 @@ export function BotsView({
         setBotBusy(id, null);
       }
     },
-    [botDisplayLabel, clearDryRun, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
+    [botDisplayLabel, clearDryRun, lang, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t],
   );
 
   const handleSaveCreate = useCallback(
@@ -469,18 +569,24 @@ export function BotsView({
     try {
       await botsApi.deleteBot(id);
       setBots(prev => prev.filter(b => b.spec.id !== id));
-      setDeleteTarget(null);
+      setDeleteTarget(current => current === deleteTarget ? null : current);
       onToast(t(`"${name}" 봇을 삭제했습니다.`, `Deleted "${name}".`));
       void loadFleet(true);
     } catch (e) {
-      onToast(safeErr(e, t('봇을 삭제하지 못했습니다.', 'Failed to delete bot.')));
+      const running = e instanceof HttpError && e.status === 409 && e.message.includes('run is active');
+      onToast(running ? txt.deleteWhileRunning : safeErr(e, t('봇을 삭제하지 못했습니다.', 'Failed to delete bot.')));
+      if (running) void loadFleet(true);
     } finally {
       setDeleteBusy(false);
       setBotBusy(id, null);
     }
-  }, [botDisplayLabel, deleteTarget, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t]);
+  }, [botDisplayLabel, deleteTarget, loadFleet, onToast, presentationMode, safeErr, setBotBusy, t, txt.deleteWhileRunning]);
 
   useEscape(Boolean(deleteTarget), () => setDeleteTarget(null), () => deleteBusy);
+  const deleteTargetRunning =
+    deleteTarget != null && bots.find(b => b.spec.id === deleteTarget.bot.spec.id)?.status === 'running';
+
+  const pauseTarget = pauseTargetId ? bots.find(b => b.spec.id === pauseTargetId && b.spec.enabled) ?? null : null;
 
   const handleRespondNeedsYou = useCallback(
     async (item: NeedsYouItem, actionId: string, note: string) => {
@@ -502,6 +608,7 @@ export function BotsView({
           action_id: actionId,
           note: note.trim() || null,
         });
+        if (res.item.status !== 'pending') decisionNotes.write(item.id, '');
         // The server's message is English only, and a merge names the bot's branch.
         const [ko, en] = RESPONSE_TOASTS[actionId] ?? ['결정 항목을 처리했습니다.', 'Decision applied.'];
         onToast((lang === 'en' && !privacyRef.current && res.message) || t(ko, en));
@@ -509,28 +616,16 @@ export function BotsView({
       } catch (e) {
         // Every refusal is a 409, also those that leave the item pending, so the message decides.
         const conflict = e instanceof HttpError && e.status === 409 ? e.message : '';
+        const worktreeMessage = botWorktreeError(conflict, lang, privacyRef.current);
         let msg: string;
         if (e instanceof HttpError && e.status === 504) {
           msg = t('서버에서 아직 처리 중입니다. 새로고침합니다.', 'Still working on the server. Refreshing.');
+        } else if (worktreeMessage) {
+          msg = worktreeMessage;
         } else if (conflict.includes('no longer pending')) {
           msg = t('이미 다른 곳에서 처리된 항목입니다. 목록을 갱신했습니다.', 'Already resolved elsewhere. Refreshed inbox.');
         } else if (conflict.includes('already in progress')) {
           msg = t('아직 처리 중입니다.', 'Still being processed.');
-        } else if (conflict.startsWith('base_dirty: commit or stash')) {
-          msg = t(
-            '병합 안 됨: 기본 체크아웃에 커밋되지 않은 변경이 있습니다. 커밋하거나 스태시한 뒤 다시 시도하세요.',
-            'Not merged: your main checkout has uncommitted changes. Commit or stash them, then retry.',
-          );
-        } else if (conflict.startsWith('merge_conflict')) {
-          msg = t(
-            '병합 안 됨: 브랜치와 충돌합니다. 브랜치는 그대로입니다.',
-            'Not merged: it conflicts with your branch, which is unchanged.',
-          );
-        } else if (conflict.startsWith('worktree_sensitive_only')) {
-          msg = t(
-            '병합 안 됨: 남은 변경은 민감 파일뿐이며, 이런 파일은 자동으로 병합하지 않습니다.',
-            'Not merged: only sensitive files are left to merge, and those are never merged automatically.',
-          );
         } else {
           msg = safeErr(e, t('결정 처리를 완료하지 못했습니다.', 'Failed to apply decision.'));
         }
@@ -583,16 +678,17 @@ export function BotsView({
     return index;
   }, [botIndexById, needsYouItems]);
 
+  const inbox = useMemo(() => inboxItems(needsYouItems, needsYouFilter), [needsYouItems, needsYouFilter]);
   const filteredNeedsYou = useMemo(() => {
-    if (!hasActiveSearch) return needsYouItems;
-    return needsYouItems.filter(item => {
+    if (!hasActiveSearch) return inbox;
+    return inbox.filter(item => {
       const text = needsYouSearchText(item, needsYouIndexById.get(item.bot_id) ?? 0, lang, privacy, presentationMode);
       return searchTokens.every(token => text.includes(token));
     });
-  }, [hasActiveSearch, lang, needsYouIndexById, needsYouItems, presentationMode, privacy, searchTokens]);
+  }, [hasActiveSearch, inbox, lang, needsYouIndexById, presentationMode, privacy, searchTokens]);
 
   const shownCount = tab === 'bots' ? filteredBots.length : filteredNeedsYou.length;
-  const totalCount = tab === 'bots' ? bots.length : needsYouItems.length;
+  const totalCount = tab === 'bots' ? bots.length : inbox.length;
   const searchLabel =
     tab === 'bots'
       ? t('봇 이름, 작업 경로(cwd), 모델, 프롬프트, 상태 검색...', 'Search bots by name, workspace/cwd, model, prompt, or status...')
@@ -625,13 +721,12 @@ export function BotsView({
   };
 
   const handleKeyRef = useLatest((e: KeyboardEvent) => {
-    if (!active || isModalOpen() || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (!active || isModalOpen() || e.defaultPrevented) return;
     const input = searchInputRef.current;
     const target = e.target instanceof Element ? e.target : null;
     const chord = e.metaKey || e.ctrlKey;
 
-    // A Hangul layout reports the jamo as `key`, so there the physical F key decides.
-    if (chord && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'f' || (e.code === 'KeyF' && !/^[a-z]$/i.test(e.key)))) {
+    if (shortcutOf(e) === 'f') {
       if (!input) return;
       e.preventDefault();
       input.focus();
@@ -639,7 +734,7 @@ export function BotsView({
       return;
     }
 
-    if (!LIST_KEYS.has(e.key)) return;
+    if (!LIST_KEYS.has(e.key) || e.isComposing || e.keyCode === 229) return;
     const editing = Boolean(target?.closest(EDITABLE));
     const cardAttr = tab === 'bots' ? 'data-bot-card-id' : 'data-ny-card-id';
     const cards = Array.from(rootRef.current?.querySelectorAll<HTMLElement>(`[${cardAttr}]`) ?? []);
@@ -700,10 +795,6 @@ export function BotsView({
   }, [active, handleKeyRef]);
 
   const defaultCwd = useMemo(() => bots[0]?.spec.cwd ?? '', [bots]);
-  const runsTargetBot = useMemo(
-    () => (runsTargetId ? bots.find(b => b.spec.id === runsTargetId) ?? null : null),
-    [bots, runsTargetId],
-  );
   const runsTargetIdx = useMemo(
     () => (runsTargetId ? (botIndexById.get(runsTargetId) ?? 0) : 0),
     [botIndexById, runsTargetId],
@@ -825,7 +916,7 @@ export function BotsView({
               className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden />
-              <span>+ {txt.btnNewBot}</span>
+              <span>{txt.btnNewBot}</span>
             </button>
           </div>
         </div>
@@ -958,11 +1049,11 @@ export function BotsView({
           lang={lang}
           privacy={privacy}
           presentationMode={presentationMode}
-          highlightId={highlightNeedsYouId}
+          highlight={highlight}
           busyKeys={needsYouBusyKeys}
           botIndexById={needsYouIndexById}
           hasActiveSearch={hasActiveSearch}
-          totalCount={needsYouItems.length}
+          totalCount={inbox.length}
           onClearSearch={clearSearch}
           focusedId={focusedCard?.id ?? null}
           focusVisible={focusedCard?.visible}
@@ -1054,7 +1145,7 @@ export function BotsView({
                     className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden />
-                    <span>+ {txt.btnNewBot}</span>
+                    <span>{txt.btnNewBot}</span>
                   </button>
                 </div>
               )}
@@ -1118,17 +1209,19 @@ export function BotsView({
         />
       )}
 
-      {!presentationMode && (
+      {!presentationMode && editorSeed && (
         <BotEditorModal
-          open={Boolean(editorSeed)}
+          open
           seed={editorSeed}
+          liveBot={editorSeed?.bot && bots.find(b => b.spec.id === editorSeed.bot?.spec.id)}
           lang={lang}
           privacy={privacy}
           presentationMode={presentationMode}
           accounts={accounts}
-          onClose={() => setEditorSeed(null)}
+          onClose={() => setEditorSeed(current => current === editorSeed ? null : current)}
           onSaveCreate={handleSaveCreate}
           onSaveUpdate={handleSaveUpdate}
+          onToast={onToast}
           onDiscardDraft={setDiscardedDraft}
         />
       )}
@@ -1142,8 +1235,9 @@ export function BotsView({
           <span>{t('저장하지 않은 변경 사항을 버렸습니다.', 'Unsaved changes discarded.')}</span>
           <button
             type="button"
+            disabled={!undoReady}
             onClick={restoreDiscardedDraft}
-            className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-semibold"
+            className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
           >
             <Undo2 className="h-3.5 w-3.5" aria-hidden />
             <span>{t('복원', 'Undo')}</span>
@@ -1160,6 +1254,7 @@ export function BotsView({
       )}
 
       <BotRunsDrawer
+        key={runsTargetId}
         bot={runsTargetBot}
         botIndex={runsTargetIdx}
         lang={lang}
@@ -1167,7 +1262,17 @@ export function BotsView({
         presentationMode={presentationMode}
         onClose={() => setRunsTargetId(null)}
         onOpenNeedsYouItem={revealNeedsYou}
+        onToast={onToast}
       />
+
+      {pauseTarget && !presentationMode && (
+        <BotPauseDialog
+          bot={pauseTarget}
+          lang={lang}
+          onClose={() => setPauseTargetId(null)}
+          onConfirm={() => { setPauseTargetId(null); void handleToggleEnabled(pauseTarget, true); }}
+        />
+      )}
 
       {deleteTarget && !presentationMode && (
         <ModalShell
@@ -1186,6 +1291,9 @@ export function BotsView({
             </strong>{' '}
             — {txt.confirmDeleteBody}
           </p>
+          {deleteTargetRunning && (
+            <p role="status" className="mt-2 text-xs font-semibold text-[var(--warn-ink)]">{txt.deleteWhileRunning}</p>
+          )}
           <div className="mt-5 flex items-center justify-end gap-2">
             <button
               type="button"
@@ -1198,7 +1306,7 @@ export function BotsView({
             <button
               type="button"
               data-tone="danger"
-              disabled={deleteBusy}
+              disabled={deleteBusy || deleteTargetRunning}
               onClick={() => void handleConfirmDelete()}
               className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3.5 py-1.5 text-xs font-bold disabled:opacity-50"
             >

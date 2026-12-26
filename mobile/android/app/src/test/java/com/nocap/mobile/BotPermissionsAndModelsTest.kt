@@ -3,6 +3,7 @@ package com.nocap.mobile
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.bots.*
 import com.nocap.mobile.ui.resolvePairedRestBase
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,121 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BotPermissionsAndModelsTest {
+
+    @Test
+    fun worktreeDecisionsAskBeforeMergingOrDeleting() {
+        val item = RemoteNeedsYouItem("ny", "bot", provider = Provider.Codex, title = "Review", createdAt = "")
+        for (branch in listOf(null, "  ", "nocap/review")) {
+            val decision = item.copy(worktreeBranch = branch)
+            assertTrue(decision.needsConfirmation("merge_worktree"))
+            assertEquals(branch == "nocap/review", decision.needsConfirmation("discard_worktree"))
+            assertEquals(branch == "nocap/review", decision.needsConfirmation("dismiss"))
+            assertFalse(decision.needsConfirmation("acknowledge"))
+            assertFalse(decision.needsConfirmation("snooze_4h"))
+        }
+    }
+
+    @Test
+    fun ignoredFileNoticeOnlyNamesFilesOutsidePrivacyMode() {
+        val error = "would_overwrite_ignored: local.json, 내 설정.txt; nothing was merged"
+        for (strings in listOf(BotsI18n.Korean, BotsI18n.English)) {
+            val masked = strings.errorMessage(error, privacy = true)
+            assertFalse(masked.contains("local.json"))
+            assertFalse(masked.contains("내 설정.txt"))
+            assertEquals("$masked\nlocal.json, 내 설정.txt", strings.errorMessage(error))
+        }
+    }
+
+    @Test
+    fun pauseWarnsOnlyAboutWaitingDecisionsAndRunningWork() {
+        val idle = RemoteBotSummary("bot", "Bot")
+        val waiting = idle.copy(pendingNeedsYouCount = 2)
+        val running = idle.copy(status = "running")
+        val both = waiting.copy(status = "running")
+        for (strings in listOf(BotsI18n.Korean, BotsI18n.English)) {
+            assertTrue(strings.botPauseWarnings(idle).isEmpty())
+            val expires = strings.botPauseWarnings(waiting).single()
+            val finishes = strings.botPauseWarnings(running).single()
+            assertTrue(expires.contains(if (strings.korean) "2건이 만료" else "2 item(s) waiting"))
+            assertTrue(finishes.contains(if (strings.korean) "실행 기록" else "Check it in Runs"))
+            assertEquals(listOf(expires, finishes), strings.botPauseWarnings(both))
+            assertTrue(strings.botPauseWarnings(both.copy(enabled = false)).isEmpty())
+        }
+    }
+
+    @Test
+    fun decisionRefusalsExplainKnownPrefixesAndRespectPrivacy() {
+        val checkout = "base_branch_not_checked_out: check out release/private first"
+        val conflict = "merge_conflict: private.txt; merge aborted, release/private is unchanged"
+        val errors = listOf(
+            "base_dirty: commit or stash changes in /private", conflict, "worktree_sensitive_only: nothing safe to merge",
+            checkout, "base_branch_unknown", "would_overwrite_ignored: private.json; nothing was merged",
+            "merge_failed: could not merge nocap/private into main; merge aborted",
+            "merge_signing_failed: could not sign the merge commit",
+            "worktree_inspection_failed: private", "worktree_autocommit_failed: git add failed", "worktree_not_found",
+            "worktree_dirty: new edits appeared during merge", "tampered_worktree_gitfile: private", "not_a_nocap_worktree",
+            "invalid_base_branch", "worktree_create_failed", "not_a_git_repo", "git_repo_has_no_commits", "cwd_not_found",
+            "git_unavailable", "git status timed out after 10s",
+        )
+        for (strings in listOf(BotsI18n.Korean, BotsI18n.English)) {
+            for (error in errors) {
+                val message = strings.errorMessage(error)
+                assertTrue(message.isNotBlank())
+                assertFalse(message.contains(error.substringBefore(':')))
+                assertFalse(strings.errorMessage(error, privacy = true).contains("private"))
+            }
+            assertEquals(if (strings.korean) "먼저 release/private 브랜치를 체크아웃해 주세요." else "Check out release/private first.",
+                strings.errorMessage(checkout))
+            assertTrue(strings.errorMessage(conflict).endsWith("private.txt"))
+            assertEquals("unknown: merge_failed", strings.errorMessage("unknown: merge_failed"))
+        }
+    }
+
+    @Test
+    fun decisionRefusalsLeaveOutNamesTheMacHasReplaced() {
+        for (strings in listOf(BotsI18n.Korean, BotsI18n.English)) {
+            val conflict = strings.errorMessage("merge_conflict", privacy = true)
+            assertEquals(conflict, strings.errorMessage("merge_conflict: [path] merge aborted, main is unchanged"))
+            assertEquals("$conflict\n[path] README.md",
+                strings.errorMessage("merge_conflict: [path] README.md; merge aborted, main is unchanged"))
+            val ignored = strings.errorMessage("would_overwrite_ignored", privacy = true)
+            assertEquals(ignored, strings.errorMessage("would_overwrite_ignored: [path] nothing was merged"))
+            assertEquals("$ignored\nlocal.json, [path]",
+                strings.errorMessage("would_overwrite_ignored: local.json, [path] nothing was merged"))
+            assertEquals(if (strings.korean) "기준 브랜치를 먼저 체크아웃해 주세요." else "Check out the base branch first.",
+                strings.errorMessage("base_branch_not_checked_out: check out [path] first"))
+        }
+    }
+
+    @Test
+    fun decisionSuccessUsesServerDetailsOnlyInEnglishWithoutPrivacy() {
+        val actions = listOf("merge_worktree", "discard_worktree", "acknowledge", "dismiss", "snooze_4h")
+        val korean = listOf("변경 사항이 기준 브랜치에 반영되었습니다. (민감 파일 제외)", "변경 사항을 폐기했습니다.", "확인 처리했습니다.", "항목을 닫았습니다.", "4시간 더 보관합니다.")
+        val english = listOf("Changes are in your base branch, except sensitive files.", "Discarded.", "Acknowledged.", "Dismissed.", "Kept for 4 more hours.")
+        for ((index, action) in actions.withIndex()) {
+            val notice = BotNotice("Mac details", action)
+            assertEquals(korean[index], BotsI18n.Korean.noticeText(notice, false))
+            assertEquals(korean[index], BotsI18n.Korean.noticeText(notice, true))
+            assertEquals(english[index], BotsI18n.English.noticeText(notice, true))
+            assertEquals(english[index], BotsI18n.English.noticeText(notice.copy(message = " "), false))
+            assertEquals("Mac details", BotsI18n.English.noticeText(notice, false))
+        }
+    }
+
+    @Test
+    fun expiryNamesDeletionOnlyWhenThereIsAWorktree() {
+        val now = Instant.parse("2026-12-20T00:00:00Z")
+        val item = RemoteNeedsYouItem("ny", "bot", provider = Provider.Codex, title = "Review",
+            createdAt = now.toString(), expiresAt = "2026-12-20T14:00:00Z")
+        val changes = item.copy(worktreeBranch = "nocap/review")
+        assertEquals("만료 14h", formatExpiryBadge(item, now, BotsI18n.Korean))
+        assertEquals("EXPIRES 14h", formatExpiryBadge(item, now, BotsI18n.English))
+        assertEquals("변경 삭제까지 14h", formatExpiryBadge(changes, now, BotsI18n.Korean))
+        assertEquals("CHANGES DELETED IN 14h", formatExpiryBadge(changes, now, BotsI18n.English))
+        val expiry = Instant.parse(changes.expiresAt!!)
+        assertEquals("CHANGES DELETED IN <1m", formatExpiryBadge(changes, expiry.minusSeconds(1), BotsI18n.English))
+        assertEquals(BotsI18n.English.expiredBadge, formatExpiryBadge(changes, expiry, BotsI18n.English))
+    }
 
     @Test
     fun fourWayDeviceScopeMatrixStrictlyEnforcesWriteAndApprovalGates() {

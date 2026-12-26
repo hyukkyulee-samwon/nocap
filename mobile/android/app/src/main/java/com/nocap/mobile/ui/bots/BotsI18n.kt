@@ -47,6 +47,7 @@ data class BotsStrings(
     val emptyNeedsYouBody: String,
     val notePlaceholder: String,
     val expiresPrefix: String,
+    val changesDeletedPrefix: String,
     val expiredBadge: String,
     val branchPrefix: String,
     val diffPreviewLabel: String,
@@ -76,6 +77,35 @@ data class BotsStrings(
     val botPausedNotice: String,
     val decisionRecordedNotice: String,
 ) {
+    val dismissAndDelete: String get() = if (korean) "닫고 삭제" else "Dismiss and delete"
+    val pauseTitle: String get() = if (korean) "봇을 일시정지할까요?" else "Pause this bot?"
+
+    fun botPauseWarnings(bot: RemoteBotSummary): List<String> = buildList {
+        if (!bot.enabled) return@buildList
+        val count = bot.pendingNeedsYouCount
+        if (count > 0) add(
+            if (korean) "결정을 기다리는 항목 ${count}건이 만료되어 여기서 병합하거나 폐기할 수 없게 됩니다. 변경 사항은 워크트리에 남습니다."
+            else "$count item(s) waiting for your decision will expire, so you can no longer merge or discard them here. The changes stay in their worktrees."
+        )
+        if (bot.statusKind == BotStatusKind.Running) add(
+            if (korean) "현재 실행은 끝까지 진행되지만 결과가 결정 대기함에 올라오지 않습니다. 실행 기록에서 확인하세요."
+            else "The current run will finish, but its result will not reach Needs You. Check it in Runs."
+        )
+    }
+
+    val privacyMergeBlockedHint: String get() =
+        if (korean) "프라이버시 모드에서는 Diff 미리보기가 숨겨져 무검토 병합이 차단됩니다. 프라이버시 마스크를 끄고 변경 내용을 검토한 뒤 병합하세요."
+        else "Merge is disabled while Privacy mode hides the diff preview to prevent blind merges. Turn off Privacy mode to inspect changes first."
+
+    fun decisionWarning(actionId: String): String = when (actionId) {
+        "merge_worktree" ->
+            if (korean) "이 작업이 시작된 브랜치에 병합한 뒤 이 워크트리를 삭제합니다. 커밋되지 않은 민감 파일(.env, 키, .claude/ 등)과 Git 무시 파일은 병합되지 않고 함께 삭제됩니다."
+            else "Merges into the branch this work was started from, then deletes this worktree. Uncommitted sensitive files (.env, keys, .claude/ and similar) and git-ignored files are not merged and are deleted with it."
+        else ->
+            if (korean) "이 워크트리와 병합되지 않은 변경을 삭제합니다. 여기서는 되돌릴 수 없습니다."
+            else "Deletes this worktree and its unmerged changes. This can't be undone here."
+    }
+
     fun statusLabel(status: BotStatusKind): String = when (status) {
         BotStatusKind.Idle -> if (korean) "대기" else "ARMED"
         BotStatusKind.Running -> if (korean) "실행 중" else "RUNNING"
@@ -191,10 +221,77 @@ data class BotsStrings(
         }
     }
 
-    fun errorMessage(rawError: String?): String {
+    fun noticeText(notice: BotNotice, privacy: Boolean): String {
+        if (notice.actionId == null) return notice.message.orEmpty()
+        if (!korean && !privacy && !notice.message.isNullOrBlank()) return notice.message
+        return when (notice.actionId) {
+            "merge_worktree" -> if (korean) "변경 사항이 기준 브랜치에 반영되었습니다. (민감 파일 제외)"
+                else "Changes are in your base branch, except sensitive files."
+            "discard_worktree" -> if (korean) "변경 사항을 폐기했습니다." else "Discarded."
+            "acknowledge" -> if (korean) "확인 처리했습니다." else "Acknowledged."
+            "dismiss" -> if (korean) "항목을 닫았습니다." else "Dismissed."
+            "snooze_4h" -> if (korean) "4시간 더 보관합니다." else "Kept for 4 more hours."
+            else -> decisionRecordedNotice
+        }
+    }
+
+    fun errorMessage(rawError: String?, privacy: Boolean = false): String {
         val code = rawError?.trim().orEmpty()
         if (code.isEmpty()) return if (korean) "요청을 처리하지 못했습니다." else "Could not complete request."
         GateDenyReasonKind.fromWire(code)?.let { return gateDenyExplanation(it.wireCode) }
+        // The Mac puts [path] in place of a nested path and the punctuation after it.
+        fun named(pattern: String): String? =
+            if (privacy) null else Regex(pattern).find(code)?.groupValues?.get(1)?.takeIf { it != "[path]" }
+        fun withFiles(message: String): String =
+            named("^\\w+: (.+?);? (?:merge aborted|nothing was merged)")?.let { "$message\n$it" } ?: message
+        when (code.substringBefore(':')) {
+            "base_dirty" -> return if (korean) "병합하지 않았습니다. 기준 브랜치를 체크아웃한 폴더의 Git 상태를 확인하고 변경 사항을 커밋하거나 스태시한 뒤 다시 시도해 주세요."
+                else "Not merged: check Git status in the folder where the base branch is checked out. Commit or stash any changes, then retry."
+            "merge_conflict" -> return withFiles(
+                if (korean) "충돌로 병합하지 않았습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요."
+                else "Not merged: resolve the conflicts in Git, then retry."
+            )
+            "worktree_sensitive_only" -> return if (korean) "민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요."
+                else "Not merged: only sensitive files remain. Review them in the worktree."
+            "base_branch_not_checked_out" -> {
+                val base = named("^\\w+: check out (.+) first$")
+                    ?: return if (korean) "기준 브랜치를 먼저 체크아웃해 주세요." else "Check out the base branch first."
+                return if (korean) "먼저 $base 브랜치를 체크아웃해 주세요." else "Check out $base first."
+            }
+            "base_branch_unknown" -> return if (korean) "이 작업이 시작된 브랜치를 알 수 없어 병합하지 않았습니다. 브랜치는 그대로 있으니 Git에서 직접 병합해 주세요."
+                else "Not merged: nocap does not know which branch this work was started from. The branch is still there; merge it yourself with git."
+            "would_overwrite_ignored" -> return withFiles(
+                if (korean) "병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요."
+                else "Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry."
+            )
+            "merge_failed" -> return if (korean) "병합하지 못했습니다. Mac에서 Git 상태를 확인한 뒤 다시 시도해 주세요."
+                else "Merge failed. Check Git status on your Mac, then retry."
+            "merge_signing_failed" -> return if (korean) "병합 커밋에 서명하지 못해 병합하지 않았습니다. Mac에서 Git 커밋 서명 설정을 확인한 뒤 다시 시도해 주세요."
+                else "Not merged: the merge commit could not be signed. Check Git commit signing on your Mac, then retry."
+            "worktree_inspection_failed" -> return if (korean) "워크트리를 확인할 수 없어 작업을 중단했습니다. Mac에서 워크트리를 확인한 뒤 다시 시도해 주세요."
+                else "No action taken: nocap could not inspect the worktree. Check it on your Mac, then retry."
+            "worktree_autocommit_failed" -> return if (korean) "자동 커밋에 실패해 병합하지 않았습니다. 워크트리에서 Git 상태를 확인한 뒤 다시 시도해 주세요."
+                else "Not merged: the automatic commit failed. Check Git status in the worktree, then retry."
+            "worktree_not_found", "cwd_not_found" -> return if (korean) "워크트리를 찾을 수 없어 작업을 중단했습니다. Mac에서 브랜치가 남아 있는지 확인해 주세요."
+                else "No action taken: worktree not found. Check whether the branch still exists on your Mac."
+            "worktree_dirty" -> return if (korean) "병합하지 않았습니다. 워크트리의 Git 상태와 변경 사항을 확인한 뒤 다시 시도해 주세요."
+                else "Not merged: check Git status and the changes in the worktree, then retry."
+            "tampered_worktree_gitfile" -> return if (korean) "워크트리의 Git 정보가 바뀌어 있어 병합하지 않고 워크트리와 브랜치를 삭제했습니다."
+                else "Not merged: the worktree's Git metadata had been changed, so nocap deleted the worktree and its branch."
+            "not_a_nocap_worktree" -> return if (korean) "nocap 워크트리인지 확인할 수 없어 병합하지 않았습니다. Mac에서 브랜치를 확인해 주세요."
+                else "Not merged: could not verify the nocap worktree. Check the branch on your Mac."
+            "invalid_base_branch" -> return if (korean) "병합 대상 브랜치가 올바르지 않아 병합하지 않았습니다. Git에서 대상 브랜치를 확인해 주세요."
+                else "Not merged: invalid destination branch. Check the branch in Git."
+            "worktree_create_failed" -> return if (korean) "임시 워크트리를 만들지 못해 병합하지 않았습니다. Mac의 폴더 권한과 디스크 공간을 확인해 주세요."
+                else "Not merged: could not create a temporary worktree. Check folder permissions and disk space on your Mac."
+            "not_a_git_repo", "git_repo_has_no_commits" -> return if (korean) "병합할 저장소나 커밋을 찾지 못했습니다. Git에서 저장소와 커밋을 확인해 주세요."
+                else "Not merged: check that the folder is a Git repository with commits."
+            "git_unavailable" -> return if (korean) "Git을 사용할 수 없어 병합하지 않았습니다. Mac에서 Git이 정상적으로 실행되는지 확인한 뒤 다시 시도해 주세요."
+                else "Not merged: Git is unavailable. Check that Git runs on your Mac, then retry."
+        }
+        // For example "git status timed out after 10s", from a check before the merge.
+        if (code.startsWith("git ")) return if (korean) "Git 명령이 실패해 병합하지 않았습니다. Mac에서 Git 상태를 확인한 뒤 다시 시도해 주세요."
+            else "Not merged: a Git command failed. Check Git status on your Mac, then retry."
         return when (code.lowercase(Locale.ROOT)) {
             "write access required" ->
                 if (korean) "쓰기(실행) 권한이 없는 기기입니다. Mac 원격 설정에서 권한을 허용하세요."
@@ -262,6 +359,7 @@ object BotsI18n {
         emptyNeedsYouBody = "Worktree patches and bot findings requiring your decision appear here.",
         notePlaceholder = "Optional note for Mac log...",
         expiresPrefix = "EXPIRES",
+        changesDeletedPrefix = "CHANGES DELETED IN",
         expiredBadge = "EXPIRED",
         branchPrefix = "BRANCH",
         diffPreviewLabel = "REDACTED DIFF PREVIEW",
@@ -331,6 +429,7 @@ object BotsI18n {
         emptyNeedsYouBody = "격리 워크트리 병합 여부나 확인이 필요한 봇 실행 결과가 여기에 표시됩니다.",
         notePlaceholder = "선택 메모 (Mac 기록용)...",
         expiresPrefix = "만료",
+        changesDeletedPrefix = "변경 삭제까지",
         expiredBadge = "만료됨",
         branchPrefix = "브랜치",
         diffPreviewLabel = "민감정보 마스킹 변경분",

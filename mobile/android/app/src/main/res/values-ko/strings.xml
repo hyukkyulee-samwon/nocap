@@ -45,7 +45,9 @@
     <string name="device_name">기기 이름</string>
     <string name="diff">변경 사항</string>
     <string name="diff_empty">이 대화에는 아직 변경 사항이 없습니다.</string>
-    <string name="diff_files">파일 %1$d개</string>
+    <plurals name="diff_files">
+        <item quantity="other">파일 %1$d개</item>
+    </plurals>
     <string name="diff_sheet_title">변경 사항</string>
     <string name="disconnect">연결 끊기</string>
     <string name="dismiss">닫기</string>
@@ -223,6 +225,8 @@
     <string name="plan_feedback_hint">Claude가 계획에서 어떤 부분을 수정하면 좋을까요? (선택 사항)</string>
     <string name="plan_only_badge">계획 전용</string>
     <string name="error_antigravity_desktop_only">이 대화에 메시지를 보내려면 Mac의 Antigravity 데스크톱 앱을 사용하세요.</string>
+    <string name="error_api_credit_mode_desktop_only">API 크레딧을 쓰는 대화는 Mac에서만 조작할 수 있습니다.</string>
+    <string name="error_attachment_not_found">Mac에 첨부 파일이 남아 있지 않습니다. 파일을 다시 업로드한 뒤 보내 주세요.</string>
     <string name="error_approval_scope_required">이 모드를 쓰려면 Mac에서 이 휴대폰의 승인 권한을 켜 주세요.</string>
     <string name="error_remote_cwd_not_allowed">Mac에서 허용된 작업공간 밖의 폴더입니다.</string>
     <string name="error_cwd_not_found">해당 폴더가 Mac에서 삭제되었거나 이동되었습니다.</string>
@@ -267,7 +271,9 @@
     <string name="inbox_empty_title">조용합니다</string>
     <string name="inbox_empty_body">아래 + 버튼으로 에이전트를 시작하거나 프로젝트 탭에서 대화를 골라 보세요.</string>
     <string name="inbox_approve_now">승인 확인</string>
-    <string name="project_chats_count">대화 %1$d개</string>
+    <plurals name="project_chats_count">
+        <item quantity="other">대화 %1$d개</item>
+    </plurals>
     <string name="project_other">일반</string>
     <string name="worktree_toggle">Git Worktree로 격리 실행</string>
     <string name="worktree_hint">별도 브랜치·폴더를 자동 생성해 병렬 에이전트 충돌을 막습니다.</string>
@@ -336,9 +342,9 @@
     <string name="wrong_side_cmd_btw">%1$s에는 /side가 없습니다. 사이드 질문은 /btw를 사용하세요.</string>
     <string name="side_chat_codex">사이드 대화 (/side)</string>
     <string name="side_chat_btw">사이드 질문 (/btw)</string>
-    <string name="side_hint_codex">임시 분기 · 메인 대화를 오염시키지 않습니다</string>
-    <string name="side_hint_claude">도구 없이 빠르게 질문 · 메인 작업 중단 없음</string>
-    <string name="side_hint_agy">현재 작업 중단 없이 질문</string>
+    <string name="side_hint_codex">별도 대화로 질문합니다 · 권한은 메인 대화와 같고 목록에 남습니다</string>
+    <string name="side_hint_claude">메인 작업을 멈추지 않고 별도 대화로 질문합니다 · 권한은 메인 대화와 같습니다</string>
+    <string name="side_hint_agy">현재 작업 중단 없이 별도 대화로 질문합니다</string>
     <string name="side_full_screen">전체 화면으로 열기</string>
     <string name="side_insert">메인 입력창에 삽입</string>
     <string name="side_context">현재 대화의 맥락을 이어서 질문하세요.</string>
@@ -391,7 +397,9 @@
     <string name="history_edited">수정함</string>
     <string name="wrap">줄바꿈</string>
     <string name="no_wrap">줄바꿈 안 함</string>
-    <string name="output_omitted">… %1$d줄 생략 …</string>
+    <plurals name="output_omitted">
+        <item quantity="other">… %1$d줄 생략 …</item>
+    </plurals>
     <string name="full_output">전체 출력 보기</string>
     <string name="output">출력</string>
     <string name="diff_file_n">파일 %1$d</string>

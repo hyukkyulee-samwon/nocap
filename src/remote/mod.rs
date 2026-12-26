@@ -36,7 +36,7 @@ pub struct TailscaleInfo {
     pub https_enabled: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TailscaleCache {
     checked: Option<SystemTime>,
     last_good: Option<(SystemTime, TailscaleInfo)>,
@@ -578,6 +578,8 @@ fn serve_failure(output: &[u8]) -> &'static str {
 
 enum ServeHealth { Healthy, Unanswered, Lost(String) }
 static SERVE_GENERATION: Mutex<u64> = Mutex::new(0);
+#[cfg(all(test, unix))]
+pub(crate) static SERVE_ROUTES: AsyncMutex<()> = AsyncMutex::const_new(());
 
 struct ServeRoute { binary: PathBuf, host: String, origin: String, armed: bool, generation: u64 }
 
@@ -1042,9 +1044,9 @@ enum CloudflareTunnel {
 enum ManagedTunnel { #[default] None, Cloudflare(CloudflareTunnel), Serve(ServeRoute) }
 
 impl ManagedTunnel {
-    async fn start_tcp(mode: TunnelMode, port: u16, ts: Option<&TailscaleInfo>, sidecar_path: Option<&Path>, cf_bin: Option<PathBuf>) -> Result<(Self, Option<String>, bool), String> {
+    async fn start_tcp(mode: TunnelMode, port: u16, ts: Option<&TailscaleInfo>, sidecar_path: Option<&Path>, cf_bin: Option<PathBuf>, ts_bin: Option<PathBuf>) -> Result<(Self, Option<String>, bool), String> {
         let origin = format!("http://127.0.0.1:{port}");
-        if mode != TunnelMode::Cloudflare { kill_persisted_cloudflare(sidecar_path).await; }
+        if mode != TunnelMode::Cloudflare && sidecar_path.is_some() { kill_persisted_cloudflare(sidecar_path).await; }
         match mode {
             TunnelMode::None => Ok((Self::None, None, false)),
             TunnelMode::Cloudflare => {
@@ -1053,7 +1055,7 @@ impl ManagedTunnel {
                 Ok((Self::Cloudflare(CloudflareTunnel::Ephemeral { child, revoked }), Some(url), false))
             }
             TunnelMode::TailscaleServe => {
-                let bin = find_binary("tailscale").ok_or(TAILSCALE_NOT_INSTALLED)?;
+                let bin = ts_bin.ok_or(TAILSCALE_NOT_INSTALLED)?;
                 let dns = ts.ok_or(TAILSCALE_NOT_RUNNING)?.dns_name.as_deref().ok_or(MAGICDNS_DISABLED)?;
                 Ok((Self::Serve(ServeRoute::start(bin, dns, origin).await?), Some(format!("https://{dns}")), false))
             }
@@ -1266,7 +1268,7 @@ pub struct RemoteGateway {
     tailscale: Arc<AsyncMutex<TailscaleCache>>,
     last_published_cf_url: Mutex<Option<String>>,
     on_tunnel_rotated: Mutex<Option<TunnelRotated>>,
-    #[cfg(test)] tailscale_binary: Option<PathBuf>,
+    #[cfg(test)] pub(crate) tailscale_binary: Option<PathBuf>,
     #[cfg(test)] pub(crate) sidecar_binary: Option<PathBuf>,
     #[cfg(test)] pub(crate) cloudflared_binary: Option<PathBuf>,
     #[cfg(test)] pub(crate) skip_external_cloudflare_probe: bool,
@@ -1318,6 +1320,11 @@ impl RemoteGateway {
 
     pub fn set_on_tunnel_rotated(&self, callback: TunnelRotated) {
         *self.on_tunnel_rotated.lock().unwrap() = Some(callback);
+    }
+
+    fn forget_cloudflare_url(&self) {
+        *self.last_published_cf_url.lock().unwrap() = None;
+        if let Some(p) = self.auth.sidecar_path(QUICK_TUNNEL_LAST_URL) { let _ = std::fs::remove_file(p); }
     }
 
     fn published_cloudflare_url(&self, url: &str) {
@@ -1380,7 +1387,7 @@ impl RemoteGateway {
         #[cfg(test)] { self.tailscale_binary.clone() }
     }
 
-    async fn refresh_tailscale_probe(status: &Mutex<RemoteStatus>, cache: &mut TailscaleCache, binary: Option<PathBuf>) -> (bool, Option<TailscaleInfo>) {
+    async fn probe_tailscale(cache: &mut TailscaleCache, binary: Option<PathBuf>) -> (bool, Option<TailscaleInfo>) {
         let detected = detect_tailscale(binary).await;
         let fresh = detected.is_some();
         let now = SystemTime::now();
@@ -1390,16 +1397,20 @@ impl RemoteGateway {
         } else if cache.expired() {
             cache.last_good = None;
         }
-        let info = cache.last_good.as_ref().map(|(_, ts)| ts.clone());
-        let mut s = status.lock().unwrap();
-        s.tailscale_ip = info.as_ref().map(|ts| ts.ipv4.to_string());
-        s.tailscale_dns = info.as_ref().and_then(|ts| ts.dns_name.clone());
-        s.tailscale_https_enabled = info.as_ref().is_some_and(|ts| ts.https_enabled);
-        (fresh, info)
+        (fresh, cache.last_good.as_ref().map(|(_, ts)| ts.clone()))
     }
 
-    async fn refresh_tailscale(status: &Mutex<RemoteStatus>, cache: &mut TailscaleCache, binary: Option<PathBuf>) -> Option<TailscaleInfo> {
-        Self::refresh_tailscale_probe(status, cache, binary).await.1
+    fn publish_tailscale(status: &Mutex<RemoteStatus>, info: Option<&TailscaleInfo>) {
+        let mut s = status.lock().unwrap();
+        s.tailscale_ip = info.map(|ts| ts.ipv4.to_string());
+        s.tailscale_dns = info.and_then(|ts| ts.dns_name.clone());
+        s.tailscale_https_enabled = info.is_some_and(|ts| ts.https_enabled);
+    }
+
+    async fn refresh_tailscale(status: &Mutex<RemoteStatus>, cache: &mut TailscaleCache, binary: Option<PathBuf>) -> (bool, Option<TailscaleInfo>) {
+        let result = Self::probe_tailscale(cache, binary).await;
+        Self::publish_tailscale(status, result.1.as_ref());
+        result
     }
 
     /// Bypasses the status TTL so a just-changed tailnet setting (e.g. HTTPS Certificates) shows up immediately.
@@ -1408,7 +1419,7 @@ impl RemoteGateway {
         let has_binary = binary.is_some();
         let fresh = {
             let mut cache = self.tailscale.lock().await;
-            Self::refresh_tailscale_probe(&self.status, &mut cache, binary).await.0
+            Self::refresh_tailscale(&self.status, &mut cache, binary).await.0
         };
         let mut status = self.status();
         if has_binary && !fresh && status.tailscale_ip.is_some() && status.last_error.is_none() {
@@ -1476,17 +1487,30 @@ impl RemoteGateway {
     pub async fn start_with_tunnel(&self, bind_addr: String, port: u16, bridge: Arc<dyn RemoteBridge>, mode: TunnelMode) -> Result<RemoteStatus, String> {
         let mut running = self.running.lock().await;
         if let Some(active) = running.as_mut() {
-            if !active.server.is_finished() && !*active.shutdown.borrow() { return Err("remote listener already running".into()); }
-            let _ = (&mut active.server).await;
-            *running = None;
+            if active.server.is_finished() || *active.shutdown.borrow() {
+                let _ = (&mut active.server).await;
+                *running = None;
+            } else if mode != TunnelMode::TailscaleServe || active.cloudflare_url.is_none() || !self.status.lock().unwrap().bind_address.starts_with("unix:") {
+                return Err("remote listener already running".into());
+            }
         }
-        let fail = |m: &str| { self.status.lock().unwrap().last_error = Some(m.to_owned()); m.to_owned() };
+        let switching = running.is_some();
+        let fail = |m: &str| {
+            if !switching { self.status.lock().unwrap().last_error = Some(m.to_owned()); }
+            m.to_owned()
+        };
         let ip: IpAddr = bind_addr.parse().map_err(|_| fail("expected a bind IP address"))?;
         if ip.is_unspecified() || port == 4747 { return Err(fail("unsupported remote listener address or port")); }
         if mode != TunnelMode::None && ip != IpAddr::V4(Ipv4Addr::LOCALHOST) { return Err(fail("managed tunnels require a 127.0.0.1 listener")); }
+        let ts_bin = self.tailscale_binary();
+        let mut staged_cache = None;
         let tailscale = {
             let mut cache = self.tailscale.lock().await;
-            Self::refresh_tailscale(&self.status, &mut cache, self.tailscale_binary()).await
+            if switching {
+                Self::probe_tailscale(staged_cache.insert(cache.clone()), ts_bin.clone()).await.1
+            } else {
+                Self::refresh_tailscale(&self.status, &mut cache, ts_bin.clone()).await.1
+            }
         };
         if !ip.is_loopback() && !tailscale.as_ref().is_some_and(|ts| ip == IpAddr::V4(ts.ipv4)) {
             return Err(fail("bind to loopback or the local Tailscale address"));
@@ -1512,7 +1536,23 @@ impl RemoteGateway {
         }
         let listener = TcpListener::bind(SocketAddr::new(ip, port)).await.map_err(|_| fail("remote listener bind failed"))?;
         let addr = listener.local_addr().map_err(|_| fail("remote listener address unavailable"))?;
-        let (tunnel, url, adopted) = ManagedTunnel::start_tcp(mode, addr.port(), tailscale.as_ref(), sidecar.as_deref(), cf_bin).await.map_err(|e| fail(&e))?;
+        // The Unix listener and its sidecar keep serving phones until Serve has verified the new route.
+        let stale_sidecar = if switching { None } else { sidecar.as_deref() };
+        let (tunnel, url, adopted) = ManagedTunnel::start_tcp(mode, addr.port(), tailscale.as_ref(), stale_sidecar, cf_bin, ts_bin).await.map_err(|e| fail(&e))?;
+        if let Some(active) = running.as_mut() {
+            active.shutdown.send_replace(true);
+            let _ = (&mut active.server).await;
+            *running = None;
+            kill_persisted_cloudflare(sidecar.as_deref()).await;
+            self.forget_cloudflare_url();
+        }
+        if let Some(staged) = staged_cache {
+            let mut cache = self.tailscale.lock().await;
+            if cache.checked <= staged.checked {
+                *cache = staged;
+                Self::publish_tailscale(&self.status, tailscale.as_ref());
+            }
+        }
         let server = serve_tcp(listener, router, stopped);
         // Plain HTTP only where the user chose the Tailscale address. As an automatic alternate, a phone that is
         // off the tailnet would send its token unencrypted to whoever has that address on its own network.
@@ -1591,8 +1631,7 @@ impl RemoteGateway {
         let mut running = self.running.lock().await;
         if kill_sidecar {
             self.set_desired_enabled(false);
-            *self.last_published_cf_url.lock().unwrap() = None;
-            if let Some(p) = self.auth.sidecar_path(QUICK_TUNNEL_LAST_URL) { let _ = std::fs::remove_file(p); }
+            self.forget_cloudflare_url();
         }
         self.auth.clear_invites();
         if let Some(active) = running.as_mut() { active.shutdown.send_replace(true); let _ = (&mut active.server).await; }
@@ -1831,7 +1870,6 @@ mod tunnel_tests {
         impl Drop for FakeCli { fn drop(&mut self) { fs::remove_dir_all(self.0.parent().unwrap()).unwrap(); } }
 
         const SERVE_FAKE: &str = "cd \"${0%/*}\"; echo \"$*\" >> calls\ncase \"$*\" in\n  'serve status --json') if test -f config; then cat config; else echo '{}'; fi ;;\n  'serve --bg http://127.0.0.1:54321') echo '{\"TCP\":{\"443\":{\"HTTPS\":true}},\"Web\":{\"host.test:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:54321\"}}}}}' > config ;;\n  'serve --https=443 --set-path=/ off') rm config ;;\n  *) exit 2 ;;\nesac";
-        static SERVE_ROUTES: AsyncMutex<()> = AsyncMutex::const_new(());
 
         async fn wait_until(msg: &str, mut cond: impl FnMut() -> bool) {
             timeout(Duration::from_secs(3), async { while !cond() { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.expect(msg);

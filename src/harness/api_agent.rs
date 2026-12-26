@@ -70,11 +70,22 @@ pub struct NativeApiModelResponse {
     pub cached_input_tokens: u64,
     pub reasoning_tokens: u64,
 }
+#[derive(Debug)]
+pub struct NativeApiError {
+    pub message: String,
+    pub request_refused: bool,
+}
+impl From<String> for NativeApiError {
+    fn from(message: String) -> Self { Self { message, request_refused: false } }
+}
+impl From<&str> for NativeApiError {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
 pub type NativeApiRunner = Arc<
     dyn Fn(
             NativeApiModelRequest,
             mpsc::UnboundedSender<NativeApiStreamChunk>,
-        ) -> Pin<Box<dyn Future<Output = Result<NativeApiModelResponse>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<NativeApiModelResponse, NativeApiError>> + Send>>
         + Send
         + Sync,
 >;
@@ -294,8 +305,9 @@ impl HarnessManager {
                 return None;
             }
             history_owner.clone_from(&r.native_history.last_account_id);
-            history.clone_from(r.native_history.conversation(turn.thread.provider));
-            history.push(input);
+            let conversation = r.native_history.conversation(turn.thread.provider);
+            conversation.push(input);
+            history.clone_from(conversation);
             r.preamble = None;
             r.sent_preamble = None;
             r.native_cancel = Some(cancel);
@@ -327,7 +339,14 @@ impl HarnessManager {
                 let (status, error) = match (r.native_cancel.take().is_some_and(|c| *c.borrow()), result) {
                     (true, _) => ("interrupted", None),
                     (false, Ok(())) => ("completed", None),
-                    (false, Err(e)) => ("failed", Some(e)),
+                    (false, Err(e)) => {
+                        if e.request_refused {
+                            // An earlier message that was stopped before its answer may be the reason. Left in, it would fail every later turn.
+                            let history = r.native_history.conversation(turn.thread.provider);
+                            while history.pop_if(|m| m["role"] == "user" && m["parts"].as_array().is_none_or(|p| p.iter().all(|p| p.get("functionResponse").is_none()))).is_some() {}
+                        }
+                        ("failed", Some(e.message))
+                    }
                 };
                 Some(Payload::TurnCompleted { turn_id: turn.id.clone(), status: status.into(), error })
             });
@@ -367,25 +386,23 @@ impl Turn {
     #[inline]
     async fn run(
         &self, history: &mut Vec<Value>, mut history_owner: Option<String>, stopped: &mut watch::Receiver<bool>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), NativeApiError> {
         let runner = self.manager.inner.native_api_runner.read().unwrap_or_else(|e| e.into_inner())
             .clone().ok_or("native_api_runner_unavailable")?;
         let (mut tokens, mut failovers, mut results) = (usage(&Value::Null), 0usize, HashMap::<String, Value>::new());
-        let (tools, settings) = (declarations(self.openai()), &self.thread.settings);
+        let tools = declarations(self.openai());
         let instructions = format!(
             "You are a coding assistant working in {}. Use list_dir, search_files, read_file, write_file, edit_file and run_command for tasks in this workspace.",
             self.root.display()
         );
-        let effort = match settings {
-            ProviderSettings::Codex(s) => s.effort.clone(),
-            ProviderSettings::Antigravity(s) => s.effort.clone(),
-            _ => None,
-        };
         for round in 0..MAX_TOOL_ROUNDS {
             check_stopped(stopped)?;
-            if !matches!(settings, ProviderSettings::Codex(_) | ProviderSettings::Antigravity(_)) {
-                return Err("unsupported_provider".into());
-            }
+            let settings = self.manager.summary(&self.thread.thread_id)?.settings;
+            let effort = match &settings {
+                ProviderSettings::Codex(s) => s.effort.clone(),
+                ProviderSettings::Antigravity(s) => s.effort.clone(),
+                _ => return Err("unsupported_provider".into()),
+            };
             let payload = if self.openai() {
                 json!({"instructions": instructions, "input": history, "tools": tools, "store": false, "include": ["reasoning.encrypted_content"]})
             } else {
@@ -393,7 +410,7 @@ impl Turn {
             };
             let req = NativeApiModelRequest {
                 provider: self.thread.provider, selector: settings.api_credit_account_id().ok_or("missing_selector")?.into(),
-                model: settings.model().map(str::to_owned), effort: effort.clone(), payload,
+                model: settings.model().map(str::to_owned), effort, payload,
                 thread_id: self.thread.thread_id.clone(), turn_id: self.id.clone(), history_account_id: history_owner.clone(),
             };
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -416,7 +433,11 @@ impl Turn {
             };
             rx.close();
             while let Ok(c) = rx.try_recv() { check_stopped(stopped)?; on_chunk(c); }
-            let resp = response?;
+            let resp = response.map_err(|mut e| {
+                // Later rounds already have a complete call/result batch after the user message.
+                e.request_refused &= round == 0;
+                e
+            })?;
             if let Some(rest) = resp.assistant_text.strip_prefix(&streamed) {
                 if !rest.is_empty() { self.emit(Payload::TextDelta { item_id: text_id, delta: rest.into() }); }
             } else if !resp.assistant_text.is_empty() {
@@ -541,7 +562,7 @@ impl Turn {
     async fn tool(&self, call: &NativeApiToolCall, stopped: &mut watch::Receiver<bool>) -> Result<Value> {
         let mut expected = None;
         if matches!(call.name.as_str(), "write_file" | "edit_file" | "run_command") {
-            let (readonly, ask) = match &self.thread.settings {
+            let (readonly, ask) = match &self.manager.summary(&self.thread.thread_id)?.settings {
                 ProviderSettings::Codex(s) => (s.sandbox_mode.as_deref() == Some("read-only"), s.approval_policy.as_deref() != Some("never")),
                 ProviderSettings::Antigravity(s) => (s.mode.as_deref() == Some("plan"), match s.mode.as_deref() {
                     Some("auto" | "bypass-permissions") => false,

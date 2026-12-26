@@ -1,4 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { isMac } from '../../shortcuts';
 
 export type ComposerSendKey = 'enter' | 'mod_enter';
 
@@ -33,7 +34,6 @@ export function isComposerSendKey(e: React.KeyboardEvent, mode: ComposerSendKey)
   return mode === 'mod_enter' ? e.metaKey || e.ctrlKey : !e.shiftKey;
 }
 
-const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 export const sendKeyLabel = (mode: ComposerSendKey) => (mode === 'enter' ? 'Enter' : isMac ? '⌘Enter' : 'Ctrl+Enter');
 
 export function SendKeyToggle({ ko, compact = false, className = '' }: { ko: boolean; compact?: boolean; className?: string }) {
@@ -50,10 +50,10 @@ export function SendKeyToggle({ ko, compact = false, className = '' }: { ko: boo
 }
 
 /** WebKit can report compositionend just before the Escape that dismissed the IME. */
-const COMMIT_KEY_MS = 35;
+export const COMMIT_KEY_MS = 35;
 
 /** Blocks submits (and Esc) that belong to an unfinished IME composition, from the keyboard or a click. */
-export function useComposerGuard() {
+export function useComposerGuard(submitSelector = 'button[type="submit"]') {
   const target = useRef<EventTarget | null>(null), endedAt = useRef(-Infinity), ime = useRef(false), tap = useRef(false);
   const blocked = () => (target.current instanceof Element && target.current.isConnected) || ime.current;
   return {
@@ -69,7 +69,7 @@ export function useComposerGuard() {
       onKeyUpCapture: () => { ime.current = false; },
       onPointerDownCapture: () => { tap.current = blocked(); ime.current = false; },
       onClickCapture: (e: React.MouseEvent) => {
-        if (tap.current && e.target instanceof Element && e.target.closest('button[type="submit"]')) e.preventDefault();
+        if (tap.current && e.target instanceof Element && e.target.closest(submitSelector)) e.preventDefault();
         tap.current = false;
       },
       onBlur: (e: React.FocusEvent) => { if (target.current === e.target) target.current = null; ime.current = false; },

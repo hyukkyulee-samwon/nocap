@@ -342,7 +342,7 @@ async fn search_with_disk(
     q: RemoteSessionSearchQuery,
     remote_only: bool,
     include_background: bool,
-    search_disk: impl FnOnce(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
+    search_disk: impl Fn(&str, crate::sessions::SessionSearchOptions<'_>) -> Vec<crate::sessions::SessionSearchHit> + Send + 'static,
 ) -> RemoteSessionSearchReply {
     let query: String = crate::sessions::compose_hangul(q.q.trim()).into_chars().take(200).collect();
     if query.is_empty() {
@@ -363,13 +363,19 @@ async fn search_with_disk(
     let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads, provider_filter));
 
     let mut live_by_twin = HashMap::new();
+    let mut previous: HashMap<Provider, HashSet<String>> = HashMap::new();
     for t in threads.iter() {
         live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
         if let Some(rid) = t.native_resume_id.as_deref() {
             live_by_twin.entry((t.provider, rid)).or_insert(t);
         }
         for left in &t.cli_sessions {
-            if let Some(rid) = left.native_resume_id.as_deref() { live_by_twin.entry((left.provider, rid)).or_insert(t); }
+            if let Some(rid) = left.native_resume_id.as_deref() {
+                live_by_twin.entry((left.provider, rid)).or_insert(t);
+                if provider_filter == Some(t.provider) && left.provider != t.provider {
+                    previous.entry(left.provider).or_default().insert(rid.to_owned());
+                }
+            }
         }
     }
 
@@ -380,12 +386,16 @@ async fn search_with_disk(
     let disk_limit = (limit * 3).clamp(60, 180);
     let disk_harness = harness.clone();
     let disk_hits = tokio::task::spawn_blocking(move || {
-        search_disk(&q_disk, crate::sessions::SessionSearchOptions {
-            provider: p_disk, limit: disk_limit, include_background: allow_bg,
+        let scan = |provider, ids: Option<&HashSet<String>>| search_disk(&q_disk, crate::sessions::SessionSearchOptions {
+            provider, limit: disk_limit, include_background: allow_bg,
             visible: &|s| s.resume_id.as_deref().is_some_and(|id| {
-                harness::valid_resume_id(id) && (!remote_only || disk_harness.may_resume(map_provider(s.provider), id))
+                ids.is_none_or(|set| set.contains(id) || set.contains(&s.id))
+                    && harness::valid_resume_id(id) && (!remote_only || disk_harness.may_resume(map_provider(s.provider), id))
             }),
-        })
+        });
+        let mut hits = scan(p_disk, None);
+        for (provider, ids) in previous { hits.extend(scan(Some(provider_kind(provider)), Some(&ids))); }
+        hits
     }).await.unwrap_or_default();
     let mut thread_hits = live_scan.await.unwrap_or_default();
 
@@ -413,6 +423,13 @@ async fn search_with_disk(
                         existing.session_id = Some(projected.id.clone());
                         existing.session = Some(projected);
                     }
+                }
+                Some((score, existing)) if !in_use && existing.session.is_some() => {
+                    // Keep the session to open when a previous CLI wins on score.
+                    *score = hit.score;
+                    existing.match_role = hit.match_role;
+                    existing.match_snippet = hit.match_snippet;
+                    existing.match_count = hit.match_count;
                 }
                 _ => {
                     thread_hits.insert(live.thread_id.clone(), (hit.score, RemoteSessionSearchHit {
@@ -502,6 +519,13 @@ pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_res
     })
 }
 
+/// The phone and the web only take a transcript under the id they asked for, which may name an earlier part of the chat.
+fn detail_under_id(kind: models::ProviderKind, id: &str) -> Option<crate::sessions::SessionDetail> {
+    let mut detail = crate::sessions::get_session_detail(kind, id)?;
+    id.clone_into(&mut detail.summary.id);
+    Some(detail)
+}
+
 pub(crate) fn load_watched_transcript(
     harness: &harness::HarnessManager,
     provider: Provider,
@@ -509,7 +533,7 @@ pub(crate) fn load_watched_transcript(
     enforce_remote_scope: bool,
 ) -> Option<harness::ws::WatchedTranscript> {
     if enforce_remote_scope && !harness.may_resume(provider, session_id) { return None; }
-    let mut detail = crate::sessions::get_session_detail(provider_kind(provider), session_id)?;
+    let mut detail = detail_under_id(provider_kind(provider), session_id)?;
     let resume_id = detail.summary.resume_id.clone();
     if !enforce_remote_scope {
         // Local desktop watches include background sessions.
@@ -704,11 +728,11 @@ mod quota_projection {
     });
 }
 
-fn remote_start_5h_error(error: crate::Start5hError) -> Result<RemoteActionReply, String> {
+fn remote_start_5h_error(error: crate::Start5hError, lang: &str) -> Result<RemoteActionReply, String> {
     match error {
         crate::Start5hError::AccountNotFound => Err("account_not_found".into()),
         crate::Start5hError::Provider(_) => Err("start_failed".into()),
-        _ => Ok(RemoteActionReply { ok: false, message: Some(error.message().into()), quotas: None }),
+        _ => Ok(RemoteActionReply { ok: false, message: Some(error.message(lang).into()), quotas: None }),
     }
 }
 
@@ -776,7 +800,7 @@ impl RemoteBridge for AppRemoteBridge {
                 crate::evaluate_notifications_now(&state).await;
                 Ok(())
             }).await.map_err(|_| "unavailable")?;
-            if let Err(err) = start { return remote_start_5h_error(err); }
+            if let Err(err) = start { return remote_start_5h_error(err, req.lang.as_deref().unwrap_or("en")); }
             self.fresh_quotas(req.lang, req.range).await
         })
     }
@@ -818,7 +842,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             let (kind, id, harness) = (provider_kind(p), id.to_owned(), self.harness.clone());
             tokio::task::spawn_blocking(move || {
-                crate::sessions::get_session_detail(kind, &id).ok_or_else(|| "not_found".to_owned())
+                detail_under_id(kind, &id).ok_or_else(|| "not_found".to_owned())
                     .and_then(|detail| project_transcript(detail, |p, id| harness.may_resume(p, id)))
             }).await.unwrap_or_else(|_| Err("not_found".into()))
         })
@@ -832,7 +856,8 @@ impl RemoteBridge for AppRemoteBridge {
                 .filter(|rid| !detail.summary.is_background_worker && self.acting_for(&dev).may_resume(Provider::Codex, rid))
                 .ok_or("not_found")?
                 .to_owned();
-            crate::sessions::queue_codex_prompt_for_session(&resume_id, detail.summary.cwd.as_deref(), &prompt).await
+            let extra_dirs = tokio::task::spawn_blocking(harness::cli_dirs).await.unwrap_or_default();
+            crate::sessions::queue_codex_prompt_for_session(&resume_id, detail.summary.cwd.as_deref(), &prompt, &extra_dirs).await
         })
     }
     fn close_thread<'a>(&'a self, dev: AuthenticatedDevice, tid: &'a str) -> Bf<'a, Result<(), String>> {
@@ -2348,8 +2373,8 @@ pub mod desktop_harness {
 pub use harness::CreateThreadReq;
 fn cmd_id_or_new(command_id: Option<String>) -> String { command_id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string()) }
 pub async fn post_harness_thread(State(state): App, Json(r): Json<CreateThreadReq>) -> impl IntoResponse {
-    let cmd = cmd_id_or_new(r.command_id);
-    match state.harness.create_thread_with_worktree(r.provider, r.cwd, r.resume_id, r.continue_from, r.settings, r.initial_prompt, r.create_worktree, &cmd).await {
+    let command_id = Some(cmd_id_or_new(r.command_id));
+    match state.harness.create_thread_from(CreateThreadReq { command_id, ..r }).await {
         Ok(thread) => Json(thread).into_response(),
         Err(err) => stored_create_error(err),
     }
@@ -2720,6 +2745,7 @@ mod tests {
             let reply = search_with_disk(manager, query, remote_only, false, move |q, opts| {
                 crate::sessions::search_fixture_sessions(&home, q, opts)
             }).await;
+            if q == "river bank" { assert!(reply.hits[0].match_snippet.contains("river bank")); }
             reply.hits.into_iter().map(|h| (h.kind, h.provider, h.session_id.unwrap(), h.session.map(|s| (s.provider, s.id)))).collect()
         }
         let root = temp_dir();
@@ -2728,8 +2754,8 @@ mod tests {
         std::fs::create_dir_all(&codex).unwrap();
         let said = |text: &str| json!({"type":"user", "message":{"content":text}}).to_string();
         // Two prompts make the session in use the better match, so the one left in Codex is merged after it.
-        std::fs::write(claude.join("claude-1.jsonl"), [said("blue heron"), said("blue heron again")].join("\n")).unwrap();
-        for (file, id, text) in [("rollout-left", LEFT_CODEX, "blue heron, first seen in codex"), ("rollout-other", "other", "blue heron elsewhere")] {
+        std::fs::write(claude.join("claude-1.jsonl"), [said("blue heron"), said("blue heron again"), said("river near the bank")].join("\n")).unwrap();
+        for (file, id, text) in [("rollout-left", LEFT_CODEX, "blue heron, first seen in codex, river bank"), ("rollout-other", "other", "blue heron elsewhere")] {
             let rows = [
                 json!({"type":"session_meta", "payload":{"id":id}}),
                 json!({"type":"event_msg", "payload":{"type":"user_message", "message":text}}),
@@ -2746,11 +2772,33 @@ mod tests {
             assert_eq!(find("blue heron", None).await, [chat(Some("claude-1")), other()]);
             // Only the session left in Codex says this. It finds the chat but is not offered as its session.
             assert_eq!(find("first seen", None).await, [chat(None)]);
+            assert_eq!(find("first seen", Some(Provider::Claude)).await, [chat(None)]);
             assert_eq!(find("blue heron", Some(Provider::Codex)).await, [other()]);
             assert!(find("first seen", Some(Provider::Codex)).await.is_empty());
             assert_eq!(find("blue heron", Some(Provider::Claude)).await, [chat(Some("claude-1"))]);
+            // The filtered search reads Claude first, then finds the exact phrase in Codex.
+            assert_eq!(find("river bank", Some(Provider::Claude)).await, [chat(Some("claude-1"))]);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_watched_chat_keeps_its_id_after_an_edit_starts_a_new_part() {
+        let root = temp_dir();
+        let dir = root.join(".codex/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let parts = [format!("rollout-1-{LEFT_CODEX}"), format!("rollout-2-{LEFT_CODEX}_{}", Uuid::new_v4())];
+        for part in &parts {
+            let rows = [json!({"type":"session_meta", "payload":{"id":LEFT_CODEX}}), json!({"type":"event_msg", "payload":{"type":"user_message", "message":part}})];
+            std::fs::write(dir.join(format!("{part}.jsonl")), rows.map(|r| r.to_string()).join("\n")).unwrap();
+        }
+        let manager = harness::HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        crate::sessions::CODEX_FIXTURE_HOME.set(Some(root.clone()));
+        let watched = parts.each_ref().map(|id| load_watched_transcript(&manager, Provider::Codex, id, true).unwrap().transcript);
+        crate::sessions::CODEX_FIXTURE_HOME.set(None);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(watched.each_ref().map(|t| &t.id), parts.each_ref());
+        assert!(watched.iter().all(|t| t.items[0].text == parts[1]));
     }
 
     #[tokio::test]
@@ -2903,13 +2951,15 @@ mod tests {
     #[test]
     fn mobile_start_rejections_include_the_public_reason_only() {
         use crate::Start5hError;
-        for err in [Start5hError::Rejected("fixture rejection"), Start5hError::Unconfirmed] {
-            let expected = err.message().to_owned();
-            let reply = remote_start_5h_error(err).unwrap();
-            assert!(!reply.ok && reply.message == Some(expected) && reply.quotas.is_none());
+        for lang in ["ko", "en"] {
+            for err in [Start5hError::Rejected("fixture rejection", "거부됨"), Start5hError::Unconfirmed] {
+                let expected = err.message(lang).to_owned();
+                let reply = remote_start_5h_error(err, lang).unwrap();
+                assert!(!reply.ok && reply.message == Some(expected) && reply.quotas.is_none());
+            }
+            assert_eq!(remote_start_5h_error(Start5hError::AccountNotFound, lang).unwrap_err(), "account_not_found");
+            assert_eq!(remote_start_5h_error(Start5hError::Provider("private fixture".into()), lang).unwrap_err(), "start_failed");
         }
-        assert_eq!(remote_start_5h_error(Start5hError::AccountNotFound).unwrap_err(), "account_not_found");
-        assert_eq!(remote_start_5h_error(Start5hError::Provider("private fixture".into())).unwrap_err(), "start_failed");
     }
 
     #[test]

@@ -166,6 +166,12 @@ internal fun quotaChipIdentity(provider: Provider, rawLabel: String, privacy: Bo
 }
 
 object QuotasFormatting {
+    fun masterAlertText(korean: Boolean = Locale.getDefault().language == "ko"): Pair<String, String> =
+        if (korean) "nocap 알림 (Mac · 휴대폰 · 텔레그램)" to
+            "끄면 이 휴대폰과 텔레그램의 쿼터·작업 완료 알림도 멈춥니다. 승인 요청과 봇 알림, 휴대폰 자체 리마인드는 계속 옵니다."
+        else "nocap alerts (Mac, phone, Telegram)" to
+            "Off also stops quota and completion alerts on this phone and in Telegram. Approval requests, bot alerts and the phone's own reminders keep coming."
+
     fun tierLabel(account: RemoteAccountCard?, recommendation: RemoteBurnRecommendation?): String =
         account?.tierLabel ?: recommendation?.tierLabel.orEmpty()
 
@@ -2158,11 +2164,17 @@ private enum class Breakdown { Account, Service, Model, Project }
 private enum class ReportSort { Utilization, Idle, Spend }
 private val ranges = listOf("30d", "90d", "365d", "all")
 
-private fun rangeName(range: String) = when (range) {
-    "30d" -> tr("30일", "30d")
-    "90d" -> tr("90일", "90d")
-    "365d" -> tr("1년", "1y")
-    else -> tr("전체", "All")
+private fun rangeName(range: String, korean: Boolean = Locale.getDefault().language == "ko") = when (range) {
+    "7d", "14d", "30d", "90d" -> if (korean) "${range.dropLast(1)}일" else range
+    "365d" -> if (korean) "1년" else "1y"
+    "3y" -> if (korean) "3년" else "3y"
+    else -> if (korean) "전체" else "All"
+}
+
+internal fun analyticsSessionCount(analytics: RemoteUsageAnalytics, korean: Boolean = Locale.getDefault().language == "ko"): String {
+    val period = rangeName(analytics.range, korean)
+    val count = analytics.totalSessions30d
+    return if (korean) "$period 세션 ${count}개" else "$period: $count " + if (count == 1) "session" else "sessions"
 }
 
 @Composable
@@ -2232,7 +2244,7 @@ private fun AnalyticsPage(
 
                     Caption(
                         listOfNotNull(
-                            tr("최근 30일 세션 ${analytics.totalSessions30d}개", "30d: ${analytics.totalSessions30d} sessions"),
+                            analyticsSessionCount(analytics),
                             tok(analytics.totalTokens30d),
                             analytics.archiveDays?.let { tr("보관 ${it}일", "${it}d archive") },
                         ).joinToString(" · "),
@@ -2806,11 +2818,13 @@ private fun AlertSettingsDialog(
                     )
                 }
                 HorizontalDivider(color = colors.outlineVariant)
+                val (alertTitle, alertSubtitle) = QuotasFormatting.masterAlertText()
                 SettingSwitchRow(
-                    tr("Mac 데스크톱 팝업 알림", "Mac desktop popups"),
+                    alertTitle,
                     ui.quotas?.notificationsEnabled == true,
-                    tr("꺼도 휴대폰 쿼터 알림은 정상 발송됩니다", "Phone alerts still work when Mac popups are off"),
+                    alertSubtitle,
                     enabled = write && ui.quotas != null && !ui.togglingNotifications,
+                    subtitleMaxLines = 6,
                     change = mac,
                 )
             }

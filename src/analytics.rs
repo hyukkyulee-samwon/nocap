@@ -3,11 +3,13 @@ use crate::{
     store::{history_archive_path, write_json_atomic_0600},
 };
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+#[cfg(not(test))]
+use crate::recap;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow, collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher},
     fs::{self, File}, hash::{Hash, Hasher}, io::{BufRead, BufReader, Seek, SeekFrom},
-    ops::Bound, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::{Instant, SystemTime},
+    ops::Bound, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}, time::{Instant, SystemTime},
 };
 
 const HISTORY_SCHEMA_VERSION: u32 = 3;
@@ -125,15 +127,22 @@ struct DailyArchive {
     projects: HashMap<String, DailyProjectArchive>,
 }
 
+impl DailyArchive {
+    fn codex_tokens(&self) -> u64 {
+        self.providers.get(&ProviderKind::Codex).map_or(0, |p| p.local_tokens)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedAnalyticsHistory {
     schema_version: u32,
     updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] codex_complete_until: Option<DateTime<Utc>>,
     #[serde(default)] days: BTreeMap<String, DailyArchive>,
 }
 
 impl Default for PersistedAnalyticsHistory {
-    fn default() -> Self { Self { schema_version: HISTORY_SCHEMA_VERSION, updated_at: Utc::now(), days: BTreeMap::new() } }
+    fn default() -> Self { Self { schema_version: HISTORY_SCHEMA_VERSION, updated_at: Utc::now(), codex_complete_until: None, days: BTreeMap::new() } }
 }
 
 fn load_history_archive(path: &Path) -> (PersistedAnalyticsHistory, bool, bool) {
@@ -143,14 +152,28 @@ fn load_history_archive(path: &Path) -> (PersistedAnalyticsHistory, bool, bool) 
         Err(e) => { tracing::warn!("Failed to read history.json ({e}); skipping overwrite"); return (Default::default(), false, false); }
     };
     match serde_json::from_slice::<PersistedAnalyticsHistory>(&raw) {
+        Ok(p) if p.schema_version > HISTORY_SCHEMA_VERSION => (p, false, false),
         Ok(p) => { let backfill = p.schema_version < 2 || p.days.is_empty(); (p, backfill, true) }
         Err(e) => {
-            let bak = path.with_extension(format!("json.corrupt-{}", Utc::now().timestamp()));
-            let ok = fs::rename(path, &bak).is_ok();
+            #[derive(Deserialize)]
+            struct Version { schema_version: u32 }
+            if serde_json::from_slice::<Version>(&raw).is_ok_and(|v| v.schema_version > HISTORY_SCHEMA_VERSION) {
+                return (Default::default(), false, false);
+            }
+            let bak = path.with_extension(format!("json.corrupt-{}", uuid::Uuid::new_v4().simple()));
+            // Another writer may already have replaced the damaged file.
+            let ok = history_lock(path, "json.lock").is_ok_and(|_writer| {
+                fs::read(path).is_ok_and(|current| current == raw) && fs::rename(path, &bak).is_ok()
+            });
             tracing::warn!("Failed to parse history.json ({e}); backup={ok} at {}", bak.display());
             (Default::default(), true, ok)
         }
     }
+}
+
+/// Reads an archive without touching it. `None` if it is damaged or from a newer version.
+fn read_good_archive(path: &Path) -> Option<PersistedAnalyticsHistory> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok().filter(|p: &PersistedAnalyticsHistory| p.schema_version <= HISTORY_SCHEMA_VERSION)
 }
 
 fn merge_daily_scan_into_history(
@@ -164,22 +187,32 @@ fn merge_daily_scan_into_history(
         let better = |nt: u64, ot: u64, ns: usize, os: usize, nu: f64, ou: f64| {
             force_overwrite || is_today || nt > ot || ns > os || (nt == ot && (nu - ou).abs() > 0.05)
         };
+        // Only the backed-up repair may lower Codex totals, even on the day of the upgrade.
         let entry = history.days.entry(day_key.clone()).or_default();
         for (&prov, fp) in &fresh.providers {
             let ex = entry.providers.entry(prov).or_default();
-            if better(fp.local_tokens, ex.local_tokens, fp.sessions, ex.sessions, fp.local_api_usd, ex.local_api_usd) {
+            let keep_max = prov == ProviderKind::Codex;
+            if keep_max && fp.sessions > ex.sessions { ex.sessions = fp.sessions; changed = true; }
+            if (!keep_max || fp.local_tokens >= ex.local_tokens) && better(fp.local_tokens, ex.local_tokens, fp.sessions, ex.sessions, fp.local_api_usd, ex.local_api_usd) {
                 let mut next = fp.clone();
+                if keep_max { next.sessions = next.sessions.max(ex.sessions); }
                 if next.monthly_sub_usd_snapshot.is_none() { next.monthly_sub_usd_snapshot = ex.monthly_sub_usd_snapshot; }
                 if *ex != next { *ex = next; changed = true; }
             }
         }
         for (k, fm) in &fresh.models {
-            if entry.models.get(k).is_none_or(|ex| ex != fm && better(fm.tokens, ex.tokens, 0, 0, fm.api_usd, ex.api_usd)) {
+            if entry.models.get(k).is_none_or(|ex| ex != fm && (fm.provider != ProviderKind::Codex || fm.tokens >= ex.tokens)
+                && better(fm.tokens, ex.tokens, 0, 0, fm.api_usd, ex.api_usd)) {
                 entry.models.insert(k.clone(), fm.clone()); changed = true;
             }
         }
         for (k, fp) in &fresh.projects {
-            if entry.projects.get(k).is_none_or(|ex| ex != fp && (force_overwrite || is_today || fp.tokens > ex.tokens || fp.sessions > ex.sessions)) {
+            if fp.provider == ProviderKind::Codex && let Some(ex) = entry.projects.get_mut(k) {
+                if fp.sessions > ex.sessions { ex.sessions = fp.sessions; changed = true; }
+                if fp.tokens > ex.tokens || ((is_today || force_overwrite) && fp.tokens == ex.tokens && fp.api_usd != ex.api_usd) {
+                    ex.tokens = fp.tokens; ex.api_usd = fp.api_usd; changed = true;
+                }
+            } else if entry.projects.get(k).is_none_or(|ex| ex != fp && (force_overwrite || is_today || fp.tokens > ex.tokens || fp.sessions > ex.sessions)) {
                 entry.projects.insert(k.clone(), fp.clone()); changed = true;
             }
         }
@@ -312,6 +345,12 @@ struct ClaudeMessage<'a> { #[serde(borrow)] id: Option<Cow<'a, str>>, #[serde(bo
 struct ClaudeLine<'a> { #[serde(borrow)] cwd: Option<Cow<'a, str>>, #[serde(borrow)] timestamp: Option<Cow<'a, str>>, #[serde(borrow)] message: Option<ClaudeMessage<'a>> }
 #[derive(Deserialize, Default)] #[serde(default)]
 struct CodexTokenUsage { input_tokens: Option<u64>, cached_input_tokens: Option<u64>, output_tokens: Option<u64>, total_tokens: Option<u64> }
+impl CodexTokenUsage {
+    fn counts(&self) -> [u64; 4] {
+        let (input, output) = (self.input_tokens.unwrap_or(0), self.output_tokens.unwrap_or(0));
+        [self.total_tokens.unwrap_or_else(|| input.saturating_add(output)), input, self.cached_input_tokens.unwrap_or(0), output]
+    }
+}
 #[derive(Deserialize, Default)] #[serde(default)]
 struct CodexTokenInfo { total_token_usage: Option<CodexTokenUsage>, last_token_usage: Option<CodexTokenUsage> }
 #[derive(Deserialize, Default)] #[serde(default)]
@@ -321,9 +360,15 @@ struct CodexPayload<'a> {
     #[serde(rename = "type", borrow)] kind: Option<Cow<'a, str>>, #[serde(borrow)] cwd: Option<Cow<'a, str>>,
     #[serde(borrow)] model: Option<Cow<'a, str>>, #[serde(borrow)] service_tier: Option<Cow<'a, str>>,
     #[serde(borrow)] thread_settings: Option<CodexSettings<'a>>, info: Option<CodexTokenInfo>,
+    history_base: Option<serde::de::IgnoredAny>, forked_from_id: Option<serde::de::IgnoredAny>,
+    parent_thread_id: Option<serde::de::IgnoredAny>, subagent_history_start_ordinal: Option<serde::de::IgnoredAny>,
 }
+// A malformed timestamp must not discard a valid header or usage payload.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexTime<'a> { Text(#[serde(borrow)] Cow<'a, str>), Invalid(serde::de::IgnoredAny) }
 #[derive(Deserialize, Default)] #[serde(default)]
-struct CodexLine<'a> { #[serde(borrow)] timestamp: Option<Cow<'a, str>>, #[serde(rename = "type", borrow)] kind: Option<Cow<'a, str>>, #[serde(borrow)] payload: Option<CodexPayload<'a>> }
+struct CodexLine<'a> { #[serde(borrow)] timestamp: Option<CodexTime<'a>>, #[serde(rename = "type", borrow)] kind: Option<Cow<'a, str>>, #[serde(borrow)] payload: Option<CodexPayload<'a>> }
 #[derive(Deserialize, Default)] #[serde(default)]
 struct AgLine<'a> {
     #[serde(borrow)] created_at: Option<Cow<'a, str>>, #[serde(borrow)] model: Option<Cow<'a, str>>,
@@ -346,18 +391,60 @@ impl FileStamp {
     }
 }
 
-fn collect_jsonl_files(root: &Path, depth: usize, out: &mut Vec<(PathBuf, FileStamp)>) {
-    if depth == 0 { return; }
-    let Ok(entries) = fs::read_dir(root) else { return };
-    for entry in entries.flatten() {
+fn is_zst(path: &Path) -> bool { path.extension().is_some_and(|e| e == "zst") }
+fn codex_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    if is_zst(path) { path.file_stem() } else { path.file_name() }
+}
+
+fn collect_jsonl_files(root: &Path, depth: usize, allow_zst: bool, out: &mut Vec<(PathBuf, FileStamp)>) -> bool {
+    if depth == 0 { return true; }
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else { complete = false; continue };
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) { collect_jsonl_files(&path, depth - 1, out); }
-        else if path.extension().is_some_and(|e| e == "jsonl") {
+        let Ok(kind) = entry.file_type() else { complete = false; continue };
+        if kind.is_dir() || (kind.is_symlink() && path.is_dir()) { complete &= collect_jsonl_files(&path, depth - 1, allow_zst, out); }
+        else if path.extension().is_some_and(|e| e == "jsonl") || (allow_zst && is_zst(&path) && path.with_extension("").extension().is_some_and(|e| e == "jsonl")) {
             let meta = if kind.is_symlink() { fs::metadata(&path) } else { entry.metadata() };
-            if let Some(stamp) = meta.ok().and_then(FileStamp::from_metadata) { out.push((path, stamp)); }
+            // A file that has just been moved makes the list incomplete, a link without a target does not.
+            complete &= meta.is_ok() || kind.is_symlink();
+            if let Some(stamp) = meta.ok().filter(fs::Metadata::is_file).and_then(FileStamp::from_metadata) { out.push((path, stamp)); }
         }
     }
+    complete
+}
+
+fn codex_files(home: &Path) -> (Vec<(PathBuf, FileStamp)>, bool) {
+    let mut files = Vec::new();
+    let complete = collect_jsonl_files(&home.join(".codex/sessions"), 5, true, &mut files)
+        & collect_jsonl_files(&home.join(".codex/archived_sessions"), 4, true, &mut files);
+    let mut unique = BTreeMap::<_, (PathBuf, FileStamp)>::new();
+    for (path, stamp) in files {
+        let compressed = is_zst(&path);
+        let Some(name) = codex_name(&path) else { continue };
+        if unique.get(name).is_none_or(|(other, old)| (!compressed, stamp.modified) > (!is_zst(other), old.modified)) {
+            unique.insert(name.to_owned(), (path, stamp));
+        }
+    }
+    (unique.into_values().collect(), complete)
+}
+
+fn moved_codex_file(home: &Path, path: &Path) -> Option<(PathBuf, FileStamp)> {
+    let other = path.with_extension(if is_zst(path) { "" } else { "jsonl.zst" });
+    if let Some(stamp) = FileStamp::of(&other) { return Some((other, stamp)); }
+    codex_files(home).0.into_iter().find(|(p, _)| codex_name(p) == codex_name(path))
+}
+
+fn compressed_reader(file: File) -> std::io::Result<Box<dyn BufRead>> {
+    // Prefer the real module in tests too. Two standalone quota test crates omit it.
+    #[cfg(test)]
+    #[allow(unused_imports)]
+    use crate::*;
+    recap::transcript_reader(file, true)
 }
 
 /// Reads lines as raw bytes, so a malformed one costs at most itself, never the rest of the transcript.
@@ -421,7 +508,7 @@ impl DailyRun {
     }
     #[optimize(speed)]
     fn add_totals(&self, days: &mut BTreeMap<String, DailyArchive>, day_key: &str, provider: ProviderKind, tokens: u64, usd: f64) {
-        if tokens == 0 { return; }
+        if tokens == 0 && usd == 0.0 { return; }
         let day = days.entry(day_key.to_owned()).or_default();
         let p = day.providers.entry(provider).or_default();
         p.local_tokens = p.local_tokens.saturating_add(tokens); p.local_api_usd += usd;
@@ -438,8 +525,9 @@ impl DailyRun {
 #[derive(Default, Clone)]
 struct CachedFileRollup {
     runs: Vec<DailyRun>, session_day: Option<String>, session_project: Option<String>,
+    codex_inherited: Vec<DailyRun>,
     estimate: Option<DailyRun>, message_ids: HashSet<Arc<str>>,
-    internal_revisions: bool, earliest_revision: Option<DateTime<Utc>>,
+    internal_revisions: bool,
 }
 
 impl CachedFileRollup {
@@ -459,7 +547,6 @@ impl CachedFileRollup {
     fn resolve_local_revisions(&mut self) {
         if !self.internal_revisions { return; }
         for run in &mut self.runs { run.superseded.clear(); }
-        self.earliest_revision = self.runs.iter().filter_map(|r| r.earliest).min();
         let (mut winners, mut superseded) = (HashMap::<&str, (usize, usize)>::new(), Vec::new());
         for (r, run) in self.runs.iter().enumerate() {
             for (i, c) in run.charges.iter().enumerate() {
@@ -476,9 +563,39 @@ impl CachedFileRollup {
     }
 }
 
+/// The first row can be a row our usage filter otherwise skips. Remember
+/// even an unreadable start so an append never establishes a new origin.
+#[derive(Default)]
+pub(crate) struct CodexHistory {
+    seen_row: bool,
+    start: Option<DateTime<Utc>>,
+    pub(crate) inherited: Option<bool>,
+}
+
+impl CodexHistory {
+    #[inline]
+    pub(crate) fn observe_start(&mut self, line: &str) {
+        if self.seen_row || line.is_empty() { return; }
+        self.seen_row = true;
+        #[derive(Deserialize)]
+        struct RowTime<'a> { #[serde(borrow)] timestamp: Option<Cow<'a, str>> }
+        self.start = if let Some(rest) = line.strip_prefix(r#"{"timestamp":""#) {
+            parse_rfc3339_utc(rest.split_once('"').map(|(ts, _)| ts))
+        } else {
+            serde_json::from_str::<RowTime<'_>>(line).ok().and_then(|r| parse_rfc3339_utc(r.timestamp.as_deref()))
+        };
+    }
+
+    #[inline]
+    pub(crate) fn is_copy(&self, timestamp: Option<DateTime<Utc>>) -> bool {
+        self.inherited == Some(true) && self.start.zip(timestamp)
+            .is_some_and(|(start, ts)| ts >= start && ts - start < Duration::seconds(1))
+    }
+}
+
 enum ParserState {
     Claude { cwd_seen: bool, project: String, is_subagent: bool },
-    Codex { cwd: Option<String>, session_day: Option<String>, cur_model: String, cur_tier: String, prev: [u64; 4] },
+    Codex { cwd: Option<String>, session_day: Option<String>, cur_model: String, cur_tier: String, history: CodexHistory, prev: Option<[u64; 4]> },
     Antigravity { mtime_day: String },
 }
 
@@ -491,7 +608,7 @@ impl ParserState {
     fn new(provider: ProviderKind, path: &Path, stamp: FileStamp) -> Self {
         match provider {
             ProviderKind::Claude => Self::Claude { cwd_seen: false, project: "Claude".into(), is_subagent: path.components().any(|c| c.as_os_str() == "subagents") },
-            ProviderKind::Codex => Self::Codex { cwd: None, session_day: None, cur_model: "gpt-6-codex".into(), cur_tier: "default".into(), prev: [0; 4] },
+            ProviderKind::Codex => Self::Codex { cwd: None, session_day: None, cur_model: "gpt-6-codex".into(), cur_tier: "default".into(), history: CodexHistory::default(), prev: None },
             ProviderKind::Antigravity => Self::Antigravity { mtime_day: ymd_str(DateTime::<Utc>::from(stamp.modified).date_naive()) },
         }
     }
@@ -527,13 +644,21 @@ impl ParserState {
                 rollup.resolve_local_revisions();
                 if !*is_subagent { rollup.session_project = Some(project.clone()); }
             }
-            Self::Codex { cwd, session_day, cur_model, cur_tier, prev } => {
+            Self::Codex { cwd, session_day, cur_model, cur_tier, history, prev } => {
                 while let Some(line) = lines.next() {
+                    history.observe_start(&line);
                     if !line.contains("\"token_count\"") && !line.contains("\"session_meta\"")
                         && !line.contains("\"turn_context\"") && !line.contains("\"thread_settings_applied\"") { continue; }
                     let Ok(v) = serde_json::from_str::<CodexLine<'_>>(&line) else { continue };
-                    let ts = parse_rfc3339_utc(v.timestamp.as_deref());
+                    let ts = match v.timestamp {
+                        Some(CodexTime::Text(s)) => parse_rfc3339_utc(Some(&s)),
+                        _ => None,
+                    };
                     if session_day.is_none() && let Some(t) = ts { *session_day = Some(ymd_str(t.date_naive())); }
+                    if history.inherited.is_none() && v.kind.as_deref() == Some("session_meta") {
+                        history.inherited = Some(v.payload.as_ref().is_some_and(|p| p.history_base.is_some() || p.forked_from_id.is_some()
+                            || p.parent_thread_id.is_some() || p.subagent_history_start_ordinal.is_some()));
+                    }
                     let (top, Some(p)) = (v.kind.as_deref().unwrap_or(""), v.payload) else { continue };
                     let ptype = p.kind.as_deref().unwrap_or("");
                     if cwd.is_none() && let Some(c) = p.cwd { *cwd = Some(c.into_owned()); }
@@ -544,24 +669,51 @@ impl ParserState {
                         if let Some(m) = s.model { *cur_model = clean_model_name(&m); }
                         if let Some(st) = s.service_tier { *cur_tier = st.into_owned(); }
                     } else if top == "event_msg" && ptype == "token_count" && let Some(info) = p.info && let Some(tot) = info.total_token_usage {
-                        let (inp, cached, outp) = (tot.input_tokens.unwrap_or(0), tot.cached_input_tokens.unwrap_or(0), tot.output_tokens.unwrap_or(0));
-                        let tt = tot.total_tokens.unwrap_or_else(|| inp.saturating_add(outp));
-                        if tt <= prev[0] { continue; }
-                        let (d_tt, d_in, d_c, d_o) = (tt - prev[0], inp.saturating_sub(prev[1]), cached.saturating_sub(prev[2]), outp.saturating_sub(prev[3]));
-                        let d_fresh = d_in.saturating_sub(d_c);
-                        *prev = [tt, inp, cached, outp];
+                        if tot.total_tokens.is_none() && tot.input_tokens.is_none() && tot.output_tokens.is_none() { continue; }
+                        let total = tot.counts();
+                        let first = prev.is_none();
+                        let copied = history.is_copy(ts);
+                        let base = match (*prev, history.inherited, &info.last_token_usage) {
+                            (Some(last), _, _) if total[0] <= last[0] => {
+                                if copied { *prev = Some(total); }
+                                continue;
+                            }
+                            (Some(last), _, _) => last,
+                            (None, Some(true), Some(last)) if !copied => {
+                                let counts = last.counts();
+                                std::array::from_fn(|i| total[i].saturating_sub(counts[i]))
+                            }
+                            _ => [0; 4],
+                        };
+                        *prev = Some(total);
+                        let delta = std::array::from_fn(|i| total[i].saturating_sub(base[i]));
                         let (mult, tier) = codex_tier_multiplier(cur_tier);
-                        let usd = if d_fresh + d_c + d_o > 0 {
-                            estimate_cost_usd(ProviderKind::Codex, cur_model, [d_fresh, d_o, d_c, 0], mult, info.last_token_usage.and_then(|l| l.input_tokens).unwrap_or(0) > 272_000)
-                        } else { (d_tt as f64 / 1_000_000.0) * 0.40 * mult };
+                        let long = info.last_token_usage.and_then(|l| l.input_tokens).unwrap_or(0) > 272_000;
+                        let price = |[tokens, input, cached, output]: [u64; 4]| {
+                            if tokens == 0 { 0.0 }
+                            else if input > 0 || cached > 0 || output > 0 {
+                                estimate_cost_usd(ProviderKind::Codex, cur_model, [input.saturating_sub(cached), output, cached, 0], mult, long)
+                            } else { (tokens as f64 / 1_000_000.0) * 0.40 * mult }
+                        };
+                        let usd = price(delta);
                         let day = ts.map(|t| ymd_str(t.date_naive())).or_else(|| session_day.clone()).unwrap_or_default();
-                        rollup.push(ProviderKind::Codex, Attribution { day, model: cur_model.clone(), tier, fast: mult > 1.01, project: None },
-                            Charge { timestamp: ts, tokens: d_tt, usd, message: None, output: 0 }, None);
+                        let key = Attribution { day, model: cur_model.clone(), tier, fast: mult > 1.01, project: None };
+                        // Copied counters advance prev, but belong only to the old side
+                        // of the repair. Keep the original day, model and tier for each.
+                        if copied || (first && base != [0; 4]) {
+                            let runs = &mut rollup.codex_inherited;
+                            if runs.last().is_none_or(|r| r.key != key) { runs.push(DailyRun::new(ProviderKind::Codex, key.clone())); }
+                            let extra = runs.last_mut().unwrap();
+                            extra.tokens = extra.tokens.saturating_add(if copied { delta[0] } else { base[0] });
+                            extra.usd += if copied { usd } else { price(total) - usd };
+                        }
+                        if copied || delta[0] == 0 { continue; }
+                        rollup.push(ProviderKind::Codex, key, Charge { timestamp: ts, tokens: delta[0], usd, message: None, output: 0 }, None);
                     }
                 }
                 let project = project_name_from_cwd(cwd.as_deref()).unwrap_or_else(|| "Codex".into());
                 let pkey = project_archive_key(ProviderKind::Codex, &project);
-                for run in &mut rollup.runs {
+                for run in rollup.runs.iter_mut().chain(&mut rollup.codex_inherited) {
                     if run.key.project.as_deref() != Some(project.as_str()) { run.project_key = Some(pkey.clone()); run.key.project = Some(project.clone()); }
                 }
                 rollup.session_day = session_day.clone();
@@ -649,43 +801,66 @@ impl TranscriptCache {
             Some(e) => { if file.seek(SeekFrom::Start(e.offset)).is_err() { self.forget(e); return None; } (e, Some(Vec::new())) }
             None => (CachedTranscript { stamp: None, offset: 0, ended_with_nl: true, state: ParserState::new(provider, path, stamp), rollup: Arc::new(CachedFileRollup::default()) }, None),
         };
-        let mut lines = TranscriptLines::new(BufReader::with_capacity(64 * 1024, file));
+        let reader: Box<dyn BufRead> = if is_zst(path) {
+            compressed_reader(file).inspect_err(|e| tracing::warn!("Cannot decode {}: {e}", path.display())).ok()?
+        } else { Box::new(BufReader::with_capacity(64 * 1024, file)) };
+        let mut lines = TranscriptLines::new(reader);
         entry.state.feed(&mut lines, stamp, Arc::make_mut(&mut entry.rollup), new_ids.as_mut());
         self.data_gen = self.data_gen.wrapping_add(1);
         #[cfg(test)] { self.parses += 1; self.bytes_read += lines.bytes_read; if is_resume { self.incremental_resumes += 1; } }
         if let Some(ids) = new_ids { for id in &ids { self.register_id(id); } }
         else { for id in &entry.rollup.message_ids { self.register_id(id); } }
-        let stable = !lines.failed && lines.reader.get_ref().metadata().ok().and_then(FileStamp::from_metadata) == Some(stamp);
+        if lines.failed && is_zst(path) { tracing::warn!("Failed to read compressed transcript {}", path.display()); return None; }
+        let stable = !lines.failed && FileStamp::of(path) == Some(stamp);
         entry.stamp = stable.then_some(stamp);
         entry.offset += lines.bytes_read;
         if !is_resume || lines.bytes_read > 0 { entry.ended_with_nl = lines.ended_with_nl; }
         Some(entry)
     }
 
+    #[cfg(test)]
     fn scan(&mut self, home: &Path, now: DateTime<Utc>, lookback: Option<i64>) -> Arc<BTreeMap<String, DailyArchive>> {
+        self.scan_with_codex(home, now, lookback, codex_files(home).0)
+    }
+
+    fn scan_with_codex(&mut self, home: &Path, now: DateTime<Utc>, lookback: Option<i64>, mut codex: Vec<(PathBuf, FileStamp)>) -> Arc<BTreeMap<String, DailyArchive>> {
         let (max_age, clock) = (lookback.map(|d| ((d + 2) as u64) * 86_400), SystemTime::now());
         let (mut previous, mut selected, mut sel_hasher) = (std::mem::take(&mut self.files), Vec::new(), DefaultHasher::new());
-        for (provider, root, limit) in [(ProviderKind::Claude, ".claude/projects", 2000), (ProviderKind::Codex, ".codex/sessions", 2000), (ProviderKind::Antigravity, ".gemini/antigravity/brain", 1500)] {
+        for (provider, root, limit) in [(ProviderKind::Claude, ".claude/projects", 10_000), (ProviderKind::Codex, ".codex/sessions", 10_000), (ProviderKind::Antigravity, ".gemini", 1500)] {
             let mut files = Vec::new();
             if provider == ProviderKind::Antigravity {
-                if let Ok(entries) = fs::read_dir(home.join(root)) {
+                let mut by_id = BTreeMap::<_, (PathBuf, FileStamp)>::new();
+                for store in ["antigravity-cli", "antigravity"] {
+                    let Ok(entries) = fs::read_dir(home.join(root).join(store).join("brain")) else { continue };
                     for entry in entries.flatten() {
                         let path = entry.path().join(".system_generated/logs/transcript.jsonl");
-                        if let Some(s) = fs::metadata(&path).ok().and_then(FileStamp::from_metadata) { files.push((path, s)); }
+                        let Some(stamp) = FileStamp::of(&path) else { continue };
+                        let id = entry.file_name();
+                        if by_id.get(&id).is_none_or(|(_, old)| stamp.modified > old.modified) {
+                            by_id.insert(id, (path, stamp));
+                        }
                     }
                 }
-            } else { collect_jsonl_files(&home.join(root), 5, &mut files); }
+                files.extend(by_id.into_values());
+            } else if provider == ProviderKind::Codex {
+                files = std::mem::take(&mut codex);
+                files.retain(|(p, s)| !is_zst(p) || DateTime::<Utc>::from(s.modified).date_naive() == now.date_naive());
+            } else { collect_jsonl_files(&home.join(root), 6, false, &mut files); }
             files.sort_by_key(|(_, s)| std::cmp::Reverse(s.modified));
-            for (path, stamp) in files.into_iter().take(limit) {
+            for (mut path, stamp) in files.into_iter().take(limit) {
                 let mut cached = previous.remove(&path);
                 let too_old = max_age.is_some_and(|lim| clock.duration_since(stamp.modified).is_ok_and(|a| a.as_secs() > lim));
                 if let Some(entry) = cached.take() {
                     if entry.stamp == Some(stamp) { cached = Some(entry); }
-                    else if !too_old && Self::can_resume(&entry, stamp) { cached = self.load_file(&path, provider, stamp, Some(entry)); }
+                    else if !too_old && !is_zst(&path) && Self::can_resume(&entry, stamp) { cached = self.load_file(&path, provider, stamp, Some(entry)); }
                     else { self.forget(entry); }
                 }
                 if !too_old {
                     cached = cached.or_else(|| self.load_file(&path, provider, stamp, None));
+                    if cached.is_none() && provider == ProviderKind::Codex && !path.exists() && let Some((moved, s)) = moved_codex_file(home, &path) {
+                        path = moved;
+                        cached = self.load_file(&path, provider, s, None);
+                    }
                     if let Some(c) = &cached { (provider, &path).hash(&mut sel_hasher); selected.push((provider, c.rollup.clone())); }
                 }
                 if let Some(entry) = cached { self.files.insert(path, entry); }
@@ -713,13 +888,18 @@ impl TranscriptCache {
         let (mut days, mut revisions, mut sessions, mut anonymous) =
             (BTreeMap::<String, DailyArchive>::new(), HashMap::<&str, (&DailyRun, &Charge)>::new(), Vec::new(), Vec::new());
         for (provider, file) in selected {
-            let check_ids = file.earliest_revision.is_some_and(|t| Some(t) < cutoff) || !file.message_ids.is_disjoint(&self.shared_ids);
-            let mut primary_day = None;
+            let check_ids = !file.message_ids.is_disjoint(&self.shared_ids);
+            let (mut primary_day, mut count_session) = (None, false);
             for run in &file.runs {
-                if !run.undated && run.latest < cutoff { continue; }
-                if cutoff.is_some() && let Some(t) = run.first_in_window(cutoff) { first_expiry = Some(first_expiry.map_or(t, |p| p.min(t))); }
+                // Choose the session day before clipping so a resumed chat counts only once.
                 let day = if run.key.day.is_empty() { &today } else { &run.key.day };
-                if primary_day.is_none() || file.session_day.as_ref() == Some(day) { primary_day = Some(day); }
+                if primary_day.is_none() || (file.session_day.as_ref() == Some(day) && primary_day != Some(day)) {
+                    primary_day = Some(day);
+                    count_session = false;
+                }
+                if !run.undated && run.latest < cutoff { continue; }
+                count_session |= primary_day == Some(day);
+                if cutoff.is_some() && let Some(t) = run.first_in_window(cutoff) { first_expiry = Some(first_expiry.map_or(t, |p| p.min(t))); }
                 if *provider == ProviderKind::Claude && run.charges[0].message.is_none() { anonymous.push((day, run)); }
                 else if !check_ids { run.add_matching(&mut days, day, *provider, cutoff); }
                 else {
@@ -733,8 +913,9 @@ impl TranscriptCache {
             if primary_day.is_none() && let Some(est) = &file.estimate {
                 est.add_matching(&mut days, &est.key.day, *provider, None);
                 primary_day = Some(&est.key.day);
+                count_session = true;
             }
-            if let Some(day) = primary_day && (*provider != ProviderKind::Claude || file.session_project.is_some()) {
+            if count_session && let Some(day) = primary_day && (*provider != ProviderKind::Claude || file.session_project.is_some()) {
                 sessions.push((*provider, day, file.session_project.as_deref()));
             }
         }
@@ -754,10 +935,112 @@ impl TranscriptCache {
     }
 }
 
-fn scan_local_logs_by_day(now: DateTime<Utc>, lookback_days: Option<i64>) -> Arc<BTreeMap<String, DailyArchive>> {
+fn scan_local_logs_by_day(home: &Path, now: DateTime<Utc>, lookback_days: Option<i64>, files: Vec<(PathBuf, FileStamp)>) -> Arc<BTreeMap<String, DailyArchive>> {
     static FILES: OnceLock<Mutex<TranscriptCache>> = OnceLock::new();
-    let Some(home) = dirs::home_dir() else { return Arc::default() };
-    FILES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()).scan(&home, now, lookback_days)
+    FILES.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner()).scan_with_codex(home, now, lookback_days, files)
+}
+
+/// File dates bound the search. Chats can begin before their file's last modification.
+#[derive(Clone, Copy)]
+struct CodexPass {
+    started: DateTime<Utc>, previous: Option<DateTime<Utc>>, first_day: NaiveDate,
+    today_tokens: u64,
+}
+
+#[derive(Default)]
+struct CodexScan {
+    days: BTreeMap<String, DailyArchive>, old: BTreeMap<String, DailyArchive>,
+}
+
+impl CodexPass {
+    /// The archived days with Codex usage, oldest first.
+    fn archived_days(history: &PersistedAnalyticsHistory) -> impl DoubleEndedIterator<Item = &str> {
+        history.days.iter().filter(|(_, day)| {
+            day.providers.get(&ProviderKind::Codex).is_some_and(|p| p.local_tokens > 0 || p.sessions > 0)
+                || day.models.values().any(|m| m.provider == ProviderKind::Codex && m.tokens > 0)
+                || day.projects.values().any(|p| p.provider == ProviderKind::Codex && p.tokens > 0)
+        }).map(|(key, _)| key.as_str())
+    }
+
+    fn due(history: &mut PersistedAnalyticsHistory, files: &[(PathBuf, FileStamp)], started: DateTime<Utc>) -> Option<Self> {
+        let (today, modified) = (started.date_naive(), |s: &FileStamp| DateTime::<Utc>::from(s.modified));
+        if files.is_empty() { return None; }
+        if history.codex_complete_until.is_none() && Self::archived_days(history).next().is_none() {
+            // A restart during the first scan must resume it without repairing the new rows.
+            history.codex_complete_until = Some(DateTime::UNIX_EPOCH);
+        }
+        let previous = history.codex_complete_until;
+        let first_day = match previous {
+            // Usage after today: the clock is behind, and nobody knows which days are over.
+            None if Self::archived_days(history).next_back() > Some(ymd_str(today).as_str()) => return None,
+            Some(until) if until != DateTime::UNIX_EPOCH => {
+                if until.date_naive() >= today { return None; }
+                let long_gap = until < started - Duration::days(35);
+                if !files.iter().any(|(p, s)| (long_gap || is_zst(p)) && modified(s) > until) { return None; }
+                until.date_naive()
+            }
+            _ => files.iter().map(|(_, s)| modified(s).date_naive()).min()?,
+        };
+        let today_tokens = history.days.get(&ymd_str(today)).map_or(0, DailyArchive::codex_tokens);
+        Some(Self { started, previous, first_day, today_tokens })
+    }
+
+    /// Reads a chat under the name it has by now. `None` if it is gone or damaged.
+    fn read(cache: &mut TranscriptCache, home: &Path, path: &Path) -> Option<CachedTranscript> {
+        let (mut path, mut last) = (path.to_owned(), None);
+        for _ in 0..3 {
+            let stamp = if let Some(stamp) = FileStamp::of(&path) { stamp } else {
+                let Some((moved, stamp)) = moved_codex_file(home, &path) else { break };
+                path = moved;
+                stamp
+            };
+            match cache.load_file(&path, ProviderKind::Codex, stamp, None) {
+                Some(entry) if entry.stamp.is_some() => return Some(entry),
+                None if FileStamp::of(&path) == Some(stamp) => break,
+                entry => last = entry.or(last),
+            }
+        }
+        // A chat in use. The normal scan picks up subsequent appends.
+        last
+    }
+
+    fn scan(self, home: &Path, files: &[(PathBuf, FileStamp)]) -> Option<CodexScan> {
+        let (mut cache, mut scan) = (TranscriptCache::default(), CodexScan::default());
+        for (path, stamp) in files {
+            if DateTime::<Utc>::from(stamp.modified).date_naive() < self.first_day { continue; }
+            let Some(entry) = Self::read(&mut cache, home, path) else {
+                if !home.join(".codex/sessions").is_dir() { return None; }
+                tracing::warn!("Codex transcript {} is gone or damaged, its usage is not counted", path.display());
+                continue;
+            };
+            let file = &entry.rollup;
+            let mut primary = None;
+            for run in &file.runs {
+                let day = &run.key.day;
+                if primary.is_none() || file.session_day.as_ref() == Some(day) { primary = Some(day); }
+                run.add_totals(&mut scan.days, day, ProviderKind::Codex, run.tokens, run.usd);
+                if self.previous.is_none() { run.add_totals(&mut scan.old, day, ProviderKind::Codex, run.tokens, run.usd); }
+            }
+            if self.previous.is_none() {
+                for extra in &file.codex_inherited {
+                    extra.add_totals(&mut scan.old, &extra.key.day, ProviderKind::Codex, extra.tokens, extra.usd);
+                }
+            }
+            if let Some(day) = primary.and_then(|key| scan.days.get_mut(key)) {
+                day.providers.entry(ProviderKind::Codex).or_default().sessions += 1;
+                if let Some(project) = &file.session_project && let Some(p) = day.projects.get_mut(&project_archive_key(ProviderKind::Codex, project)) { p.sessions += 1; }
+            }
+        }
+        let first = self.previous.map(|t| ymd_str(t.date_naive())).unwrap_or_default();
+        let today = ymd_str(self.started.date_naive());
+        // Only repair today when the archive held more than the corrected live tally.
+        let current = scan.days.get(&today).map_or(0, DailyArchive::codex_tokens);
+        let repair_today = self.today_tokens > current && scan.old.get(&today).is_some_and(|d| d.codex_tokens() > current);
+        for days in [&mut scan.days, &mut scan.old] {
+            days.retain(|day, _| !day.is_empty() && *day >= first && (*day < today || (repair_today && *day == today)));
+        }
+        Some(scan)
+    }
 }
 
 // Efficiency, history caching, and pre-aggregated report cache
@@ -861,46 +1144,297 @@ fn history_needs_merge(
 
 struct CachedHistory { scanned_at: Instant, history: Arc<PersistedAnalyticsHistory>, rev: u64, needs_write: bool, allow_persist: bool, disk: Option<FileStamp> }
 
+static HISTORY_CACHE: Mutex<Option<CachedHistory>> = Mutex::new(None);
+
+// Lock a stable sibling, since publishing history.json replaces its inode.
+fn history_lock(path: &Path, extension: &str) -> std::io::Result<File> {
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(path.with_extension(extension))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+// Account moves and background repairs can wait briefly for another process to finish saving.
+fn wait_for_history_writer(path: &Path) -> Result<File, String> {
+    let mut tries = 0;
+    loop {
+        match history_lock(path, "json.lock") {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            lock => return lock.map_err(|e| e.to_string()),
+        }
+    }
+}
+
+fn history_matches(path: &Path, expected: Option<FileStamp>) -> bool {
+    match expected {
+        Some(stamp) => FileStamp::of(path) == Some(stamp),
+        None => matches!(path.try_exists(), Ok(false)),
+    }
+}
+
+fn save_current_history(path: &Path, history: &PersistedAnalyticsHistory, disk: &mut Option<FileStamp>) -> bool {
+    let Ok(_writer) = history_lock(path, "json.lock") else { return false };
+    if !history_matches(path, *disk) { return false; }
+    if let Err(e) = write_json_atomic_0600(path, history) {
+        tracing::warn!("Failed to persist history.json: {e}");
+        return false;
+    }
+    *disk = FileStamp::of(path);
+    true
+}
+
+/// `copied` is the amount before an earlier run of the repair, so that nothing is taken off twice.
+fn correct_codex_amount(tokens: &mut u64, usd: &mut f64, [old, new, copied]: [(u64, f64); 3]) -> bool {
+    if old == new { return false; }
+    let before = (*tokens, *usd);
+    let from = if copied.0 > before.0 { copied } else { before };
+    let rest = from.0.saturating_sub(old.0.saturating_sub(new.0));
+    if from.0 > before.0 && rest >= before.0 { return false; }
+    *tokens = new.0.max(rest);
+    *usd = if *tokens == new.0 { new.1 } else { new.1.max(from.1 - (old.1 - new.1)) };
+    before != (*tokens, *usd)
+}
+
+fn correct_codex_history(history: &mut PersistedAnalyticsHistory, pass: CodexPass, scan: &CodexScan, copy: Option<&PersistedAnalyticsHistory>) -> bool {
+    let mut changed = false;
+    let today = ymd_str(pass.started.date_naive());
+    let (empty, zero) = (DailyArchive::default(), DailyProviderArchive::default());
+    for (day, old) in &scan.old {
+        let Some(saved) = history.days.get_mut(day) else { continue };
+        if day == &today && saved.codex_tokens() != pass.today_tokens { continue; }
+        // With only copied counters, unrelated projects may already explain the entire day.
+        // Leave their model and fast-tier breakdown intact too.
+        if !scan.days.contains_key(day) && saved.codex_tokens() > 0 {
+            let unrelated = saved.projects.iter()
+                .filter(|(k, p)| p.provider == ProviderKind::Codex && p.project != "Codex" && !old.projects.contains_key(*k))
+                .fold(0u64, |sum, (_, p)| sum.saturating_add(p.tokens));
+            if unrelated >= saved.codex_tokens() { continue; }
+        }
+        let sides = [old, scan.days.get(day).unwrap_or(&empty), copy.and_then(|c| c.days.get(day)).unwrap_or(&empty)];
+        if let Some(p) = saved.providers.get_mut(&ProviderKind::Codex) {
+            let rows = sides.map(|d| d.providers.get(&ProviderKind::Codex).unwrap_or(&zero));
+            changed |= correct_codex_amount(&mut p.local_tokens, &mut p.local_api_usd, rows.map(|r| (r.local_tokens, r.local_api_usd)));
+            changed |= correct_codex_amount(&mut p.fast_tokens, &mut p.fast_api_usd, rows.map(|r| (r.fast_tokens, r.fast_api_usd)));
+        }
+        for (k, m) in saved.models.iter_mut().filter(|(_, m)| m.provider == ProviderKind::Codex) {
+            changed |= correct_codex_amount(&mut m.tokens, &mut m.api_usd, sides.map(|d| d.models.get(k).map_or((0, 0.0), |r| (r.tokens, r.api_usd))));
+        }
+        for (k, p) in saved.projects.iter_mut().filter(|(_, p)| p.provider == ProviderKind::Codex) {
+            changed |= correct_codex_amount(&mut p.tokens, &mut p.api_usd, sides.map(|d| d.projects.get(k).map_or((0, 0.0), |r| (r.tokens, r.api_usd))));
+        }
+    }
+    changed
+}
+
+// Inherited usage in a newly found fork cannot belong to a different, rotated project.
+// Only enforce this lower bound during the one-time repair, after merging the live projects.
+fn preserve_rotated_projects(day: &mut DailyArchive, live: &DailyArchive) {
+    let Some(p) = day.providers.get_mut(&ProviderKind::Codex) else { return };
+    let (mut tokens, mut usd, mut sessions) = (0u64, 0.0, 0usize);
+    let mut rotated = false;
+    for (key, project) in &day.projects {
+        // The fallback name may refer to the same chat before its cwd was recorded.
+        if project.provider != ProviderKind::Codex || project.project == "Codex" { continue; }
+        rotated |= !live.projects.contains_key(key);
+        tokens = tokens.saturating_add(project.tokens);
+        usd += project.api_usd;
+        sessions = sessions.saturating_add(project.sessions);
+    }
+    if !rotated || tokens <= p.local_tokens { return; }
+    p.sessions = p.sessions.max(sessions);
+    let mut models = day.models.values_mut().filter(|m| m.provider == ProviderKind::Codex);
+    if let Some(model) = models.next() && models.next().is_none() && model.tokens == p.local_tokens {
+        (model.tokens, model.api_usd) = (tokens, usd);
+        if p.fast_tokens > 0 && p.fast_tokens == p.local_tokens { (p.fast_tokens, p.fast_api_usd) = (tokens, usd); }
+    }
+    (p.local_tokens, p.local_api_usd) = (tokens, usd);
+}
+
+/// Never overwrites `dest`, and never leaves half a copy there.
+fn backup_codex_history(path: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = fs::read(path)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut opts = File::options();
+    opts.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let mut file = opts.open(&tmp)?;
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all()).and_then(|()| fs::hard_link(&tmp, dest));
+    drop(file);
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+fn finish_codex_pass(
+    path: &Path, cached: &mut CachedHistory, pass: CodexPass, scan: &CodexScan, now: DateTime<Utc>,
+) -> Result<(), String> {
+    if !cached.allow_persist || now < pass.started { return Ok(()); }
+    let _writer = wait_for_history_writer(path)?;
+    let disk = FileStamp::of(path);
+    let mut history = if disk == cached.disk { (*cached.history).clone() } else {
+        let Some(latest) = read_good_archive(path) else { return Ok(()) };
+        latest
+    };
+    if history.codex_complete_until != pass.previous || !history_matches(path, disk) { return Ok(()); }
+    if pass.previous.is_none() {
+        let dest = path.with_extension("json.before-codex-fix");
+        let copy = if dest.try_exists().map_err(|e| e.to_string())? {
+            Some(read_good_archive(&dest).ok_or("the copy of history.json from an earlier repair cannot be read")?)
+        } else { None };
+        if correct_codex_history(&mut history, pass, scan, copy.as_ref()) && copy.is_none() { backup_codex_history(path, &dest).map_err(|e| e.to_string())?; }
+    }
+    history.codex_complete_until = Some(pass.started);
+    merge_daily_scan_into_history(&mut history, &scan.days, &ymd_str(now.date_naive()), &HashMap::new(), false);
+    // A day with only copied counters has an old total but no live row.
+    let empty = DailyArchive::default();
+    for (day, old) in &scan.old {
+        let live = scan.days.get(day).unwrap_or(&empty);
+        if live.codex_tokens() < old.codex_tokens() && let Some(saved) = history.days.get_mut(day) {
+            preserve_rotated_projects(saved, live);
+        }
+    }
+    history.updated_at = now;
+    if !history_matches(path, disk) { return Ok(()); }
+    write_json_atomic_0600(path, &history)?;
+    cached.history = Arc::new(history);
+    cached.disk = FileStamp::of(path);
+    cached.rev = cached.rev.wrapping_add(1);
+    cached.needs_write = false;
+    Ok(())
+}
+
+/// After a failure the next start tries again, not the next scan.
+static CODEX_PASS_FAILED: AtomicBool = AtomicBool::new(false);
+/// An older nocap that runs next to this one drops `codex_complete_until` again and again, so the repair runs once per start.
+static CODEX_REPAIR_TRIED: AtomicBool = AtomicBool::new(false);
+
+fn start_codex_pass(path: &Path, home: &Path, pass: CodexPass, files: &[(PathBuf, FileStamp)]) {
+    let repair = pass.previous.is_none();
+    if CODEX_PASS_FAILED.load(Ordering::Relaxed) || (repair && CODEX_REPAIR_TRIED.load(Ordering::Relaxed)) { return; }
+    let Ok(guard) = history_lock(path, "json.codex.lock") else { return };
+    if repair { CODEX_REPAIR_TRIED.store(true, Ordering::Relaxed); }
+    let (path, home, files) = (path.to_owned(), home.to_owned(), files.to_vec());
+    let result = std::thread::Builder::new().name("codex-history".into()).spawn(move || {
+        let _guard = guard;
+        let result = pass.scan(&home, &files).ok_or_else(|| "~/.codex/sessions is gone".to_owned()).and_then(|scan| {
+            let mut cache = HISTORY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.as_mut().map_or(Ok(()), |cached| finish_codex_pass(&path, cached, pass, &scan, Utc::now()))
+        });
+        if let Err(e) = result {
+            CODEX_PASS_FAILED.store(true, Ordering::Relaxed);
+            tracing::warn!("Failed to complete Codex history, trying again at the next start: {e}");
+        }
+    });
+    if let Err(e) = result { tracing::warn!("Failed to start Codex history scan: {e}"); }
+}
+
 fn ensure_fresh_history(
     store: &PersistedStore, accounts: &[AccountAnalyticsInput], provider_subs: &HashMap<ProviderKind, f64>, now: DateTime<Utc>,
 ) -> (Arc<PersistedAnalyticsHistory>, u64) {
-    static CACHE: OnceLock<Mutex<Option<CachedHistory>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = HISTORY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let (today, today_key) = (now.date_naive(), ymd_str(now.date_naive()));
-    if let Some(c) = cache.as_ref()
-        && c.scanned_at.elapsed().as_secs() < 45 && !c.needs_write
-        && !history_needs_merge(&c.history, store, accounts, provider_subs, &today_key)
-    {
+    let path = history_archive_path();
+    let same_disk = cache.as_ref().is_some_and(|c| history_matches(&path, c.disk));
+    let warm = same_disk && cache.as_ref().is_some_and(|c| c.scanned_at.elapsed().as_secs() < 45);
+    if warm && let Some(c) = cache.as_ref() && !c.needs_write && !history_needs_merge(&c.history, store, accounts, provider_subs, &today_key) {
         return (Arc::clone(&c.history), c.rev);
     }
-    let path = history_archive_path();
-    let (scanned_at, mut history, mut rev, scanned, backfill, retry_write, allow_persist, mut disk) = match cache.take() {
-        Some(c) if c.scanned_at.elapsed().as_secs() < 45 => (c.scanned_at, c.history, c.rev, Arc::default(), false, c.needs_write, c.allow_persist, c.disk),
-        Some(c) if c.needs_write => (Instant::now(), c.history, c.rev, scan_local_logs_by_day(now, Some(35)), false, true, c.allow_persist, c.disk),
-        Some(c) if c.disk.is_some() && c.disk == FileStamp::of(&path) => {
-            let backfill = c.history.days.is_empty();
-            let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
-            (Instant::now(), c.history, c.rev, scan, backfill, false, c.allow_persist, c.disk)
+    let (scanned_at, mut history, mut rev, backfill, retry_write, allow_persist, mut disk) = match cache.take() {
+        Some(c) if warm || (same_disk && c.allow_persist) => {
+            let backfill = !warm && c.history.days.is_empty();
+            (if warm { c.scanned_at } else { Instant::now() }, c.history, c.rev, backfill, c.needs_write, c.allow_persist, c.disk)
         }
         other => {
             let stamp = FileStamp::of(&path);
             let (h, backfill, allow_persist) = load_history_archive(&path);
-            let scan = scan_local_logs_by_day(now, if backfill { None } else { Some(35) });
-            (Instant::now(), Arc::new(h), other.map_or(0u64, |c| c.rev).wrapping_add(1), scan, backfill, false, allow_persist, stamp.filter(|_| allow_persist))
+            // A damaged archive has been moved aside by now.
+            (Instant::now(), Arc::new(h), other.map_or(0u64, |c| c.rev).wrapping_add(1), backfill, false, allow_persist, stamp.filter(|_| path.exists()))
         }
     };
     let h_mut = Arc::make_mut(&mut history);
+    let clock = Utc::now();
+    let scanned = if !warm && let Some(home) = dirs::home_dir() {
+        let (files, complete) = codex_files(&home);
+        let pass = CodexPass::due(h_mut, &files, clock);
+        if complete && allow_persist && history_matches(&path, disk) {
+            if let Some(pass) = pass {
+                start_codex_pass(&path, &home, pass, &files);
+            } else if !files.is_empty() && h_mut.codex_complete_until.is_some_and(|t| t.date_naive() < clock.date_naive())
+                && let Ok(_guard) = history_lock(&path, "json.codex.lock")
+            {
+                h_mut.codex_complete_until = Some(clock);
+            }
+        }
+        scan_local_logs_by_day(&home, now, if backfill { None } else { Some(35) }, files)
+    } else { Arc::default() };
     let changed = merge_daily_scan_into_history(h_mut, &scanned, &today_key, provider_subs, backfill)
         | merge_account_history(h_mut, store, accounts, today);
     if changed { rev = rev.wrapping_add(1); }
     let mut needs_write = false;
     if allow_persist && (changed || retry_write) {
         h_mut.updated_at = now;
-        if let Err(e) = write_json_atomic_0600(&path, h_mut) { tracing::warn!("Failed to persist history.json: {e}"); needs_write = true; }
-        else { disk = FileStamp::of(&path); }
+        needs_write = !save_current_history(&path, h_mut, &mut disk);
     }
     *cache = Some(CachedHistory { scanned_at, history: Arc::clone(&history), rev, needs_write, allow_persist, disk });
     (history, rev)
+}
+
+fn move_account_days(history: &mut PersistedAnalyticsHistory, old_ids: &[String], new_id: &str) -> bool {
+    let mut moved = false;
+    for day in history.days.values_mut() {
+        for old in old_ids {
+            if let Some(entry) = day.accounts.remove(old) {
+                // Both rows measure the same login, sometimes at different points in the day.
+                day.accounts.entry(new_id.to_owned()).and_modify(|saved| {
+                    if entry.used_pct_delta > saved.used_pct_delta { saved.used_pct_delta = entry.used_pct_delta; }
+                    if saved.monthly_sub_usd_snapshot.is_none() { saved.monthly_sub_usd_snapshot = entry.monthly_sub_usd_snapshot; }
+                }).or_insert(entry);
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
+/// Hands the days of rows that a sign-in replaced to the new account. Left behind, they would be reported as a
+/// second account and count the same subscription twice.
+pub fn move_archived_days(old_ids: &[String], new_id: &str) {
+    let mut cache = HISTORY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = update_archived_accounts(&history_archive_path(), cache.as_mut(), |h| move_account_days(h, old_ids, new_id)) {
+        tracing::warn!("Failed to move account history: {e}");
+    }
+}
+
+pub(crate) fn move_startup_history(path: &Path, moves: &[(String, String)]) {
+    if moves.is_empty() { return; }
+    if let Err(e) = update_archived_accounts(path, None, |history| {
+        let mut changed = false;
+        for (old, new) in moves { changed |= move_account_days(history, std::slice::from_ref(old), new); }
+        changed
+    }) {
+        tracing::warn!("Failed to move account history: {e}");
+    }
+}
+
+fn update_archived_accounts(
+    path: &Path, cache: Option<&mut CachedHistory>, update: impl FnOnce(&mut PersistedAnalyticsHistory) -> bool,
+) -> Result<(), String> {
+    let _writer = wait_for_history_writer(path)?;
+    if let Some(c) = cache.filter(|c| c.allow_persist && history_matches(path, c.disk)) {
+        if update(Arc::make_mut(&mut c.history)) {
+            c.rev = c.rev.wrapping_add(1);
+            c.needs_write = true;
+            write_json_atomic_0600(path, &*c.history)?;
+            c.disk = FileStamp::of(path);
+            c.needs_write = false;
+        }
+    } else if let Some(mut history) = read_good_archive(path) && update(&mut history) {
+        write_json_atomic_0600(path, &history)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -985,7 +1519,7 @@ fn account_efficiency(
     let pct = (expected > 0.0 && (burned > 0.0 || tracked_days >= 3)).then(|| round1((burned / expected * 100.0).min(500.0)));
     let status = if tracked_days < 3 && burned < 80.0 { "measuring" } else { efficiency_status(pct) };
     let dated_weeks = weeks.values().filter(|&&p| p >= 95.0).count() as u32;
-    let undated_weeks = if uses_seed || uses_snap { ((burned / 98.0).floor() as u32).min(tracked_days.div_ceil(7)) } else { 0 };
+    let undated_weeks = u32::from((uses_seed || uses_snap) && burned >= 95.0);
     let first = days.first_key_value().map_or(today, |(&d, _)| d);
     let prices = days.iter().filter_map(|(&d, a)| Some((d, a.monthly_sub_usd_snapshot?)));
     let initial = prices.clone().next().map_or(input.monthly_subscription_usd, |(_, p)| p);
@@ -1050,7 +1584,7 @@ fn report_from_history(
     now: DateTime<Utc>, history: &PersistedAnalyticsHistory,
 ) -> UsageAnalytics {
     let today = now.date_naive();
-    let (today_key, cutoff_7d) = (ymd_str(today), ymd_str((now - Duration::days(7)).date_naive()));
+    let (today_key, cutoff_7d) = (ymd_str(today), ymd_str(today - Duration::days(6)));
     let (mut archive_days, mut archive_since): (usize, Option<&str>) = (0, None);
     for (k, d) in &history.days {
         if k.as_str() <= today_key.as_str() && (!d.accounts.is_empty() || d.providers.values().any(|p| p.local_tokens > 0 || p.sessions > 0)) {
@@ -1232,19 +1766,18 @@ fn build_chart_buckets(range: AnalyticsRange, daily: &HashMap<&str, (u64, f64)>,
         AnalyticsRange::Days365 | AnalyticsRange::Days1095 | AnalyticsRange::All => {
             let mut monthly: BTreeMap<&str, (u64, f64)> = BTreeMap::new();
             for (&dk, &(t, u)) in daily { if let Some(ym) = dk.get(..7) { let e = monthly.entry(ym).or_insert((0, 0.0)); e.0 = e.0.saturating_add(t); e.1 += u; } }
-            let max_m = match range { AnalyticsRange::Days365 => 12, AnalyticsRange::Days1095 => 36, _ => usize::MAX };
+            let first = effective_start.with_day(1).unwrap_or(effective_start);
             let mut cur = if range == AnalyticsRange::Days365 {
                 let (mut y, mut m) = (today.year(), today.month() as i32 - 11);
                 while m <= 0 { m += 12; y -= 1; }
-                NaiveDate::from_ymd_opt(y, m as u32, 1).unwrap_or(today)
-            } else { NaiveDate::from_ymd_opt(effective_start.year(), effective_start.month(), 1).unwrap_or(today) };
+                NaiveDate::from_ymd_opt(y, m as u32, 1).unwrap_or(today).min(first)
+            } else { first };
             let mut keys = Vec::new();
             while cur <= today {
                 keys.push(format!("{:04}-{:02}", cur.year(), cur.month()));
                 let (ny, nm) = if cur.month() == 12 { (cur.year() + 1, 1) } else { (cur.year(), cur.month() + 1) };
                 match NaiveDate::from_ymd_opt(ny, nm, 1) { Some(d) => cur = d, None => break }
             }
-            if keys.len() > max_m { keys = keys.split_off(keys.len() - max_m); }
             keys.into_iter().map(|ym| {
                 let (tokens, usd) = monthly.get(ym.as_str()).copied().unwrap_or((0, 0.0));
                 ChartSpendBucket { label: ym.clone(), key: ym, tokens, api_usd: round1(usd), granularity: "month".into() }
@@ -1301,6 +1834,21 @@ pub fn export_analytics_csv(a: &UsageAnalytics) -> String {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+mod recap {
+    use std::io::{self, BufRead, Read};
+
+    pub(super) fn transcript_reader(file: std::fs::File, _: bool) -> io::Result<Box<dyn BufRead>> {
+        let mut stream = ruzstd::decoding::StreamingDecoder::new(file).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes)?;
+        let expected = stream.decoder.get_checksum_from_data();
+        if expected.is_some() && expected != stream.decoder.get_calculated_checksum() { return Err(io::Error::other("checksum mismatch")); }
+        Ok(Box::new(io::Cursor::new(bytes)))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::AccountUsageLedger;
@@ -1312,10 +1860,156 @@ mod tests {
         fn write(&self, rel: &str, data: impl AsRef<[u8]>) -> PathBuf {
             let p = self.0.join(rel); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(&p, data).unwrap(); p
         }
+        fn codex(&self, rel: &str, log: &str, modified: DateTime<Utc>) -> PathBuf {
+            use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+            let data = if rel.ends_with(".zst") { compress_to_vec(log.as_bytes(), CompressionLevel::Fastest) } else { log.as_bytes().to_vec() };
+            let path = self.write(&format!(".codex/{rel}"), data);
+            File::open(&path).unwrap().set_modified(modified.into()).unwrap();
+            path
+        }
     }
     impl Drop for TranscriptFixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     fn fixture_now() -> DateTime<Utc> { "2026-12-06T12:00:00Z".parse().unwrap() }
+    const CODEX_FIRST: &str = r#"{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":270000,"cached_input_tokens":180000,"output_tokens":30000,"total_tokens":300000},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":15000,"output_tokens":10000,"total_tokens":50000}}}}"#;
+    const CODEX_NEXT: &str = r#"{"timestamp":"2026-12-05T10:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":320000,"cached_input_tokens":200000,"output_tokens":40000,"total_tokens":360000}}}}"#;
+    fn codex_log(marker: &str) -> String {
+        format!("{{\"timestamp\":\"2026-12-05T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"/repo/app\"{marker}}}}}\n{CODEX_FIRST}\n{CODEX_NEXT}\n")
+    }
+
+    fn usage_row(ts: &str, total: u64, last: u64) -> String {
+        serde_json::json!({"timestamp":ts,"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total},"last_token_usage":{"total_tokens":last}
+        }}}).to_string()
+    }
+
+    #[test]
+    fn copied_fork_advances_baseline_on_append_and_repairs_the_whole_prefix() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let meta = r#"{"timestamp":"2026-12-05T10:00:00.084Z","type":"session_meta","payload":{"id":"child","forked_from_id":"parent","parent_thread_id":"parent","subagent_history_start_ordinal":5,"cwd":"/repo/app"}}"#;
+        let at = "2026-12-05T10:00:00.086Z";
+        let path = fx.codex("sessions/child.jsonl", &format!("{meta}\n{}\n", usage_row(at, 200000, 200000)), now - Duration::days(1));
+        let mut cache = TranscriptCache::default();
+        assert!(cache.scan(&fx.0, now, None).is_empty());
+        writeln!(File::options().append(true).open(&path).unwrap(), "{}", usage_row(at, 300000, 100000)).unwrap();
+        assert!(cache.scan(&fx.0, now, None).is_empty());
+        let started = r#"{"timestamp":"2026-12-05T10:00:00.140Z","type":"event_msg","payload":{"type":"task_started"}}"#;
+        writeln!(File::options().append(true).open(&path).unwrap(), "{started}\n{}", usage_row("2026-12-05T10:00:10Z", 330000, 30000)).unwrap();
+        File::open(&path).unwrap().set_modified((now - Duration::days(1)).into()).unwrap();
+        let days = cache.scan(&fx.0, now, None);
+        let day = "2026-12-05";
+        assert_eq!(cache.incremental_resumes, 2);
+        assert_eq!(days[day].providers[&ProviderKind::Codex].local_tokens, 30000);
+        assert_eq!(serde_json::to_value(&*days).unwrap(), serde_json::to_value(&*TranscriptCache::default().scan(&fx.0, now, None)).unwrap());
+        let pass = CodexPass { started: now, previous: None, today_tokens: 0, first_day: (now - Duration::days(1)).date_naive() };
+        let scan = pass.scan(&fx.0, &codex_files(&fx.0).0).unwrap();
+        let mut history = PersistedAnalyticsHistory { days: scan.old.clone(), ..Default::default() };
+        assert_eq!(history.days[day].providers[&ProviderKind::Codex].local_tokens, 330000);
+        assert!(correct_codex_history(&mut history, pass, &scan, None));
+        let repaired = &history.days[day];
+        assert_eq!(repaired.providers[&ProviderKind::Codex].local_tokens, 30000);
+        assert_eq!(repaired.models["codex|gpt-6-codex"].tokens, 30000);
+        assert_eq!(repaired.projects["codex|app"].tokens, 30000);
+        assert!((repaired.providers[&ProviderKind::Codex].local_api_usd - 0.012).abs() < 1e-9);
+    }
+
+    #[test]
+    fn all_copy_fork_repairs_full_first_total_and_following_tier_delta() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let at = "2026-12-05T10:00:00.084Z";
+        let meta = serde_json::json!({"timestamp":at,"type":"session_meta","payload":{
+            "cwd":"/repo/app","forked_from_id":"p","parent_thread_id":"p","subagent_history_start_ordinal":4}});
+        let fast = serde_json::json!({"timestamp":at,"type":"turn_context","payload":{"model":"mini","service_tier":"priority"}});
+        let log = format!("{meta}\n{}\n{fast}\n{}\n", usage_row(at, 480000, 14000), usage_row(at, 500000, 20000));
+        fx.codex("sessions/copy.jsonl.zst", &log, now - Duration::days(1));
+        let pass = CodexPass { started: now, previous: None, today_tokens: 0, first_day: (now - Duration::days(1)).date_naive() };
+        let scan = pass.scan(&fx.0, &codex_files(&fx.0).0).unwrap();
+        assert!(scan.days.is_empty());
+        let mut history = PersistedAnalyticsHistory { days: scan.old.clone(), ..Default::default() };
+        let day = "2026-12-05";
+        let old = &history.days[day];
+        let p = &old.providers[&ProviderKind::Codex];
+        assert_eq!((p.local_tokens, p.fast_tokens), (500000, 20000));
+        assert!((p.local_api_usd - 0.208).abs() < 1e-9);
+        assert_eq!(old.models["codex|gpt-6-codex"].tokens, 480000);
+        assert_eq!(old.models["codex|mini|Fast 2×"].tokens, 20000);
+        assert_eq!(old.projects["codex|app"].tokens, 500000);
+        assert!(correct_codex_history(&mut history, pass, &scan, None));
+        let repaired = &history.days[day];
+        let p = &repaired.providers[&ProviderKind::Codex];
+        assert_eq!((p.local_tokens, p.fast_tokens, p.local_api_usd, p.fast_api_usd), (0, 0, 0.0, 0.0));
+        assert!(repaired.models.values().all(|m| m.tokens == 0 && m.api_usd == 0.0));
+        assert_eq!(repaired.projects["codex|app"].tokens, 0);
+    }
+
+    #[test]
+    fn copied_charges_keep_their_utc_day_and_the_boundary_uses_the_last_total() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let meta = r#"{"timestamp":"2026-12-04T23:59:59.900Z","type":"session_meta","payload":{"parent_thread_id":"p"}}"#;
+        let before = usage_row("2026-12-04T23:59:59.901Z", 20000, 2000);
+        let after = usage_row("2026-12-05T00:00:00.899Z", 25000, 5000);
+        // The first reported total after the copy covers more than one request.
+        let own = usage_row("2026-12-05T00:00:00.900Z", 50000, 10000);
+        fx.codex("sessions/boundary.jsonl", &format!("{meta}\n{before}\n{after}\n{own}\n"), now);
+        let pass = CodexPass { started: now, previous: None, today_tokens: 0, first_day: (now - Duration::days(2)).date_naive() };
+        let scan = pass.scan(&fx.0, &codex_files(&fx.0).0).unwrap();
+        assert_eq!(scan.old["2026-12-04"].providers[&ProviderKind::Codex].local_tokens, 20000);
+        assert_eq!(scan.old["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 30000);
+        assert!(!scan.days.contains_key("2026-12-04"));
+        assert_eq!(scan.days["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 25000);
+    }
+
+    #[test]
+    fn codex_first_row_sets_the_window_and_later_headers_do_not_restart_it() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let start = r#"{"timestamp":"2026-12-05T10:00:00.500Z","type":"other"}"#;
+        let first = r#"{"timestamp":"2026-12-05T10:00:01.100Z","type":"session_meta","payload":{"forked_from_id":"p"}}"#;
+        let second = r#"{"timestamp":"2026-12-05T10:00:01.200Z","type":"session_meta","payload":{"id":"p"}}"#;
+        let base = first.replace("forked_from_id", "history_base");
+        let usage = usage_row("2026-12-05T10:00:01.500Z", 120, 120);
+        let scan = |log: String| {
+            fx.write(".codex/sessions/t.jsonl", log);
+            TranscriptCache::default().scan(&fx.0, now, None)
+        };
+        let day = "2026-12-05";
+        assert_eq!(scan(format!("{start}\n{first}\n{second}\n{usage}"))[day].providers[&ProviderKind::Codex].local_tokens, 120);
+        let delta = usage_row("2026-12-05T10:00:03Z", 950, 350);
+        assert_eq!(scan(format!("{base}\n{delta}"))[day].providers[&ProviderKind::Codex].local_tokens, 350);
+        let early = usage_row("2026-12-05T10:00:01.499Z", 200, 10);
+        assert!(scan(format!("{start}\n{first}\n{early}")).is_empty());
+        assert_eq!(scan(format!("{start}\n{second}\n{first}\n{early}"))[day].providers[&ProviderKind::Codex].local_tokens, 200);
+        let bad = usage_row("invalid", 300, 30);
+        let undated = first.replace("2026-12-05T10:00:01.100Z", "invalid");
+        assert_eq!(scan(format!("{undated}\n{bad}"))["2026-12-06"].providers[&ProviderKind::Codex].local_tokens, 30);
+        let numeric = format!("{undated}\n{bad}").replace("\"invalid\"", "0");
+        assert_eq!(scan(numeric)["2026-12-06"].providers[&ProviderKind::Codex].local_tokens, 30);
+        assert_eq!(scan(format!("{{}}\n{first}\n{early}"))[day].providers[&ProviderKind::Codex].local_tokens, 10);
+    }
+
+    #[test]
+    fn codex_inherited_counters_apply_only_to_the_first_total_even_on_append() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        for marker in [r#","forked_from_id":"id""#, r#","history_base":{}"#, r#","parent_thread_id":"id""#, r#","subagent_history_start_ordinal":0"#, "", r#","history_base":null"#] {
+            let log = codex_log(marker);
+            let marked = !marker.is_empty() && !marker.ends_with("null");
+            let path = fx.write(".codex/sessions/s.jsonl", &log[..log.find(CODEX_NEXT).unwrap()]);
+            let mut cache = TranscriptCache::default();
+            assert_eq!(cache.scan(&fx.0, now, None)["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, if marked { 50_000 } else { 300_000 });
+            writeln!(File::options().append(true).open(&path).unwrap(), "{CODEX_NEXT}").unwrap();
+            let days = cache.scan(&fx.0, now, None);
+            let p = &days["2026-12-05"].providers[&ProviderKind::Codex];
+            assert_eq!((cache.incremental_resumes, p.local_tokens), (1, if marked { 110_000 } else { 360_000 }));
+            assert!((p.local_api_usd - if marked { 0.31875 } else { 0.69 }).abs() < 1e-9);
+            assert_eq!(serde_json::to_value(&*days).unwrap(), serde_json::to_value(&*TranscriptCache::default().scan(&fx.0, now, None)).unwrap());
+        }
+        let log = codex_log(r#","history_base":true"#).replace("last_token_usage", "missing");
+        fx.write(".codex/sessions/s.jsonl", log);
+        assert_eq!(TranscriptCache::default().scan(&fx.0, now, None)["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 360_000);
+        let log = codex_log(r#","history_base":true"#);
+        fx.write(".codex/sessions/s.jsonl", format!("{{\"type\":\"session_meta\",\"payload\":{{}}}}\n{log}"));
+        assert_eq!(TranscriptCache::default().scan(&fx.0, now, None)["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 360_000);
+    }
+
     fn account(id: &str, monthly: f64) -> AccountAnalyticsInput {
         AccountAnalyticsInput { account_id: id.into(), label: id.into(), email: None, provider: ProviderKind::Codex, tier_label: "Test plan".into(), monthly_subscription_usd: monthly, weekly_capacity_tokens: 0 }
     }
@@ -1332,6 +2026,418 @@ mod tests {
         let now = fixture_now();
         merge_account_history(h, s, inputs, now.date_naive());
         report_from_history(s, range, subs.values().sum(), &subs, inputs, now, h)
+    }
+
+    #[test]
+    fn codex_rejects_all_charges_from_a_frame_with_a_bad_checksum() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let log = codex_log("");
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 4, 0]; // Checksum flag, one final raw block.
+        frame.extend_from_slice(&(((log.len() as u32) << 3) | 1).to_le_bytes()[..3]);
+        frame.extend_from_slice(log.as_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        let bad = fx.write(".codex/sessions/bad.jsonl.zst", frame);
+        File::open(bad).unwrap().set_modified(now.into()).unwrap();
+        assert!(TranscriptCache::default().scan(&fx.0, now, None).is_empty());
+        fx.codex("sessions/ok.jsonl", &log, now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        let pass = CodexPass::due(&mut Default::default(), &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        assert_eq!(scan.days["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 360_000);
+    }
+
+    #[test]
+    fn codex_background_scan_catches_up_whole_days_and_skips_old_compressed_files_on_the_hot_path() {
+        let (fx, now, mut cache) = (TranscriptFixture::new(), fixture_now(), TranscriptCache::default());
+        let week = now - Duration::days(7);
+        let log = codex_log("").replace("2026-12-05", "2026-11-29");
+        fx.codex("sessions/a.jsonl.zst", &log, week);
+        let today = fx.codex("archived_sessions/b.jsonl.zst", &codex_log("").replace("2026-12-05", "2026-12-06"), now);
+        let hot = cache.scan(&fx.0, now, None);
+        assert_eq!((cache.parses, hot.len(), hot["2026-12-06"].providers[&ProviderKind::Codex].local_tokens), (1, 1, 360_000));
+        let path = fx.0.join("history.json");
+        let mut cached = fixture_cache(&path);
+        let files = codex_files(&fx.0).0;
+        let pass = due(&mut cached, &files, now).unwrap();
+        assert_eq!(pass.first_day, week.date_naive());
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        let history = load_history_archive(&path).0;
+        assert_eq!((history.days.len(), history.days["2026-11-29"].providers[&ProviderKind::Codex].local_tokens), (1, 360_000));
+        assert_eq!(history.codex_complete_until, Some(now));
+        assert!(due(&mut cached, &files, now).is_none());
+
+        fs::remove_file(today).unwrap();
+        fx.codex("archived_sessions/c.jsonl.zst", &log, week + Duration::hours(1));
+        let plain = fx.codex("sessions/d.jsonl", &log, week - Duration::hours(1));
+        let files = codex_files(&fx.0).0;
+        write_json_atomic_0600(&path, &PersistedAnalyticsHistory { codex_complete_until: Some(week), ..history }).unwrap();
+        let mut cached = fixture_cache(&path);
+        let pass = due(&mut cached, &files, now).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &pass.scan(&fx.0, &files).unwrap(), now).unwrap();
+        let p = &cached.history.days["2026-11-29"].providers[&ProviderKind::Codex];
+        assert_eq!((p.local_tokens, p.sessions), (1_080_000, 3));
+        assert!(due(&mut cached, &files, now + Duration::days(1)).is_none());
+        // A deleted chat is left out, one that Codex has compressed in between is not.
+        let scanned = || pass.scan(&fx.0, &files).map(|s| s.days["2026-11-29"].providers[&ProviderKind::Codex].local_tokens);
+        fs::remove_file(plain).unwrap();
+        assert_eq!(scanned(), Some(720_000));
+        fx.codex("sessions/d.jsonl.zst", &log, week - Duration::hours(1));
+        assert_eq!(scanned(), Some(1_080_000));
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(fx.0.join("gone"), fx.0.join(".codex/sessions/link.jsonl")).unwrap();
+            assert_eq!(codex_files(&fx.0).0.len(), 3);
+            assert!(codex_files(&fx.0).1);
+        }
+        fs::remove_dir_all(fx.0.join(".codex")).unwrap();
+        assert_eq!(scanned(), None);
+    }
+
+    #[test]
+    fn codex_backfill_includes_days_before_the_first_file_and_archive_dates() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let log = codex_log("").replacen("2026-12-05", "2026-11-20", 2);
+        fx.codex("archived_sessions/long.jsonl.zst", &log, now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        for upgrade in [false, true] {
+            let mut h = PersistedAnalyticsHistory::default();
+            if upgrade {
+                h.days.entry("2026-12-05".into()).or_default().providers.entry(ProviderKind::Codex).or_default().local_tokens = 60_000;
+            }
+            let pass = CodexPass::due(&mut h, &files, now).unwrap();
+            let scan = pass.scan(&fx.0, &files).unwrap();
+            let p = &scan.days["2026-11-20"].providers[&ProviderKind::Codex];
+            assert_eq!((p.local_tokens, p.sessions), (300_000, 1));
+            assert_eq!(scan.days["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 60_000);
+        }
+        let mut h = PersistedAnalyticsHistory { codex_complete_until: Some(now - Duration::days(50)), ..Default::default() };
+        fx.codex("sessions/plain.jsonl", &codex_log("").replace("2026-12-05", "2026-10-27"), now - Duration::days(40));
+        let plain: Vec<_> = codex_files(&fx.0).0.into_iter().filter(|(p, _)| !is_zst(p)).collect();
+        let pass = CodexPass::due(&mut h, &plain, now).unwrap();
+        assert_eq!(pass.scan(&fx.0, &plain).unwrap().days["2026-10-27"].providers[&ProviderKind::Codex].local_tokens, 360_000);
+    }
+
+    #[test]
+    fn a_resumed_chat_keeps_one_session_when_the_first_day_leaves_the_scan() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let log = codex_log("").replace(CODEX_NEXT, &CODEX_NEXT.replace("2026-12-05", "2026-12-06"));
+        fx.write(".codex/sessions/chat.jsonl", log);
+        let mut cache = TranscriptCache::default();
+        let mut h = PersistedAnalyticsHistory::default();
+        for lookback in [None, Some(1)] {
+            merge_daily_scan_into_history(&mut h, &cache.scan(&fx.0, now, lookback), "2026-12-06", &HashMap::new(), false);
+        }
+        let report = fixture_report(&mut h, &Default::default(), &[], AnalyticsRange::All);
+        assert_eq!((report.total_tokens_30d, report.total_sessions_30d, report.top_projects[0].sessions), (360_000, 1, 1));
+    }
+
+    #[test]
+    fn codex_first_pass_keeps_its_first_day_if_the_app_is_closed_in_the_middle() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        fx.codex("sessions/old.jsonl.zst", &codex_log("").replace("2026-12-05", "2026-11-29"), now - Duration::days(7));
+        fx.codex("sessions/new.jsonl", &codex_log(""), now - Duration::days(1));
+        let (path, files) = (fx.0.join("history.json"), codex_files(&fx.0).0);
+        let mut history = PersistedAnalyticsHistory::default();
+        assert!(CodexPass::due(&mut history, &files, now).is_some());
+        // The normal scan saves what it sees, then the app is closed.
+        merge_daily_scan_into_history(&mut history, &TranscriptCache::default().scan(&fx.0, now, None), "2026-12-06", &HashMap::new(), true);
+        write_json_atomic_0600(&path, &history).unwrap();
+        let mut cached = fixture_cache(&path);
+        assert_eq!(cached.history.days.keys().collect::<Vec<_>>(), ["2026-12-05"]);
+        let pass = due(&mut cached, &files, now).unwrap();
+        assert_eq!(ymd_str(pass.first_day), "2026-11-29");
+        finish_codex_pass(&path, &mut cached, pass, &pass.scan(&fx.0, &files).unwrap(), now).unwrap();
+        for day in ["2026-11-29", "2026-12-05"] { assert_eq!(cached.history.days[day].providers[&ProviderKind::Codex].local_tokens, 360_000); }
+        assert!(due(&mut cached, &files, now + Duration::days(1)).is_none());
+    }
+
+    fn fixture_cache(path: &Path) -> CachedHistory {
+        let (history, _, allow_persist) = load_history_archive(path);
+        CachedHistory { scanned_at: Instant::now(), history: Arc::new(history), rev: 1, needs_write: false, allow_persist, disk: FileStamp::of(path) }
+    }
+    fn due(cached: &mut CachedHistory, files: &[(PathBuf, FileStamp)], now: DateTime<Utc>) -> Option<CodexPass> {
+        CodexPass::due(Arc::make_mut(&mut cached.history), files, now)
+    }
+
+    fn inflated_history(extra: u64, cost: f64) -> Vec<u8> {
+        let (tokens, usd) = (360_000 + extra, 0.69 + cost);
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version":3, "updated_at":"2026-12-06T10:00:00Z",
+            "days":{
+                "2026-12-05":{
+                    "providers":{"codex":{"local_tokens":tokens,"local_api_usd":usd,"sessions":4,"monthly_sub_usd_snapshot":100.0},"claude":{"local_tokens":90}},
+                    "models":{"codex|gpt-6-codex":{"provider":"codex","model":"gpt-6-codex","tokens":tokens,"api_usd":usd}},
+                    "projects":{"codex|app":{"provider":"codex","project":"app","tokens":tokens,"api_usd":usd,"sessions":3}},
+                    "accounts":{"keep":{"provider":"codex","used_pct_delta":33.0,"monthly_sub_usd_snapshot":100.0}}
+                },
+                "2026-12-06":{"providers":{"codex":{"local_tokens":999}}}
+            }
+        })).unwrap()
+    }
+
+    #[test]
+    fn codex_repair_backs_up_once_and_preserves_deleted_usage_and_other_rows() {
+        for (name, extra, cost) in [("sessions/a.jsonl", 0, 0.0), ("archived_sessions/a.jsonl.zst", 40_000, 0.5)] {
+            let (fx, now) = (TranscriptFixture::new(), fixture_now());
+            let original = inflated_history(extra, cost);
+            let path = fx.write("history.json", &original);
+            let mut cached = fixture_cache(&path);
+            let mut stale = fixture_cache(&path);
+            fx.codex(name, &codex_log(r#","forked_from_id":"id""#), now - Duration::hours(22));
+            fx.codex("sessions/live.jsonl", &codex_log(r#","history_base":{}"#).replace("2026-12-05", "2026-12-06"), now);
+            let files = codex_files(&fx.0).0;
+            let pass = due(&mut cached, &files, now).unwrap();
+            let scan = pass.scan(&fx.0, &files).unwrap();
+            finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+            let saved = fs::read(&path).unwrap();
+            let history = load_history_archive(&path).0;
+            let day = &history.days["2026-12-05"];
+            let (p, m, pr) = (&day.providers[&ProviderKind::Codex], &day.models["codex|gpt-6-codex"], &day.projects["codex|app"]);
+            for (tokens, usd) in [(p.local_tokens, p.local_api_usd), (m.tokens, m.api_usd), (pr.tokens, pr.api_usd)] {
+                assert_eq!(tokens, 110_000 + extra);
+                assert!((usd - (0.31875 + cost)).abs() < 1e-9);
+            }
+            assert_eq!((p.sessions, pr.sessions, p.monthly_sub_usd_snapshot), (4, 3, Some(100.0)));
+            assert_eq!((day.providers[&ProviderKind::Claude].local_tokens, day.accounts["keep"].used_pct_delta), (90, Some(33.0)));
+            assert_eq!(history.days["2026-12-06"].providers[&ProviderKind::Codex].local_tokens, 999);
+            assert!(due(&mut cached, &files, now + Duration::hours(1)).is_none());
+            finish_codex_pass(&path, &mut stale, pass, &scan, now).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), saved);
+            assert_eq!(fs::read(fx.0.join("history.json.before-codex-fix")).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn codex_repair_does_not_charge_a_fork_against_a_rotated_project() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let path = fx.write("history.json", inflated_history(0, 0.0));
+        let mut cached = fixture_cache(&path);
+        let log = codex_log(r#","forked_from_id":"id""#).replace("/repo/app", "/repo/other");
+        fx.codex("archived_sessions/other.jsonl.zst", &log, now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        let pass = due(&mut cached, &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        let h = Arc::make_mut(&mut cached.history);
+        assert!(!merge_daily_scan_into_history(h, &scan.days, "2026-12-06", &HashMap::new(), false));
+        let day = &h.days["2026-12-05"];
+        let p = &day.providers[&ProviderKind::Codex];
+        assert_eq!((p.local_tokens, day.models["codex|gpt-6-codex"].tokens), (470_000, 470_000));
+        assert!((p.local_api_usd - 1.00875).abs() < 1e-9);
+    }
+
+    #[test]
+    fn copied_only_day_preserves_usage_from_an_unrelated_rotated_project() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let path = fx.write("history.json", inflated_history(0, 0.0));
+        let mut cached = fixture_cache(&path);
+        let log = codex_log(r#","forked_from_id":"id""#).replace("/repo/app", "/repo/other")
+            .replace("09:00:00Z", "10:00:00Z").replace("10:01:00Z", "10:00:00.500Z");
+        fx.codex("sessions/other.jsonl", &log, now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        let pass = due(&mut cached, &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        assert!(scan.days.is_empty());
+        assert_eq!(scan.old["2026-12-05"].codex_tokens(), 360_000);
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        let day = &cached.history.days["2026-12-05"];
+        assert_eq!(day.codex_tokens(), 360_000);
+        assert_eq!(day.models["codex|gpt-6-codex"].tokens, 360_000);
+        assert_eq!(day.projects["codex|app"].tokens, 360_000);
+        assert!((day.providers[&ProviderKind::Codex].local_api_usd - 0.69).abs() < 1e-9);
+    }
+
+    #[test]
+    fn copy_only_fork_cannot_erase_a_rotated_project_on_an_otherwise_empty_day() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let mut original: serde_json::Value = serde_json::from_slice(&inflated_history(0, 0.0)).unwrap();
+        let models = &mut original["days"]["2026-12-05"]["models"];
+        models["codex|gpt-6-codex"]["tokens"] = 300_000.into();
+        models["codex|gpt-6-codex"]["api_usd"] = 0.60.into();
+        models["codex|mini"] = serde_json::json!({"provider":"codex","model":"mini","tokens":60000,"api_usd":0.09});
+        let path = fx.write("history.json", serde_json::to_vec(&original).unwrap());
+        let mut cached = fixture_cache(&path);
+        let at = "2026-12-05T10:00:00Z";
+        let meta = serde_json::json!({"timestamp":at,"type":"session_meta","payload":{"cwd":"/repo/other","forked_from_id":"p"}});
+        fx.codex("archived_sessions/other.jsonl.zst", &format!("{meta}\n{}\n", usage_row(at, 500_000, 500_000)), now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        let pass = due(&mut cached, &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        assert!(scan.days.is_empty());
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        let history = read_good_archive(&path).unwrap();
+        let day = &history.days["2026-12-05"];
+        let p = &day.providers[&ProviderKind::Codex];
+        assert_eq!((p.local_tokens, p.local_api_usd), (360_000, 0.69));
+        assert_eq!((day.models["codex|gpt-6-codex"].tokens, day.models["codex|mini"].tokens), (300_000, 60_000));
+
+        // The older scan may already have included part of the copied prefix.
+        let mut partial: serde_json::Value = serde_json::from_slice(&inflated_history(40_000, 0.016)).unwrap();
+        let projects = &mut partial["days"]["2026-12-05"]["projects"];
+        projects["codex|app"] = original["days"]["2026-12-05"]["projects"]["codex|app"].clone();
+        projects["codex|other"] = serde_json::json!({"provider":"codex","project":"other","tokens":40000,"api_usd":0.016,"sessions":1});
+        let path = fx.write("partial.json", serde_json::to_vec(&partial).unwrap());
+        finish_codex_pass(&path, &mut fixture_cache(&path), pass, &scan, now).unwrap();
+        let partial = read_good_archive(&path).unwrap();
+        let day = &partial.days["2026-12-05"];
+        assert_eq!((day.codex_tokens(), day.models["codex|gpt-6-codex"].tokens, day.projects["codex|other"].tokens), (360_000, 360_000, 0));
+    }
+
+    #[test]
+    fn upgrade_day_waits_for_the_backup_and_preserves_rotated_usage() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now() - Duration::days(1));
+        let mut original: serde_json::Value = serde_json::from_slice(&inflated_history(40_000, 0.5)).unwrap();
+        original["days"].as_object_mut().unwrap().remove("2026-12-06");
+        original["updated_at"] = now.to_rfc3339().into();
+        let original = serde_json::to_vec(&original).unwrap();
+        let path = fx.write("history.json", &original);
+        fx.codex("sessions/a.jsonl", &codex_log(r#","history_base":{}"#), now);
+        let files = codex_files(&fx.0).0;
+        let mut cached = fixture_cache(&path);
+        let pass = due(&mut cached, &files, now).unwrap();
+        let hot = TranscriptCache::default().scan(&fx.0, now, None);
+        assert!(!merge_daily_scan_into_history(Arc::make_mut(&mut cached.history), &hot, "2026-12-05", &HashMap::new(), false));
+        finish_codex_pass(&path, &mut cached, pass, &pass.scan(&fx.0, &files).unwrap(), now).unwrap();
+        assert_eq!(fs::read(fx.0.join("history.json.before-codex-fix")).unwrap(), original);
+        let h = Arc::make_mut(&mut cached.history);
+        assert!(!merge_daily_scan_into_history(h, &hot, "2026-12-05", &HashMap::new(), false));
+        let day = &h.days["2026-12-05"];
+        assert_eq!(day.providers[&ProviderKind::Codex].local_tokens, 150_000);
+        assert_eq!(day.models["codex|gpt-6-codex"].tokens, 150_000);
+        assert_eq!(day.projects["codex|app"].tokens, 150_000);
+    }
+
+    #[test]
+    fn codex_repair_retries_only_with_a_safe_backup_and_current_archive() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let original = inflated_history(0, 0.0);
+        let path = fx.write("history.json", &original);
+        let mut cached = fixture_cache(&path);
+        fx.codex("sessions/a.jsonl.zst", &codex_log(r#","history_base":{}"#), now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        // With the clock set back, the archive has usage after today.
+        assert!(due(&mut cached, &files, now - Duration::days(1)).is_none());
+        let pass = due(&mut cached, &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        let backup = fx.0.join("history.json.before-codex-fix");
+        fs::create_dir(&backup).unwrap();
+        assert!(finish_codex_pass(&path, &mut cached, pass, &scan, now).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(cached.history.codex_complete_until.is_none());
+        fs::remove_dir(&backup).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &scan, now - Duration::seconds(1)).unwrap();
+        assert!(!backup.exists());
+        let mut changed = load_history_archive(&path).0;
+        changed.schema_version = HISTORY_SCHEMA_VERSION + 1;
+        write_json_atomic_0600(&path, &changed).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        assert!(!backup.exists() && !load_history_archive(&path).2);
+        let newer = inflated_history(40_000, 0.5);
+        fx.write("history.json", &newer);
+        backup_codex_history(&path, &backup).unwrap();
+        assert!(backup_codex_history(&path, &backup).is_err());
+        // The app was closed after the copy. Later an older nocap drops the field, and may count the inherited usage again.
+        for (archived, usd) in [(400_000, 1.19), (150_000, 0.81875), (360_000, 0.69)] {
+            let mut archive: serde_json::Value = serde_json::from_slice(&newer).unwrap();
+            let p = &mut archive["days"]["2026-12-05"]["providers"]["codex"];
+            p["local_tokens"] = archived.into();
+            p["local_api_usd"] = usd.into();
+            fx.write("history.json", serde_json::to_vec(&archive).unwrap());
+            let mut cached = fixture_cache(&path);
+            let pass = due(&mut cached, &files, now).unwrap();
+            finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+            let p = &cached.history.days["2026-12-05"].providers[&ProviderKind::Codex];
+            assert_eq!(p.local_tokens, 150_000, "{archived}");
+            assert!((p.local_api_usd - 0.81875).abs() < 1e-9, "{archived}");
+            assert_eq!(fs::read(&backup).unwrap(), newer);
+        }
+    }
+
+    #[test]
+    fn damaged_history_is_kept_and_a_running_repair_does_not_touch_it() {
+        let (fx, now) = (TranscriptFixture::new(), fixture_now());
+        let path = fx.write("history.json", inflated_history(0, 0.0));
+        let mut cached = fixture_cache(&path);
+        fx.codex("sessions/a.jsonl", &codex_log(r#","forked_from_id":"id""#), now - Duration::days(1));
+        let files = codex_files(&fx.0).0;
+        let pass = due(&mut cached, &files, now).unwrap();
+        let scan = pass.scan(&fx.0, &files).unwrap();
+        let damaged = &inflated_history(0, 0.0)[..200];
+        fx.write("history.json", damaged);
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        assert!(!fx.0.join("history.json.before-codex-fix").exists());
+
+        let mut cached = fixture_cache(&path);
+        let kept = fs::read_dir(&fx.0).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("history.json.corrupt-")).unwrap();
+        assert_eq!(fs::read(kept.path()).unwrap(), damaged);
+        assert!(cached.allow_persist && cached.history.days.is_empty() && cached.disk.is_none());
+        let pass = due(&mut cached, &files, now).unwrap();
+        finish_codex_pass(&path, &mut cached, pass, &scan, now).unwrap();
+        assert_eq!(load_history_archive(&path).0.days["2026-12-05"].providers[&ProviderKind::Codex].local_tokens, 110_000);
+    }
+
+    #[test]
+    fn workflow_agents_and_moving_codex_rollouts_count_once() {
+        let (fx, now, mut cache) = (TranscriptFixture::new(), Utc::now(), TranscriptCache::default());
+        let today = ymd_str(now.date_naive());
+        fx.write(".claude/projects/app/id/subagents/workflows/work/agent-a.jsonl",
+            r#"{"timestamp":"2026-12-06T10:00:00Z","message":{"usage":{"output_tokens":75}}}"#.replace("2026-12-06", &today));
+        let log = codex_log("").replace("2026-12-05", &today);
+        let check = |cache: &mut TranscriptCache| {
+            let days = cache.scan(&fx.0, now, Some(35));
+            let providers = &days[&today].providers;
+            let (claude, codex) = (&providers[&ProviderKind::Claude], &providers[&ProviderKind::Codex]);
+            assert_eq!((claude.local_tokens, claude.sessions, codex.local_tokens, codex.sessions), (75, 0, 360_000, 1));
+        };
+        let live = fx.codex("sessions/2026/12/06/a.jsonl", &log, now);
+        check(&mut cache);
+        let archived = fx.codex("archived_sessions/a.jsonl", &log, now);
+        check(&mut cache);
+        fs::remove_file(live).unwrap();
+        check(&mut cache);
+        let packed = fx.codex("sessions/a.jsonl.zst", &log.replace("360000", "900000"), now);
+        check(&mut cache);
+        fs::remove_file(packed).unwrap();
+        fs::remove_file(archived).unwrap();
+        let packed = fx.codex("sessions/a.jsonl.zst", &log, now);
+        check(&mut cache);
+        let files = codex_files(&fx.0).0;
+        fs::rename(packed, fx.0.join(".codex/archived_sessions/a.jsonl.zst")).unwrap();
+        let moved = TranscriptCache::default().scan_with_codex(&fx.0, now, Some(35), files);
+        assert_eq!(moved[&today].providers[&ProviderKind::Codex].local_tokens, 360_000);
+        check(&mut cache);
+
+        let old = now - Duration::days(8);
+        let (day, log) = (ymd_str(old.date_naive()), codex_log("").replace("2026-12-05", &ymd_str(old.date_naive())));
+        let plain = fx.codex("sessions/old.jsonl", &log, old);
+        let files = codex_files(&fx.0).0;
+        fs::remove_file(plain).unwrap();
+        fx.codex("sessions/old.jsonl.zst", &log, old);
+        let packed = TranscriptCache::default().scan_with_codex(&fx.0, now, Some(35), files);
+        assert_eq!(packed[&day].providers[&ProviderKind::Codex].local_tokens, 360_000);
+    }
+
+    #[test]
+    fn antigravity_scan_counts_cli_and_keeps_the_newest_copy_per_conversation() {
+        let (fx, now, mut cache) = (TranscriptFixture::new(), fixture_now(), TranscriptCache::default());
+        let write = |store, id, data: &str, age| {
+            let path = fx.write(&format!(".gemini/{store}/brain/{id}/.system_generated/logs/transcript.jsonl"), data);
+            File::open(&path).unwrap().set_modified((now - Duration::seconds(age)).into()).unwrap();
+            path
+        };
+        write("antigravity-cli", "cli", "{}", 1);
+        let cli = write("antigravity-cli", "shared", r#"{"model":"gemini-4-neon","output_tokens":30}"#, 3);
+        write("antigravity", "shared", r#"{"model":"gemini-4-neon","output_tokens":70}"#, 2);
+        for expected in [70, 30] {
+            let days = cache.scan(&fx.0, now, None);
+            let day = &days["2026-12-06"];
+            let p = &day.providers[&ProviderKind::Antigravity];
+            assert_eq!((p.sessions, p.local_tokens), (2, 500 + expected));
+            assert!(p.local_api_usd > 0.0);
+            assert_eq!(day.models.values().find(|m| m.model == "gemini-4-neon").unwrap().tokens, expected);
+            File::open(&cli).unwrap().set_modified(now.into()).unwrap();
+        }
     }
 
     #[test]
@@ -1511,8 +2617,14 @@ mod tests {
         let all = c3.scan(&fx3.0, now, None);
         assert_eq!((all["2026-10-31"].providers[&ProviderKind::Claude].local_tokens, all["2026-11-01"].providers[&ProviderKind::Antigravity].local_tokens, all["2026-11-01"].providers[&ProviderKind::Codex].local_tokens), (100, 27, 100));
         let clip = c3.scan(&fx3.0, now, Some(35));
-        assert_eq!((c3.parses, clip["2026-11-01"].providers[&ProviderKind::Codex].local_tokens, clip["2026-11-01"].providers[&ProviderKind::Codex].sessions, clip["2026-11-01"].projects["claude|chosen"].sessions, clip["2026-11-01"].providers[&ProviderKind::Claude].local_tokens), (3, 40, 1, 1, 75));
-        assert_eq!((clip[&mtime_day].providers[&ProviderKind::Antigravity].local_tokens, clip[&mtime_day].providers[&ProviderKind::Antigravity].sessions), (500, 1));
+        assert_eq!((c3.parses, clip["2026-11-01"].providers[&ProviderKind::Codex].local_tokens, clip["2026-11-01"].providers[&ProviderKind::Codex].sessions), (3, 40, 1));
+        // The winning revision and session are already archived on Oct 31. The dated AG usage needs no estimate.
+        assert_eq!((clip["2026-11-01"].projects["claude|chosen"].sessions, clip["2026-11-01"].providers[&ProviderKind::Claude].local_tokens), (0, 5));
+        assert!(clip.get(&mtime_day).is_none_or(|d| !d.providers.contains_key(&ProviderKind::Antigravity)));
+        let mut h = PersistedAnalyticsHistory { days: (*all).clone(), ..Default::default() };
+        assert!(!merge_daily_scan_into_history(&mut h, &clip, "2026-12-06", &HashMap::new(), false));
+        let r = fixture_report(&mut h, &Default::default(), &[], AnalyticsRange::All);
+        assert_eq!((r.total_tokens_30d, r.total_sessions_30d), (100 + 14 + 27 + 100, 3));
 
         let fx4 = TranscriptFixture::new();
         let up = fx4.write(".codex/sessions/undated.jsonl", r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10}}}}"#);
@@ -1523,6 +2635,27 @@ mod tests {
             let date = now + Duration::days(offset);
             let p = &c4.scan(&fx4.0, date, None)[&ymd_str(date.date_naive())].providers[&ProviderKind::Codex];
             assert_eq!((p.local_tokens, p.sessions, c4.parses, c4.scan(&fx4.0, date, Some(35)).is_empty()), (10, 1, 1, true));
+        }
+    }
+
+    #[test]
+    fn weekly_seed_uses_seven_utc_days_and_the_same_full_burn_threshold() {
+        let now = fixture_now();
+        let mut l = ledger(&[]);
+        l.seed_used_pct = 96.0;
+        l.seed_window_resets_at = Some(now + Duration::hours(1));
+        let store = PersistedStore { usage_ledger: HashMap::from([("a".into(), l)]), ..Default::default() };
+        let mut input = account("a", 100.0);
+        input.weekly_capacity_tokens = 1_000;
+        let mut h = PersistedAnalyticsHistory::default();
+        for ago in [6, 7] {
+            let day = h.days.entry(ymd_str(now.date_naive() - Duration::days(ago))).or_default();
+            day.providers.entry(ProviderKind::Codex).or_default().local_tokens = 100;
+        }
+        for range in [AnalyticsRange::Days7, AnalyticsRange::Days30] {
+            let r = fixture_report(&mut h, &store, std::slice::from_ref(&input), range);
+            assert_eq!(r.remote_tokens_30d, 860);
+            assert_eq!(r.by_account[0].full_burn_weeks, 1);
         }
     }
 
@@ -1707,6 +2840,75 @@ mod tests {
         let r14 = fixture_report(&mut h, &Default::default(), &[account("live", 100.0)], AnalyticsRange::Days14);
         assert_eq!((r7.range.as_str(), r7.chart_buckets.len(), r14.range.as_str(), r14.chart_buckets.len()), ("7d", 7, "14d", 14));
         assert!(r7.by_account.iter().all(|x| x.account_id != "gone") && r14.by_account.iter().all(|x| x.account_id != "gone"));
+    }
+
+    #[test]
+    fn monthly_charts_keep_the_first_partial_month_of_the_report() {
+        let today = fixture_now().date_naive();
+        for range in [AnalyticsRange::Days365, AnalyticsRange::Days1095] {
+            let start = today - Duration::days(range.lookback_days().unwrap() - 1);
+            let mut h = PersistedAnalyticsHistory::default();
+            for day in [start, today] {
+                h.days.entry(ymd_str(day)).or_default().providers.entry(ProviderKind::Codex).or_default().local_tokens = 100;
+            }
+            let r = fixture_report(&mut h, &Default::default(), &[], range);
+            assert_eq!(r.chart_buckets[0].key, &ymd_str(start)[..7]);
+            assert_eq!(r.chart_buckets.iter().map(|b| b.tokens).sum::<u64>(), r.total_tokens_30d);
+        }
+    }
+
+    #[test]
+    fn account_move_preserves_overlap_and_pending_history_under_the_writer_lock() {
+        let fx = TranscriptFixture::new();
+        let path = fx.write("history.json", inflated_history(0, 0.0));
+        let mut cached = fixture_cache(&path);
+        let h = Arc::make_mut(&mut cached.history);
+        let day = h.days.get_mut("2026-12-05").unwrap();
+        day.accounts.insert("oauth".into(), DailyAccountArchive {
+            provider: ProviderKind::Codex, used_pct_delta: Some(5.0), monthly_sub_usd_snapshot: None,
+        });
+        day.providers.get_mut(&ProviderKind::Claude).unwrap().local_tokens += 10;
+        cached.needs_write = true;
+        let old = ["keep".to_owned()];
+        let transfer = |h: &mut PersistedAnalyticsHistory| move_account_days(h, &old, "oauth");
+        let lock = path.with_extension("json.lock");
+        fs::create_dir(&lock).unwrap();
+        assert!(!save_current_history(&path, &cached.history, &mut cached.disk));
+        assert!(update_archived_accounts(&path, Some(&mut cached), transfer).is_err());
+        assert_eq!(fs::read(&path).unwrap(), inflated_history(0, 0.0));
+        fs::remove_dir(lock).unwrap();
+        update_archived_accounts(&path, Some(&mut cached), transfer).unwrap();
+        let h = read_good_archive(&path).unwrap();
+        let day = &h.days["2026-12-05"];
+        assert_eq!((day.accounts.len(), day.accounts["oauth"].used_pct_delta, day.accounts["oauth"].monthly_sub_usd_snapshot), (1, Some(33.0), Some(100.0)));
+        assert_eq!(day.providers[&ProviderKind::Claude].local_tokens, 100);
+        assert!(!cached.needs_write && history_matches(&path, cached.disk));
+    }
+
+    #[test]
+    fn history_recovery_leaves_locked_and_newer_archives_in_place() {
+        let fx = TranscriptFixture::new();
+        let path = fx.write("history.json", "broken");
+        let writer = history_lock(&path, "json.lock").unwrap();
+        assert!(!load_history_archive(&path).2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+        drop(writer);
+        let newer = r#"{"schema_version":4,"new_days":[]}"#;
+        fx.write("history.json", newer);
+        assert!(!load_history_archive(&path).2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_sign_in_takes_over_the_archived_days_of_the_row_it_replaces() {
+        let store = |id: &str| PersistedStore { usage_ledger: HashMap::from([(id.to_owned(), ledger(&[(60, 40.0), (30, 60.0), (3, 20.0)]))]), ..Default::default() };
+        let mut h = PersistedAnalyticsHistory::default();
+        let before = fixture_report(&mut h, &store("local"), &[account("local", 200.0)], AnalyticsRange::Days90);
+        assert!(move_account_days(&mut h, &["local".to_owned()], "oauth"));
+        let after = fixture_report(&mut h, &store("oauth"), &[account("oauth", 200.0)], AnalyticsRange::Days90);
+        assert_eq!((after.by_account.len(), after.by_account[0].account_id.as_str()), (1, "oauth"));
+        // 61 days of a $200 plan.
+        assert_eq!((before.period_subscription_usd, after.period_subscription_usd), (400.8, 400.8));
     }
 
     #[test]

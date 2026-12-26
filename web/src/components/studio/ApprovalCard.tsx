@@ -3,6 +3,7 @@ import type { ApprovalRequest, ApprovalResolution, ProviderKind } from '../../ty
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { sendKeyLabel, useComposerGuard } from './composerInput';
 import { UnifiedDiff } from './DiffDrawer';
+import { watchWidth } from './paneScroll';
 import { ProviderMark } from './ProviderControlsBar';
 
 type Rank = 'allow' | 'allow_session' | 'decline' | 'cancel' | 'other';
@@ -36,23 +37,23 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   approval: ApprovalRequest; ko: boolean; disabled?: boolean; hotkeys?: boolean; resolve: (resolution: ApprovalResolution) => Promise<void>;
 }) {
   const t = (en: string, k: string) => (ko ? k : en);
-  const [answers, setAnswers] = useState<Record<string, string[]>>({}), [feedback, setFeedback] = useState(''), [op, setOp] = useState({ busy: false, resolved: false, error: '' });
+  const [answers, setAnswers] = useState(() => new Map<string, string[]>()), [feedback, setFeedback] = useState(''), [op, setOp] = useState({ busy: false, resolved: false, error: '' });
   const questions = approval.questions ?? [], asking = questions.length > 0, planning = approval.provider === 'claude' && approval.tool_name === 'ExitPlanMode';
   const labels: Record<Rank, string> = { allow: planning ? t('Approve & code', '플랜대로 진행') : asking ? t('Answer', '응답') : t('Allow', '허용'), allow_session: t('Allow for session', '이 세션에서 허용'), decline: planning ? t('No, keep planning', '아니요, 플랜 수정') : t('Decline', '거절'), cancel: t('Stop turn', '턴 중단'), other: '' };
   const choices = useMemo(() => {
     const raw = approval.options.length ? approval.options.map(o => ({ id: o.id, label: o.label })) : (asking ? ['accept', 'cancel'] : ['accept', 'accept_session', 'decline', 'cancel']).map(id => ({ id, label: id }));
     return raw.map(o => ({ ...o, rank: RANKS[o.id] ?? 'other' })).filter(o => !approval.suppress_always_allow_rule || (o.rank !== 'allow_session' && !/always/i.test(o.id))).sort((a, b) => ORDER.indexOf(a.rank) - ORDER.indexOf(b.rank));
   }, [approval.options, approval.suppress_always_allow_rule, asking]);
-  const complete = questions.every(q => answers[q.id]?.some(v => v.trim())), locked = disabled || op.busy || op.resolved;
+  const complete = questions.every(q => answers.get(q.id)?.some(v => v.trim())), locked = disabled || op.busy || op.resolved;
   const answering = (rank: Rank) => asking && rank !== 'decline' && rank !== 'cancel', allow = choices.find(o => o.rank === 'allow'), decline = choices.find(o => o.rank === 'decline');
-  const guard = useComposerGuard(), sending = useRef(false), [away, setAway] = useState(false), active = !!hotkeys && !disabled;
+  const guard = useComposerGuard('footer button'), sending = useRef(false), [away, setAway] = useState(false), active = !!hotkeys && !disabled;
   async function decide(decision: string, withAnswers: boolean) {
     if (locked || sending.current || (withAnswers && !complete)) return;
     const note = planning && decision === decline?.id ? feedback.trim() : '';
     sending.current = true; // stays set once resolved; the state above only updates on the next render
     setOp(s => ({ ...s, busy: true, error: '' }));
     try {
-      await resolve({ decision, revision: approval.revision, ...(withAnswers && { answers: Object.fromEntries(questions.map(q => [q.id, (answers[q.id] ?? []).filter(v => v.trim())])) }), ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }) });
+      await resolve({ decision, revision: approval.revision, ...(withAnswers && { answers: Object.fromEntries(questions.map(q => [q.id, (answers.get(q.id) ?? []).filter(v => v.trim())])) }), ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }) });
       setOp({ busy: false, resolved: true, error: '' });
     } catch (e) { sending.current = false; setOp(s => ({ ...s, busy: false, error: e instanceof Error ? e.message : String(e) })); }
   }
@@ -62,6 +63,8 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   const plan = typeof proposed === 'string' && proposed.trim() ? proposed : approval.description;
   const card = useRef<HTMLElement>(null), allowButton = useRef<HTMLButtonElement>(null), feedbackBox = useRef<HTMLInputElement>(null), latest = useRef({ decide, allow, decline, answering, feedback, guard });
   useLayoutEffect(() => { latest.current = { decide, allow, decline, answering, feedback, guard }; }); // only what is on screen
+  const [roomy, setRoomy] = useState(false);
+  useLayoutEffect(() => watchWidth(card.current, px => setRoomy(px > 460)), []);
   useEffect(() => {
     if (!active) return;
     const armedAt = performance.now() + ARM_MS;
@@ -105,10 +108,13 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   };
   const hint = (label: string) => hotkeys && <kbd aria-hidden="true" className={KEY_CLS + (away ? 'opacity-40' : '')}>{label}</kbd>;
   const keyProps = (keys: string) => (hotkeys ? { 'aria-keyshortcuts': keys, title: away ? t('Works outside text fields and the diff', '입력창·Diff 밖에서 동작') : undefined } : {});
-  const toggle = (id: string, value: string, many: boolean) => setAnswers(prev => { const cur = prev[id] ?? []; return { ...prev, [id]: !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value] }; });
+  const answer = (id: string, value: string, many = false) => setAnswers(prev => {
+    const cur = prev.get(id) ?? [];
+    return new Map(prev).set(id, !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value]);
+  });
   const skin = SKINS[approval.provider];
-  return <section ref={card} {...guard.formEvents} onKeyDownCapture={onKeyDownCapture} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`@container flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
-    <div className="min-h-16 space-y-2 overflow-y-auto p-2.5 @[461px]:space-y-3 @[461px]:p-4">
+  return <section ref={card} {...guard.formEvents} onKeyDownCapture={onKeyDownCapture} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
+    <div className={'min-h-16 overflow-y-auto ' + (roomy ? 'space-y-3 p-4' : 'space-y-2 p-2.5')}>
       <header className="space-y-1.5 border-b border-dashed border-[var(--border)] pb-2.5">
         <p className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--chat-accent-ink)]"><ProviderMark provider={approval.provider} size={15}/>{planning ? t('Claude’s plan', 'Claude의 플랜') : (asking ? skin.input : skin.ask)[ko ? 1 : 0]}</p>
         <h3 className={`text-[15px] font-semibold ${approval.provider === 'claude' ? 'font-serif' : ''}`}>{planning ? t('Ready to code?', '코드 작성을 시작할까요?') : approval.title}</h3>
@@ -123,24 +129,24 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
       </>}
       {approval.diff && <UnifiedDiff diff={approval.diff} ko={ko}/>}
       {questions.map(q => {
-        const many = !!q.multi_select, picked = answers[q.id] ?? [];
+        const many = !!q.multi_select, picked = answers.get(q.id) ?? [];
         return <fieldset key={q.id} disabled={locked} className="space-y-1.5">
           {q.header && <legend className="font-semibold">{q.header}</legend>}
           <p>{q.question}{many && <span className="ml-1.5 text-[var(--ink-muted)]">{t('(choose any)', '(여러 개 선택 가능)')}</span>}</p>
           {q.options.length ? <div className="flex flex-wrap gap-1.5">{q.options.map(o => <label key={o.label} title={o.description} className={OPT_CLS + 'rounded-[6px]'}>
-            <input type={many ? 'checkbox' : 'radio'} name={`${approval.approval_id}:${q.id}`} className="accent-[var(--chat-accent)]" checked={picked.includes(o.label)} onChange={() => toggle(q.id, o.label, many)}/>
+            <input type={many ? 'checkbox' : 'radio'} name={`${approval.approval_id}:${q.id}`} className="accent-[var(--chat-accent)]" checked={picked.includes(o.label)} onChange={() => answer(q.id, o.label, many)}/>
             <span>{o.label}{o.description && <small className="block max-w-64 text-[11px] font-normal text-[var(--ink-muted)]">{o.description}</small>}</span>
-          </label>)}</div> : <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={q.question} value={picked[0] ?? ''} onChange={e => setAnswers(p => ({ ...p, [q.id]: [e.target.value] }))} className={`block w-full ${INPUT_CLS}`}/>}
+          </label>)}</div> : <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={q.question} value={picked[0] ?? ''} onChange={e => answer(q.id, e.target.value)} className={`block w-full ${INPUT_CLS}`}/>}
         </fieldset>;
       })}
       {op.error && <p role="alert" className="text-[var(--danger-ink)]">{op.error}</p>}
     </div>
-    <footer className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-dashed border-[var(--border)] px-2.5 py-2 @[461px]:gap-2 @[461px]:px-4">
+    <footer className={'flex shrink-0 flex-wrap items-center border-t border-dashed border-[var(--border)] py-2 ' + (roomy ? 'gap-2 px-4' : 'gap-1.5 px-2.5')}>
       {choices.map(o => {
         if (planning && o === decline) return null;
         const withAnswers = answering(o.rank), dropsNote = planning && !!feedback.trim() && o.rank !== 'decline' && o.rank !== 'cancel'; // only a decline carries the note
         return <button key={o.id} ref={o === allow ? allowButton : undefined} type="button" data-tone={o.rank === 'decline' ? 'danger' : undefined} {...(o === allow ? keyProps('Meta+Enter Control+Enter') : o === decline ? keyProps('Escape') : {})} {...(dropsNote ? { title: t('Send or clear your note first', '작성한 수정 내용을 먼저 보내거나 지우세요') } : {})}
-          className={STYLES[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.btn)} disabled={locked || (withAnswers && !complete) || dropsNote} onClick={e => { if (e.detail < 2) void decide(o.id, withAnswers); /* a double click may land on the next approval */ }}>
+          className={STYLES[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.btn)} disabled={locked || (withAnswers && !complete) || dropsNote} onClick={e => { if (!e.defaultPrevented && e.detail < 2) void decide(o.id, withAnswers); /* a double click may land on the next approval */ }}>
           {labels[o.rank] || o.label}{o === allow && hint(sendKeyLabel('mod_enter'))}{o === decline && hint('Esc')}
         </button>;
       })}

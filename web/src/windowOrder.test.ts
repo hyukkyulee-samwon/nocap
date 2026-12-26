@@ -57,7 +57,33 @@ const {
   isWindowResetElapsed,
   orderQuotaWindows,
   resolveSession5hMode,
+  ticker,
 } = await import('./utils');
+
+test('a shared clock keeps its subscription across renders and refreshes on the first reader after a pause', async () => {
+  const clock = ticker(10);
+  let calls = 0;
+  setSystemTime(1000);
+  let tick!: () => void;
+  const next = new Promise<void>(resolve => { tick = resolve; });
+  const leave = clock.subscribe(() => { calls++; tick(); });
+  try {
+    expect(clock.getSnapshot()).toBe(1000);
+    setSystemTime(2000);
+    expect(ticker(10).subscribe).toBe(clock.subscribe);
+    expect(ticker(10).getSnapshot).toBe(clock.getSnapshot);
+    expect(ticker(20).subscribe).not.toBe(clock.subscribe);
+    const second = clock.subscribe(() => calls++);
+    expect(clock.getSnapshot()).toBe(1000);
+    second(); await next;
+    expect(clock.getSnapshot()).toBe(2000);
+    expect(calls).toBe(1);
+    leave();
+    setSystemTime(90000);
+    const resume = clock.subscribe(() => calls++);
+    try { expect(clock.getSnapshot()).toBe(90000); } finally { resume(); }
+  } finally { leave(); setSystemTime(); }
+});
 
 // ── Fixtures (matching real backend shapes from src/providers/{antigravity,codex,claude}.rs) ──
 const SESSION = 5 * 3_600; // 18_000s
@@ -244,6 +270,17 @@ function renderRows(account: PublicAccount): RenderedRow[] {
     };
   });
 }
+
+test('a card without a burn pace hides its workflow path in privacy mode', () => {
+  const account = makeAccount('codex', []);
+  account.token_estimate.total_available_tokens = 100;
+  account.native_app_note = '/Users/owner/private-project';
+  const render = (privacy: boolean) => renderToStaticMarkup(reactActual.createElement(AccountCard, {
+    account, lang: 'en', privacy, refreshing: false, actions,
+  }));
+  expect(render(false).includes(account.native_app_note)).toBe(true);
+  expect(render(true).includes(account.native_app_note)).toBe(false);
+});
 
 const rowLabels = (account: PublicAccount): string[] => renderRows(account).map(row => row.label);
 

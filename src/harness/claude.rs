@@ -22,6 +22,8 @@ const MODELS_REPROBE_AFTER_SECS: u64 = 6 * 3600;
 /// After an attempt (successful or not) against the same CLI version, unforced probes wait this long.
 const PROBE_RETRY_BACKOFF: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// Giving up tells the user that the CLI is broken, and a busy Mac can take many seconds to start it.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 const PROBE_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n";
 
 /// On-disk snapshot of the last model/command catalog the Claude CLI advertised, so the picker is right at startup.
@@ -142,7 +144,7 @@ impl ClaudeManager {
             .map(|(_, v)| v.clone());
         if let Some(v) = known { return Ok(v); }
         let out = timeout(
-            Duration::from_secs(5),
+            VERSION_TIMEOUT,
             cli_command(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output(),
         ).await;
         let version = match out {
@@ -691,7 +693,10 @@ impl Stream {
             }
             Some("content_block_start") => {
                 let bid = { let s = self.blocks(lane); s.uncommitted.push_back(index); s.block_id(index, b) };
-                let i = self.make_block(bid, turn, lane.parent(), b);
+                let mut i = self.make_block(bid, turn, lane.parent(), b);
+                if let Lane::Helper(agent) = lane && i.kind == ChatItemKind::Message {
+                    i.metadata["agent_id"] = json!(agent);
+                }
                 if !empty_artifact(&i) { m.publish_event(id, turn, Payload::ItemUpserted { item: i }); }
             }
             Some("content_block_delta") => {
@@ -703,7 +708,15 @@ impl Stream {
                 };
                 let item_id = {
                     let s = self.blocks(lane);
-                    if !s.ids.contains_key(&index) { s.uncommitted.push_back(index); }
+                    if !s.ids.contains_key(&index) {
+                        s.uncommitted.push_back(index);
+                        // Without a block start the reducer would create a top-level answer from this delta.
+                        if is_text && let Lane::Helper(agent) = lane {
+                            let mut i = item(s.block_id(index, b), turn, ChatItemKind::Message, json!({"agent_id":agent}));
+                            i.text = delta;
+                            return m.publish_event(id, turn, Payload::ItemUpserted { item: i });
+                        }
+                    }
                     s.block_id(index, b)
                 };
                 let ev = if is_text { Payload::TextDelta { item_id, delta } } else { Payload::ReasoningDelta { item_id, delta } };
@@ -1451,6 +1464,10 @@ done
             stream(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}})),
             emit(json!({"type":"stream_event","parent_tool_use_id":null,"agent_id":"a1","event":{"type":"message_start","message":{"id":"h1","model":OPUS}}})),
             last(Some("a1"), "h1", OPUS, json!({"type":"text","text":"ok"})),
+            emit(json!({"type":"stream_event","agent_id":"a2","event":{"type":"message_start","message":{"id":"h2"}}})),
+            emit(json!({"type":"stream_event","agent_id":"a2","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}})),
+            emit(json!({"type":"stream_event","agent_id":"a2","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}})),
+            emit(json!({"type":"stream_event","agent_id":"a2","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"unannounced"}}})),
             stream(json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}})),
             last(None, "m1", SONNET, json!({"type":"text","text":"Hello"})),
             ends(), "cat >/dev/null\n".into(),
@@ -1462,7 +1479,10 @@ done
         let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
         assert_eq!(done.items.iter().filter(|i| i.role != ChatRole::User).map(|i| (i.id.as_str(), i.kind, i.text.as_str())).collect::<Vec<_>>(), [
             ("m1:0", ChatItemKind::Reasoning, "Hm"), ("m1:1", ChatItemKind::Message, "Hello"), ("h1:0", ChatItemKind::Message, "ok"),
+            ("h2:0", ChatItemKind::Message, "partial"), ("h2:1", ChatItemKind::Message, "unannounced"),
         ]);
+        let copied = handover(&done, None).unwrap();
+        assert!(copied.contains("[User]\nhi\n\n[Assistant]\nHello\n--- end"));
         assert_eq!(models_shown(&m, &id), ["haiku", HAIKU, SONNET]);
         m.shutdown().await;
     }

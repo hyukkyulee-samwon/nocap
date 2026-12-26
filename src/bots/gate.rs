@@ -7,7 +7,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::advisor;
 use crate::models::{
@@ -205,6 +205,21 @@ pub fn evaluate_gate_with_active(
         .unwrap_or(GateDenyReason::NoMatchingAccounts);
 
     GateDecision::deny(primary_reason, candidates, ctx.now)
+}
+
+pub(super) fn stale_quota_accounts(decision: &GateDecision) -> Vec<&str> {
+    use GateDenyReason::*;
+    if decision.admitted || matches!(decision.deny_reason, Some(
+        BotDisabled | AlreadyRunning | InBackoff | OutsideActiveHours | DailyRunCapReached | DailySpendCapReached
+    )) {
+        return Vec::new();
+    }
+    // Another account's denial can outrank stale quota in the summary.
+    let mut seen = HashSet::new();
+    decision.candidates.iter()
+        .filter(|c| c.deny_reason == Some(StaleQuota) && seen.insert(c.account_id.as_str()))
+        .map(|c| c.account_id.as_str())
+        .collect()
 }
 
 fn sanitize_pct(value: f64, fallback: f64) -> f64 {
@@ -1271,6 +1286,16 @@ mod tests {
         assert!(!dec_stale.admitted);
         assert_eq!(dec_stale.deny_reason, Some(GateDenyReason::StaleQuota));
         assert_eq!(dec_stale.candidates[0].quota_age_secs, Some(901));
+        for reason in [GateDenyReason::BotDisabled, GateDenyReason::AlreadyRunning, GateDenyReason::InBackoff,
+            GateDenyReason::OutsideActiveHours, GateDenyReason::DailyRunCapReached, GateDenyReason::DailySpendCapReached] {
+            let denied = GateDecision::deny(reason, dec_stale.candidates.clone(), now());
+            assert!(stale_quota_accounts(&denied).is_empty());
+        }
+        for reason in [GateDenyReason::QuotaDepletedOrBankedTrap, GateDenyReason::BelowProtectedCapacity,
+            GateDenyReason::Session5hHeadroomLow, GateDenyReason::TriggerConditionUnmet] {
+            let denied = GateDecision::deny(reason, dec_stale.candidates.clone(), now());
+            assert_eq!(stale_quota_accounts(&denied), ["acc-stale"]);
+        }
 
         // Exact boundary (900s == 900s) passes
         let mut exact_age = store_stale.accounts[0].clone();

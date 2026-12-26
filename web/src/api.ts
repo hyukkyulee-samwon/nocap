@@ -24,16 +24,34 @@ export class HttpError extends Error {
 const TIMEOUT = 30_000;
 const SLOW = 180_000;
 const etagCache = new Map<string, { etag: string; data: unknown }>();
-const inflightGet = new Map<string, Promise<unknown>>();
+const inflightGet = new Map<string, { run: Promise<unknown>; ctrl: AbortController }>();
+let capabilityAccounts: string | undefined;
+const dashboardPath = (lang: Lang) => `/api/dashboard?lang=${lang}`;
+
+export function invalidateDashboard() {
+  for (const lang of ['en', 'ko'] as const) {
+    const path = dashboardPath(lang);
+    inflightGet.get(path)?.ctrl.abort();
+    inflightGet.delete(path);
+    etagCache.delete(path);
+  }
+  // Let older reports finish so a pending range change doesn't treat invalidation as a failure.
+  for (const path of inflightGet.keys()) if (path.startsWith('/api/analytics?')) inflightGet.delete(path);
+  inflightGet.delete('/api/api-credits/status');
+}
+
+export function affectsDashboard(path: string) {
+  return /^\/api\/(accounts|discover|refresh|api-credits|news|promos|prefs|settings|policies|notifications|auto-start-5h|auto-redeem-banked|auto-failover|oauth\/sessions\/[^/]+\/code)(?:[/?]|$)/.test(path);
+}
 
 async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT): Promise<T> {
   const isGet = !init?.method || init.method === 'GET';
   if (isGet && !init?.signal) {
     const active = inflightGet.get(path);
-    if (active) return active as Promise<T>;
+    if (active) return active.run as Promise<T>;
   }
+  const ctrl = new AbortController();
   const run = (async (): Promise<T> => {
-    const ctrl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
     const outer = init?.signal;
@@ -43,6 +61,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
       const cached = isGet ? etagCache.get(path) : undefined;
       const headers: Record<string, string> = { ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...(cached ? { 'If-None-Match': cached.etag } : {}), ...(init?.headers as Record<string, string> | undefined) };
       const res = await fetch(path, { ...init, headers, signal: ctrl.signal });
+      ctrl.signal.throwIfAborted();
       if (res.status === 304 && cached) return cached.data as T;
       if (!res.ok) {
         let msg = `HTTP ${res.status}`;
@@ -50,6 +69,8 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
         throw new HttpError(res.status, msg);
       }
       const text = await res.text();
+      ctrl.signal.throwIfAborted();
+      if (!isGet && affectsDashboard(path)) invalidateDashboard();
       const data = text ? (JSON.parse(text) as T) : (undefined as T);
       const etag = isGet ? res.headers.get('etag') : null;
       if (etag) {
@@ -63,8 +84,8 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
     } finally { clearTimeout(timer); outer?.removeEventListener('abort', fwd); }
   })();
   if (isGet && !init?.signal) {
-    inflightGet.set(path, run);
-    run.finally(() => { if (inflightGet.get(path) === run) inflightGet.delete(path); });
+    inflightGet.set(path, { run, ctrl });
+    return run.finally(() => { if (inflightGet.get(path)?.run === run) inflightGet.delete(path); });
   }
   return run;
 }
@@ -109,7 +130,13 @@ export const api = {
   previewRelayHandoff: (req: RelayPreviewRequest) => request<RelayPreview>('/api/relay/preview', post(req)),
   executeRelayHandoff: (req: RelayExecuteRequest) => request<RelayExecuteReply>('/api/relay/execute', post(req), SLOW),
 
-  getHarnessCapabilities: () => request<ProviderCapabilities[]>('/api/harness/capabilities'),
+  getHarnessCapabilities: (accounts?: string) => {
+    // Concurrent probes can share a GET only while the same accounts are active.
+    const path = '/api/harness/capabilities';
+    if (accounts !== capabilityAccounts) inflightGet.delete(path);
+    capabilityAccounts = accounts;
+    return request<ProviderCapabilities[]>(path);
+  },
   getHarnessCommands: (provider: ProviderKind, cwd?: string) => request<SlashCommandInfo[]>(`/api/harness/commands?${new URLSearchParams(cwd ? { provider, cwd } : { provider })}`),
   getHarnessFiles: (cwd: string, q: string) => request<WorkspaceFileEntry[]>(`/api/harness/files?${new URLSearchParams({ cwd, q })}`),
   uploadAttachment: (body: { name: string; mime: string; data_base64: string }) => request<AttachmentUploadResponse>('/api/harness/attachments', post(body)),
@@ -118,6 +145,7 @@ export const api = {
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body)),
   getHarnessThread: (id: string) => request<ThreadSnapshot>(tp(id)),
+  closeHarnessThread: (id: string) => request<{ ok: boolean }>(tp(id), del()),
   getThreadRecovery: (id: string, signal?: AbortSignal) =>
     request<ThreadRecoveryReply>(`${tp(id)}/recovery`, signal ? { signal } : undefined),
   recoverThread: (id: string, body: ThreadRecoverReq) => {
@@ -153,20 +181,24 @@ export const api = {
   revokeRemoteDevice: (id: string) => request<{ ok: boolean; status: RemoteStatus }>(`/api/remote/devices/${enc(id)}`, del()),
   updateRemoteDevicePermissions: (deviceId: string, body: { allow_write?: boolean; allow_approvals?: boolean }) => request<RemoteDeviceInfo>(`/api/remote/devices/${enc(deviceId)}`, patch(body)),
 
-  getDashboard: (lang: Lang = 'en') => request<DashboardResponse>(`/api/dashboard?lang=${lang}`),
+  getDashboard: (lang: Lang = 'en') => request<DashboardResponse>(dashboardPath(lang)),
   refreshAll: (lang: Lang = 'en') => request<DashboardResponse>(`/api/refresh?lang=${lang}`, post(), SLOW),
   refreshOne: (id: string, lang: Lang = 'en') => request<DashboardResponse>(ap(id, `/refresh?lang=${lang}`), post(), SLOW),
   discoverLocal: (includeKeychain = true, lang: Lang = 'en') => request<{ added: number; updated: number; dashboard: DashboardResponse }>(`/api/discover?lang=${lang}`, post({ include_keychain: includeKeychain, lang }), SLOW),
   createManualAccount: (payload: { provider: ProviderKind; label: string; email?: string; plan?: string; native_app_note?: string; billing: BillingInfo; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null; manual_banked_resets: BankedResetCredit[] }) => request<{ id: string }>('/api/accounts', post(payload)),
-  patchAccount: (id: string, payload: { label?: string; plan?: string; native_app_note?: string; preferred_browser?: string; task_tags?: string[]; enabled?: boolean; billing?: BillingInfo; auto_renew?: boolean; manual_banked_resets?: BankedResetCredit[]; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null }) => request<void>(ap(id), patch(payload)),
+  patchAccount: (id: string, payload: { label?: string; plan?: string; native_app_note?: string; preferred_browser?: string; task_tags?: string[]; enabled?: boolean; billing?: Omit<BillingInfo, 'auto_renew'>; auto_renew?: boolean; reset_renewal?: boolean; preserve_renewal_dates?: boolean; manual_banked_resets?: BankedResetCredit[]; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null }) => request<void>(ap(id), patch(payload)),
   deleteAccount: (id: string) => request<void>(ap(id), del()),
 
   refreshNews: () => request<NewsSnapshot>('/api/news/refresh', post(), SLOW),
   addPromo: (payload: { provider: ProviderKind | null; title: string; description: string; event_type: string; expires_at?: string | null; url?: string | null }) => request<PromoEvent>('/api/promos', post(payload)),
   deletePromo: (id: string) => request<void>(`/api/promos/${enc(id)}`, del()),
 
-  startOAuth: (provider: ProviderKind, label?: string) => request<OAuthSessionView>('/api/oauth/start', post({ provider, label: label?.trim() || null })),
-  pollOAuth: (id: string) => request<OAuthSessionView>(`/api/oauth/sessions/${enc(id)}`),
+  startOAuth: (provider: ProviderKind, label?: string, lang?: Lang) => request<OAuthSessionView>('/api/oauth/start', post({ provider, label: label?.trim() || null, lang })),
+  pollOAuth: async (id: string) => {
+    const session = await request<OAuthSessionView>(`/api/oauth/sessions/${enc(id)}`);
+    if (session.status === 'completed') invalidateDashboard();
+    return session;
+  },
   submitOAuthCode: (id: string, code: string) => request<{ account_id: string; label: string }>(`/api/oauth/sessions/${enc(id)}/code`, post({ code }), SLOW),
   openOAuthInBrowser: (id: string, browser: string) => request<{ ok: boolean; browser?: string }>(`/api/oauth/sessions/${enc(id)}/open`, post({ browser })),
   getBrowsers: () => request<InstalledBrowser[]>('/api/browsers'),
@@ -220,7 +252,7 @@ export const api = {
         live_activity?: string | null; revision?: number;
       } | null;
     }> }>(`/api/sessions/search?q=${enc(q)}&limit=${limit}&include_agents=${includeAgents}${provider && provider !== 'all' ? `&provider=${enc(provider)}` : ''}`),
-  getSessionDetail: (provider: ProviderKind, id: string) => request<SessionDetail>(`/api/sessions/${enc(provider)}/${enc(id)}`),
+  getSessionDetail: (provider: ProviderKind, id: string, full = false) => request<SessionDetail>(`/api/sessions/${enc(provider)}/${enc(id)}${full ? '?full=1' : ''}`),
   openNativeApp: (payload: { provider: ProviderKind; prompt?: string; app_override?: string; resume_id?: string | null; cwd?: string | null; auto_paste?: boolean; auto_send?: boolean }) => request<OpenNativeAppResp>('/api/sessions/open', post(payload), SLOW),
   stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) => request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', post(payload)),
 
@@ -232,7 +264,7 @@ export const api = {
   getUpdateStatus: () => request<UpdateStatus>('/api/update/status'),
   checkUpdates: (force = false) => request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`, undefined, SLOW),
   applyUpdate: () => request<UpdateStatus>('/api/update/apply', post(), SLOW),
-  setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) => request<UpdateStatus>('/api/update/prefs', patch(prefs)),
+  setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) => request<UpdateStatus>(`/api/update/prefs?lang=${globalThis.document?.documentElement.lang === 'ko' ? 'ko' : 'en'}`, patch(prefs)),
 
   activateCodexAccount: (id: string, lang: Lang = 'en') => request<ActivateResp>(ap(id, `/activate-codex?lang=${lang}`), post(), SLOW),
   activateClaudeAccount: (id: string, lang: Lang = 'en') => request<ActivateResp>(ap(id, `/activate-claude?lang=${lang}`), post(), SLOW),
@@ -257,7 +289,7 @@ export const api = {
   deleteAccountAdminApiKey: (accountId: string, lang: Lang = 'en') => request<CreditResp>(ap(accountId, `/admin-api-key?lang=${lang}`), del(), SLOW),
   syncAccountApiCredits: (accountId: string, lang: Lang = 'en') => request<CreditResp & { live_spent_usd: number }>(ap(accountId, `/api-credits/sync?lang=${lang}`), post(), SLOW),
   syncAllApiCredits: (lang: Lang = 'en') => request<CreditResp & { synced: number; errors: number }>(`/api/api-credits/sync?lang=${lang}`, post(), SLOW),
-  runApiStudio: (payload: StudioRunRequest, signal?: AbortSignal) => request<StudioRunResponse>('/api/api-credits/run', { ...post(payload), signal }, SLOW),
+  runApiStudio: (payload: StudioRunRequest, signal?: AbortSignal, lang: Lang = 'en') => request<StudioRunResponse>(`/api/api-credits/run?lang=${lang}`, { ...post(payload), signal }, SLOW),
 
   getAnalytics: (range: '30d' | '90d' | '365d' | 'all' = '30d') => request<UsageAnalytics>(`/api/analytics?range=${enc(range)}`, undefined, SLOW),
   exportAnalyticsFile: (range: '30d' | '90d' | '365d' | 'all', format: 'csv' | 'json') => request<{ ok: boolean; path: string; filename: string }>(`/api/analytics/export?range=${enc(range)}&format=${format}`, post(), SLOW),
@@ -268,8 +300,14 @@ export const api = {
 
   getVaultStatus: () => request<VaultStatusResponse>('/api/vault/status'),
   syncVault: (force = false) => request<VaultSyncResult>('/api/vault/sync', post({ force }), SLOW),
-  updateVaultSettings: (body: { auto_sync?: boolean; redact_secrets?: boolean; sync_interval_mins?: number }) =>
-    request<VaultStatusResponse>('/api/vault/settings', patch(body)),
+  updateVaultSettings: async (body: { auto_sync?: boolean; redact_secrets?: boolean; sync_interval_mins?: number }) => {
+    const status = await request<VaultStatusResponse>('/api/vault/settings', patch(body));
+    if (body.redact_secrets !== undefined) {
+      // An ongoing search uses the redaction setting from when it started.
+      for (const path of inflightGet.keys()) if (path.startsWith('/api/vault/search?')) inflightGet.delete(path);
+    }
+    return status;
+  },
   searchVault: (q: string, provider?: string, limit = 30) => {
     const params = new URLSearchParams({ q, limit: String(limit) });
     if (provider && provider !== 'all') params.set('provider', provider);

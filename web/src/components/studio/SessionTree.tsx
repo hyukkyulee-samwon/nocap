@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import { Archive, ArrowUpRight, ChevronRight, Columns2, FolderGit2, GitBranch, Plus, Trash2 } from 'lucide-react';
 import type { HarnessThreadSummary, ProviderKind, SessionSummary } from '../../types';
+import { privateChatTitle } from '../../utils';
 import { ProviderMark, providerStyle } from './ProviderControlsBar';
 import { formatRelativeTime, StatusDot, useStoredState } from './sessionChrome';
 
@@ -18,7 +19,7 @@ export interface OrcaHerdrSidebarProps {
 
 const WS_PROVIDERS: ProviderKind[] = ['codex', 'claude', 'antigravity'];
 const GENERAL = '워크스페이스 없음', GENERAL_KEY = 'project:', ROWS_SHOWN = 6, OPEN_DEFAULT = 4, ARCHIVE_MS = 14 * 86_400_000;
-const WT_RE = /^(.*?)\/(?:\.nocap-worktrees|\.claude\/worktrees)\/([^/]+)/;
+const WT_RE = /\/(\.nocap-worktrees|\.claude\/+worktrees)\/+(?:\.\/+)*([^/]+)/g;
 const rankOf: Record<AgentStatus, number> = { needs_you: 0, working: 1, done: 2, idle: 3 };
 const filterLbl: Record<ProviderFilter, [string, string]> = { all: ['All', '전체'], codex: ['Codex', 'Codex'], claude: ['Claude', 'Claude'], antigravity: ['AGY', 'AGY'] };
 const normP = (raw?: string | null) => (raw ?? '').normalize('NFC').trim();
@@ -29,9 +30,24 @@ const readProjects = (r: string | null): Record<string, boolean> => { const p: u
 const toggleIn = (id: string) => (prev: ReadonlySet<string>) => { const n = new Set(prev); if (!n.delete(id)) n.add(id); return n; };
 
 export const stripMarkdownPreview = (raw: string) => raw.replace(/```[\s\S]*?```/g, ' [code] ').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*_`#>~]+/g, '').replace(/\s+/g, ' ').trim();
-export function detectWorktree(cwd?: string | null) { const m = cwd ? WT_RE.exec(cwd.normalize('NFC')) : null; return m ? { slug: m[2], repoRoot: m[1] } : null; }
-const repoRoot = (cwd: string | null) => (cwd ? (detectWorktree(cwd)?.repoRoot ?? cwd).normalize('NFC').replace(/\/+$/, '') || '/' : null);
-const managedWt = (cwd: string | null) => { if (!cwd?.startsWith('/') || /\/\.{1,2}(?:\/|$)/.test(cwd)) return null; const m = WT_RE.exec(cwd); return m && m[0].endsWith('/.nocap-worktrees/' + m[2]) ? m[0] : null; };
+export function detectWorktree(cwd?: string | null) {
+  if (!cwd) return null;
+  let repoRoot: string | undefined, slug = '', managed: string | null = null;
+  const enclosing: string[] = [];
+  // Group by the first checkout, act on the last, and protect all managed ancestors.
+  for (const m of cwd.matchAll(WT_RE)) {
+    repoRoot ??= cwd.slice(0, m.index).normalize('NFC');
+    slug = m[2];
+    managed = m[1] === '.nocap-worktrees' ? cwd.slice(0, m.index + m[0].length) : null;
+    if (managed) enclosing.push(managed);
+  }
+  if (repoRoot === undefined) return null;
+  if (!cwd.startsWith('/') || /\/\.{1,2}(?:\/|$)/.test(cwd)) managed = null;
+  return { slug: slug.normalize('NFC'), repoRoot, managed, enclosing };
+}
+const repoRoot = (cwd: string | null, wt: ReturnType<typeof detectWorktree>) => (cwd ? (wt?.repoRoot ?? cwd).normalize('NFC').replace(/\/+$/, '') || '/' : null);
+export const managedWt = (cwd: string | null) => detectWorktree(cwd)?.managed ?? null;
+const worktreeKey = (path: string) => path.normalize('NFC').replace(/\/(?:\.?\/)+/g, '/');
 const threadState = (t: HarnessThreadSummary): { state: RowState; approvals: number } => {
   const approvals = t.pending_approval_count || (t.status === 'needs_approval' ? 1 : 0);
   return approvals ? { state: 'approval', approvals } : { state: t.active_turn_id || t.status === 'running' || t.status === 'stopping' ? 'streaming' : 'live', approvals: 0 };
@@ -94,7 +110,7 @@ interface ActionsRef { onOpen: (r: ChatRow) => void; onOpenSplit?: (r: ChatRow) 
 interface RowProps { row: ChatRow; status: AgentStatus; timeLabel: string; selected: boolean; pane?: Pane; hasSplit: boolean; cleanupRoot: string | null; projectLabel?: string; inbox?: boolean; ko: boolean; privacy: boolean; actionsRef: RefObject<ActionsRef>; }
 
 const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, selected, pane, hasSplit, cleanupRoot, projectLabel, inbox, ko, privacy, actionsRef }: RowProps) {
-  const name = providerStyle[row.provider].short, title = privacy ? (ko ? `${name} 대화` : `${name} chat`) : row.title || (ko ? '새 대화' : 'New chat');
+  const name = providerStyle[row.provider].short, title = privacy ? privateChatTitle(name, ko) : row.title || (ko ? '새 대화' : 'New chat');
   const wt = inbox ? null : detectWorktree(row.cwd), session = inbox ? undefined : row.session, hasActions = hasSplit || !!session || !!cleanupRoot;
   const latest = () => actionsRef.current.rowByKey.get(row.key) ?? row;
   const onClick = (e: MouseEvent) => (e.altKey && actionsRef.current.onOpenSplit ? actionsRef.current.onOpenSplit : actionsRef.current.onOpen)(latest());
@@ -144,7 +160,8 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
   const [folded, setFolded] = useStoredState('nocap-sessions-collapsed-workspaces', readProjects, JSON.stringify);
   const [inboxOpen, setInboxOpen] = useState(true), [unfolded, setUnfolded] = useState<ReadonlySet<string>>(() => new Set());
   const [archives, setArchives] = useState<ReadonlySet<string>>(() => new Set()), [autoFolded, setAutoFolded] = useState<ReadonlySet<string>>(() => new Set());
-  const active = filter ?? ownFilter, hasRemove = !!onRemoveWorktree, hasSplit = !!onOpenSplit;
+  // A search hides chats, also one that is working in the same worktree.
+  const active = filter ?? ownFilter, hasRemove = !!onRemoveWorktree && !searching, hasSplit = !!onOpenSplit;
   const setFilter = (next: ProviderFilter) => { setOwnFilter(next); onFilterChange?.(next); };
   const index = useMemo(() => {
     const counts: Record<ProviderFilter, number> = { all: rows.length, codex: 0, claude: 0, antigravity: 0 };
@@ -155,18 +172,18 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
       counts[r.provider]++; rowByKey.set(r.key, r);
       const st = classifyRow(r, unreadDoneIds); statusByKey.set(r.key, st);
       if (st === 'needs_you') inbox.needsYou.push(r); else if (st === 'working') inbox.working.push(r); else if (st === 'done') inbox.done.push(r);
-      const root = repoRoot(r.cwd); rootByKey.set(r.key, root);
+      const wt = detectWorktree(r.cwd), root = repoRoot(r.cwd, wt); rootByKey.set(r.key, root);
       if (!labels.has(root)) labels.set(root, { name: root ? (isScratch(root) ? 'Scratch' : baseName(root)) || root : GENERAL });
-      if (root) { const name = normP(r.project), prio = detectWorktree(r.cwd) ? 1 : 2; if (name && name !== baseName(root) && name !== normP(baseName(r.cwd)) && prio > (aliasPrio.get(root) ?? 0)) { labels.set(root, { name }); aliasPrio.set(root, prio); } }
+      if (root) { const name = normP(r.project), prio = wt ? 1 : 2; if (name && name !== baseName(root) && name !== normP(baseName(r.cwd)) && prio > (aliasPrio.get(root) ?? 0)) { labels.set(root, { name }); aliasPrio.set(root, prio); } }
       if (hasRemove) {
-        if (st !== 'idle') for (const c of [r.cwd, r.thread?.cwd]) { const w = managedWt(c ?? null); if (w) busyWt.add(w.normalize('NFC')); }
-        const w = managedWt(r.cwd); if (w) wtList.push([r.key, w]);
+        if (st !== 'idle') for (const tree of [wt, detectWorktree(r.thread?.cwd)]) for (const w of tree?.enclosing ?? []) busyWt.add(worktreeKey(w));
+        if (wt?.managed) wtList.push([r.key, wt.managed]);
       }
     }
     const nameN = new Map<string, number>(), sufN = new Map<string, number>(), suf = (r: string) => r.split('/').slice(-2).join('/');
     for (const [r, { name }] of labels) { nameN.set(name, (nameN.get(name) ?? 0) + 1); if (r) sufN.set(suf(r), (sufN.get(suf(r)) ?? 0) + 1); }
     for (const [r, l] of labels) if (r && nameN.get(l.name)! > 1) { const s = suf(r); l.pathHint = sufN.get(s) === 1 ? s : r; }
-    const cleanupByKey = new Map<string, string>(); for (const [k, w] of wtList) if (!busyWt.has(w.normalize('NFC'))) cleanupByKey.set(k, w);
+    const cleanupByKey = new Map<string, string>(); for (const [k, w] of wtList) if (!busyWt.has(worktreeKey(w))) cleanupByKey.set(k, w);
     return { counts, inbox, statusByKey, rootByKey, rowByKey, labels, cleanupByKey };
   }, [rows, unreadDoneIds, hasRemove]);
   const groups = useMemo(() => {

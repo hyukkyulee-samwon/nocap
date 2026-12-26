@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FocusEvent, type Ref } from 'react';
+import { memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type FocusEvent, type Ref } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -25,6 +25,47 @@ export interface NeedsYouInboxHandle {
   activateItem: (id: string) => void;
 }
 
+export interface NeedsYouHighlight { id: string; seq: number }
+
+export function needsYouExpiryLabel(item: Pick<NeedsYouItem, 'worktree_path'>, lang: Lang) {
+  const txt = BOTS_TEXT[lang];
+  return item.worktree_path?.trim() ? txt.nyChangesDeletedIn : txt.nyExpiresIn;
+}
+
+export function needsYouHighlightAction({ seq }: NeedsYouHighlight, missing: boolean, widenedFor: number | null, revealedFor: number | null) {
+  if (seq === revealedFor) return null;
+  if (!missing) return 'reveal';
+  return seq === widenedFor ? null : 'widen';
+}
+
+type Notes = ReadonlyMap<string, string>;
+export function pendingDecisionNotes(notes: Notes, items: readonly Pick<NeedsYouItem, 'id' | 'status'>[]): Notes {
+  if (!notes.size) return notes;
+  const pending = new Set(items.filter(i => i.status === 'pending').map(i => i.id));
+  const kept = new Map([...notes].filter(([id]) => pending.has(id)));
+  return kept.size === notes.size ? notes : kept;
+}
+
+// In memory only. The inbox unmounts on tab changes and a response can finish while it is gone.
+let drafts: Notes = new Map();
+const listeners = new Set<() => void>();
+function publishNotes(next: Notes) {
+  if (next === drafts) return;
+  drafts = next;
+  listeners.forEach(fn => fn());
+}
+export const decisionNotes = {
+  read: () => drafts,
+  subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+  write(id: string, text: string) {
+    if ((drafts.get(id) ?? '') === text) return;
+    const next = new Map(drafts);
+    if (text) next.set(id, text); else next.delete(id);
+    publishNotes(next);
+  },
+  prune(items: readonly NeedsYouItem[]) { publishNotes(pendingDecisionNotes(drafts, items)); },
+};
+
 export interface NeedsYouInboxProps {
   ref?: Ref<NeedsYouInboxHandle>;
   items: readonly NeedsYouItem[];
@@ -33,7 +74,7 @@ export interface NeedsYouInboxProps {
   lang: Lang;
   privacy: boolean;
   presentationMode: boolean;
-  highlightId?: string | null;
+  highlight?: NeedsYouHighlight | null;
   busyKeys?: ReadonlySet<string>;
   botIndexById?: ReadonlyMap<string, number>;
   /** `items` holds only the matches of a text search over `totalCount` items. */
@@ -248,7 +289,7 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
   lang,
   privacy,
   presentationMode,
-  highlightId,
+  highlight,
   busyKeys,
   botIndexById,
   hasActiveSearch = false,
@@ -262,7 +303,8 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
   onRespond,
   onOpenBotRuns,
 }: NeedsYouInboxProps) {
-  const [notes, setNotes] = useState<Record<string, string>>({});
+  const notes = useSyncExternalStore(decisionNotes.subscribe, decisionNotes.read, decisionNotes.read);
+  const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null);
   const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>({});
   const headingPrefix = useId();
   const txt = BOTS_TEXT[lang];
@@ -280,29 +322,25 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
     },
   }), [items, onOpenBotRuns, privacy]);
 
-  // Widen to the full history once per highlight, so a later manual switch back to "pending" sticks.
-  // An item that a search filtered out is not missing.
-  const widenedFor = useRef<string | null>(null);
-  const highlightMissing = highlightId != null && !items.some(i => i.id === highlightId);
-  useEffect(() => {
-    if (highlightId == null) { widenedFor.current = null; return; }
-    if (loading || hasActiveSearch || filter !== 'pending' || !highlightMissing || widenedFor.current === highlightId) return;
-    widenedFor.current = highlightId;
-    onFilterChange('all');
-  }, [filter, hasActiveSearch, highlightId, highlightMissing, loading, onFilterChange]);
-
-  // Reveal the highlighted card once, when it first appears; polling and re-renders never steal focus back.
+  // Only an explicit open can reveal the same decision again after it was answered.
+  const widenedFor = useRef<number | null>(null);
+  const revealedFor = useRef<number | null>(null);
+  const highlightMissing = highlight != null && !items.some(i => i.id === highlight.id);
   const highlightRef = useRef<HTMLElement | null>(null);
-  const revealedFor = useRef<string | null>(null);
   useEffect(() => {
-    if (highlightId == null) { revealedFor.current = null; return; }
+    if (!highlight) return;
+    const action = needsYouHighlightAction(highlight, highlightMissing, widenedFor.current, revealedFor.current);
+    if (action === 'widen' && !loading && !hasActiveSearch && filter === 'pending') {
+      widenedFor.current = highlight.seq;
+      onFilterChange('all');
+    }
     const el = highlightRef.current;
-    if (highlightMissing || !el || revealedFor.current === highlightId) return;
-    revealedFor.current = highlightId;
+    if (action !== 'reveal' || !el) return;
+    revealedFor.current = highlight.seq;
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' });
     el.focus({ preventScroll: true });
-  }, [highlightId, highlightMissing]);
+  }, [filter, hasActiveSearch, highlight, highlightMissing, loading, onFilterChange]);
 
   const [armed, setArmed] = useState<ArmedAction | null>(null);
   const lastArmed = useRef<ArmedAction | null>(null);
@@ -336,7 +374,7 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
 
   const respond = async (item: NeedsYouItem, actionId: string) => {
     if (presentationMode || (actionId === 'merge_worktree' && blindMergeBlocked)) return;
-    await onRespond(item, actionId, notes[item.id] ?? '');
+    await onRespond(item, actionId, notes.get(item.id) ?? '');
   };
   const isGuarded = (a: ArmedAction) => performance.now() - a.armedAt < CONFIRM_GUARD_MS;
   const confirmArmed = (item: NeedsYouItem, current: ArmedAction) => {
@@ -402,10 +440,12 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
           {items.map((item, idx) => {
             const pMeta = providerMeta(item.provider);
             const isPending = item.status === 'pending';
-            const isHighlighted = highlightId === item.id;
+            const isHighlighted = highlight?.id === item.id;
             const isFocused = focusedId === item.id;
             const headingId = `${headingPrefix}-${item.id}`;
-            const note = notes[item.id] ?? '';
+            const note = presentationMode ? '' : notes.get(item.id) ?? '';
+            // Notes outlive the inbox, so one typed before the mask went on can come back. Only a focused field shows it.
+            const noteHidden = privacy && note !== '' && focusedNoteId !== item.id;
             const showDiff = expandedDiffs[item.id] ?? true;
             let itemBusy = false;
             if (busyKeys && busyKeys.size > 0) {
@@ -536,7 +576,7 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                       <ToneChip tone="warn" title={formatShortDate(item.expires_at, lang, true)}>
                         <Clock className="h-3 w-3" aria-hidden />
                         <span>
-                          {txt.nyExpiresIn} <Countdown iso={item.expires_at} lang={lang} />
+                          {needsYouExpiryLabel(item, lang)} <Countdown iso={item.expires_at} lang={lang} />
                         </span>
                       </ToneChip>
                     )}
@@ -606,9 +646,11 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                       </div>
                     )}
                     <Input
-                      value={note}
+                      value={noteHidden ? '••••••' : note}
                       disabled={presentationMode || itemBusy}
-                      onChange={v => setNotes(p => ({ ...p, [item.id]: v }))}
+                      onChange={v => { if (!noteHidden) decisionNotes.write(item.id, v); }}
+                      onFocus={() => setFocusedNoteId(item.id)}
+                      onBlur={() => setFocusedNoteId(null)}
                       placeholder={txt.nyNotePlaceholder}
                       aria-label={txt.nyNotePlaceholder}
                       className="w-full rounded-[6px] border px-2.5 py-1.5 text-xs disabled:opacity-45"
@@ -624,8 +666,8 @@ export const NeedsYouInbox = memo(function NeedsYouInbox({
                         <p id={confirmTextId} className="text-xs leading-relaxed text-[var(--ink)]">
                           {armedAction.id === 'merge_worktree'
                             ? t(
-                                '기본 체크아웃의 브랜치에 병합한 뒤 이 워크트리를 삭제합니다. 커밋되지 않은 민감 파일(.env, 키, .claude/ 등)과 Git 무시 파일은 병합되지 않고 함께 삭제됩니다.',
-                                'Merges into the branch in your main checkout, then deletes this worktree. Uncommitted sensitive files (.env, keys, .claude/ and similar) and git-ignored files are not merged and are deleted with it.',
+                                '이 작업이 시작된 브랜치에 병합한 뒤 이 워크트리를 삭제합니다. 커밋되지 않은 민감 파일(.env, 키, .claude/ 등)과 Git 무시 파일은 병합되지 않고 함께 삭제됩니다.',
+                                'Merges into the branch this work was started from, then deletes this worktree. Uncommitted sensitive files (.env, keys, .claude/ and similar) and git-ignored files are not merged and are deleted with it.',
                               )
                             : t(
                                 '이 워크트리와 병합되지 않은 변경을 삭제합니다. 여기서는 되돌릴 수 없습니다.',

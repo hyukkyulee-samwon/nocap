@@ -1026,8 +1026,21 @@ esac
         let mut threads = Vec::new();
         for (model, _) in steps { threads.push(c.thread_with(on(model)).await); }
         assert_eq!(sent("thread/start", in_config)[1..], expected);
+        // Codex can only resume a thread once a turn has created its rollout.
+        for (id, (model, _)) in threads.iter().zip(steps) {
+            let snap = c.says(id, "first", None).await;
+            assert_eq!((snap.thread.settings, snap.thread.last_error), (on(model), None));
+        }
+        let unstarted = c.thread_with(on(steps[1].0)).await;
         c.m.reset_codex_runtime().await;
         for (id, (model, _)) in threads.iter().zip(steps) { assert_eq!(c.says(id, "go", None).await.thread.settings, on(model)); }
+        let first = c.says(&unstarted, "go", None).await.thread;
+        assert_eq!((first.settings, first.last_error), (on(steps[1].0), None));
+        let fresh = first.native_resume_id.unwrap();
+        assert_ne!(fresh, unstarted);
+        assert_eq!(c.requests("turn/start").last().unwrap().1["threadId"], fresh);
+        assert_eq!(sent("thread/start", in_config)[1 + steps.len()..], [expected[1].clone(), expected[1].clone()]);
+        assert_eq!(sent("turn/start", |p| p.get("effort")).last(), Some(&expected[1]));
         assert_eq!(sent("thread/resume", in_config), expected);
 
         // Going back to the model's own effort works for one that has none.

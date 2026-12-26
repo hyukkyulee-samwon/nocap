@@ -7,10 +7,11 @@ import type { ApiCreditAccountSummary, ProviderKind, PublicAccount } from '../ty
 import { TEXT, tr, type Lang } from '../i18n';
 import {
   computeHeatLevel, computeWindowPacePin, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney,
-  formatShortDate, formatTokens, formatUserFriendlyError, hasAccountWeeklyRoom, is5hSessionWindow,
+  formatShortDate, formatTokens, formatAccountError, hasAccountWeeklyRoom, is5hSessionWindow, isAuthError,
   isAggregateWeeklyWindow, isWindowResetElapsed, maskIdentity, orderQuotaWindows, providerMeta, RelativeTime, resolveSession5hMode,
 } from '../utils';
 import { AccountPerksStrip, fmtUsd } from './AccountPerksStrip';
+import { notificationMasker } from './modalShared';
 import { HardwareLed, LedMeter, MiniSpectrumMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 export interface AccountCardActions {
@@ -98,21 +99,53 @@ const RENEWAL_SRC_TIP: Record<string, [string, string]> = {
   play_store: ['Google Play 정기 결제 자동 동기화 (클릭해서 편집)', 'Auto-synced from Google Play Subscriptions (click to edit)'],
   claude_web: ['Claude 웹 결제 페이지 자동 동기화 (클릭해서 편집)', 'Auto-synced from Claude billing settings (click to edit)'],
 };
+export function renewalTooltip(billing: PublicAccount['billing'], lang: Lang) {
+  const t = tr(lang);
+  if (billing.manual_auto_renew) return t('구독 갱신 여부를 직접 설정했습니다. 클릭해서 수정하세요.', 'You chose this renewal setting. Click to edit.');
+  const tip = billing.renewal_source && RENEWAL_SRC_TIP[billing.renewal_source];
+  return tip ? t(...tip) : undefined;
+}
+export function renewalLabels(autoRenew: boolean, days: number | null, lang: Lang) {
+  const t = tr(lang);
+  if (!autoRenew && days !== null && days < 0) return { label: t('구독 종료됨', 'Ended'), badge: t(`· ${-days}일 지남`, `· ${-days}d ago`) };
+  return { label: autoRenew ? t('재결제', 'Renews') : t('구독 종료', 'Ends'), badge: days === null ? null : days <= 0 ? 'D-Day' : `D-${days}` };
+}
+export function autoStartState(enabled: boolean, error: PublicAccount['last_error']) {
+  if (!enabled) return 'manual';
+  return isAuthError(error) || /429|too many requests|rate limit/i.test(error ?? '') ? 'paused' : 'auto';
+}
+export function showAutoRedeem(triggerIso: string | null, expiresAt: string | null) {
+  return !!triggerIso && !!expiresAt && Date.parse(triggerIso) < Date.parse(expiresAt);
+}
 const menuItemCls = 'flex w-full cursor-pointer items-center justify-between gap-1 px-3 py-2 text-left font-medium transition-colors hover:bg-[var(--surface-hover)]';
+
+export function extraCreditState(windows: PublicAccount['windows'], isWeeklyOnly: boolean, nowMs: number) {
+  let low = false;
+  for (const w of windows) {
+    if (w.remaining_percent === null || w.remaining_percent > 1 || isWindowResetElapsed(w, nowMs)) continue;
+    if (!isAggregateWeeklyWindow(w) && (isWeeklyOnly || !is5hSessionWindow(w))) continue;
+    if (Math.round(w.remaining_percent) === 0) return 'overage';
+    low = true;
+  }
+  return low ? 'low' : null;
+}
+
+export function promoCreditActive(expires: string | null | undefined, nowMs: number) {
+  return !expires || Date.parse(`${expires}T00:00:00`) >= new Date(nowMs).setHours(0, 0, 0, 0);
+}
 
 function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly, nowMs }: {
   account: PublicAccount; lang: Lang; onEdit: () => void; isWeeklyOnly: boolean; nowMs: number;
 }) {
   const { billing, extra_credits_balance: balance, provider } = account;
   const t = tr(lang);
-  const primaryAtZero = account.windows.some(w =>
-    w.remaining_percent !== null && w.remaining_percent <= 1 && !isWindowResetElapsed(w, nowMs) && (isAggregateWeeklyWindow(w) ||(!isWeeklyOnly && is5hSessionWindow(w))));
+  const state = extraCreditState(account.windows, isWeeklyOnly, nowMs);
   const baseCls = 'inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[var(--warn-border)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--warn-ink)]';
   const filledCls = `${baseCls} bg-[var(--warn-bg)]`;
   const promo = billing.manual_promo_credits_usd ?? 0;
 
-  if (!primaryAtZero && promo > 0) {
-    const exp = billing.manual_promo_credits_expires_at;
+  const exp = billing.manual_promo_credits_expires_at;
+  if (!state && promo > 0 && promoCreditActive(exp, nowMs)) {
     return (
       <button type="button" onClick={onEdit} className={`${filledCls} cursor-pointer transition-colors hover:bg-[var(--surface-hover)]`}
         title={`${exp ? `${t('만료일', 'Expires')} ${exp}` : t('만료일 미지정', 'No expiry date set')} · ${t('클릭해서 편집', 'Click to edit')}`}>
@@ -123,11 +156,15 @@ function ExtraCreditsBadge({ account, lang, onEdit, isWeeklyOnly, nowMs }: {
   }
   if (balance === null || balance <= 0) return null;
   const label = provider === 'claude' ? `$${balance.toFixed(2)}` : `${Math.round(balance).toLocaleString()} cr`;
-  if (primaryAtZero) {
+  if (state) {
+    const credits = provider === 'claude' ? 'Claude Extra Usage(USD)' : 'Extra Credits';
+    const title = state === 'overage'
+      ? t(`한도 0% 도달 — 현재 ${credits}가 차감되고 있습니다!`, `Quota at 0% — drawing down ${credits}!`)
+      : t(`1% 이하 남음 · 소진되면 ${credits}에서 차감됩니다`, `1% or less left. ${credits} ${provider === 'claude' ? 'is' : 'are'} used once it reaches 0%`);
     return (
-      <span className={filledCls} title={t(`한도 0% 도달 — 현재 ${provider === 'claude' ? 'Claude Extra Usage(USD)' : 'Extra Credits'}가 차감되고 있습니다!`, 'Quota at 0% — drawing down Extra Credits!')}>
+      <span className={filledCls} title={title}>
         <CreditCard className="h-2.5 w-2.5 shrink-0" aria-hidden />
-        <span>{label} {t('차감 중', 'overage')}</span>
+        <span>{label}{state === 'overage' && <> {t('차감 중', 'overage')}</>}</span>
       </span>
     );
   }
@@ -163,6 +200,8 @@ export const AccountCard = memo(function AccountCard({
   const t = tr(lang);
   const meta = providerMeta(account.provider);
   const startingSet = starting5hIds ? new Set(starting5hIds.split('\0')) : null;
+  const autoStart = autoStartState(autoStart5hEnabled, account.last_error);
+  const renewal = renewalLabels(account.billing.auto_renew, account.renewal_days_left, lang);
 
   useEffect(() => {
     const timer = { start: actions.onStart5hWindow, starting: starting5hIds };
@@ -207,18 +246,17 @@ export const AccountCard = memo(function AccountCard({
   const primaryCodexAtZero = account.provider === 'codex' && depletedWindows.some(w => isAggregateWeeklyWindow(w) && !isWindowResetElapsed(w, nowMs));
   // Every exhausted window has since reset, so a limit-dependent reset credit is not usable until a sync says so again.
   const limitsAwaitingSync = depletedWindows.length > 0 && depletedWindows.every(w => isWindowResetElapsed(w, nowMs));
+  const maskReset = useMemo(() => privacy && showResets ? notificationMasker([account.label, account.email]) : null,
+    [privacy, showResets, account.label, account.email]);
   const resets = account.banked_resets.map(br => {
     const canAutoRedeem = Boolean(
       autoRedeemLeadMins && autoRedeemLeadMins > 0 && account.enabled && account.source !== 'manual' && br.expires_at
       && ((account.provider === 'codex' && br.source === 'codex_api')
         || (account.provider === 'claude' && br.source === 'claude_api' && !(br.usable_now === false && br.use_requires_limit !== false))),
     );
-    return {
-      ...br,
-      expiresAt: br.effective_expires_at ?? br.expires_at,
-      canAutoRedeem,
-      triggerIso: canAutoRedeem && br.expires_at ? new Date(Date.parse(br.expires_at) - autoRedeemLeadMins! * 60_000).toISOString() : null,
-    };
+    const expiresAt = br.effective_expires_at ?? br.expires_at;
+    const triggerIso = canAutoRedeem && br.expires_at ? new Date(Date.parse(br.expires_at) - autoRedeemLeadMins! * 60_000).toISOString() : null;
+    return { ...br, expiresAt, triggerIso, canAutoRedeem: showAutoRedeem(triggerIso, expiresAt) };
   });
   let earliestTime = Infinity;
   let earliestExpiry: string | null = null;
@@ -388,7 +426,7 @@ export const AccountCard = memo(function AccountCard({
 
         {/* Error */}
         {account.last_error && (() => {
-          const friendly = formatUserFriendlyError(account.last_error, lang);
+          const friendly = formatAccountError(account.last_error, lang);
           const title = privacy && friendly.title === account.last_error ? t('계정 갱신 실패', 'Account refresh failed') : friendly.title;
           return (
             <div
@@ -469,7 +507,7 @@ export const AccountCard = memo(function AccountCard({
                       <span> · {t(`권장 ${formatTokens(pace.required_daily_tokens)}/d`, `target ${formatTokens(pace.required_daily_tokens)}/d`)}</span>
                     )}
                   </span>
-                ) : <span>{account.native_app_note}</span>}
+                ) : !privacy && <span>{account.native_app_note}</span>}
               </div>
             </div>
             {pace && (
@@ -520,14 +558,16 @@ export const AccountCard = memo(function AccountCard({
                         type="button"
                         disabled={startingThis}
                         onClick={e => { e.stopPropagation(); actions.onStart5hWindow(account, w.id); }}
-                        title={autoStart5hEnabled
-                          ? t('자동 시동이 켜져 있어 수 초 내 백그라운드에서 자동 시작됩니다 (클릭 시 즉시 실행)', 'Auto-start is enabled and will start automatically within seconds (click to run immediately)')
-                          : t('최소 프롬프트(1토큰)를 전송해 5시간 롤링 리셋 시계를 지금 바로 시작합니다', 'Send a tiny 1-token ping to start this 5h rolling reset clock right now')}
-                        data-tone={autoStart5hEnabled ? 'ok' : undefined}
+                        title={autoStart === 'paused'
+                          ? t('로그인 또는 요청 한도 오류로 자동 시동이 보류되었습니다', 'Auto-start is paused because of a sign-in or rate limit error')
+                          : autoStart === 'auto'
+                            ? t('자동 시동이 켜져 있어 수 초 내 백그라운드에서 자동 시작됩니다 (클릭 시 즉시 실행)', 'Auto-start is enabled and will start automatically within seconds (click to run immediately)')
+                            : t('짧은 요청을 보내 5시간 롤링 리셋 시계를 지금 바로 시작합니다', 'Send a short request to start this 5h rolling reset clock right now')}
+                        data-tone={autoStart === 'auto' ? 'ok' : undefined}
                         className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 font-sans text-[11px] font-semibold disabled:opacity-45"
                       >
-                        {startingThis || autoStart5hEnabled ? <RefreshCw className="h-2.5 w-2.5 animate-spin" /> : <Play className="h-2.5 w-2.5 fill-current" />}
-                        {startingThis ? t('시동 중...', 'Starting...') : autoStart5hEnabled ? t('자동 시동 중...', 'Auto-starting...') : t('5h 시동', 'Start 5h')}
+                        {startingThis || autoStart === 'auto' ? <RefreshCw className="h-2.5 w-2.5 animate-spin" /> : <Play className="h-2.5 w-2.5 fill-current" />}
+                        {startingThis ? t('시동 중...', 'Starting...') : autoStart === 'auto' ? t('자동 시동 중...', 'Auto-starting...') : t('5h 시동', 'Start 5h')}
                       </button>
                     ) : resetting ? (
                       <ToneChip tone="ok" title={t('리셋 시각이 지났습니다. 다음 동기화에서 새 잔량을 확인합니다.', 'The reset time has passed. The next sync will confirm the new balance.')}>
@@ -580,7 +620,7 @@ export const AccountCard = memo(function AccountCard({
                 className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-2 py-0.5 text-[11px] font-semibold disabled:opacity-45"
               >
                 <Activity className={`h-2.5 w-2.5 ${probingReset ? 'animate-pulse' : ''}`} />
-                {probingReset ? t('확인 중...', 'Probing...') : t('1토큰 리셋 확인', 'Probe Reset')}
+                {probingReset ? t('확인 중...', 'Probing...') : t('짧은 확인 요청', 'Probe Reset')}
               </button>
             </div>
           </div>
@@ -620,13 +660,14 @@ export const AccountCard = memo(function AccountCard({
             {showResets && (
               <div className="space-y-1.5 border-t border-dashed bg-[var(--surface)] px-3 py-2" style={{ borderColor: earliestUrgent ? 'var(--danger-border)' : 'var(--border)' }}>
                 {resets.map(br => {
+                  const label = maskReset?.(br.label) ?? br.label;
                   const awaitingSync = isClaude && limitsAwaitingSync && br.usable_now === true && br.use_requires_limit !== false;
                   const redeemable = (account.provider === 'codex' && br.source === 'codex_api')
                     || (isClaude && br.source === 'claude_api' && !awaitingSync && (br.usable_now === true || br.use_requires_limit === false));
                   return (
                     <div key={br.id} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-[var(--ink-secondary)]">
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <span className="truncate font-medium" title={br.label}>{br.label}</span>
+                        <span className="truncate font-medium" title={label}>{label}</span>
                         {br.cutoff_by_subscription === true ? (
                           <ToneChip tone="danger" title={`${t('원래 만료일', 'Nominal expiry')} ${formatShortDate(br.expires_at, lang, true)} · ${t('구독 종료일', 'Subscription cutoff')} ${formatShortDate(br.effective_expires_at ?? account.next_renewal_iso, lang, true)}`}
                           >
@@ -763,12 +804,12 @@ export const AccountCard = memo(function AccountCard({
               onClick={() => actions.onEdit(account)}
               className="cursor-pointer text-left hover:text-[var(--ink)] hover:underline"
               style={{ color: account.billing.auto_renew ? undefined : 'var(--danger-ink)' }}
-              title={account.billing.renewal_source && RENEWAL_SRC_TIP[account.billing.renewal_source] ? t(...RENEWAL_SRC_TIP[account.billing.renewal_source]) : undefined}
+              title={renewalTooltip(account.billing, lang)}
             >
-              {account.billing.auto_renew ? t('재결제', 'Renews') : t('구독 종료', 'Ends')} {formatCalendarDate(account.next_renewal_iso, lang)}
+              {renewal.label} {formatCalendarDate(account.next_renewal_iso, lang)}
               {account.renewal_days_left !== null && (
                 <> <strong style={{ color: !account.billing.auto_renew ? 'inherit' : account.renewal_days_left <= 5 ? 'var(--warn-ink)' : 'var(--ink)' }}>
-                  {account.renewal_days_left <= 0 ? 'D-Day' : `D-${account.renewal_days_left}`}
+                  {renewal.badge}
                 </strong></>
               )}
             </button>
@@ -783,8 +824,8 @@ export const AccountCard = memo(function AccountCard({
               value={account.billing.auto_renew ? 'renew' : 'end'}
               onChange={() => actions.onToggleAutoRenew(account)}
               options={[
-                { id: 'renew', label: t('자동 갱신', 'Auto-renew'), disabled: togglingAutoRenew },
-                { id: 'end', label: t('해지 예정', 'No renew'), disabled: togglingAutoRenew },
+                { id: 'renew', label: t('자동 갱신', 'Auto-renew'), title: t('nocap에서 자동 갱신으로 표시합니다.', 'Mark as renewing in nocap.'), disabled: togglingAutoRenew },
+                { id: 'end', label: t('해지 예정', 'No renew'), title: t('nocap에서 해지 예정으로 표시합니다. 실제 해지는 서비스 웹사이트에서 해야 합니다.', "Mark as not renewing in nocap. Cancel the subscription itself on the provider's site."), disabled: togglingAutoRenew },
               ]}
             />
           )}

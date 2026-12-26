@@ -216,7 +216,10 @@ impl OpenNativeAppResp {
 }
 
 #[cfg(test)]
-thread_local! { static TRANSCRIPT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static TRANSCRIPT_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CODEX_FIXTURE_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
 
 fn open_transcript(path: &Path) -> io::Result<File> {
     #[cfg(test)] TRANSCRIPT_OPENS.with(|c| c.set(c.get() + 1));
@@ -303,11 +306,45 @@ fn read_turn_tail(mut file: File, len: u64) -> io::Result<String> {
     Ok(slice_turn_tail(&buf, len))
 }
 
+fn compressed(path: &Path) -> bool { path.as_os_str().to_string_lossy().ends_with(".jsonl.zst") }
+
+fn open_lines(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    crate::recap::transcript_reader(open_transcript(path)?, compressed(path))
+}
+
+fn scan_stream(
+    mut reader: impl BufRead, want_tail: bool, mut pred: impl FnMut(&str) -> bool, mut on_line: impl FnMut(&str),
+) -> io::Result<Option<String>> {
+    let (mut raw, mut tail) = (Vec::new(), VecDeque::new());
+    let mut len = 0u64;
+    while reader.read_until(b'\n', &mut raw)? > 0 {
+        if want_tail {
+            len += raw.len() as u64;
+            let keep = TURN_TAIL_BYTES + 1;
+            let bytes = &raw[raw.len().saturating_sub(keep)..];
+            tail.drain(..(tail.len() + bytes.len()).saturating_sub(keep));
+            tail.extend(bytes.iter().copied());
+        }
+        let line = lossy_line(raw.trim_suffix(b"\n").trim_suffix(b"\r"));
+        if pred(&line) { on_line(&line); }
+        raw.clear();
+    }
+    Ok(want_tail.then(|| slice_turn_tail(tail.make_contiguous(), len)))
+}
+
 #[optimize(speed)]
 fn scan_transcript(
     path: &Path, full_scan: bool, head_bytes: usize, tail_bytes: usize, want_tail: bool,
     mut pred: impl FnMut(&str) -> bool, mut on_line: impl FnMut(&str),
 ) -> io::Result<Option<String>> {
+    if compressed(path) {
+        let reader = open_lines(path)?;
+        if full_scan { return scan_stream(reader, want_tail, pred, on_line); }
+        let mut buf = Vec::with_capacity(head_bytes);
+        reader.take(head_bytes as u64).read_to_end(&mut buf)?;
+        for_each_lossy_line(&buf, false, true, |l| if pred(l) { on_line(l); });
+        return Ok(None);
+    }
     let mut file = open_transcript(path)?;
     let len = file.metadata()?.len();
     if (!full_scan && len <= (head_bytes + tail_bytes) as u64) || (full_scan && len <= FULL_READ_CAP) {
@@ -571,7 +608,111 @@ fn antigravity_is_blocking_notify(calls: Option<&[AgToolCallSummary<'_>]>) -> bo
     })
 }
 
+pub(crate) fn queued_prompt(row: &Value) -> Option<String> {
+    let a = row.get("attachment")?;
+    if row.get("type")? != "attachment" || a.get("type")? != "queued_command" || a.get("commandMode")? != "prompt"
+        || [row.get("isMeta"), a.get("isMeta"), row.get("isSidechain")].into_iter().flatten().any(|v| v.as_bool() == Some(true))
+        || a.pointer("/origin/kind").is_some_and(|kind| kind != "human")
+    { return None; }
+    extract_content_text(a.get("prompt")?, true).filter(|text| !text.starts_with("[Request interrupted"))
+}
+
+pub(crate) fn question_answers(block: &str) -> Option<Vec<(String, String)>> {
+    let raw = block.trim().strip_prefix("<send_user_message_question_reply>")?.strip_suffix("</send_user_message_question_reply>")?;
+    let rows: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let mut pairs = Vec::new();
+    for row in rows {
+        if secret_question(&row) { continue; }
+        let Some(answer) = val_str(&row, "answer") else { continue };
+        pairs.push((val_str(&row, "question")?.to_owned(), answer.to_owned()));
+    }
+    (!pairs.is_empty()).then_some(pairs)
+}
+
+// Keep only the question IDs and labels needed to quote each outstanding reply.
+#[derive(Default)]
+pub(crate) struct CodexCards(HashMap<String, Vec<(String, String)>>);
+
+impl CodexCards {
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub(crate) fn contains(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| self.0.contains_key(id))
+    }
+
+    pub(crate) fn observe_call(&mut self, call: &Value) -> Option<String> {
+        let name = val_str(call, "name")?;
+        if !matches!(name, "request_user_input_async" | "request_user_input" | "send_message_to_user_async") { return None; }
+        let raw = call.get("arguments").or_else(|| call.get("input"))?;
+        let parsed = raw.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let args = parsed.as_ref().unwrap_or(raw);
+        if name == "send_message_to_user_async" { return val_str(args, "message").map(str::to_owned); }
+        let mut pending = Vec::new();
+        let questions = args.get("questions")?.as_array()?.iter().filter_map(|q| {
+            let mut text = val_str(q, "title").or_else(|| val_str(q, "question"))?.to_owned();
+            if !secret_question(q) && let Some(id) = val_str(q, "id") {
+                pending.push((id.to_owned(), val_str(q, "question").unwrap_or(&text).to_owned()));
+            }
+            if let Some(options) = q.get("options").and_then(Value::as_array) {
+                for option in options {
+                    if let Some(label) = option.as_str().and_then(trim_ne).or_else(|| val_str(option, "label")) {
+                        text.push_str("\n- ");
+                        text.push_str(label);
+                    }
+                }
+            }
+            Some(text)
+        }).collect::<Vec<_>>();
+        if !pending.is_empty() && let Some(id) = val_str(call, "call_id") {
+            self.0.insert(id.to_owned(), pending);
+        }
+        (!questions.is_empty()).then(|| questions.join("\n\n"))
+    }
+
+    /// Only answers to non-secret questions from this call belong in the transcript.
+    pub(crate) fn reply(&mut self, payload: &Value, quote_questions: bool) -> Option<String> {
+        let questions = self.0.remove(val_str(payload, "call_id")?)?;
+        let output = payload.get("output")?;
+        let parsed = output.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let answers = parsed.as_ref().unwrap_or(output).get("answers")?;
+        let pairs = questions.into_iter().filter_map(|(id, question)| {
+            let given = answers.get(id.as_str())?.get("answers")?.as_array()?;
+            let answer = given.iter().filter_map(Value::as_str).filter_map(|a| trim_ne(a.strip_prefix("user_note: ").unwrap_or(a))).collect::<Vec<_>>().join("\n");
+            (!answer.is_empty()).then_some((question, answer))
+        }).collect::<Vec<_>>();
+        if pairs.is_empty() { return None; }
+        if quote_questions { return Some(quoted_answers(pairs)); }
+        Some(pairs.into_iter().map(|(_, answer)| answer).collect::<Vec<_>>().join("\n\n"))
+    }
+}
+
+fn quoted_answers(pairs: Vec<(String, String)>) -> String {
+    pairs.into_iter().map(|(q, a)| format!("> {}\n{a}", q.lines().collect::<Vec<_>>().join("\n> "))).collect::<Vec<_>>().join("\n\n")
+}
+
+fn secret_question(q: &Value) -> bool {
+    q["isSecret"].as_bool() == Some(true) || q["is_secret"].as_bool() == Some(true)
+}
+
+fn codex_card_message(line: &str, kind: &str, cards: &mut CodexCards) -> Option<(bool, String)> {
+    match kind {
+        "function_call" if line.contains("request_user_input") || line.contains("send_message_to_user_async") => {
+            let row: Value = serde_json::from_str(line).ok()?;
+            Some((false, cards.observe_call(row.get("payload")?)?))
+        }
+        "function_call_output" | "custom_tool_call_output" if !cards.is_empty() && line.contains("answers") => {
+            let row: Value = serde_json::from_str(line).ok()?;
+            let reply = row.get("payload")?;
+            Some((true, cards.reply(reply, true)?))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn clean_content_piece(raw: &str, is_user: bool) -> Option<String> {
+    if is_user && raw.trim_start().starts_with("<send_user_message_question_reply") {
+        return Some(quoted_answers(question_answers(raw)?));
+    }
     let cleaned = if is_user { strip_user_request_tags(raw) } else { raw.trim().to_owned() };
     (!cleaned.is_empty() && !(is_user && is_boilerplate_user_text(&cleaned))).then_some(cleaned)
 }
@@ -957,7 +1098,7 @@ fn clean_snippet(raw: &str, max_chars: usize) -> String {
 }
 
 fn clean_snippet_with_clip(raw: &str, max_chars: usize) -> (String, bool) {
-    let (mut out, mut count) = (String::with_capacity(raw.len().min(max_chars.saturating_mul(4) + 4)), 0);
+    let (mut out, mut count) = (String::with_capacity(raw.len().min(max_chars.saturating_mul(4).saturating_add(4))), 0);
     for word in raw.split_whitespace() {
         if count > 0 {
             if count == max_chars { out.push('…'); return (out, true); }
@@ -1134,6 +1275,60 @@ impl FileVersion {
 }
 
 struct TranscriptFile { path: PathBuf, version: FileVersion }
+
+#[derive(Clone, Default)]
+struct FileFacts {
+    head_read: bool,
+    history_base: Option<HistoryBase>,
+    thread_id: Option<String>,
+    archived: bool,
+    subagent: bool,
+    background: bool,
+    sdk_worker: bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct HistoryBase {
+    thread_id: String,
+    end_byte_offset: u64,
+}
+
+fn history_base(line: &str) -> Option<HistoryBase> {
+    if !line.contains("\"history_base\"") { return None; }
+    let mut row: Value = serde_json::from_str(line).ok()?;
+    if row.get("type")? != "session_meta" { return None; }
+    serde_json::from_value(row.get_mut("payload")?.get_mut("history_base")?.take()).ok()
+}
+
+type FactsMap = HashMap<PathBuf, (FileVersion, FileFacts)>;
+
+fn file_facts() -> &'static Mutex<FactsMap> {
+    static FACTS: OnceLock<Mutex<FactsMap>> = OnceLock::new();
+    FACTS.get_or_init(Mutex::default)
+}
+
+impl TranscriptFile {
+    fn facts(&self) -> Option<FileFacts> {
+        let map = file_facts().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&self.path).filter(|(v, _)| *v == self.version).map(|(_, f)| f.clone())
+    }
+
+    fn remember_facts(&self, mut facts: FileFacts) {
+        let mut map = file_facts().lock().unwrap_or_else(|e| e.into_inner());
+        if !facts.head_read && let Some((v, previous)) = map.get(&self.path) && *v == self.version && previous.head_read {
+            facts.head_read = true;
+            facts.history_base.clone_from(&previous.history_base);
+        }
+        map.insert(self.path.clone(), (self.version, facts));
+    }
+
+    fn claude_candidate(&self, indexes: &SessionIndexes, tracker: &TrackerSnapshot) -> bool {
+        let id = file_stem_str(&self.path);
+        !indexes.claude_desktop.get(&id).is_some_and(|m| m.is_archived)
+            && self.facts().is_none_or(|f| !f.background && (!f.sdk_worker || tracker.for_session(ProviderKind::Claude, &id).0))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct SearchCorpus {
     user_prompts: Vec<String>,
@@ -1144,6 +1339,7 @@ struct SearchCorpus {
 struct SummaryFacts { base: SessionSummary, sdk_worker: bool, search: SearchCorpus }
 struct ParsedTranscript {
     facts: SummaryFacts,
+    earlier_requests: Vec<SessionMessage>,
     messages: Vec<SessionMessage>,
     items: Vec<chat_protocol::ChatItem>,
     latest_plan: Vec<chat_protocol::PlanStep>,
@@ -1151,10 +1347,18 @@ struct ParsedTranscript {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ParseMessages { SummaryOnly, SearchFull, DetailCapped, #[cfg(test)] All }
+enum ParseMessages { SummaryOnly, SearchFull, DetailCapped, All }
+
+impl ParseMessages {
+    fn rich(self, id: &str, mtime: SystemTime) -> Option<crate::session_rich::RichItemAcc> {
+        matches!(self, Self::DetailCapped | Self::All).then(|| {
+            crate::session_rich::RichItemAcc::new(id.to_owned(), system_time_to_utc(mtime).to_rfc3339()).messages_only(self == Self::All)
+        })
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LastRole { None, User, Assistant }
-enum MessageStore { None, Capped(VecDeque<SessionMessage>, usize), #[cfg(test)] All(Vec<SessionMessage>) }
+enum MessageStore { None, Capped(VecDeque<SessionMessage>, usize), All(Vec<SessionMessage>) }
 
 const SUMMARY_USER_HEAD_KEEP: usize = 24;
 const SUMMARY_USER_TAIL_KEEP: usize = 64;
@@ -1245,6 +1449,7 @@ impl SearchCorpusAcc {
 
 struct MessageAcc {
     store: MessageStore,
+    earlier_requests: Vec<SessionMessage>,
     corpus: SearchCorpusAcc,
     first_user_title: Option<String>,
     last_user: Option<String>,
@@ -1260,10 +1465,11 @@ impl MessageAcc {
         let store = match mode {
             ParseMessages::SummaryOnly | ParseMessages::SearchFull => MessageStore::None,
             ParseMessages::DetailCapped => MessageStore::Capped(VecDeque::with_capacity(80), 80),
-            #[cfg(test)] ParseMessages::All => MessageStore::All(Vec::new()),
+            ParseMessages::All => MessageStore::All(Vec::new()),
         };
         Self {
             store,
+            earlier_requests: Vec::new(),
             corpus: SearchCorpusAcc::new(matches!(mode, ParseMessages::SearchFull | ParseMessages::DetailCapped)),
             first_user_title: None,
             last_user: None,
@@ -1275,15 +1481,14 @@ impl MessageAcc {
         }
     }
 
-    fn push(&mut self, is_user: bool, text: String, ts: Option<String>, model: Option<String>, dedup_or_merge: bool) {
+    fn push(&mut self, is_user: bool, text: String, ts: Option<String>, model: Option<String>, merge: bool) {
         if is_user {
-            if dedup_or_merge && self.last_role == LastRole::User && self.last_user.as_deref() == Some(text.as_str()) { return; }
             if self.first_user_title.is_none() { self.first_user_title = Some(clean_snippet(&text, 72)); }
             self.last_role = LastRole::User;
         } else {
-            if dedup_or_merge && self.last_role == LastRole::Assistant && self.last_assistant_ts.as_ref() == Some(&ts) {
+            if merge && self.last_role == LastRole::Assistant && self.last_assistant_ts.as_ref() == Some(&ts) {
                 if let Some(p) = self.last_assistant.as_mut() { p.push_str("\n\n"); p.push_str(&text); }
-                let tail = match &mut self.store { MessageStore::None => None, MessageStore::Capped(q, _) => q.back_mut(), #[cfg(test)] MessageStore::All(v) => v.last_mut() };
+                let tail = match &mut self.store { MessageStore::None => None, MessageStore::Capped(q, _) => q.back_mut(), MessageStore::All(v) => v.last_mut() };
                 if let Some(last) = tail { last.text.push_str("\n\n"); last.text.push_str(&text); }
                 if let Some(last_chunk) = self.corpus.assistant_tail.back_mut() {
                     let merged = format!("{last_chunk} {}", compose_hangul_cow(&text));
@@ -1307,8 +1512,15 @@ impl MessageAcc {
             let msg = SessionMessage { role: if is_user { "user" } else { "assistant" }.into(), text, timestamp: ts, model };
             match &mut self.store {
                 MessageStore::None => {}
-                MessageStore::Capped(q, cap) => { if q.len() == *cap { q.pop_front(); } q.push_back(msg); }
-                #[cfg(test)] MessageStore::All(v) => v.push(msg),
+                MessageStore::Capped(q, cap) => {
+                    if q.len() == *cap && let Some(old) = q.pop_front().filter(|m| m.role == "user") {
+                        // Keep the original goal and latest request for a handover.
+                        self.earlier_requests.truncate(1);
+                        self.earlier_requests.push(old);
+                    }
+                    q.push_back(msg);
+                }
+                MessageStore::All(v) => v.push(msg),
             }
         }
     }
@@ -1323,7 +1535,12 @@ impl MessageAcc {
         let last_user = self.last_user?;
         let provider_name = match provider { ProviderKind::Codex => "OpenAI Codex", ProviderKind::Claude => "Claude", ProviderKind::Antigravity => "Antigravity" };
         let title = self.first_user_title.or_else(|| project.clone()).unwrap_or(fallback_title);
-        let messages = match self.store { MessageStore::None => Vec::new(), MessageStore::Capped(q, _) => q.into_iter().collect(), #[cfg(test)] MessageStore::All(v) => v };
+        let messages = match self.store { MessageStore::None => Vec::new(), MessageStore::Capped(q, _) => q.into_iter().collect(), MessageStore::All(v) => v };
+        let mut earlier_requests = self.earlier_requests;
+        if earlier_requests.len() > 1 && messages.iter().any(|m| m.role == "user") { earlier_requests.truncate(1); }
+        for request in &mut earlier_requests {
+            request.text = crate::session_rich::clip_string(std::mem::take(&mut request.text), crate::session_rich::NATIVE_MESSAGE_MAX_CHARS);
+        }
         let (items, latest_plan) = rich.unwrap_or_default();
         let search = self.corpus.finish();
         Some(ParsedTranscript {
@@ -1339,6 +1556,7 @@ impl MessageAcc {
                     profile_label: None, is_background_worker, turn_completed: false, cli_resumable, live_activity: None,
                 },
             },
+            earlier_requests,
             messages,
             items,
             latest_plan,
@@ -1350,6 +1568,7 @@ impl MessageAcc {
 struct CachedDetail {
     facts: SummaryFacts,
     turn: TurnFacts,
+    earlier_requests: Vec<SessionMessage>,
     messages: Arc<[SessionMessage]>,
     items: Arc<[chat_protocol::ChatItem]>,
     latest_plan: Arc<[chat_protocol::PlanStep]>,
@@ -1359,7 +1578,6 @@ type CachedSummary = (SummaryFacts, Arc<TurnFacts>);
 
 struct CacheEntry {
     version: FileVersion,
-    codex_head: OnceLock<(bool, bool)>,
     summary: OnceLock<Option<CachedSummary>>,
     full_search: OnceLock<Option<CachedSummary>>,
     detail: OnceLock<Option<CachedDetail>>,
@@ -1410,6 +1628,12 @@ fn session_entries() -> &'static Mutex<SessionEntryMap> {
     CACHE.get_or_init(Mutex::default)
 }
 
+/// Parses of agent runs, kept apart so that they never push out the user's own chats.
+fn worker_entries() -> &'static Mutex<SessionEntryMap> {
+    static CACHE: OnceLock<Mutex<SessionEntryMap>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
 /// Frees parses of deleted transcripts not used since `cutoff`. Files are checked without holding the lock.
 fn drop_missing_entries(cache: &Mutex<SessionEntryMap>, cutoff: Instant) {
     let idle: Vec<PathBuf> = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, (used, _))| *used <= cutoff).map(|(p, _)| p.clone()).collect();
@@ -1428,23 +1652,37 @@ fn sweep_session_entries() {
         if last.is_some_and(|t| now.saturating_duration_since(t) < ENTRY_SWEEP_EVERY) { return; }
         *last = Some(now);
     }
-    if let Some(cutoff) = now.checked_sub(ENTRY_SWEEP_EVERY) { drop_missing_entries(session_entries(), cutoff); }
+    let paths: Vec<_> = file_facts().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(p, (v, _))| (p.clone(), *v)).collect();
+    let missing: Vec<_> = paths.into_iter().filter(|(p, _)| matches!(p.try_exists(), Ok(false))).collect();
+    let mut facts = file_facts().lock().unwrap_or_else(|e| e.into_inner());
+    for (path, version) in missing {
+        if facts.get(&path).is_some_and(|(v, _)| *v == version) { facts.remove(&path); }
+    }
+    drop(facts);
+    if let Some(cutoff) = now.checked_sub(ENTRY_SWEEP_EVERY) {
+        for cache in [session_entries(), worker_entries()] { drop_missing_entries(cache, cutoff); }
+    }
 }
 
-fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
-    let mut entries = session_entries().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
-        *used = now; return Arc::clone(entry);
-    }
-    if entries.len() >= SESSION_CACHE_CAP && !entries.contains_key(&file.path) {
+fn insert_entry(entries: &mut SessionEntryMap, path: &Path, entry: Arc<CacheEntry>) {
+    if entries.len() >= SESSION_CACHE_CAP && !entries.contains_key(path) {
         // Evict a small batch so a scan past the cap does not search the whole map on every insert.
         let mut ages: Vec<Instant> = entries.values().map(|(used, _)| *used).collect();
         let cutoff = *ages.select_nth_unstable(SESSION_CACHE_CAP / 64).1;
         entries.retain(|_, (used, _)| *used > cutoff);
     }
-    let entry = Arc::new(CacheEntry { version: file.version, codex_head: OnceLock::new(), summary: OnceLock::new(), full_search: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
-    entries.insert(file.path.clone(), (now, Arc::clone(&entry)));
+    entries.insert(path.to_owned(), (Instant::now(), entry));
+}
+
+fn cache_entry(file: &TranscriptFile) -> Arc<CacheEntry> {
+    let worker = file.facts().is_some_and(|f| f.background || f.sdk_worker);
+    let cache = if worker { worker_entries() } else { session_entries() };
+    let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((used, entry)) = entries.get_mut(&file.path) && entry.version == file.version {
+        *used = Instant::now(); return Arc::clone(entry);
+    }
+    let entry = Arc::new(CacheEntry { version: file.version, summary: OnceLock::new(), full_search: OnceLock::new(), detail: OnceLock::new(), loading: Mutex::new(()) });
+    insert_entry(&mut entries, &file.path, Arc::clone(&entry));
     entry
 }
 
@@ -1541,31 +1779,67 @@ fn project_name_for_cwd<'a>(roots: &'a HashMap<String, String>, cwd: &str) -> Op
 // --- 1. OpenAI Codex ---
 
 fn codex_payload_flags(p: &CodexPayload<'_>) -> (bool, bool) {
-    let is_sub = OptStr::get(&p.thread_source) == Some("subagent")
-        || p.source.as_ref().and_then(Value::as_object).is_some_and(|m| m.contains_key("subagent"));
+    codex_flags(p.source.as_ref(), OptStr::get(&p.thread_source), OptStr::get(&p.originator))
+}
+
+fn codex_flags(source: Option<&Value>, thread_source: Option<&str>, originator: Option<&str>) -> (bool, bool) {
+    let is_sub = thread_source == Some("subagent")
+        || source.and_then(Value::as_object).is_some_and(|m| m.contains_key("subagent"));
     let has_sub = |s: &str| s.to_ascii_lowercase().contains("subagent");
-    let headless = p.source.as_ref().is_some_and(|src| {
+    let headless = source.is_some_and(|src| {
         src.as_str().is_some_and(|s| s.eq_ignore_ascii_case("exec") || has_sub(s))
             || src.as_object().is_some_and(|m| m.contains_key("subagent"))
-    }) || OptStr::get(&p.originator).is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || has_sub(o));
+    }) || originator.is_some_and(|o| o.eq_ignore_ascii_case("codex_exec") || has_sub(o));
     (is_sub, is_sub || headless)
 }
 
-fn codex_head_flags(path: &Path) -> io::Result<(bool, bool)> {
+fn codex_head_flags(path: &Path) -> io::Result<FileFacts> {
     let mut line = Vec::new();
-    BufReader::new(open_transcript(path)?).read_until(b'\n', &mut line)?;
-    let line = lossy_line(&line);
-    if !line.contains("\"session_meta\"") { return Ok((false, false)); }
-    let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(&line) else { return Ok((false, false)) };
-    Ok(if OptStr::get(&row.kind) == Some("session_meta") { row.payload.as_ref().map_or((false, false), codex_payload_flags) } else { (false, false) })
+    open_lines(path)?.read_until(b'\n', &mut line)?;
+    Ok(codex_line_facts(&lossy_line(&line)))
 }
 
-fn cached_codex_head_flags(file: &TranscriptFile) -> (bool, bool) {
-    let entry = cache_entry(file);
-    entry.read(&entry.codex_head, || codex_head_flags(&file.path)).copied().unwrap_or((false, false))
+fn codex_line_facts(line: &str) -> FileFacts {
+    if let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line)
+        && OptStr::get(&row.kind) == Some("session_meta") && let Some(p) = row.payload
+    {
+        let (subagent, background) = codex_payload_flags(&p);
+        let thread_id = OptStr::get(&p.id).or_else(|| OptStr::get(&p.session_id)).map(str::to_owned);
+        return FileFacts { head_read: true, thread_id, subagent, background, history_base: history_base(line), ..Default::default() };
+    }
+    FileFacts { head_read: true, ..Default::default() }
 }
 
-fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<TranscriptFile>) {
+fn codex_facts(file: &TranscriptFile, index: &CodexIndex) -> FileFacts {
+    let stem = file_stem_str(&file.path);
+    let id = index.thread_for_stem(&stem);
+    let cached = file.facts();
+    let mut facts = if let Some(id) = &id && let Some(meta) = index.threads.get(id)
+        && meta.rollout.as_deref() == Some(stem.as_str()) && let Some((subagent, background)) = meta.flags
+    {
+        FileFacts { thread_id: Some(id.clone()), subagent, background, ..cached.unwrap_or_default() }
+    } else if let Some(facts) = cached {
+        facts
+    } else {
+        let Ok(facts) = codex_head_flags(&file.path) else { return FileFacts::default() };
+        facts
+    };
+    facts.thread_id = facts.thread_id.or(id);
+    facts.archived = facts.thread_id.as_ref().and_then(|id| index.threads.get(id)).is_some_and(|m| m.archived);
+    file.remember_facts(facts.clone());
+    facts
+}
+
+fn codex_candidate(file: &TranscriptFile, index: &CodexIndex, include_background: bool) -> bool {
+    let f = codex_facts(file, index);
+    !f.subagent && (include_background || (!f.archived && !f.background))
+}
+
+fn jsonl_path(path: &Path, allow_zst: bool) -> bool {
+    path.extension().is_some_and(|e| e == "jsonl") || (allow_zst && compressed(path))
+}
+
+fn collect_jsonl_recursive(dir: &Path, depth: usize, allow_zst: bool, out: &mut Vec<TranscriptFile>) {
     if depth == 0 { return; }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -1573,32 +1847,62 @@ fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<TranscriptFil
         let (is_dir, meta) = match entry.file_type() {
             Ok(ft) if !ft.is_symlink() => {
                 if ft.is_dir() { (true, None) }
-                else if ft.is_file() && path.extension().is_some_and(|e| e == "jsonl") { (false, entry.metadata().ok()) }
+                else if ft.is_file() && jsonl_path(&path, allow_zst) { (false, entry.metadata().ok()) }
                 else { continue }
             }
             _ => match fs::metadata(&path) { Ok(m) => (m.is_dir(), Some(m)), Err(_) => continue },
         };
         if is_dir {
-            if depth > 1 { collect_jsonl_recursive(&path, depth - 1, out); }
-        } else if path.extension().is_some_and(|e| e == "jsonl") && let Some(v) = meta.and_then(|m| FileVersion::from_metadata(m).ok()) {
+            if depth > 1 { collect_jsonl_recursive(&path, depth - 1, allow_zst, out); }
+        } else if jsonl_path(&path, allow_zst) && let Some(v) = meta.and_then(|m| FileVersion::from_metadata(m).ok()) {
             out.push(TranscriptFile { path, version: v });
         }
     }
 }
 
-fn sorted_codex_files(home: &Path) -> Vec<TranscriptFile> {
+fn sorted_codex_files(home: &Path, index: &CodexIndex) -> Vec<TranscriptFile> {
     let mut files = Vec::new();
-    collect_jsonl_recursive(&home.join(".codex/sessions"), 4, &mut files);
-    files.sort_by_key(|f| std::cmp::Reverse(f.version.modified));
+    collect_jsonl_recursive(&home.join(".codex/sessions"), 4, true, &mut files);
+    let mut newest = HashMap::<String, TranscriptFile>::new();
+    for file in files {
+        let stem = file_stem_str(&file.path);
+        let thread = index.thread_for_stem(&stem).unwrap_or_else(|| stem.clone());
+        let indexed = index.threads.get(&thread).and_then(|m| m.rollout.as_deref());
+        if let Some(old) = newest.get_mut(&thread) {
+            let prior = file_stem_str(&old.path);
+            let priority = |name: &str, path: &Path| (indexed == Some(name), name.to_owned(), !compressed(path));
+            if priority(&stem, &file.path) > priority(&prior, &old.path) { *old = file; }
+        } else {
+            newest.insert(thread, file);
+        }
+    }
+    let mut files: Vec<_> = newest.into_values().collect();
+    files.sort_by(|a, b| b.version.modified.cmp(&a.version.modified).then_with(|| b.path.cmp(&a.path)));
     files
 }
 
-fn file_stem_str(path: &Path) -> String { path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_owned() }
+fn file_stem_str(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+    if compressed(path) { stem.strip_suffix(".jsonl").unwrap_or(stem).to_owned() } else { stem.to_owned() }
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
-struct CodexDesktopMeta { title: Option<String>, archived: bool, cwd: Option<String>, project_name: Option<String> }
+struct CodexDesktopMeta {
+    title: Option<String>, archived: bool, cwd: Option<String>, project_name: Option<String>,
+    rollout: Option<String>, flags: Option<(bool, bool)>,
+}
 #[derive(Default)]
-struct CodexIndex { threads: HashMap<String, CodexDesktopMeta>, roots: HashMap<String, String> }
+struct CodexIndex {
+    threads: HashMap<String, CodexDesktopMeta>,
+    roots: HashMap<String, String>,
+    by_rollout: HashMap<String, String>,
+}
+
+impl CodexIndex {
+    fn thread_for_stem(&self, stem: &str) -> Option<String> {
+        self.by_rollout.get(stem).cloned().or_else(|| extract_codex_thread_uuid(stem))
+    }
+}
 
 fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
     rows.lines().filter_map(|line| {
@@ -1610,7 +1914,7 @@ fn parse_codex_threads(rows: &str) -> HashMap<String, CodexDesktopMeta> {
             let p = strip_user_request_tags(title);
             (!is_boilerplate_user_text(&p)).then(|| clean_snippet(&p, 72)).filter(|t| !t.is_empty())
         });
-        Some((id.to_owned(), CodexDesktopMeta { title, archived: archived.trim().parse::<i64>().is_ok_and(|v| v != 0), cwd: (!cwd.is_empty()).then(|| cwd.to_owned()), project_name }))
+        Some((id.to_owned(), CodexDesktopMeta { title, archived: archived.trim().parse::<i64>().is_ok_and(|v| v != 0), cwd: (!cwd.is_empty()).then(|| cwd.to_owned()), project_name, ..Default::default() }))
     }).collect()
 }
 
@@ -1626,6 +1930,20 @@ fn read_codex_index(db: &Path) -> Option<CodexIndex> {
     let q_proj = format!("SELECT t.id, {}, {}, t.archived, {}, {} FROM threads t LEFT JOIN projects p ON p.id = t.project_id;", sql_one_line("t.name"), sql_one_line("t.title"), sql_one_line("t.cwd"), sql_one_line("p.name"));
     let legacy = |n| format!("SELECT id, {}, {}, archived, {} FROM threads;", sql_one_line(n), sql_one_line("title"), sql_one_line("cwd"));
     let mut threads = query_sqlite_readonly(db, &q_proj).or_else(|| query_sqlite_readonly(db, &legacy("name"))).or_else(|| query_sqlite_readonly(db, &legacy("NULL"))).map(|r| parse_codex_threads(&r))?;
+    if let Some(rows) = query_sqlite_readonly(db, "SELECT id, rollout_path, source, thread_source, originator FROM threads;")
+        .or_else(|| query_sqlite_readonly(db, "SELECT id, rollout_path FROM threads;"))
+    {
+        for row in rows.lines() {
+            let mut cols = row.split('\t');
+            let Some(meta) = cols.next().and_then(|id| threads.get_mut(id)) else { continue };
+            let Some(path) = cols.next().and_then(trim_ne) else { continue };
+            meta.rollout = Some(file_stem_str(Path::new(path)));
+            if let Some(raw) = cols.next() {
+                let source = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
+                meta.flags = Some(codex_flags(Some(&source), cols.next(), cols.next()));
+            }
+        }
+    }
     let roots = query_sqlite_readonly(db, &format!("SELECT {}, {} FROM project_roots r JOIN projects p ON p.id = r.project_id WHERE length(trim(p.name)) > 0;", sql_one_line("r.path"), sql_one_line("p.name")))
         .map(|r| parse_codex_project_roots(&r)).unwrap_or_default();
     if !roots.is_empty() {
@@ -1633,7 +1951,8 @@ fn read_codex_index(db: &Path) -> Option<CodexIndex> {
             if m.project_name.is_none() && let Some(cwd) = m.cwd.as_deref() { m.project_name = project_name_for_cwd(&roots, cwd).cloned(); }
         }
     }
-    Some(CodexIndex { threads, roots })
+    let by_rollout = threads.iter().filter_map(|(id, m)| Some((m.rollout.clone()?, id.clone()))).collect();
+    Some(CodexIndex { threads, roots, by_rollout })
 }
 
 fn load_codex_index() -> Arc<CodexIndex> {
@@ -1642,64 +1961,157 @@ fn load_codex_index() -> Arc<CodexIndex> {
     cached_stamped(&CACHE, Duration::from_secs(15), || sqlite_versions(&db).to_vec(), || read_codex_index(&db))
 }
 
-fn parse_codex_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
-    let (mut cwd, mut resume_id, mut originator, mut model, mut is_bg, mut acc) = (None, None, None, None, false, MessageAcc::new(mode));
+fn codex_part_id(stem: &str) -> &str {
+    stem.get(stem.len().saturating_sub(36)..).unwrap_or(stem)
+}
+
+fn read_codex_bases(file: &TranscriptFile, base: HistoryBase, mut on_line: impl FnMut(&str)) {
+    let Some(root) = file.path.ancestors().find(|p| p.ends_with(".codex")) else { return };
+    let mut seen = HashSet::from([codex_part_id(&file_stem_str(&file.path)).to_owned()]);
+    let mut chain = Vec::new();
+    let mut next = Some(base);
+    while let Some(base) = next {
+        if !seen.insert(base.thread_id.clone()) { break; }
+        let Some(parent) = ["sessions", "archived_sessions"].into_iter().find_map(|dir| {
+            find_jsonl_recursive(&root.join(dir), 4, true, &|stem| codex_part_id(stem) == base.thread_id)
+        }) else { break };
+        let facts = parent.facts().filter(|f| f.head_read).or_else(|| {
+            let facts = codex_head_flags(&parent.path).ok()?;
+            parent.remember_facts(facts.clone());
+            Some(facts)
+        });
+        next = facts.and_then(|f| f.history_base);
+        chain.push((parent.path, base.end_byte_offset));
+    }
+    for (path, offset) in chain.into_iter().rev() {
+        // A base that is gone or damaged costs only its own messages.
+        if let Ok(reader) = open_lines(&path) { let _ = scan_stream(reader.take(offset), false, |_| true, &mut on_line); }
+    }
+}
+
+fn parse_codex_file(file: &TranscriptFile, mode: ParseMessages, want_tail: bool, compressed_cap: u64) -> io::Result<Option<ParsedTranscript>> {
+    let (path, mtime) = (file.path.as_path(), file.version.modified);
+    let head_only = compressed(path) && mode == ParseMessages::SummaryOnly && file.version.len > compressed_cap;
+    let (mut cwd, mut resume_id, mut originator, mut model, mut acc) = (None, None, None, None, MessageAcc::new(mode));
+    let mut is_bg = file.facts().is_some_and(|f| f.background);
+    if mode == ParseMessages::SearchFull {
+        acc.corpus.user_head_cap = usize::MAX;
+        acc.corpus.assistant_tail_cap = usize::MAX;
+        acc.corpus.user_char_cap = usize::MAX;
+        acc.corpus.assistant_char_cap = usize::MAX;
+    }
     let file_id = file_stem_str(path);
     let want_rich = matches!(mode, ParseMessages::DetailCapped);
-    let mut rich = want_rich.then(|| crate::session_rich::RichItemAcc::new(file_id.clone(), system_time_to_utc(mtime).to_rfc3339()));
-    let turn_tail = scan_transcript(
-        path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 3 * 1024 * 1024, want_tail,
-        |l| {
-            if want_rich {
-                quoted_spans(l).any(|s| matches!(s, "session_meta" | "response_item" | "event_msg" | "turn_context"))
-            } else {
-                let (mut item, mut role) = (false, false);
-                quoted_spans(l).any(|s| match s {
-                    "session_meta" | "user_message" | "agent_message" | "turn_context" => true,
-                    "response_item" => { item = true; role }
-                    "user" | "assistant" => { role = true; item }
-                    _ => false,
-                })
+    let mut rich = mode.rich(&file_id, mtime);
+    let mut cards = CodexCards::default();
+    let mut previous_event = None;
+    let separates_messages = |s: &str| matches!(s, "turn_aborted" | "task_complete"
+        | "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call" | "mcp_tool_call");
+    let mut observe = |line: &str, is_base: bool| {
+        if want_rich {
+            if !quoted_spans(line).any(|s| matches!(s, "session_meta" | "response_item" | "event_msg" | "turn_context")) { return; }
+        } else {
+            // A repeated message after a tool call is distinct even when the export skips that tool.
+            let (mut item, mut role, mut boundary) = (false, false, false);
+            let needed = quoted_spans(line).any(|s| match s {
+                "session_meta" | "user_message" | "agent_message" | "turn_context" | "error"
+                | "request_user_input_async" | "request_user_input" | "send_message_to_user_async" => true,
+                "function_call_output" | "custom_tool_call_output" => !cards.is_empty() && line.contains("answers"),
+                s if separates_messages(s) => { boundary = true; false }
+                "response_item" => { item = true; role }
+                "user" | "assistant" => { role = true; item }
+                _ => false,
+            });
+            if !needed {
+                if boundary { previous_event = None; }
+                return;
             }
-        },
-        |line| {
+        }
+        let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line) else {
             if let Some(r) = rich.as_mut() { r.observe_codex_line(line); }
-            let Ok(row) = serde_json::from_str::<TranscriptRow<'_>>(line) else { return };
-            let Some(p) = row.payload else { return };
-            let ts = OptStr::get(&row.timestamp).map(str::to_owned);
-            match OptStr::get(&row.kind).unwrap_or("") {
-                "session_meta" => {
-                    if cwd.is_none() { cwd = OptStr::get(&p.cwd).map(str::to_owned); }
-                    if resume_id.is_none() { resume_id = OptStr::get(&p.id).or_else(|| OptStr::get(&p.session_id)).map(str::to_owned); }
-                    if originator.is_none() { originator = OptStr::get(&p.originator).map(str::to_owned); }
-                    is_bg |= codex_payload_flags(&p).1;
-                }
-                "turn_context" => if let Some(m) = OptStr::get(&p.model).and_then(trim_ne) { model = Some(m.to_owned()); },
-                "response_item" if OptStr::get(&p.kind) == Some("message") => {
-                    let role = OptStr::get(&p.role).unwrap_or("");
-                    if (role == "user" || role == "assistant") && let Some(c) = p.content.as_ref().and_then(|c| c.extract_text(role == "user")) {
-                        acc.push(role == "user", c, ts, if role == "user" { None } else { model.clone() }, false);
-                    }
-                }
-                "event_msg" if OptStr::get(&p.kind) == Some("user_message") => {
-                    if let Some(c) = OptStr::get(&p.message).and_then(|raw| clean_content_piece(raw, true)) { acc.push(true, c, ts, None, true); }
-                }
-                "event_msg" if OptStr::get(&p.kind) == Some("agent_message") => {
-                    if OptStr::get(&p.phase) == Some("final_answer")
-                        && let Some(c) = OptStr::get(&p.message).and_then(|raw| clean_content_piece(raw, false))
-                        && acc.last_assistant.as_deref() != Some(c.as_str())
-                    {
-                        acc.push(false, c, ts, model.clone(), false);
-                    }
-                }
-                _ => {}
+            return;
+        };
+        let Some(p) = row.payload else { return };
+        let ts = OptStr::get(&row.timestamp).map(str::to_owned);
+        let kind = OptStr::get(&row.kind).unwrap_or("");
+        match kind {
+            "session_meta" if !is_base => {
+                if cwd.is_none() { cwd = OptStr::get(&p.cwd).map(str::to_owned); }
+                if resume_id.is_none() { resume_id = OptStr::get(&p.id).or_else(|| OptStr::get(&p.session_id)).map(str::to_owned); }
+                if originator.is_none() { originator = OptStr::get(&p.originator).map(str::to_owned); }
+                is_bg |= codex_payload_flags(&p).1;
             }
+            "turn_context" if !is_base => if let Some(m) = OptStr::get(&p.model).and_then(trim_ne) { model = Some(m.to_owned()); },
+            "response_item" | "event_msg" => {
+                let event = kind == "event_msg";
+                let ptype = OptStr::get(&p.kind).unwrap_or("");
+                if separates_messages(ptype) || (event && ptype == "error" && !p.error_is_retrying()) {
+                    previous_event = None;
+                }
+                let message = match (event, ptype) {
+                    (true, "user_message" | "agent_message") => {
+                        let user = ptype == "user_message";
+                        OptStr::get(&p.message).and_then(|s| clean_content_piece(s, user)).map(|text| (user, text))
+                    }
+                    (false, "message") => OptStr::get(&p.role).filter(|role| matches!(*role, "user" | "assistant")).and_then(|role| {
+                        let user = role == "user";
+                        Some((user, p.content.as_ref()?.extract_text(user)?))
+                    }),
+                    (false, _) => codex_card_message(line, ptype, &mut cards),
+                    _ => None,
+                };
+                if let Some((user, text)) = message {
+                    if event || ptype == "message" {
+                        // Consume one matching pair in either order. A third row starts a new message.
+                        let (role, last) = if user { (LastRole::User, &acc.last_user) } else { (LastRole::Assistant, &acc.last_assistant) };
+                        if previous_event.take() == Some(!event) && acc.last_role == role && last.as_ref() == Some(&text) { return; }
+                        previous_event = Some(event);
+                    } else {
+                        previous_event = None;
+                    }
+                    if let Some(r) = rich.as_mut() { r.push_codex_message(user, text.clone(), ts.as_deref()); }
+                    acc.push(user, text, ts, if user { None } else { model.clone() }, false);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if let Some(r) = rich.as_mut() { r.observe_codex_line(line); }
+    };
+    let mut saw_meta = false;
+    let turn_tail = scan_transcript(
+        path, mode != ParseMessages::SummaryOnly || (compressed(path) && !head_only), 256 * 1024, 3 * 1024 * 1024, want_tail,
+        |_| true,
+        |line| {
+            if !saw_meta && line.contains("\"session_meta\"") {
+                saw_meta = true;
+                let cached = file.facts();
+                let known = cached.as_ref().is_some_and(|f| f.head_read);
+                let mut facts = cached.unwrap_or_else(|| codex_line_facts(line));
+                if !facts.head_read {
+                    facts.history_base = history_base(line);
+                    facts.head_read = true;
+                }
+                if !known { file.remember_facts(facts.clone()); }
+                if mode != ParseMessages::SummaryOnly && let Some(base) = facts.history_base {
+                    read_codex_bases(file, base, |l| observe(l, true));
+                }
+            }
+            observe(line, false);
         },
     )?;
     let project = project_basename(cwd.as_deref());
     let native_app = if originator.as_deref().is_some_and(|o| o.to_ascii_lowercase().contains("desktop")) { "Codex / ChatGPT" } else { "Codex CLI / Terminal" };
-    let resume_id = resume_id.or_else(|| extract_codex_thread_uuid(&file_id));
-    Ok(acc.build(mtime, ProviderKind::Codex, file_id, resume_id, "Codex Session".into(), project, cwd, model, native_app, is_bg, true, false, turn_tail, rich.map(crate::session_rich::RichItemAcc::finish)))
+    let resume_id = resume_id.or_else(|| file.facts()?.thread_id).or_else(|| extract_codex_thread_uuid(&file_id));
+    if head_only {
+        acc.last_ts = None;
+        // Keep a row even when the first prompt is beyond the sampled head.
+        acc.last_user = Some(String::new());
+        acc.last_assistant = None;
+    }
+    let mut parsed = acc.build(mtime, ProviderKind::Codex, file_id, resume_id, "Codex Session".into(), project, cwd, model, native_app, is_bg, true, false, turn_tail, rich.map(crate::session_rich::RichItemAcc::finish));
+    if head_only && let Some(p) = &mut parsed { p.facts.base.last_user_message = None; }
+    Ok(parsed)
 }
 
 // --- 2. Claude Code ---
@@ -1840,24 +2252,25 @@ fn load_claude_session_statuses() -> Arc<HashMap<String, String>> {
 
 fn collect_claude_files(home: &Path, limit: usize) -> Vec<TranscriptFile> {
     let mut files = Vec::new();
-    collect_jsonl_recursive(&home.join(".claude/projects"), 2, &mut files);
+    collect_jsonl_recursive(&home.join(".claude/projects"), 2, false, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.version.modified));
     files.truncate(limit);
     files
 }
 
-fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
+fn parse_claude_file(file: &TranscriptFile, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
+    let (path, mtime) = (file.path.as_path(), file.version.modified);
     let (mut cwd, mut model, mut sdk_ep, mut saw_sdk, mut saw_human, mut sc_only, mut acc) = (None, None, false, false, false, true, MessageAcc::new(mode));
     let id = file_stem_str(path);
     let want_rich = matches!(mode, ParseMessages::DetailCapped);
-    let mut rich = want_rich.then(|| crate::session_rich::RichItemAcc::new(id.clone(), system_time_to_utc(mtime).to_rfc3339()));
+    let mut rich = mode.rich(&id, mtime);
     let turn_tail = scan_transcript(
         path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 3 * 1024 * 1024, want_tail,
         |l| {
             let (mut key, mut sep) = ("", "");
             quoted_spans(l).any(|s| {
                 let hit = match s {
-                    "entrypoint" | "turnOrigin" | "promptSource" | "isSidechain" => true,
+                    "entrypoint" | "turnOrigin" | "promptSource" | "isSidechain" | "queued_command" => true,
                     "user" | "assistant" => key == "type" && matches!(sep, ":" | ": "),
                     "compact_boundary" => want_rich,
                     _ => false,
@@ -1868,8 +2281,11 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_t
         },
         |line| {
             let parsed = serde_json::from_str::<TranscriptRow<'_>>(line);
-            // The rich parser ignores every other row type, so do not parse those lines twice.
-            let may_render = match &parsed { Ok(row) => matches!(OptStr::get(&row.kind), Some("user" | "assistant" | "system")), Err(_) => true };
+            // The rich parser ignores every other row, so do not parse those lines twice.
+            let may_render = match &parsed {
+                Ok(row) => match OptStr::get(&row.kind) { Some("attachment") => line.contains("queued_command"), kind => matches!(kind, Some("user" | "assistant" | "system")) },
+                Err(_) => true,
+            };
             if may_render && let Some(r) = rich.as_mut() { r.observe_claude_line(line); }
             let Ok(row) = parsed else { return };
             let kind = OptStr::get(&row.kind).unwrap_or("");
@@ -1883,6 +2299,11 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_t
             if row.is_meta.as_ref().and_then(Value::as_bool) == Some(true) { return; }
             let sc = row.is_sidechain.as_ref().and_then(Value::as_bool);
             if is_msg || sc.is_some() { sc_only &= sc == Some(true); }
+            if kind == "attachment" && line.contains("queued_command")
+                && let Ok(obj) = serde_json::from_str::<Value>(line) && let Some(text) = queued_prompt(&obj)
+            {
+                acc.push(true, text, OptStr::get(&row.timestamp).map(str::to_owned), None, false);
+            }
             if !is_msg { return; }
             let Some(msg) = row.message else { return };
             let role = OptStr::get(&msg.role).unwrap_or(kind);
@@ -1890,13 +2311,24 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, mode: ParseMessages, want_t
             if msg_model.is_some() { model = msg_model.clone(); }
             if let Some(c) = msg.content.as_ref().and_then(|c| c.extract_text(role == "user")) {
                 let ts = OptStr::get(&row.timestamp).map(str::to_owned);
+                if role == "user" && c.starts_with("[Request interrupted") { return; }
                 acc.push(role == "user", c, ts, if role == "user" { None } else { msg_model }, role != "user");
             }
         },
     )?;
     let project = project_basename(cwd.as_deref()).or_else(|| path.parent()?.file_name()?.to_str().map(|s| s.trim_start_matches('-').to_owned()));
     let is_bg = sc_only || path.to_string_lossy().contains("/subagents/") || cwd.as_deref().is_some_and(|c| c == "/tmp" || c == "/private/tmp");
-    Ok(acc.build(mtime, ProviderKind::Claude, id.clone(), Some(id), "Claude Session".into(), project, cwd, model, "Claude", is_bg, true, (sdk_ep || saw_sdk) && !saw_human, turn_tail, rich.map(crate::session_rich::RichItemAcc::finish)))
+    let sdk_worker = (sdk_ep || saw_sdk) && !saw_human;
+    // A sample with no messages gives no evidence that the whole file is a sidechain.
+    let background = is_bg && (!sc_only || acc.count > 0);
+    file.remember_facts(FileFacts { background, sdk_worker, ..Default::default() });
+    if background || sdk_worker {
+        let mut own = session_entries().lock().unwrap_or_else(|e| e.into_inner());
+        let moved = if own.get(path).is_some_and(|(_, e)| e.version == file.version) { own.remove(path) } else { None };
+        drop(own);
+        if let Some((_, entry)) = moved { insert_entry(&mut worker_entries().lock().unwrap_or_else(|e| e.into_inner()), path, entry); }
+    }
+    Ok(acc.build(mtime, ProviderKind::Claude, id.clone(), Some(id), "Claude Session".into(), project, cwd, model, "Claude", is_bg, true, sdk_worker, turn_tail, rich.map(crate::session_rich::RichItemAcc::finish)))
 }
 
 // --- 3. Antigravity ---
@@ -2229,7 +2661,7 @@ fn find_antigravity_transcript(home: &Path, id: &str) -> Option<TranscriptFile> 
 fn parse_antigravity_file(id: &str, path: &Path, mtime: SystemTime, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
     let (mut model, mut acc) = (None, MessageAcc::new(mode));
     let want_rich = matches!(mode, ParseMessages::DetailCapped);
-    let mut rich = want_rich.then(|| crate::session_rich::RichItemAcc::new(id.to_owned(), system_time_to_utc(mtime).to_rfc3339()));
+    let mut rich = mode.rich(id, mtime);
     let turn_tail = scan_transcript(
         path, !matches!(mode, ParseMessages::SummaryOnly), 256 * 1024, 2 * 1024 * 1024, want_tail,
         |l| {
@@ -2307,8 +2739,8 @@ impl TranscriptFile {
 
     fn parse(&self, provider: ProviderKind, id: &str, mode: ParseMessages, want_tail: bool) -> io::Result<Option<ParsedTranscript>> {
         match provider {
-            ProviderKind::Codex => parse_codex_file(&self.path, self.version.modified, mode, want_tail),
-            ProviderKind::Claude => parse_claude_file(&self.path, self.version.modified, mode, want_tail),
+            ProviderKind::Codex => parse_codex_file(self, mode, want_tail, FULL_READ_CAP),
+            ProviderKind::Claude => parse_claude_file(self, mode, want_tail),
             ProviderKind::Antigravity => parse_antigravity_file(id, &self.path, self.version.modified, mode, want_tail),
         }
     }
@@ -2320,7 +2752,9 @@ impl TranscriptFile {
         entry.read(slot, || {
             // Reuse the parsed tail. A truncated summary can be empty if every prompt
             // was in the gap, in which case the full pass also supplies the metadata.
-            let turn = entry.summary.get().and_then(Option::as_ref).map(|(_, turn)| Arc::clone(turn));
+            let turn = entry.summary.get().and_then(Option::as_ref)
+                .filter(|_| !compressed(&self.path) || !self.summary_truncated_for_search(provider))
+                .map(|(_, turn)| Arc::clone(turn));
             let Some(p) = self.parse(provider, id, mode, turn.is_none())? else { return Ok(None) };
             let turn = turn.unwrap_or_else(|| Arc::new(TurnFacts::from_tail(
                 provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path,
@@ -2331,21 +2765,45 @@ impl TranscriptFile {
 
     fn summary(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>) -> Option<SessionSummary> {
         let entry = cache_entry(self);
-        let (facts, turn) = self.cached_summary(&entry, provider, id, ParseMessages::SummaryOnly)?;
+        let (facts, turn) = self.cached_summary(&entry, provider, id, ParseMessages::SummaryOnly).or_else(|| {
+            if !self.summary_truncated_for_search(provider) { return None; }
+            let worker = match provider {
+                ProviderKind::Claude => !self.claude_candidate(indexes, tracker),
+                ProviderKind::Codex => self.facts().is_some_and(|f| f.background || f.archived),
+                ProviderKind::Antigravity => indexes.antigravity.get(id).is_some_and(|m| m.is_background),
+            };
+            if worker { return None; }
+            self.cached_summary(&entry, provider, id, ParseMessages::SearchFull)
+        })?;
         let s = self.present(facts, turn, indexes, tracker, now).0;
         remember_path_hint(provider, &s.id, &self.path);
         Some(s)
     }
 
     fn summary_truncated_for_search(&self, provider: ProviderKind) -> bool {
+        if provider == ProviderKind::Codex && self.facts().is_some_and(|f| f.history_base.is_some()) { return true; }
         let cap = match provider {
             ProviderKind::Antigravity => (256 * 1024 + 2 * 1024 * 1024) as u64,
+            ProviderKind::Codex if compressed(&self.path) => FULL_READ_CAP,
             ProviderKind::Codex | ProviderKind::Claude => (256 * 1024 + 3 * 1024 * 1024) as u64,
         };
         self.version.len > cap
     }
 
+    fn full_detail(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes) -> Option<SessionDetail> {
+        let p = self.parse(provider, id, ParseMessages::All, true).ok()??;
+        let turn = TurnFacts::from_tail(provider, p.turn_tail.as_deref().unwrap_or(""), self.version.modified, &self.path);
+        let tracker = TrackerSnapshot::capture_one(provider, &p.facts.base.id);
+        let (summary, active_run, last_run_error) = self.present(&p.facts, &turn, indexes, &tracker, Utc::now());
+        let revision = summary.revision;
+        Some(SessionDetail { summary, messages: p.messages, items: p.items, latest_plan: p.latest_plan, revision, active_run, last_run_error })
+    }
+
     fn detail(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes) -> Option<SessionDetail> {
+        self.detail_with_requests(provider, id, indexes, false)
+    }
+
+    fn detail_with_requests(&self, provider: ProviderKind, id: &str, indexes: &SessionIndexes, include_earlier: bool) -> Option<SessionDetail> {
         let entry = cache_entry(self);
         let cached = entry.read(&entry.detail, || {
             let Some(p) = self.parse(provider, id, ParseMessages::DetailCapped, true)? else { return Ok(None) };
@@ -2353,6 +2811,7 @@ impl TranscriptFile {
             Ok(Some(CachedDetail {
                 facts: p.facts,
                 turn,
+                earlier_requests: p.earlier_requests,
                 messages: Arc::from(p.messages),
                 items: Arc::from(p.items),
                 latest_plan: Arc::from(p.latest_plan),
@@ -2364,7 +2823,12 @@ impl TranscriptFile {
         let mut latest_plan = cached.latest_plan.to_vec();
         crate::session_rich::finalize_items_for_state(&mut items, &mut latest_plan, is_live, summary.turn_completed);
         let revision = summary.revision;
-        Some(SessionDetail { summary, messages: cached.messages.to_vec(), items, latest_plan, revision, active_run, last_run_error })
+        let messages = if include_earlier && !cached.earlier_requests.is_empty() {
+            [cached.earlier_requests.as_slice(), cached.messages.as_ref()].concat()
+        } else {
+            cached.messages.to_vec()
+        };
+        Some(SessionDetail { summary, messages, items, latest_plan, revision, active_run, last_run_error })
     }
 
     fn present(&self, facts: &SummaryFacts, turn: &TurnFacts, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>) -> (SessionSummary, bool, Option<String>) {
@@ -2425,9 +2889,7 @@ fn sort_live_then_recent(sessions: &mut [SessionSummary]) {
     sessions.sort_by(|a, b| (b.status == "active").cmp(&(a.status == "active")).then_with(|| b.updated_at.cmp(&a.updated_at)));
 }
 
-const CODEX_SCAN_FILES: usize = 600;
-const CLAUDE_SCAN_FILES: usize = 400;
-const ANTIGRAVITY_SCAN_DIRS: usize = 200;
+const MAX_SCAN_FILES: usize = 6000;
 
 fn list_sessions_in(home: &Path, limit: usize, include_background: bool, indexes: &SessionIndexes, now: DateTime<Utc>) -> Vec<SessionSummary> {
     let tracker = TrackerSnapshot::capture();
@@ -2446,7 +2908,7 @@ fn list_sessions_in(home: &Path, limit: usize, include_background: bool, indexes
         out
     };
     let (codex, claude, ag) = run_parallel_3(
-        || scan_with_workers(ProviderKind::Codex, sorted_codex_files(home).into_iter().filter(|f| !cached_codex_head_flags(f).0).take(cap).collect(), false),
+        || scan_with_workers(ProviderKind::Codex, sorted_codex_files(home, &indexes.codex).into_iter().filter(|f| codex_candidate(f, &indexes.codex, true)).take(cap).collect(), false),
         || scan_with_workers(ProviderKind::Claude, collect_claude_files(home, cap), true),
         || collect_antigravity_files(home, per).into_iter().filter_map(|(id, f)| f.summary(ProviderKind::Antigravity, &id, indexes, &tracker, now)).collect::<Vec<_>>(),
     );
@@ -2461,17 +2923,16 @@ fn list_sessions_in(home: &Path, limit: usize, include_background: bool, indexes
 fn list_foreground_sessions_in(home: &Path, limit: usize, indexes: &SessionIndexes, tracker: &TrackerSnapshot, now: DateTime<Utc>) -> Vec<SessionSummary> {
     let visible = |s: &SessionSummary| !s.is_background_worker && !indexes.is_archived(s);
     let (ag, claude, codex) = run_parallel_3(
-        || collect_antigravity_files(home, ANTIGRAVITY_SCAN_DIRS).into_iter()
+        || collect_antigravity_files(home, MAX_SCAN_FILES).into_iter()
             .filter(|(id, _)| !indexes.antigravity.get(id).is_some_and(|m| m.is_background))
             .filter_map(|(id, f)| f.summary(ProviderKind::Antigravity, &id, indexes, tracker, now).filter(visible))
             .take(limit).collect::<Vec<_>>(),
-        || collect_claude_files(home, CLAUDE_SCAN_FILES).into_iter()
-            .filter(|f| !f.path.file_stem().and_then(|s| s.to_str()).is_some_and(|st| indexes.claude_desktop.get(st).is_some_and(|m| m.is_archived)))
+        || collect_claude_files(home, MAX_SCAN_FILES).into_iter()
+            .filter(|f| f.claude_candidate(indexes, tracker))
             .filter_map(|f| f.summary(ProviderKind::Claude, "", indexes, tracker, now).filter(visible))
             .take(limit).collect::<Vec<_>>(),
-        || sorted_codex_files(home).into_iter().take(CODEX_SCAN_FILES)
-            .filter(|f| !f.path.file_stem().and_then(|s| s.to_str()).and_then(extract_codex_thread_uuid).is_some_and(|u| indexes.codex.threads.get(&u).is_some_and(|m| m.archived)))
-            .filter(|f| !cached_codex_head_flags(f).1)
+        || sorted_codex_files(home, &indexes.codex).into_iter().take(MAX_SCAN_FILES)
+            .filter(|f| codex_candidate(f, &indexes.codex, false))
             .filter_map(|f| f.summary(ProviderKind::Codex, "", indexes, tracker, now).filter(visible))
             .take(limit).collect::<Vec<_>>(),
     );
@@ -2764,6 +3225,7 @@ struct SessionSearch<'a> {
     tracker: TrackerSnapshot,
     now: DateTime<Utc>,
     options: SessionSearchOptions<'a>,
+    deadline: Instant,
 }
 
 impl SessionSearch<'_> {
@@ -2777,6 +3239,57 @@ impl SessionSearch<'_> {
         Some(summary)
     }
 
+    /// Asks `visible` with the ids that the index knows, so that no hidden chat is unpacked.
+    fn may_show(&self, file: &TranscriptFile) -> bool {
+        let mut known = MessageAcc::new(ParseMessages::SummaryOnly);
+        known.last_user = Some(String::new());
+        known.build(
+            file.version.modified, ProviderKind::Codex, file_stem_str(&file.path), file.facts().and_then(|f| f.thread_id),
+            String::new(), None, None, None, "", false, true, false, None, None,
+        ).is_some_and(|p| (self.options.visible)(&p.facts.base))
+    }
+
+    fn codex_provider(&self, files: impl Iterator<Item = TranscriptFile>) -> Vec<SessionSearchHit> {
+        let (packed, plain): (Vec<_>, Vec<_>) = files.filter(|f| self.may_show(f)).take(CODEX_SEARCH_FILES).partition(|f| compressed(&f.path));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker = || {
+            let mut hits = Vec::new();
+            while let Some(file) = packed.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let entry = cache_entry(file);
+                let sample = entry.summary.get().and_then(Option::as_ref);
+                let complete = sample.is_some_and(|(facts, _)| !file.summary_truncated_for_search(ProviderKind::Codex)
+                    && !facts.search.user_evicted && !facts.search.assistant_evicted);
+                let parsed = if complete || (entry.full_search.get().is_none() && Instant::now() >= self.deadline) {
+                    sample
+                } else {
+                    file.cached_summary(&entry, ProviderKind::Codex, "", ParseMessages::SearchFull)
+                };
+                if let Some((facts, turn)) = parsed
+                    && let Some(summary) = self.visible_summary(file, facts, turn)
+                    && let Some(m) = self.query.match_session(&summary, &facts.search)
+                {
+                    hits.push(SessionSearchHit::new(summary, m));
+                }
+            }
+            #[cfg(test)] let opens = TRANSCRIPT_OPENS.get();
+            #[cfg(not(test))] let opens = 0usize;
+            (hits, opens)
+        };
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..packed.len().min(4)).map(|_| scope.spawn(worker)).collect();
+            let mut hits = self.provider(ProviderKind::Codex, plain.into_iter().map(|f| (String::new(), f)));
+            for handle in workers {
+                let (found, opens) = handle.join().unwrap();
+                #[cfg(test)] TRANSCRIPT_OPENS.with(|c| c.set(c.get() + opens));
+                #[cfg(not(test))] let _ = opens;
+                hits.extend(found);
+            }
+            sort_search_hits(&mut hits);
+            hits.truncate(self.options.limit);
+            hits
+        })
+    }
+
     fn provider(
         &self, provider: ProviderKind, files: impl IntoIterator<Item = (String, TranscriptFile)>,
     ) -> Vec<SessionSearchHit> {
@@ -2785,23 +3298,34 @@ impl SessionSearch<'_> {
         let mut assistant_scans = Vec::new();
 
         // Pass 1. Match every visible candidate before spending any full-file reads.
+        let mut remaining = match provider {
+            ProviderKind::Claude => CLAUDE_SEARCH_FILES,
+            ProviderKind::Codex => CODEX_SEARCH_FILES,
+            ProviderKind::Antigravity => ANTIGRAVITY_SEARCH_DIRS,
+        };
         for (id, file) in files {
+            if remaining == 0 { break; }
             let entry = cache_entry(&file);
             let summary = file.cached_summary(&entry, provider, &id, ParseMessages::SummaryOnly);
+            if !self.options.include_background && provider == ProviderKind::Claude && !file.claude_candidate(self.indexes, &self.tracker) { continue; }
             let truncated = file.summary_truncated_for_search(provider);
             let detail_slot = entry.detail.get();
             let full_slot = entry.full_search.get();
-            let can_scan = detail_slot.is_none() && full_slot.is_none();
-            let loaded = detail_slot.and_then(Option::as_ref).map(|d| (&d.facts, &d.turn))
-                .or_else(|| full_slot.and_then(Option::as_ref).map(|(f, t)| (f, t.as_ref())));
+            let detail = detail_slot.and_then(Option::as_ref);
+            let can_scan = full_slot.is_none() && (detail_slot.is_none() || (provider == ProviderKind::Codex
+                && detail.is_some_and(|d| d.facts.search.user_evicted || d.facts.search.assistant_evicted)));
+            let loaded = full_slot.and_then(Option::as_ref).map(|(f, t)| (f, t.as_ref()))
+                .or_else(|| detail.map(|d| (&d.facts, &d.turn)));
             let best = loaded.or_else(|| summary.map(|(f, t)| (f, t.as_ref())));
             let Some((facts, turn)) = best else {
                 // A skipped middle can contain the only user message in the file.
                 if can_scan && truncated && entry.summary.get().is_some() {
+                    remaining -= 1;
                     user_scans.push((id, file, entry, None));
                 }
                 continue;
             };
+            remaining -= 1;
             let Some(visible) = self.visible_summary(&file, facts, turn) else { continue };
             let mut matched = self.query.match_session(&visible, &facts.search);
             // Cache enrichment must be monotonic: opening detail/full_search must never lose a prompt
@@ -2848,6 +3372,7 @@ impl SessionSearch<'_> {
 pub(crate) fn search_unified_sessions(query: &str, options: SessionSearchOptions<'_>) -> Vec<SessionSearchHit> {
     if query.trim().is_empty() || options.limit == 0 { return Vec::new(); }
     let Some(home) = dirs::home_dir() else { return Vec::new() };
+    sweep_session_entries();
     search_sessions_in(&home, query, options, &SessionIndexes::load(), Utc::now())
 }
 
@@ -2868,28 +3393,26 @@ fn search_sessions_in(
     let include_background = options.include_background;
     let normalized = normalize_search_text(query);
     let Some(query) = SearchQuery::new(&normalized) else { return Vec::new() };
-    let search = SessionSearch { query, indexes, tracker: TrackerSnapshot::capture(), now, options };
+    let search = SessionSearch { query, indexes, tracker: TrackerSnapshot::capture(), now, options, deadline: Instant::now() + Duration::from_secs(12) };
     let (ag, claude, codex) = run_parallel_3(
         || {
             if provider.is_some_and(|p| p != ProviderKind::Antigravity) { return Vec::new(); }
-            let files = collect_antigravity_files(home, ANTIGRAVITY_SEARCH_DIRS).into_iter()
+            let files = collect_antigravity_files(home, if include_background { ANTIGRAVITY_SEARCH_DIRS } else { MAX_SCAN_FILES }).into_iter()
                 .filter(|(id, _)| include_background || !indexes.antigravity.get(id).is_some_and(|m| m.is_background));
             search.provider(ProviderKind::Antigravity, files)
         },
         || {
             if provider.is_some_and(|p| p != ProviderKind::Claude) { return Vec::new(); }
-            let files = collect_claude_files(home, CLAUDE_SEARCH_FILES).into_iter()
-                .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).is_some_and(|st| indexes.claude_desktop.get(st).is_some_and(|m| m.is_archived)))
+            let files = collect_claude_files(home, if include_background { CLAUDE_SEARCH_FILES } else { MAX_SCAN_FILES }).into_iter()
+                .filter(|f| include_background || f.claude_candidate(indexes, &search.tracker))
                 .map(|f| (String::new(), f));
             search.provider(ProviderKind::Claude, files)
         },
         || {
             if provider.is_some_and(|p| p != ProviderKind::Codex) { return Vec::new(); }
-            let files = sorted_codex_files(home).into_iter().take(CODEX_SEARCH_FILES)
-                .filter(|f| include_background || !f.path.file_stem().and_then(|s| s.to_str()).and_then(extract_codex_thread_uuid).is_some_and(|u| indexes.codex.threads.get(&u).is_some_and(|m| m.archived)))
-                .filter(|f| include_background || !cached_codex_head_flags(f).1)
-                .map(|f| (String::new(), f));
-            search.provider(ProviderKind::Codex, files)
+            let files = sorted_codex_files(home, &indexes.codex).into_iter().take(if include_background { CODEX_SEARCH_FILES } else { MAX_SCAN_FILES })
+                .filter(|f| codex_candidate(f, &indexes.codex, include_background));
+            search.codex_provider(files)
         },
     );
     let mut hits: Vec<_> = ag.into_iter().chain(claude).chain(codex).collect();
@@ -2902,12 +3425,13 @@ fn is_valid_session_id(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Walks in the same order as `collect_jsonl_recursive`, but only stats the file named `id`.
-fn find_jsonl_recursive(dir: &Path, depth: usize, id: &str) -> Option<TranscriptFile> {
+/// Only stat matching files. For a Codex thread the newest matching stem wins.
+fn find_jsonl_recursive(dir: &Path, depth: usize, allow_zst: bool, matches: &impl Fn(&str) -> bool) -> Option<TranscriptFile> {
     if depth == 0 { return None; }
+    let mut best: Option<TranscriptFile> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
-        let wanted = path.extension().is_some_and(|e| e == "jsonl") && file_stem_str(&path) == id;
+        let wanted = jsonl_path(&path, allow_zst) && matches(&file_stem_str(&path));
         let (is_dir, meta) = match entry.file_type() {
             Ok(ft) if !ft.is_symlink() => {
                 if ft.is_dir() { (true, None) }
@@ -2916,21 +3440,46 @@ fn find_jsonl_recursive(dir: &Path, depth: usize, id: &str) -> Option<Transcript
             }
             _ => match fs::metadata(&path) { Ok(m) => (m.is_dir(), Some(m)), Err(_) => continue },
         };
-        if is_dir {
-            if depth > 1 && let Some(found) = find_jsonl_recursive(&path, depth - 1, id) { return Some(found); }
+        let candidate = if is_dir {
+            find_jsonl_recursive(&path, depth - 1, allow_zst, matches)
         } else if wanted && let Some(version) = meta.and_then(|m| FileVersion::from_metadata(m).ok()) {
-            return Some(TranscriptFile { path, version });
+            Some(prefer_plain(TranscriptFile { path, version }))
+        } else { None };
+        if let Some(file) = candidate {
+            if !allow_zst { return Some(file); }
+            if best.as_ref().is_none_or(|old| file_stem_str(&old.path) < file_stem_str(&file.path)) { best = Some(file); }
         }
     }
-    None
+    best
+}
+
+fn prefer_plain(file: TranscriptFile) -> TranscriptFile {
+    if compressed(&file.path) {
+        let path = file.path.with_extension("");
+        if let Some(version) = FileVersion::of(&path) { return TranscriptFile { path, version }; }
+    }
+    file
 }
 
 fn find_jsonl_by_id(provider: ProviderKind, root: PathBuf, depth: usize, id: &str, accept: impl Fn(&TranscriptFile) -> bool) -> Option<TranscriptFile> {
-    let file = lookup_path_hint(provider, id)
-        .filter(|f| file_stem_str(&f.path) == id && accept(f))
-        .or_else(|| find_jsonl_recursive(&root, depth, id).filter(|f| accept(f)))?;
+    let file = lookup_path_hint(provider, id).map(prefer_plain)
+        .filter(|f| f.path.starts_with(&root) && file_stem_str(&f.path) == id && accept(f))
+        .or_else(|| find_jsonl_recursive(&root, depth, provider == ProviderKind::Codex, &|stem| stem == id).filter(|f| accept(f)))?;
     remember_path_hint(provider, id, &file.path);
     Some(file)
+}
+
+fn find_codex_file(home: &Path, id: &str, index: &CodexIndex) -> Option<TranscriptFile> {
+    let root = home.join(".codex/sessions");
+    let thread = index.thread_for_stem(id);
+    let indexed = thread.as_ref().and_then(|t| index.threads.get(t)).and_then(|m| m.rollout.as_deref());
+    let exact = |id: &str| find_jsonl_by_id(ProviderKind::Codex, root.clone(), 4, id, |_| true);
+    let file = indexed.and_then(exact).or_else(|| {
+        if let Some(t) = &thread && uuid::Uuid::parse_str(t).is_ok() {
+            find_jsonl_recursive(&root, 4, true, &|stem| extract_codex_thread_uuid(stem).as_ref() == Some(t))
+        } else { exact(id) }
+    })?;
+    codex_candidate(&file, index, true).then_some(file)
 }
 
 /// Fast `stat()`-based stamp for WebSocket session watchers: changes whenever the transcript file
@@ -2945,29 +3494,50 @@ pub fn session_watch_stamp(provider: ProviderKind, id: &str) -> Option<crate::ha
         }
         ProviderKind::Codex => {
             let home = dirs::home_dir()?;
-            find_jsonl_by_id(provider, home.join(".codex/sessions"), 4, id, |f| !cached_codex_head_flags(f).0)?
+            find_codex_file(&home, id, &load_codex_index())?
         }
         ProviderKind::Claude => {
             let home = dirs::home_dir()?;
             find_jsonl_by_id(provider, home.join(".claude/projects"), 2, id, |_| true)?
         }
     };
-    let key = tracker_key(provider, id);
+    let key = if provider == ProviderKind::Codex { tracker_key(provider, &file_stem_str(&file.path)) } else { tracker_key(provider, id) };
     let active_run = with_tracker(|t| t.running.contains_key(&key));
     Some(file.watch_stamp(active_run))
 }
 
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
+    get_session_detail_with_options(provider, id, false)
+}
+
+pub(crate) fn get_session_for_continuation(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
+    let (file, indexes) = session_file(provider, id)?;
+    file.detail_with_requests(provider, id, &indexes, true)
+}
+
+pub(crate) fn get_session_detail_with_options(provider: ProviderKind, id: &str, full: bool) -> Option<SessionDetail> {
+    let (file, indexes) = session_file(provider, id)?;
+    if full { file.full_detail(provider, id, &indexes) } else { file.detail(provider, id, &indexes) }
+}
+
+fn session_file(provider: ProviderKind, id: &str) -> Option<(TranscriptFile, SessionIndexes)> {
     if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains("..") { return None; }
     let home = dirs::home_dir()?;
-    match provider {
-        ProviderKind::Codex => find_jsonl_by_id(provider, home.join(".codex/sessions"), 4, id, |f| !cached_codex_head_flags(f).0)?
-            .detail(provider, id, &SessionIndexes { codex: load_codex_index(), ..Default::default() }),
-        ProviderKind::Claude => find_jsonl_by_id(provider, home.join(".claude/projects"), 2, id, |_| true)?
-            .detail(provider, id, &SessionIndexes { claude_desktop: load_claude_desktop_index_inner(false), claude_runtime: load_claude_session_statuses(), ..Default::default() }),
-        ProviderKind::Antigravity => find_antigravity_transcript(&home, id)?
-            .detail(provider, id, &SessionIndexes { antigravity: load_antigravity_index(), ..Default::default() }),
-    }
+    Some(match provider {
+        ProviderKind::Codex => {
+            #[cfg(test)]
+            let fixture = CODEX_FIXTURE_HOME.with_borrow(Clone::clone);
+            #[cfg(test)]
+            let (home, codex) = fixture.map_or_else(|| (home, load_codex_index()), |h| (h, Arc::default()));
+            #[cfg(not(test))]
+            let codex = load_codex_index();
+            (find_codex_file(&home, id, &codex)?, SessionIndexes { codex, ..Default::default() })
+        }
+        ProviderKind::Claude => (find_jsonl_by_id(provider, home.join(".claude/projects"), 2, id, |_| true)?,
+            SessionIndexes { claude_desktop: load_claude_desktop_index_inner(false), claude_runtime: load_claude_session_statuses(), ..Default::default() }),
+        ProviderKind::Antigravity => (find_antigravity_transcript(&home, id)?,
+            SessionIndexes { antigravity: load_antigravity_index(), ..Default::default() }),
+    })
 }
 
 // --- Native app launch, deep links, and CLI session control ---
@@ -2988,7 +3558,9 @@ fn resolve_native_app_candidates(provider: ProviderKind, app_override: Option<&s
 }
 
 fn extract_codex_thread_uuid(raw: &str) -> Option<String> {
-    let t = raw.trim();
+    let raw = raw.trim();
+    let t = raw.rsplit_once('_').filter(|(_, segment)| segment.len() == 36 && uuid::Uuid::parse_str(segment).is_ok())
+        .map_or(raw, |(stem, _)| stem);
     if let Ok(u) = uuid::Uuid::parse_str(t) { return Some(u.to_string()); }
     if t.len() > 37 && t.as_bytes()[t.len() - 37] == b'-' && let Some(tail) = t.get(t.len() - 36..) && let Ok(u) = uuid::Uuid::parse_str(tail) {
         return Some(u.to_string());
@@ -3124,16 +3696,20 @@ fn provider_cli_name(p: ProviderKind) -> Option<&'static str> {
     match p { ProviderKind::Codex => Some("codex"), ProviderKind::Claude => Some("claude"), ProviderKind::Antigravity => None }
 }
 
-fn find_cli_binary(name: &str) -> Option<PathBuf> {
+fn find_cli_binary(name: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = dirs::home_dir().map(|h| [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"].into_iter().map(|s| h.join(s)).collect()).unwrap_or_default();
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].into_iter().map(PathBuf::from));
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+    dirs.iter().chain(extra_dirs).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
-fn enriched_path() -> String {
+fn enriched_path(extra_dirs: &[PathBuf]) -> String {
     let mut parts: Vec<String> = dirs::home_dir().map(|h| [".local/bin", ".bun/bin", ".cargo/bin"].into_iter().map(|s| h.join(s).display().to_string()).collect()).unwrap_or_default();
     parts.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].into_iter().map(str::to_owned));
-    if let Ok(existing) = std::env::var("PATH") && !existing.is_empty() { parts.push(existing); }
+    if let Ok(existing) = std::env::var("PATH") && !existing.is_empty() { parts.extend(existing.split(':').map(str::to_owned)); }
+    for dir in extra_dirs {
+        let path = dir.display().to_string();
+        if !parts.contains(&path) { parts.push(path); }
+    }
     parts.join(":")
 }
 
@@ -3188,11 +3764,11 @@ async fn run_codex_queue(bin: &Path, path_env: &str, cwd: Option<&str>, resume_i
 }
 
 /// Queues a follow-up prompt directly into an active Codex Desktop/CLI thread without taking its writer lock.
-pub async fn queue_codex_prompt_for_session(resume_id: &str, cwd: Option<&str>, prompt: &str) -> Result<String, String> {
+pub async fn queue_codex_prompt_for_session(resume_id: &str, cwd: Option<&str>, prompt: &str, extra_dirs: &[PathBuf]) -> Result<String, String> {
     let trimmed = prompt.trim();
     if trimmed.is_empty() { return Err("empty_prompt".into()); }
-    let bin = find_cli_binary("codex").ok_or_else(|| "codex CLI is not installed on this Mac".to_owned())?;
-    run_codex_queue(&bin, &enriched_path(), cwd.filter(|c| Path::new(c).is_dir()), resume_id.trim(), trimmed).await?;
+    let bin = find_cli_binary("codex", extra_dirs).ok_or_else(|| "codex CLI is not installed on this Mac".to_owned())?;
+    run_codex_queue(&bin, &enriched_path(extra_dirs), cwd.filter(|c| Path::new(c).is_dir()), resume_id.trim(), trimmed).await?;
     Ok("queued".into())
 }
 
@@ -3272,10 +3848,10 @@ pub async fn send_prompt_to_session(req: SendSessionPromptReq) -> Result<SendSes
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() { return Err("Prompt is empty".into()); }
     if let Some(bin_name) = provider_cli_name(req.provider)
-        && let (Some(bin), Some(rid)) = (find_cli_binary(bin_name), req.resume_id.as_deref().map(str::trim).filter(|s| is_valid_session_id(s)))
+        && let (Some(bin), Some(rid)) = (find_cli_binary(bin_name, &[]), req.resume_id.as_deref().map(str::trim).filter(|s| is_valid_session_id(s)))
     {
         return run_cli_prompt(CliRunCtx {
-            provider: req.provider, bin_name, bin, path_env: enriched_path(),
+            provider: req.provider, bin_name, bin, path_env: enriched_path(&[]),
             cwd: req.cwd.filter(|c| Path::new(c).is_dir()),
             resume_id: rid.to_owned(), prompt, key: tracker_key(req.provider, &req.session_id),
         }, CLI_REPLY_WAIT).await;
@@ -3302,9 +3878,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() { return Err("Prompt is empty".into()); }
     let bin_name = provider_cli_name(req.provider).ok_or_else(|| "New CLI chat is supported for Codex and Claude".to_owned())?;
-    let bin = find_cli_binary(bin_name).ok_or_else(|| format!("'{bin_name}' CLI binary not found on this Mac"))?;
+    let bin = find_cli_binary(bin_name, &[]).ok_or_else(|| format!("'{bin_name}' CLI binary not found on this Mac"))?;
     let dir = expand_user_dir(req.cwd.as_deref());
-    let (dir_str, provider, path_env) = (dir.display().to_string(), req.provider, enriched_path());
+    let (dir_str, provider, path_env) = (dir.display().to_string(), req.provider, enriched_path(&[]));
     tokio::spawn(async move {
         let mut cmd = cli_command(&bin, &path_env, dir.to_str());
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -3460,7 +4036,7 @@ mod tests {
         let indexes = SessionIndexes {
             codex: Arc::new(CodexIndex {
                 threads: parse_codex_threads("thr-real\tFix checkout flow\tplease fix the checkout flow\t0\t/work/shop\nthr-nocwd\t\ttidy the api\t0\t/work/api/.claude/worktrees/tidy-fox\nthr-archived\tOld idea\tan old idea\t1\t/work/old\n"),
-                roots: HashMap::new(),
+                ..Default::default()
             }),
             claude_desktop: Arc::new(HashMap::from([cl("cl-real", false), cl("cl-archived", true)])),
             antigravity: Arc::new(ag),
@@ -3924,8 +4500,57 @@ mod tests {
             let file = f.file(f.write("again.jsonl", &rows, 0));
             let det = file.detail(ProviderKind::Codex, "again", &SessionIndexes::default()).unwrap();
             assert!(det.summary.turn_completed && det.summary.status != "active");
+            assert_message_texts(&det, &["again", "OK", "again", "OK"]);
+            assert_eq!(det.summary.message_count, 4);
+            let export = file.full_detail(ProviderKind::Codex, "again", &SessionIndexes::default()).unwrap();
+            assert_message_texts(&export, &["again", "OK", "again", "OK"]);
             let timeline: Vec<_> = det.items.iter().map(|i| (i.turn_id.as_deref().unwrap(), i.text.as_str())).collect();
             assert_eq!(timeline, [("turn-1", "again"), ("turn-1", "OK"), ("turn-2", "again"), ("turn-2", "OK")]);
+        }
+    }
+
+    #[test]
+    fn codex_pairs_mirrors_once_in_either_order_and_keeps_standalone_messages() {
+        let f = Fixture::new();
+        let user = json!({"type":"response_item","payload":{"type":"message","role":"user","content":"more"}});
+        let prompt = json!({"type":"event_msg","payload":{"type":"user_message","message":"more"}});
+        let reply = json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":"OK"}});
+        let answer = json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"OK"}});
+        let file = f.file(f.write(".codex/sessions/pairs.jsonl", &[
+            user.clone(), json!({"type":"turn_context","payload":{"model":"m"}}), prompt.clone(), answer.clone(), reply.clone(),
+            prompt.clone(), user.clone(), user.clone(), user, reply, answer,
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"checking next"}}),
+            prompt.clone(), json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"more"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}), prompt,
+        ], 1));
+        let idx = SessionIndexes::default();
+        let cx = ProviderKind::Codex;
+        assert_eq!(f.search("checking next", Some(cx), 1).len(), 1);
+        for d in [file.detail(cx, "", &idx), file.full_detail(cx, "", &idx)] {
+            assert_message_texts(&d.unwrap(), &["more", "OK", "more", "more", "more", "OK", "checking next", "more", "more", "more"]);
+        }
+    }
+
+    #[test]
+    fn codex_repeated_requests_survive_terminal_errors_and_mcp_calls() {
+        let cx = ProviderKind::Codex;
+        let idx = SessionIndexes::default();
+        for (between, count) in [
+            (json!({"type":"event_msg","payload":{"type":"error","message":"limit reached"}}), 2),
+            (json!({"type":"response_item","payload":{"type":"mcp_tool_call","name":"lookup"}}), 2),
+            (json!({"type":"event_msg","payload":{"type":"error","willRetry":true}}), 1),
+        ] {
+            let f = Fixture::new();
+            let file = f.file(f.write(".codex/sessions/retry.jsonl", &[
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"retry"}}),
+                between,
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":"retry"}}),
+            ], 1));
+            assert_eq!(f.search("retry", Some(cx), 1)[0].summary.message_count, count);
+            for detail in [file.detail(cx, "", &idx), file.full_detail(cx, "", &idx)] {
+                assert_message_texts(&detail.unwrap(), &["retry", "retry"][..count]);
+            }
         }
     }
 
@@ -4170,7 +4795,7 @@ mod tests {
             fn key(&self) -> String { tracker_key(self.provider, &self.id) }
             fn ctx(&self, prompt: &str) -> CliRunCtx {
                 CliRunCtx {
-                    provider: self.provider, bin_name: "cli", bin: self.f.root.join("cli"), path_env: enriched_path(),
+                    provider: self.provider, bin_name: "cli", bin: self.f.root.join("cli"), path_env: enriched_path(&[]),
                     cwd: None, resume_id: self.id.clone(), prompt: prompt.into(), key: self.key(),
                 }
             }
@@ -4365,6 +4990,7 @@ mod tests {
     #[test]
     fn codex_background_peek_adds_exec_workers_without_changing_the_subagent_peek() {
         let f = Fixture::new();
+        let flags = |path: &Path| codex_head_flags(path).map(|f| (f.subagent, f.background));
         for (name, payload, sub, bg) in [
             ("desktop", json!({"source":"vscode","originator":"Codex Desktop","thread_source":"user"}), false, false),
             ("tui", json!({"source":"cli","originator":"codex-tui"}), false, false),
@@ -4372,23 +4998,27 @@ mod tests {
             ("exec-source", json!({"source":"EXEC"}), false, true), ("exec-originator", json!({"originator":"codex_exec"}), false, true),
             ("spawned", json!({"source":{"subagent":{"thread_spawn":{"depth":1}}},"originator":"Codex Desktop"}), true, true),
             ("thread-source", json!({"thread_source":"subagent"}), true, true), ("labelled", json!({"source":"subagent_review"}), false, true),
-        ] { assert_eq!(codex_head_flags(&f.write(&format!("{name}.jsonl"), &[json!({"type":"session_meta","payload":payload})], 0)).unwrap(), (sub, bg), "{name}"); }
+        ] { assert_eq!(flags(&f.write(&format!("{name}.jsonl"), &[json!({"type":"session_meta","payload":payload})], 0)).unwrap(), (sub, bg), "{name}"); }
         let other = f.write("other.jsonl", &[json!({"type":"event_msg","payload":{"source":"exec","thread_source":"subagent"}})], 0);
         let garbage = f.root.join("garbage.jsonl"); fs::write(&garbage, "not json\n").unwrap();
-        assert_eq!((codex_head_flags(&other).unwrap(), codex_head_flags(&garbage).unwrap()), ((false, false), (false, false)));
+        assert_eq!((flags(&other).unwrap(), flags(&garbage).unwrap()), ((false, false), (false, false)));
         let damaged = f.root.join("damaged.jsonl"); fs::write(&damaged, b"{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"\xff\",\"thread_source\":\"subagent\"}}\n").unwrap();
-        assert_eq!(codex_head_flags(&damaged).unwrap(), (true, true));
-        assert!(codex_head_flags(&f.root.join("missing.jsonl")).is_err());
+        assert_eq!(flags(&damaged).unwrap(), (true, true));
+        assert!(flags(&f.root.join("missing.jsonl")).is_err());
         let file = f.file(f.write("once.jsonl", &[json!({"type":"session_meta","payload":{"source":"exec"}})], 0));
         let before = TRANSCRIPT_OPENS.get();
-        assert_eq!((cached_codex_head_flags(&file), cached_codex_head_flags(&file), TRANSCRIPT_OPENS.get() - before), ((false, true), (false, true), 1));
+        for _ in 0..2 { assert!(codex_facts(&file, &CodexIndex::default()).background); }
+        assert_eq!(TRANSCRIPT_OPENS.get() - before, 1);
+        let direct = f.file(f.write("direct.jsonl", &[json!({"type":"session_meta","payload":{"thread_source":"subagent"}})], 0));
+        assert!(direct.parse(ProviderKind::Codex, "", ParseMessages::DetailCapped, true).unwrap().is_none());
+        assert!(!codex_candidate(&direct, &CodexIndex::default(), true));
     }
 
     #[test]
     fn codex_thread_rows_prefer_the_official_name_and_keep_archive_and_cwd() {
         let idx = parse_codex_threads("named\t  Fix   checkout \tfirst prompt\t0\t/work/shop\nunnamed\t\tPlease review the diff\t0\t/work/api\narchived\tOld chat\told\t1\t\nboilerplate\t\t<environment_context>cwd</environment_context>\t0\t/work/x\nwrapped\t\t<USER_REQUEST>Ship it</USER_REQUEST><ADDITIONAL_METADATA>x\t0\t/work/y\n\tno id\tx\t0\t/work/z\nshort\trow\n");
         assert_eq!(idx.len(), 5);
-        assert_eq!(idx["named"], CodexDesktopMeta { title: Some("Fix checkout".into()), archived: false, cwd: Some("/work/shop".into()), project_name: None });
+        assert_eq!(idx["named"], CodexDesktopMeta { title: Some("Fix checkout".into()), archived: false, cwd: Some("/work/shop".into()), project_name: None, ..Default::default() });
         assert_eq!((idx["unnamed"].title.as_deref(), idx["archived"].archived, idx["archived"].cwd.is_none(), idx["boilerplate"].title.is_none(), idx["wrapped"].title.as_deref()), (Some("Please review the diff"), true, true, true, Some("Ship it")));
         let title = parse_codex_threads(&format!("long\t{}\t\t0\t/w\n", "가".repeat(100)))["long"].title.clone().unwrap();
         assert!(title.chars().count() == 73 && title.ends_with('…'));
@@ -4489,6 +5119,18 @@ mod tests {
         let before = TRANSCRIPT_OPENS.get();
         assert_eq!(ids(&list_sessions_in(&f.root, 120, false, &indexes, f.now)), ["ag-real", "ag-unindexed", "ag-untitled"]);
         assert_eq!(TRANSCRIPT_OPENS.get() - before, 3);
+    }
+
+    #[test]
+    fn background_search_keeps_codex_workers_but_excludes_spawned_threads() {
+        let (f, indexes) = swarm_fixture();
+        let search = |query, include_background| {
+            let options = SessionSearchOptions { provider: Some(ProviderKind::Codex), limit: 10, include_background, visible: &|_| true };
+            search_sessions_in(&f.root, query, options, &indexes, f.now)
+        };
+        assert!(search("Review as a subagent", true).is_empty());
+        assert!(search("Run the audit", false).is_empty());
+        assert!(!search("Run the audit", true).is_empty());
     }
 
     #[test]
@@ -4597,6 +5239,276 @@ mod tests {
         assert_eq!((deg.len(), deg["ag-both"].title.as_deref()), (3, Some("Stale desktop title")));
     }
 
+    fn assert_message_texts(detail: &SessionDetail, expected: &[&str]) {
+        let messages = detail.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>();
+        let items = detail.items.iter().filter(|i| i.kind == chat_protocol::ChatItemKind::Message).map(|i| i.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(messages, expected);
+        assert_eq!(items, expected);
+    }
+
+    #[test]
+    fn claude_queued_human_prompts_survive_tools_but_interruptions_do_not() {
+        let f = Fixture::new();
+        let queued = json!({"type":"attachment","timestamp":f.time(5),"isSidechain":false,"attachment":{
+            "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"text","text":"queued tulip"}]}});
+        let mut peer = queued.clone();
+        peer["attachment"]["origin"]["kind"] = json!("peer");
+        assert!(queued_prompt(&peer).is_none());
+        peer["isMeta"] = json!(true);
+        let mut side = queued.clone();
+        side["isSidechain"] = json!(true);
+        let path = f.write(".claude/projects/demo/queued.jsonl", &[
+            json!({"type":"user","message":{"content":"first"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","id":"x","input":{"command":"pwd"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"x","content":"result"}]}}),
+            queued, peer, side,
+            json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"task"}}),
+            json!({"type":"user","message":{"content":"[Request interrupted by user for tool use]"}}),
+            json!({"type":"assistant","message":{"content":"last"}}),
+        ], 1);
+        let detail = f.file(path).detail(ProviderKind::Claude, "", &SessionIndexes::default()).unwrap();
+        assert_message_texts(&detail, &["first", "queued tulip", "last"]);
+        assert_eq!(f.search("tulip", None, 10).len(), 1);
+    }
+
+    #[test]
+    fn codex_question_cards_and_replies_are_messages_in_both_transcripts() {
+        let f = Fixture::new();
+        let call = |name: &str, args: Value| json!({"type":"response_item","payload":{"type":"function_call","name":name,"arguments":args.to_string()}});
+        let reply = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":text}});
+        let path = f.write(".codex/sessions/cards.jsonl", &[
+            call("request_user_input_async", json!({"questions":[{"title":"Color?","options":["red","blue"]}]})),
+            reply(&format!("<send_user_message_question_reply>\n{}\n</send_user_message_question_reply>",
+                json!([{"question":"Color?","answer":"magenta"},{"question":"Why?\nExplain.","answer":"I like it"},{"question":"skip"}]))),
+            reply("<send_user_message_question_reply>broken</send_user_message_question_reply>"),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"card","arguments":
+                json!({"questions":[{"id":"next","question":"Next?","options":[{"label":"Go"}]},{"id":"left","question":"Else?"}]}).to_string()}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"other","output":"{\"answers\":{\"next\":{\"answers\":[\"no card\"]}}}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"card","output":
+                json!({"answers":{"next":{"answers":["Go","user_note: turquoise"]},"left":{"answers":[]}}}).to_string()}}),
+            call("send_message_to_user_async", json!({"message":"Received"})),
+        ], 1);
+        let detail = f.file(path).detail(ProviderKind::Codex, "", &SessionIndexes::default()).unwrap();
+        assert_message_texts(&detail, &["Color?\n- red\n- blue", "> Color?\nmagenta\n\n> Why?\n> Explain.\nI like it",
+            "Next?\n- Go\n\nElse?", "> Next?\nGo\nturquoise", "Received"]);
+        assert_eq!(detail.items.len(), 5);
+        assert_eq!(f.search("magenta", None, 10).len(), 1);
+        assert_eq!(f.search("turquoise", None, 10).len(), 1);
+    }
+
+    #[test]
+    fn secret_card_answers_stay_out_of_saved_messages_and_search() {
+        let f = Fixture::new();
+        let reply = format!("<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"question":"Private?","answer":"hiddenvalue","is_secret":true}]));
+        let file = f.file(f.write(".codex/sessions/secret.jsonl", &[
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"start"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c",
+                "arguments":json!({"questions":[{"id":"a","question":"Private?","isSecret":true},{"id":"b","question":"Color?"}]}).to_string()}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c",
+                "output":json!({"answers":{"a":{"answers":["hiddenvalue"]},"b":{"answers":["blue"]}}}).to_string()}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"d",
+                "arguments":{"questions":[{"id":"a","isSecret":true}]}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"d",
+                "output":{"answers":{"a":{"answers":["hiddenvalue"]}}}}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":reply}}),
+        ], 1));
+        let cx = ProviderKind::Codex;
+        let idx = SessionIndexes::default();
+        assert!(f.search("hiddenvalue", Some(cx), 1).is_empty());
+        for d in [file.detail(cx, "", &idx), file.full_detail(cx, "", &idx)] {
+            let detail = d.unwrap();
+            assert_message_texts(&detail, &["start", "Private?\n\nColor?", "> Color?\nblue"]);
+            assert!(!serde_json::to_string(&detail).unwrap().contains("hiddenvalue"));
+        }
+        assert!(f.search("hiddenvalue", Some(cx), 1).is_empty());
+        assert_eq!(f.search("blue", Some(cx), 1).len(), 1);
+    }
+
+    #[test]
+    fn codex_matches_each_card_output_before_opening_and_in_export() {
+        let f = Fixture::new();
+        let card = |id: &str, question: &str| json!({"type":"response_item","payload":{"type":"function_call",
+            "name":"request_user_input","call_id":id,"arguments":{"questions":[{"id":"choice","question":question}]}}});
+        let output = |id: &str, answer: Value| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":answer}});
+        let file = f.file(f.write(".codex/sessions/choices.jsonl", &[
+            card("color", "Color?"), card("size", "Size?"),
+            output("size", json!({"answers":{"choice":{"answers":["medium"]}}})),
+            output("color", json!(r#"{ "answers": { "choice": {"answers":["indigo"]} } }"#)),
+        ], 1));
+        let idx = SessionIndexes::default();
+        let cx = ProviderKind::Codex;
+        for query in ["medium", "indigo"] { assert_eq!(f.search(query, Some(cx), 1)[0].match_role, "user"); }
+        for d in [file.detail(cx, "", &idx), file.full_detail(cx, "", &idx)] {
+            assert_message_texts(&d.unwrap(), &["Color?", "Size?", "> Size?\nmedium", "> Color?\nindigo"]);
+        }
+    }
+
+    fn pack_rollout(path: &Path) -> PathBuf {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let packed = path.with_extension("jsonl.zst");
+        let data = fs::read(path).unwrap();
+        fs::write(&packed, compress_to_vec(data.as_slice(), CompressionLevel::Fastest)).unwrap();
+        packed
+    }
+
+    #[test]
+    fn compressed_rollouts_share_links_and_search_beyond_the_head() {
+        let f = Fixture::new();
+        let id = format!("rollout-2026-12-05T10-00-00-{}", uuid::Uuid::new_v4());
+        let thread = extract_codex_thread_uuid(&id).unwrap();
+        let plain = f.write(&format!(".codex/sessions/{id}.jsonl"), &[
+            json!({"type":"session_meta","payload":{"id":thread}}),
+            json!({"type":"event_msg","timestamp":f.time(900),"payload":{"type":"user_message","message":"opening"}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"old answer"}}),
+            json!({"padding":"x".repeat(270_000)}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":format!("{} hidden acorn", "a".repeat(4200))}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"ending"}}),
+        ], 80);
+        let data = fs::read(&plain).unwrap();
+        let packed = pack_rollout(&plain);
+        fs::remove_file(&plain).unwrap();
+        let idx = SessionIndexes::default();
+        let check = |path: &Path| {
+            assert_eq!(ids(&list_sessions_in(&f.root, 10, false, &idx, f.now)), [id.as_str()]);
+            let file = find_codex_file(&f.root, &id, &idx.codex).unwrap();
+            assert_eq!(file.path, path);
+            let d = file.detail(ProviderKind::Codex, &id, &idx).unwrap();
+            assert_eq!(d.summary.id, id);
+            assert_eq!(d.messages.len(), 4);
+            let hits = f.search("hidden acorn", Some(ProviderKind::Codex), 10);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].summary.id, id);
+        };
+        let hidden = SessionSearchOptions { provider: Some(ProviderKind::Codex), limit: 10, include_background: false, visible: &|_| false };
+        let opens = TRANSCRIPT_OPENS.get();
+        assert!(search_sessions_in(&f.root, "hidden acorn", hidden, &idx, f.now).is_empty());
+        assert_eq!(TRANSCRIPT_OPENS.get() - opens, 1, "only the first line, for the facts");
+        let mut file = f.file(packed.clone());
+        let sample = parse_codex_file(&file, ParseMessages::SummaryOnly, false, 1).unwrap().unwrap().facts.base;
+        assert_eq!(sample.updated_at, system_time_to_utc(file.version.modified));
+        assert!(sample.last_user_message.is_none() && sample.last_assistant_message.is_none());
+        file.version.len = FULL_READ_CAP + 1;
+        assert!(file.summary_truncated_for_search(ProviderKind::Codex));
+        let search = SessionSearch {
+            query: SearchQuery::new("hidden acorn").unwrap(), indexes: &idx, tracker: TrackerSnapshot::default(), now: f.now,
+            options: SessionSearchOptions { provider: Some(ProviderKind::Codex), limit: 10, include_background: false, visible: &|_| true },
+            deadline: Instant::now() + Duration::from_secs(12),
+        };
+        assert_eq!(search.codex_provider(std::iter::once(file)).len(), 1);
+        check(&packed);
+        let opens = TRANSCRIPT_OPENS.get();
+        check(&packed);
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
+        fs::write(&plain, data).unwrap();
+        check(&plain);
+        fs::remove_file(&packed).unwrap();
+        check(&plain);
+        pack_rollout(&plain);
+        fs::remove_file(&plain).unwrap();
+        check(&packed);
+    }
+
+    #[test]
+    fn codex_index_skips_compressed_worker_without_reading_its_head() {
+        if !Path::new("/usr/bin/sqlite3").is_file() { return; }
+        let f = Fixture::new();
+        let id = uuid::Uuid::new_v4();
+        let name = format!("rollout-2026-01-01-{id}");
+        f.codex(&name, json!({"id":id,"source":"exec"}), "agent", 1);
+        let path = f.root.join(format!(".codex/sessions/2026/12/05/{name}.jsonl"));
+        pack_rollout(&path);
+        fs::remove_file(&path).unwrap();
+        let db = f.sqlite("index.db", &format!("CREATE TABLE threads(id, title, archived, cwd, rollout_path, source, thread_source, originator);
+            INSERT INTO threads VALUES ('{id}', '', 0, '', '{}', 'exec', 'user', 'codex_exec');", path.display()));
+        let idx = SessionIndexes { codex: Arc::new(read_codex_index(&db).unwrap()), ..Default::default() };
+        let opens = TRANSCRIPT_OPENS.get();
+        assert!(list_sessions_in(&f.root, 5, false, &idx, f.now).is_empty());
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
+    }
+
+    #[test]
+    fn edited_and_forked_rollouts_join_only_the_retained_prefix() {
+        for packed in [false, true] {
+            let f = Fixture::new();
+            let thread = uuid::Uuid::new_v4().to_string();
+            let segment = uuid::Uuid::new_v4();
+            let first = format!("rollout-2026-01-01-{thread}");
+            let second = format!("rollout-2026-01-02-{thread}_{segment}");
+            let user = |s| json!({"type":"event_msg","payload":{"type":"user_message","message":s}});
+            let reply = |s| json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":s}});
+            let mut rows = vec![json!({"type":"session_meta","payload":{"id":thread,"cwd":"/old"}}),
+                user("first pine"), reply("1"), user("두 번째"), reply("2")];
+            let offset: usize = rows.iter().map(|v| v.to_string().len() + 1).sum();
+            rows.extend([user("replaced"), reply("old")]);
+            let plain = f.write(&format!(".codex/sessions/{first}.jsonl"), &rows, 20);
+            if packed { pack_rollout(&plain); fs::remove_file(&plain).unwrap(); }
+            let meta = |id: &str, parent: &str| json!({"type":"session_meta","payload":{"id":id,"cwd":"/new",
+                "history_base":{"thread_id":parent,"end_byte_offset":offset}}});
+            f.write(&format!(".codex/sessions/{second}.jsonl"), &[meta(&thread, &thread), user("third"), reply("3")], 10);
+            let idx = SessionIndexes::default();
+            assert_eq!(ids(&list_sessions_in(&f.root, 10, false, &idx, f.now)), [second.as_str()]);
+            let hits = f.search("first pine", None, 10);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].summary.id, second);
+            assert!(f.search("replaced", None, 10).is_empty());
+            let detail = |id: &str| find_codex_file(&f.root, id, &idx.codex).unwrap().detail(ProviderKind::Codex, id, &idx).unwrap();
+            for id in [&first, &second, &thread] {
+                let d = detail(id);
+                assert_eq!(d.summary.id, second);
+                assert_eq!(d.summary.cwd.as_deref(), Some("/new"));
+                assert_eq!(d.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["first pine", "1", "두 번째", "2", "third", "3"]);
+                assert_eq!(d.items.len(), 6);
+            }
+            let fork_id = uuid::Uuid::new_v4().to_string();
+            let fork = format!("rollout-2026-01-03-{fork_id}");
+            f.write(&format!(".codex/sessions/{fork}.jsonl"), &[meta(&fork_id, &thread), user("forked")], 5);
+            assert_eq!(detail(&fork).messages.len(), 5);
+            let cycle = uuid::Uuid::new_v4().to_string();
+            f.write(&format!(".codex/sessions/rollout-2026-01-04-{cycle}.jsonl"), &[meta(&cycle, &cycle), user("self")], 2);
+            assert_eq!(detail(&cycle).messages.len(), 1);
+            if packed {
+                fs::write(f.root.join(format!(".codex/sessions/{first}.jsonl.zst")), "damaged").unwrap();
+                let late = uuid::Uuid::new_v4().to_string();
+                f.write(&format!(".codex/sessions/rollout-2026-01-05-{late}.jsonl"), &[meta(&late, &thread), user("own")], 1);
+                assert_eq!(detail(&late).messages.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fork_reads_an_indexed_segment_and_its_archived_compressed_base() {
+        let f = Fixture::new();
+        let thread = uuid::Uuid::new_v4().to_string();
+        let segment = uuid::Uuid::new_v4().to_string();
+        let fork = uuid::Uuid::new_v4().to_string();
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let base = f.write(&format!(".codex/archived_sessions/rollout-1-{thread}.jsonl"), &[
+            json!({"type":"session_meta","payload":{"id":thread,"cwd":"/old","source":"exec"}}), user("root"),
+        ], 30);
+        let len = fs::metadata(&base).unwrap().len();
+        pack_rollout(&base);
+        fs::remove_file(&base).unwrap();
+        let stem = format!("rollout-2-{thread}_{segment}");
+        let part = f.file(f.write(&format!(".codex/sessions/{stem}.jsonl"), &[
+            json!({"type":"session_meta","payload":{"id":thread,"history_base":{"thread_id":thread,"end_byte_offset":len}}}), user("middle"),
+        ], 20));
+        let mut index = CodexIndex::default();
+        index.threads.insert(thread.clone(), CodexDesktopMeta { rollout: Some(stem), flags: Some((false, false)), ..Default::default() });
+        f.write(&format!(".codex/sessions/rollout-9-{thread}_{}.jsonl", uuid::Uuid::new_v4()), &[user("superseded")], 5);
+        let files = sorted_codex_files(&f.root, &index);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, part.path);
+        assert_eq!(find_codex_file(&f.root, &thread, &index).unwrap().path, part.path);
+        let child = f.file(f.write(&format!(".codex/sessions/rollout-3-{fork}.jsonl"), &[
+            json!({"type":"session_meta","payload":{"id":fork,"history_base":{"thread_id":segment,"end_byte_offset":part.version.len}}}), user("fork"),
+        ], 10));
+        let idx = SessionIndexes::default();
+        let d = child.full_detail(ProviderKind::Codex, &fork, &idx).unwrap();
+        assert_message_texts(&d, &["root", "middle", "fork"]);
+        assert!(!d.summary.is_background_worker && d.summary.cwd.is_none());
+    }
+
     #[test]
     fn codex_rollout_reports_its_latest_model_and_resumes_by_file_name() {
         const UUID: &str = "019b2f6e-1111-7222-8333-444455556666";
@@ -4611,14 +5523,13 @@ mod tests {
             json!({"type":"turn_context","payload":{"model":" "}}),
         ];
         let orphan = f.write(&format!(".codex/sessions/2026/12/05/rollout-2026-12-05T10-00-00-{UUID}.jsonl"), &rows, 100);
-        let mtime = fs::metadata(&orphan).unwrap().modified().unwrap();
-        let p = parse_codex_file(&orphan, mtime, ParseMessages::DetailCapped, false).unwrap().unwrap();
+        let p = parse_codex_file(&f.file(orphan), ParseMessages::DetailCapped, false, FULL_READ_CAP).unwrap().unwrap();
         assert_eq!((p.facts.base.resume_id.as_deref(), p.facts.base.model.as_deref()), (Some(UUID), Some("gpt-5.2-codex")));
         assert_eq!(p.messages.iter().map(|m| m.model.as_deref()).collect::<Vec<_>>(), [None, Some("gpt-5.1-codex"), None, Some("gpt-5.2-codex")]);
         let mut with_meta = vec![json!({"type":"session_meta","payload":{"id":"thr-meta","cwd":"/work/shop"}})];
         with_meta.extend(rows);
         let named = f.write(".codex/sessions/2026/12/05/rollout-2026-12-05T11-00-00-019b2f6e-aaaa-7bbb-8ccc-ddddeeeeffff.jsonl", &with_meta, 50);
-        let p2 = parse_codex_file(&named, mtime, ParseMessages::SummaryOnly, false).unwrap().unwrap();
+        let p2 = parse_codex_file(&f.file(named), ParseMessages::SummaryOnly, false, FULL_READ_CAP).unwrap().unwrap();
         assert_eq!((p2.facts.base.resume_id.as_deref(), p2.facts.base.model.as_deref()), (Some("thr-meta"), Some("gpt-5.2-codex")));
         f.codex("cx-plain", json!({"id":"thr-plain"}), "hello", 10);
         let listed = list_sessions_in(&f.root, 40, false, &SessionIndexes::default(), f.now);
@@ -4649,7 +5560,7 @@ mod tests {
         let repo = f.root.join(KOREAN_DIR);
         let checkout = repo.join(".nocap-worktrees/topic");
         let nested = checkout.join("src"); fs::create_dir_all(&nested).unwrap();
-        let idx = SessionIndexes { codex: Arc::new(CodexIndex { threads: HashMap::new(), roots: parse_codex_project_roots(&format!("{}\tRenamed project", compose_hangul(repo.to_str().unwrap()))) }), ..Default::default() };
+        let idx = SessionIndexes { codex: Arc::new(CodexIndex { by_rollout: HashMap::new(), threads: HashMap::new(), roots: parse_codex_project_roots(&format!("{}\tRenamed project", compose_hangul(repo.to_str().unwrap()))) }), ..Default::default() };
         for (id, cwd) in [("checkout", &checkout), ("nested", &nested)] { f.codex(id, json!({"id":id,"cwd":cwd}), "Work on topic", 100); assert_eq!(deleted_worktree_repo(cwd.to_str().unwrap()), None); }
         let s = list_sessions_in(&f.root, 10, false, &idx, f.now);
         assert!(s.len() == 2 && s.iter().all(|x| x.project.as_deref() == Some("Renamed project") && Path::new(x.cwd.as_deref().unwrap()).starts_with(&checkout)));
@@ -4697,6 +5608,52 @@ mod tests {
         assert_eq!(strip_user_request_tags(&format!("{EPHEMERAL}\n<USER_REQUEST>\nReal prompt\n</USER_REQUEST>")), "Real prompt");
         assert_eq!(extract_content_text(&json!([{"type":"text","text":EPHEMERAL},{"type":"text","text":"Real prompt"}]), true).as_deref(), Some("Real prompt"));
         for kept in ["message sender=me", "<message>hi</message>", "a < b"] { assert!(!is_boilerplate_user_text(kept) && strip_user_request_tags(kept) == kept); }
+    }
+
+    #[test]
+    fn full_export_contains_every_message_and_leaves_the_detail_cache_capped() {
+        let f = Fixture::new();
+        let mut rows = Vec::new();
+        for i in 0..100 {
+            rows.push(json!({"type":"user","message":{"content":format!("question {i}")}}));
+            for j in 0..4 {
+                rows.push(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":format!("{i}-{j}"),"name":"Bash","input":{"command":"pwd"}}]}}));
+            }
+        }
+        let file = f.file(f.write(".claude/projects/demo/export.jsonl", &rows, 20));
+        let idx = SessionIndexes::default();
+        let normal = || file.detail(ProviderKind::Claude, "export", &idx).unwrap();
+        assert_eq!(normal().messages.len(), 80);
+        let export = file.full_detail(ProviderKind::Claude, "export", &idx).unwrap();
+        assert_eq!((export.messages.len(), export.items.len()), (100, 100));
+        assert_eq!(export.messages[0].text, "question 0");
+        assert!(export.items.iter().all(|i| i.kind == chat_protocol::ChatItemKind::Message));
+        assert_eq!(normal().messages.len(), 80);
+        assert_eq!(normal().items.len(), 300);
+        let prompt = [json!({"type":"response_item","payload":{"type":"message","role":"user","content":"go on"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"go on"}})];
+        let tool = [json!({"type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c","arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"ok"}})];
+        let repeated = f.file(f.write(".codex/sessions/repeated.jsonl", &[prompt.clone(), tool, prompt].concat(), 20));
+        assert_message_texts(&repeated.full_detail(ProviderKind::Codex, "", &idx).unwrap(), &["go on", "go on"]);
+    }
+
+    #[test]
+    fn saved_continuation_keeps_the_goal_and_latest_request_outside_the_detail_tail() {
+        for replies in [79, 81] {
+            let f = Fixture::new();
+            let id = uuid::Uuid::new_v4().to_string();
+            let user = |s: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":s}});
+            let mut rows = vec![user("goal"), user("intermediate"), user("latest")];
+            rows.extend((0..replies).map(|n| json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":format!("reply {n}")}})));
+            f.write(&format!(".codex/sessions/rollout-1-{id}.jsonl"), &rows, 5);
+            CODEX_FIXTURE_HOME.set(Some(f.root.clone()));
+            let view = get_session_detail(ProviderKind::Codex, &id).unwrap();
+            let prior = get_session_for_continuation(ProviderKind::Codex, &id).unwrap();
+            CODEX_FIXTURE_HOME.set(None);
+            assert_eq!(view.messages.len(), 80);
+            assert_eq!(prior.messages.iter().filter(|m| m.role == "user").map(|m| m.text.as_str()).collect::<Vec<_>>(), ["goal", "latest"]);
+        }
     }
 
     #[test]
@@ -5050,6 +6007,11 @@ mod tests {
             json!({"type":"user","message":{"content":"봇 설정"}}),
             json!({"padding":"y".repeat(3 * 1024 * 1024)}),
         ], 100);
+        let list = || list_sessions_in(&f.root, 10, false, &SessionIndexes::default(), f.now);
+        assert_eq!(ids(&list()), ["middle"]);
+        let opens = TRANSCRIPT_OPENS.get();
+        assert_eq!(ids(&list()), ["middle"]);
+        assert_eq!(TRANSCRIPT_OPENS.get(), opens);
         let search = || f.search("봇", Some(ProviderKind::Claude), 5);
         let hits = search();
         assert_eq!(hits.len(), 1);
@@ -5060,15 +6022,58 @@ mod tests {
     }
 
     #[test]
+    fn workers_do_not_consume_foreground_slots_or_reopen_on_the_second_list() {
+        let f = Fixture::new();
+        for i in 0..700 {
+            f.codex(&format!("exec-{i}"), json!({"source":"exec"}), "agent", i);
+            f.claude(&format!("sdk-{i}"), "sdk-cli", "/fixture", "agent", i);
+        }
+        f.codex("mine-cx", json!({"id":"mine"}), "blue tulips", 800);
+        f.claude("mine-cl", "cli", "/fixture", "blue tulips", 801);
+        let list = |agents| list_sessions_in(&f.root, 12, agents, &SessionIndexes::default(), f.now);
+        assert_eq!(ids(&list(false)), ["mine-cl", "mine-cx"]);
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(ids(&list(false)), ["mine-cl", "mine-cx"]);
+        assert_eq!(TRANSCRIPT_OPENS.get(), before);
+        let agents = list(true);
+        assert_eq!(agents.len(), 12);
+        assert!(agents.iter().all(|s| s.is_background_worker));
+        let before = TRANSCRIPT_OPENS.get();
+        assert_eq!(ids(&list(true)), ids(&agents));
+        assert_eq!(TRANSCRIPT_OPENS.get(), before);
+        // Exceed both of the old search limits as well.
+        for i in 700..1001 {
+            f.codex(&format!("exec-{i}"), json!({"source":"exec"}), "agent", 1);
+            f.claude(&format!("sdk-{i}"), "sdk-cli", "/fixture", "agent", 1);
+        }
+        assert_eq!(f.search("blue tulips", None, 10).len(), 2);
+    }
+
+    #[test]
+    fn cached_sdk_fact_does_not_hide_a_run_started_by_nocap() {
+        let f = Fixture::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        f.claude(&id, "sdk-cli", "/fixture", "tracked", 100);
+        let list = || list_sessions_in(&f.root, 10, false, &SessionIndexes::default(), f.now);
+        assert!(list().is_empty());
+        let key = tracker_key(ProviderKind::Claude, &id);
+        let run = with_tracker(|t| t.begin(&key));
+        let active = list();
+        with_tracker(|t| t.settle(&key, run, None));
+        assert_eq!(ids(&active), [id.as_str()]);
+        assert!(list().is_empty());
+    }
+
+    #[test]
     fn search_reaches_older_sessions_beyond_all_three_listing_limits() {
         let f = Fixture::new();
-        for i in 0..CODEX_SCAN_FILES {
+        for i in 0..600usize {
             f.codex(&format!("worker-{i}"), json!({"source":"exec"}), "noise", i as i64);
         }
-        for i in 0..CLAUDE_SCAN_FILES {
+        for i in 0..400usize {
             f.claude(&format!("recent-{i}"), "cli", "/fixture", "noise", i as i64);
         }
-        for i in 0..ANTIGRAVITY_SCAN_DIRS {
+        for i in 0..200usize {
             f.ag(&format!("recent-{i}"), "noise", i as i64);
         }
         f.codex("older-cx", json!({"id":"cx"}), "토큰 확인", 1001);

@@ -347,6 +347,8 @@ internal object ErrorRules {
         "invalid_approval_decision" to R.string.error_invalid_command,
         "control_error" to R.string.error_invalid_command,
         "antigravity_desktop_only" to R.string.error_antigravity_desktop_only,
+        "api_credit_mode_desktop_only" to R.string.error_api_credit_mode_desktop_only,
+        "attachment_not_found" to R.string.error_attachment_not_found,
         "approval_scope_required" to R.string.error_approval_scope_required,
         "remote_cwd_not_allowed" to R.string.error_remote_cwd_not_allowed,
         "cwd_not_found" to R.string.error_cwd_not_found,
@@ -377,7 +379,7 @@ internal object ErrorRules {
     private val slug = Regex("^[a-z0-9_]+$")
 
     /** The Mac appends detail to some codes, as in "transport_closed: broken pipe". */
-    private fun head(raw: String) = raw.substringBefore(": ").trim()
+    fun head(raw: String) = raw.substringBefore(": ").trim()
 
     /** The sentence for a wire error, matched whole or by the code before ": ". Null for anything else. */
     fun resId(raw: String): Int? = codes[raw.trim()] ?: codes[head(raw)]

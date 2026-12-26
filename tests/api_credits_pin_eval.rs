@@ -1,5 +1,8 @@
 //! Exercise the public native transports with a temporary store and scripted HTTP responses.
 #[allow(dead_code)]
+#[path = "../src/analytics.rs"]
+mod analytics;
+#[allow(dead_code)]
 #[path = "../src/api_credits.rs"]
 mod api_credits;
 #[allow(dead_code)]
@@ -236,6 +239,62 @@ async fn gemini_initial_sse_429_cools_the_pin_and_preserves_signed_replay() {
 }
 
 #[tokio::test]
+async fn native_rejection_preserves_status_and_scrubbed_reason_and_flags_only_invalid_requests() {
+    for status in [400, 413, 422, 404, 401, 429, 503] {
+        let (store, manager) = fixture(ProviderKind::Codex, move |req| {
+            let key = req.headers()["authorization"].to_str().unwrap();
+            response(status, json!({"error":{"message":format!("provider reason for {key}")}}).to_string())
+        });
+        let (tx, _rx) = unbounded_channel();
+        let err = manager.execute_native_openai_responses_stream(&store, "auto", None, None, None, json!({}), tx)
+            .await.unwrap_err();
+        assert_eq!(err.request_refused, matches!(status, 400 | 413 | 422));
+        assert_eq!(err.message, format!("OpenAI Codex rejected the request (status {status}): provider reason for Bearer [REDACTED]"));
+    }
+}
+
+#[tokio::test]
+async fn gemini_only_refuses_the_input_for_a_prompt_block_or_fatal_validation() {
+    for (status, body, refused) in [
+        (200, events(&[json!({"promptFeedback":{"blockReason":"SAFETY"}})]), true),
+        (200, events(&[json!({"candidates":[{"finishReason":"SAFETY"}]})]), false),
+        (400, json!({"error":{"message":"invalid prompt"}}).to_string(), true),
+        (400, json!({"error":{"message":"API key not valid"}}).to_string(), false),
+    ] {
+        let (store, manager) = fixture(ProviderKind::Antigravity, move |_| response(status, body.clone()));
+        let (tx, _rx) = unbounded_channel();
+        let err = manager.execute_native_gemini_stream(&store, "auto", None, None, json!({}), tx)
+            .await.unwrap_err();
+        assert_eq!(err.request_refused, refused, "{}", err.message);
+    }
+}
+
+#[tokio::test]
+async fn native_stream_failures_show_the_scrubbed_provider_reason_after_output() {
+    for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+        let (store, manager) = fixture(provider, move |_| {
+            let error = json!({"message":"provider reason for synthetic-pin"});
+            let frames = if provider == ProviderKind::Codex {
+                [json!({"type":"response.output_text.delta","delta":"visible"}),
+                 json!({"type":"response.failed","response":{"error":error}})]
+            } else {
+                [json!({"candidates":[{"content":{"parts":[{"text":"visible"}]}}]}), json!({"error":error})]
+            };
+            response(200, events(&frames))
+        });
+        let (tx, _rx) = unbounded_channel();
+        let (result, frame) = if provider == ProviderKind::Codex {
+            (manager.execute_native_openai_responses_stream(&store, "auto", None, None, None, json!({}), tx).await, "OpenAI response failed")
+        } else {
+            (manager.execute_native_gemini_stream(&store, "auto", None, None, json!({}), tx).await, "Gemini stream failed")
+        };
+        let err = result.unwrap_err();
+        assert_eq!(err.message, format!("{frame}: provider reason for [REDACTED]"));
+        assert!(!err.request_refused);
+    }
+}
+
+#[tokio::test]
 async fn failures_after_a_delta_never_route_to_another_key() {
     for tail in [
         None,
@@ -260,7 +319,7 @@ async fn failures_after_a_delta_never_route_to_another_key() {
             .execute_native_openai_responses_stream(&store, "auto", None, None, None, json!({}), tx)
             .await
             .unwrap_err();
-        assert!(!err.contains("synthetic-pin"));
+        assert!(!err.message.contains("synthetic-pin"));
         assert!(matches!(rx.try_recv(), Ok(NativeStreamDelta::Text(s)) if s == "visible"));
         let snap = store.snapshot().await;
         assert_eq!(snap.api_credit_vaults["pin"].request_count, 1);
@@ -308,7 +367,7 @@ async fn gemini_invalid_model_blocked_finish_and_premature_eof() {
             .execute_native_gemini_stream(&store, "auto", None, None, json!({}), tx)
             .await
             .unwrap_err();
-        assert!(err.contains(expected), "{err}");
+        assert!(err.message.contains(expected), "{err:?}");
         assert_eq!(manager.recent_calls().await.len(), 1);
     }
 }
@@ -343,8 +402,8 @@ async fn retryable_http_statuses_and_fatal_validation_use_distinct_policies() {
             .await;
         if status == 400 {
             let error = result.unwrap_err();
-            assert!(error.contains("400"));
-            assert!(!error.contains("synthetic-pin"));
+            assert!(error.message.contains("400"));
+            assert!(!error.message.contains("synthetic-pin"));
             assert!(manager.recent_calls().await.is_empty());
         } else {
             let reply = result.unwrap();
@@ -389,7 +448,7 @@ async fn cooling_singleton_returns_rate_limit_without_an_upstream_request() {
             )
             .await
             .unwrap_err();
-        assert!(err.contains("cooldown"));
+        assert!(err.message.contains("cooldown"));
     }
     assert!(manager.recent_calls().await.is_empty());
 }
@@ -1348,6 +1407,56 @@ async fn anthropic_translation_saturates_streaming_and_json_token_totals() {
             serde_json::from_str(&text).unwrap()
         };
         assert_eq!(translated["usage"]["total_tokens"].as_u64(), Some(u64::MAX));
+    }
+}
+
+#[tokio::test]
+async fn openai_chat_forwards_usage_only_on_request_but_always_bills_it() {
+    use tower_http::services::fs::AsyncReadBody;
+
+    let text = concat!(
+        ": ping\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}],\"usage\":null}\n\n",
+    );
+    let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12}}\r\n\r\n";
+    let done = "data: [DONE]\r\n\r\n";
+    for (provider, model, include, cost) in [
+        (ProviderKind::Codex, "gpt-4o", None, 0.00037),
+        (ProviderKind::Codex, "gpt-4o", Some(false), 0.00037),
+        (ProviderKind::Codex, "gpt-4o", Some(true), 0.00037),
+        (ProviderKind::Antigravity, "gemini-2.5-flash", None, 0.00006),
+    ] {
+        let upstream = format!("{text}{usage}{done}");
+        let reply = upstream.clone();
+        let (store, manager) = fixture(provider, move |req| {
+            let body: Value =
+                serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            let reader = std::io::Cursor::new(reply.clone().into_bytes());
+            axum::http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::wrap(AsyncReadBody::with_capacity(reader, 7)))
+                .unwrap()
+                .into()
+        });
+        let mut payload = json!({"model":model,"stream":true});
+        if let Some(value) = include {
+            payload["stream_options"] = json!({"include_usage":value});
+        }
+        let res = proxy(
+            &manager,
+            &store,
+            ProxyKind::OpenAiChat,
+            ProxyAuth::LocalClient,
+            payload,
+        )
+        .await;
+        let expected = if include == Some(true) { upstream } else { format!("{text}{done}") };
+        assert_eq!(response_text(res).await, expected);
+        let snap = store.snapshot().await;
+        let pin = &snap.api_credit_vaults["pin"];
+        assert_eq!((pin.request_count, pin.input_tokens, pin.output_tokens, pin.spent_usd), (1, 100, 12, cost));
     }
 }
 

@@ -148,6 +148,8 @@ struct SessionProxyGrant { thread_id: String, selector: String }
 
 pub type ClaudeRouteHook = Arc<dyn Fn(String, String, String, usize) + Send + Sync>;
 
+fn tr<'a>(lang: &str, en: &'a str, ko: &'a str) -> &'a str { if lang == "ko" { ko } else { en } }
+
 struct KeySlot {
     service: &'static str,
     cache: RwLock<HashMap<String, String>>,
@@ -159,43 +161,43 @@ impl KeySlot {
         Self { service, cache: RwLock::new(HashMap::new()), fail_cache: RwLock::new(HashMap::new()) }
     }
 
-    async fn check_cache(&self, id: &str) -> Result<Option<String>, String> {
+    async fn check_cache(&self, id: &str, lang: &str) -> Result<Option<String>, String> {
         if let Some(hit) = self.cache.read().await.get(id).cloned() { return Ok(Some(hit)); }
         if self.fail_cache.read().await.get(id).is_some_and(|until| *until > Instant::now()) {
-            return Err("최근 macOS Keychain 접근이 거부되었거나 실패했습니다. 잠시 후 다시 시도해 주세요.".into());
+            return Err(tr(lang, "Access to macOS Keychain was denied or failed recently. Try again in a moment.", "최근 macOS Keychain 접근이 거부되었거나 실패했습니다. 잠시 후 다시 시도해 주세요.").into());
         }
         Ok(None)
     }
 
-    async fn save(&self, lock: &Mutex<()>, account_id: &str, raw_key: &str, label: &str) -> Result<String, String> {
+    async fn save(&self, lock: &Mutex<()>, account_id: &str, raw_key: &str, label: &str, lang: &str) -> Result<String, String> {
         let trimmed = raw_key.trim();
-        validate_account_key_id(account_id)?;
-        validate_raw_key_shape(trimmed)?;
-        let line = build_keychain_add_line_for_service(self.service, account_id, trimmed)?;
+        validate_account_key_id(account_id, lang)?;
+        validate_raw_key_shape(trimmed, lang)?;
+        let line = build_keychain_add_line_for_service(self.service, account_id, trimmed, lang)?;
         #[cfg(target_os = "macos")]
         {
             let _guard = lock.lock().await;
-            write_keychain_line(&line).await?;
-            if read_keychain_secret_for_service(self.service, account_id).await?.as_deref() != Some(trimmed) {
-                return Err(format!("macOS Keychain {label} 저장 후 검증에 실패했습니다. Keychain 접근 권한을 확인해 주세요."));
+            write_keychain_line(&line, lang).await?;
+            if read_keychain_secret_for_service(self.service, account_id, lang).await?.as_deref() != Some(trimmed) {
+                return Err(tr(lang, &format!("Could not verify the {label} after saving it to macOS Keychain. Check Keychain permissions."), &format!("macOS Keychain {label} 저장 후 검증에 실패했습니다. Keychain 접근 권한을 확인해 주세요.")).to_owned());
             }
             self.cache.write().await.insert(account_id.to_owned(), trimmed.to_owned());
             self.fail_cache.write().await.remove(account_id);
             Ok(mask_api_key(trimmed))
         }
         #[cfg(not(target_os = "macos"))]
-        { let _ = (lock, line); Err(format!("{label} 안전 저장소는 현재 macOS Keychain에서만 지원됩니다.")) }
+        { let _ = (lock, line); Err(tr(lang, &format!("Secure storage for the {label} is currently available only in macOS Keychain."), &format!("{label} 안전 저장소는 현재 macOS Keychain에서만 지원됩니다.")).to_owned()) }
     }
 
-    async fn load(&self, lock: &Mutex<()>, account_id: &str, is_fixture: bool) -> Result<Option<String>, String> {
-        validate_account_key_id(account_id)?;
+    async fn load(&self, lock: &Mutex<()>, account_id: &str, is_fixture: bool, lang: &str) -> Result<Option<String>, String> {
+        validate_account_key_id(account_id, lang)?;
         if is_fixture { return Ok(self.cache.read().await.get(account_id).cloned()); }
-        if let Some(hit) = self.check_cache(account_id).await? { return Ok(Some(hit)); }
+        if let Some(hit) = self.check_cache(account_id, lang).await? { return Ok(Some(hit)); }
         #[cfg(target_os = "macos")]
         {
             let _guard = lock.lock().await;
-            if let Some(hit) = self.check_cache(account_id).await? { return Ok(Some(hit)); }
-            match read_keychain_secret_for_service(self.service, account_id).await {
+            if let Some(hit) = self.check_cache(account_id, lang).await? { return Ok(Some(hit)); }
+            match read_keychain_secret_for_service(self.service, account_id, lang).await {
                 Ok(Some(secret)) => {
                     self.cache.write().await.insert(account_id.to_owned(), secret.clone());
                     self.fail_cache.write().await.remove(account_id);
@@ -212,14 +214,18 @@ impl KeySlot {
         { let _ = lock; Ok(None) }
     }
 
-    async fn delete(&self, lock: &Mutex<()>, account_id: &str) -> Result<(), String> {
-        if validate_account_key_id(account_id).is_err() {
+    async fn delete(&self, lock: &Mutex<()>, account_id: &str, is_fixture: bool, lang: &str) -> Result<(), String> {
+        if validate_account_key_id(account_id, lang).is_err() {
             self.cache.write().await.remove(account_id);
             return Ok(());
         }
         let _guard = lock.lock().await;
+        #[cfg(test)]
+        if is_fixture && self.fail_cache.read().await.contains_key(account_id) { return Err("fixture delete failed".into()); }
         #[cfg(target_os = "macos")]
-        delete_keychain_secret_for_service(self.service, account_id).await?;
+        if !is_fixture { delete_keychain_secret_for_service(self.service, account_id, lang).await?; }
+        #[cfg(not(any(test, target_os = "macos")))]
+        let _ = (is_fixture, lang);
         self.cache.write().await.remove(account_id);
         self.fail_cache.write().await.remove(account_id);
         Ok(())
@@ -350,7 +356,7 @@ impl ApiCreditsManager {
     pub async fn persist_verified_key(
         &self, store: &Store, account_id: &str, provider: ProviderKind, raw_key: &str, verified_models: Vec<String>,
     ) -> Result<String, String> {
-        let hint = self.save_key(account_id, raw_key).await?;
+        let hint = self.save_key(account_id, raw_key, "en").await?;
         let snapshot = store.snapshot_arc().await;
         let now = Utc::now();
         let cycle = snapshot.accounts.iter().find(|a| a.id == account_id)
@@ -444,7 +450,7 @@ impl ApiCreditsManager {
 
         let verified = futures_util::future::join_all(to_verify.into_iter().map(|(provider, account_id, key)| async move {
             let rem = deadline.saturating_duration_since(Instant::now());
-            let models = if rem.is_zero() { None } else { tokio::time::timeout(rem, self.verify_key(provider, &key)).await.ok().and_then(Result::ok) };
+            let models = if rem.is_zero() { None } else { tokio::time::timeout(rem, self.verify_key(provider, &key, "en")).await.ok().and_then(Result::ok) };
             (provider, account_id, key, models)
         })).await;
 
@@ -460,37 +466,37 @@ impl ApiCreditsManager {
         LocalKeyDiscoveryResult { imported, scanned_candidates, skipped_ambiguous }
     }
 
-    pub async fn save_key(&self, account_id: &str, raw_key: &str) -> Result<String, String> {
-        let hint = self.keys.save(&self.keychain_lock, account_id, raw_key, "API 키").await?;
+    pub async fn save_key(&self, account_id: &str, raw_key: &str, lang: &str) -> Result<String, String> {
+        let hint = self.keys.save(&self.keychain_lock, account_id, raw_key, tr(lang, "API key", "API 키"), lang).await?;
         self.cooldowns.write().await.remove(account_id);
         Ok(hint)
     }
-    pub async fn load_key(&self, account_id: &str) -> Result<Option<String>, String> {
-        self.keys.load(&self.keychain_lock, account_id, self.has_fixture()).await
+    pub async fn load_key(&self, account_id: &str, lang: &str) -> Result<Option<String>, String> {
+        self.keys.load(&self.keychain_lock, account_id, self.has_fixture(), lang).await
     }
-    pub async fn delete_key(&self, account_id: &str) -> Result<(), String> {
-        self.keys.delete(&self.keychain_lock, account_id).await?;
+    pub async fn delete_key(&self, account_id: &str, lang: &str) -> Result<(), String> {
+        self.keys.delete(&self.keychain_lock, account_id, self.has_fixture(), lang).await?;
         self.cooldowns.write().await.remove(account_id);
         Ok(())
     }
-    pub async fn save_admin_key(&self, account_id: &str, raw_key: &str) -> Result<String, String> {
-        self.admin_keys.save(&self.keychain_lock, account_id, raw_key, "Admin 키").await
+    pub async fn save_admin_key(&self, account_id: &str, raw_key: &str, lang: &str) -> Result<String, String> {
+        self.admin_keys.save(&self.keychain_lock, account_id, raw_key, tr(lang, "Admin key", "Admin 키"), lang).await
     }
-    pub async fn load_admin_key(&self, account_id: &str) -> Result<Option<String>, String> {
-        self.admin_keys.load(&self.keychain_lock, account_id, self.has_fixture()).await
+    pub async fn load_admin_key(&self, account_id: &str, lang: &str) -> Result<Option<String>, String> {
+        self.admin_keys.load(&self.keychain_lock, account_id, self.has_fixture(), lang).await
     }
-    pub async fn delete_admin_key(&self, account_id: &str) -> Result<(), String> {
-        self.admin_keys.delete(&self.keychain_lock, account_id).await
+    pub async fn delete_admin_key(&self, account_id: &str, lang: &str) -> Result<(), String> {
+        self.admin_keys.delete(&self.keychain_lock, account_id, self.has_fixture(), lang).await
     }
 
-    pub async fn persist_verified_admin_key(&self, store: &Store, account_id: &str, raw_key: &str) -> Result<(String, f64), String> {
+    pub async fn persist_verified_admin_key(&self, store: &Store, account_id: &str, raw_key: &str, lang: &str) -> Result<(String, f64), String> {
         let snapshot = store.snapshot_arc().await;
-        let acc = snapshot.accounts.iter().find(|a| a.id == account_id).cloned().ok_or("계정을 찾을 수 없습니다.")?;
-        let trimmed = validate_admin_key_for_provider(acc.provider, raw_key)?;
+        let acc = snapshot.accounts.iter().find(|a| a.id == account_id).cloned().ok_or(tr(lang, "Account not found.", "계정을 찾을 수 없습니다."))?;
+        let trimmed = validate_admin_key_for_provider(acc.provider, raw_key, lang)?;
         let now = Utc::now();
         let (cycle, start_utc, end_utc) = active_cycle_bounds(&acc, &snapshot, now);
-        let live_spent = self.fetch_admin_cycle_costs(acc.provider, trimmed, start_utc, end_utc).await?;
-        let hint = self.save_admin_key(account_id, trimmed).await?;
+        let live_spent = self.fetch_admin_cycle_costs(acc.provider, trimmed, start_utc, end_utc, lang).await?;
+        let hint = self.save_admin_key(account_id, trimmed, lang).await?;
         store.update_api_credit_vault(account_id, |slot| {
             let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
             meta.has_admin_key = true;
@@ -500,12 +506,27 @@ impl ApiCreditsManager {
         Ok((hint, live_spent))
     }
 
-    pub async fn remove_admin_key(&self, store: &Store, account_id: &str) -> Result<(), String> {
-        self.delete_admin_key(account_id).await?;
+    pub async fn remove_api_key(&self, store: &Store, account_id: &str, lang: &str) -> Result<(), String> {
+        self.delete_key(account_id, lang).await?;
+        store.update_api_credit_vault(account_id, |slot| {
+            if let Some(meta) = slot.as_mut() {
+                meta.has_key = false;
+                meta.key_hint = None;
+                meta.verified_at = None;
+                meta.verified_models.clear();
+                meta.last_error = None;
+            }
+        }).await
+    }
+
+    pub async fn remove_admin_key(&self, store: &Store, account_id: &str, lang: &str) -> Result<(), String> {
+        self.delete_admin_key(account_id, lang).await?;
         store.update_api_credit_vault(account_id, |slot| {
             if let Some(meta) = slot.as_mut() {
                 meta.has_admin_key = false;
                 meta.admin_key_hint = None;
+                meta.live_first_admin_spent_usd = None;
+                meta.live_latest_admin_spent_usd = None;
                 meta.live_sync_error = None;
                 if meta.live_balance_source.as_deref() == Some("admin_api") {
                     meta.live_spent_usd = None;
@@ -521,12 +542,12 @@ impl ApiCreditsManager {
     #[allow(clippy::too_many_arguments)]
     async fn sync_admin_target(
         &self, store: &Store, account_id: &str, provider: ProviderKind, cycle: &str,
-        start_utc: DateTime<Utc>, end_utc: DateTime<Utc>, now: DateTime<Utc>,
+        start_utc: DateTime<Utc>, end_utc: DateTime<Utc>, now: DateTime<Utc>, lang: &str,
     ) -> Result<f64, String> {
-        let Some(admin_key) = self.load_admin_key(account_id).await? else {
-            return Err("등록된 Admin API 키가 없습니다.".into());
+        let Some(admin_key) = self.load_admin_key(account_id, lang).await? else {
+            return Err(tr(lang, "No Admin API key is registered.", "등록된 Admin API 키가 없습니다.").into());
         };
-        match self.fetch_admin_cycle_costs(provider, &admin_key, start_utc, end_utc).await {
+        match self.fetch_admin_cycle_costs(provider, &admin_key, start_utc, end_utc, lang).await {
             Ok(live_spent) => {
                 let _ = store.update_api_credit_vault(account_id, |slot| {
                     apply_admin_spend_to_meta(slot.get_or_insert_with(ApiCreditVaultMeta::default), live_spent, cycle, now);
@@ -542,15 +563,15 @@ impl ApiCreditsManager {
         }
     }
 
-    pub async fn sync_account_admin_costs(&self, store: &Store, account_id: &str) -> Result<f64, String> {
+    pub async fn sync_account_admin_costs(&self, store: &Store, account_id: &str, lang: &str) -> Result<f64, String> {
         let snapshot = store.snapshot_arc().await;
-        let acc = snapshot.accounts.iter().find(|a| a.id == account_id && a.enabled).cloned().ok_or("계정을 찾을 수 없습니다.")?;
+        let acc = snapshot.accounts.iter().find(|a| a.id == account_id && a.enabled).cloned().ok_or(tr(lang, "Account not found.", "계정을 찾을 수 없습니다."))?;
         if !matches!(acc.provider, ProviderKind::Codex | ProviderKind::Claude) {
-            return Err("이 서비스는 공식 Admin API 비용 조회를 지원하지 않습니다. 웹 콘솔 잔액 동기화를 사용해 주세요.".into());
+            return Err(tr(lang, "This provider does not support cost lookups through the Admin API. Sync your balance from the web console.", "이 서비스는 공식 Admin API 비용 조회를 지원하지 않습니다. 웹 콘솔 잔액 동기화를 사용해 주세요.").into());
         }
         let now = Utc::now();
         let (cycle, start_utc, end_utc) = active_cycle_bounds(&acc, &snapshot, now);
-        self.sync_admin_target(store, account_id, acc.provider, &cycle, start_utc, end_utc, now).await
+        self.sync_admin_target(store, account_id, acc.provider, &cycle, start_utc, end_utc, now, lang).await
     }
 
     pub async fn sync_all_admin_costs(&self, store: &Store) -> (usize, usize) {
@@ -562,7 +583,7 @@ impl ApiCreditsManager {
             .map(|a| { let (c, s, e) = active_cycle_bounds(a, &snapshot, now); (a.id.clone(), a.provider, c, s, e) })
             .collect();
         let results = futures_util::future::join_all(targets.into_iter().map(|(id, p, c, s, e)| async move {
-            (id.clone(), self.sync_admin_target(store, &id, p, &c, s, e, now).await)
+            (id.clone(), self.sync_admin_target(store, &id, p, &c, s, e, now, "en").await)
         })).await;
         let (mut ok, mut err) = (0, 0);
         for (id, res) in results {
@@ -575,12 +596,12 @@ impl ApiCreditsManager {
     }
 
     async fn fetch_admin_cycle_costs(
-        &self, provider: ProviderKind, admin_key: &str, start_utc: DateTime<Utc>, end_utc: DateTime<Utc>,
+        &self, provider: ProviderKind, admin_key: &str, start_utc: DateTime<Utc>, end_utc: DateTime<Utc>, lang: &str,
     ) -> Result<f64, String> {
         match provider {
             ProviderKind::Codex => fetch_openai_admin_costs(&self.http, admin_key, start_utc, end_utc).await,
             ProviderKind::Claude => fetch_anthropic_admin_costs(&self.http, admin_key, start_utc, end_utc).await,
-            ProviderKind::Antigravity => Err("Google AI Studio는 Admin API 비용 조회를 지원하지 않습니다.".into()),
+            ProviderKind::Antigravity => Err(tr(lang, "Google AI Studio does not support cost lookups through the Admin API.", "Google AI Studio는 Admin API 비용 조회를 지원하지 않습니다.").into()),
         }
     }
 
@@ -597,30 +618,30 @@ impl ApiCreditsManager {
         let candidates = select_candidates(&snapshot, Some(ProviderKind::Claude), explicit, Utc::now());
         if candidates.is_empty() {
             return Err(if explicit.is_some() {
-                "선택한 Claude 계정에 등록된 API 키가 없거나 비활성 상태입니다."
+                "claude_api_key_missing"
             } else {
-                "Keychain에 등록된 사용 가능한 Claude API 키가 없습니다. 혜택 모달 또는 API 스튜디오에서 먼저 등록해 주세요."
+                "claude_api_no_keys"
             }.into());
         }
         for c in candidates {
-            if let Ok(Some(_)) = self.load_key(&c.account_id).await {
+            if let Ok(Some(_)) = self.load_key(&c.account_id, "en").await {
                 return Ok((c.account_id, self.mint_session_proxy_token(thread_id, selector), local_proxy_anthropic_base()));
             }
         }
-        Err("macOS Keychain에서 Claude API 키를 읽지 못했습니다. 키를 다시 등록해 주세요.".into())
+        Err("claude_api_key_unreadable".into())
     }
 
-    pub async fn verify_key(&self, provider: ProviderKind, raw_key: &str) -> Result<Vec<String>, String> {
+    pub async fn verify_key(&self, provider: ProviderKind, raw_key: &str, lang: &str) -> Result<Vec<String>, String> {
         let trimmed = raw_key.trim();
-        validate_key_for_provider(provider, trimmed)?;
+        validate_key_for_provider(provider, trimmed, lang)?;
         let resp = apply_provider_auth(self.http.get(provider_meta(provider).models_url), provider, trimmed, ANTHROPIC_VERSION)
             .timeout(Duration::from_secs(18))
             .send().await
-            .map_err(|e| format!("연결 실패: {}", scrub_secret(&e.to_string(), trimmed)))?;
+            .map_err(|e| format!("{}: {}", tr(lang, "Connection failed", "연결 실패"), scrub_secret(&e.to_string(), trimmed)))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| format!("응답 읽기 실패: {}", scrub_secret(&e.to_string(), trimmed)))?;
+        let text = resp.text().await.map_err(|e| format!("{}: {}", tr(lang, "Failed to read the response", "응답 읽기 실패"), scrub_secret(&e.to_string(), trimmed)))?;
         if !status.is_success() {
-            return Err(scrub_secret(&format!("인증 실패 (HTTP {}): {}", status.as_u16(), extract_error_message(&text)), trimmed));
+            return Err(scrub_secret(&format!("{} (HTTP {}): {}", tr(lang, "Authentication failed", "인증 실패"), status.as_u16(), extract_error_message(&text)), trimmed));
         }
         Ok(extract_curated_models(provider, &serde_json::from_str(&text).unwrap_or(Value::Null)))
     }
@@ -658,6 +679,16 @@ impl ApiCreditsManager {
             let Some(meta) = slot.as_mut() else { return };
             if meta.cycle_key.as_deref() != Some(cycle) {
                 if meta.cycle_key.as_deref() != previous { return; }
+                let mut delta = local_spend_since_sync(meta);
+                // Close the old web balance with the same delta it displayed. A fresh sync for this cycle stays intact.
+                if meta.live_balance_source.as_deref() == Some("web_console") && meta.live_cycle_key.as_deref() != Some(cycle) {
+                    delta = delta.max(admin_spend_since_sync(meta));
+                    meta.live_first_admin_spent_usd = None;
+                    meta.live_latest_admin_spent_usd = None;
+                }
+                if let Some(rem) = &mut meta.live_remaining_usd { *rem = (*rem - delta).max(0.0); }
+                if let Some(spent) = &mut meta.live_spent_usd { *spent += delta; }
+                meta.live_baseline_local_spent_usd = 0.0;
                 meta.cycle_key = Some(cycle.to_owned());
                 meta.spent_usd = 0.0;
                 meta.request_count = 0;
@@ -720,30 +751,30 @@ impl ApiCreditsManager {
         candidates.into_iter().filter(|c| map.get(&c.account_id).is_none_or(|until| *until <= now)).collect()
     }
 
-    async fn available_candidates(&self, candidates: Vec<CreditCandidate>, explicit: bool) -> Result<Vec<CreditCandidate>, (StatusCode, String)> {
+    async fn available_candidates(&self, candidates: Vec<CreditCandidate>, explicit: bool, lang: &str) -> Result<Vec<CreditCandidate>, (StatusCode, String)> {
         if candidates.is_empty() { return Ok(candidates); }
         let available = self.filter_available_candidates(candidates, explicit).await;
         if available.is_empty() {
-            return Err((StatusCode::TOO_MANY_REQUESTS, "All eligible API credit accounts are in cooldown. Retry later.".into()));
+            return Err((StatusCode::TOO_MANY_REQUESTS, tr(lang, "All eligible API credit accounts are in cooldown. Retry later.", "사용 가능한 모든 API 크레딧 계정이 대기 중입니다. 잠시 후 다시 시도해 주세요.").into()));
         }
         Ok(available)
     }
 
-    pub async fn run_studio(&self, store: &Store, req: StudioRunRequest) -> Result<StudioRunResponse, (StatusCode, String)> {
+    pub async fn run_studio(&self, store: &Arc<Store>, req: StudioRunRequest, lang: &str) -> Result<StudioRunResponse, (StatusCode, String)> {
         match req.mode.as_deref().unwrap_or("chat") {
-            "image" => self.run_studio_image(store, &req).await,
-            "compare" => self.run_studio_compare(store, &req).await,
+            "image" => self.run_studio_image(store, &req, lang).await,
+            "compare" => self.run_studio_compare(store, &req, lang).await,
             _ => {
                 let target = StudioTarget { provider: req.provider, account_id: req.account_id.clone(), model: req.model.clone() };
-                let item = self.run_single_chat_target(store, &req, &target).await?;
+                let item = self.run_single_chat_target(store, &req, &target, lang).await?;
                 Ok(StudioRunResponse { ok: true, mode: "chat".into(), results: vec![item] })
             }
         }
     }
 
-    async fn run_studio_compare(&self, store: &Store, req: &StudioRunRequest) -> Result<StudioRunResponse, (StatusCode, String)> {
+    async fn run_studio_compare(&self, store: &Arc<Store>, req: &StudioRunRequest, lang: &str) -> Result<StudioRunResponse, (StatusCode, String)> {
         let mut targets = match &req.targets {
-            Some(explicit) if explicit.is_empty() => return Err((StatusCode::BAD_REQUEST, "비교할 서비스를 1개 이상 선택해 주세요.".into())),
+            Some(explicit) if explicit.is_empty() => return Err((StatusCode::BAD_REQUEST, tr(lang, "Select at least one provider to compare.", "비교할 서비스를 1개 이상 선택해 주세요.").into())),
             Some(explicit) => explicit.clone(),
             None => {
                 let pool = build_credit_pool(&*store.snapshot_arc().await, Utc::now());
@@ -754,37 +785,45 @@ impl ApiCreditsManager {
             }
         };
         if targets.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "비교 실행할 API 키가 등록되어 있지 않습니다. 먼저 계정별 API 키를 등록해 주세요.".into()));
+            return Err((StatusCode::BAD_REQUEST, tr(lang, "No API keys are available for comparison. Add an API key for each account first.", "비교 실행할 API 키가 등록되어 있지 않습니다. 먼저 계정별 API 키를 등록해 주세요.").into()));
         }
         targets.truncate(3);
         let results = futures_util::future::join_all(targets.into_iter().map(|t| async move {
-            self.run_single_chat_target(store, req, &t).await.unwrap_or_else(|(_, msg)| StudioResultItem::err(&t, msg))
+            self.run_single_chat_target(store, req, &t, lang).await.unwrap_or_else(|(_, msg)| StudioResultItem::err(&t, msg))
         })).await;
         Ok(StudioRunResponse { ok: true, mode: "compare".into(), results })
     }
 
     async fn run_studio_candidates<F, Fut>(
-        &self, store: &Store, candidates: &[CreditCandidate], default_err: &str, mut exec: F,
+        &self, store: &Arc<Store>, candidates: &[CreditCandidate], lang: &str, default_err: &str, mut exec: F,
     ) -> Result<StudioResultItem, (StatusCode, String)>
     where
-        F: FnMut(&CreditCandidate, String) -> Fut,
-        Fut: std::future::Future<Output = Result<(String, ParsedReply, Vec<String>, f64), CallError>>,
+        F: FnMut(&CreditCandidate, String, SpendGuard) -> Fut,
+        Fut: std::future::Future<Output = Result<(SpendGuard, ParsedReply, Vec<String>, f64), CallError>>,
     {
         let mut last_err = default_err.to_owned();
         let mut pending_unsupported = Vec::new();
         for (idx, cand) in candidates.iter().enumerate() {
-            let key = match self.load_key(&cand.account_id).await {
+            let key = match self.load_key(&cand.account_id, lang).await {
                 Ok(Some(k)) => k,
                 Ok(None) => continue,
                 Err(msg) => { last_err = msg; continue; }
             };
             let started = Instant::now();
-            let outcome = exec(cand, key.clone()).await;
+            let guard = SpendGuard {
+                mgr: self.clone(), store: Arc::clone(store), runtime: tokio::runtime::Handle::current(),
+                account_id: cand.account_id.clone(), provider: cand.provider, source: "studio".into(), model: String::new(),
+                started, status_u16: 499, failovers: idx, tap: UsageTap::default(), body: Vec::new(),
+                estimated_input_tokens: 0, image: None, armed: false,
+            };
+            let outcome = exec(cand, key.clone(), guard).await;
             let elapsed = started.elapsed().as_millis() as u64;
             match outcome {
-                Ok((model, parsed, images, est_cost)) => {
+                Ok((mut guard, parsed, images, est_cost)) => {
+                    guard.status_u16 = 200;
+                    let _ = guard.spawn_record(parsed.usage, est_cost).await;
                     self.apply_pending_unsupported(&pending_unsupported).await;
-                    self.record_spend(store, &cand.account_id, cand.provider, "studio", &model, parsed.usage.input_tokens, parsed.usage.output_tokens, est_cost, elapsed, 200, idx).await;
+                    let model = std::mem::take(&mut guard.model);
                     return Ok(StudioResultItem::ok(cand, model, parsed, images, est_cost, elapsed, idx));
                 }
                 Err(err) => {
@@ -804,23 +843,25 @@ impl ApiCreditsManager {
         Err((StatusCode::BAD_GATEWAY, last_err))
     }
 
-    async fn run_studio_image(&self, store: &Store, req: &StudioRunRequest) -> Result<StudioRunResponse, (StatusCode, String)> {
+    async fn run_studio_image(&self, store: &Arc<Store>, req: &StudioRunRequest, lang: &str) -> Result<StudioRunResponse, (StatusCode, String)> {
         let prompt = req.messages.last().map(|m| m.content.trim().to_owned()).filter(|s| !s.is_empty())
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "이미지 프롬프트를 입력해 주세요.".into()))?;
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, tr(lang, "Enter an image prompt.", "이미지 프롬프트를 입력해 주세요.").into()))?;
         let snapshot = store.snapshot_arc().await;
         let explicit = req.account_id.as_deref().filter(|s| !s.is_empty() && *s != "auto");
-        let candidates = self.available_candidates(select_candidates(&snapshot, Some(ProviderKind::Codex), explicit, Utc::now()), explicit.is_some()).await?;
+        let candidates = self.available_candidates(select_candidates(&snapshot, Some(ProviderKind::Codex), explicit, Utc::now()), explicit.is_some(), lang).await?;
         if candidates.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "OpenAI API 키가 등록된 계정이 없습니다. 먼저 Keychain에 OpenAI 키를 등록해 주세요.".into()));
+            return Err((StatusCode::BAD_REQUEST, tr(lang, "No account has an OpenAI API key. Add an OpenAI key to Keychain first.", "OpenAI API 키가 등록된 계정이 없습니다. 먼저 Keychain에 OpenAI 키를 등록해 주세요.").into()));
         }
         let model = req.model.as_deref().map(str::trim).filter(|m| m.starts_with("gpt-image-") || m.starts_with("dall-e-")).unwrap_or("gpt-image-1").to_owned();
         let size = req.image_size.as_deref().filter(|s| matches!(*s, "1024x1024" | "1536x1024" | "1024x1536" | "auto")).unwrap_or("1024x1024");
         let quality = req.image_quality.as_deref().filter(|q| matches!(*q, "low" | "medium" | "high" | "auto")).unwrap_or("medium");
         let payload = json!({"model": model, "prompt": prompt, "size": size, "quality": quality, "n": 1});
-        let item = self.run_studio_candidates(store, &candidates, "OpenAI 이미지 생성에 실패했습니다.", |_cand, key| {
-            let (model, payload) = (model.clone(), payload.clone());
+        let item = self.run_studio_candidates(store, &candidates, lang, tr(lang, "OpenAI image generation failed.", "OpenAI 이미지 생성에 실패했습니다."), |_cand, key, mut guard| {
+            guard.model.clone_from(&model);
+            guard.image = Some((quality.to_owned(), size.to_owned(), 1));
+            let payload = payload.clone();
             async move {
-                let body = self.post_studio_json(&format!("{OPENAI_API_BASE}/v1/images/generations"), ProviderKind::Codex, &key, &payload).await?;
+                let body = self.post_studio_json(&format!("{OPENAI_API_BASE}/v1/images/generations"), &mut guard, &key, &payload, lang).await?;
                 let images: Vec<String> = body["data"].as_array().into_iter().flatten().filter_map(|item| {
                     item["b64_json"].as_str().map(|b64| format!("data:image/png;base64,{b64}"))
                         .or_else(|| item["url"].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned))
@@ -828,106 +869,85 @@ impl ApiCreditsManager {
                 let est = estimate_image_cost_usd(&body, quality, size, images.len().max(1));
                 let parsed = ParsedReply {
                     text: body["data"][0]["revised_prompt"].as_str().unwrap_or("").to_owned(),
-                    citations: vec![],
+                    notice: None, citations: vec![],
                     usage: extract_json_usage(&body),
                 };
-                Ok((model, parsed, images, est))
+                Ok((guard, parsed, images, est))
             }
         }).await?;
         Ok(StudioRunResponse { ok: true, mode: "image".into(), results: vec![item] })
     }
 
-    async fn run_single_chat_target(&self, store: &Store, req: &StudioRunRequest, target: &StudioTarget) -> Result<StudioResultItem, (StatusCode, String)> {
-        if req.messages.is_empty() { return Err((StatusCode::BAD_REQUEST, "메시지를 입력해 주세요.".into())); }
+    async fn run_single_chat_target(&self, store: &Arc<Store>, req: &StudioRunRequest, target: &StudioTarget, lang: &str) -> Result<StudioResultItem, (StatusCode, String)> {
+        if req.messages.is_empty() { return Err((StatusCode::BAD_REQUEST, tr(lang, "Enter a message.", "메시지를 입력해 주세요.").into())); }
         let snapshot = store.snapshot_arc().await;
         let explicit = target.account_id.as_deref().filter(|s| !s.is_empty() && *s != "auto");
         let provider_filter = target.provider.or_else(|| target.model.as_deref().and_then(infer_provider_from_model));
-        let candidates = self.available_candidates(select_candidates(&snapshot, provider_filter, explicit, Utc::now()), explicit.is_some()).await?;
+        let candidates = self.available_candidates(select_candidates(&snapshot, provider_filter, explicit, Utc::now()), explicit.is_some(), lang).await?;
         if candidates.is_empty() {
-            return Err((StatusCode::BAD_REQUEST, "사용 가능한 API 키가 등록된 계정이 없습니다. 먼저 Keychain에 API 키를 등록해 주세요.".into()));
+            return Err((StatusCode::BAD_REQUEST, tr(lang, "No account has an available API key. Add an API key to Keychain first.", "사용 가능한 API 키가 등록된 계정이 없습니다. 먼저 Keychain에 API 키를 등록해 주세요.").into()));
         }
-        self.run_studio_candidates(store, &candidates, "API 호출에 실패했습니다.", |cand, key| {
+        self.run_studio_candidates(store, &candidates, lang, tr(lang, "The API request failed.", "API 호출에 실패했습니다."), |cand, key, mut guard| {
             let model = target.model.as_deref().filter(|m| !m.trim().is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| default_studio_model(cand.provider, &cand.verified_models));
-            let provider = cand.provider;
             async move {
-                let parsed = self.call_studio_provider(provider, &key, &model, req).await?;
-                let est = estimate_cost_usd_usage(provider, &model, parsed.usage);
-                Ok((model, parsed, vec![], est))
+                guard.model.clone_from(&model);
+                let parsed = self.call_studio_provider(&mut guard, &key, &model, req, lang).await?;
+                let est = estimate_cost_usd_usage(guard.provider, &model, parsed.usage);
+                Ok((guard, parsed, vec![], est))
             }
         }).await
     }
 
-    async fn post_studio_json(&self, url: &str, provider: ProviderKind, key: &str, payload: &Value) -> Result<Value, CallError> {
-        let resp = apply_provider_auth(self.http.post(url), provider, key, ANTHROPIC_VERSION)
-            .json(payload).send().await
-            .map_err(|e| CallError::transport(e.to_string(), e.is_connect()))?;
+    async fn post_studio_json(&self, url: &str, guard: &mut SpendGuard, key: &str, payload: &Value, lang: &str) -> Result<Value, CallError> {
+        let transport = |e: reqwest::Error| CallError::transport(e.to_string(), e.is_connect());
+        let read_error = |e| CallError::transport(format!("{}: {e}", tr(lang, "Failed to receive the response", "응답 수신 실패")), false);
+        let request = apply_provider_auth(self.http.post(url), guard.provider, key, ANTHROPIC_VERSION)
+            .json(payload).build().map_err(transport)?;
+        let mut resp = self.send_upstream_request(&self.http, request).await.map_err(transport)?;
         let (status, retry_after) = (resp.status().as_u16(), parse_retry_after(resp.headers()));
-        let text = resp.text().await.map_err(|e| CallError::transport(format!("응답 수신 실패: {e}"), false))?;
-        if !(200..300).contains(&status) { return Err(CallError::http(status, text, retry_after)); }
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+        if !(200..300).contains(&status) {
+            return Err(CallError::http(status, resp.text().await.map_err(read_error)?, retry_after));
+        }
+        guard.armed = true;
+        guard.estimated_input_tokens = estimate_sanitized_input_tokens(payload);
+        guard.read_body(&mut resp).await.map_err(read_error)?;
+        let bytes = std::mem::take(&mut guard.body);
+        Ok(serde_json::from_str(&String::from_utf8_lossy(&bytes)).unwrap_or(Value::Null))
     }
 
-    async fn call_studio_provider(&self, provider: ProviderKind, key: &str, model: &str, req: &StudioRunRequest) -> Result<ParsedReply, CallError> {
+    async fn call_studio_provider(&self, guard: &mut SpendGuard, key: &str, model: &str, req: &StudioRunRequest, lang: &str) -> Result<ParsedReply, CallError> {
         let sys = req.system.as_deref().filter(|s| !s.trim().is_empty());
         let max_tok = req.max_tokens.filter(|m| *m > 0);
         let non_empty = || req.messages.iter().filter(|m| !m.content.trim().is_empty());
 
-        match provider {
+        let provider = guard.provider;
+        let body = match provider {
             ProviderKind::Codex => {
                 let input: Vec<Value> = non_empty().map(|m| json!({"role": m.role, "content": m.content})).collect();
                 let mut payload = json!({"model": model, "input": input, "store": false});
                 if let Some(s) = sys { payload["instructions"] = json!(s); }
                 if let Some(m) = max_tok { payload["max_output_tokens"] = json!(m); }
                 if req.web_search.unwrap_or(false) { payload["tools"] = json!([{"type": "web_search_preview"}]); }
-                let body = self.post_studio_json(&format!("{OPENAI_API_BASE}/v1/responses"), provider, key, &payload).await?;
-                let mut text = body["output_text"].as_str().unwrap_or("").to_owned();
-                let (mut parts, mut citations) = (Vec::new(), Vec::new());
-                for item in body["output"].as_array().into_iter().flatten() {
-                    for part in item["content"].as_array().into_iter().flatten() {
-                        if matches!(part["type"].as_str(), Some("output_text" | "text") | None)
-                            && let Some(t) = part["text"].as_str().filter(|t| !t.is_empty())
-                        { parts.push(t); }
-                        for ann in part["annotations"].as_array().into_iter().flatten() {
-                            if let Some(url) = ann["url"].as_str().filter(|u| u.starts_with("https://")) {
-                                citations.push(StudioCitation { title: ann["title"].as_str().unwrap_or(url).to_owned(), url: url.to_owned() });
-                            }
-                        }
-                    }
-                }
-                if text.is_empty() && !parts.is_empty() { text = parts.join("\n\n"); }
-                if text.is_empty() && body["status"].as_str() == Some("incomplete") {
-                    text = format!("(응답이 불완전하게 종료되었습니다: {})", body["incomplete_details"]["reason"].as_str().unwrap_or("max_output_tokens"));
-                }
-                Ok(ParsedReply { text, citations: dedup_citations(citations), usage: extract_json_usage(&body) })
+                self.post_studio_json(&format!("{OPENAI_API_BASE}/v1/responses"), guard, key, &payload, lang).await?
             }
             ProviderKind::Claude => {
                 let messages: Vec<Value> = non_empty().map(|m| json!({"role": if m.role == "assistant" { "assistant" } else { "user" }, "content": m.content})).collect();
                 let mut payload = json!({"model": model, "max_tokens": max_tok.unwrap_or(4096), "messages": messages});
                 if let Some(s) = sys { payload["system"] = json!(s); }
-                let body = self.post_studio_json(&format!("{ANTHROPIC_API_BASE}/v1/messages"), provider, key, &payload).await?;
-                let text = body["content"].as_array().into_iter().flatten()
-                    .filter(|b| b["type"].as_str() == Some("text"))
-                    .filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
-                Ok(ParsedReply { text, citations: vec![], usage: extract_json_usage(&body) })
+                self.post_studio_json(&format!("{ANTHROPIC_API_BASE}/v1/messages"), guard, key, &payload, lang).await?
             }
             ProviderKind::Antigravity => {
-                let clean = validate_gemini_model_id(model).map_err(|e| CallError::http(400, json!({"error": {"message": e}}).to_string(), None))?;
+                let clean = validate_gemini_model_id(model, lang).map_err(|e| CallError::http(400, json!({"error": {"message": e}}).to_string(), None))?;
                 let contents: Vec<Value> = non_empty().map(|m| json!({"role": if m.role == "assistant" { "model" } else { "user" }, "parts": [{"text": m.content}]})).collect();
                 let mut payload = json!({"contents": contents});
                 if let Some(s) = sys { payload["systemInstruction"] = json!({"parts": [{"text": s}]}); }
                 if let Some(m) = max_tok { payload["generationConfig"] = json!({"maxOutputTokens": m}); }
                 if req.web_search.unwrap_or(false) { payload["tools"] = json!([{"google_search": {}}]); }
-                let body = self.post_studio_json(&format!("{GEMINI_API_BASE}/v1beta/models/{clean}:generateContent"), provider, key, &payload).await?;
-                let text: String = body["candidates"][0]["content"]["parts"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
-                let citations = body["candidates"][0]["groundingMetadata"]["groundingChunks"].as_array().into_iter().flatten()
-                    .filter_map(|ch| {
-                        let url = ch["web"]["uri"].as_str().filter(|u| u.starts_with("https://"))?;
-                        Some(StudioCitation { title: ch["web"]["title"].as_str().unwrap_or(url).to_owned(), url: url.to_owned() })
-                    }).collect();
-                Ok(ParsedReply { text, citations: dedup_citations(citations), usage: extract_json_usage(&body) })
+                self.post_studio_json(&format!("{GEMINI_API_BASE}/v1beta/models/{clean}:generateContent"), guard, key, &payload, lang).await?
             }
-        }
+        };
+        Ok(parse_studio_reply(provider, &body))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -935,7 +955,7 @@ impl ApiCreditsManager {
     pub async fn execute_native_openai_responses_stream(
         &self, store: &Arc<Store>, selector: &str, model: Option<&str>, effort: Option<&str>,
         history_account_id: Option<&str>, payload: Value, delta_tx: UnboundedSender<NativeStreamDelta>,
-    ) -> Result<NativeStreamReply, String> {
+    ) -> Result<NativeStreamReply, NativeStreamFailure> {
         self.execute_native_stream(store, NativeRequest { provider: ProviderKind::Codex, selector, model, effort, history_account_id, payload }, delta_tx).await
     }
 
@@ -943,13 +963,13 @@ impl ApiCreditsManager {
     pub async fn execute_native_gemini_stream(
         &self, store: &Arc<Store>, selector: &str, model: Option<&str>, effort: Option<&str>,
         payload: Value, delta_tx: UnboundedSender<NativeStreamDelta>,
-    ) -> Result<NativeStreamReply, String> {
+    ) -> Result<NativeStreamReply, NativeStreamFailure> {
         self.execute_native_stream(store, NativeRequest { provider: ProviderKind::Antigravity, selector, model, effort, history_account_id: None, payload }, delta_tx).await
     }
 
     async fn execute_native_stream(
         &self, store: &Arc<Store>, request: NativeRequest<'_>, delta_tx: UnboundedSender<NativeStreamDelta>,
-    ) -> Result<NativeStreamReply, String> {
+    ) -> Result<NativeStreamReply, NativeStreamFailure> {
         if !request.payload.is_object() { return Err("Native stream payload must be a JSON object".into()); }
         let provider = request.provider;
         let (candidates, cycles) = {
@@ -961,7 +981,7 @@ impl ApiCreditsManager {
                 .collect();
             (candidates, cycles)
         };
-        let candidates = self.available_candidates(candidates, false).await.map_err(|(_, m)| m)?;
+        let candidates = self.available_candidates(candidates, false, "en").await.map_err(|(_, m)| m)?;
         let mut last_error = format!("No eligible {} API credit account", provider.display_name());
         let mut pending_unsupported = Vec::new();
 
@@ -969,15 +989,15 @@ impl ApiCreditsManager {
             if delta_tx.is_closed() { return Err("Session closed".into()); }
             let raw_model = request.model.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| default_studio_model(provider, &candidate.verified_models));
-            let model = if provider == ProviderKind::Antigravity { validate_gemini_model_id(&raw_model)? } else { raw_model };
-            let Ok(Some(key)) = self.load_key(&candidate.account_id).await else {
+            let model = if provider == ProviderKind::Antigravity { validate_gemini_model_id(&raw_model, "en")? } else { raw_model };
+            let Ok(Some(key)) = self.load_key(&candidate.account_id, "en").await else {
                 last_error = "Unable to load the selected API key from Keychain".into();
                 continue;
             };
             let cross_account = failovers > 0 || request.history_account_id.is_some_and(|id| id != candidate.account_id);
             let (outbound, est_in) = request.build(&self.proxy_http, &model, &key, cross_account)?;
             let started = Instant::now();
-            let mut response = match self.send_upstream_request(outbound).await {
+            let mut response = match self.send_upstream_request(&self.proxy_http, outbound).await {
                 Ok(r) => r,
                 Err(e) if e.is_connect() => { last_error = "Could not connect to upstream".into(); continue; }
                 Err(_) => return Err("Upstream request failed before a response was received".into()),
@@ -989,7 +1009,7 @@ impl ApiCreditsManager {
                     if body.len() + chunk.len() > 64 * 1024 { break; }
                     body.extend_from_slice(&chunk);
                 }
-                last_error = self.native_rejected(store, &candidate, status, &String::from_utf8_lossy(&body), retry_after, &mut pending_unsupported).await?;
+                last_error = self.native_rejected(store, &candidate, &key, status, &String::from_utf8_lossy(&body), retry_after, &mut pending_unsupported).await?;
                 continue;
             }
             let mut events = NativeEvents { response, chunk: Bytes::new(), decoder: SseEventDecoder::default() };
@@ -1005,32 +1025,35 @@ impl ApiCreditsManager {
                 }
                 Err(NativeStreamError::Rejected(status, body)) => {
                     spend.billable_started = false;
-                    last_error = self.native_rejected(store, &candidate, status, &body, retry_after, &mut pending_unsupported).await?;
+                    last_error = self.native_rejected(store, &candidate, &key, status, &body, retry_after, &mut pending_unsupported).await?;
                 }
-                Err(NativeStreamError::Interrupted(message)) => {
+                Err(NativeStreamError::Interrupted(mut failure)) => {
                     spend.settle(502, true).await.map_err(|_| "Failed to settle stream usage")??;
-                    return Err(message.into());
+                    failure.message = scrub_secret(&failure.message, &key);
+                    return Err(failure);
                 }
             }
         }
-        Err(last_error)
+        Err(last_error.into())
     }
 
-    async fn send_upstream_request(&self, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
+    async fn send_upstream_request(&self, http: &reqwest::Client, request: reqwest::Request) -> reqwest::Result<reqwest::Response> {
         #[cfg(test)]
         if let Some(upstream) = &self.native_fixture { return Ok(upstream(request)); }
-        self.proxy_http.execute(request).await
+        http.execute(request).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn native_rejected(
-        &self, store: &Store, candidate: &CreditCandidate, status: u16, body: &str,
+        &self, store: &Store, candidate: &CreditCandidate, key: &str, status: u16, body: &str,
         retry_after: Option<u64>, pending_unsupported: &mut Vec<String>,
-    ) -> Result<String, String> {
-        let msg = format!("{} rejected the request (status {status})", candidate.provider.display_name());
+    ) -> Result<String, NativeStreamFailure> {
+        let msg = with_reason(format!("{} rejected the request (status {status})", candidate.provider.display_name()),
+            &scrub_secret(&extract_error_message(body), key));
         if self.apply_upstream_failure(store, candidate.provider, &candidate.account_id, status, body, retry_after, &msg, true, pending_unsupported).await {
             Ok(msg)
         } else {
-            Err(msg)
+            Err(NativeStreamFailure { message: msg, request_refused: matches!(status, 400 | 413 | 422) })
         }
     }
 
@@ -1079,6 +1102,8 @@ impl ApiCreditsManager {
             return proxy_json_err(StatusCode::FORBIDDEN, "nocap_forbidden", "Claude session proxy token is restricted to Anthropic endpoints");
         }
 
+        let hide_chat_usage = matches!(kind, ProxyKind::OpenAiChat) && !translate
+            && candidate_body["stream_options"]["include_usage"].as_bool() != Some(true);
         let mut outbound_body = if translate {
             candidate_body = match openai_chat_to_anthropic_messages(&candidate_body, streaming) {
                 Ok(t) => t,
@@ -1097,7 +1122,7 @@ impl ApiCreditsManager {
         };
 
         let snapshot = store.snapshot_arc().await;
-        let candidates = match self.available_candidates(select_candidates(&snapshot, Some(provider), explicit_account, Utc::now()), explicit_account.is_some()).await {
+        let candidates = match self.available_candidates(select_candidates(&snapshot, Some(provider), explicit_account, Utc::now()), explicit_account.is_some(), "en").await {
             Ok(c) => c,
             Err((status, msg)) => return proxy_json_err(status, "rate_limit_error", &msg),
         };
@@ -1113,7 +1138,7 @@ impl ApiCreditsManager {
             (StatusCode::BAD_GATEWAY, String::from(r#"{"error":{"message":"All credit accounts failed"}}"#), Vec::new());
 
         'candidates: for (idx, cand) in candidates.iter().enumerate() {
-            let key = match self.load_key(&cand.account_id).await {
+            let key = match self.load_key(&cand.account_id, "en").await {
                 Ok(Some(k)) => k,
                 Ok(None) => continue,
                 Err(msg) => { last_body = json!({"error": {"message": msg}}).to_string(); continue; }
@@ -1137,7 +1162,7 @@ impl ApiCreditsManager {
                         if let Some(beta) = openai_beta.as_deref() { b.header("openai-beta", beta) } else { b }
                     }
                 };
-                let resp = match rb.build() { Ok(req) => self.send_upstream_request(req).await, Err(e) => Err(e) };
+                let resp = match rb.build() { Ok(req) => self.send_upstream_request(&self.proxy_http, req).await, Err(e) => Err(e) };
                 let resp = match resp {
                     Ok(r) => r,
                     Err(e) => {
@@ -1183,7 +1208,7 @@ impl ApiCreditsManager {
                     candidate_body["size"].as_str().unwrap_or("1024x1024").to_owned(),
                     candidate_body["n"].as_u64().map_or(1, |n| n as usize),
                 )),
-                recorded: count_only,
+                armed: !count_only,
             };
             self.apply_pending_unsupported(&pending_unsupported).await;
             let forwarded = pick_forwarded_response_headers(resp.headers());
@@ -1199,27 +1224,26 @@ impl ApiCreditsManager {
             if streaming && content_type.contains("event-stream") {
                 guard.status_u16 = status_u16;
                 notify_route();
-                let stream = futures_util::stream::unfold(
-                    (resp, guard, translate, AnthropicSseTranslator::new(model.clone()), false),
-                    move |(mut r, mut guard, tr, mut translator, ended)| async move {
-                        if ended { return None; }
-                        match r.chunk().await {
-                            Ok(Some(bytes)) => {
-                                guard.tap.feed(&bytes);
-                                let out = if tr { translator.feed(&bytes) } else { bytes };
-                                Some((Ok::<Bytes, std::io::Error>(out), (r, guard, tr, translator, false)))
-                            }
-                            Ok(None) => {
-                                guard.record_now().await;
-                                if tr {
-                                    let tail = translator.finish();
-                                    if !tail.is_empty() { return Some((Ok(tail), (r, guard, tr, translator, true))); }
+                let stream = futures_util::stream::try_unfold(
+                    (resp, guard, AnthropicSseTranslator::new(model.clone()), ChatUsageFilter::default(), Ok(false)),
+                    move |(mut r, mut guard, mut translator, mut filter, ended)| async move {
+                        if ended? { return Ok::<_, std::io::Error>(None); }
+                        loop {
+                            match r.chunk().await {
+                                Ok(Some(bytes)) => {
+                                    guard.tap.feed(&bytes);
+                                    let out = if translate { translator.feed(&bytes) } else if hide_chat_usage { filter.feed(&bytes) } else { bytes };
+                                    if hide_chat_usage && out.is_empty() { continue; }
+                                    return Ok(Some((out, (r, guard, translator, filter, Ok(false)))));
                                 }
-                                None
-                            }
-                            Err(e) => {
-                                guard.record_now().await;
-                                Some((Err(std::io::Error::other(format!("upstream stream error: {e}"))), (r, guard, tr, translator, true)))
+                                end => {
+                                    guard.record_now().await;
+                                    let tail = if translate && end.is_ok() { translator.finish() } else { filter.finish() };
+                                    // Deliver a partial event before propagating a read error on the next poll.
+                                    let ended = end.map(|_| true).map_err(|e| std::io::Error::other(format!("upstream stream error: {e}")));
+                                    if tail.is_empty() { return ended.map(|_| None); }
+                                    return Ok(Some((tail, (r, guard, translator, filter, ended))));
+                                }
                             }
                         }
                     },
@@ -1227,16 +1251,8 @@ impl ApiCreditsManager {
                 return build_proxy_response(status_code, "text/event-stream; charset=utf-8", Some("no-cache"), None, provider, idx, &cand.safe_header_label, forwarded, Body::from_stream(stream));
             }
 
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => guard.body.extend_from_slice(&chunk),
-                    Ok(None) => break,
-                    Err(e) => {
-                        guard.status_u16 = 502;
-                        guard.record_now().await;
-                        return proxy_json_err(StatusCode::BAD_GATEWAY, "nocap_upstream_read_error", &scrub_secret(&format!("Upstream response read failed: {e}"), &key));
-                    }
-                }
+            if let Err(e) = guard.read_body(&mut resp).await {
+                return proxy_json_err(StatusCode::BAD_GATEWAY, "nocap_upstream_read_error", &scrub_secret(&format!("Upstream response read failed: {e}"), &key));
             }
             guard.status_u16 = status_u16;
             notify_route();
@@ -1344,7 +1360,7 @@ const GEMINI_NATIVE_METHODS: &[&str] = &["generateContent", "streamGenerateConte
 pub fn parse_gemini_native_path(rest: &str) -> Option<(String, &'static str)> {
     let (model, method) = rest.trim_start_matches('/').rsplit_once(':')?;
     let method = GEMINI_NATIVE_METHODS.iter().copied().find(|m| *m == method)?;
-    Some((validate_gemini_model_id(model).ok()?, method))
+    Some((validate_gemini_model_id(model, "en").ok()?, method))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1495,9 +1511,29 @@ impl NativeRequest<'_> {
     }
 }
 
-enum NativeStreamError { Rejected(u16, String), Interrupted(&'static str) }
+#[derive(Debug)]
+pub struct NativeStreamFailure {
+    pub message: String,
+    pub request_refused: bool,
+}
+impl From<String> for NativeStreamFailure {
+    fn from(message: String) -> Self { Self { message, request_refused: false } }
+}
+impl From<&str> for NativeStreamFailure {
+    fn from(message: &str) -> Self { message.to_owned().into() }
+}
+
+fn with_reason(mut message: String, reason: &str) -> String {
+    if !reason.trim().is_empty() { message.push_str(": "); message.push_str(reason); }
+    message
+}
+
+enum NativeStreamError { Rejected(u16, String), Interrupted(NativeStreamFailure) }
 impl From<&'static str> for NativeStreamError {
-    fn from(message: &'static str) -> Self { Self::Interrupted(message) }
+    fn from(message: &'static str) -> Self { Self::Interrupted(message.into()) }
+}
+impl From<NativeStreamFailure> for NativeStreamError {
+    fn from(failure: NativeStreamFailure) -> Self { Self::Interrupted(failure) }
 }
 
 #[optimize(speed)]
@@ -1715,7 +1751,7 @@ fn emit_native_text(
 #[optimize(speed)]
 fn parse_openai_responses_sse_events(
     mut event: Value, reply: &mut NativeStreamReply, tx: &UnboundedSender<NativeStreamDelta>, streamed_bytes: &mut usize,
-) -> Result<bool, &'static str> {
+) -> Result<bool, NativeStreamFailure> {
     let response = &event["response"];
     if response["usage"].is_object() {
         let usage = extract_json_usage(response);
@@ -1752,14 +1788,17 @@ fn parse_openai_responses_sse_events(
             reply.raw_output = event["response"]["output"].take();
             return Ok(true);
         }
-        Some("response.failed" | "error") => return Err("OpenAI response failed"),
+        Some("response.failed" | "error") => {
+            let reason = response["error"]["message"].as_str().or_else(|| event["error"]["message"].as_str()).or_else(|| event["message"].as_str());
+            return Err(with_reason("OpenAI response failed".into(), reason.unwrap_or("")).into());
+        }
         Some("response.incomplete") => return Err(match response["incomplete_details"]["reason"].as_str() {
             Some("max_output_tokens") => "OpenAI response incomplete (max_output_tokens)",
             Some("content_filter") => "OpenAI response incomplete (content_filter)",
             _ => "OpenAI response incomplete",
-        }),
+        }.into()),
         None if event.as_object().is_some_and(|o| o.is_empty()) => {}
-        None => return Err("OpenAI stream event is missing its type"),
+        None => return Err("OpenAI stream event is missing its type".into()),
         _ => {}
     }
     Ok(false)
@@ -1768,11 +1807,15 @@ fn parse_openai_responses_sse_events(
 #[derive(Default)]
 struct GeminiStreamAccumulator { parts: Vec<Value>, finished: bool }
 
+fn gemini_prompt_blocked(event: &Value) -> bool {
+    event["promptFeedback"]["blockReason"].as_str().is_some_and(|s| !s.is_empty() && s != "BLOCK_REASON_UNSPECIFIED")
+}
+
 impl GeminiStreamAccumulator {
     #[optimize(speed)]
     fn push(
         &mut self, mut event: Value, reply: &mut NativeStreamReply, tx: &UnboundedSender<NativeStreamDelta>, streamed_bytes: &mut usize,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), NativeStreamFailure> {
         let usage = &event["usageMetadata"];
         for (field, total) in [
             ("promptTokenCount", &mut reply.input_tokens), ("candidatesTokenCount", &mut reply.output_tokens),
@@ -1780,9 +1823,11 @@ impl GeminiStreamAccumulator {
         ] {
             if let Some(n) = usage[field].as_u64() { *total = (*total).max(n); }
         }
-        if event.get("error").is_some() { return Err("Gemini stream failed"); }
-        if event["promptFeedback"]["blockReason"].as_str().is_some_and(|s| !s.is_empty() && s != "BLOCK_REASON_UNSPECIFIED") {
-            return Err("Gemini blocked the prompt");
+        if let Some(error) = event.get("error") {
+            return Err(with_reason("Gemini stream failed".into(), error["message"].as_str().unwrap_or("")).into());
+        }
+        if gemini_prompt_blocked(&event) {
+            return Err(NativeStreamFailure { message: "Gemini blocked the prompt".into(), request_refused: true });
         }
         let Some(candidate) = event.get_mut("candidates").and_then(Value::as_array_mut).and_then(|c| c.first_mut()) else { return Ok(()); };
         if let Some(parts) = candidate.get_mut("content").and_then(|c| c.get_mut("parts")).and_then(Value::as_array_mut) {
@@ -1793,7 +1838,7 @@ impl GeminiStreamAccumulator {
                 if let Some(call) = part.get("functionCall") {
                     let name = call["name"].as_str().filter(|s| !s.is_empty()).ok_or("Missing Gemini function name")?;
                     let arguments = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                    if !arguments.is_object() { return Err("Invalid Gemini function arguments"); }
+                    if !arguments.is_object() { return Err("Invalid Gemini function arguments".into()); }
                     *streamed_bytes = streamed_bytes.saturating_add(call.to_string().len());
                     reply.tool_calls.push(NativeToolCall {
                         call_id: call["id"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -1806,10 +1851,10 @@ impl GeminiStreamAccumulator {
         match candidate["finishReason"].as_str() {
             None | Some("FINISH_REASON_UNSPECIFIED") => {}
             Some("STOP") => self.finished = true,
-            Some("MAX_TOKENS") => return Err("Gemini response incomplete (MAX_TOKENS)"),
-            Some("SAFETY") => return Err("Gemini response blocked (SAFETY)"),
-            Some("MALFORMED_FUNCTION_CALL") => return Err("Gemini returned a malformed function call"),
-            Some(_) => return Err("Gemini stream ended with an unsuccessful finishReason"),
+            Some("MAX_TOKENS") => return Err("Gemini response incomplete (MAX_TOKENS)".into()),
+            Some("SAFETY") => return Err("Gemini response blocked (SAFETY)".into()),
+            Some("MALFORMED_FUNCTION_CALL") => return Err("Gemini returned a malformed function call".into()),
+            Some(_) => return Err("Gemini stream ended with an unsuccessful finishReason".into()),
         }
         Ok(())
     }
@@ -1843,17 +1888,61 @@ fn drain_complete_lines(buf: &mut Vec<u8>, chunk: &[u8], mut on_line: impl FnMut
 }
 
 #[derive(Default)]
-pub struct UsageTap { buf: Vec<u8>, pub usage: ApiUsage }
+struct ChatUsageFilter {
+    event: Vec<u8>, in_line: bool, passthrough: bool,
+}
+
+impl ChatUsageFilter {
+    fn usage_only(event: &[u8]) -> bool {
+        let Ok(s) = std::str::from_utf8(event) else { return false };
+        let data = s.lines().filter_map(|line| line.strip_prefix("data:")).collect::<Vec<_>>().join("\n");
+        serde_json::from_str::<Value>(&data).is_ok_and(|v| v["choices"].as_array().is_some_and(Vec::is_empty) && v["usage"].is_object())
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Bytes {
+        let mut out = Vec::new();
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            let blank = !self.in_line && matches!(part, b"\n" | b"\r\n");
+            self.in_line = !part.ends_with(b"\n") && (self.in_line || part != b"\r");
+            if !self.passthrough && self.event.len() + part.len() > MAX_SSE_LINE_BUF_BYTES {
+                out.append(&mut self.event);
+                self.passthrough = true;
+            }
+            if self.passthrough {
+                out.extend_from_slice(part);
+                if blank { self.passthrough = false; }
+                continue;
+            }
+            self.event.extend_from_slice(part);
+            if blank {
+                if Self::usage_only(&self.event) {
+                    for line in self.event.split_inclusive(|&b| b == b'\n').filter(|line| line.starts_with(b":")) {
+                        out.extend_from_slice(line);
+                    }
+                    self.event.clear();
+                } else {
+                    out.append(&mut self.event);
+                }
+            }
+        }
+        Bytes::from(out)
+    }
+
+    fn finish(&mut self) -> Bytes { Bytes::from(std::mem::take(&mut self.event)) }
+}
+
+#[derive(Default)]
+pub struct UsageTap { buf: Vec<u8>, pub usage: ApiUsage, image_usage: Option<Value> }
 
 impl UsageTap {
     #[optimize(speed)]
     pub fn feed(&mut self, chunk: &[u8]) {
-        let usage = &mut self.usage;
-        drain_complete_lines(&mut self.buf, chunk, |s| usage.merge_max(scan_sse_usage_struct(s)));
+        let (usage, image_usage) = (&mut self.usage, &mut self.image_usage);
+        drain_complete_lines(&mut self.buf, chunk, |s| usage.merge_max(scan_sse_usage_struct(s, image_usage)));
     }
     pub fn finish(&mut self) {
         if !self.buf.is_empty() {
-            if let Ok(s) = std::str::from_utf8(&self.buf) { self.usage.merge_max(scan_sse_usage_struct(s)); }
+            if let Ok(s) = std::str::from_utf8(&self.buf) { self.usage.merge_max(scan_sse_usage_struct(s, &mut self.image_usage)); }
             self.buf.clear();
         }
     }
@@ -1903,11 +1992,11 @@ fn partial_json_usage(body: &[u8]) -> Value {
     found
 }
 
-/// Bills one accepted proxy call exactly once, however it ends: dropping an unrecorded guard bills what has arrived.
+/// Dropping an armed guard bills what has arrived for an accepted proxy or Studio call.
 struct SpendGuard {
     mgr: ApiCreditsManager, store: Arc<Store>, runtime: tokio::runtime::Handle,
     account_id: String, provider: ProviderKind, source: String, model: String,
-    started: Instant, status_u16: u16, failovers: usize, estimated_input_tokens: u64, recorded: bool,
+    started: Instant, status_u16: u16, failovers: usize, estimated_input_tokens: u64, armed: bool,
     /// Usage seen in an SSE reply.
     tap: UsageTap,
     /// What has arrived of a JSON reply.
@@ -1917,7 +2006,21 @@ struct SpendGuard {
 }
 
 impl SpendGuard {
-    async fn record_now(&mut self) { if !self.recorded { let _ = self.settle_received().await; } }
+    async fn read_body(&mut self, resp: &mut reqwest::Response) -> reqwest::Result<()> {
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => self.body.extend_from_slice(&chunk),
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    self.status_u16 = 502;
+                    self.record_now().await;
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    async fn record_now(&mut self) { if self.armed { let _ = self.settle_received().await; } }
 
     fn settle_received(&mut self) -> tokio::task::JoinHandle<()> {
         self.tap.finish();
@@ -1928,16 +2031,14 @@ impl SpendGuard {
     /// Usage and cost according to the stream or `reply`. What upstream did not report is estimated from the request.
     fn bill(&self, reply: &Value) -> (ApiUsage, f64) {
         let mut usage = self.tap.usage;
-        let streamed_usage = usage != ApiUsage::default();
         usage.merge_max(extract_json_usage(reply));
         if usage.input_tokens == 0 && usage.cache_read_tokens == 0 && usage.cache_write_tokens == 0 {
             usage.input_tokens = self.estimated_input_tokens;
         }
         let cost = match &self.image {
-            // The tap keeps token totals without the text/image split that image prices need.
-            Some((quality, size, requested)) if !streamed_usage => {
+            Some((quality, size, requested)) => {
                 let made = reply["data"].as_array().map_or(*requested, Vec::len);
-                estimate_image_cost_usd(reply, quality, size, made.max(1))
+                estimate_image_cost_usd(self.tap.image_usage.as_ref().unwrap_or(reply), quality, size, made.max(1))
             }
             _ => estimate_cost_usd_usage(self.provider, &self.model, usage),
         };
@@ -1950,7 +2051,7 @@ impl SpendGuard {
             self.mgr.clone(), self.store.clone(), self.account_id.clone(), self.provider,
             self.source.clone(), self.model.clone(), self.status_u16, self.failovers,
         );
-        self.recorded = true;
+        self.armed = false;
         self.runtime.spawn(async move {
             mgr.record_spend(&store, &account_id, provider, &source, &model, usage.input_tokens, usage.output_tokens, cost, elapsed, status_u16, failovers).await;
         })
@@ -1958,7 +2059,7 @@ impl SpendGuard {
 }
 
 impl Drop for SpendGuard {
-    fn drop(&mut self) { if !self.recorded { self.settle_received(); } }
+    fn drop(&mut self) { if self.armed { self.settle_received(); } }
 }
 
 struct AnthropicSseTranslator {
@@ -2191,6 +2292,8 @@ pub struct StudioResultItem {
     pub account_label: String,
     pub model: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<&'static str>,
     pub images: Vec<String>,
     pub citations: Vec<StudioCitation>,
     pub input_tokens: u64,
@@ -2206,7 +2309,7 @@ impl StudioResultItem {
     fn ok(cand: &CreditCandidate, model: String, parsed: ParsedReply, images: Vec<String>, est_cost_usd: f64, latency_ms: u64, failovers: usize) -> Self {
         Self {
             provider: cand.provider, account_id: cand.account_id.clone(), account_label: cand.display_label.clone(),
-            model, text: parsed.text, images, citations: parsed.citations,
+            model, text: parsed.text, notice: parsed.notice, images, citations: parsed.citations,
             input_tokens: parsed.usage.input_tokens, output_tokens: parsed.usage.output_tokens,
             est_cost_usd, latency_ms, failovers, error: None,
         }
@@ -2215,7 +2318,7 @@ impl StudioResultItem {
         Self {
             provider: t.provider.unwrap_or(ProviderKind::Codex), account_id: t.account_id.clone().unwrap_or_default(),
             account_label: t.provider.map(|p| p.display_name().to_owned()).unwrap_or_else(|| "API".into()),
-            model: t.model.clone().unwrap_or_default(), text: String::new(), images: vec![], citations: vec![],
+            model: t.model.clone().unwrap_or_default(), text: String::new(), notice: None, images: vec![], citations: vec![],
             input_tokens: 0, output_tokens: 0, est_cost_usd: 0.0, latency_ms: 0, failovers: 0, error: Some(msg),
         }
     }
@@ -2224,7 +2327,73 @@ impl StudioResultItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct StudioRunResponse { pub ok: bool, pub mode: String, pub results: Vec<StudioResultItem> }
 
-struct ParsedReply { text: String, citations: Vec<StudioCitation>, usage: ApiUsage }
+struct ParsedReply { text: String, notice: Option<&'static str>, citations: Vec<StudioCitation>, usage: ApiUsage }
+
+fn parse_studio_reply(provider: ProviderKind, body: &Value) -> ParsedReply {
+    let usage = extract_json_usage(body);
+    match provider {
+        ProviderKind::Codex => {
+            let mut notice = (body["status"] == "incomplete").then(|| match body["incomplete_details"]["reason"].as_str() {
+                Some("max_output_tokens") => "max_tokens",
+                Some("content_filter") => "blocked",
+                _ => "incomplete",
+            });
+            let text = body["output_text"].as_str().unwrap_or("");
+            let (mut parts, mut citations) = (Vec::new(), Vec::new());
+            if !text.is_empty() { parts.push(text); }
+            for item in body["output"].as_array().into_iter().flatten() {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    let content = match part["type"].as_str() {
+                        Some("refusal") => {
+                            notice = Some("refusal");
+                            part["refusal"].as_str().or_else(|| part["text"].as_str())
+                        }
+                        Some("output_text" | "text") | None if text.is_empty() => part["text"].as_str(),
+                        _ => None,
+                    };
+                    if let Some(t) = content.filter(|t| !t.is_empty() && *t != text) { parts.push(t); }
+                    for ann in part["annotations"].as_array().into_iter().flatten() {
+                        if let Some(url) = ann["url"].as_str().filter(|u| u.starts_with("https://")) {
+                            citations.push(StudioCitation { title: ann["title"].as_str().unwrap_or(url).to_owned(), url: url.to_owned() });
+                        }
+                    }
+                }
+            }
+            ParsedReply { text: parts.join("\n\n"), notice, citations: dedup_citations(citations), usage }
+        }
+        ProviderKind::Claude => {
+            let notice = match body["stop_reason"].as_str() {
+                Some("max_tokens" | "model_context_window_exceeded") => Some("max_tokens"),
+                Some("refusal") => Some("refusal"),
+                Some("end_turn" | "stop_sequence") => None,
+                _ => Some("incomplete"),
+            };
+            let text = body["content"].as_array().into_iter().flatten()
+                .filter(|b| b["type"].as_str() == Some("text"))
+                .filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+            ParsedReply { text, notice, citations: vec![], usage }
+        }
+        ProviderKind::Antigravity => {
+            let candidate = &body["candidates"][0];
+            let notice = if gemini_prompt_blocked(body) { Some("blocked") } else {
+                match candidate["finishReason"].as_str() {
+                    Some("MAX_TOKENS") => Some("max_tokens"),
+                    Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII") => Some("blocked"),
+                    Some("STOP") | None => None,
+                    _ => Some("incomplete"),
+                }
+            };
+            let text = candidate["content"]["parts"].as_array().into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
+            let citations = candidate["groundingMetadata"]["groundingChunks"].as_array().into_iter().flatten()
+                .filter_map(|ch| {
+                    let url = ch["web"]["uri"].as_str().filter(|u| u.starts_with("https://"))?;
+                    Some(StudioCitation { title: ch["web"]["title"].as_str().unwrap_or(url).to_owned(), url: url.to_owned() })
+                }).collect();
+            ParsedReply { text, notice, citations: dedup_citations(citations), usage }
+        }
+    }
+}
+
 struct CallError { status: u16, body: String, message: String, retry_after: Option<u64>, is_connect_error: bool }
 impl CallError {
     fn transport(message: String, is_connect_error: bool) -> Self { Self { status: 0, body: String::new(), message, retry_after: None, is_connect_error } }
@@ -2283,17 +2452,30 @@ struct EffectiveCreditFigures {
     live_synced_at: Option<DateTime<Utc>>, live_sync_error: Option<String>,
 }
 
+fn local_spend_since_sync(meta: &ApiCreditVaultMeta) -> f64 {
+    // Older versions stored no baseline when a sync came before the first call of its cycle. That spending precedes the sync.
+    let sync_is_newer = meta.cycle_key.as_deref().zip(meta.live_cycle_key.as_deref())
+        .is_some_and(|(spent, synced)| spent.len() == synced.len() && spent < synced);
+    if sync_is_newer && meta.live_baseline_local_spent_usd <= 0.0 { return 0.0; }
+    (meta.spent_usd - meta.live_baseline_local_spent_usd.max(0.0)).max(0.0)
+}
+
+fn admin_spend_since_sync(meta: &ApiCreditVaultMeta) -> f64 {
+    meta.live_first_admin_spent_usd.zip(meta.live_latest_admin_spent_usd).map_or(0.0, |(first, latest)| (latest - first).max(0.0))
+}
+
 fn effective_credit_figures(meta: Option<&ApiCreditVaultMeta>, allowance: f64, cycle: &str, resets_monthly: bool) -> EffectiveCreditFigures {
     let (allowance_usd, spent_usd, remaining_usd, balance_source) = match meta {
         None => (allowance, 0.0, allowance.max(0.0), "local_estimate"),
         Some(m) => {
             let same = m.cycle_key.as_deref() == Some(cycle);
             let local_spent = if same { m.spent_usd.max(0.0) } else { 0.0 };
-            let delta = if same { (local_spent - m.live_baseline_local_spent_usd.max(0.0)).max(0.0) } else { 0.0 };
+            let delta = if same || !resets_monthly { local_spend_since_sync(m) } else { 0.0 };
             let live_ok = m.live_cycle_key.as_deref() == Some(cycle) || (!resets_monthly && m.live_cycle_key.is_some());
             if live_ok && m.live_balance_source.as_deref() == Some("web_console")
                 && let Some(live_rem) = m.live_remaining_usd.filter(|v| v.is_finite() && *v >= 0.0)
             {
+                let delta = delta.max(admin_spend_since_sync(m));
                 let eff_allow = m.live_total_usd.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(allowance).max(live_rem);
                 let eff_rem = (live_rem - delta).max(0.0);
                 let eff_spent = m.live_spent_usd.filter(|v| v.is_finite() && *v >= 0.0).map(|s| s + delta).unwrap_or_else(|| (eff_allow - eff_rem).max(0.0));
@@ -2353,7 +2535,8 @@ fn credit_pool_where(store: &PersistedStore, now: DateTime<Utc>, keep: impl Fn(&
         let ctx = resolve_api_perk_context(acc, store, today, tz);
         let meta = store.api_credit_vaults.get(&acc.id);
         let has_key = meta.is_some_and(|m| m.has_key);
-        if !ctx.has_perk && !has_key { return None; }
+        let has_admin_key = meta.is_some_and(|m| m.has_admin_key);
+        if !ctx.has_perk && !has_key && !has_admin_key { return None; }
         let (request_count, input_tokens, output_tokens, hard_exhausted) = meta.map_or((0, 0, 0, false), |m| {
             let ex = m.exhausted_cycle_key.as_deref() == Some(ctx.cycle.as_str());
             if m.cycle_key.as_deref() == Some(ctx.cycle.as_str()) { (m.request_count, m.input_tokens, m.output_tokens, ex) } else { (0, 0, 0, ex) }
@@ -2381,7 +2564,7 @@ fn credit_pool_where(store: &PersistedStore, now: DateTime<Utc>, keep: impl Fn(&
             monthly_allowance_usd: figures.allowance_usd, resets_monthly: ctx.resets_monthly,
             next_expiry_iso: ctx.next_expiry_iso, days_until_expiry: ctx.days_until_expiry, claimed: ctx.claimed,
             has_key, key_hint: meta.and_then(|m| m.key_hint.clone()),
-            has_admin_key: meta.is_some_and(|m| m.has_admin_key), admin_key_hint: meta.and_then(|m| m.admin_key_hint.clone()),
+            has_admin_key, admin_key_hint: meta.and_then(|m| m.admin_key_hint.clone()),
             verified_at: meta.and_then(|m| m.verified_at), last_error: meta.and_then(|m| m.last_error.clone()),
             cycle_key: ctx.cycle, spent_usd: figures.spent_usd, remaining_usd: figures.remaining_usd,
             balance_source: figures.balance_source.into(), live_synced_at: figures.live_synced_at, live_sync_error: figures.live_sync_error,
@@ -2460,6 +2643,23 @@ fn add_months_anchored(anchor_year: i32, anchor_month: u32, anchor_day: u32, add
     clamp_day(total.div_euclid(12), (total.rem_euclid(12) + 1) as u32, anchor_day)
 }
 
+fn credit_anchor_day(billing: &BillingInfo, target: NaiveDate) -> u32 {
+    billing.renewal_day.filter(|d| (1..=31).contains(d)).map(u32::from).into_iter()
+        .chain(billing.stored_renewal_date().map(|d| d.day()))
+        .find(|&day| clamp_day(target.year(), target.month(), day) == target)
+        .unwrap_or_else(|| target.day())
+}
+
+pub(crate) fn monthly_credit_date(billing: &BillingInfo, mut target: NaiveDate, today: NaiveDate, include_today: bool) -> NaiveDate {
+    let anchor = credit_anchor_day(billing, target);
+    while target > today {
+        let previous = add_months_anchored(target.year(), target.month(), anchor, -1);
+        if previous < today || (!include_today && previous == today) { break; }
+        target = previous;
+    }
+    target
+}
+
 pub fn next_renewal_for_billing(billing: &BillingInfo, today: NaiveDate) -> (Option<String>, Option<i64>) {
     if let Some(ref raw) = billing.next_renewal_date && let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d") {
         let mut target = date;
@@ -2471,6 +2671,7 @@ pub fn next_renewal_for_billing(billing: &BillingInfo, today: NaiveDate) -> (Opt
                 offset += 1;
             }
         }
+        let target = monthly_credit_date(billing, target, today, false);
         return (Some(target.format("%Y-%m-%d").to_string()), Some((target - today).num_days()));
     }
     let Some(day) = billing.renewal_day.filter(|d| (1..=31).contains(d)) else { return (None, None); };
@@ -2479,31 +2680,31 @@ pub fn next_renewal_for_billing(billing: &BillingInfo, today: NaiveDate) -> (Opt
     (Some(next.format("%Y-%m-%d").to_string()), Some((next - today).num_days()))
 }
 
-pub fn validate_account_key_id(account_id: &str) -> Result<(), String> {
+pub fn validate_account_key_id(account_id: &str, lang: &str) -> Result<(), String> {
     if account_id.is_empty() || account_id.len() > 160 || account_id.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
-        return Err("유효하지 않은 계정 식별자입니다.".into());
+        return Err(tr(lang, "Invalid account ID.", "유효하지 않은 계정 식별자입니다.").into());
     }
     Ok(())
 }
 
-pub fn validate_raw_key_shape(key: &str) -> Result<(), String> {
-    if !(16..=512).contains(&key.len()) { return Err("API 키 길이가 올바르지 않습니다 (16~512자).".into()); }
-    if !key.bytes().all(|b| b.is_ascii_graphic()) { return Err("API 키는 공백·비ASCII·제어 문자가 없는 영문/숫자/기호여야 합니다.".into()); }
+pub fn validate_raw_key_shape(key: &str, lang: &str) -> Result<(), String> {
+    if !(16..=512).contains(&key.len()) { return Err(tr(lang, "The API key must be 16 to 512 characters long.", "API 키 길이가 올바르지 않습니다 (16~512자).").into()); }
+    if !key.bytes().all(|b| b.is_ascii_graphic()) { return Err(tr(lang, "Use only ASCII letters, numbers and symbols in the API key, with no spaces or control characters.", "API 키는 공백·비ASCII·제어 문자가 없는 영문/숫자/기호여야 합니다.").into()); }
     Ok(())
 }
 
-pub fn validate_key_for_provider(provider: ProviderKind, key: &str) -> Result<(), String> {
-    validate_raw_key_shape(key)?;
+pub fn validate_key_for_provider(provider: ProviderKind, key: &str, lang: &str) -> Result<(), String> {
+    validate_raw_key_shape(key, lang)?;
     if key.starts_with("sk-admin-") || key.starts_with("sk-ant-admin") {
-        return Err("보안을 위해 Admin 키는 등록할 수 없습니다. 일반 프로젝트 API 키를 발급해 등록해 주세요.".into());
+        return Err(tr(lang, "For security, you cannot register an Admin key here. Create and enter a regular project API key.", "보안을 위해 Admin 키는 등록할 수 없습니다. 일반 프로젝트 API 키를 발급해 등록해 주세요.").into());
     }
     if key.starts_with("sk-ant-oat") {
-        return Err("구독 OAuth 토큰(sk-ant-oat...)이 아닌 Anthropic Console API 키(sk-ant-api...)를 입력해 주세요.".into());
+        return Err(tr(lang, "Enter an Anthropic Console API key (sk-ant-api...) instead of a subscription OAuth token (sk-ant-oat...).", "구독 OAuth 토큰(sk-ant-oat...)이 아닌 Anthropic Console API 키(sk-ant-api...)를 입력해 주세요.").into());
     }
     let (bad_prefixes, msg): (&[&str], &str) = match provider {
-        ProviderKind::Codex => (&["sk-ant-", "AIza"], "다른 서비스(Claude/Google)의 API 키로 보입니다. OpenAI 키(sk-...)를 입력해 주세요."),
-        ProviderKind::Claude => (&["AIza", "sk-proj-"], "다른 서비스(OpenAI/Google)의 API 키로 보입니다. Anthropic 키(sk-ant-...)를 입력해 주세요."),
-        ProviderKind::Antigravity => (&["sk-ant-", "sk-proj-"], "다른 서비스(OpenAI/Claude)의 API 키로 보입니다. Google AI Studio 키(AIza...)를 입력해 주세요."),
+        ProviderKind::Codex => (&["sk-ant-", "AIza"], tr(lang, "This looks like a Claude or Google API key. Enter an OpenAI key (sk-...).", "다른 서비스(Claude/Google)의 API 키로 보입니다. OpenAI 키(sk-...)를 입력해 주세요.")),
+        ProviderKind::Claude => (&["AIza", "sk-proj-"], tr(lang, "This looks like an OpenAI or Google API key. Enter an Anthropic key (sk-ant-...).", "다른 서비스(OpenAI/Google)의 API 키로 보입니다. Anthropic 키(sk-ant-...)를 입력해 주세요.")),
+        ProviderKind::Antigravity => (&["sk-ant-", "sk-proj-"], tr(lang, "This looks like an OpenAI or Claude API key. Enter a Google AI Studio key (AIza...).", "다른 서비스(OpenAI/Claude)의 API 키로 보입니다. Google AI Studio 키(AIza...)를 입력해 주세요.")),
     };
     if bad_prefixes.iter().any(|p| key.starts_with(p)) { return Err(msg.into()); }
     Ok(())
@@ -2533,7 +2734,7 @@ pub fn validate_discovered_key_for_provider(provider: ProviderKind, raw: &str) -
         ProviderKind::Antigravity => tok.starts_with("AIza") && tok.len() >= 30,
         _ => false,
     };
-    (ok && validate_key_for_provider(provider, tok).is_ok()).then(|| tok.to_owned())
+    (ok && validate_key_for_provider(provider, tok, "en").is_ok()).then(|| tok.to_owned())
 }
 
 fn parse_shell_assignment(line: &str) -> Option<(&str, &str)> {
@@ -2578,10 +2779,10 @@ fn line_sets_third_party_openai_base(line: &str) -> bool {
     parse_shell_assignment(line).is_some_and(|(n, v)| matches!(n, "OPENAI_BASE_URL" | "OPENAI_API_BASE") && is_third_party_openai_base_url(v))
 }
 
-pub fn validate_gemini_model_id(raw: &str) -> Result<String, String> {
+pub fn validate_gemini_model_id(raw: &str, lang: &str) -> Result<String, String> {
     let clean = raw.trim().trim_start_matches("models/");
     if clean.is_empty() || clean.len() > 96 || !clean.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
-        return Err("유효하지 않은 Gemini 모델 ID입니다.".into());
+        return Err(tr(lang, "Invalid Gemini model ID.", "유효하지 않은 Gemini 모델 ID입니다.").into());
     }
     Ok(clean.to_owned())
 }
@@ -2596,16 +2797,16 @@ pub fn mask_api_key(raw: &str) -> String {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_keychain_add_line(account_id: &str, raw_key: &str) -> Result<String, String> {
-    build_keychain_add_line_for_service(KEYCHAIN_SERVICE, account_id, raw_key)
+    build_keychain_add_line_for_service(KEYCHAIN_SERVICE, account_id, raw_key, "en")
 }
 
-pub fn build_keychain_add_line_for_service(service: &str, account_id: &str, raw_key: &str) -> Result<String, String> {
-    validate_account_key_id(account_id)?;
-    validate_raw_key_shape(raw_key)?;
+pub fn build_keychain_add_line_for_service(service: &str, account_id: &str, raw_key: &str, lang: &str) -> Result<String, String> {
+    validate_account_key_id(account_id, lang)?;
+    validate_raw_key_shape(raw_key, lang)?;
     let mut hex = String::with_capacity(raw_key.len() * 2);
     for b in raw_key.as_bytes() { use std::fmt::Write; let _ = write!(&mut hex, "{b:02x}"); }
     let line = format!("add-generic-password -U -a \"{account_id}\" -s \"{service}\" -X {hex}\n");
-    if line.len() >= 4096 { return Err("Keychain 입력 한도를 초과했습니다.".into()); }
+    if line.len() >= 4096 { return Err(tr(lang, "The input exceeds the Keychain size limit.", "Keychain 입력 한도를 초과했습니다.").into()); }
     Ok(line)
 }
 
@@ -2644,43 +2845,43 @@ fn load_or_create_proxy_token() -> String {
 }
 
 #[cfg(target_os = "macos")]
-async fn write_keychain_line(line: &str) -> Result<(), String> {
+async fn write_keychain_line(line: &str, lang: &str) -> Result<(), String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new("/usr/bin/security")
         .arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true)
-        .spawn().map_err(|e| format!("macOS Keychain 실행 실패: {e}"))?;
+        .spawn().map_err(|e| format!("{}: {e}", tr(lang, "Failed to start macOS Keychain", "macOS Keychain 실행 실패")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(line.as_bytes()).await.map_err(|e| format!("Keychain 쓰기 실패: {e}"))?;
+        stdin.write_all(line.as_bytes()).await.map_err(|e| format!("{}: {e}", tr(lang, "Failed to write to Keychain", "Keychain 쓰기 실패")))?;
     }
     let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
-        .await.map_err(|_| "macOS Keychain 저장 시간 초과".to_owned())?
-        .map_err(|e| format!("Keychain 완료 대기 실패: {e}"))?;
-    if out.status.success() { Ok(()) } else { Err(format!("macOS Keychain 저장 실패 ({})", out.status)) }
+        .await.map_err(|_| tr(lang, "Saving to macOS Keychain timed out", "macOS Keychain 저장 시간 초과").to_owned())?
+        .map_err(|e| format!("{}: {e}", tr(lang, "Failed to wait for Keychain to finish", "Keychain 완료 대기 실패")))?;
+    if out.status.success() { Ok(()) } else { Err(format!("{} ({})", tr(lang, "Failed to save to macOS Keychain", "macOS Keychain 저장 실패"), out.status)) }
 }
 
 #[cfg(target_os = "macos")]
-async fn run_security_cmd(args: &[&str], op: &str) -> Result<std::process::Output, String> {
+async fn run_security_cmd(args: &[&str], op: &str, lang: &str) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new("/usr/bin/security");
     cmd.args(args).kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await.map_err(|_| format!("macOS Keychain {op} 시간 초과"))?
-        .map_err(|e| format!("Keychain 실행 실패: {e}"))
+        .await.map_err(|_| format!("macOS Keychain {op} {}", tr(lang, "timed out", "시간 초과")))?
+        .map_err(|e| format!("{}: {e}", tr(lang, "Failed to run Keychain", "Keychain 실행 실패")))
 }
 
 #[cfg(target_os = "macos")]
-async fn read_keychain_secret_for_service(service: &str, account_id: &str) -> Result<Option<String>, String> {
-    let out = run_security_cmd(&["find-generic-password", "-s", service, "-a", account_id, "-w"], "읽기").await?;
+async fn read_keychain_secret_for_service(service: &str, account_id: &str, lang: &str) -> Result<Option<String>, String> {
+    let out = run_security_cmd(&["find-generic-password", "-s", service, "-a", account_id, "-w"], tr(lang, "read", "읽기"), lang).await?;
     if out.status.code() == Some(44) { return Ok(None); }
-    if !out.status.success() { return Err(format!("macOS Keychain 읽기 실패 ({})", out.status)); }
-    let secret = String::from_utf8(out.stdout).map_err(|_| "Keychain 키 UTF-8 디코딩 오류".to_owned())?.trim().to_owned();
+    if !out.status.success() { return Err(format!("{} ({})", tr(lang, "Failed to read from macOS Keychain", "macOS Keychain 읽기 실패"), out.status)); }
+    let secret = String::from_utf8(out.stdout).map_err(|_| tr(lang, "Could not decode the Keychain key as UTF-8", "Keychain 키 UTF-8 디코딩 오류").to_owned())?.trim().to_owned();
     Ok((!secret.is_empty()).then_some(secret))
 }
 
 #[cfg(target_os = "macos")]
-async fn delete_keychain_secret_for_service(service: &str, account_id: &str) -> Result<(), String> {
-    let out = run_security_cmd(&["delete-generic-password", "-s", service, "-a", account_id], "삭제").await?;
-    if out.status.success() || out.status.code() == Some(44) { Ok(()) } else { Err(format!("macOS Keychain 삭제 실패 ({})", out.status)) }
+async fn delete_keychain_secret_for_service(service: &str, account_id: &str, lang: &str) -> Result<(), String> {
+    let out = run_security_cmd(&["delete-generic-password", "-s", service, "-a", account_id], tr(lang, "delete", "삭제"), lang).await?;
+    if out.status.success() || out.status.code() == Some(44) { Ok(()) } else { Err(format!("{} ({})", tr(lang, "Failed to delete from macOS Keychain", "macOS Keychain 삭제 실패"), out.status)) }
 }
 
 pub fn scrub_secret(text: &str, secret: &str) -> String {
@@ -2884,13 +3085,18 @@ pub fn extract_json_usage(v: &Value) -> ApiUsage {
 }
 
 #[optimize(speed)]
-pub fn scan_sse_usage_struct(chunk: &str) -> ApiUsage {
+fn scan_sse_usage_struct(chunk: &str, image_usage: &mut Option<Value>) -> ApiUsage {
     let mut acc = ApiUsage::default();
     for line in chunk.lines() {
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
         if data.is_empty() || data == "[DONE]" || !(data.contains("token") || data.contains("Token")) { continue; }
         if let Ok(v) = serde_json::from_str::<Value>(data) {
             acc.merge_max(extract_json_usage(&v));
+            for part in [&v, &v["response"], &v["message"]] {
+                if part["usage"]["input_tokens_details"].is_object() {
+                    *image_usage = Some(json!({"usage": part["usage"]}));
+                }
+            }
             if v["response"]["usage"].is_object() { acc.merge_max(extract_json_usage(&v["response"])); }
             if v["message"]["usage"].is_object() { acc.merge_max(extract_json_usage(&v["message"])); }
         }
@@ -2966,15 +3172,15 @@ pub fn build_openai_models_list(store: &PersistedStore) -> Value {
     json!({"object": "list", "data": data})
 }
 
-pub fn validate_admin_key_for_provider(provider: ProviderKind, raw_key: &str) -> Result<&str, String> {
+pub fn validate_admin_key_for_provider<'a>(provider: ProviderKind, raw_key: &'a str, lang: &str) -> Result<&'a str, String> {
     let trimmed = raw_key.trim();
-    validate_raw_key_shape(trimmed)?;
+    validate_raw_key_shape(trimmed, lang)?;
     match provider {
         ProviderKind::Codex if trimmed.starts_with("sk-admin-") => Ok(trimmed),
-        ProviderKind::Codex => Err("OpenAI 공식 비용 조회에는 일반 키(sk-proj-)가 아닌 조직 Admin Key(sk-admin-...)가 필요합니다. platform.openai.com/settings/organization/admin-keys에서 발급해 주세요.".into()),
+        ProviderKind::Codex => Err(tr(lang, "OpenAI cost lookups require an organization Admin key (sk-admin-...). Create one at platform.openai.com/settings/organization/admin-keys.", "OpenAI 공식 비용 조회에는 일반 키(sk-proj-)가 아닌 조직 Admin Key(sk-admin-...)가 필요합니다. platform.openai.com/settings/organization/admin-keys에서 발급해 주세요.").into()),
         ProviderKind::Claude if trimmed.starts_with("sk-ant-admin") => Ok(trimmed),
-        ProviderKind::Claude => Err("Anthropic 공식 비용 조회에는 일반 키(sk-ant-api03-)가 아닌 Admin Key(sk-ant-admin...)가 필요합니다. platform.claude.com/settings/admin-keys에서 발급해 주세요.".into()),
-        ProviderKind::Antigravity => Err("Google AI Studio는 Admin API Key 비용 조회를 지원하지 않습니다. '웹 콘솔 잔액 동기화'를 사용해 주세요.".into()),
+        ProviderKind::Claude => Err(tr(lang, "Anthropic cost lookups require an Admin key (sk-ant-admin...). Create one at platform.claude.com/settings/admin-keys.", "Anthropic 공식 비용 조회에는 일반 키(sk-ant-api03-)가 아닌 Admin Key(sk-ant-admin...)가 필요합니다. platform.claude.com/settings/admin-keys에서 발급해 주세요.").into()),
+        ProviderKind::Antigravity => Err(tr(lang, "Google AI Studio does not support cost lookups with an Admin API key. Sync your balance from the web console.", "Google AI Studio는 Admin API Key 비용 조회를 지원하지 않습니다. '웹 콘솔 잔액 동기화'를 사용해 주세요.").into()),
     }
 }
 
@@ -2985,7 +3191,7 @@ pub(crate) fn active_cycle_bounds(acc: &AccountRecord, store: &PersistedStore, n
     let start_date = if ctx.resets_monthly {
         ctx.next_expiry_iso.as_deref()
             .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-            .map(|d| add_months_anchored(d.year(), d.month(), d.day(), -1))
+            .map(|d| add_months_anchored(d.year(), d.month(), credit_anchor_day(&acc.billing, d), -1))
             .filter(|d| *d <= today).unwrap_or(first)
     } else { first };
     let start_utc = start_date.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc()).unwrap_or(now - chrono::Duration::days(30));
@@ -2994,20 +3200,18 @@ pub(crate) fn active_cycle_bounds(acc: &AccountRecord, store: &PersistedStore, n
 
 fn apply_admin_spend_to_meta(meta: &mut ApiCreditVaultMeta, live_spent_usd: f64, cycle: &str, now: DateTime<Utc>) {
     let rounded = round_usd_cents(live_spent_usd);
-    let local_spent = if meta.cycle_key.as_deref() == Some(cycle) { meta.spent_usd.max(0.0) } else { 0.0 };
     let keep_web = meta.live_cycle_key.as_deref() == Some(cycle) && meta.live_balance_source.as_deref() == Some("web_console")
         && meta.live_remaining_usd.is_some() && meta.live_synced_at.is_some_and(|t| (now - t).num_hours() < 6);
-    let prev_web_spent = meta.live_spent_usd;
     meta.live_sync_error = None;
-    meta.live_synced_at = Some(now);
-    meta.live_cycle_key = Some(cycle.to_owned());
-    meta.live_baseline_local_spent_usd = local_spent;
     if keep_web {
-        if let (Some(prev_rem), Some(prev_spent)) = (meta.live_remaining_usd, prev_web_spent) && rounded > prev_spent {
-            meta.live_remaining_usd = Some(round_usd_cents((prev_rem - (rounded - prev_spent)).max(0.0)));
-            meta.live_spent_usd = Some(rounded);
-        }
+        meta.live_first_admin_spent_usd.get_or_insert(rounded);
+        meta.live_latest_admin_spent_usd = Some(rounded);
     } else {
+        meta.live_first_admin_spent_usd = None;
+        meta.live_latest_admin_spent_usd = None;
+        meta.live_synced_at = Some(now);
+        meta.live_cycle_key = Some(cycle.to_owned());
+        meta.live_baseline_local_spent_usd = meta.spent_usd;
         meta.live_spent_usd = Some(rounded);
         meta.live_remaining_usd = None;
         meta.live_balance_source = Some("admin_api".into());
@@ -3068,13 +3272,13 @@ async fn fetch_paginated_costs(
         if let Some(ref p) = page { params.push(("page", p.clone())); }
         let mut req = apply_provider_auth(http.get(url), provider, admin_key, ANTHROPIC_VERSION).query(&params).timeout(Duration::from_secs(15));
         if let Some(beta) = beta_header { req = req.header("anthropic-beta", beta); }
-        let resp = req.send().await.map_err(|e| (0, scrub_secret(&format!("{label} Costs API 네트워크 오류: {e}"), admin_key)))?;
+        let resp = req.send().await.map_err(|e| (0, scrub_secret(&format!("{label} Costs API: {e}"), admin_key)))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err((status.as_u16(), format!("{label} Costs API 오류 (HTTP {}): {}", status.as_u16(), scrub_secret(&extract_error_message(&body), admin_key))));
+            return Err((status.as_u16(), format!("{label} Costs API (HTTP {}): {}", status.as_u16(), scrub_secret(&extract_error_message(&body), admin_key))));
         }
-        let val: Value = serde_json::from_str(&body).map_err(|e| (0, format!("{label} Costs API 응답 파싱 실패: {e}")))?;
+        let val: Value = serde_json::from_str(&body).map_err(|e| (0, format!("{label} Costs API (JSON): {e}")))?;
         let (page_sum, next) = parse(&val);
         total += page_sum;
         match next { Some(n) => page = Some(n), None => break }
@@ -3398,7 +3602,9 @@ pub async fn apply_web_credit_balance(store: &Store, account_id: &str, matched: 
         .map(|a| current_cycle_key(a, &snapshot, now)).unwrap_or_else(|| now.format("%Y-%m").to_string());
     store.update_api_credit_vault(account_id, |slot| {
         let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
-        meta.live_baseline_local_spent_usd = if meta.cycle_key.as_deref() == Some(cycle.as_str()) { meta.spent_usd.max(0.0) } else { 0.0 };
+        meta.live_baseline_local_spent_usd = meta.spent_usd;
+        meta.live_first_admin_spent_usd = None;
+        meta.live_latest_admin_spent_usd = None;
         meta.live_remaining_usd = Some(round_usd_cents(matched.remaining_usd));
         meta.live_total_usd = matched.total_usd.map(round_usd_cents);
         meta.live_spent_usd = matched.spent_usd.map(round_usd_cents);
@@ -3440,6 +3646,92 @@ mod tests {
     }
 
     #[test]
+    fn studio_stop_reasons_are_metadata_and_never_synthetic_text() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let (store, now) = pin_fixture();
+        let cand = &select_candidates(&store, Some(Codex), Some("pin"), now)[0];
+        for text in ["", "partial answer"] {
+            let check = |provider, body: Value, notice: Option<&str>| {
+                let parsed = parse_studio_reply(provider, &body);
+                assert_eq!((parsed.text.as_str(), parsed.notice), (text, notice), "{body}");
+                let result = StudioResultItem::ok(cand, "model".into(), parsed, vec![], 0.25, 12, 0);
+                let wire = serde_json::to_value(result).unwrap();
+                assert_eq!(wire.get("notice"), notice.map(|n| json!(n)).as_ref());
+                assert_eq!(wire["text"], text);
+                assert!(wire.get("error").is_none());
+            };
+            for (reason, expected) in [
+                ("max_tokens", Some("max_tokens")), ("model_context_window_exceeded", Some("max_tokens")),
+                ("refusal", Some("refusal")), ("end_turn", None), ("stop_sequence", None), ("other", Some("incomplete")),
+            ] {
+                check(Claude, json!({"stop_reason":reason,"content":[{"type":"text","text":text}]}), expected);
+            }
+            for (reason, expected) in [("max_output_tokens", "max_tokens"), ("content_filter", "blocked"), ("other", "incomplete")] {
+                check(Codex, json!({"status":"incomplete","incomplete_details":{"reason":reason},"output_text":text}), Some(expected));
+            }
+            check(Codex, json!({"status":"completed","output":[{"content":[{"type":"output_text","text":text}]}]}), None);
+            check(Codex, json!({"output":[{"content":[{"type":"refusal","refusal":text}]}]}), Some("refusal"));
+            check(Codex, json!({"output_text":text,"output":[{"content":[{"type":"refusal","refusal":text}]}]}), Some("refusal"));
+            for (reason, expected) in [
+                ("MAX_TOKENS", Some("max_tokens")), ("STOP", None), ("OTHER", Some("incomplete")),
+                ("SAFETY", Some("blocked")), ("RECITATION", Some("blocked")), ("BLOCKLIST", Some("blocked")),
+                ("PROHIBITED_CONTENT", Some("blocked")), ("SPII", Some("blocked")),
+            ] {
+                check(Antigravity, json!({"candidates":[{"finishReason":reason,"content":{"parts":[{"text":text}]}}]}), expected);
+            }
+            let mut gemini = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
+            check(Antigravity, gemini.clone(), None);
+            gemini["promptFeedback"] = json!({"blockReason":"SAFETY"});
+            check(Antigravity, gemini, Some("blocked"));
+        }
+    }
+
+    #[tokio::test]
+    async fn key_admin_and_studio_errors_use_the_requested_language() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let manager = ApiCreditsManager::native_test_fixture(HashMap::new(), |_| panic!("unexpected request"));
+        let empty = Arc::new(Store::test_fixture(PersistedStore::default()));
+        let (data, _) = pin_fixture();
+        for account in &data.accounts { manager.set_cooldown(&account.id, Duration::from_secs(600)).await; }
+        let cooling = Arc::new(Store::test_fixture(data));
+        let chat: StudioRunRequest = serde_json::from_value(json!({"provider":"codex","messages":[{"role":"user","content":"test"}]})).unwrap();
+        for lang in ["en", "ko"] {
+            let localized = |msg: &str| {
+                assert_eq!(msg.chars().any(|c| ('가'..='힣').contains(&c)), lang == "ko", "{lang}: {msg}");
+            };
+            let admin = validate_key_for_provider(Codex, "sk-admin-1234567890123456", lang).unwrap_err();
+            assert!(admin.contains(if lang == "en" { "Admin key" } else { "Admin 키" }));
+            localized(&admin);
+            for msg in [
+                validate_account_key_id("", lang).unwrap_err(),
+                validate_raw_key_shape("short", lang).unwrap_err(),
+                validate_raw_key_shape("invalid space in key", lang).unwrap_err(),
+                validate_gemini_model_id("../model", lang).unwrap_err(),
+                validate_key_for_provider(Claude, "sk-ant-oat01-1234567890", lang).unwrap_err(),
+                manager.sync_account_admin_costs(&empty, "missing", lang).await.unwrap_err(),
+                manager.sync_account_admin_costs(&cooling, "pin", lang).await.unwrap_err(),
+            ] { localized(&msg); }
+            for (provider, key) in [(Codex, "sk-ant-api03-1234567890"), (Claude, "AIzaSy12345678901234"), (Antigravity, "sk-proj-12345678901234")] {
+                localized(&validate_key_for_provider(provider, key, lang).unwrap_err());
+                localized(&validate_admin_key_for_provider(provider, key, lang).unwrap_err());
+            }
+            let (status, msg) = manager.run_studio(&empty, chat.clone(), lang).await.unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(msg.contains(if lang == "en" { "API key" } else { "API 키" }));
+            localized(&msg);
+            let (status, msg) = manager.run_studio(&cooling, chat.clone(), lang).await.unwrap_err();
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert!(msg.contains(if lang == "en" { "cooldown" } else { "대기 중" }));
+            localized(&msg);
+            for req in [json!({}), json!({"mode":"compare"}), json!({"mode":"compare","targets":[]}), json!({"mode":"image"}),
+                        json!({"mode":"image","messages":[{"role":"user","content":"test"}]})] {
+                let (_, msg) = manager.run_studio(&empty, serde_json::from_value(req).unwrap(), lang).await.unwrap_err();
+                localized(&msg);
+            }
+        }
+    }
+
+    #[test]
     fn key_masking_validation_and_keychain_line_hygiene() {
         for (raw, masked) in [
             ("sk-proj-1234567890abcdef9a2f", "sk-proj-…9a2f"),
@@ -3458,9 +3750,9 @@ mod tests {
             (ProviderKind::Claude, "sk-ant-oat01-123456789012"),
             (ProviderKind::Codex, "sk-proj-한글키1234567890"),
         ] {
-            assert!(validate_key_for_provider(provider, key).is_err(), "{key}");
+            assert!(validate_key_for_provider(provider, key, "en").is_err(), "{key}");
         }
-        assert!(validate_key_for_provider(ProviderKind::Codex, "sk-proj-12345678901234").is_ok());
+        assert!(validate_key_for_provider(ProviderKind::Codex, "sk-proj-12345678901234", "en").is_ok());
         let line = build_keychain_add_line("acct-1", "sk-proj-1234567890abcdef").unwrap();
         assert!(line.contains("add-generic-password -U -a \"acct-1\"") && !line.contains("sk-proj-1234567890abcdef"));
         assert!(build_keychain_add_line("bad\"quote", "sk-proj-1234567890abcdef").is_err());
@@ -3505,6 +3797,50 @@ mod tests {
         for (raw, expected_iso, expected_days) in [("2026-12-08", "2027-01-08", 31), ("2026-09-15", "2026-12-15", 7)] {
             let b = BillingInfo { next_renewal_date: Some(raw.into()), auto_renew: true, ..BillingInfo::default() };
             assert_eq!(next_renewal_for_billing(&b, today), (Some(expected_iso.into()), Some(expected_days)));
+        }
+    }
+
+    #[test]
+    fn yearly_billing_still_grants_monthly_credit() {
+        for auto_renew in [true, false] {
+            let mut billing = BillingInfo { next_renewal_date: Some("2027-09-15".into()), auto_renew, ..Default::default() };
+            for (today, next, days) in [
+                ("2026-12-26", "2027-01-15", 20), ("2027-01-15", "2027-02-15", 31), ("2027-09-14", "2027-09-15", 1),
+            ] {
+                assert_eq!(next_renewal_for_billing(&billing, today.parse().unwrap()), (Some(next.into()), Some(days)));
+            }
+            if !auto_renew {
+                assert_eq!(next_renewal_for_billing(&billing, "2027-09-16".parse().unwrap()), (Some("2027-09-15".into()), Some(-1)));
+            }
+            billing.next_renewal_date = Some("2027-01-20".into());
+            billing.renewal_day = Some(31);
+            assert_eq!(next_renewal_for_billing(&billing, "2026-12-26".parse().unwrap()), (Some("2027-01-20".into()), Some(25)));
+        }
+        let mut store = PersistedStore::default();
+        store.accounts.push(test_account("yearly", ProviderKind::Codex, "Pro 200", Some("2027-09-15"), Some("openai_api_credits")));
+        store.api_credit_vaults.insert("yearly".into(), ApiCreditVaultMeta {
+            has_key: true, cycle_key: Some("2027-01-15".into()), spent_usd: 200.0,
+            exhausted_cycle_key: Some("2027-01-15".into()), ..Default::default()
+        });
+        let before = build_credit_pool(&store, "2027-01-12T12:00:00Z".parse().unwrap());
+        assert!(before[0].exhausted && before[0].over_allowance);
+        let after = build_credit_pool(&store, "2027-01-16T12:00:00Z".parse().unwrap());
+        assert_eq!((after[0].cycle_key.as_str(), after[0].remaining_usd, after[0].cook_rank), ("2027-02-15", 200.0, Some(1)));
+    }
+
+    #[test]
+    fn admin_cycle_start_uses_the_unclamped_renewal_day() {
+        for (day, renewal, now, expected) in [
+            (31, "2027-02-28", "2027-02-10T12:00:00Z", "2027-01-31"),
+            (31, "2027-03-31", "2027-03-10T12:00:00Z", "2027-02-28"),
+            (15, "2027-02-15", "2027-02-10T12:00:00Z", "2027-01-15"),
+            (31, "2027-08-31", "2027-02-10T12:00:00Z", "2027-01-31"),
+            (31, "2027-01-20", "2027-01-10T12:00:00Z", "2026-12-20"),
+        ] {
+            let mut acc = test_account("a", ProviderKind::Codex, "Pro 200", Some(renewal), None);
+            acc.billing.renewal_day = Some(day);
+            let (_, start, _) = active_cycle_bounds(&acc, &PersistedStore::default(), now.parse().unwrap());
+            assert_eq!(start.date_naive().to_string(), expected);
         }
     }
 
@@ -3559,6 +3895,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removing_an_api_key_preserves_the_ledger_and_the_admin_only_card() {
+        let (mut data, now) = pin_fixture();
+        let provider = ProviderKind::Codex;
+        data.active_api_accounts.insert(provider, "paid".into());
+        let mut expected = ApiCreditVaultMeta {
+            has_key: true, key_hint: Some("hint".into()), verified_at: Some(now),
+            verified_models: vec!["gpt-5.4".into()], last_error: Some("stale".into()),
+            has_admin_key: true, admin_key_hint: Some("admin".into()), cycle_key: Some("2026-12".into()),
+            spent_usd: 45.0, request_count: 3, input_tokens: 12, output_tokens: 34, exhausted_cycle_key: Some("2026-12".into()),
+            live_remaining_usd: Some(5.0), live_spent_usd: Some(45.0), live_baseline_local_spent_usd: 45.0,
+            live_cycle_key: Some("2026-12".into()), live_balance_source: Some("web_console".into()), live_synced_at: Some(now),
+            live_first_admin_spent_usd: Some(40.0), live_latest_admin_spent_usd: Some(42.0), ..Default::default()
+        };
+        data.api_credit_vaults.insert("paid".into(), expected.clone());
+        let store = Store::test_fixture(data);
+        let mgr = ApiCreditsManager::native_test_fixture(HashMap::from([("paid".into(), "synthetic".into())]), |_| panic!("unexpected request"));
+        mgr.keys.fail_cache.write().await.insert("paid".into(), Instant::now());
+        assert_eq!(mgr.remove_api_key(&store, "paid", "en").await.unwrap_err(), "fixture delete failed");
+        let unchanged = store.snapshot_arc().await;
+        assert_eq!(unchanged.api_credit_vaults["paid"], expected);
+        assert_eq!(unchanged.active_api_accounts[&provider], "paid");
+        assert!(mgr.load_key("paid", "en").await.unwrap().is_some());
+
+        mgr.keys.fail_cache.write().await.clear();
+        mgr.remove_api_key(&store, "paid", "en").await.unwrap();
+        assert!(mgr.load_key("paid", "en").await.unwrap().is_none());
+        mgr.remove_api_key(&store, "paid", "en").await.unwrap();
+        let snap = store.snapshot_arc().await;
+        expected.has_key = false;
+        expected.key_hint = None;
+        expected.verified_at = None;
+        expected.verified_models.clear();
+        expected.last_error = None;
+        assert_eq!(snap.api_credit_vaults["paid"], expected);
+        assert!(!snap.active_api_accounts.contains_key(&provider));
+        let card = build_credit_pool(&snap, now).into_iter().find(|a| a.account_id == "paid").unwrap();
+        assert!(card.has_admin_key && !card.has_key && card.cook_rank.is_none());
+        mgr.remove_admin_key(&store, "paid", "en").await.unwrap();
+        let snap = store.snapshot_arc().await;
+        let meta = &snap.api_credit_vaults["paid"];
+        assert_eq!((meta.live_first_admin_spent_usd, meta.live_latest_admin_spent_usd), (None, None));
+        assert!(!build_credit_pool(&snap, now).iter().any(|a| a.account_id == "paid"));
+        let _ = std::fs::remove_file(store.store_path());
+    }
+
+    #[tokio::test]
     async fn cooldown_excludes_singletons_and_never_requeues_cooling_accounts() {
         let (store, now) = pin_fixture();
         let manager = ApiCreditsManager::native_test_fixture(HashMap::new(), |_| panic!("unexpected request"));
@@ -3566,7 +3948,7 @@ mod tests {
         let first = vec![candidates[0].clone()];
         manager.set_cooldown("pin", Duration::from_secs(60)).await;
         assert!(manager.filter_available_candidates(first.clone(), false).await.is_empty());
-        assert_eq!(manager.available_candidates(first.clone(), false).await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(manager.available_candidates(first.clone(), false, "en").await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(manager.filter_available_candidates(first, true).await[0].account_id, "pin");
         let remaining: Vec<_> = manager.filter_available_candidates(candidates, false).await.into_iter().map(|c| c.account_id).collect();
         assert_eq!(remaining, ["soon", "mid", "unknown"]);
@@ -3667,6 +4049,30 @@ mod tests {
     }
 
     #[test]
+    fn chat_filter_preserves_other_events_and_limits_buffering_to_one_event() {
+        let pass = concat!(
+            ": ping\r\n\r\nevent: error\ndata: {\"error\":\"retry\"}\n\n",
+            "data: {\"choices\":[],\"usage\":null}\n\ndata: {\"usage\":{}}\n\n",
+            "data: {\"choices\":[{}],\"usage\":{}}\r\n\r\n"
+        );
+        let usage = "data: {\"choices\":[],\r\ndata: \"usage\":{}}\r\n\r\n";
+        let tail = "data: [DONE]";
+        let input = format!("{pass}{usage}{tail}");
+        for split in 0..=input.len() {
+            let mut filter = ChatUsageFilter::default();
+            let mut out = filter.feed(&input.as_bytes()[..split]).to_vec();
+            out.extend_from_slice(&filter.feed(&input.as_bytes()[split..]));
+            assert_eq!(out, pass.as_bytes());
+            assert_eq!(filter.finish(), tail);
+        }
+        let mut filter = ChatUsageFilter::default();
+        let large = "x".repeat(MAX_SSE_LINE_BUF_BYTES);
+        assert!(filter.feed(large.as_bytes()).is_empty());
+        assert_eq!(filter.feed(b"x").len(), MAX_SSE_LINE_BUF_BYTES + 1);
+        assert_eq!(filter.feed(format!("\n\n{usage}{tail}\n\n").as_bytes()), "\n\ndata: [DONE]\n\n");
+    }
+
+    #[test]
     fn sse_usage_tap_survives_chunk_splits_multibyte_utf8_and_anthropic_translation() {
         let full = "data: {\"type\":\"response.completed\",\"text\":\"안녕하세요\",\"response\":{\"usage\":{\"input_tokens\":1200,\"output_tokens\":450,\"input_tokens_details\":{\"cached_tokens\":200}}}}\n\ndata: [DONE]\n";
         let mut tap = UsageTap::default();
@@ -3707,7 +4113,7 @@ mod tests {
     fn model_selection_avoids_pro_and_tts_and_costs_follow_provider_semantics() {
         assert_eq!(default_studio_model(ProviderKind::Codex, &["gpt-5.4-pro".into(), "gpt-5.4-mini".into(), "gpt-5.4".into()]), "gpt-5.4");
         assert_eq!(default_studio_model(ProviderKind::Antigravity, &["gemini-2.5-pro-preview-tts".into(), "gemini-2.5-pro-exp-03-25".into(), "gemini-2.5-pro".into()]), "gemini-2.5-pro");
-        assert!(validate_gemini_model_id("gemini-2.5-pro").is_ok() && validate_gemini_model_id("../v1/secret?x=1").is_err());
+        assert!(validate_gemini_model_id("gemini-2.5-pro", "en").is_ok() && validate_gemini_model_id("../v1/secret?x=1", "en").is_err());
 
         let anth_cost = estimate_cost_usd_usage(
             ProviderKind::Claude,
@@ -3870,11 +4276,11 @@ mod tests {
 
     #[test]
     fn admin_key_validation_and_official_costs_api_parsers_handle_units_and_pagination() {
-        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-proj-12345678901234567890").is_err());
-        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-admin-12345678901234567890").is_ok());
-        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-api03-12345678901234567890").is_err());
-        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-admin01-12345678901234567890").is_ok());
-        assert!(validate_admin_key_for_provider(ProviderKind::Antigravity, "AIzaSy12345678901234567890").is_err());
+        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-proj-12345678901234567890", "en").is_err());
+        assert!(validate_admin_key_for_provider(ProviderKind::Codex, "sk-admin-12345678901234567890", "en").is_ok());
+        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-api03-12345678901234567890", "en").is_err());
+        assert!(validate_admin_key_for_provider(ProviderKind::Claude, "sk-ant-admin01-12345678901234567890", "en").is_ok());
+        assert!(validate_admin_key_for_provider(ProviderKind::Antigravity, "AIzaSy12345678901234567890", "en").is_err());
 
         let oai = json!({"data":[{"results":[{"amount":{"value":12.50,"currency":"usd"}},{"amount":{"value":"3.25","currency":"USD"}}]},{"results":[{"amount":{"value":1.00,"currency":"eur"}}]}],"has_more":true,"next_page":"page_2"});
         let (oai_usd, oai_next) = parse_openai_costs_response(&oai);
@@ -3927,6 +4333,124 @@ mod tests {
         let rolled = effective_credit_figures(Some(&meta), 500.0, "2027-01-11", true);
         assert_eq!(rolled.balance_source, "local_estimate");
         assert!((rolled.remaining_usd - 500.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn admin_reads_measure_only_new_spend_and_do_not_extend_the_web_sync() {
+        let at: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let cycle = "2026-12";
+        let web = |remaining, spent| ApiCreditVaultMeta {
+            cycle_key: Some(cycle.into()), spent_usd: 10.0, live_baseline_local_spent_usd: 10.0,
+            live_cycle_key: Some(cycle.into()), live_synced_at: Some(at), live_balance_source: Some("web_console".into()),
+            live_remaining_usd: Some(remaining), live_spent_usd: spent, live_sync_error: Some("stale".into()),
+            ..Default::default()
+        };
+        let sync = |m: &mut ApiCreditVaultMeta, amount, hours| apply_admin_spend_to_meta(m, amount, cycle, at + chrono::Duration::hours(hours));
+        let figures = |m: &ApiCreditVaultMeta, allowance| effective_credit_figures(Some(m), allowance, cycle, allowance > 0.0);
+
+        let mut stacked = web(130.0, Some(0.0));
+        stacked.live_total_usd = Some(130.0);
+        sync(&mut stacked, 20.0, 1);
+        assert_eq!(figures(&stacked, 100.0).remaining_usd, 130.0);
+        assert_eq!((stacked.live_synced_at, stacked.live_total_usd, stacked.live_spent_usd), (Some(at), Some(130.0), Some(0.0)));
+        assert!(stacked.live_sync_error.is_none());
+
+        let mut paid = web(50.0, None);
+        paid.spent_usd += 30.0;
+        assert_eq!(figures(&paid, 0.0).remaining_usd, 20.0);
+        sync(&mut paid, 30.0, 1);
+        assert_eq!(figures(&paid, 0.0).remaining_usd, 20.0);
+        paid.spent_usd += 15.0;
+        sync(&mut paid, 45.0, 2);
+        assert_eq!(figures(&paid, 0.0).remaining_usd, 5.0);
+
+        let mut lagging = web(80.0, Some(20.0));
+        lagging.spent_usd += 30.0;
+        assert_eq!(figures(&lagging, 100.0).remaining_usd, 50.0);
+        sync(&mut lagging, 20.0, 1);
+        assert_eq!(figures(&lagging, 100.0).remaining_usd, 50.0);
+        sync(&mut lagging, 50.0, 2);
+        assert_eq!(figures(&lagging, 100.0).remaining_usd, 50.0);
+
+        let mut external = web(80.0, Some(20.0));
+        sync(&mut external, 20.0, 1);
+        sync(&mut external, 45.0, 5);
+        let fig = figures(&external, 100.0);
+        assert_eq!((fig.remaining_usd, fig.spent_usd, fig.live_synced_at), (55.0, 45.0, Some(at)));
+        assert_eq!((external.live_remaining_usd, external.live_spent_usd), (Some(80.0), Some(20.0)));
+        sync(&mut external, 46.0, 6);
+        let fig = figures(&external, 100.0);
+        assert_eq!((fig.balance_source, fig.remaining_usd), ("admin_api", 54.0));
+        assert_eq!((external.live_first_admin_spent_usd, external.live_latest_admin_spent_usd), (None, None));
+    }
+
+    #[tokio::test]
+    async fn rollover_keeps_post_sync_spend_across_the_first_call_of_a_new_month() {
+        let (store, mgr) = proxy_fixture(&[("paid", ProviderKind::Codex, "Free")], |_| panic!("unexpected request"));
+        let call = |cost| RecentApiCall {
+            id: "call".into(), at: Utc::now(), source: "proxy".into(), provider: ProviderKind::Codex,
+            account_id: "paid".into(), account_label: "paid".into(), model: "gpt-5.4".into(),
+            input_tokens: 0, output_tokens: 0, est_cost_usd: cost, latency_ms: 0, status: 200, failovers: 0,
+        };
+        store.update_api_credit_vault("paid", |slot| {
+            let meta = slot.as_mut().unwrap();
+            meta.cycle_key = Some("2026-12".into());
+            meta.spent_usd = 40.0;
+            meta.live_baseline_local_spent_usd = 40.0;
+            meta.live_cycle_key = Some("2026-12".into());
+            meta.live_balance_source = Some("web_console".into());
+            meta.live_remaining_usd = Some(100.0);
+            meta.live_spent_usd = Some(0.0);
+        }).await.unwrap();
+        mgr.record_spend_entry(&store, call(30.0), "2026-12", Some("2026-12")).await.unwrap();
+        let dec = store.snapshot_arc().await;
+        let meta = dec.api_credit_vaults.get("paid");
+        for cycle in ["2026-12", "2027-01"] {
+            assert_eq!(effective_credit_figures(meta, 0.0, cycle, false).remaining_usd, 70.0);
+        }
+        let reset = effective_credit_figures(meta, 100.0, "2027-01", true);
+        assert_eq!((reset.remaining_usd, reset.balance_source), (100.0, "local_estimate"));
+        mgr.record_spend_entry(&store, call(25.0), "2027-01", Some("2026-12")).await.unwrap();
+        let jan = store.snapshot_arc().await;
+        let fig = effective_credit_figures(jan.api_credit_vaults.get("paid"), 0.0, "2027-01", false);
+        assert_eq!((fig.remaining_usd, fig.spent_usd), (45.0, 55.0));
+
+        // The Admin figure may cover the same December calls, plus spending outside nocap.
+        for (admin_delta, remaining) in [(30.0, 45.0), (40.0, 35.0)] {
+            store.update_api_credit_vault("paid", |slot| {
+                let mut old = dec.api_credit_vaults["paid"].clone();
+                old.live_first_admin_spent_usd = Some(20.0);
+                old.live_latest_admin_spent_usd = Some(20.0 + admin_delta);
+                *slot = Some(old);
+            }).await.unwrap();
+            mgr.record_spend_entry(&store, call(25.0), "2027-01", Some("2026-12")).await.unwrap();
+            let snap = store.snapshot_arc().await;
+            let fig = effective_credit_figures(snap.api_credit_vaults.get("paid"), 0.0, "2027-01", false);
+            assert_eq!((fig.remaining_usd, fig.spent_usd), (remaining, 100.0 - remaining));
+        }
+
+        // A fresh sync before the next cycle's first call already includes all previous calls.
+        store.update_api_credit_vault("paid", |slot| slot.as_mut().unwrap().cycle_key = Some("2000-12".into())).await.unwrap();
+        apply_web_credit_balance(&store, "paid", &WebCreditBalanceMatch { remaining_usd: 45.0, total_usd: None, spent_usd: None }).await.unwrap();
+        let synced = store.snapshot_arc().await;
+        let cycle = synced.api_credit_vaults["paid"].live_cycle_key.as_deref().unwrap();
+        assert_eq!(synced.api_credit_vaults["paid"].live_baseline_local_spent_usd, 25.0);
+        mgr.record_spend_entry(&store, call(5.0), cycle, Some("2000-12")).await.unwrap();
+        let snap = store.snapshot_arc().await;
+        assert_eq!(effective_credit_figures(snap.api_credit_vaults.get("paid"), 0.0, cycle, false).remaining_usd, 40.0);
+
+        // An older version left the baseline of such a sync at 0.
+        for (spent_in, synced_in, resets_monthly) in [("2026-11", "2026-12", false), ("2026-11-20", "2026-12-20", true)] {
+            store.update_api_credit_vault("paid", |slot| *slot = Some(ApiCreditVaultMeta {
+                cycle_key: Some(spent_in.into()), spent_usd: 45.0, live_cycle_key: Some(synced_in.into()),
+                live_balance_source: Some("web_console".into()), live_remaining_usd: Some(100.0), ..Default::default()
+            })).await.unwrap();
+            let left = |s: &PersistedStore| effective_credit_figures(s.api_credit_vaults.get("paid"), 0.0, synced_in, resets_monthly).remaining_usd;
+            assert_eq!(left(&store.snapshot().await), 100.0);
+            mgr.record_spend_entry(&store, call(5.0), synced_in, Some(spent_in)).await.unwrap();
+            assert_eq!(left(&store.snapshot().await), 95.0);
+        }
+        let _ = std::fs::remove_file(store.store_path());
     }
 
     #[test]
@@ -4128,6 +4652,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_filter_flushes_an_unfinished_event_before_a_read_error() {
+        use futures_util::StreamExt;
+        let tail = "data: {\"choices\":[],\"usage\":";
+        let head = format!("data: {{\"choices\":[],\"usage\":{{}}}}\n\n{tail}");
+        let (store, mgr) = scripted_proxy(&head, Tail::Reset);
+        let res = send(&mgr, &store, ProxyKind::OpenAiChat, &json!({"model":"gpt-4o","stream":true})).await;
+        let mut stream = res.into_body().into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), tail);
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(stream.next().await.is_none());
+        assert_eq!(billed(&store, &mgr).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn studio_charges_only_accepted_calls_once_even_if_the_reply_is_lost() {
+        let chat: StudioRunRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6", "account_id":"ant", "messages":[{"role":"user","content":"x"}]
+        })).unwrap();
+        let partial = r#"{"usage":{"input_tokens":1200,"output_tokens":300},"content":[{"text":"par"#;
+        let (store, mgr) = scripted_proxy(partial, Tail::Reset);
+        assert_eq!(mgr.run_studio(&store, chat.clone(), "en").await.unwrap_err().0, StatusCode::BAD_GATEWAY);
+        assert_eq!(billed(&store, &mgr).await, [(1200, 300, 0.0081, 502)]);
+        assert_eq!(mgr.recent_calls().await[0].source, "studio");
+
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let (store, mgr) = scripted_proxy(r#"{"data":[{"b64_json":"AA"#, Tail::Stall(stalled.clone()));
+        let image: StudioRunRequest = serde_json::from_value(json!({
+            "mode":"image", "image_quality":"high", "messages":[{"role":"user","content":"x"}]
+        })).unwrap();
+        let payload = json!({"model":"gpt-image-1","prompt":"x","quality":"high","size":"1024x1024","n":1});
+        tokio::select! {
+            res = mgr.run_studio(&store, image, "en") => panic!("unexpected reply {res:?}"),
+            () = stalled.notified() => {}
+        }
+        assert_eq!(billed(&store, &mgr).await, [(estimate_sanitized_input_tokens(&payload), 0, 0.167, 499)]);
+        assert_eq!(mgr.recent_calls().await[0].source, "studio");
+
+        let (store, mgr) = proxy_fixture(&[("ant", ProviderKind::Claude, "Max 5x")], |_| {
+            axum::http::Response::builder().status(400).body(r#"{"error":{"message":"bad request"}}"#).unwrap().into()
+        });
+        assert!(mgr.run_studio(&store, chat.clone(), "en").await.is_err());
+        let candidates = select_candidates(&*store.snapshot_arc().await, Some(ProviderKind::Claude), Some("ant"), Utc::now());
+        assert_eq!(candidates.len(), 1);
+        let failure = mgr.run_studio_candidates(&store, &candidates, "en", "no key", |_, _, _guard| async {
+            Err(CallError::transport("connection failed".into(), true))
+        }).await;
+        assert_eq!(failure.unwrap_err().0, StatusCode::BAD_GATEWAY);
+        assert!(billed(&store, &mgr).await.is_empty());
+
+        let (store, mgr) = scripted_proxy(r#"{"usage":{"input_tokens":1200,"output_tokens":300},"content":[]}"#, Tail::Eof);
+        let reply = mgr.run_studio(&store, chat, "en").await.unwrap();
+        let item = &reply.results[0];
+        assert_eq!((item.input_tokens, item.output_tokens, item.est_cost_usd), (1200, 300, 0.0081));
+        assert_eq!(billed(&store, &mgr).await, [(1200, 300, 0.0081, 200)]);
+        assert_eq!(mgr.recent_calls().await[0].source, "studio");
+    }
+
+    #[tokio::test]
     async fn json_replies_that_break_after_a_2xx_are_billed_once_from_reported_or_estimated_usage() {
         // Tool input is arbitrary JSON, so a nested `usage` must never be billed.
         let look_alike = r#"{"id":"msg_1","content":[{"type":"tool_use","input":{"usage":{"input_tokens":999999}}}]"#;
@@ -4213,6 +4795,23 @@ mod tests {
             assert_eq!((res.status(), res.headers()["x-nocap-est-cost-usd"].to_str().unwrap()), (StatusCode::OK, quoted.as_str()));
             assert_eq!(axum::body::to_bytes(res.into_body(), 4096).await.unwrap(), reply);
             assert_eq!(billed(&store, &mgr).await, expected, "{kind:?} replied {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_images_use_the_detailed_image_price_or_the_requested_count() {
+        let images = json!({"model":"gpt-image-1","prompt":"x","quality":"high","n":2,"stream":true});
+        let completed = json!({"type":"image_generation.completed","usage":{
+            "input_tokens":50,"output_tokens":6240,"input_tokens_details":{"text_tokens":50}
+        }});
+        for (reply, expected) in [
+            (format!("data: {completed}\n\ndata: [DONE]\n\n"), (50, 6240, 0.24985, 200)),
+            ("data: {\"type\":\"image_generation.completed\"}\n\n".into(), (estimate_sanitized_input_tokens(&images), 0, 0.334, 200)),
+        ] {
+            let (store, mgr) = scripted_proxy(&reply, Tail::Eof);
+            let res = send(&mgr, &store, ProxyKind::OpenAiImages, &images).await;
+            assert_eq!(axum::body::to_bytes(res.into_body(), 4096).await.unwrap(), reply.as_str());
+            assert_eq!(billed(&store, &mgr).await, [expected]);
         }
     }
 

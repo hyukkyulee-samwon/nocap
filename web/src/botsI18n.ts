@@ -4,6 +4,8 @@ import type {
   BotRunOutcome,
   BotRunTrigger,
   BotStatus,
+  BotView,
+  GateDecision,
   GateDenyReason,
   NeedsYouStatus,
 } from './components/bots/botsTypes';
@@ -85,8 +87,8 @@ const PAIRS = {
   ],
   permWorktreeWarnTitle: ['격리 Git 워크트리 쓰기 모드 주의', 'Isolated Git Worktree Write Mode'],
   permWorktreeWarnBody: [
-    '별도 임시 Git 워크트리에서만 파일 수정을 허용합니다. 변경이 없으면 자동 정리되며, 변경 발생 시 본 브랜치에 자동 반영하지 않고 24시간 만료 Needs You 승인 카드를 생성합니다.',
-    'Edits happen strictly inside a disposable git worktree. Clean runs auto-prune; dirty/committed runs emit a 24h Needs You review card and never auto-merge into your working tree.',
+    '별도 임시 Git 워크트리에서만 파일 수정을 허용합니다. 변경이 없으면 자동으로 정리하고, 변경이 있으면 본 브랜치에 자동 병합하지 않고 Needs You 승인 카드를 생성합니다. 24시간 안에 병합하지 않으면 변경 사항이 삭제됩니다.',
+    'Edits happen strictly inside a disposable git worktree. Clean runs auto-prune. Runs with changes or commits create a Needs You review card and never auto-merge into your working tree. Changes that are not merged within 24 hours are deleted.',
   ],
   permWorktreeConfirmLabel: [
     '격리 Git 워크트리에서 에이전트가 자율적으로 파일을 수정·실행할 수 있음을 이해했으며 승인합니다.',
@@ -155,7 +157,7 @@ const PAIRS = {
   field5hHeadroom: ['5h 창 최소 여유 (%)', 'Required 5h Headroom (%)'],
   fieldMaxQuotaAge: ['최대 쿼터 허용 경과 (분)', 'Max Quota Sync Age (mins)'],
   fieldMaxRunsDay: ['일일 최대 실행 횟수 (1–48)', 'Daily Run Cap (1–48)'],
-  fieldMaxSpendDay: ['일일 비용 상한 USD (선택)', 'Daily Spend Cap USD (optional)'],
+  fieldMaxSpendDay: ['일일 비용 상한 USD (선택 · 실행 시작 전에 확인)', 'Daily Spend Cap USD (optional · checked before a run starts)'],
   fieldTriggerMode: ['게이트 트리거 조건', 'Quota Trigger Condition'],
   triggerScheduleOnly: ['스케줄 단독 (잉여 충분 시)', 'Schedule Only (surplus required)'],
   triggerIdle5h: ['유휴 100% 5h 타이머 감지 시', 'Idle 100% 5h Window Available'],
@@ -190,6 +192,7 @@ const PAIRS = {
 
   nyNotePlaceholder: ['선택 메모 (병합/폐기 사유 등)...', 'Optional note for audit trail...'],
   nyExpiresIn: ['만료까지', 'Expires in'],
+  nyChangesDeletedIn: ['변경 사항 자동 삭제까지', 'Changes deleted in'],
   nyExpired: ['만료됨', 'Expired'],
   nyResolvedAs: ['처리 결과', 'Resolution'],
   nyDiffPreview: ['변경 Diff 미리보기 (마스킹됨)', 'Redacted Diff Preview'],
@@ -216,9 +219,18 @@ const PAIRS = {
 
   confirmDeleteTitle: ['쿼터 게이트 봇 삭제', 'Delete Quota-Gated Bot'],
   confirmDeleteBody: [
-    '이 봇과 예약 스케줄을 삭제할까요? 실행 중인 작업은 취소되며 되돌릴 수 없습니다.',
-    'Delete this bot and unschedule future runs? This action cannot be undone.',
+    '봇과 예약을 삭제합니다. 실행 기록과 아직 병합하지 않은 워크트리 변경 사항도 함께 삭제되며 되돌릴 수 없습니다.',
+    'This deletes the bot and its schedule, along with its run history and any worktree changes you have not merged. It cannot be undone.',
   ],
+  deleteWhileRunning: [
+    '실행 중에는 삭제할 수 없습니다. 실행이 끝난 뒤 다시 시도하세요.',
+    'You can’t delete a bot while it is running. Try again once the run ends.',
+  ],
+  otherAccountSignedIn: [
+    '일치하는 계정은 있지만 로컬 CLI가 다른 계정으로 로그인되어 있습니다.',
+    'A matching account exists, but your local CLI is signed in to a different one.',
+  ],
+  confirmPauseTitle: ['봇을 일시정지할까요?', 'Pause this bot?'],
 } satisfies Record<string, [string, string]>;
 
 export type BotsTextTable = { readonly [K in keyof typeof PAIRS]: string };
@@ -230,6 +242,20 @@ export const BOTS_TEXT: { readonly ko: BotsTextTable; readonly en: BotsTextTable
   ko: buildTable(0),
   en: buildTable(1),
 };
+
+export function botPauseWarnings(bot: Pick<BotView, 'pending_needs_you_count' | 'status'>, lang: Lang): string[] {
+  const t = botsTr(lang);
+  const warnings: string[] = [];
+  if (bot.pending_needs_you_count > 0) warnings.push(t(
+    `결정을 기다리는 항목 ${bot.pending_needs_you_count}건이 만료되어 여기서 병합하거나 폐기할 수 없게 됩니다. 변경 사항은 워크트리에 남습니다.`,
+    `${bot.pending_needs_you_count} item(s) waiting for your decision will expire, so you can no longer merge or discard them here. The changes stay in their worktrees.`,
+  ));
+  if (bot.status === 'running') warnings.push(t(
+    '현재 실행은 끝까지 진행되지만 결과가 결정 대기함에 올라오지 않습니다. 실행 기록에서 확인하세요.',
+    'The current run will finish, but its result will not reach Needs You. Check it in Runs.',
+  ));
+  return warnings;
+}
 
 const STATUS_LABELS: Record<BotStatus, [string, string]> = {
   idle: ['대기 무장', 'ARMED'],
@@ -351,12 +377,12 @@ const GATE_DENY_META: Record<string, { ko: [string, string]; en: [string, string
   },
   stale_quota: {
     ko: [
-      '쿼터 동기화 경과 시간 초과',
-      '마지막 계정 쿼터 동기화가 허용 경과 시간을 넘겼습니다. 새로고침 후 다시 평가합니다.',
+      '쿼터 정보 오래됨',
+      '저장된 쿼터 정보가 허용 시간보다 오래되었습니다. 실제 실행 시에는 먼저 쿼터를 새로고침한 뒤 다시 확인합니다.',
     ],
     en: [
-      'Stale Quota Telemetry',
-      'Account quota sync age exceeds max_quota_age_secs. Refresh accounts to admit automated runs.',
+      'Stale Quota Data',
+      'Saved quota data is older than the allowed age. A real run refreshes quota first, then checks again.',
     ],
   },
   unknown_quota: {
@@ -465,6 +491,12 @@ function lookupGateDeny(reason: GateDenyReason | string | null | undefined) {
   if (!reason) return null;
   const key = reason === 'session5h_headroom_low' ? 'session_5h_headroom_low' : reason;
   return GATE_DENY_META[key] ?? null;
+}
+
+export function gateResultLabel(result: Pick<GateDecision, 'admitted' | 'deny_reason'>, lang: Lang): string {
+  if (result.admitted) return BOTS_TEXT[lang].simAdmitted;
+  return result.deny_reason === 'stale_quota'
+    ? botsTr(lang)('실행 전 쿼터 재확인', 'QUOTA RECHECK BEFORE RUN') : BOTS_TEXT[lang].simDenied;
 }
 
 export function gateDenyLabel(reason: GateDenyReason | string | null | undefined, lang: Lang): string {

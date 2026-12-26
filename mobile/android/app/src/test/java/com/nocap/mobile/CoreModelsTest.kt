@@ -12,6 +12,8 @@ import com.nocap.mobile.ui.CreateNavigation
 import com.nocap.mobile.ui.Day
 import com.nocap.mobile.ui.DrawerRules
 import com.nocap.mobile.ui.freshestMacTranscript
+import com.nocap.mobile.ui.RelayDraft
+import com.nocap.mobile.ui.handoffRequest
 import com.nocap.mobile.ui.MacSessionWatch
 import com.nocap.mobile.ui.resolveMacActivity
 import com.nocap.mobile.ui.resolveMacLiveness
@@ -104,6 +106,30 @@ class CoreModelsTest {
             """{"ok":true,"thread_id":"t2","target_provider":"antigravity","message":"Ready"}""")
         assertEquals(RemoteRelayExecuteReply(true, "t2", Provider.Antigravity, "Ready"), reply)
         assertEquals(reply, WireJson.decodeFromString<RemoteRelayExecuteReply>(WireJson.encodeToString(reply)))
+    }
+
+    @Test fun handoffSendsTheExactFieldEvenWhenEmptied() {
+        val source = RemoteRelayPreviewReq(sourceThreadId = "t1")
+        val preview = RemoteRelayPreview(
+            sourceProvider = Provider.Codex, sourceLabel = "Chat", recommendedTarget = Provider.Claude,
+            reason = "", suggestedPrompt = "Continue", sections = listOf(RemoteRelaySection("plan", "Plan", "plan", "[pending] Run tests", true)),
+        )
+        fun encoded(prompt: String) = WireJson.encodeToString(
+            preview.handoffRequest(source, preview.recommendedTarget, setOf("plan"), prompt))
+        // Paste a step into the prompt, then deselect the plan to avoid sending it twice.
+        val step = preview.sections.single()
+        val draft = RelayDraft("Do this first: ${step.content}", setOf(step.id))
+        val edited = draft.withSection(step.id, false)
+        val requestWithoutPlan = preview.handoffRequest(source, Provider.Claude, edited.included, edited.prompt)
+        assertTrue(requestWithoutPlan.includedSectionIds.isEmpty())
+        assertEquals(draft.prompt, requestWithoutPlan.customPrompt)
+        assertEquals(draft, edited.withSection(step.id, true))
+        assertTrue(encoded("").contains("\"custom_prompt\":\"\""))
+        for (text in listOf("", "  indented  ", preview.suggestedPrompt)) {
+            val request = WireJson.decodeFromString<RemoteRelayExecuteReq>(encoded(text))
+            assertEquals(listOf("plan"), request.includedSectionIds)
+            assertEquals(text, request.customPrompt)
+        }
     }
 
     @Test fun relayDefaultsAreCompatibleWithMinimalReplies() {
@@ -428,6 +454,21 @@ class CoreModelsTest {
         // Except the other provider's side command, which the app would only answer with a hint.
         assertFalse("/side" in palette(Provider.Claude, entries = listOf(SlashCommandInfo("side", source = "skill"))))
         assertFalse("/btw" in palette(Provider.Codex, entries = listOf(SlashCommandInfo("btw", source = "project"))))
+    }
+
+    @Test fun paletteHidesArgumentsOnlyForCommandsThePhoneRunsWithoutThem() {
+        val entries = listOf("diff", "fork", "branch", "clear", "new", "reset", "side", "btw", "plan")
+            .map { SlashCommandInfo(it, argumentHint = "[prompt]") }
+        for (provider in Provider.entries) {
+            val byCommand = ComposerRules.catalog(provider, entries, emptyList()).associateBy { it.command }
+            for (name in listOf("/diff", "/fork", "/clear", "/new")) assertNull(byCommand.getValue(name).argumentHint)
+            for (name in listOf("/branch", "/reset")) {
+                assertEquals(if (provider == Provider.Claude) null else "[prompt]", byCommand.getValue(name).argumentHint)
+            }
+            assertEquals("[prompt]", byCommand.getValue(ComposerRules.sideCommand(provider)).argumentHint)
+            assertEquals("[prompt]", byCommand.getValue("/plan").argumentHint)
+            assertEquals(ChatCommand.Send, ComposerRules.dispatch("/fork example", provider))
+        }
     }
 
     @Test fun catalogueEntriesKeepTheirTriggerDescriptionArgumentHintAndAliases() {
@@ -1171,11 +1212,54 @@ class CoreModelsTest {
         assertEquals(listOf(1, 1), ToolCallRules.groupSteps(listOf(items[0], items[1].copy(turnId = "b"))).map { it.size })
     }
 
+    @Test fun settingsEditsPreserveApiCreditsButNewChatsDoNotInheritThem() {
+        for (provider in Provider.entries) {
+            val raw = """{"provider":${WireJson.encodeToString(provider)},"model":"old","api_credit_account_id":"account-1"}"""
+            val settings = WireJson.decodeFromString<ProviderSettings>(raw)
+            assertEquals("account-1", settings.apiCreditAccountId)
+            for (approvals in listOf(true, false)) {
+                val edited = when (val scoped = SettingsRules.forApprovalScope(settings, approvals)) {
+                    is ProviderSettings.Codex -> scoped.copy(model = "new")
+                    is ProviderSettings.Claude -> scoped.copy(model = "new")
+                    is ProviderSettings.Antigravity -> scoped.copy(model = "new")
+                }
+                val encoded = WireJson.encodeToString<ProviderSettings>(edited)
+                assertTrue(encoded.contains("\"api_credit_account_id\":\"account-1\""))
+                assertEquals(edited, WireJson.decodeFromString<ProviderSettings>(encoded))
+            }
+            assertFalse(WireJson.encodeToString(provider.defaultSettings()).contains("api_credit_account_id"))
+            val parent = live("parent", provider).copy(settings = settings)
+            for (question in listOf(null, "why?")) {
+                val request = parent.branchMessage("request", true, question)
+                assertEquals("old", request.settings?.model)
+                assertFalse(request.toWireJson().contains("api_credit_account_id"))
+            }
+        }
+    }
+
+    @Test fun writeOnlyForksAndSideQuestionsKeepTheModelWithoutUnattendedPermissions() {
+        val cases = listOf(
+            Triple(Provider.Codex, ProviderSettings.Codex(model = "m", approvalPolicy = "never", sandboxMode = "danger-full-access"),
+                ProviderSettings.Codex(model = "m")),
+            Triple(Provider.Claude, ProviderSettings.Claude(model = "m", permissionMode = "auto", allowedTools = listOf("Bash")),
+                ProviderSettings.Claude(model = "m")),
+            Triple(Provider.Antigravity, ProviderSettings.Antigravity(model = "m", mode = "auto"),
+                ProviderSettings.Antigravity(model = "m", mode = "plan")),
+        )
+        for ((provider, inherited, expected) in cases) {
+            val parent = live("live-id", provider).copy(settings = inherited)
+            for (question in listOf(null, "why?")) {
+                val create = parent.branchMessage("request", false, question)
+                assertEquals(expected, create.settings)
+            }
+        }
+    }
+
     @Test fun forkAndSideQuestionSeedTheActiveLiveThreadAcrossProviders() {
         for (provider in Provider.entries) {
             val parent = live("live-id", provider, cwd = "/fixture", resume = "native-id")
             for (question in listOf(null, "왜 그런가요?")) {
-                val create = parent.branchMessage("request", question)
+                val create = parent.branchMessage("request", true, question)
                 assertEquals(ContinueFrom(provider, "live-id"), create.continueFrom)
                 assertEquals(parent.settings, create.settings)
                 assertEquals("/fixture", create.cwd)
@@ -1259,6 +1343,8 @@ class CoreModelsTest {
     @Test fun everyWireErrorCodeHasASentence() {
         val expected = mapOf(
             "antigravity_desktop_only" to R.string.error_antigravity_desktop_only,
+            "api_credit_mode_desktop_only" to R.string.error_api_credit_mode_desktop_only,
+            "attachment_not_found" to R.string.error_attachment_not_found,
             "approval_scope_required" to R.string.error_approval_scope_required,
             "remote_cwd_not_allowed" to R.string.error_remote_cwd_not_allowed,
             "cwd_not_found" to R.string.error_cwd_not_found,

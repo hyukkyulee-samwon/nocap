@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { flushSync } from 'react-dom';
 import { Check, ChevronRight, Copy, MessageSquarePlus, Plus, X } from 'lucide-react';
 import { isComposerSendKey, sendKeyLabel, useComposerGuard, useComposerSendKey } from './composerInput';
+import { watchWidth } from './paneScroll';
 
 export type DiffLineComment = { file: string; line: string; comment: string; lineNumber: number; oldLineNumber?: number; newLineNumber?: number };
 /** `numbered`: the line numbers come from a hunk header. Without one they only count rows, so they are not shown. */
@@ -74,6 +75,25 @@ function reuseFiles(prev: ParsedFile[], next: ParsedFile[]) {
   return next.map(f => { const p = old.get(f.file); return p && sameFile(p, f) ? p : f; });
 }
 type OpenComment = { row: DiffRow; index: number; id: number };
+type CommentDraft = OpenComment & { text: string };
+export function createDiffDrafts() {
+  const drafts = new Map<string, CommentDraft>();
+  return {
+    read: (thread: string, file: string) => drafts.get(thread + '\0' + file),
+    migrate(from: string, to: string) {
+      if (from === to) return;
+      for (const [key, draft] of drafts) if (key.startsWith(from + '\0')) {
+        const dest = to + key.slice(from.length);
+        if (!drafts.has(dest)) drafts.set(dest, draft);
+        drafts.delete(key);
+      }
+    },
+    write(thread: string, file: string, draft: CommentDraft | null) {
+      const key = thread + '\0' + file;
+      if (draft?.text) drafts.set(key, draft); else drafts.delete(key);
+    },
+  };
+}
 /** The commented line in a newer version of the diff: same kind and text, nearest line number. -1 when it is gone. */
 function findRow(rows: DiffRow[], { row, index }: OpenComment) {
   let best = rows.indexOf(row), near = Infinity;
@@ -113,20 +133,25 @@ function Stat({ added, removed, lines, className = '' }: StatData & { className?
 }
 export const DiffStat = memo(function DiffStat({ diff, className = '' }: { diff: string; className?: string }) { return <Stat {...useMemo(() => diffStat(diff), [diff])} className={className}/>; });
 
-function CommentInput({ ko, gone, onSubmit, onCancel }: { ko: boolean; gone: boolean; onSubmit: (c: string) => void; onCancel: () => void }) {
-  const [draft, setDraft] = useState(''), noteId = useId(), guard = useComposerGuard(), [sendKey] = useComposerSendKey(), keyName = sendKeyLabel(sendKey);
-  return <span {...guard.formEvents} className="sticky left-0 flex w-[100cqw] flex-wrap items-center gap-x-2 gap-y-1 border-y border-[var(--chat-card-border)] bg-[var(--chat-raised)] px-3 py-1.5 font-[family-name:var(--chat-font)]">
+function CommentInput({ ko, gone, initial, onEdit, onSubmit, onCancel }: { ko: boolean; gone: boolean; initial: string; onEdit: (text: string) => void; onSubmit: (c: string) => void; onCancel: () => void }) {
+  const [draft, setDraft] = useState(initial), noteId = useId(), guard = useComposerGuard(), [sendKey] = useComposerSendKey(), keyName = sendKeyLabel(sendKey);
+  const bar = useRef<HTMLSpanElement>(null), [width, setWidth] = useState<number>();
+  useLayoutEffect(() => watchWidth(bar.current?.closest('pre'), setWidth), []);
+  return <span ref={bar} style={{ width }} {...guard.formEvents} className="sticky left-0 flex flex-wrap items-center gap-x-2 gap-y-1 border-y border-[var(--chat-card-border)] bg-[var(--chat-raised)] px-3 py-1.5 font-[family-name:var(--chat-font)]">
     {gone && <span id={noteId} className="w-full text-[var(--warn-ink)]">{ko ? '원래 줄이 변경됨' : 'Original line changed'}</span>}
     <MessageSquarePlus size={13} aria-hidden="true" className="shrink-0 text-[var(--chat-accent-ink)]"/>
-    <input autoFocus value={draft} aria-describedby={gone ? noteId : undefined} onChange={e => setDraft(e.target.value)} aria-label={ko ? '줄 코멘트' : 'Line comment'} placeholder={ko ? `코멘트 입력 후 ${keyName} → 채팅 입력창에 바로 삽입` : `Comment, then ${keyName} → inserted into the chat composer`}
+    <input autoFocus={!initial} value={draft} aria-describedby={gone ? noteId : undefined} onChange={e => { setDraft(e.target.value); onEdit(e.target.value); }} aria-label={ko ? '줄 코멘트' : 'Line comment'} placeholder={ko ? `코멘트 입력 후 ${keyName} → 채팅 입력창에 바로 삽입` : `Comment, then ${keyName} → inserted into the chat composer`}
       onKeyDown={e => { if (guard.blocked()) return; if (e.key === 'Enter') { e.preventDefault(); if (isComposerSendKey(e, sendKey) && draft.trim()) onSubmit(draft.trim()); } else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); } }}
       className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"/>
     <button type="button" onClick={onCancel} aria-label={ko ? '취소' : 'Cancel'} className="grid size-5 shrink-0 place-items-center rounded text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={12}/></button>
   </span>;
 }
 
-const FileRows = memo(function FileRows({ section, file = section.file, hideHeaders, ko, onCommentLine }: { section: ParsedFile; file?: string; hideHeaders?: boolean; ko: boolean; onCommentLine?: CommentHandler }) {
-  const [expanded, setExpanded] = useState(false), [commenting, setCommenting] = useState<OpenComment | null>(null), nextId = useRef(0), box = useRef<HTMLPreElement>(null), plus = useRef<HTMLButtonElement>(null);
+interface CommentScope { threadKey?: string; drafts?: ReturnType<typeof createDiffDrafts>; }
+const FileRows = memo(function FileRows({ section, file = section.file, hideHeaders, ko, onCommentLine, threadKey, drafts }: CommentScope & { section: ParsedFile; file?: string; hideHeaders?: boolean; ko: boolean; onCommentLine?: CommentHandler }) {
+  const [commenting, setCommenting] = useState<CommentDraft | null>(() => threadKey ? drafts?.read(threadKey, file) ?? null : null);
+  const [expanded, setExpanded] = useState(false), nextId = useRef(commenting?.id ?? 0), box = useRef<HTMLPreElement>(null), plus = useRef<HTMLButtonElement>(null);
+  const save = (draft: CommentDraft | null) => { if (threadKey) drafts?.write(threadKey, file, draft); };
   const rows = useMemo(() => (hideHeaders ? section.rows.filter(r => r.kind !== 'header') : section.rows), [section, hideHeaders]);
   const editing = onCommentLine ? commenting : null, at = useMemo(() => (editing ? findRow(rows, editing) : -1), [rows, editing]);
   // The commented line stays visible even when edits above push it past the preview.
@@ -135,7 +160,7 @@ const FileRows = memo(function FileRows({ section, file = section.file, hideHead
   const close = () => {
     if (at >= PREVIEW_LINES) setExpanded(true);
     if (plus.current?.isConnected) plus.current.focus({ preventScroll: true }); else focusArea();
-    setCommenting(null);
+    save(null); setCommenting(null);
   };
   const submit = (comment: string) => {
     if (!editing) return;
@@ -150,18 +175,18 @@ const FileRows = memo(function FileRows({ section, file = section.file, hideHead
       <span className="sticky left-0 mr-2 flex w-10 shrink-0 select-none items-center justify-end bg-[var(--chat-code-bg)] pr-1.5">
         <span aria-hidden="true" data-line={row.numbered ? no : undefined} className="tabular text-[10px] text-[var(--ink-muted)] before:content-[attr(data-line)]"/>
         {onCommentLine && <button ref={open ? plus : undefined} type="button" aria-label={ko ? '이 줄에 코멘트' : 'Comment on this line'} aria-expanded={open} onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }}
-          onClick={() => { if (open) close(); else setCommenting({ row, index: i, id: ++nextId.current }); }} className={plusBtn + (open ? 'opacity-100' : 'opacity-0')}><Plus size={11} strokeWidth={2.5} aria-hidden="true"/></button>}
+          onClick={() => { if (open) close(); else { save(null); setCommenting({ row, index: i, id: ++nextId.current, text: '' }); } }} className={plusBtn + (open ? 'opacity-100' : 'opacity-0')}><Plus size={11} strokeWidth={2.5} aria-hidden="true"/></button>}
       </span>
       <span>{row.line}</span>
     </span>;
   };
   return <>
-    <pre ref={box} className={'overflow-x-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] py-1.5 font-mono text-[11px] leading-relaxed text-[var(--ink)]' + (onCommentLine ? ' @container' : '')}>
-      {/* Every row is as wide as the longest one, or the sticky numbers of short rows would scroll away. The editor keeps the width of the box (cqw). */}
+    <pre ref={box} className="overflow-x-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] py-1.5 font-mono text-[11px] leading-relaxed text-[var(--ink)]">
+      {/* Every row is as wide as the longest one, or the sticky numbers of short rows would scroll away. The editor keeps the width of the box. */}
       <span className="block w-max min-w-full">
         {/* Three fixed slots: rows move around the editor, which never remounts while a diff streams in. */}
         {visible.slice(0, split).map(renderRow)}
-        {editing && <CommentInput key={editing.id} ko={ko} gone={at < 0} onCancel={close} onSubmit={submit}/>}
+        {editing && <CommentInput key={editing.id} ko={ko} gone={at < 0} initial={editing.text} onEdit={text => save({ ...editing, text })} onCancel={close} onSubmit={submit}/>}
         {visible.slice(split).map((row, i) => renderRow(row, split + i))}
       </span>
     </pre>
@@ -176,8 +201,8 @@ export const UnifiedDiff = memo(function UnifiedDiff({ diff, file, ko = false, o
   return <>{files.map(s => <FileRows key={`${seen.run}:${s.file || file || ''}`} section={s} file={s.file || file} hideHeaders={file !== undefined} ko={ko} onCommentLine={onCommentLine}/>)}</>;
 });
 
-interface DiffInspectorProps { diff: string; threadKey?: string; ko: boolean; onClose: () => void; onCommentLine?: CommentHandler; }
-function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
+interface DiffInspectorProps extends CommentScope { diff: string; ko: boolean; onClose: () => void; onCommentLine?: CommentHandler; }
+function DiffInspector({ diff, threadKey, drafts, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
   const uid = useId(), [navOpen, setNavOpen] = useState(true), [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null), copyTimer = useRef<number | undefined>(undefined), alive = useRef(true); // key: a file path, or '' for the whole diff
   const sections = useRef(new Map<string, HTMLElement>()), scroller = useRef<HTMLDivElement>(null), commentRef = useRef(onCommentLine), prevFiles = useRef<ParsedFile[]>([]);
@@ -246,15 +271,15 @@ function DiffInspector({ diff, ko, onClose, onCommentLine, titleId }: DiffInspec
               {!note ? <Copy size={12} aria-hidden="true"/> : copied?.ok ? <Check size={12} aria-hidden="true" className="text-[var(--ok-ink)]"/> : <X size={12} aria-hidden="true" className="text-[var(--danger-ink)]"/>}
             </button>
           </div>}
-          <div id={body} hidden={closed} className={f.file ? '' : 'pt-3'}><FileRows section={f} hideHeaders={!!f.file} ko={ko} onCommentLine={commentProp}/></div>
+          <div id={body} hidden={closed} className={f.file ? '' : 'pt-3'}><FileRows section={f} hideHeaders={!!f.file} ko={ko} onCommentLine={commentProp} threadKey={threadKey} drafts={drafts}/></div>
         </section>;
       })}
     </div>
     {files.length > 0 && hints.length > 0 && <p className="shrink-0 border-t border-[var(--chat-header-border)] px-4 py-1.5 text-[11px] text-[var(--ink-muted)]">{hints.join(' · ')}</p>}
   </div>;
 }
-export function DiffPanel({ diff, threadKey, ko, onClose, onCommentLine }: DiffInspectorProps) {
-  return <aside data-diff-panel aria-labelledby="turn-diff-panel-title" className="flex h-full min-h-0 w-[clamp(280px,23.5vw,440px)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)]">
-    <DiffInspector key={threadKey} diff={diff} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
+export function DiffPanel({ diff, threadKey, drafts, ko, onClose, onCommentLine }: DiffInspectorProps) {
+  return <aside data-diff-panel tabIndex={-1} aria-labelledby="turn-diff-panel-title" className="flex h-full min-h-0 w-[clamp(280px,23.5vw,440px)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)] outline-none">
+    <DiffInspector key={threadKey} diff={diff} threadKey={threadKey} drafts={drafts} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
   </aside>;
 }

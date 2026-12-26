@@ -3,8 +3,9 @@ use crate::{
         claude_speed_multiplier, clean_model_name, codex_tier_multiplier, estimate_cost_usd,
     },
     models::ProviderKind,
+    sessions::CodexCards,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,13 +34,18 @@ pub enum RecapRange {
 
 impl RecapRange {
     pub fn from_str_lossy(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("year").trim().to_ascii_lowercase().as_str() {
+        Self::parse_strict(&raw.unwrap_or("year").trim().to_ascii_lowercase()).unwrap_or(Self::Year)
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "year" => Self::Year,
             "30d" | "30" | "1m" => Self::Days30,
             "90d" | "90" | "3m" => Self::Days90,
             "365d" | "365" | "1y" => Self::Days365,
             "all" | "max" | "lifetime" => Self::All,
-            _ => Self::Year,
-        }
+            _ => return None,
+        })
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -138,9 +144,37 @@ pub struct RecapResponse {
 pub struct RecapAccountContext {
     pub monthly_subscription_usd: f64,
     pub connected_accounts: u32,
+    pub omit_chat_text: bool,
+    pub own_claude_sessions: HashSet<String>,
     /// Private tokens (account emails, labels, home username) passed ONLY to the scrubber
     /// so they can never appear inside `words`, `say`, `shortest`, or `quote`.
     pub sensitive_terms: Vec<String>,
+}
+
+impl RecapAccountContext {
+    pub fn from_accounts<'a>(
+        accounts: impl IntoIterator<Item = (&'a str, Option<&'a str>, bool)>,
+        monthly_usd: f64,
+        monthly_krw: f64,
+    ) -> Self {
+        let mut ctx = Self {
+            monthly_subscription_usd: monthly_usd + monthly_krw / crate::models::KRW_PER_USD,
+            ..Self::default()
+        };
+        for (label, email, enabled) in accounts {
+            ctx.connected_accounts += u32::from(enabled);
+            if let Some(email) = email { ctx.sensitive_terms.push(email.to_owned()); }
+            if !label.trim().is_empty() { ctx.sensitive_terms.push(label.to_owned()); }
+        }
+        ctx
+    }
+
+    pub fn from_dashboard(dash: &crate::models::DashboardResponse) -> Self {
+        Self::from_accounts(
+            dash.accounts.iter().map(|a| (a.label.as_str(), a.email.as_deref(), a.enabled)),
+            dash.summary.monthly_cost_usd, dash.summary.monthly_cost_krw,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +226,10 @@ struct HumanMsgEvent {
 struct CachedRecapFile {
     provider: ProviderKind,
     is_subagent: bool,
+    claude_sdk: bool,
     session_key: Arc<str>,
+    codex_stem: Option<String>,
+    archive_session_day: Option<NaiveDate>,
     token_events: Vec<TokenEvent>,
     tool_events: Vec<ToolEvent>,
     human_messages: Vec<HumanMsgEvent>,
@@ -206,7 +243,12 @@ struct CacheSlot {
 
 #[derive(Default)]
 struct RecapCache {
-    files: HashMap<PathBuf, CacheSlot>,
+    files: Mutex<HashMap<PathBuf, CacheSlot>>,
+    parse_lock: Mutex<()>,
+    #[cfg(test)]
+    parses: AtomicUsize,
+    #[cfg(test)]
+    on_miss: Option<std::sync::Barrier>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -691,10 +733,6 @@ pub(crate) fn extract_claude_user_text(content: &Value) -> Option<String> {
     let mut parts = Vec::new();
     for item in arr {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if item_type == "tool_result" {
-            // Claude emits tool outputs inside user messages; skip entire message if it's a tool_result turn.
-            return None;
-        }
         if item_type == "text"
             && let Some(txt) = item.get("text").and_then(Value::as_str)
             && let Some(cleaned) = clean_human_text(txt)
@@ -709,9 +747,25 @@ pub(crate) fn extract_claude_user_text(content: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn extract_codex_user_text(content: &Value) -> Option<String> {
+pub(crate) fn codex_user_piece(raw: &str, quote_questions: bool) -> Option<String> {
+    let block = raw.trim();
+    if !block.starts_with("<send_user_message_question_reply>") {
+        return clean_human_text(raw);
+    }
+    let pairs = crate::sessions::question_answers(block)?;
+    let parts: Vec<_> = pairs.into_iter().map(|(question, answer)| {
+        if quote_questions && !question.is_empty() {
+            format!("> {}\n{answer}", question.lines().collect::<Vec<_>>().join("\n> "))
+        } else {
+            answer
+        }
+    }).collect();
+    Some(parts.join("\n\n"))
+}
+
+fn extract_codex_user_text(content: &Value, clean: impl Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(s) = content.as_str() {
-        return clean_human_text(s);
+        return clean(s);
     }
     let arr = content.as_array()?;
     let mut parts = Vec::new();
@@ -721,7 +775,7 @@ pub(crate) fn extract_codex_user_text(content: &Value) -> Option<String> {
             continue;
         }
         if let Some(txt) = item.get("text").and_then(Value::as_str)
-            && let Some(cleaned) = clean_human_text(txt)
+            && let Some(cleaned) = clean(txt)
         {
             parts.push(cleaned);
         }
@@ -1032,6 +1086,30 @@ pub(crate) fn read_transcript_lines(path: &Path, is_zst: bool, on_line: impl FnM
     if read_any { Ok(()) } else { result }
 }
 
+pub(crate) fn transcript_reader(file: File, is_zst: bool) -> io::Result<Box<dyn BufRead>> {
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    if !is_zst { return Ok(Box::new(reader)); }
+
+    struct Checked(TranscriptDecoder<BufReader<File>>);
+    impl Read for Checked {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            if n == 0 && !buf.is_empty() {
+                let decoder = &self.0.stream.decoder;
+                let expected = decoder.get_checksum_from_data();
+                if expected.is_some() && expected != decoder.get_calculated_checksum() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "zstd checksum mismatch"));
+                }
+            }
+            Ok(n)
+        }
+    }
+    let stream = ruzstd::decoding::StreamingDecoder::new(reader)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let checked = Checked(TranscriptDecoder { stream, error: None });
+    Ok(Box::new(BufReader::with_capacity(64 * 1024, checked)))
+}
+
 pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
@@ -1076,10 +1154,36 @@ fn fast_json_u64(line: &str, key_quoted: &str) -> u64 {
 // Per-Provider Parsers
 // ============================================================================
 
+pub(crate) fn transcript_key(provider: &str, path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".jsonl.zst").or_else(|| name.strip_suffix(".jsonl"))?;
+    let uuid = |s: &str| s.len() == 36 && uuid::Uuid::try_parse(s).is_ok();
+    match provider {
+        "claude" if uuid(stem) => Some(format!("claude:{stem}")),
+        "codex" => {
+            let rest = stem.strip_prefix("rollout-")?;
+            let len = if rest.as_bytes().get(rest.len().checked_sub(37)?) == Some(&b'_') { 73 } else { 36 };
+            let (prefix, id) = rest.split_at_checked(rest.len().checked_sub(len)?)?;
+            if prefix.len() <= 1 || !prefix.ends_with('-') {
+                return None;
+            }
+            let valid = match id.split_once('_') {
+                Some((thread, segment)) => uuid(thread) && uuid(segment),
+                None => uuid(id),
+            };
+            valid.then(|| format!("codex:{id}"))
+        }
+        _ => None,
+    }
+}
+
 fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRecapFile> {
     let fallback_ts = DateTime::<Utc>::from(stamp.modified);
-    let mut is_subagent = path.components().any(|c| c.as_os_str() == "subagents");
+    let in_subagents = path.components().any(|c| c.as_os_str() == "subagents");
+    let mut is_subagent = in_subagents;
     let mut saw_main_message = false;
+    let mut saw_sdk = false;
+    let mut saw_human = false;
     let mut saw_sidechain = false;
     let mut session_id: Option<String> = None;
     let mut token_events = Vec::new();
@@ -1089,21 +1193,28 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
     read_transcript_lines(path, false, |line| {
         let is_user_line =
             line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"");
-        // Skip multi-MB tool_result user lines & text-only assistant chunks without DOM parsing
-        if is_user_line && (is_subagent || line.contains("\"tool_result\"")) {
-            return;
-        }
         let is_asst_line =
             line.contains("\"type\":\"assistant\"") || line.contains("\"type\": \"assistant\"");
-        if !is_user_line && !is_asst_line {
-            return;
-        }
-        if is_asst_line && !line.contains("\"usage\"") && !line.contains("\"tool_use\"") {
+        let only_result = is_user_line && (line.contains("\"type\":\"tool_result\"") || line.contains("\"type\": \"tool_result\""))
+            && !line.contains("\"text\"");
+        let skip = (is_user_line && is_subagent) || only_result
+            || (is_asst_line && !line.contains("\"usage\"") && !line.contains("\"tool_use\""))
+            || (!is_user_line && !is_asst_line && !line.contains("\"attachment\""));
+        let origin_fields = || line.contains("\"entrypoint\"") || line.contains("\"turnOrigin\"") || line.contains("\"promptSource\"");
+        if skip && (saw_human || !origin_fields()) {
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let ep = v.get("entrypoint").and_then(Value::as_str)
+            .or_else(|| v.pointer("/attachment/entrypoint").and_then(Value::as_str));
+        let origin = v.get("turnOrigin").and_then(Value::as_str);
+        saw_sdk |= ep == Some("sdk-cli") || origin == Some("sdk") || v.get("promptSource").and_then(Value::as_str) == Some("sdk");
+        saw_human |= origin == Some("human") || matches!(ep, Some("cli" | "claude-desktop"));
+        if skip {
+            return;
+        }
         if session_id.is_none()
             && let Some(sid) = v.get("sessionId").and_then(Value::as_str)
             && !sid.is_empty()
@@ -1111,7 +1222,12 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
             session_id = Some(sid.to_owned());
         }
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind != "user" && kind != "assistant" {
+        let queued = if kind == "attachment" && !is_subagent {
+            crate::sessions::queued_prompt(&v)
+        } else {
+            None
+        };
+        if !matches!(kind, "user" | "assistant") && queued.is_none() {
             return;
         }
         let ts = v
@@ -1127,11 +1243,8 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
             saw_main_message = true;
         }
 
-        let Some(msg) = v.get("message") else {
-            return;
-        };
-
         if kind == "assistant" {
+            let Some(msg) = v.get("message") else { return };
             // 1. Token usage
             if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
                 let raw_model = msg
@@ -1182,12 +1295,9 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
                     }
                 }
             }
-        } else if kind == "user"
-            && !sidechain
-            && !is_meta
-            && !is_subagent
-            && let Some(content) = msg.get("content")
-            && let Some(text) = extract_claude_user_text(content)
+        } else if !sidechain && !is_meta && !is_subagent
+            && v.get("isCompactSummary").and_then(Value::as_bool) != Some(true)
+            && let Some(text) = queued.or_else(|| v.pointer("/message/content").and_then(extract_claude_user_text))
         {
             let uuid = v.get("uuid").and_then(Value::as_str).map(Arc::from);
             human_messages.push(build_human_msg_event(ts, uuid, &text));
@@ -1198,20 +1308,18 @@ fn parse_claude_recap_file(path: &Path, stamp: FileStamp) -> io::Result<CachedRe
         is_subagent = true;
     }
 
-    let session_key: Arc<str> = Arc::from(format!(
-        "claude:{}",
-        session_id.unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_owned()
-        })
-    ));
+    let session_key = Arc::from(transcript_key("claude", path).unwrap_or_else(|| {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+        format!("claude:{}", session_id.as_deref().unwrap_or(stem))
+    }));
 
     Ok(CachedRecapFile {
         provider: ProviderKind::Claude,
         is_subagent,
+        claude_sdk: saw_sdk && !saw_human,
         session_key,
+        codex_stem: None,
+        archive_session_day: token_events.first().filter(|_| !in_subagents).map(|ev| ev.ts.date_naive()),
         token_events,
         tool_events,
         human_messages,
@@ -1235,17 +1343,27 @@ pub(crate) fn codex_payload_is_headless(payload: &Value) -> bool {
             .is_some_and(is_sub)
 }
 
-/// Recognizes tool-output rows (often multi-MB, never counted) from the canonical rollout prefix alone.
-fn is_codex_tool_output_line(line: &str) -> bool {
+/// Only the canonical prefix can identify a row without parsing the whole payload.
+fn codex_response_kind(line: &str) -> Option<&str> {
     line.strip_prefix("{\"timestamp\":\"")
         .and_then(|rest| rest.split_once('"'))
         .and_then(|(_, rest)| {
             rest.strip_prefix(",\"type\":\"response_item\",\"payload\":{\"type\":\"")
         })
-        .is_some_and(|rest| {
-            rest.starts_with("function_call_output\"")
-                || rest.starts_with("custom_tool_call_output\"")
-        })
+        .and_then(|rest| rest.split_once('"').map(|(kind, _)| kind))
+}
+
+// Consume the preceding row even on a mirror so a third identical prompt starts a new pair.
+pub(crate) fn codex_prompt(
+    previous: Option<(bool, String)>,
+    is_event: bool,
+    text: String,
+) -> Option<(bool, String)> {
+    if previous.is_some_and(|(event, prev)| event != is_event && prev == text) {
+        None
+    } else {
+        Some((is_event, text))
+    }
 }
 
 fn parse_codex_recap_file(
@@ -1259,38 +1377,45 @@ fn parse_codex_recap_file(
     let mut cur_model: Arc<str> = Arc::from("gpt-6-codex");
     let mut cur_tier = "default".to_owned();
 
-    let mut prev_total: u64 = 0;
-    let mut prev_in: u64 = 0;
-    let mut prev_cached: u64 = 0;
-    let mut prev_out: u64 = 0;
+    let mut session_day = None;
+    let mut history = crate::analytics::CodexHistory::default();
+    let mut copied_through = None;
+    let mut fallback_copied_through = None;
+    let mut prev = None;
+    let mut rec_prev = None;
     let mut saw_token_count = false;
-
-    // Fallback delta tracker if a file only emits token_usage_record
-    let mut rec_prev_total: u64 = 0;
-    let mut rec_prev_in: u64 = 0;
-    let mut rec_prev_cached: u64 = 0;
-    let mut rec_prev_out: u64 = 0;
+    let counts = |usage: &Value| {
+        let count = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let input = count("input_tokens");
+        let output = count("output_tokens");
+        let total = usage.get("total_tokens").and_then(Value::as_u64)
+            .unwrap_or_else(|| input.saturating_add(output));
+        [total, input, count("cached_input_tokens"), output]
+    };
     let mut fallback_token_events: Vec<TokenEvent> = Vec::new();
 
     let mut token_events = Vec::new();
     let mut tool_events = Vec::new();
     let mut human_messages = Vec::new();
-    let mut last_user_text: Option<String> = None;
+    let mut last_user = None;
+    let mut cards = CodexCards::default();
+    let mut seen_cards = HashSet::new();
 
     read_transcript_lines(path, is_zst, |line| {
-        if is_codex_tool_output_line(line) {
+        history.observe_start(line);
+        let kind = codex_response_kind(line);
+        let card_reply = !cards.is_empty()
+            && line.contains("\"function_call_output\"")
+            && cards.contains(fast_json_str(line, "\"call_id\""));
+        if matches!(kind, Some("custom_tool_call_output" | "function_call_output")) && !card_reply {
             return;
         }
-        let is_response_item = line.contains("\"response_item\"");
-        // Fast-path Codex tool calls (can contain huge file-write payloads) without DOM parsing
-        if is_response_item
-            && !line.contains("_output\"")
-            && (line.contains("\"custom_tool_call\"")
-                || line.contains("\"function_call\"")
-                || line.contains("\"local_shell_call\"")
-                || line.contains("\"web_search_call\"")
-                || line.contains("\"mcp_tool_call\""))
-        {
+        // Only the canonical prefix proves this is a call. A user may literally
+        // type "function_call". Check other layouts through the parsed row.
+        let call = matches!(kind, Some("custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call" | "mcp_tool_call"));
+        let card = kind == Some("function_call")
+            && matches!(fast_json_str(line, "\"name\""), Some("request_user_input" | "request_user_input_async"));
+        if call && !card {
             let ts = fast_json_str(line, "\"timestamp\"")
                 .and_then(parse_rfc3339_utc)
                 .unwrap_or(fallback_ts);
@@ -1299,9 +1424,11 @@ fn parse_codex_recap_file(
             return;
         }
 
+        let is_response_item = line.contains("\"response_item\"");
         let is_user_response = is_response_item
-            &&(line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\""));
-        if !is_user_response
+            && (line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\""));
+        let other_call = kind.is_none() && is_response_item && line.contains("_call\"");
+        if !card && !other_call && !card_reply && !is_user_response
             && !line.contains("\"token_count\"")
             && !line.contains("\"token_usage_record\"")
             && !line.contains("\"session_meta\"")
@@ -1309,22 +1436,34 @@ fn parse_codex_recap_file(
             && !line.contains("\"thread_settings_applied\"")
             && !line.contains("\"user_message\"")
         {
+            // Bookkeeping rows may stand between a prompt and its mirror, a reply may not.
+            if last_user.is_some()
+                && (line.contains("\"agent_message\"") || (is_response_item && line.contains("\"assistant\"")))
+            {
+                last_user = None;
+            }
             return;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let ts = v
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(parse_rfc3339_utc)
-            .unwrap_or(fallback_ts);
+        let timestamp = v.get("timestamp").and_then(Value::as_str).and_then(parse_rfc3339_utc);
+        let ts = timestamp.unwrap_or(fallback_ts);
         let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = v.get("payload").unwrap_or(&v);
         let payload_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
 
-        match top_type {
-            "session_meta" => {
+        if session_day.is_none() && (matches!(top_type, "session_meta" | "turn_context")
+            || matches!(payload_type, "thread_settings_applied" | "token_count"))
+        {
+            session_day = timestamp.map(|t| t.date_naive());
+        }
+        match (top_type, payload_type) {
+            ("session_meta", _) => {
+                history.inherited.get_or_insert_with(|| {
+                    ["history_base", "forked_from_id", "parent_thread_id", "subagent_history_start_ordinal"]
+                        .iter().any(|key| payload.get(*key).is_some_and(|v| !v.is_null()))
+                });
                 if session_id.is_none() {
                     session_id = payload
                         .get("id")
@@ -1334,7 +1473,7 @@ fn parse_codex_recap_file(
                 }
                 is_subagent |= codex_payload_is_headless(payload);
             }
-            "turn_context" => {
+            ("turn_context", _) => {
                 if let Some(m) = payload.get("model").and_then(Value::as_str) {
                     cur_model = Arc::from(clean_model_name(m));
                 }
@@ -1342,7 +1481,7 @@ fn parse_codex_recap_file(
                     cur_tier = st.to_owned();
                 }
             }
-            "event_msg" if payload_type == "thread_settings_applied" => {
+            ("event_msg", "thread_settings_applied") => {
                 if let Some(ts_obj) = payload.get("thread_settings").and_then(Value::as_object) {
                     if let Some(m) = ts_obj.get("model").and_then(Value::as_str) {
                         cur_model = Arc::from(clean_model_name(m));
@@ -1352,47 +1491,44 @@ fn parse_codex_recap_file(
                     }
                 }
             }
-            "event_msg" if payload_type == "token_count" => {
-                let Some(tot) = payload
-                    .pointer("/info/total_token_usage")
-                    .and_then(Value::as_object)
-                else {
-                    return;
-                };
-                saw_token_count = true;
-                let inp = tot.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                let cached = tot
-                    .get("cached_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let outp = tot
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let tt = tot
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(inp.saturating_add(outp));
-                if tt <= prev_total {
+            ("event_msg", "token_count") | ("token_usage_record", _) => {
+                if top_type == "token_usage_record" && saw_token_count {
                     return;
                 }
-                let d_tt = tt - prev_total;
-                let d_inp = inp.saturating_sub(prev_in);
-                let d_cached = cached.saturating_sub(prev_cached);
-                let d_out = outp.saturating_sub(prev_out);
+                let fallback = top_type == "token_usage_record";
+                let (total, last, previous, through) = if fallback {
+                    (payload.get("thread_token_usage"), payload.get("last_token_usage"), &mut rec_prev, &mut fallback_copied_through)
+                } else {
+                    (payload.pointer("/info/total_token_usage"), payload.pointer("/info/last_token_usage"), &mut prev, &mut copied_through)
+                };
+                let has_usage = |usage: &&Value| ["total_tokens", "input_tokens", "output_tokens"]
+                    .iter().any(|key| usage.get(*key).and_then(Value::as_u64).is_some());
+                let Some(total) = total.filter(has_usage) else { return };
+                saw_token_count |= !fallback;
+                let current = counts(total);
+                if history.is_copy(timestamp) {
+                    *previous = Some(current);
+                    *through = Some(ts);
+                    last_user = None;
+                    return;
+                }
+                let last = last.filter(has_usage).map(counts);
+                let base = previous.get_or_insert_with(|| {
+                    if history.inherited == Some(true) && let Some(last) = last {
+                        std::array::from_fn(|i| current[i].saturating_sub(last[i]))
+                    } else {
+                        [0; 4]
+                    }
+                });
+                if current[0] <= base[0] {
+                    return;
+                }
+                let [d_tt, d_inp, d_cached, d_out] = std::array::from_fn(|i| current[i].saturating_sub(base[i]));
+                *base = current;
                 let d_fresh = d_inp.saturating_sub(d_cached);
-                prev_total = tt;
-                prev_in = inp;
-                prev_cached = cached;
-                prev_out = outp;
-
-                let last_in = payload
-                    .pointer("/info/last_token_usage/input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let is_long_ctx = last_in > 272_000;
+                let is_long_ctx = !fallback && last.is_some_and(|usage| usage[1] > 272_000);
                 let (tier_mult, _) = codex_tier_multiplier(&cur_tier);
-                let usd = if d_fresh + d_cached + d_out > 0 {
+                let usd = if fallback || d_fresh + d_cached + d_out > 0 {
                     estimate_cost_usd(
                         ProviderKind::Codex,
                         &cur_model,
@@ -1404,7 +1540,8 @@ fn parse_codex_recap_file(
                     (d_tt as f64 / 1_000_000.0) * 0.40 * tier_mult
                 };
 
-                token_events.push(TokenEvent {
+                let events = if fallback { &mut fallback_token_events } else { &mut token_events };
+                events.push(TokenEvent {
                     ts,
                     total: d_tt,
                     output: d_out,
@@ -1413,88 +1550,62 @@ fn parse_codex_recap_file(
                     message_id: None,
                 });
             }
-            "token_usage_record" if !saw_token_count => {
-                if let Some(tot) = payload
-                    .get("thread_token_usage")
-                    .and_then(Value::as_object)
+            ("response_item", "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call" | "mcp_tool_call") => {
+                if !is_subagent && payload_type == "function_call"
+                    && matches!(payload.get("name").and_then(Value::as_str), Some("request_user_input" | "request_user_input_async"))
+                    && let Some(id) = payload.get("call_id").and_then(Value::as_str)
+                    && !id.is_empty() && seen_cards.insert(id.to_owned())
+                    && cards.observe_call(payload).is_some()
                 {
-                    let inp = tot.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let cached = tot
-                        .get("cached_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let outp = tot
-                        .get("output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let tt = tot
-                        .get("total_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(inp.saturating_add(outp));
-                    if tt > rec_prev_total {
-                        let d_tt = tt - rec_prev_total;
-                        let d_inp = inp.saturating_sub(rec_prev_in);
-                        let d_cached = cached.saturating_sub(rec_prev_cached);
-                        let d_out = outp.saturating_sub(rec_prev_out);
-                        let d_fresh = d_inp.saturating_sub(d_cached);
-                        rec_prev_total = tt;
-                        rec_prev_in = inp;
-                        rec_prev_cached = cached;
-                        rec_prev_out = outp;
-                        let (tier_mult, _) = codex_tier_multiplier(&cur_tier);
-                        let usd = estimate_cost_usd(
-                            ProviderKind::Codex,
-                            &cur_model,
-                            [d_fresh, d_out, d_cached, 0],
-                            tier_mult,
-                            false,
-                        );
-                        fallback_token_events.push(TokenEvent {
-                            ts,
-                            total: d_tt,
-                            output: d_out,
-                            usd,
-                            model: Arc::clone(&cur_model),
-                            message_id: None,
-                        });
-                    }
+                    last_user = None;
                 }
-            }
-            "response_item" => match payload_type {
-                "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call"
-                | "mcp_tool_call" => {
-                    tool_events.push(ToolEvent {
-                        ts,
-                        tool_id: payload.get("call_id").and_then(Value::as_str).map(Arc::from),
-                    });
-                }
-                "message" if payload.get("role").and_then(Value::as_str) == Some("user") => {
-                    if !is_subagent
-                        && let Some(text) = payload.get("content").and_then(extract_codex_user_text)
-                        && last_user_text.as_deref() != Some(text.as_str())
-                    {
-                        human_messages.push(build_human_msg_event(ts, None, &text));
-                        last_user_text = Some(text);
-                    }
-                }
-                _ => {}
-            },
-            "event_msg" if payload_type == "user_message" => {
-                if !is_subagent
-                    && let Some(raw) = payload.get("message").and_then(Value::as_str)
-                    && let Some(text) = clean_human_text(raw)
-                    && last_user_text.as_deref() != Some(text.as_str())
-                {
-                    human_messages.push(build_human_msg_event(ts, None, &text));
-                    last_user_text = Some(text);
-                }
+                tool_events.push(ToolEvent {
+                    ts,
+                    tool_id: payload.get("call_id").and_then(Value::as_str).map(Arc::from),
+                });
             }
             _ => {}
         }
+
+        if !is_subagent {
+            let text = match (top_type, payload_type) {
+                ("response_item", "function_call_output") => {
+                    if let Some(text) = cards.reply(payload, false) {
+                        let id = payload.get("call_id").and_then(Value::as_str).map(Arc::from);
+                        human_messages.push(build_human_msg_event(ts, id, &text));
+                        last_user = None;
+                    }
+                    return;
+                }
+                ("response_item", "message") if payload.get("role").and_then(Value::as_str) == Some("user") =>
+                    payload.get("content").and_then(|c| extract_codex_user_text(c, |s| codex_user_piece(s, false))),
+                ("event_msg", "user_message") => payload.get("message").and_then(Value::as_str).and_then(|s| codex_user_piece(s, false)),
+                _ => None,
+            };
+            if let Some(text) = text {
+                // A copied prompt can follow the counter at the very same time.
+                // It cannot be the mirror of the child's next prompt.
+                let through = if saw_token_count { copied_through } else { fallback_copied_through };
+                if through.is_some_and(|end| ts > end && human_messages.last().is_some_and(|m| m.ts <= end)) {
+                    last_user = None;
+                }
+                last_user = codex_prompt(last_user.take(), top_type == "event_msg", text);
+                if let Some((_, text)) = &last_user {
+                    human_messages.push(build_human_msg_event(ts, None, text));
+                }
+            }
+        }
     })?;
 
-    if token_events.is_empty() && !fallback_token_events.is_empty() {
+    if !saw_token_count {
         token_events = fallback_token_events;
+        copied_through = fallback_copied_through;
+    }
+    // The child's prompt can follow the last copied usage by only a few
+    // milliseconds. Filter before global tool-id deduplication.
+    if let Some(end) = copied_through {
+        human_messages.retain(|m| m.ts > end);
+        tool_events.retain(|t| t.ts > end);
     }
 
     if is_subagent {
@@ -1508,12 +1619,16 @@ fn parse_codex_recap_file(
         .trim_end_matches(".zst")
         .trim_end_matches(".jsonl")
         .to_owned();
-    let session_key: Arc<str> = Arc::from(format!("codex:{}", session_id.unwrap_or(raw_stem)));
+    let session_key: Arc<str> = Arc::from(format!("codex:{}", session_id.as_deref().unwrap_or(&raw_stem)));
 
     Ok(CachedRecapFile {
         provider: ProviderKind::Codex,
         is_subagent,
+        claude_sdk: false,
         session_key,
+        codex_stem: Some(raw_stem),
+        archive_session_day: session_day.filter(|d| token_events.iter().any(|e| e.ts.date_naive() == *d))
+            .or_else(|| token_events.first().map(|ev| ev.ts.date_naive())),
         token_events,
         tool_events,
         human_messages,
@@ -1525,8 +1640,10 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
     let fallback_ts = DateTime::<Utc>::from(stamp.modified);
     let mut token_events = Vec::new();
     let mut tool_events = Vec::new();
+    let mut calls = Vec::new();
     let mut human_messages = Vec::new();
     let mut saw_activity = false;
+    let mut saw_user_input = false;
 
     read_transcript_lines(path, false, |line| {
         let has_tokens = line.contains("_tokens");
@@ -1534,10 +1651,10 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
         let is_generic = line.contains("\"GENERIC\"");
 
         // Fast-path huge GENERIC tool-output lines (multi-GB across transcripts) without DOM parsing
-        if is_generic && !is_user && !has_tokens {
-            if (line.contains("\"type\":\"GENERIC\"") || line.contains("\"type\": \"GENERIC\""))
-                && (line.contains("\"source\":\"MODEL\"") || line.contains("\"source\": \"MODEL\""))
-            {
+        if is_generic && !is_user && !has_tokens
+            && (line.contains("\"type\":\"GENERIC\"") || line.contains("\"type\": \"GENERIC\""))
+        {
+            if calls.is_empty() && (line.contains("\"source\":\"MODEL\"") || line.contains("\"source\": \"MODEL\"")) {
                 saw_activity = true;
                 let ts = fast_json_str(line, "\"created_at\"")
                     .and_then(parse_rfc3339_utc)
@@ -1554,6 +1671,19 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
 
         // Fast-path large PLANNER_RESPONSE lines without parsing multi-KB markdown content
         if is_planner && !is_user && line.len() > 4096 {
+            if line.contains("\"tool_calls\"") {
+                #[derive(Deserialize)]
+                struct Planner {
+                    tool_calls: Vec<serde::de::IgnoredAny>,
+                }
+                if let Ok(row) = serde_json::from_str::<Planner>(line) && !row.tool_calls.is_empty() {
+                    saw_activity = true;
+                    let ts = fast_json_str(line, "\"created_at\"").and_then(parse_rfc3339_utc).unwrap_or(fallback_ts);
+                    for _ in row.tool_calls {
+                        calls.push(ToolEvent { ts, tool_id: None });
+                    }
+                }
+            }
             let input = fast_json_u64(line, "\"input_tokens\"");
             let output = fast_json_u64(line, "\"output_tokens\"");
             let read = fast_json_u64(line, "\"cache_read_tokens\"");
@@ -1598,17 +1728,20 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
 
         if kind == "USER_INPUT" {
             saw_activity = true;
-            let injected = v
-                .get("source")
-                .and_then(Value::as_str)
-                .is_some_and(|src| src != "USER_EXPLICIT");
-            if !injected
+            let explicit = v.get("source").and_then(Value::as_str).is_none_or(|src| src == "USER_EXPLICIT");
+            saw_user_input |= explicit;
+            if explicit
                 && let Some(content) = v.get("content")
-                && let Some(text) = extract_codex_user_text(content)
+                && let Some(text) = extract_codex_user_text(content, clean_human_text)
             {
                 human_messages.push(build_human_msg_event(ts, None, &text));
             }
-        } else if kind == "GENERIC"
+        } else if kind == "PLANNER_RESPONSE" && let Some(tools) = v.get("tool_calls").and_then(Value::as_array) {
+            saw_activity |= !tools.is_empty();
+            for _ in tools {
+                calls.push(ToolEvent { ts, tool_id: None });
+            }
+        } else if kind == "GENERIC" && calls.is_empty()
             && v.get("source").and_then(Value::as_str) == Some("MODEL")
         {
             saw_activity = true;
@@ -1647,6 +1780,10 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
         }
     })?;
 
+    // Older logs have only the GENERIC results. Progress rows can outnumber actual calls.
+    if !calls.is_empty() {
+        tool_events = calls;
+    }
     let fallback_estimate = if token_events.is_empty() && saw_activity && stamp.len > 0 {
         let total = (stamp.len / 3).max(500);
         let output = total / 5;
@@ -1681,8 +1818,11 @@ fn parse_antigravity_recap_file(path: &Path, stamp: FileStamp) -> io::Result<Cac
 
     Ok(CachedRecapFile {
         provider: ProviderKind::Antigravity,
-        is_subagent: false,
+        is_subagent: !saw_user_input,
+        claude_sdk: false,
         session_key: Arc::from(format!("antigravity:{conv_id}")),
+        codex_stem: None,
+        archive_session_day: token_events.first().or(fallback_estimate.as_ref()).map(|ev| ev.ts.date_naive()),
         token_events,
         tool_events,
         human_messages,
@@ -1791,13 +1931,13 @@ pub(crate) fn discover_local_transcripts(home: &Path) -> Vec<DiscoveredFile> {
         &mut out,
     );
 
-    // 2. OpenAI Codex (active sessions + archived .jsonl / .jsonl.zst)
+    // 2. OpenAI Codex (active and archived .jsonl / .jsonl.zst)
     collect_matching_files(
         &home.join(".codex/sessions"),
         5,
         ProviderKind::Codex,
         SourceBucket::Codex,
-        false,
+        true,
         &mut out,
     );
     collect_matching_files(
@@ -1808,6 +1948,13 @@ pub(crate) fn discover_local_transcripts(home: &Path) -> Vec<DiscoveredFile> {
         true,
         &mut out,
     );
+
+    // During compression or restore both names may be visible, including across the two roots.
+    let plain: HashSet<_> = out.iter()
+        .filter(|f| f.provider == ProviderKind::Codex && !f.is_zst)
+        .filter_map(|f| f.path.file_name().map(|s| s.to_owned()))
+        .collect();
+    out.retain(|f| !f.is_zst || f.path.file_stem().is_none_or(|s| !plain.contains(s)));
 
     // 3. Antigravity (IDE + CLI stores)
     collect_antigravity_store(
@@ -1834,22 +1981,6 @@ pub(crate) fn provider_id(p: ProviderKind) -> &'static str {
         ProviderKind::Codex => "codex",
         ProviderKind::Antigravity => "antigravity",
     }
-}
-
-fn in_range_local(
-    dt_utc: DateTime<Utc>,
-    range: RecapRange,
-    now_local: DateTime<Local>,
-) -> Option<DateTime<Local>> {
-    let local = dt_utc.with_timezone(&Local);
-    let keep = match range {
-        RecapRange::Year => local.year() == now_local.year(),
-        RecapRange::Days30 => local.date_naive() >= now_local.date_naive() - Duration::days(29),
-        RecapRange::Days90 => local.date_naive() >= now_local.date_naive() - Duration::days(89),
-        RecapRange::Days365 => local.date_naive() >= now_local.date_naive() - Duration::days(364),
-        RecapRange::All => true,
-    };
-    keep.then_some(local)
 }
 
 fn longest_streak(dates: &BTreeSet<NaiveDate>) -> u32 {
@@ -1891,8 +2022,8 @@ pub fn compute_local_recap(
     let Some(home) = dirs::home_dir() else {
         return compute_local_recap_in(Path::new("/nonexistent"), range, ctx, Local::now());
     };
-    static CACHE: OnceLock<Mutex<RecapCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
+    static CACHE: OnceLock<RecapCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(RecapCache::default);
     compute_local_recap_with_cache(&home, range, ctx, Local::now(), cache)
 }
 
@@ -1902,7 +2033,7 @@ pub fn compute_local_recap_in(
     ctx: &RecapAccountContext,
     now_local: DateTime<Local>,
 ) -> RecapResponse {
-    let cache = Mutex::new(RecapCache::default());
+    let cache = RecapCache::default();
     compute_local_recap_with_cache(home, range, ctx, now_local, &cache)
 }
 
@@ -1912,20 +2043,20 @@ fn compute_local_recap_with_cache(
     range: RecapRange,
     ctx: &RecapAccountContext,
     now_local: DateTime<Local>,
-    cache_lock: &Mutex<RecapCache>,
+    cache: &RecapCache,
 ) -> RecapResponse {
     let started = Instant::now();
     let discovered = discover_local_transcripts(home);
     let mut scanned = RecapFilesScanned::default();
 
     let mut slots: Vec<Option<Arc<CachedRecapFile>>> = vec![None; discovered.len()];
-    let mut to_parse: Vec<(usize, DiscoveredFile)> = Vec::new();
-    let mut next_map = HashMap::with_capacity(discovered.len());
-
+    let mut to_parse = Vec::new();
+    let cached = |files: &HashMap<PathBuf, CacheSlot>, item: &DiscoveredFile| {
+        files.get(&item.path).filter(|slot| slot.stamp == item.stamp).map(|slot| Arc::clone(&slot.file))
+    };
     {
-        // Read without draining so a concurrent recap still hits the cache while this one parses.
-        let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        for (idx, item) in discovered.into_iter().enumerate() {
+        let files = cache.files.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, item) in discovered.iter().enumerate() {
             match item.bucket {
                 SourceBucket::Claude => scanned.claude += 1,
                 SourceBucket::Codex => scanned.codex += 1,
@@ -1935,19 +2066,29 @@ fn compute_local_recap_with_cache(
             }
             scanned.total += 1;
 
-            if let Some(existing) = cache.files.get(&item.path)
-                && existing.stamp == item.stamp
-            {
-                let file = Arc::clone(&existing.file);
-                slots[idx] = Some(Arc::clone(&file));
-                next_map.insert(item.path, CacheSlot { stamp: item.stamp, file });
-            } else {
+            let modified = last_written_day(item.stamp.modified.into(), &now_local.timezone());
+            if modified < now_local.date_naive() && !date_in_range(modified, range, now_local.date_naive()) {
+                continue;
+            }
+            slots[idx] = cached(&files, item);
+            if slots[idx].is_none() {
                 to_parse.push((idx, item));
             }
         }
     }
 
     if !to_parse.is_empty() {
+        #[cfg(test)]
+        if let Some(barrier) = &cache.on_miss { barrier.wait(); }
+        // Only misses wait. Another range may have populated some or all of them meanwhile.
+        let _parse = cache.parse_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let files = cache.files.lock().unwrap_or_else(|e| e.into_inner());
+            to_parse.retain(|(idx, item)| {
+                slots[*idx] = cached(&files, item);
+                slots[*idx].is_none()
+            });
+        }
         type ParsedRecapSlot = (usize, PathBuf, FileStamp, Arc<CachedRecapFile>);
         // LPT scheduling: parse largest transcripts first across worker threads
         to_parse.sort_by_key(|a| std::cmp::Reverse(a.1.stamp.len));
@@ -1973,6 +2114,8 @@ fn compute_local_recap_with_cache(
                             break;
                         }
                         let (slot_idx, item) = &work[i];
+                        #[cfg(test)]
+                        cache.parses.fetch_add(1, Ordering::Relaxed);
                         let parsed = match item.provider {
                             ProviderKind::Claude => parse_claude_recap_file(&item.path, item.stamp),
                             ProviderKind::Codex => {
@@ -1995,20 +2138,17 @@ fn compute_local_recap_with_cache(
             }
         });
 
+        let paths: HashSet<_> = discovered.iter().map(|f| f.path.as_path()).collect();
+        let mut files = cache.files.lock().unwrap_or_else(|e| e.into_inner());
+        files.retain(|path, _| paths.contains(path.as_path()));
         for (slot_idx, path, stamp, arc) in parsed_results
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
         {
             slots[slot_idx] = Some(Arc::clone(&arc));
-            next_map.insert(path, CacheSlot { stamp, file: arc });
+            files.insert(path, CacheSlot { stamp, file: arc });
         }
     }
-
-    let previous = {
-        let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut cache.files, next_map)
-    };
-    drop(previous);
 
     let parsed_files: Vec<Arc<CachedRecapFile>> = slots.into_iter().flatten().collect();
 
@@ -2044,14 +2184,19 @@ struct ProviderTotals {
     anger: u32,
 }
 
-fn date_in_range(date: NaiveDate, range: RecapRange, now_local: DateTime<Local>) -> bool {
+fn date_in_range(date: NaiveDate, range: RecapRange, today: NaiveDate) -> bool {
     match range {
-        RecapRange::Year => date.year() == now_local.year(),
-        RecapRange::Days30 => date >= now_local.date_naive() - Duration::days(29),
-        RecapRange::Days90 => date >= now_local.date_naive() - Duration::days(89),
-        RecapRange::Days365 => date >= now_local.date_naive() - Duration::days(364),
+        RecapRange::Year => date.year() == today.year(),
+        RecapRange::Days30 => date >= today - Duration::days(29),
+        RecapRange::Days90 => date >= today - Duration::days(89),
+        RecapRange::Days365 => date >= today - Duration::days(364),
         RecapRange::All => true,
     }
+}
+
+/// The later of the local and the UTC day, because the archive is compared by UTC days.
+fn last_written_day<Tz: chrono::TimeZone>(modified: DateTime<Utc>, zone: &Tz) -> NaiveDate {
+    modified.date_naive().max(modified.with_timezone(zone).date_naive())
 }
 
 fn provider_from_str(s: &str) -> Option<ProviderKind> {
@@ -2063,10 +2208,14 @@ fn provider_from_str(s: &str) -> Option<ProviderKind> {
     }
 }
 
-type DayProviderStats = (u64, f64, HashSet<Arc<str>>);
-type DayProviderMap = HashMap<(NaiveDate, ProviderKind), DayProviderStats>;
+type DayTokens = HashMap<(NaiveDate, ProviderKind), u64>;
 type TimelineBucket = (String, u64, u64, u64);
-type ClaudeRevisionEntry = (DateTime<Local>, u64, u64, f64, Arc<str>);
+
+#[derive(Default)]
+struct UtcUsage {
+    providers: HashMap<(NaiveDate, ProviderKind), (u64, f64, usize)>,
+    models: HashMap<(NaiveDate, ProviderKind, Arc<str>), u64>,
+}
 
 /// Merges rotated/deleted daily local rollups preserved in `nocap/history.json`
 /// taking strictly positive per-(day, provider) deltas so nothing is ever double-counted.
@@ -2074,9 +2223,9 @@ type ClaudeRevisionEntry = (DateTime<Local>, u64, u64, f64, Arc<str>);
 fn merge_archived_history(
     home: &Path,
     range: RecapRange,
-    now_local: DateTime<Local>,
-    scanned_day_prov: &mut DayProviderMap,
-    scanned_day_model: &HashMap<(NaiveDate, ProviderKind, Arc<str>), u64>,
+    today: NaiveDate,
+    scanned: &UtcUsage,
+    local_tokens: &mut DayTokens,
     by_provider: &mut HashMap<ProviderKind, ProviderTotals>,
     by_model: &mut HashMap<Arc<str>, u64>,
     any_dates: &mut BTreeSet<NaiveDate>,
@@ -2096,7 +2245,7 @@ fn merge_archived_history(
         let Ok(date) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") else {
             continue;
         };
-        if !date_in_range(date, range, now_local) {
+        if !date_in_range(date, range, today) {
             continue;
         }
         let mut recovered_providers: HashSet<ProviderKind> = HashSet::new();
@@ -2111,9 +2260,9 @@ fn merge_archived_history(
                 if arch_tok == 0 && arch_sess == 0 {
                     continue;
                 }
-                let (scan_tok, scan_usd, scan_sess) = scanned_day_prov
+                let (scan_tok, scan_usd, scan_sess) = scanned.providers
                     .get(&(date, kind))
-                    .map(|(t, u, s)| (*t, *u, s.len()))
+                    .copied()
                     .unwrap_or((0, 0.0, 0));
 
                 if arch_tok > scan_tok {
@@ -2124,9 +2273,8 @@ fn merge_archived_history(
                     p.tokens = p.tokens.saturating_add(delta_tok);
                     p.api_usd += delta_usd;
                     p.archived_extra_sessions = p.archived_extra_sessions.saturating_add(delta_sess);
-                    let dp = scanned_day_prov.entry((date, kind)).or_default();
-                    dp.0 = dp.0.saturating_add(delta_tok);
-                    dp.1 += delta_usd;
+                    let dp = local_tokens.entry((date, kind)).or_default();
+                    *dp = dp.saturating_add(delta_tok);
                     any_dates.insert(date);
                     recovered_providers.insert(kind);
                 }
@@ -2135,6 +2283,7 @@ fn merge_archived_history(
         if !recovered_providers.is_empty()
             && let Some(models_obj) = day_val.get("models").and_then(Value::as_object)
         {
+            let mut archived_models = HashMap::<(ProviderKind, Arc<str>), u64>::new();
             for mv in models_obj.values() {
                 let Some(kind) = mv
                     .get("provider")
@@ -2151,7 +2300,10 @@ fn merge_archived_history(
                 };
                 let arch_m_tok = mv.get("tokens").and_then(Value::as_u64).unwrap_or(0);
                 let model_name: Arc<str> = Arc::from(clean_model_name(model_raw));
-                let scan_m_tok = scanned_day_model
+                *archived_models.entry((kind, model_name)).or_default() += arch_m_tok;
+            }
+            for ((kind, model_name), arch_m_tok) in archived_models {
+                let scan_m_tok = scanned.models
                     .get(&(date, kind, Arc::clone(&model_name)))
                     .copied()
                     .unwrap_or(0);
@@ -2164,11 +2316,11 @@ fn merge_archived_history(
 }
 
 fn build_provider_timeline(
-    day_prov: &DayProviderMap,
+    day_prov: &DayTokens,
 ) -> Vec<TimelineBucket> {
     let mut min_date: Option<NaiveDate> = None;
     let mut max_date: Option<NaiveDate> = None;
-    for (&(d, _), (tok, _, _)) in day_prov {
+    for (&(d, _), tok) in day_prov {
         if *tok == 0 {
             continue;
         }
@@ -2188,7 +2340,7 @@ fn build_provider_timeline(
     let mut buckets: BTreeMap<(i32, u32, u32), TimelineBucket> = BTreeMap::new();
     let multi_year = first.year() != last.year();
 
-    for (&(d, prov), (tok, _, _)) in day_prov {
+    for (&(d, prov), tok) in day_prov {
         if *tok == 0 {
             continue;
         }
@@ -2236,26 +2388,41 @@ fn build_provider_timeline(
     out
 }
 
-fn aggregate_recap(
+fn aggregate_recap<Tz: chrono::TimeZone>(
     home: &Path,
     files: &[Arc<CachedRecapFile>],
     range: RecapRange,
     ctx: &RecapAccountContext,
-    now_local: DateTime<Local>,
+    now_local: DateTime<Tz>,
     guard: &PrivacyGuard,
 ) -> RecapPayload {
-    // Global deduplication across files for Claude revisions & duplicated tool/message IDs
-    let mut claude_msg_tokens: HashMap<Arc<str>, ClaudeRevisionEntry> =
-        HashMap::new();
+    let today = now_local.date_naive();
+    let zone = now_local.timezone();
+    let in_range = |ts: DateTime<Utc>| {
+        let local = ts.with_timezone(&zone);
+        date_in_range(local.date_naive(), range, today).then_some(local)
+    };
+
+    // Select revisions once, before either UTC archive comparison or local range filtering.
+    let mut claude_msg_tokens: HashMap<&str, &TokenEvent> = HashMap::new();
+    for file in files.iter().filter(|f| f.provider == ProviderKind::Claude) {
+        for ev in &file.token_events {
+            if let Some(mid) = ev.message_id.as_deref() {
+                let best = claude_msg_tokens.entry(mid).or_insert(ev);
+                if ev.output > best.output || ev.total > best.total {
+                    *best = ev;
+                }
+            }
+        }
+    }
     let mut seen_tool_ids: HashSet<Arc<str>> = HashSet::new();
     let mut seen_msg_uuids: HashSet<Arc<str>> = HashSet::new();
-    let mut seen_codex_sessions: HashSet<Arc<str>> = HashSet::new();
+    let mut seen_codex_sessions = HashSet::new();
 
     let mut by_provider: HashMap<ProviderKind, ProviderTotals> = HashMap::new();
     let mut by_model: HashMap<Arc<str>, u64> = HashMap::new();
-    let mut scanned_day_prov: DayProviderMap =
-        HashMap::new();
-    let mut scanned_day_model: HashMap<(NaiveDate, ProviderKind, Arc<str>), u64> = HashMap::new();
+    let mut scanned = UtcUsage::default();
+    let mut local_tokens = DayTokens::new();
     let mut session_msg_counts: HashMap<Arc<str>, u32> = HashMap::new();
 
     let mut msg_dates: BTreeSet<NaiveDate> = BTreeSet::new();
@@ -2276,77 +2443,50 @@ fn aggregate_recap(
     let mut best_quote: Option<(u32, usize, String)> = None;
 
     for file in files {
-        // Avoid double-counting if a Codex session appears in both sessions/ and archived_sessions/
-        if file.provider == ProviderKind::Codex && !seen_codex_sessions.insert(Arc::clone(&file.session_key)) {
+        // A thread may have multiple segments, each mirrored in archived_sessions/.
+        if let Some(stem) = &file.codex_stem && !seen_codex_sessions.insert(stem) {
             continue;
         }
 
+        let program = file.claude_sdk && file.human_messages.len() <= 1
+            && !file.session_key.strip_prefix("claude:").is_some_and(|id| ctx.own_claude_sessions.contains(id));
+        let human_chat = !file.is_subagent && !program;
         let mut file_has_in_range = false;
 
-        // 1. Token events
-        let mut file_had_tokens = false;
-        for ev in &file.token_events {
-            let Some(local) = in_range_local(ev.ts, range, now_local) else {
-                continue;
-            };
-            file_has_in_range = true;
-            file_had_tokens = true;
-            any_dates.insert(local.date_naive());
-
-            if file.provider == ProviderKind::Claude
-                && let Some(mid) = &ev.message_id
-            {
-                let entry = claude_msg_tokens.entry(Arc::clone(mid)).or_insert_with(|| {
-                    (local, ev.total, ev.output, ev.usd, Arc::clone(&ev.model))
-                });
-                if ev.output > entry.2 || ev.total > entry.1 {
-                    *entry = (local, ev.total, ev.output, ev.usd, Arc::clone(&ev.model));
-                }
-            } else {
-                let day = local.date_naive();
-                let p = by_provider.entry(file.provider).or_default();
-                p.tokens = p.tokens.saturating_add(ev.total);
-                p.out_tokens = p.out_tokens.saturating_add(ev.output);
-                p.api_usd += ev.usd;
-                *by_model.entry(Arc::clone(&ev.model)).or_default() += ev.total;
-                let dp = scanned_day_prov.entry((day, file.provider)).or_default();
-                dp.0 = dp.0.saturating_add(ev.total);
-                dp.1 += ev.usd;
-                if !file.is_subagent {
-                    dp.2.insert(Arc::clone(&file.session_key));
-                }
-                *scanned_day_model
-                    .entry((day, file.provider, Arc::clone(&ev.model)))
-                    .or_default() += ev.total;
-            }
+        // Analytics counts one session per contributing file, including headless runs.
+        if let Some(day) = file.archive_session_day {
+            scanned.providers.entry((day, file.provider)).or_default().2 += 1;
         }
+        for ev in file.token_events.iter().chain(&file.fallback_estimate) {
+            let local = in_range(ev.ts);
+            file_has_in_range |= local.is_some();
+            if let Some(mid) = ev.message_id.as_deref()
+                && let Some(best) = claude_msg_tokens.get(mid)
+                && !std::ptr::eq(*best, ev)
+            {
+                continue;
+            }
+            let utc_day = ev.ts.date_naive();
+            let dp = scanned.providers.entry((utc_day, file.provider)).or_default();
+            dp.0 = dp.0.saturating_add(ev.total);
+            dp.1 += ev.usd;
+            *scanned.models.entry((utc_day, file.provider, Arc::clone(&ev.model))).or_default() += ev.total;
 
-        if !file_had_tokens
-            && let Some(est) = &file.fallback_estimate
-            && let Some(local) = in_range_local(est.ts, range, now_local)
-        {
-            file_has_in_range = true;
+            let Some(local) = local else { continue };
             let day = local.date_naive();
             any_dates.insert(day);
             let p = by_provider.entry(file.provider).or_default();
-            p.tokens = p.tokens.saturating_add(est.total);
-            p.out_tokens = p.out_tokens.saturating_add(est.output);
-            p.api_usd += est.usd;
-            *by_model.entry(Arc::clone(&est.model)).or_default() += est.total;
-            let dp = scanned_day_prov.entry((day, file.provider)).or_default();
-            dp.0 = dp.0.saturating_add(est.total);
-            dp.1 += est.usd;
-            if !file.is_subagent {
-                dp.2.insert(Arc::clone(&file.session_key));
-            }
-            *scanned_day_model
-                .entry((day, file.provider, Arc::clone(&est.model)))
-                .or_default() += est.total;
+            p.tokens = p.tokens.saturating_add(ev.total);
+            p.out_tokens = p.out_tokens.saturating_add(ev.output);
+            p.api_usd += ev.usd;
+            *by_model.entry(Arc::clone(&ev.model)).or_default() += ev.total;
+            let tokens = local_tokens.entry((day, file.provider)).or_default();
+            *tokens = tokens.saturating_add(ev.total);
         }
 
         // 2. Tool calls
         for ev in &file.tool_events {
-            let Some(local) = in_range_local(ev.ts, range, now_local) else {
+            let Some(local) = in_range(ev.ts) else {
                 continue;
             };
             if let Some(tid) = &ev.tool_id
@@ -2360,17 +2500,17 @@ fn aggregate_recap(
         }
 
         // 3. Human messages (excluded for subagents/background workers)
-        if !file.is_subagent {
+        if human_chat {
             for msg in &file.human_messages {
-                let Some(local) = in_range_local(msg.ts, range, now_local) else {
+                let Some(local) = in_range(msg.ts) else {
                     continue;
                 };
+                file_has_in_range = true;
                 if let Some(uid) = &msg.uuid
                     && !seen_msg_uuids.insert(Arc::clone(uid))
                 {
                     continue;
                 }
-                file_has_in_range = true;
                 let date = local.date_naive();
                 msg_dates.insert(date);
                 any_dates.insert(date);
@@ -2402,6 +2542,7 @@ fn aggregate_recap(
                 }
 
                 thanks_total += msg.thanks_hits;
+                if ctx.omit_chat_text { continue; }
 
                 if let Some(end_idx) = msg.ending {
                     ending_counts[end_idx as usize] += 1;
@@ -2439,7 +2580,7 @@ fn aggregate_recap(
             }
         }
 
-        if file_has_in_range && !file.is_subagent {
+        if file_has_in_range && human_chat {
             by_provider
                 .entry(file.provider)
                 .or_default()
@@ -2448,44 +2589,26 @@ fn aggregate_recap(
         }
     }
 
-    // Flush deduplicated Claude assistant token revisions
-    for (_mid, (local, total, output, usd, model)) in claude_msg_tokens {
-        let day = local.date_naive();
-        let p = by_provider.entry(ProviderKind::Claude).or_default();
-        p.tokens = p.tokens.saturating_add(total);
-        p.out_tokens = p.out_tokens.saturating_add(output);
-        p.api_usd += usd;
-        *by_model.entry(Arc::clone(&model)).or_default() += total;
-        let dp = scanned_day_prov
-            .entry((day, ProviderKind::Claude))
-            .or_default();
-        dp.0 = dp.0.saturating_add(total);
-        dp.1 += usd;
-        *scanned_day_model
-            .entry((day, ProviderKind::Claude, model))
-            .or_default() += total;
-    }
-
     // Recover any rotated/deleted local logs preserved in nocap's permanent history.json archive
     merge_archived_history(
         home,
         range,
-        now_local,
-        &mut scanned_day_prov,
-        &scanned_day_model,
+        today,
+        &scanned,
+        &mut local_tokens,
         &mut by_provider,
         &mut by_model,
         &mut any_dates,
     );
 
     // Build compact adaptive stacked timeline: [label, claude_tok, codex_tok, antigravity_tok]
-    let timeline = build_provider_timeline(&scanned_day_prov);
+    let timeline = build_provider_timeline(&local_tokens);
 
     // Combine provider rollups
     let mut providers_vec: Vec<(String, u64, u32, u32, u32, u32)> = by_provider
         .iter()
         .filter(|(_, t)| {
-            t.tokens > 0 || t.messages > 0 || !t.sessions.is_empty() || t.archived_extra_sessions > 0
+            t.tokens > 0 || t.messages > 0 || t.tools > 0 || !t.sessions.is_empty() || t.archived_extra_sessions > 0
         })
         .map(|(&kind, t)| {
             (
@@ -2654,6 +2777,430 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    fn test_home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!("nocap-recap-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn stamp(path: &Path) -> FileStamp {
+        FileStamp::from_metadata(fs::metadata(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn recap_counts_typed_text_cards_and_real_calls_once() {
+        let home = test_home();
+        let path = home.join("chat.jsonl");
+        fs::write(&path, concat!(
+            r#"{"type":"user","message":{"content":"tool_result"}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"skip"},{"type":"text","text":"retry"}]}}"#, "\n",
+        )).unwrap();
+        let claude = parse_claude_recap_file(&path, stamp(&path)).unwrap();
+        assert_eq!(claude.human_messages.len(), 2);
+        let typed = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"function_call"}}"#;
+        let call = r#"{"timestamp":"2026-07-01T10:00:00Z","type":"response_item","payload":{"type":"function_call","call_id":"c","name":"request_user_input","arguments":{"questions":[{"id":"q","question":"Which?"},{"id":"s","question":"PIN?","isSecret":true}]}}}"#;
+        let other = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"other","output":{"answers":{"q":{"answers":["skip"]}}}}}"#;
+        let reply = r#"{"timestamp":"2026-07-01T10:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"answers":{"q":{"answers":["user_note: > blue"]},"s":{"answers":["hidden"]}}}}}"#;
+        fs::write(&path, [typed, call, other, reply, call, reply].join("\n")).unwrap();
+        let codex = parse_codex_recap_file(&path, false, stamp(&path)).unwrap();
+        assert_eq!(codex.human_messages.len(), 2);
+        assert_eq!(codex.human_messages[1].short_candidate.as_deref(), Some("> blue"));
+        assert_eq!(codex.human_messages[0].char_len, "function_call".len());
+        let plan = serde_json::json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run"}],"output_tokens":7,"content":"a".repeat(5000)});
+        let progress = r#"{"type":"GENERIC","source":"MODEL","status":"RUNNING"}"#;
+        let done = r#"{"type":"GENERIC","source":"MODEL","status":"DONE"}"#;
+        fs::write(&path, format!("{plan}\n{progress}\n{done}\n")).unwrap();
+        let ag = parse_antigravity_recap_file(&path, stamp(&path)).unwrap();
+        let files = [Arc::new(claude), Arc::new(codex), Arc::new(ag)];
+        let p = aggregate_recap(&home, &files, RecapRange::All, &RecapAccountContext::default(),
+            Local::now(), &PrivacyGuard::new(Some(&home), &[]));
+        assert_eq!((p.messages, p.tools, p.tokens, p.out_tokens), (4, 2, 7, 7));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_recap_cuts_prompts_at_the_last_copied_usage_for_both_formats() {
+        use serde_json::json;
+        let home = test_home();
+        let path = home.join("fork.jsonl");
+        let read = |rows: &[Value]| {
+            fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+            parse_codex_recap_file(&path, false, stamp(&path)).unwrap()
+        };
+        let at = "2026-12-05T10:00:00.084Z";
+        let copy = "2026-12-05T10:00:00.086Z";
+        let prompt = "2026-12-05T10:00:00.120Z";
+        let later = "2026-12-05T10:00:10Z";
+        let meta = |payload: Value| json!({"timestamp":at,"type":"session_meta","payload":payload});
+        let header = |n: u64| meta(json!({"forked_from_id":"parent","parent_thread_id":"parent","subagent_history_start_ordinal":n}));
+        let user = |ts: &str, text: &str| json!({"timestamp":ts,"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let call = |ts: &str, id: &str| json!({"timestamp":ts,"type":"response_item","payload":{"type":"function_call","call_id":id,"name":"shell"}});
+        for fallback in [false, true] {
+            let usage = |ts: &str, total: u64, last: u64| {
+                let counts = |n: u64| json!({"total_tokens":n,"output_tokens":n/10});
+                if fallback {
+                    json!({"timestamp":ts,"type":"token_usage_record","payload":{"thread_token_usage":counts(total),"last_token_usage":counts(last)}})
+                } else {
+                    json!({"timestamp":ts,"type":"event_msg","payload":{"type":"token_count","info":{
+                        "total_token_usage":counts(total),"last_token_usage":counts(last)}}})
+                }
+            };
+            let a = read(&[header(8), usage(copy, 200, 200), user(copy, "old"), call(copy, "old"),
+                usage(copy, 300, 100), user(prompt, "new"), call(prompt, "new"), usage(later, 330, 30)]);
+            assert_eq!((a.human_messages.len(), a.tool_events.len(), a.token_events.len()), (1, 1, 1));
+            assert_eq!(a.human_messages[0].short_candidate.as_deref(), Some("new"));
+            assert_eq!(a.tool_events[0].tool_id.as_deref(), Some("new"));
+            assert_eq!((a.token_events[0].total, a.token_events[0].output), (30, 3));
+
+            let b = read(&[header(5), user(at, "old"), usage(at, 480000, 14000), call(at, "old"), usage(at, 500000, 20000)]);
+            assert!(b.human_messages.is_empty() && b.tool_events.is_empty() && b.token_events.is_empty());
+            assert!(b.archive_session_day.is_none());
+
+            let mirror = json!({"timestamp":prompt,"type":"response_item","payload":{"type":"message","role":"user","content":"again"}});
+            let child = read(&[header(5), usage(copy, 300, 100), user(copy, "again"), mirror, usage(later, 350, 20)]);
+            assert_eq!((child.human_messages.len(), child.token_events[0].total), (1, 50));
+
+            let fresh = read(&[meta(json!({"forked_from_id":"p"})), meta(json!({"id":"p"})), user(prompt, "new"),
+                usage("2026-12-05T10:00:01.084Z", 80, 80)]);
+            assert_eq!((fresh.human_messages.len(), fresh.token_events[0].total), (1, 80));
+            let base = read(&[meta(json!({"history_base":{"thread_id":"p"}})), user(prompt, "new"), usage(later, 950, 350)]);
+            assert_eq!((base.human_messages.len(), base.token_events[0].total, base.token_events[0].output), (1, 350, 35));
+        }
+        let primary = json!({"timestamp":at,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":100}}}});
+        let record = json!({"timestamp":later,"type":"token_usage_record","payload":{"thread_token_usage":{"total_tokens":200}}});
+        assert!(read(&[header(3), record, primary]).token_events.is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn recap_counts_only_the_matching_card_answer_without_the_question() {
+        let home = test_home();
+        let path = home.join("card.jsonl");
+        let call = r#"{"timestamp":"2026-12-05T10:00:00Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"q","arguments":"{\"questions\":[{\"id\":\"env\",\"question\":\"Target?\"}]}"}}"#;
+        let answer = r#"{"timestamp":"2026-12-05T10:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"q","output":"{\"answers\":{\"env\":{\"answers\":[\"dev\",\"user_note: noon\"]}}}"}}"#;
+        let other = answer.replace("\"q\"", "\"other\"");
+        fs::write(&path, format!("{call}\n{other}\n{answer}\n{answer}\n")).unwrap();
+        let f = parse_codex_recap_file(&path, false, stamp(&path)).unwrap();
+        assert_eq!((f.human_messages.len(), f.tool_events.len()), (1, 1));
+        assert_eq!(f.human_messages[0].short_candidate.as_deref(), Some("dev noon"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_inherited_usage_only_counts_the_first_request_and_subsequent_deltas() {
+        use serde_json::json;
+        let home = test_home();
+        let path = home.join("rollout.jsonl");
+        for fallback in [false, true] {
+            for marker in ["forked_from_id", "history_base", "parent_thread_id", "subagent_history_start_ordinal", "other"] {
+                for with_last in [true, false] {
+                    let meta = json!({"type":"session_meta","payload":{(marker):0}});
+                    let row = |n: u64| {
+                        let total = json!({"total_tokens":n,"input_tokens":n-20000,"cached_input_tokens":80000,"output_tokens":20000});
+                        let last = with_last.then(|| json!({"total_tokens":50000,"input_tokens":45000,"cached_input_tokens":10000,"output_tokens":5000}));
+                        if fallback {
+                            json!({"type":"token_usage_record","payload":{"thread_token_usage":total,"last_token_usage":last}})
+                        } else {
+                            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":total,"last_token_usage":last}}})
+                        }
+                    };
+                    fs::write(&path, format!("{meta}\n{}\n{}\n", row(300000), row(360000))).unwrap();
+                    let file = parse_codex_recap_file(&path, false, stamp(&path)).unwrap();
+                    let corrected = marker != "other" && with_last;
+                    assert_eq!(file.token_events.iter().map(|e| e.total).sum::<u64>(), if corrected { 110000 } else { 360000 });
+                    assert_eq!(file.token_events[0].output, if corrected { 5000 } else { 20000 });
+                    if corrected {
+                        assert_eq!(file.token_events[0].usd, estimate_cost_usd(ProviderKind::Codex, "gpt-6-codex", [35000, 5000, 10000, 0], 1.0, false));
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn active_compressed_codex_counts_once_and_plain_wins() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+        let home = test_home();
+        let active = home.join(".codex/sessions");
+        let archive = home.join(".codex/archived_sessions");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        let row = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":42}}}}"#;
+        let frame = compress_to_vec(row.as_bytes(), CompressionLevel::Fastest);
+        let name = "rollout-one.jsonl.zst";
+        let tokens = || compute_local_recap_in(&home, RecapRange::All, &RecapAccountContext::default(), Local::now()).payload.tokens;
+        fs::write(active.join(name), &frame).unwrap();
+        assert_eq!(tokens(), 42);
+        fs::write(archive.join(name), &frame).unwrap();
+        assert_eq!(tokens(), 42);
+        fs::write(active.join("rollout-one.jsonl"), row.replace("42", "65")).unwrap();
+        assert_eq!(tokens(), 65);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_segments_count_their_own_tokens_but_share_one_chat() {
+        let home = test_home();
+        let active = home.join(".codex/sessions");
+        fs::create_dir_all(&active).unwrap();
+        for (name, tokens) in [("thread", 300), ("thread_segment", 60)] {
+            let meta = r#"{"type":"session_meta","payload":{"id":"thread"}}"#;
+            let usage = serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":tokens}}}});
+            fs::write(active.join(format!("rollout-time-{name}.jsonl")), format!("{meta}\n{usage}\n")).unwrap();
+        }
+        let p = compute_local_recap_in(&home, RecapRange::All, &RecapAccountContext::default(), Local::now()).payload;
+        assert_eq!((p.tokens, p.sessions), (360, 1));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn archive_compares_utc_days_and_displays_local_days() {
+        use serde_json::json;
+        let home = test_home();
+        let dir = home.join("Library/Application Support/nocap");
+        fs::create_dir_all(&dir).unwrap();
+        let codex = home.join("codex.jsonl");
+        let claude = home.join("claude.jsonl");
+        fs::write(&codex, r#"{"timestamp":"2026-12-31T16:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":40}}}}"#).unwrap();
+        fs::write(&claude, concat!(
+            r#"{"timestamp":"2026-12-31T16:00:00Z","type":"assistant","message":{"id":"a","usage":{"output_tokens":10}}}"#, "\n",
+            r#"{"timestamp":"2026-12-31T16:00:01Z","type":"assistant","message":{"id":"a","usage":{"output_tokens":20}}}"#, "\n"
+        )).unwrap();
+        let files = [
+            Arc::new(parse_codex_recap_file(&codex, false, stamp(&codex)).unwrap()),
+            Arc::new(parse_claude_recap_file(&claude, stamp(&claude)).unwrap()),
+        ];
+        let zone = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let now = zone.with_ymd_and_hms(2026, 12, 31, 12, 0, 0).unwrap();
+        let compute = |extra: u64, range| {
+            let history = json!({"days":{"2026-12-31":{
+                "providers":{"claude":{"local_tokens":20+extra,"sessions":1},"codex":{"local_tokens":40,"sessions":1}},
+                "models":{"c":{"provider":"claude","model":"claude-sonnet","tokens":20+extra}}
+            }}});
+            fs::write(dir.join("history.json"), history.to_string()).unwrap();
+            aggregate_recap(&home, &files, range, &RecapAccountContext::default(), now, &PrivacyGuard::new(Some(&home), &[]))
+        };
+        let p = compute(0, RecapRange::All);
+        assert_eq!((p.tokens, p.sessions, p.days), (60, 2, 1));
+        assert!(p.providers.iter().all(|row| row.2 == 1));
+        assert_eq!(p.timeline, [("1/1".to_owned(), 20, 40, 0)]);
+        // Both requests are on New Year's Day locally, but present in the last UTC archive day.
+        let prior = compute(0, RecapRange::Year);
+        assert_eq!((prior.tokens, prior.sessions, prior.days), (0, 0, 0));
+        let p = compute(7, RecapRange::All);
+        assert_eq!((p.tokens, p.sessions, p.days), (67, 2, 2));
+        assert_eq!(p.timeline[0], ("12/31".to_owned(), 7, 0, 0));
+        assert!(p.models.contains(&("claude-sonnet".to_owned(), 27)));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_repeat_prompts_only_drop_adjacent_mirrors() {
+        let home = test_home();
+        let path = home.join("chat.jsonl");
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"계속"}}"#;
+        let event = r#"{"type":"event_msg","payload":{"type":"user_message","message":"계속"}}"#;
+        let reply = r#"{"type":"event_msg","payload":{"type":"agent_message","message":"네"}}"#;
+        let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-6-codex"}}"#;
+        for rows in [vec![user], vec![event, user], vec![user, event], vec![user, started, context, event]] {
+            let exchange = format!("{}\n{reply}\n", rows.join("\n"));
+            fs::write(&path, exchange.repeat(2)).unwrap();
+            assert_eq!(parse_codex_recap_file(&path, false, stamp(&path)).unwrap().human_messages.len(), 2);
+        }
+        fs::write(&path, format!("{user}\n{event}\n{user}\n{user}\n{reply}\n{event}")).unwrap();
+        assert_eq!(parse_codex_recap_file(&path, false, stamp(&path)).unwrap().human_messages.len(), 4);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn recap_includes_only_queued_human_prompts_and_codex_answers() {
+        let home = test_home();
+        let path = home.join("chat.jsonl");
+        fs::write(&path, concat!(
+            r#"{"type":"user","message":{"content":"first"}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"skip"}]}}"#, "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":[{"type":"text","text":"queued"}]}}"#, "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"skip"}}"#, "\n",
+            r#"{"type":"attachment","isSidechain":true,"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"skip"}}"#, "\n",
+            r#"{"type":"user","message":{"content":"[Request interrupted by user for tool use]"}}"#, "\n"
+        )).unwrap();
+        let file = parse_claude_recap_file(&path, stamp(&path)).unwrap();
+        assert_eq!(file.human_messages.len(), 2);
+        assert_eq!(file.human_messages[1].short_candidate.as_deref(), Some("queued"));
+        let block = "<send_user_message_question_reply>\n[{\"question\":\"Which?\",\"answer\":\"one\"},{\"question\":\"Next?\",\"answer\":\"two\"}]\n</send_user_message_question_reply>";
+        let row = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":block}]}});
+        let bad = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>bad</send_user_message_question_reply>"}});
+        fs::write(&path, format!("{row}\n{bad}")).unwrap();
+        let file = parse_codex_recap_file(&path, false, stamp(&path)).unwrap();
+        assert_eq!(file.human_messages.len(), 1);
+        assert_eq!(file.human_messages[0].short_candidate.as_deref(), Some("one two"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_only_explicit_input_makes_a_chat() {
+        let home = test_home();
+        for i in 0..4 {
+            let dir = home.join(format!(".gemini/antigravity/brain/{i}/.system_generated/logs"));
+            fs::create_dir_all(&dir).unwrap();
+            let source = if i == 0 { "USER_EXPLICIT" } else { "MODEL" };
+            let row = serde_json::json!({"type":"USER_INPUT","source":source,"content":"hello"});
+            fs::write(dir.join("transcript.jsonl"), format!("{row}\n{}\n", r#"{"type":"PLANNER_RESPONSE","input_tokens":30}"#)).unwrap();
+        }
+        let p = compute_local_recap_in(&home, RecapRange::All, &RecapAccountContext::default(), Local::now()).payload;
+        assert_eq!((p.sessions, p.messages, p.tokens), (1, 1, 120));
+        let path = home.join(".gemini/antigravity/brain/1/.system_generated/logs/transcript.jsonl");
+        for source in ["", r#""source":null,"#] {
+            fs::write(&path, format!(r#"{{"type":"USER_INPUT",{source}"content":"<environment_context>cwd</environment_context>"}}"#)).unwrap();
+            let file = parse_antigravity_recap_file(&path, stamp(&path)).unwrap();
+            assert!(!file.is_subagent && file.human_messages.is_empty());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn claude_sdk_filter_uses_current_threads_and_excludes_compact_summaries() {
+        let home = test_home();
+        let dir = home.join(".claude/projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let first = r#"{"type":"user","entrypoint":"sdk-cli","message":{"content":"hello"}}"#;
+        let summary = serde_json::json!({"type":"user","isCompactSummary":true,"message":{"content":"x".repeat(9000)}});
+        let reply = r#"{"type":"assistant","timestamp":"2026-12-03T16:00:00Z","message":{"usage":{"input_tokens":20},"content":[{"type":"tool_use"}]}}"#;
+        let sdk = format!("{first}\n{summary}\n{reply}\n");
+        let path = dir.join("script.jsonl");
+        fs::write(&path, &sdk).unwrap();
+        let cache = RecapCache::default();
+        let compute = |ctx: &RecapAccountContext| compute_local_recap_with_cache(&home, RecapRange::All, ctx, Local::now(), &cache).payload;
+        let ctx = RecapAccountContext::default();
+        let p = compute(&ctx);
+        assert_eq!((p.sessions, p.messages, p.tokens, p.tools), (0, 0, 20, 1));
+        let mut own = ctx.clone();
+        own.own_claude_sessions.insert("script".to_owned());
+        let p = compute(&own);
+        assert_eq!((p.sessions, p.messages, p.avg_len), (1, 1, 5));
+        fs::write(&path, sdk.replace("sdk-cli", "cli")).unwrap();
+        let p = compute(&ctx);
+        assert_eq!((p.sessions, p.messages, p.avg_len), (1, 1, 5));
+        fs::write(&path, format!("{sdk}{first}\n")).unwrap();
+        let p = compute(&ctx);
+        assert_eq!((p.sessions, p.messages), (1, 2));
+        fs::write(&path, &sdk).unwrap();
+        fs::write(dir.join("second.jsonl"), &sdk).unwrap();
+        let history = home.join("Library/Application Support/nocap");
+        fs::create_dir_all(&history).unwrap();
+        fs::write(history.join("history.json"), r#"{"days":{"2026-12-03":{"providers":{"claude":{"local_tokens":50,"sessions":2}}}}}"#).unwrap();
+        let p = compute(&ctx);
+        assert_eq!((p.sessions, p.messages, p.tokens, p.tools), (0, 0, 50, 2));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn claude_fork_uses_its_filename_and_counts_copied_rows_once() {
+        let home = test_home();
+        let dir = home.join(".claude/projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let original = uuid::Uuid::new_v4().to_string();
+        let fork = uuid::Uuid::new_v4().to_string();
+        let exchange = |sid: &str| {
+            let u = serde_json::json!({"type":"user","sessionId":sid,"uuid":sid,"message":{"content":"hello"}});
+            let a = serde_json::json!({"type":"assistant","sessionId":sid,"message":{"id":sid,"usage":{"input_tokens":10}}});
+            format!("{u}\n{a}\n")
+        };
+        let first = exchange(&original);
+        fs::write(dir.join(format!("{original}.jsonl")), &first).unwrap();
+        fs::write(dir.join(format!("{fork}.jsonl")), format!("{first}{}", exchange(&fork))).unwrap();
+        let p = compute_local_recap_in(&home, RecapRange::All, &RecapAccountContext::default(), Local::now()).payload;
+        assert_eq!((p.sessions, p.messages, p.tokens), (2, 2, 20));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_ranges_parse_each_file_once_and_keep_older_cache_entries() {
+        let home = test_home();
+        let dir = home.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        for (i, days) in [0, 1, 60].into_iter().enumerate() {
+            let path = dir.join(format!("{i}.jsonl"));
+            let ts = now - Duration::days(days);
+            let row = serde_json::json!({"type":"event_msg","timestamp":ts.to_rfc3339(),"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10}}}});
+            fs::write(&path, row.to_string()).unwrap();
+            File::options().write(true).open(path).unwrap().set_modified(ts.into()).unwrap();
+        }
+        let ctx = RecapAccountContext::default();
+        let cache = RecapCache { on_miss: Some(std::sync::Barrier::new(2)), ..Default::default() };
+        let compute = |range| compute_local_recap_with_cache(&home, range, &ctx, now, &cache).payload.tokens;
+        std::thread::scope(|s| {
+            let a = s.spawn(|| compute(RecapRange::All));
+            let b = s.spawn(|| compute(RecapRange::Days90));
+            assert_eq!((a.join().unwrap(), b.join().unwrap()), (30, 30));
+        });
+        assert_eq!(cache.parses.load(Ordering::Relaxed), 3);
+
+        let cache = RecapCache::default();
+        let compute = |range| compute_local_recap_with_cache(&home, range, &ctx, now, &cache).payload.tokens;
+        assert_eq!(compute(RecapRange::Days30), 20);
+        assert_eq!(cache.parses.load(Ordering::Relaxed), 2);
+        assert_eq!(compute(RecapRange::All), 30);
+        assert_eq!(compute(RecapRange::Days30), 20);
+        assert_eq!(compute(RecapRange::All), 30);
+        assert_eq!(cache.parses.load(Ordering::Relaxed), 3);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn files_are_skipped_by_the_later_of_the_local_and_the_utc_day() {
+        let day = |ts: &str, hours: i32| {
+            last_written_day(ts.parse().unwrap(), &chrono::FixedOffset::east_opt(hours * 3600).unwrap()).to_string()
+        };
+        assert_eq!(day("2026-12-05T02:00:00Z", -8), "2026-12-05");
+        assert_eq!(day("2026-12-04T16:00:00Z", 9), "2026-12-05");
+    }
+
+    #[test]
+    fn recap_scrubs_even_disabled_accounts_and_uses_dashboard_exchange_rate() {
+        let ctx = RecapAccountContext::from_accounts([
+            ("한빛투자", Some("work@example.test"), true),
+            ("Archive", Some("old@example.test"), false),
+            ("  ", None, true),
+        ], 0.0, 14_500.0);
+        assert_eq!(ctx.connected_accounts, 2);
+        assert_eq!(ctx.monthly_subscription_usd, 10.0);
+        assert_eq!(ctx.sensitive_terms, ["work@example.test", "한빛투자", "old@example.test", "Archive"]);
+    }
+
+    #[test]
+    fn unreadable_accounts_omit_phrases_from_recap_and_share_link() {
+        let tmp = std::env::temp_dir().join(format!("nocap-recap-{}", uuid::Uuid::new_v4()));
+        let dir = tmp.join(".claude/projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("s1.jsonl"), concat!(
+            r#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-07-27T06:00:00Z","message":{"role":"user","content":"한빛투자 확인"}}"#, "\n",
+            r#"{"type":"user","uuid":"u2","sessionId":"s1","timestamp":"2026-07-27T06:01:00Z","message":{"role":"user","content":"한빛투자 수정해줘"}}"#, "\n",
+            r#"{"type":"user","uuid":"u3","sessionId":"s1","timestamp":"2026-07-27T06:02:00Z","message":{"role":"user","content":"아니 제대로 다시 수정해줘"}}"#, "\n"
+        )).unwrap();
+        let now = Local.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+        let compute = |ctx: &RecapAccountContext| compute_local_recap_in(&tmp, RecapRange::Year, ctx, now);
+        let original = compute(&RecapAccountContext::default()).payload;
+        assert!(original.words.iter().any(|(w, _)| w == "한빛투자"));
+        assert_eq!(original.shortest, "한빛투자 확인");
+        assert_eq!(original.say, "수정해줘");
+        assert_eq!(original.quote, "아니 제대로 다시 수정해줘");
+        let filtered = compute(&RecapAccountContext::from_accounts([("한빛투자", None, false)], 0.0, 0.0));
+        assert!(!filtered.payload.words.iter().any(|(w, _)| w == "한빛투자"));
+        assert!(!filtered.payload.shortest.contains("한빛투자"));
+        let resp = compute(&RecapAccountContext { omit_chat_text: true, ..Default::default() });
+        let bytes = URL_SAFE_NO_PAD.decode(resp.meta.share_url.split_once("#d=").unwrap().1).unwrap();
+        let shared: RecapPayload = serde_json::from_slice(&bytes).unwrap();
+        for p in [&resp.payload, &shared] {
+            assert_eq!(p.messages, 3);
+            assert!(p.words.is_empty() && p.say.is_empty() && p.shortest.is_empty() && p.quote.is_empty());
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
     #[test]
     fn privacy_guard_blocks_secrets_emails_paths_and_usernames() {
         let guard = PrivacyGuard::new(
@@ -2738,7 +3285,8 @@ mod tests {
         let ctx = RecapAccountContext {
             monthly_subscription_usd: 200.0,
             connected_accounts: 3,
-            sensitive_terms: vec![],
+            omit_chat_text: false,
+            ..Default::default()
         };
         let resp = compute_local_recap_in(&tmp, RecapRange::Year, &ctx, now);
         let p = &resp.payload;

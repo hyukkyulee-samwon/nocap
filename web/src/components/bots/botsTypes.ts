@@ -289,15 +289,11 @@ export function defaultQuotaGatePolicy(): QuotaGatePolicy {
   };
 }
 
-/** Projects raw filesystem paths when `privacy` or `presentationMode` is active so user home directories never leak. */
+/** Even the last path component may identify a project or a run. */
 export function maskBotPath(path: string | null | undefined, privacy: boolean, presentationMode = false): string {
   if (!path) return '—';
   if (presentationMode) return '~/workspace/project';
-  if (!privacy) return path;
-  const trimmed = path.replace(/\/+$/, '');
-  const parts = trimmed.split('/').filter(Boolean);
-  const leaf = parts[parts.length - 1] ?? 'workspace';
-  return `~/…/${leaf}`;
+  return privacy ? 'workspace' : path;
 }
 
 export function maskBotName(name: string, index: number, presentationMode: boolean): string {

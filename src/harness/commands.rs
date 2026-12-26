@@ -375,6 +375,11 @@ fn builtin_table(provider: Provider) -> &'static [Builtin] {
     }
 }
 
+pub fn is_slash_command(prompt: &str) -> bool {
+    prompt.split_whitespace().next().and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':')))
+}
+
 pub(super) fn reserved_slash(provider: Provider, name: &str) -> bool {
     matches!(name, "help" | "status" | "allowed-tools")
         || builtin_table(provider)
@@ -956,6 +961,16 @@ mod tests {
             .collect();
         assert_eq!(found, ["alice/code/needle"]);
         assert!(files_under(parent.0.to_str().unwrap(), "ssh", Some(&home)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_slash_followed_by_a_command_name_counts() {
+        for text in ["/usage", "  /team:code-review_2 /tmp/file.rs", "/검토\nfile.txt"] {
+            assert!(is_slash_command(text), "{text}");
+        }
+        for text in ["", "/", "/ arg", "//cmd", " /Users/me", "/file.txt", "/name?", "read /file"] {
+            assert!(!is_slash_command(text), "{text}");
+        }
     }
 
     #[test]
