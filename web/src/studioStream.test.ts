@@ -1,10 +1,11 @@
 import type { HarnessEvent, HarnessThreadSummary, ThreadSnapshot } from './types';
-import { applyHarnessEvent, openThread, type StudioSnapshot } from './components/studio/useHarnessStream';
+import { api, HttpError } from './api';
+import { applyHarnessEvent, createCapabilityLoader, createCommands, openThread, type StudioSnapshot } from './components/studio/useHarnessStream';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; toBeGreaterThan(expected: number): void; not: BunMatchers; }
 interface BunTestApi {
   describe(name: string, fn: () => void): void;
-  test: { (name: string, fn: () => void): void; each<Row extends readonly unknown[]>(cases: readonly Row[]): (name: string, fn: (...args: [...Row]) => void) => void };
+  test: { (name: string, fn: () => void | Promise<void>): void; each<Row extends readonly unknown[]>(cases: readonly Row[]): (name: string, fn: (...args: [...Row]) => void) => void };
   expect(actual: unknown): BunMatchers;
   beforeAll(fn: () => void): void; afterAll(fn: () => void): void; beforeEach(fn: () => void): void; afterEach(fn: () => void): void;
 }
@@ -30,6 +31,79 @@ beforeAll(() => { for (const k in fakes) { saved[k] = globals[k]; globals[k] = f
 afterAll(() => { for (const k in fakes) if (saved[k] === undefined) delete globals[k]; else globals[k] = saved[k]; });
 beforeEach(() => frames.clear());
 afterEach(() => { for (const s of opened.splice(0)) s.dispose(); frames.clear(); });
+
+test('only an unchanged attempt in the same scope reuses an uncertain command id', async () => {
+  const command = createCommands(), intent = ['send', 't', 'continue'];
+  const fail = async (scope: string, status = 504) => {
+    let sent = '';
+    const error = new HttpError(status, 'failed');
+    await command(scope, intent, async id => { sent = id; throw error; }).catch(e => expect(e).toBe(error));
+    return sent;
+  };
+  const first = await fail('live:t');
+  expect(await fail('live:t')).toBe(first);
+  command.forget('live:t');
+  const edited = await fail('live:t');
+  expect(edited).not.toBe(first);
+  const queued = await fail('queue:1');
+  expect(await fail('queue:2')).not.toBe(queued);
+  await command('live:t', ['send', 't', 'another'], async () => true);
+  const rejected = await fail('live:t', 400);
+  expect(rejected).not.toBe(edited);
+  expect(await fail('live:t')).not.toBe(rejected);
+  expect(await fail('queue:1')).toBe(queued);
+});
+
+test('an attempt moves along with its text, even while it is on its way', async () => {
+  const command = createCommands(), intent = ['send', 't', 'continue'], lost = new HttpError(504, 'lost');
+  const fail = async (scope: string, meanwhile = () => {}) => {
+    let sent = '';
+    await command(scope, intent, async id => { sent = id; meanwhile(); throw lost; }).catch(e => expect(e).toBe(lost));
+    return sent;
+  };
+  const first = await fail('claude:past');
+  command.migrate('claude:past', 'live:t');
+  expect(await fail('live:t')).toBe(first);
+  expect(await fail('claude:past')).not.toBe(first);
+  const running = await fail('claude:b', () => command.migrate('claude:b', 'live:b'));
+  expect(await fail('live:b')).toBe(running);
+  let done = '';
+  await command('claude:c', intent, async id => { done = id; command.migrate('claude:c', 'live:c'); });
+  expect(await fail('live:c')).not.toBe(done);
+});
+
+test('a TypeError immediately retries with the same command id', async () => {
+  const command = createCommands(), ids: string[] = [];
+  const result = await command('new', {}, async id => { ids.push(id); if (ids.length === 1) throw new TypeError(); return id; });
+  expect(ids).toEqual([result, result]);
+});
+
+test('an old pane finishing after an edit cannot forget a newer lost attempt', async () => {
+  const command = createCommands(), scope = 'live:a';
+  let finish!: () => void, newer = '';
+  const old = command(scope, 'old', () => new Promise<void>(resolve => { finish = resolve; }));
+  command.forget(scope);
+  await command(scope, 'next', async id => { newer = id; throw new HttpError(504, 'lost'); }).catch(() => {});
+  finish(); await old;
+  expect(await command(scope, 'next', async id => id)).toBe(newer);
+});
+
+test('switching accounts during a probe cannot reuse the previous account GET', async () => {
+  const savedFetch = globals.fetch, published: string[] = [];
+  let finish!: (value: Response) => void, calls = 0;
+  const old = new Promise<Response>(resolve => { finish = resolve; });
+  globals.fetch = async () => ++calls === 1 ? old : Response.json([{ provider: 'codex', models: [{ id: 'new' }] }]);
+  try {
+    const caps = createCapabilityLoader(api.getHarnessCapabilities, value => published.push(value[0].models[0].id), () => {}, () => true);
+    caps.setAccounts('first');
+    const first = caps.refresh(true);
+    caps.setAccounts('second');
+    const second = caps.refresh(true);
+    finish(Response.json([{ provider: 'codex', models: [{ id: 'old' }] }]));
+    await Promise.all([first, second]);
+    expect(published).toEqual(['new']);
+  } finally { globals.fetch = savedFetch; }
+});
 
 const thread = (extra: object = {}) => ({
   thread_id: 't', epoch: 'e', provider: 'claude', title: 'T', status: 'running', active_turn_id: 'u', last_seq: 0, updated_at: at,
@@ -68,6 +142,28 @@ const writes = [
   ['item_upserted', { kind: 'item_upserted', item: item(0, { text: 'NEW' }) }],
   ['turn_completed', { kind: 'turn_completed', turn_id: 'u', status: 'completed' }],
 ] as const;
+
+test.each([['rollback', 'e', 9], ['restart', 'e2', 20]] as const)('a delayed list needs no snapshot until a %s', (thread_id, epoch, last_seq) => {
+  const session = openThread(thread_id, { current: { send() {}, ready: () => true, close() {} } }, {
+    snapshot() {}, synchronized() {}, remember() {}, error() {}, missing() {},
+  });
+  opened.push(session);
+  let loads = 0;
+  const fetch = globals.fetch;
+  globals.fetch = async () => { loads++; throw Error('offline'); };
+  try {
+    session.snapshot({ ...snapshot(), thread: thread({ thread_id, last_seq: 10 }), seq: 10 });
+    const askedAt = session.seq();
+    expect(askedAt).toBe(10);
+    for (let i = 11; i <= 20; i++) session.receive({ ...event(i, delta(0, 'x')), thread_id });
+    expect(session.seq()).toBe(20);
+    session.index([thread({ thread_id, last_seq: 12 })], askedAt);
+    session.index([thread({ thread_id, last_seq: 10 })], askedAt);
+    expect(loads).toBe(0);
+    session.index([thread({ thread_id, epoch, last_seq })], askedAt);
+    expect(loads).toBe(1);
+  } finally { globals.fetch = fetch; }
+});
 
 describe('openThread: a committed items array is never written again', () => {
   const pairs = [...quiet, ...immediate].flatMap(([first, a]) => writes.map(([second, b]) => [first, second, a, b] as const));

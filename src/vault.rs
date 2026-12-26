@@ -1,9 +1,10 @@
 use crate::{
     analytics::clean_model_name,
     models::ProviderKind,
+    sessions::CodexCards,
     recap::{
-        DiscoveredFile, FileStamp, clean_human_text, codex_payload_is_headless,
-        discover_local_transcripts, parse_rfc3339_utc, provider_id, read_transcript_lines_checked,
+        DiscoveredFile, FileStamp, clean_human_text, codex_payload_is_headless, codex_prompt, codex_user_piece,
+        discover_local_transcripts, parse_rfc3339_utc, provider_id, read_transcript_lines_checked, transcript_key,
     },
 };
 use chrono::{DateTime, Local, Utc};
@@ -102,6 +103,8 @@ pub struct VaultSessionMeta {
     pub clean_bytes: u64,
     #[serde(default)]
     pub first_prompt: String,
+    #[serde(default)]
+    pub redactions: u64,
     /// True once the original provider app has rotated/deleted the source transcript,
     /// proving this session now survives exclusively inside nocap's Personal AI Vault.
     #[serde(default)]
@@ -147,6 +150,8 @@ pub struct VaultManifest {
     pub total_redactions: u64,
     #[serde(default)]
     source_stamps: HashMap<String, PersistedFileStamp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_moves: Vec<(String, String)>,
     #[serde(default)]
     pub sessions: BTreeMap<String, VaultSessionMeta>,
 }
@@ -170,6 +175,7 @@ impl Default for VaultManifest {
             last_sync_ms: 0,
             total_redactions: 0,
             source_stamps: HashMap::new(),
+            pending_moves: Vec::new(),
             sessions: BTreeMap::new(),
         }
     }
@@ -279,10 +285,15 @@ pub enum VaultExportFormat {
 
 impl VaultExportFormat {
     pub fn parse(raw: Option<&str>) -> Self {
-        match raw.unwrap_or("sft_jsonl").trim().to_ascii_lowercase().as_str() {
+        Self::parse_strict(&raw.unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or(Self::SftJsonl)
+    }
+
+    pub fn parse_strict(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "sft" | "sft_jsonl" => Self::SftJsonl,
             "archive" | "archive_jsonl" | "full" | "rag" => Self::ArchiveJsonl,
-            _ => Self::SftJsonl,
-        }
+            _ => return None,
+        })
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -331,21 +342,32 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
+    write_then_rename(path, |f| f.write_all(bytes))
+}
+
+fn write_then_rename<T>(path: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
     let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("vault");
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
     let written = (|| {
-        let mut f = File::create(&tmp)?;
-        set_private_file_perms(&tmp);
-        f.write_all(bytes)?;
+        let result = write(&mut f)?;
         f.flush()?;
         // The rename must never become durable before the bytes it points at.
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        Ok(result)
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -510,6 +532,56 @@ fn rebuild_manifest_from_shards(vault_dir: &Path) -> VaultManifest {
     manifest
 }
 
+/// A sync can commit month files before it gets to save the index. Only revisit
+/// files written since the last completed sync. Never move an existing key here.
+fn recover_unindexed_months(vault_dir: &Path, manifest: &mut VaultManifest) -> io::Result<()> {
+    let dir = months_dir(vault_dir);
+    let last = manifest.last_sync_at.map(SystemTime::from);
+    // Atomic replacement also updates the directory's modification time.
+    if let Some(last) = last && manifest_stamp(&dir).is_some_and(|(mtime, _)| mtime < last) {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(month) = name.to_str().and_then(|s| s.strip_suffix(".jsonl.zst")) else { continue };
+        if month.starts_with('.') { continue; }
+        if let Some(last) = last && entry.metadata()?.modified()? < last { continue; }
+        let (records, damage) = salvage_month_shard(vault_dir, month);
+        if let Some(e) = damage {
+            if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                continue; // The normal merge handles quarantine and salvage.
+            }
+            return Err(e);
+        }
+        for rec in records {
+            if rec.month != month { continue; }
+            let previous = manifest.sessions.get(&rec.session_key);
+            if let Some(old) = previous
+                && (old.month != month || rec.user_turns < old.user_turns || rec.assistant_turns < old.assistant_turns)
+            {
+                continue;
+            }
+            let mut meta = meta_from_record(&rec);
+            if let Some(old) = previous {
+                meta.source_paths.clone_from(&old.source_paths);
+                meta.raw_bytes = old.raw_bytes.max(meta.raw_bytes);
+                meta.redactions = old.redactions;
+                meta.source_deleted = old.source_deleted;
+            } else {
+                meta.source_deleted = true;
+            }
+            manifest.sessions.insert(rec.session_key, meta);
+        }
+    }
+    Ok(())
+}
+
 /// Index entry for an archived record whose source transcript is not (or no longer) known.
 fn meta_from_record(rec: &VaultSessionRecord) -> VaultSessionMeta {
     let clean_bytes = serialized_len(rec);
@@ -526,6 +598,7 @@ fn meta_from_record(rec: &VaultSessionRecord) -> VaultSessionMeta {
         tool_calls: rec.tool_calls,
         raw_bytes: clean_bytes,
         clean_bytes,
+        redactions: 0,
         first_prompt: rec
             .turns
             .iter()
@@ -932,18 +1005,23 @@ fn redact_secrets_cow(raw: Cow<'_, str>) -> (Cow<'_, str>, u64) {
     (s, hits)
 }
 
-fn sanitize_turn_text(raw: &str, redact_secrets: bool, redactions: &mut u64) -> Option<String> {
+fn redact_record(record: &mut VaultSessionRecord) {
+    for turn in &mut record.turns {
+        turn.text = redact_secrets_in_text(&turn.text).0;
+    }
+}
+
+fn sanitize_turn_text(raw: &str, redact_secrets: bool) -> Option<(String, u64)> {
     let mut s = crate::sessions::compose_hangul(raw.trim());
     if s.is_empty() {
         return None;
     }
-    if redact_secrets {
-        let (cleaned, hits) = redact_secrets_cow(Cow::Owned(s));
-        *redactions += hits;
-        s = cleaned.into_owned();
+    let (cleaned, hits) = if redact_secrets {
+        redact_secrets_cow(Cow::Owned(s))
     } else {
-        s = strip_inline_base64_data_uris(Cow::Owned(s)).into_owned();
-    }
+        (strip_inline_base64_data_uris(Cow::Owned(s)), 0)
+    };
+    s = cleaned.into_owned();
 
     if s.len() > MAX_TURN_CHARS
         && let Some((cut, _)) = s.char_indices().nth(MAX_TURN_CHARS)
@@ -960,9 +1038,9 @@ fn sanitize_turn_text(raw: &str, redact_secrets: bool, redactions: &mut u64) -> 
     if trimmed.is_empty() {
         None
     } else if trimmed.len() == s.len() {
-        Some(s)
+        Some((s, hits))
     } else {
-        Some(trimmed.to_owned())
+        Some((trimmed.to_owned(), hits))
     }
 }
 
@@ -992,6 +1070,27 @@ fn preview_text(text: &str) -> String {
     } else {
         snippet
     }
+}
+
+fn redact_preview(text: &str) -> String {
+    let (mut clean, _) = redact_secrets_in_text(text);
+    // A legacy preview may end before a key reaches the detector's minimum length.
+    if let Some(prefix) = clean.strip_suffix('…') {
+        if let Some(start) = prefix.rfind("-----BEGIN ")
+            && prefix[start..].contains("PRIVATE KEY-----")
+        {
+            clean.replace_range(start.., "[REDACTED_PRIVATE_KEY]…");
+            return clean;
+        }
+        let start = prefix.rfind(' ').map_or(0, |i| i + 1);
+        let last = &prefix[start..];
+        if SECRET_PREFIX_GROUPS.iter().any(|(_, rules)| rules.iter().any(|(p, _)| last.contains(p)))
+            || last.contains("AKIA") || last.contains(":AA") || prefix[..start].ends_with("Bearer ")
+        {
+            clean.replace_range(start.., "[REDACTED_SECRET]…");
+        }
+    }
+    clean
 }
 
 fn push_unique_tool(tools: &mut Vec<String>, name: &str) {
@@ -1141,6 +1240,8 @@ enum LazyContent<'a> {
 
 #[derive(Deserialize)]
 struct ContentBlock<'a> {
+    #[serde(borrow, default)]
+    id: LazyStr<'a>,
     #[serde(rename = "type", borrow, default)]
     kind: LazyStr<'a>,
     #[serde(borrow, default)]
@@ -1219,6 +1320,8 @@ fn is_user_text_block(kind: &str) -> bool {
 
 #[derive(Deserialize)]
 struct ClaudeRow<'a> {
+    #[serde(borrow, default)]
+    uuid: LazyStr<'a>,
     #[serde(rename = "type", borrow, default)]
     kind: LazyStr<'a>,
     #[serde(rename = "sessionId", borrow, default)]
@@ -1231,6 +1334,8 @@ struct ClaudeRow<'a> {
     is_sidechain: Option<Value>,
     #[serde(rename = "isMeta", default)]
     is_meta: Option<Value>,
+    #[serde(rename = "isCompactSummary", default)]
+    is_compact_summary: Option<Value>,
     #[serde(borrow, default)]
     message: LazyObj<ClaudeMessage<'a>>,
 }
@@ -1257,6 +1362,8 @@ struct CodexRow<'a> {
 
 #[derive(Deserialize)]
 struct CodexPayload<'a> {
+    #[serde(borrow, default)]
+    call_id: LazyStr<'a>,
     #[serde(rename = "type", borrow, default)]
     kind: LazyStr<'a>,
     #[serde(borrow, default)]
@@ -1348,19 +1455,26 @@ fn extract_claude_vault_session(
     let mut turns: Vec<VaultTurn> = Vec::new();
     let mut pending_tools: Vec<String> = Vec::new();
     let mut last_asst_msg_id: Option<String> = None;
+    let mut seen_users = HashSet::new();
+    let mut seen_calls = HashSet::new();
     let mut total_tool_calls = 0u32;
     let mut redactions = 0u64;
 
     read_transcript_lines_checked(&file.path, false, |line| {
-        // Only a prefilter: a user/assistant row always contains one of these. The parsed type decides.
-        if !line.contains("\"user\"") && !line.contains("\"assistant\"") {
+        // Only a prefilter: every row that matters contains one of these. The parsed type decides.
+        if !line.contains("\"user\"") && !line.contains("\"assistant\"") && !line.contains("\"attachment\"") {
             return;
         }
         let Ok(row) = serde_json::from_str::<ClaudeRow<'_>>(line) else {
             return;
         };
         let kind = row.kind.get().unwrap_or("");
-        if kind != "user" && kind != "assistant" {
+        let queued = if kind == "attachment" {
+            serde_json::from_str::<Value>(line).ok().as_ref().and_then(crate::sessions::queued_prompt)
+        } else {
+            None
+        };
+        if !matches!(kind, "user" | "assistant") && queued.is_none() {
             return;
         }
         if session_id.is_none()
@@ -1384,29 +1498,26 @@ fn extract_claude_vault_session(
             return;
         }
         saw_main = true;
+        if row.is_compact_summary.as_ref().and_then(Value::as_bool) == Some(true) {
+            return;
+        }
 
         let ts = row
             .timestamp
             .get()
             .and_then(parse_rfc3339_utc)
             .unwrap_or(fallback_ts);
-        let Some(msg) = &row.message.0 else {
-            return;
-        };
-
-        if kind == "user" {
+        if kind != "assistant" {
             // Tool results also arrive as user rows; their blocks are skipped, any typed text beside them is kept.
-            if let Some(clean) = msg.content.user_text(|k| k == "text")
-                && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+            if let Some(clean) = queued.or_else(|| row.message.0.as_ref()?.content.user_text(|k| k == "text"))
+                && let Some((text, hits)) = sanitize_turn_text(&clean, redact_secrets)
             {
-                last_asst_msg_id = None;
-                pending_tools.clear();
-                if turns
-                    .last()
-                    .is_some_and(|t| t.role == "user" && t.text == text)
-                {
+                if row.uuid.get().is_some_and(|id| !id.is_empty() && !seen_users.insert(id.to_owned())) {
                     return;
                 }
+                last_asst_msg_id = None;
+                pending_tools.clear();
+                redactions += hits;
                 turns.push(VaultTurn {
                     role: "user".into(),
                     ts,
@@ -1415,7 +1526,7 @@ fn extract_claude_vault_session(
                     tools: Vec::new(),
                 });
             }
-        } else {
+        } else if let Some(msg) = &row.message.0 {
             let model = msg
                 .model
                 .get()
@@ -1426,6 +1537,9 @@ fn extract_claude_vault_session(
             }
             let msg_id = msg.id.get().map(str::to_owned);
             for tool in msg.content.blocks().filter(|b| b.kind.get() == Some("tool_use")) {
+                if tool.id.get().is_some_and(|id| !id.is_empty() && !seen_calls.insert(id.to_owned())) {
+                    continue;
+                }
                 total_tool_calls += 1;
                 if let Some(name) = tool.name.get() {
                     push_unique_tool(&mut pending_tools, name);
@@ -1433,7 +1547,7 @@ fn extract_claude_vault_session(
             }
 
             if let Some(rt) = msg.content.assistant_text(|k| k == "text")
-                && let Some(text) = sanitize_turn_text(&rt, redact_secrets, &mut redactions)
+                && let Some((text, hits)) = sanitize_turn_text(&rt, redact_secrets)
             {
                 let same_msg = msg_id.is_some() && msg_id == last_asst_msg_id;
                 if same_msg
@@ -1443,6 +1557,7 @@ fn extract_claude_vault_session(
                     if !last.text.ends_with(&text) {
                         last.text.push_str("\n\n");
                         last.text.push_str(&text);
+                        redactions += hits;
                     }
                     for t in pending_tools.drain(..) {
                         push_unique_tool(&mut last.tools, &t);
@@ -1452,6 +1567,7 @@ fn extract_claude_vault_session(
                     }
                 } else {
                     let attached_tools = std::mem::take(&mut pending_tools);
+                    redactions += hits;
                     turns.push(VaultTurn {
                         role: "assistant".into(),
                         ts,
@@ -1489,7 +1605,7 @@ fn extract_claude_vault_session(
             .to_owned()
     });
     Ok(finalize_session(
-        format!("claude:{sid}"),
+        transcript_key("claude", &file.path).unwrap_or_else(|| format!("claude:{sid}")),
         ProviderKind::Claude,
         project,
         models_set,
@@ -1515,8 +1631,10 @@ fn extract_codex_vault_session(
     let mut pending_tools: Vec<String> = Vec::new();
     let mut total_tool_calls = 0u32;
     let mut redactions = 0u64;
-    let mut last_user_text: Option<String> = None;
-    let mut last_asst_text: Option<String> = None;
+    let mut last_user = None;
+    let mut last_assistant = None;
+    let mut seen_calls = HashSet::new();
+    let mut cards = CodexCards::default();
 
     read_transcript_lines_checked(&file.path, file.is_zst, |line| {
         // The session is already rejected; keep reading only so a damaged file is still reported.
@@ -1584,6 +1702,9 @@ fn extract_codex_vault_session(
                     "custom_tool_call" | "function_call" | "local_shell_call" | "web_search_call" | "mcp_tool_call"
                 ) =>
             {
+                if payload.call_id.get().is_some_and(|id| !id.is_empty() && !seen_calls.insert(id.to_owned())) {
+                    return;
+                }
                 total_tool_calls += 1;
                 let name = payload.name.get().filter(|n| !n.trim().is_empty());
                 let fallback = match payload_type {
@@ -1592,70 +1713,61 @@ fn extract_codex_vault_session(
                     _ => "",
                 };
                 push_unique_tool(&mut pending_tools, name.unwrap_or(fallback));
-            }
-            "response_item" if payload_type == "message" => {
-                match payload.role.get() {
-                    Some("user") => {
-                        if let Some(clean) = payload.content.user_text(is_user_text_block)
-                            && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
-                            && last_user_text.as_deref() != Some(text.as_str())
-                        {
-                            last_user_text = Some(text.clone());
-                            last_asst_text = None;
-                            pending_tools.clear();
-                            turns.push(VaultTurn {
-                                role: "user".into(),
-                                ts,
-                                text,
-                                model: None,
-                                tools: Vec::new(),
-                            });
-                        }
-                    }
-                    Some("assistant") => {
-                        if let Some(raw) = payload.content.assistant_text(|k| matches!(k, "output_text" | "text"))
-                            && let Some(text) = sanitize_turn_text(&raw, redact_secrets, &mut redactions)
-                            && last_asst_text.as_deref() != Some(text.as_str())
-                        {
-                            last_asst_text = Some(text.clone());
-                            let attached_tools = std::mem::take(&mut pending_tools);
-                            turns.push(VaultTurn {
-                                role: "assistant".into(),
-                                ts,
-                                text,
-                                model: cur_model.clone(),
-                                tools: attached_tools,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "event_msg" if payload_type == "user_message" => {
-                if let Some(raw) = payload.message.get()
-                    && let Some(clean) = clean_human_text(raw)
-                    && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
-                    && last_user_text.as_deref() != Some(text.as_str())
+                last_assistant = None;
+                if payload_type == "function_call"
+                    && matches!(name, Some("request_user_input" | "request_user_input_async" | "send_message_to_user_async"))
+                    && let Ok(row) = serde_json::from_str::<Value>(line)
+                    && let Some(raw) = row.get("payload").and_then(|p| cards.observe_call(p))
+                    && let Some((text, hits)) = sanitize_turn_text(&raw, redact_secrets)
                 {
-                    last_user_text = Some(text.clone());
-                    last_asst_text = None;
-                    pending_tools.clear();
+                    last_user = None;
+                    redactions += hits;
                     turns.push(VaultTurn {
-                        role: "user".into(),
-                        ts,
-                        text,
-                        model: None,
-                        tools: Vec::new(),
+                        role: "assistant".into(), ts, text, model: cur_model.clone(),
+                        tools: std::mem::take(&mut pending_tools),
                     });
                 }
             }
-            "event_msg" if payload_type == "agent_message" => {
-                if let Some(raw) = payload.message.get()
-                    && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
-                    && last_asst_text.as_deref() != Some(text.as_str())
+            "response_item" | "event_msg" => {
+                let user = match (top_type, payload_type, payload.role.get()) {
+                    ("response_item", "function_call_output", _) if cards.contains(payload.call_id.get()) =>
+                        serde_json::from_str::<Value>(line).ok().and_then(|v| cards.reply(v.get("payload")?, true)),
+                    ("response_item", "message", Some("user")) =>
+                        payload.content.joined_text(is_user_text_block, |s| codex_user_piece(s, true), "\n"),
+                    ("event_msg", "user_message", _) => payload.message.get().and_then(|s| codex_user_piece(s, true)),
+                    _ => None,
+                };
+                if let Some(user) = user {
+                    last_user = codex_prompt(last_user.take(), top_type == "event_msg", user);
+                    if let Some((_, clean)) = &last_user
+                        && let Some((text, hits)) = sanitize_turn_text(clean, redact_secrets)
+                    {
+                        last_assistant = None;
+                        pending_tools.clear();
+                        redactions += hits;
+                        turns.push(VaultTurn {
+                            role: "user".into(),
+                            ts,
+                            text,
+                            model: None,
+                            tools: Vec::new(),
+                        });
+                    }
+                }
+                let assistant = match (top_type, payload_type, payload.role.get()) {
+                    ("response_item", "message", Some("assistant")) =>
+                        payload.content.assistant_text(|k| matches!(k, "output_text" | "text")),
+                    ("event_msg", "agent_message", _) => payload.message.get().map(|s| s.trim().to_owned()),
+                    _ => None,
+                };
+                let Some(raw) = assistant else { return };
+                last_user = None;
+                last_assistant = codex_prompt(last_assistant.take(), top_type == "event_msg", raw);
+                if let Some((_, raw)) = &last_assistant
+                    && let Some((text, hits)) = sanitize_turn_text(raw, redact_secrets)
                 {
-                    last_asst_text = Some(text.clone());
                     let attached_tools = std::mem::take(&mut pending_tools);
+                    redactions += hits;
                     turns.push(VaultTurn {
                         role: "assistant".into(),
                         ts,
@@ -1684,7 +1796,7 @@ fn extract_codex_vault_session(
     let sid = session_id.unwrap_or(raw_stem);
 
     Ok(finalize_session(
-        format!("codex:{sid}"),
+        transcript_key("codex", &file.path).unwrap_or_else(|| format!("codex:{sid}")),
         ProviderKind::Codex,
         project,
         models_set,
@@ -1726,15 +1838,10 @@ fn extract_antigravity_vault_session(
             let injected = row.source.get().is_some_and(|src| src != "USER_EXPLICIT");
             if !injected
                 && let Some(clean) = row.content.user_text(is_user_text_block)
-                && let Some(text) = sanitize_turn_text(&clean, redact_secrets, &mut redactions)
+                && let Some((text, hits)) = sanitize_turn_text(&clean, redact_secrets)
             {
                 pending_tools.clear();
-                if turns
-                    .last()
-                    .is_some_and(|t| t.role == "user" && t.text == text)
-                {
-                    return;
-                }
+                redactions += hits;
                 turns.push(VaultTurn {
                     role: "user".into(),
                     ts,
@@ -1760,15 +1867,10 @@ fn extract_antigravity_vault_session(
                 }
             }
             if let LazyContent::Text(raw) = &row.content
-                && let Some(text) = sanitize_turn_text(raw, redact_secrets, &mut redactions)
+                && let Some((text, hits)) = sanitize_turn_text(raw, redact_secrets)
             {
                 let attached_tools = std::mem::take(&mut pending_tools);
-                if turns
-                    .last()
-                    .is_some_and(|t| t.role == "assistant" && t.text == text)
-                {
-                    return;
-                }
+                redactions += hits;
                 turns.push(VaultTurn {
                     role: "assistant".into(),
                     ts,
@@ -1870,12 +1972,162 @@ pub fn sync_vault(force: bool) -> io::Result<VaultSyncResult> {
     sync_vault_in(&home, &vault_dir, force)
 }
 
+fn foreign_key(meta: &VaultSessionMeta, path: &str) -> Option<String> {
+    transcript_key(&meta.provider, Path::new(path)).filter(|key| key != &meta.session_key)
+}
+
+fn read_healthy_shard(vault_dir: &Path, month: &str) -> io::Result<BTreeMap<String, VaultSessionRecord>> {
+    let (records, damage) = salvage_month_shard(vault_dir, month);
+    match damage {
+        Some(err) => Err(err),
+        None => Ok(records.into_iter().map(|rec| (rec.session_key.clone(), rec)).collect()),
+    }
+}
+
+/// Removes the old copies of chats that got a new month. The saved manifest must point at the new copy already.
+fn finish_vault_moves(vault_dir: &Path, manifest: &mut VaultManifest, months_written: &mut HashSet<String>) {
+    let sessions = &manifest.sessions;
+    manifest.pending_moves.retain(|(month, key)| {
+        let Some(meta) = sessions.get(key).filter(|meta| meta.month != *month) else { return false };
+        match remove_moved_record(vault_dir, month, meta) {
+            Ok(removed) => {
+                if removed {
+                    months_written.insert(month.clone());
+                }
+                false
+            }
+            Err(e) => {
+                tracing::warn!(month, "vault keeps the old copy of a moved chat; will retry on the next sync: {e}");
+                true
+            }
+        }
+    });
+}
+
+fn remove_moved_record(vault_dir: &Path, month: &str, meta: &VaultSessionMeta) -> io::Result<bool> {
+    if !read_healthy_shard(vault_dir, &meta.month)?.contains_key(&meta.session_key) {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut old = read_healthy_shard(vault_dir, month)?;
+    if old.remove(&meta.session_key).is_none() {
+        return Ok(false);
+    }
+    if old.is_empty() {
+        fs::remove_file(month_shard_path(vault_dir, month))?;
+    } else {
+        write_month_shard(vault_dir, month, &old)?;
+    }
+    Ok(true)
+}
+
+fn contains_turns(record: &VaultSessionRecord, old: &VaultSessionRecord) -> bool {
+    let mut turns = record.turns.iter();
+    old.turns.iter().all(|turn| turns.any(|t| t.role == turn.role && t.ts == turn.ts && t.text == turn.text))
+}
+
+/// A later timestamp (including a fallback to file mtime) is not proof of
+/// completeness. Force still permits refreshing an equal-length transcript.
+fn should_replace_record(next: &VaultSessionRecord, existing: &VaultSessionRecord, force: bool) -> bool {
+    next.user_turns >= existing.user_turns && next.assistant_turns >= existing.assistant_turns
+        && (next.turns.len() > existing.turns.len() || next.ended_at > existing.ended_at || force)
+}
+
+/// Gives an entry that older versions filled from several files back to the file it is named after.
+fn repair_mixed_session(
+    vault_dir: &Path,
+    manifest: &mut VaultManifest,
+    months_written: &mut HashSet<String>,
+    mut ex: ExtractedSession,
+    source_paths: Vec<String>,
+) -> io::Result<()> {
+    let key = ex.record.session_key.clone();
+    let meta = manifest.sessions[&key].clone();
+    let mut kept = Vec::new();
+    let mut unsaved = Vec::new();
+    for path in &meta.source_paths {
+        let Some(foreign) = foreign_key(&meta, path) else { continue };
+        let shard = manifest.sessions.get(&foreign).map(|saved| read_healthy_shard(vault_dir, &saved.month)).transpose()?;
+        match shard.and_then(|mut shard| shard.remove(&foreign)) {
+            Some(record) => kept.push(record),
+            None => unsaved.push((path, foreign)),
+        }
+    }
+    unsaved.sort_by_key(|(path, _)| Path::new(*path).file_name());
+
+    // The month of the file itself may hold an earlier copy that the entry no longer points to.
+    for month in BTreeSet::from([meta.month.clone(), ex.record.month.clone()]).into_iter().rev() {
+        let mut shard = read_healthy_shard(vault_dir, &month)?;
+        let Some(prior) = shard.get(&key) else { continue };
+        if kept.iter().chain([&ex.record]).any(|rec| contains_turns(rec, prior)) {
+            continue;
+        }
+        // A surviving segment may have lost its tail. Restore only a unique match.
+        let mut prior = prior.clone();
+        let mut clipped = kept.iter().filter(|r| r.month == month && contains_turns(&prior, r));
+        let paths = if let Some(short) = clipped.next()
+            && clipped.next().is_none() && !contains_turns(&prior, &ex.record)
+        {
+            prior.session_key.clone_from(&short.session_key);
+            manifest.sessions[&short.session_key].source_paths.clone()
+        } else if let Some((path, foreign)) = unsaved.pop() {
+            unsaved.retain(|(_, other)| *other != foreign);
+            prior.session_key = foreign;
+            vec![path.clone()]
+        } else if contains_turns(&prior, &ex.record)
+            && !kept.iter().chain([&ex.record]).flat_map(|rec| &rec.turns).any(|turn| turn.ts == prior.ended_at)
+        {
+            // The file has lost its end since it was archived.
+            ex.record = prior;
+            ex.redactions = meta.redactions;
+            continue;
+        } else {
+            // Neither source explains these turns. Replacing the old key would erase them.
+            prior.session_key = format!("{key}:preserved:{month}");
+            if let Some(saved) = shard.get(&prior.session_key) {
+                if contains_turns(saved, &prior) { continue; }
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            Vec::new()
+        };
+        let mut saved = meta_from_record(&prior);
+        saved.source_deleted = paths.is_empty();
+        saved.source_paths = paths;
+        saved.raw_bytes = meta.raw_bytes;
+        saved.redactions = meta.redactions;
+        shard.insert(prior.session_key.clone(), prior.clone());
+        write_month_shard(vault_dir, &month, &shard)?;
+        months_written.insert(month);
+        manifest.sessions.insert(prior.session_key.clone(), saved);
+        kept.push(prior);
+    }
+
+    // The next write overwrites the old record, so the index must know where its turns are by then.
+    save_manifest_at(vault_dir, manifest)?;
+    let mut shard = read_healthy_shard(vault_dir, &ex.record.month)?;
+    let mut repaired = meta_from_record(&ex.record);
+    repaired.source_paths = source_paths;
+    repaired.raw_bytes = ex.raw_bytes;
+    repaired.redactions = ex.redactions;
+    shard.insert(key.clone(), ex.record);
+    write_month_shard(vault_dir, &repaired.month, &shard)?;
+    months_written.insert(repaired.month.clone());
+    manifest.total_redactions = manifest.total_redactions.saturating_add(ex.redactions.saturating_sub(meta.redactions));
+    if meta.month != repaired.month {
+        manifest.pending_moves.push((meta.month, key.clone()));
+    }
+    manifest.sessions.insert(key, repaired);
+    Ok(())
+}
+
 pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<VaultSyncResult> {
     let _guard = vault_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let started = Instant::now();
     ensure_private_dir(vault_dir)?;
 
     let mut manifest = Arc::unwrap_or_clone(load_manifest_shared(vault_dir)?);
+    recover_unindexed_months(vault_dir, &mut manifest)?;
+    let mut months_written = HashSet::new();
+    finish_vault_moves(vault_dir, &mut manifest, &mut months_written);
     let redact_secrets = manifest.redact_secrets;
 
     let mut discovered = discover_local_transcripts(home);
@@ -1885,6 +2137,35 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
         .iter()
         .map(|f| f.path.to_string_lossy().into_owned())
         .collect();
+
+    let mut mixed = HashSet::new();
+    let mut refresh = HashSet::new();
+    for meta in manifest.sessions.values() {
+        for path in &meta.source_paths {
+            if let Some(foreign) = foreign_key(meta, path) {
+                mixed.insert(meta.session_key.clone());
+                if !manifest.sessions.contains_key(&foreign) {
+                    refresh.insert(foreign);
+                }
+            }
+        }
+    }
+    if !mixed.is_empty() {
+        for key in &mixed {
+            for path in &manifest.sessions[key].source_paths {
+                if foreign_key(&manifest.sessions[key], path).is_none() {
+                    manifest.source_stamps.remove(path);
+                }
+            }
+        }
+        for file in &discovered {
+            if transcript_key(provider_id(file.provider), &file.path)
+                .is_some_and(|key| mixed.contains(&key) || refresh.contains(&key))
+            {
+                manifest.source_stamps.remove(&*file.path.to_string_lossy());
+            }
+        }
+    }
 
     // Determine which files need parsing (incremental stamp check unless `force`)
     let mut to_parse: Vec<DiscoveredFile> = Vec::new();
@@ -1940,7 +2221,9 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     }
 
     let extracted_items = parsed_results.into_inner().unwrap_or_else(|e| e.into_inner());
-    let mut redactions_applied = 0u64;
+    let previous_redactions = manifest.total_redactions;
+    let mut by_key: HashMap<String, Vec<ExtractedSession>> = HashMap::new();
+    let mut repairs: BTreeMap<String, Vec<ExtractedSession>> = BTreeMap::new();
     let mut dirty_months: BTreeMap<String, Vec<ExtractedSession>> = BTreeMap::new();
 
     for (path_key, stamp, extracted) in extracted_items {
@@ -1956,18 +2239,40 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                 None
             }
         };
-        if let Some(ex) = maybe_session {
-            redactions_applied += ex.redactions;
-            dirty_months
-                .entry(ex.record.month.clone())
-                .or_default()
-                .push(ex);
+        if let Some(mut ex) = maybe_session {
+            if mixed.contains(&ex.record.session_key) {
+                // Let the loop below set a damaged month aside before the repair reads it.
+                let meta = &manifest.sessions[&ex.record.session_key];
+                let saved = meta.source_paths.iter().filter_map(|path| manifest.sessions.get(&foreign_key(meta, path)?));
+                for month in saved.map(|m| &m.month).chain([&meta.month, &ex.record.month]) {
+                    dirty_months.entry(month.clone()).or_default();
+                }
+                repairs.entry(ex.record.session_key.clone()).or_default().push(ex);
+                continue;
+            }
+            if let Some(meta) = manifest.sessions.get(&ex.record.session_key) {
+                ex.record.month.clone_from(&meta.month);
+                dirty_months.entry(meta.month.clone()).or_default().push(ex);
+            } else {
+                by_key.entry(ex.record.session_key.clone()).or_default().push(ex);
+            }
+        }
+    }
+
+    // Compare active and archived copies in one shard even if the shorter
+    // copy starts in another month. For a new key prefer the fullest copy.
+    for mut copies in by_key.into_values() {
+        copies.sort_unstable_by_key(|ex| std::cmp::Reverse(ex.record.turns.len()));
+        let month = copies[0].record.month.clone();
+        let incoming = dirty_months.entry(month.clone()).or_default();
+        for mut ex in copies {
+            ex.record.month.clone_from(&month);
+            incoming.push(ex);
         }
     }
 
     let mut new_sessions = 0usize;
     let mut updated_sessions = 0usize;
-    let mut months_written = 0usize;
 
     for (month, incoming) in dirty_months {
         let (existing, quarantined) = read_month_shard_for_merge(vault_dir, &month)?;
@@ -1986,12 +2291,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                     true
                 }
                 Some(existing) => {
-                    // Protect against accidental truncation: never shrink an archived session
-                    // unless `force` was explicitly requested with equal/newer turns.
-                    if ex.record.turns.len() > existing.turns.len()
-                        || ex.record.ended_at > existing.ended_at
-                        || (force && ex.record.turns.len() >= existing.turns.len())
-                    {
+                    if should_replace_record(&ex.record, existing, force) {
                         updated_sessions += 1;
                         true
                     } else {
@@ -2001,47 +2301,20 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
             };
 
             if should_write {
-                let clean_bytes = serialized_len(&ex.record);
-                let first_prompt = ex
-                    .record
-                    .turns
-                    .iter()
-                    .find(|t| t.role == "user")
-                    .map(|t| preview_text(&t.text))
-                    .unwrap_or_default();
-                let mut source_paths = manifest
-                    .sessions
-                    .get(&key)
-                    .map(|m| m.source_paths.clone())
-                    .unwrap_or_default();
-                if !source_paths.iter().any(|p| p == &ex.source_path) {
-                    source_paths.push(ex.source_path.clone());
+                let mut meta = meta_from_record(&ex.record);
+                meta.raw_bytes = ex.raw_bytes;
+                meta.redactions = ex.redactions;
+                let mut added = ex.redactions;
+                if let Some(previous) = manifest.sessions.get(&key) {
+                    meta.raw_bytes = meta.raw_bytes.max(previous.raw_bytes);
+                    meta.source_paths.clone_from(&previous.source_paths);
+                    added = added.saturating_sub(previous.redactions);
                 }
-                let prev_raw = manifest
-                    .sessions
-                    .get(&key)
-                    .map(|m| m.raw_bytes)
-                    .unwrap_or(0);
-                manifest.sessions.insert(
-                    key.clone(),
-                    VaultSessionMeta {
-                        session_key: key.clone(),
-                        provider: ex.record.provider.clone(),
-                        month: ex.record.month.clone(),
-                        started_at: ex.record.started_at,
-                        ended_at: ex.record.ended_at,
-                        project: ex.record.project.clone(),
-                        models: ex.record.models.clone(),
-                        user_turns: ex.record.user_turns,
-                        assistant_turns: ex.record.assistant_turns,
-                        tool_calls: ex.record.tool_calls,
-                        raw_bytes: prev_raw.max(ex.raw_bytes),
-                        clean_bytes,
-                        first_prompt,
-                        source_deleted: false,
-                        source_paths,
-                    },
-                );
+                if !meta.source_paths.contains(&ex.source_path) {
+                    meta.source_paths.push(ex.source_path);
+                }
+                manifest.total_redactions = manifest.total_redactions.saturating_add(added);
+                manifest.sessions.insert(key.clone(), meta);
                 shard_map.insert(key, ex.record);
                 shard_changed = true;
             } else if let Some(existing) = shard_map.get(&key) {
@@ -2076,8 +2349,21 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
                 }
                 return Err(e);
             }
-            months_written += 1;
+            months_written.insert(month);
         }
+    }
+
+    for owners in repairs.into_values() {
+        let paths = owners.iter().map(|ex| ex.source_path.clone()).collect();
+        let Some(ex) = owners.into_iter().reduce(|best, next| {
+            if should_replace_record(&next.record, &best.record, force) { next } else { best }
+        }) else { continue };
+        let count = manifest.sessions.len();
+        match repair_mixed_session(vault_dir, &mut manifest, &mut months_written, ex, paths) {
+            Ok(()) => updated_sessions += 1,
+            Err(e) => tracing::warn!("vault could not separate the files of a chat; will retry on the next sync: {e}"),
+        }
+        new_sessions += manifest.sessions.len() - count;
     }
 
     // Mark sessions whose original provider source files have been deleted/rotated away.
@@ -2089,7 +2375,7 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
         let any_alive = meta
             .source_paths
             .iter()
-            .any(|p| existing_paths.contains(p) || Path::new(p).exists());
+            .any(|p| foreign_key(meta, p).is_none() && (existing_paths.contains(p) || Path::new(p).exists()));
         meta.source_deleted = !any_alive;
     }
 
@@ -2101,8 +2387,11 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
     let sync_ms = started.elapsed().as_millis() as u64;
     manifest.last_sync_at = Some(Utc::now());
     manifest.last_sync_ms = sync_ms;
-    manifest.total_redactions = manifest.total_redactions.saturating_add(redactions_applied);
     save_manifest_at(vault_dir, &manifest)?;
+    if !manifest.pending_moves.is_empty() {
+        finish_vault_moves(vault_dir, &mut manifest, &mut months_written);
+        save_manifest_at(vault_dir, &manifest)?;
+    }
 
     let status = build_status_response(vault_dir, &manifest);
     Ok(VaultSyncResult {
@@ -2111,8 +2400,8 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
         skipped_unchanged,
         new_sessions,
         updated_sessions,
-        months_written,
-        redactions_applied,
+        months_written: months_written.len(),
+        redactions_applied: manifest.total_redactions.saturating_sub(previous_redactions),
         sync_ms,
         status,
     })
@@ -2247,8 +2536,17 @@ fn build_status_response(vault_dir: &Path, manifest: &VaultManifest) -> VaultSta
 
     let mut newest_first: Vec<&VaultSessionMeta> = manifest.sessions.values().collect();
     newest_first.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
-    let recent_sessions: Vec<VaultSessionMeta> =
-        newest_first.into_iter().take(20).cloned().collect();
+    let mut counts = HashMap::new();
+    let mut recent_sessions: Vec<VaultSessionMeta> = newest_first.into_iter().filter(|&m| {
+        let count = counts.entry(m.provider.as_str()).or_insert(0);
+        *count += 1;
+        *count <= 20
+    }).cloned().collect();
+    if manifest.redact_secrets {
+        for meta in &mut recent_sessions {
+            meta.first_prompt = redact_preview(&meta.first_prompt);
+        }
+    }
 
     VaultStatusResponse {
         vault_dir: vault_dir.to_string_lossy().into_owned(),
@@ -2300,6 +2598,9 @@ pub fn get_vault_session_at(
     // Damage elsewhere in the shard does not matter once the requested session was read.
     if found.is_none() {
         read?;
+    }
+    if manifest.redact_secrets && let Some(record) = &mut found {
+        redact_record(record);
     }
     Ok(found)
 }
@@ -2358,6 +2659,7 @@ fn search_month_shard(
     provider: Option<&str>,
     limit: usize,
     matches: &impl Fn(&str) -> bool,
+    project_matches: &impl Fn(&str) -> bool,
 ) -> MonthMatches {
     let mut total = 0usize;
     let mut newest: VecDeque<(VaultSessionRecord, VaultTurn)> = VecDeque::new();
@@ -2381,7 +2683,7 @@ fn search_month_shard(
         }
         if matched_turn.is_none()
             && !rec.turns.is_empty()
-            && rec.project.as_deref().is_some_and(matches)
+            && rec.project.as_deref().is_some_and(project_matches)
         {
             matched_turn = Some(0);
         }
@@ -2442,11 +2744,25 @@ pub fn search_vault_at(
     let caseless = q_lower
         .chars()
         .all(|c| matches!(c, '가'..='힣' | '0'..='9' | ' '));
-    let text_matches = |text: &str| {
+    let contains = |text: &str| {
         if caseless {
             text.contains(&q_lower)
         } else {
             text.to_lowercase().contains(&q_lower)
+        }
+    };
+    // Only a mask can introduce a match that was absent from the original.
+    // Avoid running every redactor on every turn for ordinary searches.
+    let matches_mask = q_lower.contains(['[', ']']) || [
+        "redacted_secret", "redacted_token", "redacted_private_key", "redacted_aws_key",
+        "redacted_bot_token", "base64_media_omitted",
+    ].iter().any(|mask| mask.contains(&q_lower));
+    let text_matches = |text: &str| {
+        if !manifest.redact_secrets { return contains(text); }
+        if !matches_mask && !contains(text) { return false; }
+        match redact_secrets_cow(Cow::Borrowed(text)).0 {
+            Cow::Borrowed(_) => !matches_mask || contains(text),
+            Cow::Owned(masked) => contains(&masked),
         }
     };
 
@@ -2467,7 +2783,7 @@ pub fn search_vault_at(
                         break;
                     };
                     let found =
-                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches);
+                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches, &contains);
                     month_results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2484,7 +2800,11 @@ pub fn search_vault_at(
     for (_, (month_total, newest)) in month_results {
         total_hits += month_total;
         let remaining = limit - hits.len();
-        for (rec, turn) in newest.into_iter().rev().take(remaining) {
+        for (rec, mut turn) in newest.into_iter().rev().take(remaining) {
+            // Mask the entire matched turn before the snippet can cut through a key.
+            if manifest.redact_secrets {
+                turn.text = redact_secrets_in_text(&turn.text).0;
+            }
             let source_deleted = manifest
                 .sessions
                 .get(&rec.session_key)
@@ -2537,20 +2857,50 @@ pub fn export_vault_to_dir(
     fs::create_dir_all(out_dir)?;
 
     let out_path = out_dir.join(format.filename());
-    let file = File::create(&out_path)?;
-    set_private_file_perms(&out_path);
+    let (sessions_exported, turns_exported) = write_then_rename(&out_path, |file| {
+        write_export(vault_dir, &manifest, format, file, out_path.try_exists()?)
+    })?;
+    Ok(VaultExportResult {
+        format: format.as_str().to_owned(),
+        file_path: out_path.to_string_lossy().into_owned(),
+        sessions_exported,
+        turns_exported,
+        file_bytes: fs::metadata(&out_path).map_or(0, |m| m.len()),
+        export_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn write_export(
+    vault_dir: &Path,
+    manifest: &VaultManifest,
+    format: VaultExportFormat,
+    file: &mut File,
+    replacing: bool,
+) -> io::Result<(usize, usize)> {
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
     let months: BTreeSet<String> = manifest.sessions.values().map(|m| m.month.clone()).collect();
     let mut sessions_exported = 0usize;
     let mut turns_exported = 0usize;
+    let mut missing = if replacing { manifest.sessions.keys().collect::<HashSet<_>>() } else { HashSet::new() };
 
     for month in months {
         let (records, damage) = salvage_month_shard(vault_dir, &month);
         if let Some(e) = damage {
+            if replacing {
+                return Err(e);
+            }
             tracing::warn!(month, "vault export only includes the readable part of a damaged shard: {e}");
         }
-        for rec in records {
+        for mut rec in records {
+            if replacing && manifest.sessions.get(&rec.session_key).is_some_and(|m| {
+                m.month == month && rec.user_turns >= m.user_turns && rec.assistant_turns >= m.assistant_turns
+            }) {
+                missing.remove(&rec.session_key);
+            }
+            if manifest.redact_secrets {
+                redact_record(&mut rec);
+            }
             match format {
                 VaultExportFormat::ArchiveJsonl => {
                     serde_json::to_writer(&mut writer, &rec)
@@ -2629,18 +2979,11 @@ pub fn export_vault_to_dir(
         }
     }
 
+    if !missing.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete vault; kept previous export"));
+    }
     writer.flush()?;
-    drop(writer);
-    let file_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-
-    Ok(VaultExportResult {
-        format: format.as_str().to_owned(),
-        file_path: out_path.to_string_lossy().into_owned(),
-        sessions_exported,
-        turns_exported,
-        file_bytes,
-        export_ms: started.elapsed().as_millis() as u64,
-    })
+    Ok((sessions_exported, turns_exported))
 }
 
 /// Decompress raw zstd bytes in tests or helpers.
@@ -2675,6 +3018,126 @@ mod tests {
     }
 
     #[test]
+    fn repeated_codex_turns_survive_with_and_without_mirrors() {
+        let home = temp_test_dir("repeats");
+        let sessions = home.join(".codex/sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"계속"}]}}"#;
+        let event = r#"{"type":"event_msg","payload":{"type":"user_message","message":"계속"}}"#;
+        let reply = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"네"}}"#;
+        let context = r#"{"type":"turn_context","payload":{"model":"gpt-6-codex"}}"#;
+        for rows in [vec![user], vec![event, user], vec![user, event], vec![user, context, event]] {
+            let exchange = format!("{}\n{reply}\n", rows.join("\n"));
+            fs::write(sessions.join("chat.jsonl"), exchange.repeat(2)).unwrap();
+            let file = discover_local_transcripts(&home).pop().unwrap();
+            let rec = extract_codex_vault_session(&file, true).unwrap().unwrap().record;
+            assert_eq!((rec.user_turns, rec.assistant_turns), (2, 2));
+            assert_eq!(rec.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["계속", "네", "계속", "네"]);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn vault_keeps_repeated_messages_and_card_answers_but_not_duplicate_calls() {
+        let home = temp_test_dir("mirrors");
+        let dir = home.join("vault");
+        let (path, _) = rollout_paths(&home);
+        let call = r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c","name":"request_user_input","arguments":"{\"questions\":[{\"id\":\"q\",\"question\":\"Which?\"}]}"}}"#;
+        let answer = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"{\"answers\":{\"q\":{\"answers\":[\"blue\"]}}}"}}"#;
+        let event = r#"{"type":"event_msg","payload":{"type":"agent_message","message":"OK"}}"#;
+        let reply = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"OK"}}"#;
+        fs::write(path, [call, call, answer, answer, event, reply, event, reply].join("\n")).unwrap();
+        let project = home.join(".claude/projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("one.jsonl"), concat!(
+            r#"{"type":"user","uuid":"a","message":{"content":"go"}}"#, "\n",
+            r#"{"type":"user","uuid":"a","message":{"content":"go"}}"#, "\n",
+            r#"{"type":"user","uuid":"b","message":{"content":"go"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t"},{"type":"tool_use","id":"t"}]}}"#, "\n",
+        )).unwrap();
+        let ag = home.join(".gemini/antigravity/brain/chat/.system_generated/logs");
+        fs::create_dir_all(&ag).unwrap();
+        fs::write(ag.join("transcript.jsonl"), concat!(
+            r#"{"type":"USER_INPUT","content":"again"}"#, "\n",
+            r#"{"type":"USER_INPUT","content":"again"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"OK"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"OK"}"#, "\n",
+        )).unwrap();
+        let status = sync_vault_in(&home, &dir, false).unwrap().status;
+        assert_eq!((status.total_user_turns, status.total_assistant_turns, status.total_tool_calls), (5, 5, 2));
+        let rec = get_vault_session_at(&dir, &format!("codex:{THREAD}")).unwrap().unwrap();
+        assert_eq!(rec.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["Which?", "> Which?\nblue", "OK", "OK"]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn vault_keeps_queued_prompts_and_quoted_question_replies() {
+        let home = temp_test_dir("queued");
+        let dir = home.join("vault");
+        let claude = home.join(".claude/projects/demo");
+        let codex = home.join(".codex/sessions");
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(claude.join("one.jsonl"), concat!(
+            r#"{"type":"user","message":{"content":"first"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit"}]}}"#, "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"skip"}]}}"#, "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"queued"}}"#, "\n",
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"skip"}}"#, "\n",
+            r#"{"type":"attachment","isMeta":true,"attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"skip"}}"#, "\n",
+            r#"{"type":"user","message":{"content":"[Request interrupted by user]"}}"#, "\n",
+            r#"{"type":"assistant","message":{"content":"last"}}"#, "\n"
+        )).unwrap();
+        let block = "<send_user_message_question_reply>\n[{\"question\":\"Which?\\nWhy?\",\"answer\":\"one\"},{\"question\":\"Next?\",\"answer\":\"two\"}]\n</send_user_message_question_reply>";
+        let row = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":block}});
+        let bad = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>bad</send_user_message_question_reply>"}});
+        fs::write(codex.join("two.jsonl"), format!("{row}\n{bad}")).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let rec = get_vault_session_at(&dir, "claude:one").unwrap().unwrap();
+        assert_eq!(rec.turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["first", "queued", "last"]);
+        let rec = get_vault_session_at(&dir, "codex:two").unwrap().unwrap();
+        assert_eq!(rec.user_turns, 1);
+        assert_eq!(rec.turns[0].text, "> Which?\n> Why?\none\n\n> Next?\ntwo");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn claude_compaction_is_not_a_user_turn_even_for_an_archived_sdk_run() {
+        let home = temp_test_dir("compact");
+        let dir = home.join(".claude/projects/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let first = r#"{"type":"user","entrypoint":"sdk-cli","message":{"content":"hello"}}"#;
+        let summary = serde_json::json!({"type":"user","isCompactSummary":true,"message":{"content":"x".repeat(9000)}});
+        fs::write(dir.join("sdk.jsonl"), format!("{first}\n{summary}\n")).unwrap();
+        let file = discover_local_transcripts(&home).pop().unwrap();
+        let rec = extract_claude_vault_session(&file, true).unwrap().unwrap().record;
+        assert_eq!(rec.user_turns, 1);
+        assert_eq!(rec.turns[0].text, "hello");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn recent_sessions_take_twenty_per_provider_in_time_order() {
+        let home = temp_test_dir("recent");
+        let dir = home.join("vault");
+        let codex = home.join(".codex/sessions");
+        let claude = home.join(".claude/projects/demo");
+        fs::create_dir_all(&codex).unwrap();
+        fs::create_dir_all(&claude).unwrap();
+        for i in 1..=25 {
+            let data = rollout(&format!("2026-11-{i:02}"), "hello", 1).replace(THREAD, &i.to_string());
+            fs::write(codex.join(format!("{i}.jsonl")), data).unwrap();
+        }
+        fs::write(claude.join("old.jsonl"), r#"{"type":"user","timestamp":"2026-10-01T10:00:00Z","message":{"content":"old"}}"#).unwrap();
+        let rows = sync_vault_in(&home, &dir, false).unwrap().status.recent_sessions;
+        assert_eq!(rows.len(), 21);
+        assert!(rows.windows(2).all(|pair| pair[0].ended_at > pair[1].ended_at));
+        assert_eq!(rows[19].session_key, "codex:6");
+        assert_eq!(rows[20].session_key, "claude:old");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn manifest_io_errors_pause_sync_without_quarantining_or_overwriting() {
         let dir = temp_test_dir("manifest-io");
         let path = manifest_path(&dir);
@@ -2693,6 +3156,330 @@ mod tests {
         assert!(!load_manifest_shared(&dir).unwrap().auto_sync);
         assert!(!read_manifest_file(&path).unwrap().unwrap().auto_sync);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    const THREAD: &str = "11111111-1111-4111-8111-111111111111";
+    const PART: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn rollout_paths(home: &Path) -> (PathBuf, PathBuf) {
+        let dir = home.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        (dir.join(format!("rollout-2026-11-10T10-00-00-{THREAD}.jsonl")),
+         dir.join(format!("rollout-2026-12-11T10-00-00-{THREAD}_{PART}.jsonl")))
+    }
+
+    fn rollout(day: &str, label: &str, count: usize) -> String {
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":THREAD}});
+        let mut data = format!("{meta}\n");
+        for i in 1..=count {
+            for kind in ["user_message", "agent_message"] {
+                let row = serde_json::json!({"type":"event_msg","timestamp":format!("{day}T10:00:0{i}Z"),
+                    "payload":{"type":kind,"message":format!("{label}-{kind}-{i}")}});
+                data.push_str(&format!("{row}\n"));
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn first_sync_compares_active_and_archived_copies_across_months() {
+        let home = temp_test_dir("copies");
+        let dir = home.join("vault");
+        let (first, _) = rollout_paths(&home);
+        let archive = home.join(".codex/archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let tail = rollout("2026-12-10", "tail", 1);
+        fs::write(&first, format!("{}{tail}", rollout("2026-11-10", "start", 2))).unwrap();
+        fs::write(archive.join(first.file_name().unwrap()), tail).unwrap();
+        let sync = sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!((sync.new_sessions, sync.status.total_turns), (1, 6));
+        assert_eq!(search_vault_at(&dir, "tail", None, 10).unwrap().total_hits, 1);
+        let index = load_manifest_at(&dir);
+        let meta = &index.sessions[&format!("codex:{THREAD}")];
+        assert_eq!(meta.month, "2026-11");
+        assert_eq!(meta.source_paths.len(), 2);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn newer_or_forced_sync_cannot_replace_missing_turns() {
+        let home = temp_test_dir("shortened");
+        let dir = home.join("vault");
+        let (path, _) = rollout_paths(&home);
+        fs::write(&path, rollout("2026-11-10", "first", 4)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let read = || get_vault_session_at(&dir, &format!("codex:{THREAD}")).unwrap().unwrap();
+        let saved = read();
+        for (data, force) in [
+            (rollout("2026-11-20", "cut", 1), false),
+            (rollout("2026-12-11", "tail", 2), false),
+            (rollout("2026-11-25", "cut", 1), true),
+        ] {
+            fs::write(&path, data).unwrap();
+            sync_vault_in(&home, &dir, force).unwrap();
+            assert_eq!(read().turns, saved.turns);
+        }
+        fs::write(&path, rollout("2026-11-10", "first", 5)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!(read().turns.len(), 10);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn sync_recovers_committed_months_after_an_interrupted_index_write() {
+        let home = temp_test_dir("interrupted");
+        let dir = home.join("vault");
+        let (first, next) = rollout_paths(&home);
+        fs::write(&first, rollout("2026-11-10", "first", 1)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let mut before = load_manifest_at(&dir);
+        before.last_sync_at = Some(DateTime::<Utc>::from(UNIX_EPOCH));
+        fs::write(&first, rollout("2026-11-10", "first", 3)).unwrap();
+        fs::write(&next, rollout("2026-12-10", "later", 2)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        save_manifest_at(&dir, &before).unwrap();
+        fs::remove_file(first).unwrap();
+        fs::remove_file(next).unwrap();
+        let status = sync_vault_in(&home, &dir, false).unwrap().status;
+        assert_eq!((status.total_sessions, status.total_turns, status.preserved_after_deletion), (2, 10, 2));
+        assert_eq!(search_vault_at(&dir, "later", None, 10).unwrap().total_hits, 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn incomplete_export_keeps_the_previous_file() {
+        let home = temp_test_dir("failed-write");
+        let dir = home.join("vault");
+        let (first, _) = rollout_paths(&home);
+        fs::write(first, rollout("2026-11-10", "first", 2)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let export = || export_vault_to_dir(&dir, &home.join("out"), VaultExportFormat::ArchiveJsonl);
+        let path = export().unwrap().file_path;
+        let bytes = fs::read(&path).unwrap();
+        let shard = month_shard_path(&dir, "2026-11");
+        let mut damaged = fs::read(&shard).unwrap();
+        let mut short = read_healthy_shard(&dir, "2026-11").unwrap();
+        let rec = short.values_mut().next().unwrap();
+        rec.turns.truncate(2);
+        rec.user_turns = 1;
+        rec.assistant_turns = 1;
+        write_month_shard(&dir, "2026-11", &short).unwrap();
+        assert!(export().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&shard, &damaged).unwrap();
+        assert!(export().is_err());
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_segments_archive_independently_within_and_across_months() {
+        for day in ["2026-11-11", "2026-12-11"] {
+            let home = temp_test_dir("segments");
+            let dir = home.join("vault");
+            let (first, next) = rollout_paths(&home);
+            fs::write(first, rollout("2026-11-10", "first", 5)).unwrap();
+            sync_vault_in(&home, &dir, false).unwrap();
+            fs::write(next, rollout(day, "next", 1)).unwrap();
+            let result = sync_vault_in(&home, &dir, false).unwrap();
+            assert_eq!(result.status.total_sessions, 2);
+            for (id, count) in [(THREAD.to_owned(), 10), (format!("{THREAD}_{PART}"), 2)] {
+                let rec = get_vault_session_at(&dir, &format!("codex:{id}")).unwrap().unwrap();
+                assert_eq!(rec.turns.len(), count);
+            }
+            assert_eq!(search_vault_at(&dir, "first-user_message-2", None, 10).unwrap().total_hits, 1);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn claude_fork_and_original_survive_either_sync_order_and_source_deletion() {
+        for fork_first in [false, true] {
+            let home = temp_test_dir("fork");
+            let dir = home.join("vault");
+            let project = home.join(".claude/projects/demo");
+            fs::create_dir_all(&project).unwrap();
+            let original = project.join(format!("{THREAD}.jsonl"));
+            let fork = project.join(format!("{PART}.jsonl"));
+            let exchange = |id: &str, i: usize| {
+                let user = serde_json::json!({"type":"user","sessionId":id,"message":{"content":format!("prompt {i}")}});
+                let reply = serde_json::json!({"type":"assistant","sessionId":id,"message":{"content":format!("reply {i}")}});
+                format!("{user}\n{reply}\n")
+            };
+            let data = (1..=4).map(|i| exchange(THREAD, i)).collect::<String>();
+            let fork_data = format!("{}{}", exchange(THREAD, 1), exchange(PART, 5));
+            let mut files = [(&original, data), (&fork, fork_data)];
+            if fork_first { files.reverse(); }
+            for (path, text) in files {
+                fs::write(path, text).unwrap();
+                sync_vault_in(&home, &dir, false).unwrap();
+            }
+            fs::remove_file(&original).unwrap();
+            let sync = sync_vault_in(&home, &dir, false).unwrap();
+            assert_eq!((sync.status.total_sessions, sync.status.preserved_after_deletion), (2, 1));
+            for (id, count) in [(THREAD, 8), (PART, 4)] {
+                let rec = get_vault_session_at(&dir, &format!("claude:{id}")).unwrap().unwrap();
+                assert_eq!(rec.turns.len(), count);
+            }
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn mixed_vault_entries_repair_once_without_losing_missing_sources() {
+        for missing in ["neither", "owner", "foreign", "empty", "unreadable", "malformed", "cut", "cut-foreign", "diverged", "damaged", "same-month", "duplicate"] {
+            let home = temp_test_dir("mixed");
+            let dir = home.join("vault");
+            let (first, next) = rollout_paths(&home);
+            let owner = format!("codex:{THREAD}");
+            let foreign = format!("{owner}_{PART}");
+            fs::write(&first, rollout("2026-11-10", "first", 5)).unwrap();
+            let day = if missing == "same-month" { "2026-11-11" } else { "2026-12-11" };
+            let count = if matches!(missing, "same-month" | "cut-foreign") { 6 } else { 1 };
+            fs::write(&next, rollout(day, "next", count)).unwrap();
+            sync_vault_in(&home, &dir, false).unwrap();
+
+            // Recreate the old key collision, including the original month's unindexed copy.
+            let mut index = load_manifest_at(&dir);
+            let mut mixed = index.sessions.remove(&foreign).unwrap();
+            mixed.session_key = owner.clone();
+            mixed.source_paths.push(first.to_string_lossy().into_owned());
+            let mut shard = read_healthy_shard(&dir, &mixed.month).unwrap();
+            let mut prior = shard.remove(&foreign).unwrap();
+            prior.session_key = owner.clone();
+            shard.insert(owner.clone(), prior.clone());
+            write_month_shard(&dir, &mixed.month, &shard).unwrap();
+            index.sessions.insert(owner.clone(), mixed.clone());
+            save_manifest_at(&dir, &index).unwrap();
+
+            match missing {
+                "duplicate" => {
+                    let archive = home.join(".codex/archived_sessions");
+                    fs::create_dir_all(&archive).unwrap();
+                    fs::write(archive.join(first.file_name().unwrap()), rollout("2026-11-10", "first", 1)).unwrap();
+                }
+                "owner" => fs::remove_file(&first).unwrap(),
+                "foreign" => fs::remove_file(&next).unwrap(),
+                "empty" => fs::write(&next, "{}\n").unwrap(),
+                "unreadable" => {
+                    let frame = compress_to_vec(&fs::read(&first).unwrap()[..], CompressionLevel::Fastest);
+                    fs::write(first.with_extension("jsonl.zst"), &frame[..frame.len() / 2]).unwrap();
+                    fs::remove_file(&first).unwrap();
+                }
+                "malformed" => fs::write(&first, format!("{}broken\n", rollout("2026-11-10", "first", 5))).unwrap(),
+                // The month of the first file still holds all of its ten turns.
+                "cut" => fs::write(&first, rollout("2026-11-10", "first", 1)).unwrap(),
+                "cut-foreign" => fs::write(&next, rollout(day, "next", 1)).unwrap(),
+                "diverged" => fs::write(&next, rollout(day, "different", 2)).unwrap(),
+                "damaged" => fs::write(month_shard_path(&dir, "2026-11"), "broken").unwrap(),
+                _ => {}
+            }
+            let sync = sync_vault_in(&home, &dir, false).unwrap();
+            let extra = usize::from(missing == "diverged");
+            assert_eq!(sync.status.total_sessions, 2 + extra);
+            let current = load_manifest_at(&dir);
+            let rec = get_vault_session_at(&dir, &owner).unwrap().unwrap();
+            let saved = get_vault_session_at(&dir, &foreign).unwrap().unwrap();
+            if missing == "diverged" {
+                assert_eq!(saved.turns.len(), 4);
+                let found = search_vault_at(&dir, "next-user_message-1", None, 10).unwrap();
+                assert_eq!(found.total_hits, 1);
+                let kept = get_vault_session_at(&dir, &found.hits[0].session_key).unwrap().unwrap();
+                assert_eq!(kept.turns, prior.turns);
+            } else {
+                assert_eq!(saved.turns, prior.turns);
+            }
+            assert_eq!(current.sessions[&foreign].source_deleted, missing == "foreign");
+            assert_eq!(current.sessions[&owner].source_deleted, matches!(missing, "owner" | "unreadable"));
+            if matches!(missing, "owner" | "unreadable") {
+                assert_eq!(rec.turns, prior.turns);
+                assert_eq!(current.sessions[&owner].source_paths, mixed.source_paths);
+            } else {
+                assert_eq!((sync.updated_sessions, sync.new_sessions), (1, 1 + extra));
+                assert_eq!(rec.turns.len(), 10);
+                let paths = &current.sessions[&owner].source_paths;
+                assert_eq!(paths.len(), if missing == "duplicate" { 2 } else { 1 });
+                assert!(paths.iter().all(|p| Path::new(p).file_name() == first.file_name()));
+                if mixed.month != rec.month {
+                    assert!(!read_healthy_shard(&dir, &mixed.month).unwrap().contains_key(&owner));
+                }
+                let again = sync_vault_in(&home, &dir, false).unwrap();
+                assert_eq!((again.parsed_files, again.months_written), (0, 0));
+            }
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_month_move_checks_the_replacement_before_cleanup() {
+        let home = temp_test_dir("pending-move");
+        let dir = home.join("vault");
+        let (first, next) = rollout_paths(&home);
+        fs::write(first, rollout("2026-11-10", "first", 5)).unwrap();
+        fs::write(next, rollout("2026-12-11", "next", 1)).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let mut index = load_manifest_at(&dir);
+        let owner = format!("codex:{THREAD}");
+        let foreign = format!("{owner}_{PART}");
+        let old_month = "2026-12";
+        let mut old = read_healthy_shard(&dir, old_month).unwrap();
+        let mut stale = old[&foreign].clone();
+        stale.session_key = owner.clone();
+        old.insert(owner.clone(), stale);
+        write_month_shard(&dir, old_month, &old).unwrap();
+        index.pending_moves.push((old_month.into(), owner.clone()));
+        save_manifest_at(&dir, &index).unwrap();
+
+        let destination = month_shard_path(&dir, "2026-11");
+        fs::rename(&destination, dir.join("offline")).unwrap();
+        fs::write(home.join(".codex/sessions/other.jsonl"), rollout("2026-12-12", "other", 1).replace(THREAD, "other")).unwrap();
+        assert_eq!(sync_vault_in(&home, &dir, false).unwrap().new_sessions, 1);
+        assert_eq!(load_manifest_at(&dir).pending_moves.len(), 1);
+        assert!(read_healthy_shard(&dir, old_month).unwrap().contains_key(&owner));
+        fs::rename(dir.join("offline"), destination).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        assert!(load_manifest_at(&dir).pending_moves.is_empty());
+        assert!(!read_healthy_shard(&dir, old_month).unwrap().contains_key(&owner));
+        assert_eq!(get_vault_session_at(&dir, &owner).unwrap().unwrap().turns.len(), 10);
+        assert_eq!(get_vault_session_at(&dir, &foreign).unwrap().unwrap().turns.len(), 2);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn active_compressed_rollouts_archive_and_relink_in_either_direction() {
+        let home = temp_test_dir("compression");
+        let dir = home.join("vault");
+        let (plain, _) = rollout_paths(&home);
+        let compressed = plain.with_extension("jsonl.zst");
+        let text = rollout("2026-11-10", "only", 2);
+        let frame = compress_to_vec(text.as_bytes(), CompressionLevel::Fastest);
+        let key = format!("codex:{THREAD}");
+        fs::write(&compressed, &frame).unwrap();
+        let first = sync_vault_in(&home, &dir, false).unwrap();
+        assert_eq!((first.new_sessions, first.status.total_sessions), (1, 1));
+        assert_eq!(get_vault_session_at(&dir, &key).unwrap().unwrap().turns.len(), 4);
+        let relink = || {
+            let sync = sync_vault_in(&home, &dir, false).unwrap();
+            assert_eq!((sync.status.total_sessions, sync.months_written, sync.status.preserved_after_deletion), (1, 0, 0));
+            assert_eq!(sync.scanned_files, 1);
+        };
+        fs::write(&plain, &text).unwrap();
+        fs::remove_file(&compressed).unwrap();
+        relink();
+        let mut legacy = load_manifest_at(&dir);
+        let meta = legacy.sessions.get_mut(&key).unwrap();
+        meta.source_paths.retain(|p| p.ends_with(".jsonl"));
+        meta.source_deleted = true;
+        save_manifest_at(&dir, &legacy).unwrap();
+        fs::write(&compressed, &frame).unwrap();
+        fs::remove_file(&plain).unwrap();
+        relink();
+        fs::write(&plain, &text).unwrap();
+        relink();
+        fs::remove_file(&compressed).unwrap();
+        relink();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2848,6 +3635,83 @@ mod tests {
         );
         let roundtrip = decompress_zstd_bytes(&compressed).unwrap();
         assert_eq!(roundtrip, big.as_bytes());
+    }
+
+    #[test]
+    fn vault_only_counts_new_masks_on_stored_turns() {
+        let home = temp_test_dir("redaction-count");
+        let dir = home.join("vault");
+        let (path, _) = rollout_paths(&home);
+        let mut text = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"sk-proj-ABCDEFGHIJ1234567890abcdefghij"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"sk-proj-ABCDEFGHIJ1234567890abcdefghij"}}"#, "\n"
+        ).to_owned();
+        for i in 0..5 {
+            text.push_str(&format!("{}\n", serde_json::json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("reply {i}")}})));
+            fs::write(&path, &text).unwrap();
+            let result = sync_vault_in(&home, &dir, false).unwrap();
+            assert_eq!(result.redactions_applied, u64::from(i == 0));
+            assert_eq!(result.status.total_redactions, 1);
+            assert_eq!(result.status.recent_sessions[0].redactions, 1);
+        }
+        assert_eq!(sync_vault_in(&home, &dir, true).unwrap().redactions_applied, 0);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn enabling_redaction_protects_all_reads_of_old_unmasked_chats() {
+        let home = temp_test_dir("redaction-toggle");
+        let dir = home.join("vault");
+        let (path, _) = rollout_paths(&home);
+        let secret = "sk-proj-ABCDEFGHIJ1234567890abcdefghij";
+        fs::write(&path, rollout("2026-11-10", &format!("rotate {secret}"), 1)).unwrap();
+        update_vault_settings_at(&dir, None, Some(false), None).unwrap();
+        let sync = sync_vault_in(&home, &dir, false).unwrap();
+        assert!(sync.status.recent_sessions[0].first_prompt.contains(secret));
+        let shard = month_shard_path(&dir, "2026-11");
+        let bytes = fs::read(&shard).unwrap();
+        let mut legacy: Value = serde_json::from_slice(&fs::read(manifest_path(&dir)).unwrap()).unwrap();
+        let key = format!("codex:{THREAD}");
+        legacy["sessions"][&key].as_object_mut().unwrap().remove("redactions");
+        legacy["sessions"][&key]["project"] = "desk-organizer-application-suite".into();
+        fs::write(manifest_path(&dir), legacy.to_string()).unwrap();
+        let status = update_vault_settings_at(&dir, None, Some(true), None).unwrap();
+        assert!(status.recent_sessions[0].first_prompt.contains("[REDACTED_SECRET]"));
+        assert_eq!(status.recent_sessions[0].project.as_deref(), Some("desk-organizer-application-suite"));
+        let rec = get_vault_session_at(&dir, &key).unwrap().unwrap();
+        assert!(rec.turns.iter().all(|turn| !turn.text.contains(secret)));
+        let search = search_vault_at(&dir, "rotate", None, 20).unwrap();
+        assert!(search.hits[0].snippet.contains("[REDACTED_SECRET]"));
+        assert_eq!(search_vault_at(&dir, "ABCDEFGHIJ", None, 20).unwrap().total_hits, 0);
+        assert_eq!(search_vault_at(&dir, "REDACTED_SECRET", None, 20).unwrap().total_hits, 1);
+        for format in [VaultExportFormat::ArchiveJsonl, VaultExportFormat::SftJsonl] {
+            let result = export_vault_to_dir(&dir, &home.join("export"), format).unwrap();
+            let text = fs::read_to_string(result.file_path).unwrap();
+            assert!(text.contains("[REDACTED_SECRET]") && !text.contains(secret));
+        }
+        assert_eq!(fs::read(&shard).unwrap(), bytes);
+        update_vault_settings_at(&dir, None, Some(false), None).unwrap();
+        assert!(get_vault_session_at(&dir, &key).unwrap().unwrap().turns[0].text.contains(secret));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn enabling_redaction_masks_keys_cut_short_by_the_preview() {
+        let home = temp_test_dir("redaction-preview");
+        let dir = home.join("vault");
+        let (path, next) = rollout_paths(&home);
+        let secret = "sk-proj-ABCDEFGHIJ1234567890abcdefghij";
+        let pem = "-----BEGIN PRIVATE KEY----- exposed";
+        fs::write(path, rollout("2026-11-10", &format!("{} {secret}", "x".repeat(90)), 1)).unwrap();
+        fs::write(next, rollout("2026-12-10", &format!("{} {pem} {} -----END PRIVATE KEY-----", "x".repeat(65), "x".repeat(60)), 1)).unwrap();
+        update_vault_settings_at(&dir, None, Some(false), None).unwrap();
+        let prior = sync_vault_in(&home, &dir, false).unwrap().status;
+        assert!(prior.recent_sessions[0].first_prompt.contains("exposed"));
+        assert!(prior.recent_sessions[1].first_prompt.contains("ABCDEFGHIJ"));
+        let masked = update_vault_settings_at(&dir, None, Some(true), None).unwrap();
+        assert!(!masked.recent_sessions[0].first_prompt.contains("exposed"));
+        assert!(!masked.recent_sessions[1].first_prompt.contains("ABCDEFGHIJ"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

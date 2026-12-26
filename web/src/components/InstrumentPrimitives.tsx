@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CS
 import { Search, X } from 'lucide-react';
 import type { Lang } from '../i18n';
 import type { ProviderKind } from '../types';
+import { trapTab, useEscape } from './modalShared';
 
 const fillOverride = (color?: string): CSSProperties | undefined => (color ? ({ '--graph-fill': color } as CSSProperties) : undefined);
 
@@ -290,34 +291,44 @@ function filterCommandItems(items: CommandItem[], rawQuery: string): CommandItem
     : items;
 }
 
-/** Instant-open Teenage Engineering Command Deck (⌘K on Quotas / API Studio). */
-export function CommandPalette({ open, lang, items, onClose }: { open: boolean; lang: Lang; items: CommandItem[]; onClose: () => void }) {
+export function handlePaletteKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+  trapTab(e);
+}
+
+/** Instant-open Teenage Engineering Command Deck (⌘K in every view). `searchItem` adds a last row for the typed text itself. */
+export function CommandPalette({ open, lang, items, searchItem, onClose }: {
+  open: boolean; lang: Lang; items: CommandItem[]; searchItem?: (query: string) => CommandItem | null; onClose: () => void;
+}) {
   const [query, setQuery] = useState('');
   const [activeId, setActiveId] = useState<string | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const prevFocusRef = useRef<HTMLElement | null>(null);
   const listId = useId();
 
-  const closeAndRestore = useCallback(() => {
-    onClose();
-    const prev = prevFocusRef.current;
-    prevFocusRef.current = null;
-    if (prev?.isConnected) queueMicrotask(() => prev.focus());
-  }, [onClose]);
+  // On the window, not the dialog: Escape has to work wherever the focus went.
+  useEscape(open, onClose);
 
   useEffect(() => {
-    if (!open) {
-      setQuery('');
-      setActiveId(null);
-      return;
-    }
+    if (!open) return;
     prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     inputRef.current?.focus();
+    return () => {
+      setQuery('');
+      setActiveId(null);
+      // However it was closed (Esc, ⌘K, backdrop), typing goes on where it was, unless something else took the focus.
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev?.isConnected && document.activeElement === document.body) prev.focus({ preventScroll: true });
+    };
   }, [open]);
 
-  const filtered = useMemo(() => filterCommandItems(items, query), [items, query]);
+  const matches = useCallback((text: string) => {
+    const found = filterCommandItems(items, text), extra = text.trim() ? searchItem?.(text.trim()) : null;
+    return extra ? [...found, extra] : found;
+  }, [items, searchItem]);
+  const filtered = useMemo(() => matches(query), [matches, query]);
   const matchedIdx = activeId !== null ? filtered.findIndex(it => it.id === activeId) : -1;
   const safeIdx = filtered.length ? (matchedIdx >= 0 ? matchedIdx : 0) : -1;
   const resolvedId = safeIdx >= 0 ? filtered[safeIdx].id : null;
@@ -330,19 +341,13 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
 
   const executeItem = useCallback((item: CommandItem) => {
     if (item.disabled) return;
-    onClose(); prevFocusRef.current = null; item.onRun();
+    const prev = prevFocusRef.current;
+    prevFocusRef.current = null;
+    onClose();
+    // Before the command runs: a dialog it opens hands the focus back to this element when it closes.
+    if (prev?.isConnected) prev.focus({ preventScroll: true });
+    item.onRun();
   }, [onClose]);
-
-  const handleDialogKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeAndRestore(); return; }
-    if (e.key === 'Tab' && dialogRef.current) {
-      const els = [...dialogRef.current.querySelectorAll<HTMLElement>('input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])')];
-      if (!els.length) return;
-      if (e.shiftKey && document.activeElement === els[0]) { e.preventDefault(); els[els.length - 1].focus(); }
-      else if (!e.shiftKey && document.activeElement === els[els.length - 1]) { e.preventDefault(); els[0].focus(); }
-    }
-  };
 
   const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -359,18 +364,19 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
   const activeOptionId = safeIdx >= 0 ? `${listId}-opt-${filtered[safeIdx].id}` : undefined;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-16 backdrop-blur-[2px]" onMouseDown={e => { if (e.target === e.currentTarget) closeAndRestore(); }}>
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={ko ? '명령 팔레트' : 'Command Palette'} onKeyDown={handleDialogKeyDown}
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-16 backdrop-blur-[2px]" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+      <div role="dialog" aria-modal="true" aria-label={ko ? '명령 팔레트' : 'Command Palette'} onKeyDown={handlePaletteKeyDown}
+        onMouseDown={e => { if (e.target !== inputRef.current) e.preventDefault(); /* a click must not take the focus out of the search field */ }}
         className="te-modal-shell w-full max-w-lg overflow-hidden">
         <div className="flex items-center gap-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-2.5">
           <HardwareLed tone="signal" size="sm" />
           <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden />
           <input ref={inputRef} type="text" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId}
             aria-label={ko ? '명령 검색' : 'Search commands'} value={query}
-            onChange={e => { const next = e.target.value; setQuery(next); setActiveId(filterCommandItems(items, next)[0]?.id ?? null); }} onKeyDown={handleInputKeyDown}
+            onChange={e => { const next = e.target.value; setQuery(next); setActiveId(matches(next)[0]?.id ?? null); }} onKeyDown={handleInputKeyDown}
             placeholder={ko ? '뷰 이동, 계정 전환, 설정, 볼트, 리캡 검색...' : 'Jump to view, switch account, settings, vault, recap...'}
             className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none" />
-          <button type="button" onClick={closeAndRestore} aria-label={ko ? '닫기' : 'Close'}
+          <button type="button" onClick={onClose} aria-label={ko ? '닫기' : 'Close'}
             className="inline-flex cursor-pointer items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
             <span>ESC</span><X className="h-2.5 w-2.5" aria-hidden />
           </button>
@@ -386,7 +392,7 @@ export function CommandPalette({ open, lang, items, onClose }: { open: boolean; 
                 {item.group !== (i > 0 ? filtered[i - 1].group : null) && <div className="te-label px-2.5 pb-1 pt-2 first:pt-1" aria-hidden="true">{item.group}</div>}
                 <button
                   ref={el => { optionRefs.current[i] = el; }} id={`${listId}-opt-${item.id}`} role="option" aria-selected={active} aria-disabled={item.disabled || undefined}
-                  type="button" disabled={item.disabled} tabIndex={-1} onMouseEnter={() => setActiveId(item.id)} onClick={() => executeItem(item)}
+                  type="button" disabled={item.disabled} tabIndex={-1} onMouseMove={() => { if (!active) setActiveId(item.id); /* not on enter: arrow keys scroll rows under a resting pointer */ }} onClick={() => executeItem(item)}
                   className={`flex w-full cursor-pointer items-center justify-between gap-3 rounded-[6px] px-2.5 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${active ? 'bg-[var(--surface-hover)] text-[var(--ink)]' : 'bg-transparent text-[var(--ink-secondary)]'}`}
                 >
                   <div className="flex min-w-0 items-center gap-2.5">

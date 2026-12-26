@@ -6,7 +6,7 @@ use chat_protocol::{
 use chrono::Utc;
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
@@ -53,15 +53,24 @@ pub struct MobileAlertBus {
     stream_id: String,
     history: Mutex<History>,
     live: broadcast::Sender<MobileAlert>,
+    session_done: AtomicBool,
 }
 
 impl Default for MobileAlertBus {
     fn default() -> Self {
-        Self { stream_id: Uuid::new_v4().to_string(), history: Mutex::default(), live: broadcast::channel(256).0 }
+        Self { stream_id: Uuid::new_v4().to_string(), history: Mutex::default(), live: broadcast::channel(256).0, session_done: AtomicBool::new(true) }
     }
 }
 
 impl MobileAlertBus {
+    pub(crate) fn set_session_done_enabled(&self, enabled: bool) {
+        self.session_done.store(enabled, Ordering::Relaxed);
+    }
+
+    pub(crate) fn session_done_enabled(&self) -> bool {
+        self.session_done.load(Ordering::Relaxed)
+    }
+
     fn lock_pruned(&self) -> MutexGuard<'_, History> {
         let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         while h.alerts.front().is_some_and(|(t, _)| t.elapsed() >= RETENTION) {
@@ -110,7 +119,7 @@ impl MobileAlertBus {
         }
         let (cat, title, body, approval_id) = match payload {
             HarnessEventPayload::TurnCompleted { turn_id, status, .. }
-                if status == "completed" && alerted_turns.insert(turn_id.clone()) =>
+                if status == "completed" && self.session_done_enabled() && alerted_turns.insert(turn_id.clone()) =>
             {
                 (MobileAlertCategory::SessionDone, "작업 완료", "응답이 완료되었습니다.", None)
             }
@@ -172,6 +181,29 @@ impl MobileAlertBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muting_completions_keeps_approval_requests_live() {
+        let bus = MobileAlertBus::default();
+        let thread = serde_json::from_value(serde_json::json!({
+            "thread_id":"chat","provider":"codex","title":"chat","epoch":"epoch","remote_shared":true,
+            "status":"idle","settings":{"provider":"codex"},"last_seq":0,"updated_at":"now"
+        })).unwrap();
+        let mut seen = HashSet::new();
+        let done = HarnessEventPayload::TurnCompleted { turn_id: "turn".into(), status: "completed".into(), error: None };
+        let open = HarnessEventPayload::ApprovalOpened { approval: serde_json::from_value(serde_json::json!({
+            "approval_id":"ask","thread_id":"chat","provider":"codex","kind":"user_input",
+            "title":"ask","revision":1,"created_at":"now"
+        })).unwrap() };
+        bus.set_session_done_enabled(false);
+        bus.publish_thread_event(&thread, &mut seen, &done);
+        bus.publish_thread_event(&thread, &mut seen, &open);
+        assert_eq!(bus.head_cursor().seq, 1);
+        assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::ApprovalNeeded);
+        bus.set_session_done_enabled(true);
+        bus.publish_thread_event(&thread, &mut seen, &done);
+        assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::SessionDone);
+    }
 
     #[test]
     fn relay_suggestions_are_shared_only_and_target_the_source_epoch() {

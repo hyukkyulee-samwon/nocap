@@ -63,13 +63,20 @@ pub struct RunnerBins {
 
 impl Default for RunnerBins {
     fn default() -> Self {
+        let dirs = candidate_cli_dirs(None);
+        let lookup = |name: &str| resolve_cli_binary(Path::new(name), &dirs).unwrap_or_else(|| PathBuf::from(name));
         Self {
-            codex: resolve_cli_binary(Path::new("codex")).unwrap_or_else(|| PathBuf::from("codex")),
-            claude: resolve_cli_binary(Path::new("claude"))
-                .unwrap_or_else(|| PathBuf::from("claude")),
-            agy: resolve_cli_binary(Path::new("agy")).unwrap_or_else(|| PathBuf::from("agy")),
+            codex: lookup("codex"),
+            claude: lookup("claude"),
+            agy: lookup("agy"),
         }
     }
+}
+
+struct ResolvedCli {
+    bin: PathBuf,
+    path: Option<std::ffi::OsString>,
+    login_env: &'static std::collections::HashMap<String, String>,
 }
 
 impl RunnerBins {
@@ -81,8 +88,17 @@ impl RunnerBins {
         }
     }
 
-    fn resolve_for(&self, provider: ProviderKind) -> Option<PathBuf> {
-        resolve_cli_binary(self.bin_for(provider))
+    async fn resolve_for(&self, provider: ProviderKind) -> Option<ResolvedCli> {
+        let bin = self.bin_for(provider).to_owned();
+        tokio::task::spawn_blocking(move || {
+            let login_env = crate::harness::login_shell_env();
+            let dirs = candidate_cli_dirs(login_env.get("PATH").map(String::as_str));
+            Some(ResolvedCli {
+                bin: resolve_cli_binary(&bin, &dirs)?,
+                path: std::env::join_paths(dirs).ok(),
+                login_env,
+            })
+        }).await.ok().flatten()
     }
 }
 
@@ -354,7 +370,7 @@ pub(super) async fn execute_bot_run_inner(
     };
     let cwd_str = canon_cwd.to_string_lossy().into_owned();
 
-    let Some(resolved_bin) = bins.resolve_for(req.provider) else {
+    let Some(cli) = bins.resolve_for(req.provider).await else {
         return finish_early(
             &req,
             started_at,
@@ -441,7 +457,7 @@ pub(super) async fn execute_bot_run_inner(
         &req.bot.prompt,
     );
 
-    let mut cmd = Command::new(&resolved_bin);
+    let mut cmd = Command::new(&cli.bin);
     // Override a custom config.toml provider as well as the environment.
     if let Some((_, url)) = proxy_env.iter().find(|(key, _)| *key == "OPENAI_BASE_URL") {
         cmd.args(["-c", r#"model_provider="openai""#, "-c"])
@@ -453,8 +469,13 @@ pub(super) async fn execute_bot_run_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Ok(path) = std::env::join_paths(candidate_cli_dirs()) {
+    if let Some(path) = cli.path {
         cmd.env("PATH", path);
+    }
+    for (key, value) in cli.login_env {
+        if key != "PATH" && std::env::var_os(key).is_none() {
+            cmd.env(key, value);
+        }
     }
     cmd.env("LANG", "en_US.UTF-8").env("LC_ALL", "en_US.UTF-8");
     for var in scrubbed_env_vars(req.provider) {
@@ -911,9 +932,9 @@ pub(super) fn worktree_needs_you_actions() -> Vec<NeedsYouAction> {
         },
         NeedsYouAction {
             id: "dismiss".to_owned(),
-            label_en: "Dismiss".to_owned(),
-            label_ko: "닫기".to_owned(),
-            style: NeedsYouActionStyle::Secondary,
+            label_en: "Dismiss and delete".to_owned(),
+            label_ko: "닫고 삭제".to_owned(),
+            style: NeedsYouActionStyle::Danger,
         },
     ]
 }
@@ -1175,28 +1196,30 @@ pub(crate) fn validate_and_canonicalize_bot_cwd(
     Ok(canon_cwd)
 }
 
-fn candidate_cli_dirs() -> Vec<PathBuf> {
+fn candidate_cli_dirs(login_path: Option<&str>) -> Vec<PathBuf> {
+    merged_cli_dirs(std::env::var_os("PATH").as_deref(), dirs::home_dir().as_deref(), login_path)
+}
+
+fn merged_cli_dirs(process_path: Option<&std::ffi::OsStr>, home: Option<&Path>, login_path: Option<&str>) -> Vec<PathBuf> {
     let mut dirs_list = Vec::new();
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if dir.is_absolute() && !dirs_list.contains(&dir) {
-                dirs_list.push(dir);
-            }
+    let mut append = |dir: PathBuf| {
+        if dir.is_absolute() && !dirs_list.contains(&dir) {
+            dirs_list.push(dir);
         }
+    };
+    if let Some(path) = process_path {
+        std::env::split_paths(path).for_each(&mut append);
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         for rel in [".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"] {
-            let p = home.join(rel);
-            if !dirs_list.contains(&p) {
-                dirs_list.push(p);
-            }
+            append(home.join(rel));
         }
     }
     for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-        let p = PathBuf::from(sys);
-        if !dirs_list.contains(&p) {
-            dirs_list.push(p);
-        }
+        append(PathBuf::from(sys));
+    }
+    if let Some(path) = login_path {
+        std::env::split_paths(path).for_each(append);
     }
     dirs_list
 }
@@ -1219,12 +1242,11 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_cli_binary(bin: &Path) -> Option<PathBuf> {
+fn resolve_cli_binary(bin: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
     if bin.components().count() > 1 {
         return is_executable_file(bin).then(|| bin.to_owned());
     }
-    candidate_cli_dirs()
-        .into_iter()
+    dirs.iter()
         .map(|d| d.join(bin))
         .find(|p| is_executable_file(p))
 }
@@ -1776,10 +1798,8 @@ pub(crate) fn run_git_with_bin(bin: &Path, dir: &Path, args: &[&str]) -> Result<
     .map_err(|e| e.message)
 }
 
-fn run_git_once(bin: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<String, GitRunError> {
+fn bot_git_command(bin: &Path, dir: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(bin);
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.args([
         "--no-pager",
         "-c",
@@ -1802,13 +1822,11 @@ fn run_git_once(bin: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<Str
     ])
     .arg("-C")
     .arg(dir)
-    .args(args)
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_OPTIONAL_LOCKS", "0")
     .env("LC_ALL", "C")
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
-    // Only read to recognize a held lock.
     .stderr(Stdio::piped());
     for var in [
         "GIT_DIR",
@@ -1820,6 +1838,63 @@ fn run_git_once(bin: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<Str
     ] {
         cmd.env_remove(var);
     }
+    cmd
+}
+
+fn excludes_file_config(dir: &Path, local: bool) -> Option<(i32, String)> {
+    let mut cmd = bot_git_command(Path::new(git_bin()), dir);
+    cmd.args(["config", "--includes"]);
+    if local {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").arg("--local");
+    }
+    #[cfg(test)]
+    if !local {
+        worktree::TEST_GIT_CONFIG_GLOBAL.with_borrow(|file| {
+            cmd.env("GIT_CONFIG_GLOBAL", file).env("GIT_CONFIG_NOSYSTEM", "1");
+        });
+    }
+    let mut child = cmd.args(["--path", "--get", "core.excludesFile"]).spawn().ok()?;
+    let Some((status, out, _)) = worktree::collect_output_capped(&mut child, Instant::now() + GIT_QUERY_TIMEOUT, 8192) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let mut value = String::from_utf8(out).ok()?;
+    if status.success() && value.pop() != Some('\n') {
+        return None;
+    }
+    Some((status.code()?, value))
+}
+
+fn global_excludes_file() -> Option<String> {
+    let read = || {
+        let (code, path) = excludes_file_config(Path::new("/"), false)?;
+        (code == 0 && !path.is_empty()).then_some(path)
+    };
+    #[cfg(test)]
+    {
+        if worktree::TEST_GIT_CONFIG_GLOBAL.with_borrow(|file| file == Path::new("/dev/null")) {
+            return None;
+        }
+        read()
+    }
+    #[cfg(not(test))]
+    {
+        static GLOBAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        GLOBAL.get_or_init(read).clone()
+    }
+}
+
+fn run_git_once(bin: &Path, dir: &Path, verb: &str, args: &[&str]) -> Result<String, GitRunError> {
+    let mut cmd = bot_git_command(bin, dir);
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    // A command-line setting wins over local config. Only add it for a missing key (exit 1).
+    if let Some(path) = global_excludes_file()
+        && matches!(excludes_file_config(dir, true), Some((1, _)))
+    {
+        cmd.arg("-c").arg(format!("core.excludesFile={path}"));
+    }
+    cmd.args(args);
 
     let failed = |message: String| GitRunError { contended: false, message };
     let mut child = cmd.spawn().map_err(|e| GitRunError {
@@ -2134,12 +2209,13 @@ pub(super) fn merge_verified_worktree_into_base(
         return worktree::merge_worktree_into_base(&canon_wt, None).map(|out| out.message);
     }
 
-    let (_, base_repo, slug) = resolve_nocap_worktree_entry(&canon_wt).ok_or("not_a_nocap_worktree")?;
+    let (_, _, slug) = resolve_nocap_worktree_entry(&canon_wt).ok_or("not_a_nocap_worktree")?;
     let branch = format!("nocap/{slug}");
     if run_git_checked(&canon_wt, &["symbolic-ref", "--short", "HEAD"])?.trim() != branch {
         return Err("not_a_nocap_worktree".to_owned());
     }
     // Reject a dirty base before changing even the bot's index. The harness checks again at merge.
+    let (base, base_repo) = worktree::worktree_merge_target(&canon_wt)?;
     if !run_git_checked(&base_repo, &["status", "--porcelain", "--untracked-files=all"])
         .map_err(|_| "base_dirty: git status failed")?.trim().is_empty()
     {
@@ -2186,7 +2262,7 @@ pub(super) fn merge_verified_worktree_into_base(
     )
     .ok_or_else(|| "worktree_dirty: git status failed after commit".to_owned())?;
     if remaining.trim().is_empty() {
-        return worktree::merge_worktree_into_base(&canon_wt, None).map(|out| out.message);
+        return worktree::merge_worktree_into_base(&canon_wt, Some(&base)).map(|out| out.message);
     }
     let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--", "."];
     status_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
@@ -2200,7 +2276,7 @@ pub(super) fn merge_verified_worktree_into_base(
     // The harness requires a clean source. Merge a clean checkout of this HEAD
     // and leave the original intact until the entire merge has succeeded.
     let clean = create_worktree(canon_wt.to_str().ok_or("worktree_not_found")?, Some("bot-merge"))?;
-    let result = worktree::merge_worktree_into_base(Path::new(&clean.path), None);
+    let result = worktree::merge_worktree_into_base(Path::new(&clean.path), Some(&base));
     let _ = remove_worktree_force(&clean.path);
     result.map(|out| out.message)
 }
@@ -2216,6 +2292,21 @@ pub(crate) fn inspect_worktree_changes_verified(
     expected_gitfile: Option<&str>,
 ) -> WorktreeChanges {
     inspect_worktree_changes_with(wt_root, base_head, expected_gitfile, run_git_checked)
+}
+
+fn status_entries(status: &str) -> (usize, Vec<&str>) {
+    let mut fields = status.split_inclusive('\0');
+    let mut count = 0;
+    let mut untracked = Vec::new();
+    while let Some(field) = fields.next() {
+        count += 1;
+        if field.as_bytes().iter().take(2).any(|&b| matches!(b, b'R' | b'C')) {
+            let _ = fields.next(); // The original name is a separate field in porcelain -z.
+        } else if let Some(rel) = field.strip_prefix("?? ").and_then(|s| s.strip_suffix('\0')) {
+            untracked.push(rel);
+        }
+    }
+    (count, untracked)
 }
 
 #[optimize(size)]
@@ -2249,16 +2340,12 @@ where
 
     let status_out = match run_git(
         &verified_wt,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &["status", "--porcelain", "-z", "--untracked-files=all"],
     ) {
         Ok(out) => out,
         Err(err) => return WorktreeChanges::inspection_failed(err),
     };
-    let dirty_lines: Vec<&str> = status_out
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let dirty_files = dirty_lines.len();
+    let (dirty_files, untracked) = status_entries(&status_out);
 
     let ahead_commits = match run_git(
         &verified_wt,
@@ -2287,6 +2374,7 @@ where
     if ahead_commits > 0 {
         let range = format!("{base_head}..HEAD");
         let mut diff_args = vec![
+            "-c", "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -2304,6 +2392,7 @@ where
     }
     if dirty_files > 0 {
         let mut wt_args = vec![
+            "-c", "core.quotePath=false",
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -2318,27 +2407,20 @@ where
         {
             sections.push(wt_diff);
         }
-        let untracked: Vec<&str> = dirty_lines
-            .iter()
-            .copied()
-            .filter(|l| l.starts_with("?? "))
-            .collect();
         if !untracked.is_empty() {
             let mut block = String::from("Untracked files:\n");
-            for line in untracked.iter().take(20) {
-                block.push_str(line);
-                block.push('\n');
-                if let Some(rel) = line.strip_prefix("?? ").map(str::trim) {
-                    if !is_safe_untracked_rel(rel) || is_sensitive_rel_path(rel) {
-                        block.push_str(&format!("+++ b/{rel} (preview omitted)\n"));
-                    } else if let Some(bytes) = read_regular_file_bounded(&verified_wt, rel, 2048) {
-                        let snippet = String::from_utf8_lossy(&bytes);
-                        block.push_str(&format!("+++ b/{rel}\n"));
-                        for content_line in snippet.lines().take(40) {
-                            block.push('+');
-                            block.push_str(content_line);
-                            block.push('\n');
-                        }
+            for rel in untracked.into_iter().take(20) {
+                let name = worktree::display_git_path(rel);
+                block.push_str(&format!("?? {name}\n"));
+                if !is_safe_untracked_rel(rel) || is_sensitive_rel_path(rel) {
+                    block.push_str(&format!("+++ b/{name} (preview omitted)\n"));
+                } else if let Some(bytes) = read_regular_file_bounded(&verified_wt, rel, 2048) {
+                    let snippet = String::from_utf8_lossy(&bytes);
+                    block.push_str(&format!("+++ b/{name}\n"));
+                    for content_line in snippet.lines().take(40) {
+                        block.push('+');
+                        block.push_str(content_line);
+                        block.push('\n');
                     }
                 }
             }
@@ -2603,6 +2685,25 @@ mod tests {
             claude: script.clone(),
             agy: script,
         }
+    }
+
+    #[test]
+    fn login_only_codex_is_found_and_its_directory_is_last_in_child_path() {
+        let root = TempDir::new("login-path");
+        let codex = root.write_script("codex", "#!/bin/sh\nexit 0\n");
+        let home = root.path().join("home");
+        let process = root.path().join("process");
+        let login = format!("relative:/bin:{}:{}:{}", root.path_str(), process.display(), root.path_str());
+        let dirs = merged_cli_dirs(Some(process.as_os_str()), Some(&home), Some(&login));
+        let child_path = std::env::join_paths(&dirs).unwrap();
+        assert_eq!(std::env::split_paths(&child_path).collect::<Vec<_>>(), [
+            process, home.join(".local/bin"), home.join(".bun/bin"), home.join(".npm-global/bin"),
+            home.join(".cargo/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into(),
+            "/usr/bin".into(), "/bin".into(), root.path().to_owned(),
+        ]);
+        // Exclude any actual Codex installed on the test machine.
+        let isolated: Vec<_> = dirs.into_iter().filter(|d| d.starts_with(root.path())).collect();
+        assert_eq!(resolve_cli_binary(Path::new("codex"), &isolated), Some(codex));
     }
 
     #[test]
@@ -3274,6 +3375,9 @@ echo "done editing"
         assert_eq!(item.status, NeedsYouStatus::Pending);
         let action_ids: Vec<&str> = item.suggested_actions.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(action_ids, vec!["merge_worktree", "discard_worktree", "dismiss"]);
+        let dismiss = &item.suggested_actions[2];
+        assert_eq!((dismiss.label_ko.as_str(), dismiss.label_en.as_str()), ("닫고 삭제", "Dismiss and delete"));
+        assert_eq!(dismiss.style, NeedsYouActionStyle::Danger);
         let ttl_hours = (item.expires_at.unwrap() - item.created_at).num_hours();
         assert_eq!(ttl_hours, NEEDS_YOU_TTL_HOURS);
         let diff = exec_dirty.record.diff_redacted.as_deref().unwrap_or("");
@@ -3291,6 +3395,102 @@ echo "done editing"
         if let Some(wt) = exec_dirty.record.worktree_path.as_deref() {
             let _ = remove_worktree_force(wt);
         }
+    }
+
+    fn review_repo(dir: &TempDir) -> PathBuf {
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        run_git_checked(&repo, &["init", "--quiet", "-b", "main"]).unwrap();
+        fs::write(repo.join("한글 문서.md"), "base\n").unwrap();
+        run_git_checked(&repo, &["add", "."]).unwrap();
+        worktree::fixture_snapshot(&repo, "init");
+        repo
+    }
+
+    #[test]
+    fn bot_merge_with_sensitive_leftovers_uses_the_original_feature_checkout() {
+        let dir = TempDir::new("bot-feature");
+        let main = review_repo(&dir);
+        let before = git_rev_parse_head(&main).unwrap();
+        let feature = dir.path().join("feature");
+        run_git_checked(&main, &["worktree", "add", "-b", "feature", feature.to_str().unwrap()]).unwrap();
+        let wt = create_worktree(feature.to_str().unwrap(), Some("review")).unwrap();
+        let path = Path::new(&wt.path);
+        let gitfile = capture_worktree_gitfile(path).unwrap();
+        fs::write(path.join("fix.txt"), "fix").unwrap();
+        fs::write(path.join(".env"), "local").unwrap();
+        fs::write(feature.join("dirty"), "unsaved").unwrap();
+        assert!(merge_verified_worktree_into_base(path, Some(&gitfile), "run1").unwrap_err().starts_with("base_dirty"));
+        assert_eq!(git_rev_parse_head(path).unwrap(), before);
+        fs::remove_file(feature.join("dirty")).unwrap();
+        fs::write(main.join("dirty"), "unrelated").unwrap();
+        let msg = merge_verified_worktree_into_base(path, Some(&gitfile), "run1").unwrap();
+        assert!(msg.contains("into feature"), "{msg}");
+        assert!(feature.join("fix.txt").is_file() && !feature.join(".env").exists());
+        assert_eq!(git_rev_parse_head(&main).unwrap(), before);
+        assert!(!main.join("fix.txt").exists());
+    }
+
+    #[test]
+    fn review_and_merge_use_the_global_ignore_file_unless_the_repository_overrides_it() {
+        for local in [false, true] {
+            let dir = TempDir::new("bot-ignore");
+            let repo = review_repo(&dir);
+            let global = dir.path().join("global config");
+            let ignore = dir.path().join("global ignore");
+            fs::write(&ignore, if local { ".DS_Store\nfix.txt\n" } else { ".DS_Store\n" }).unwrap();
+            fs::write(&global, format!("[core]\nexcludesFile = {}\n[user]\nname = not-inherited\n", ignore.display())).unwrap();
+            let previous = worktree::TEST_GIT_CONFIG_GLOBAL.replace(global);
+            let ignored = if local {
+                let file = dir.path().join("local ignore");
+                fs::write(&file, "project.local\n").unwrap();
+                run_git_checked(&repo, &["config", "core.excludesFile", file.to_str().unwrap()]).unwrap();
+                "project.local"
+            } else {
+                ".DS_Store"
+            };
+            assert!(run_git_sync(&repo, &["config", "--get", "user.name"]).is_none());
+            let head = git_rev_parse_head(&repo).unwrap();
+            let wt = create_worktree(repo.to_str().unwrap(), None).unwrap();
+            let path = Path::new(&wt.path);
+            fs::write(repo.join(ignored), "local").unwrap();
+            fs::write(path.join(ignored), "ignored").unwrap();
+            fs::write(path.join("fix.txt"), "real change").unwrap();
+            let changes = inspect_worktree_changes(path, &head);
+            assert_eq!(changes.dirty_files, 1);
+            assert!(changes.diff_text.contains("fix.txt") && !changes.diff_text.contains(ignored));
+            merge_verified_worktree_into_base(path, None, "run1").unwrap();
+            assert!(repo.join("fix.txt").is_file());
+            assert_eq!(fs::read_to_string(repo.join(ignored)).unwrap(), "local");
+            assert!(run_git_checked(&repo, &["ls-files", "--", ignored]).unwrap().is_empty());
+            worktree::TEST_GIT_CONFIG_GLOBAL.set(previous);
+        }
+    }
+
+    #[test]
+    fn review_shows_raw_korean_and_spaced_names_but_omits_sensitive_contents() {
+        let dir = TempDir::new("review-names");
+        let repo = review_repo(&dir);
+        let wt = create_worktree(repo.to_str().unwrap(), None).unwrap();
+        let path = Path::new(&wt.path);
+        for (name, contents) in [
+            ("새 문서.md", "새 내용"), ("my notes.md", "notes"), ("한글 문서.md", "changed"),
+            ("내 인증서.pem", "secret"), (".env.내 서버", "secret"), ("line\nname", "visible"),
+        ] {
+            fs::write(path.join(name), contents).unwrap();
+        }
+        let changes = inspect_worktree_changes(path, &git_rev_parse_head(&repo).unwrap());
+        assert_eq!(changes.dirty_files, 6);
+        let diff = changes.diff_text;
+        for expected in [
+            "?? 새 문서.md\n+++ b/새 문서.md\n+새 내용", "?? my notes.md\n+++ b/my notes.md\n+notes",
+            "+++ b/한글 문서.md", "+changed", "+++ b/내 인증서.pem (preview omitted)",
+            "+++ b/.env.내 서버 (preview omitted)", "?? line�name\n+++ b/line�name\n+visible",
+        ] {
+            assert!(diff.contains(expected), "{diff}");
+        }
+        assert!(!diff.contains("secret"));
+        assert_eq!(status_entries("R  new\0?? old\0 C copy\0from\0??  spaced \0"), (3, vec![" spaced "]));
     }
 
     #[test]
@@ -3586,7 +3786,7 @@ echo "done"
             &head,
             Some(&expected_gitfile),
             |_dir, args| {
-                if args.first().copied() == Some("status") {
+                if args.first().copied() == Some("status") && args.contains(&"-z") {
                     Err("git status was killed by SIGKILL".to_owned())
                 } else {
                     Ok("0\n".to_owned())
@@ -3609,6 +3809,8 @@ echo "done"
             |_dir, args| {
                 if args.first().copied() == Some("rev-list") {
                     Err("git rev-list timed out after 10s".to_owned())
+                } else if args.first().copied() == Some("status") {
+                    Ok("?? PRECIOUS.txt\0".to_owned())
                 } else {
                     Ok(String::new())
                 }

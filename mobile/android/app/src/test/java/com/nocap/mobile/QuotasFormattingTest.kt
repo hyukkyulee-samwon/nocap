@@ -2,6 +2,7 @@ package com.nocap.mobile
 
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.QuotasFormatting
+import com.nocap.mobile.ui.analyticsSessionCount
 import com.nocap.mobile.ui.quotas.VerticalQuotaFormatting
 import com.nocap.mobile.ui.quotas.nearestResetIso
 import com.nocap.mobile.ui.quotas.primarySessionWindow
@@ -13,6 +14,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuotasFormattingTest {
+    @Test fun sessionCountUsesTheRangeOfTheReturnedAnalytics() {
+        val analytics = RemoteUsageAnalytics(range = "90d", totalSessions30d = 8)
+        assertEquals("90일 세션 8개", analyticsSessionCount(analytics, true))
+        assertEquals("90d: 8 sessions", analyticsSessionCount(analytics, false))
+        assertEquals("1년 세션 8개", analyticsSessionCount(analytics.copy(range = "365d"), true))
+        assertEquals("1y: 8 sessions", analyticsSessionCount(analytics.copy(range = "365d"), false))
+        assertEquals("전체 세션 8개", analyticsSessionCount(analytics.copy(range = "all"), true))
+        assertEquals("All: 1 session", analyticsSessionCount(analytics.copy(range = "all", totalSessions30d = 1), false))
+    }
+
+    @Test fun masterSwitchNamesThePhoneAndTelegramInBothLanguages() {
+        for (korean in listOf(true, false)) {
+            val (title, subtitle) = QuotasFormatting.masterAlertText(korean)
+            for (line in listOf(title, subtitle)) {
+                assertTrue(line.contains(if (korean) "휴대폰" else "phone"))
+                assertTrue(line.contains(if (korean) "텔레그램" else "Telegram"))
+            }
+        }
+    }
+
     private fun ultraCard(modeField: String = "") = WireJson.decodeFromString<RemoteAccountCard>(
         """{
             "id":"fixture-ultra", "provider":"claude", "provider_name":"Claude", "label":"Test Ultra",

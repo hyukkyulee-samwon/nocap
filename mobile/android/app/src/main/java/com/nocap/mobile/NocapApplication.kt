@@ -12,6 +12,7 @@ import com.nocap.mobile.core.WireJson
 import com.nocap.mobile.core.reusing
 import com.nocap.mobile.ui.DraftStore
 import com.nocap.mobile.ui.MobileAlertNotifier
+import com.nocap.mobile.ui.MobileAlertRules
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
 import java.io.File
@@ -224,6 +225,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         mutableState.value = next
         val status = next.connection.status
         if (status == previousStatus) return
+        if (MobileAlertRules.enteredAuthRevoked(previousStatus, status)) BankedResetReminderScheduler.clearAll(app)
         NocapConnectionService.updateOngoingNotification(app, status)
         app.alertNotifier.connectionChanged(previousStatus, status)
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -14,10 +14,12 @@ import type { Lang } from '../../i18n';
 import type { ProviderKind, PublicAccount } from '../../types';
 import { Countdown, formatShortDate, maskIdentity, providerMeta } from '../../utils';
 import {
+  botPauseWarnings,
   BOTS_TEXT,
   botsTr,
   gateDenyDetail,
   gateDenyLabel,
+  gateResultLabel,
 } from '../../botsI18n';
 import { HardwareLed, LedMeter, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
 import {
@@ -104,11 +106,13 @@ export interface BotDraftSnapshot {
   prompt: string;
   /** The remaining controls, so Undo restores the whole form and not just the text fields. */
   form?: BotDraftForm;
+  baseline?: BotDraftForm;
 }
 
 export interface BotEditorModalProps {
   open: boolean;
   seed: BotEditorSeed | null;
+  liveBot?: BotView;
   lang: Lang;
   privacy: boolean;
   presentationMode: boolean;
@@ -116,7 +120,8 @@ export interface BotEditorModalProps {
   onClose: () => void;
   onSaveCreate: (req: CreateBotRequest) => Promise<void>;
   onSaveUpdate: (id: string, req: UpdateBotRequest) => Promise<void>;
-  /** Receives unsaved edits the user chose to throw away, so the caller can offer Undo. */
+  onToast: (message: string) => void;
+  /** Allow Undo after a discard or navigation away from Bots. */
   onDiscardDraft?: (snapshot: BotDraftSnapshot) => void;
 }
 
@@ -142,7 +147,7 @@ function normalizeTriggerTab(trigger: QuotaTriggerMode | { kind: string }): Trig
 }
 
 /** Form values for a seed. Branches a bot does not use get their defaults, never values left over from the previous bot. */
-function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
+export function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
   const s = seed.mode === 'edit' ? seed.bot?.spec : undefined;
   const tpl = s ? undefined : seed.template;
   const sched = s?.schedule ?? tpl?.default_schedule ?? defaultBotSchedule();
@@ -191,9 +196,79 @@ function formsDiffer(a: BotDraftForm, b: BotDraftForm): boolean {
   return (Object.keys(b) as (keyof BotDraftForm)[]).some(k => norm(a[k]) !== norm(b[k]));
 }
 
+export function botDraftSnapshot(seed: BotEditorSeed | null, form: BotDraftForm, baseline: BotDraftForm | null, saving: boolean): BotDraftSnapshot | null {
+  if (!seed || saving || !baseline || !formsDiffer(form, baseline)) return null;
+  const { draft: _restored, ...origin } = seed;
+  const { name, description, cwd, prompt } = form;
+  return { seed: origin, name, description, cwd, prompt, form, baseline };
+}
+
+export function canRestoreBotDraft(mode: BotEditorSeed['mode'], fleetLoaded: boolean, runsOpen = false) {
+  return !runsOpen && (mode === 'create' || fleetLoaded);
+}
+
+export function restoreBotDraft(snapshot: BotDraftSnapshot, fleet: readonly BotView[]): BotEditorSeed {
+  const { seed, form, name, description, cwd, prompt } = snapshot;
+  const draft: Partial<BotDraftForm> = form ? { ...form } : { name, description, cwd, prompt };
+  const bot = seed.mode === 'edit' && seed.bot && fleet.find(b => b.spec.id === seed.bot?.spec.id);
+  if (!bot) return { ...seed, draft };
+  const before = snapshot.baseline ?? formFromSeed(seed, false);
+  for (const key of Object.keys(draft) as (keyof BotDraftForm)[]) {
+    if (draft[key] === before[key]) delete draft[key];
+  }
+  return { ...seed, bot, draft };
+}
+
+export function botEnabledPatch(saved: boolean, enabled: boolean | undefined) {
+  return enabled === saved ? {} : { enabled };
+}
+
+export async function offerBotUndo(snapshot: BotDraftSnapshot | null, save: Promise<void> | null,
+  onDiscardDraft: BotEditorModalProps['onDiscardDraft'], onFailure: (err: unknown) => void) {
+  if (save) {
+    try { await save; return; }
+    catch (err) { onFailure(err); }
+  }
+  if (snapshot) onDiscardDraft?.(snapshot);
+}
+
+export function dryRunDraftRequest(req: CreateBotRequest, seed: BotEditorSeed | null): CreateBotRequest & { bot_id?: string } {
+  return seed?.mode === 'edit' && seed.bot ? { ...req, bot_id: seed.bot.spec.id } : req;
+}
+
+export function editorPauseTarget(seed: BotEditorSeed, liveBot: BotView | undefined, enabled: boolean) {
+  const bot = liveBot ?? seed.bot;
+  return !enabled && seed.mode === 'edit' && seed.bot?.spec.enabled && bot?.spec.enabled ? bot : null;
+}
+
+export function BotPauseDialog({ bot, lang, onClose, onConfirm }: {
+  bot: BotView; lang: Lang; onClose: () => void; onConfirm: () => void;
+}) {
+  const txt = BOTS_TEXT[lang];
+  useEscape(true, onClose);
+  return (
+    <ModalShell framed labelledBy="bot-pause-confirm-title" onClose={onClose} className="max-w-md p-5">
+      <h3 id="bot-pause-confirm-title" className="text-sm font-bold tracking-tight">{txt.confirmPauseTitle}</h3>
+      <div className="mt-2 space-y-1.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+        <p><strong className="text-[var(--ink)]">{bot.spec.name}</strong></p>
+        {botPauseWarnings(bot, lang).map(warning => <p key={warning}>{warning}</p>)}
+      </div>
+      <div className="mt-5 flex items-center justify-end gap-2">
+        <button type="button" onClick={onClose} className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold text-[var(--ink-secondary)]">
+          {txt.btnCancel}
+        </button>
+        <button type="button" onClick={onConfirm} className="te-key-primary cursor-pointer rounded-[6px] px-3.5 py-1.5 text-xs font-bold">
+          {txt.btnPause}
+        </button>
+      </div>
+    </ModalShell>
+  );
+}
+
 export function BotEditorModal({
   open,
   seed,
+  liveBot,
   lang,
   privacy,
   presentationMode,
@@ -201,6 +276,7 @@ export function BotEditorModal({
   onClose,
   onSaveCreate,
   onSaveUpdate,
+  onToast,
   onDiscardDraft,
 }: BotEditorModalProps) {
   const txt = BOTS_TEXT[lang];
@@ -208,6 +284,7 @@ export function BotEditorModal({
   const ko = lang === 'ko';
 
   const [saving, setSaving] = useState(false);
+  const pendingSave = useRef<Promise<void> | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   // Core fields
@@ -263,10 +340,12 @@ export function BotEditorModal({
   // Unsaved-edit guard: the form as hydrated, and whether the discard question is on screen.
   const baselineRef = useRef<BotDraftForm | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [confirmPause, setConfirmPause] = useState(false);
 
   // Hydrate form whenever `open` + `seed` changes (excluding `ko` so language switches never wipe user edits)
   useEffect(() => {
-    if (!open || !seed) return;
+    if (!open || !seed) { baselineRef.current = null; return; }
+    pendingSave.current = null;
     simAbortRef.current?.abort();
     setSimLoading(false);
     setSimResult(null);
@@ -274,6 +353,7 @@ export function BotEditorModal({
     setFormError(null);
     setCwdFocused(false);
     setConfirmDiscard(false);
+    setConfirmPause(false);
 
     const baseline = formFromSeed(seed, koRef.current);
     baselineRef.current = baseline;
@@ -317,15 +397,23 @@ export function BotEditorModal({
     setNotifyNeedsYou(f.notifyNeedsYou);
   }, [open, seed]);
 
+  const saveError = (err: unknown) => !privacy && err instanceof Error && err.message
+    ? err.message : t('봇 설정을 저장하지 못했습니다.', 'Could not save bot configuration.');
+  const offerUndo = () => {
+    const snapshot = botDraftSnapshot(seed, currentForm(), baselineRef.current, false);
+    void offerBotUndo(snapshot, pendingSave.current, onDiscardDraft, err => onToast(saveError(err)));
+  };
+  // Both discard and native navigation unmount the editor.
+  const onLeave = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => { onLeave.current = open && baselineRef.current ? offerUndo : null; });
+  useLayoutEffect(() => () => onLeave.current?.(), []);
+
   const discardDraft = () => {
     if (saving || !seed) return;
-    const form = currentForm();
-    const { draft: _restored, ...origin } = seed;
-    onDiscardDraft?.({ seed: origin, name, description, cwd, prompt, form });
     onClose();
   };
 
-  /** Every dismissal path runs through here. Unsaved edits ask first; only a second Esc answers for the user. */
+  /** Unsaved edits ask first; only a second Esc answers for the user. */
   const requestClose = (viaEscape = false) => {
     if (saving) return;
     const baseline = baselineRef.current;
@@ -472,7 +560,7 @@ export function BotEditorModal({
       setSimLoading(true);
       setSimError(null);
       try {
-        const res = await botsApi.dryRunDraft(req, ctrl.signal);
+        const res = await botsApi.dryRunDraft(dryRunDraftRequest(req, seed), ctrl.signal);
         if (!ctrl.signal.aborted) setSimResult(res);
       } catch (e) {
         if (ctrl.signal.aborted) return;
@@ -483,7 +571,7 @@ export function BotEditorModal({
         if (simAbortRef.current === ctrl) setSimLoading(false);
       }
     },
-    [privacy, t],
+    [privacy, seed, t],
   );
 
   // Debounced 250ms live Quota Gate simulation
@@ -502,11 +590,11 @@ export function BotEditorModal({
   if (!open || !seed) return null;
 
   const isEdit = seed.mode === 'edit' && Boolean(seed.bot);
+  const pauseTarget = editorPauseTarget(seed, liveBot, enabled);
   const minSurplusNum = draftRequest.gate?.min_surplus_pct ?? 15;
   const needsWorktreeAck = permissionMode === 'worktree_write' && !worktreeWriteConfirmed;
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = async (confirmed = false) => {
     if (presentationMode || saving) return;
 
     if (!name.trim()) {
@@ -531,6 +619,10 @@ export function BotEditorModal({
     }
 
     setFormError(null);
+    if (!confirmed && pauseTarget && botPauseWarnings(pauseTarget, lang).length) {
+      setConfirmPause(true);
+      return;
+    }
     setSaving(true);
     try {
       const payload: CreateBotRequest = {
@@ -544,7 +636,7 @@ export function BotEditorModal({
           name: payload.name,
           description: payload.description ?? null,
           // Sent only when changed here: the bot may have been paused from Android or Telegram while this modal was open.
-          ...(payload.enabled !== seed.bot.spec.enabled ? { enabled: payload.enabled } : {}),
+          ...botEnabledPatch(seed.bot.spec.enabled, payload.enabled),
           provider: payload.provider ?? null,
           account_id: payload.account_id ?? null,
           model: payload.model ?? null,
@@ -557,14 +649,15 @@ export function BotEditorModal({
           notify_on_success: payload.notify_on_success,
           notify_on_needs_you: payload.notify_on_needs_you,
         };
-        await onSaveUpdate(seed.bot.spec.id, updatePayload);
+        pendingSave.current = onSaveUpdate(seed.bot.spec.id, updatePayload);
       } else {
-        await onSaveCreate(payload);
+        pendingSave.current = onSaveCreate(payload);
       }
+      await pendingSave.current;
       onClose();
     } catch (err) {
-      const fallback = t('봇 설정을 저장하지 못했습니다.', 'Could not save bot configuration.');
-      setFormError(!privacy && err instanceof Error && err.message ? err.message : fallback);
+      pendingSave.current = null;
+      setFormError(saveError(err));
     } finally {
       setSaving(false);
     }
@@ -615,7 +708,7 @@ export function BotEditorModal({
         </div>
       )}
 
-      <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <form onSubmit={e => { e.preventDefault(); void handleSubmit(); }} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div className={`${modalBody} grid grid-cols-1 gap-5 lg:grid-cols-12`}>
           {/* Left Column: Bot Configuration Form */}
           <div className="space-y-4 lg:col-span-7">
@@ -1028,7 +1121,7 @@ export function BotEditorModal({
                       ) : (
                         <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
                       )}
-                      <span>{simResult.admitted ? txt.simAdmitted : txt.simDenied}</span>
+                      <span>{gateResultLabel(simResult, lang)}</span>
                     </div>
 
                     {simResult.admitted && simResult.selected_provider && (
@@ -1045,8 +1138,14 @@ export function BotEditorModal({
 
                     {!simResult.admitted && simResult.deny_reason && (
                       <div className="space-y-0.5 text-[11px]">
-                        <div className="font-semibold">{gateDenyLabel(simResult.deny_reason, lang)}</div>
-                        <div className="opacity-90">{gateDenyDetail(simResult.deny_reason, lang)}</div>
+                        {simResult.deny_reason === 'no_matching_accounts' && simResult.candidates.length > 0 ? (
+                          <div>{txt.otherAccountSignedIn}</div>
+                        ) : (
+                          <>
+                            <div className="font-semibold">{gateDenyLabel(simResult.deny_reason, lang)}</div>
+                            <div className="opacity-90">{gateDenyDetail(simResult.deny_reason, lang)}</div>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1160,7 +1259,9 @@ export function BotEditorModal({
                                       ? `통과: 보호+마진 대비 잉여 +${Math.round(cand.surplus_pct)}%`
                                       : null
                                     : cand.deny_reason
-                                      ? gateDenyDetail(cand.deny_reason, lang)
+                                      ? cand.deny_reason === 'no_matching_accounts'
+                                        ? txt.otherAccountSignedIn
+                                        : gateDenyDetail(cand.deny_reason, lang)
                                       : null
                                   : cand.detail || null;
                                 return detailText ? (
@@ -1190,6 +1291,12 @@ export function BotEditorModal({
               disabled={presentationMode || saving}
             />
             <span>{enabled ? txt.metricArmed : txt.btnPause}</span>
+            {pauseTarget && pauseTarget.pending_needs_you_count > 0 && (
+              <span className="font-normal text-[var(--warn-ink)]">
+                {t(`저장하면 결정 대기 ${pauseTarget.pending_needs_you_count}건이 만료됩니다.`,
+                  `Saving expires ${pauseTarget.pending_needs_you_count} item(s) waiting for your decision.`)}
+              </span>
+            )}
           </label>
 
           <div className="flex items-center gap-2">
@@ -1219,6 +1326,14 @@ export function BotEditorModal({
           </div>
         </footer>
       </form>
+      {confirmPause && pauseTarget && (
+        <BotPauseDialog
+          bot={pauseTarget}
+          lang={lang}
+          onClose={() => setConfirmPause(false)}
+          onConfirm={() => { setConfirmPause(false); void handleSubmit(true); }}
+        />
+      )}
     </ModalShell>
   );
 }

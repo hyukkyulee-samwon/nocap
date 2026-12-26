@@ -39,6 +39,21 @@ struct ManagerState {
 }
 
 impl ManagerState {
+    fn runtime_for_edit(&self, prev: &BotSpec, spec: &BotSpec, now: DateTime<Utc>) -> BotRuntimeState {
+        let mut rt = self.bots_file.runtime.get(&spec.id).cloned().unwrap_or_default();
+        if spec.schedule.timezone != prev.schedule.timezone {
+            recompute_daily_usage_for_timezone(&mut rt, &spec.id, &spec.schedule.timezone, now, &self.runs_file.runs);
+        } else {
+            rt.reset_daily_if_needed(&spec.schedule.timezone, now);
+        }
+        rt.backoff_until = if spec.enabled && !prev.enabled { None } else { scheduler::clamp_backoff_until(rt.backoff_until, now) };
+        // The editor sends the whole form, so preserve the countdown on unrelated edits.
+        if !spec.enabled || !prev.enabled || spec.schedule != prev.schedule {
+            rt.next_run_at = None;
+        }
+        rt
+    }
+
     fn worktree_paths(&self) -> HashSet<PathBuf> {
         let active = self.bots_file.runtime.values().filter_map(|rt| rt.active_worktree_path.as_deref());
         let reviews = self.bots_file.needs_you.iter().filter(|item| {
@@ -85,6 +100,9 @@ struct BotManagerInner {
 pub struct BotManager {
     inner: Arc<BotManagerInner>,
 }
+
+/// Longest a run waits for stale quota to be read again. Telegram and the CLI give up on the request after 10 to 12 s.
+const QUOTA_REFRESH_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 8 });
 
 struct ActiveRunGuard {
     inner: Arc<BotManagerInner>,
@@ -662,6 +680,24 @@ impl BotManager {
         Ok(rt.to_view(spec, 0))
     }
 
+    pub async fn reassign_account_pins(&self, removed: &[String], new_id: &str) -> Result<(), BotError> {
+        let _persist_guard = self.inner.persist_lock.lock().await;
+        let mut staged = self.inner.state.lock().await.bots_file.clone();
+        let mut changed = false;
+        for bot in &mut staged.bots {
+            if bot.account_id.as_ref().is_some_and(|id| removed.contains(id)) {
+                bot.account_id = Some(new_id.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
+            self.inner.state.lock().await.bots_file = staged;
+            self.inner.bump_generation();
+        }
+        Ok(())
+    }
+
     pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> Result<BotView, BotError> {
         // Pausing must work even if the stored spec no longer validates (e.g. its folder is gone or
         // has since become off limits); re-enabling validates in full.
@@ -681,7 +717,6 @@ impl BotManager {
         };
         let (spec, rt, pending_cnt, staged, withdrawn) = {
             let was_enabled = prev.enabled;
-            let schedule_patched = req.schedule.is_some();
 
             let mut updated = prev.clone();
             if let Some(name) = req.name {
@@ -742,9 +777,6 @@ impl BotManager {
             } else {
                 validate_and_normalize_spec_with_dir(updated, self.inner.extra_store_dir())?
             };
-            let schedule_changed = schedule_patched || spec.schedule != prev.schedule;
-            let tz_changed = spec.schedule.timezone != prev.schedule.timezone;
-
             let guard = self.inner.state.lock().await;
             let mut staged = guard.bots_file.clone();
             let withdrawn = if spec.enabled {
@@ -758,39 +790,20 @@ impl BotManager {
                 )
             };
             let pending_cnt = count_pending_for_bot(&staged.needs_you, &spec.id);
-            let mut rt = guard
-                .bots_file
-                .runtime
-                .get(&spec.id)
-                .cloned()
-                .unwrap_or_default();
-            if tz_changed {
-                recompute_daily_usage_for_timezone(
-                    &mut rt,
-                    &spec.id,
-                    &spec.schedule.timezone,
-                    now,
-                    &guard.runs_file.runs,
-                );
-            } else {
-                rt.reset_daily_if_needed(&spec.schedule.timezone, now);
-            }
-            rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
+            let mut rt = guard.runtime_for_edit(&prev, &spec, now);
 
             if !spec.enabled {
-                rt.next_run_at = None;
                 rt.clear_deferral();
                 if rt.active_run_id.is_none() {
                     rt.status = BotStatus::Paused;
                 }
             } else {
-                if !was_enabled || schedule_changed || rt.next_run_at.is_none() {
+                if rt.next_run_at.is_none() {
                     rt.next_run_at = scheduler::compute_next_run(&spec.schedule, now)
                         .map_err(BotError::Validation)?;
                 }
                 if !was_enabled {
                     rt.consecutive_failures = 0;
-                    rt.backoff_until = None;
                     rt.last_gate_denial = None;
                     if rt.active_run_id.is_none() {
                         rt.status = idle_or_needs_you_status(true, pending_cnt);
@@ -1370,12 +1383,18 @@ impl BotManager {
         self.evaluate_dry_run_for_spec(&spec, &rt, now).await
     }
 
-    pub async fn dry_run_draft(&self, req: CreateBotRequest) -> Result<DryRunResponse, BotError> {
+    pub async fn dry_run_draft(&self, req: CreateBotRequest, bot_id: Option<&str>) -> Result<DryRunResponse, BotError> {
         let now = Utc::now();
-        let raw = spec_from_create_request("draft".to_owned(), req, now);
+        let raw = spec_from_create_request(bot_id.unwrap_or("draft").to_owned(), req, now);
         validate_schedule(&raw.schedule)?;
         let spec = raw.normalized();
-        let rt = BotRuntimeState::default();
+        let rt = if let Some(id) = bot_id {
+            let guard = self.inner.state.lock().await;
+            let prev = guard.bots_file.bots.iter().find(|b| b.id == id).ok_or(BotError::NotFound)?;
+            guard.runtime_for_edit(prev, &spec, now)
+        } else {
+            BotRuntimeState::default()
+        };
         self.evaluate_dry_run_for_spec(&spec, &rt, now).await
     }
 
@@ -1399,7 +1418,7 @@ impl BotManager {
         };
         let logins = self.inner.host.local_logins(&store);
         let gate_decision = gate::evaluate_gate_with_active(spec, &ctx, &logins);
-        let next_scheduled_runs = preview_next_scheduled_runs(&spec.schedule, now, 5)?;
+        let next_scheduled_runs = preview_next_scheduled_runs(&spec.schedule, now, rt.next_run_at, 5)?;
         Ok(DryRunResponse {
             gate: gate_decision,
             next_scheduled_runs,
@@ -1574,11 +1593,13 @@ impl BotManager {
             bypass_gate,
             defer_until_reset,
         } = req;
-        if *self.inner.cancel_rx.borrow() {
-            return Err(BotError::Conflict(
-                "bot manager is shutting down".to_owned(),
-            ));
-        }
+        let check_shutdown = || {
+            if *self.inner.cancel_rx.borrow() {
+                return Err(BotError::Conflict("bot manager is shutting down".to_owned()));
+            }
+            Ok(())
+        };
+        check_shutdown()?;
 
         let (spec_snapshot, rt_snapshot, bot_lock) = {
             let guard = self.inner.state.lock().await;
@@ -1618,10 +1639,10 @@ impl BotManager {
             return Ok(DispatchRunOutcome::AlreadyRunning { active_run_id });
         };
 
-        let store = self.inner.host.store_snapshot().await;
-        let api_credits = self.inner.host.api_credit_summaries(now).await;
-        let logins = self.inner.host.local_logins(&store);
-        let gate_decision = {
+        let evaluate = async || {
+            let store = self.inner.host.store_snapshot().await;
+            let api_credits = self.inner.host.api_credit_summaries(now).await;
+            let logins = self.inner.host.local_logins(&store);
             let ctx = gate::GateContext {
                 store: &store,
                 api_credits: &api_credits,
@@ -1636,8 +1657,24 @@ impl BotManager {
                 },
                 bypass_schedule_checks: bypass_schedule || bypass_gate,
             };
-            gate::evaluate_gate_with_active(&spec_snapshot, &ctx, &logins)
+            let decision = gate::evaluate_gate_with_active(&spec_snapshot, &ctx, &logins);
+            (store, logins, decision)
         };
+        let (mut store, mut logins, mut gate_decision) = evaluate().await;
+        // In wake grace the slot stays due, and a held run that is still stale is held again for seconds.
+        // Refreshing here would poll a failing provider on every tick; the sync after wake and the reset
+        // watcher, which backs off, already cover those accounts.
+        let retried_every_tick = in_wake_grace
+            || (trigger != BotRunTrigger::Manual && rt_snapshot.deferred_until.is_some_and(|at| at <= now));
+        if trigger != BotRunTrigger::DryRun && !bypass_gate && !retried_every_tick {
+            let stale = gate::stale_quota_accounts(&gate_decision);
+            if !stale.is_empty() {
+                let refreshes = stale.into_iter().map(|id| self.inner.host.refresh_account_quota(id));
+                let _ = tokio::time::timeout(QUOTA_REFRESH_WAIT, futures_util::future::join_all(refreshes)).await;
+                (store, logins, gate_decision) = evaluate().await;
+                check_shutdown()?;
+            }
+        }
         let deferral_for = |deny_reason: Option<GateDenyReason>| {
             self.plan_deferral(
                 &spec_snapshot,
@@ -1670,7 +1707,7 @@ impl BotManager {
             } else {
                 let deferral = deferral_for(gate_decision.deny_reason);
                 self.record_gate_denial(
-                    id,
+                    &spec_snapshot,
                     trigger,
                     &gate_decision,
                     planned_next_run_at,
@@ -1703,7 +1740,7 @@ impl BotManager {
             );
             let deferral = deferral_for(denied_gate.deny_reason);
             self.record_gate_denial(
-                id,
+                &spec_snapshot,
                 trigger,
                 &denied_gate,
                 planned_next_run_at,
@@ -1915,13 +1952,14 @@ impl BotManager {
 
     async fn record_gate_denial(
         &self,
-        bot_id: &str,
+        spec_snapshot: &BotSpec,
         trigger: BotRunTrigger,
         gate_decision: &GateDecision,
         planned_next_run_at: Option<Option<DateTime<Utc>>>,
         deferral: DeferralUpdate,
         now: DateTime<Utc>,
     ) {
+        let bot_id = spec_snapshot.id.as_str();
         let _persist_guard = self.inner.persist_lock.lock().await;
         let (staged_bots, staged_runs) = {
             let guard = self.inner.state.lock().await;
@@ -1943,13 +1981,16 @@ impl BotManager {
             rt.backoff_until = scheduler::clamp_backoff_until(rt.backoff_until, now);
             rt.last_gate_denial = gate_decision.deny_reason;
             rt.last_outcome = Some(BotRunOutcome::SkippedByGate);
-            match deferral {
-                DeferralUpdate::HoldUntil(at) if spec.enabled => {
-                    rt.deferred_until = Some(at);
-                    rt.deferred_reason = gate_decision.deny_reason.map(|r| r.as_str().to_owned());
+            let same_spec = spec.updated_at == spec_snapshot.updated_at;
+            if same_spec {
+                match deferral {
+                    DeferralUpdate::HoldUntil(at) if spec.enabled => {
+                        rt.deferred_until = Some(at);
+                        rt.deferred_reason = gate_decision.deny_reason.map(|r| r.as_str().to_owned());
+                    }
+                    DeferralUpdate::Keep => {}
+                    DeferralUpdate::Clear | DeferralUpdate::HoldUntil(_) => rt.clear_deferral(),
                 }
-                DeferralUpdate::Keep => {}
-                DeferralUpdate::Clear | DeferralUpdate::HoldUntil(_) => rt.clear_deferral(),
             }
             if rt.active_run_id.is_none() {
                 rt.status = if !spec.enabled {
@@ -1960,7 +2001,7 @@ impl BotManager {
                     BotStatus::BlockedByGate
                 };
             }
-            if spec.enabled
+            if same_spec && spec.enabled
                 && matches!(trigger, BotRunTrigger::Scheduled | BotRunTrigger::CatchUp)
             {
                 if let Some(planned) = planned_next_run_at {
@@ -2154,25 +2195,30 @@ impl BotManager {
     #[allow(dead_code)]
     pub async fn apply_scheduler_runtime(
         &self,
-        bot_id: &str,
+        planned: &BotSpec,
         rt: BotRuntimeState,
     ) -> Result<(), BotError> {
-        self.apply_scheduler_runtime_at(bot_id, rt, Utc::now())
+        self.apply_scheduler_runtime_at(planned, rt, Utc::now())
             .await
     }
 
     pub async fn apply_scheduler_runtime_at(
         &self,
-        bot_id: &str,
+        planned: &BotSpec,
         rt: BotRuntimeState,
         now: DateTime<Utc>,
     ) -> Result<(), BotError> {
+        let bot_id = planned.id.as_str();
         let _persist_guard = self.inner.persist_lock.lock().await;
         let staged = {
             let guard = self.inner.state.lock().await;
             let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == bot_id) else {
                 return Err(BotError::NotFound);
             };
+            // Saved while a run waited for its quota: the next tick plans the new schedule.
+            if spec.updated_at != planned.updated_at {
+                return Ok(());
+            }
 
             let current = guard
                 .bots_file
@@ -2569,11 +2615,16 @@ fn validate_schedule(schedule: &BotSchedule) -> Result<(), BotError> {
 fn preview_next_scheduled_runs(
     schedule: &BotSchedule,
     from_utc: DateTime<Utc>,
+    first: Option<DateTime<Utc>>,
     count: usize,
 ) -> Result<Vec<DateTime<Utc>>, BotError> {
     let mut out = Vec::with_capacity(count);
     let mut cursor = from_utc;
-    for _ in 0..count {
+    if let Some(due) = first && count > 0 {
+        cursor = due.max(from_utc);
+        out.push(cursor);
+    }
+    for _ in out.len()..count {
         match scheduler::compute_next_run(schedule, cursor).map_err(BotError::Validation)? {
             Some(next) if next > cursor => {
                 out.push(next);
@@ -3000,6 +3051,8 @@ mod tests {
 
     struct TestHost {
         store: StdRwLock<Arc<PersistedStore>>,
+        refreshed_ids: StdMutex<Vec<String>>,
+        refresh_result: StdMutex<Option<BoxFuture<'static, AccountRecord>>>,
         events: StdMutex<Vec<String>>,
         needs_you_alerts: StdMutex<Vec<String>>,
         logins: StdMutex<std::collections::VecDeque<gate::LocalLogins>>,
@@ -3056,6 +3109,8 @@ mod tests {
             };
             Arc::new(Self {
                 store: StdRwLock::new(Arc::new(store)),
+                refreshed_ids: Default::default(),
+                refresh_result: Default::default(),
                 events: StdMutex::new(Vec::new()),
                 needs_you_alerts: StdMutex::new(Vec::new()),
                 logins: Default::default(),
@@ -3067,6 +3122,19 @@ mod tests {
         fn store_snapshot(&self) -> BoxFuture<'_, Arc<PersistedStore>> {
             let snap = Arc::clone(&*self.store.read().unwrap());
             Box::pin(async move { snap })
+        }
+
+        fn refresh_account_quota<'a>(&'a self, account_id: &'a str) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                self.refreshed_ids.lock().unwrap().push(account_id.to_owned());
+                let result = self.refresh_result.lock().unwrap().take();
+                if let Some(result) = result {
+                    let fresh = result.await;
+                    assert_eq!(fresh.id, account_id);
+                    let mut store = self.store.write().unwrap();
+                    *Arc::make_mut(&mut store).accounts.iter_mut().find(|a| a.id == account_id).unwrap() = fresh;
+                }
+            })
         }
 
         fn news_snapshot(&self) -> BoxFuture<'_, NewsSnapshot> {
@@ -3169,6 +3237,99 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn dry_run_draft_uses_the_saved_countdown_and_daily_cap_only_for_edits() {
+        let tmp = TempDirGuard::new("draft-edit");
+        let mgr = BotManager::load(tmp.path().join("data"), TestHost::with_healthy_codex());
+        let mut req = sample_create_req(tmp.path().to_str().unwrap());
+        req.schedule = BotSchedule { schedule: BotScheduleKind::Interval { every_mins: 60 }, ..Default::default() };
+        req.gate.max_runs_per_day = 1;
+        let bot = mgr.create_bot(req.clone()).await.unwrap();
+        let id = &bot.spec.id;
+        let due = bot.next_run_at.unwrap() - chrono::Duration::minutes(50);
+        {
+            let mut state = mgr.inner.state.lock().await;
+            let rt = state.bots_file.runtime.get_mut(id).unwrap();
+            rt.reset_daily_if_needed(&req.schedule.timezone, Utc::now());
+            rt.next_run_at = Some(due);
+            rt.runs_today = 1;
+        }
+        req.name = "Renamed".into();
+        let edit = mgr.dry_run_draft(req.clone(), Some(id)).await.unwrap();
+        assert_eq!(edit.gate.deny_reason, Some(GateDenyReason::DailyRunCapReached));
+        assert_eq!(edit.next_scheduled_runs, (0..5).map(|n| due + chrono::Duration::hours(n)).collect::<Vec<_>>());
+        let new = mgr.dry_run_draft(req.clone(), None).await.unwrap();
+        assert!(new.gate.admitted);
+        assert!(new.next_scheduled_runs[0] > due);
+        req.schedule.schedule = BotScheduleKind::Interval { every_mins: 30 };
+        let changed = mgr.dry_run_draft(req.clone(), Some(id)).await.unwrap();
+        assert_eq!(changed.gate.deny_reason, Some(GateDenyReason::DailyRunCapReached));
+        assert!(changed.next_scheduled_runs[0] > due);
+        assert_eq!(mgr.dry_run(id).await.unwrap().next_scheduled_runs, edit.next_scheduled_runs);
+        req.schedule = bot.spec.schedule;
+        mgr.inner.state.lock().await.bots_file.runtime.get_mut(id).unwrap().next_run_at = Some(Utc::now() - chrono::Duration::minutes(20));
+        let overdue = mgr.dry_run_draft(req.clone(), Some(id)).await.unwrap();
+        assert_eq!(overdue.next_scheduled_runs, (0..5).map(|n| overdue.gate.evaluated_at + chrono::Duration::hours(n)).collect::<Vec<_>>());
+        assert!(matches!(mgr.dry_run_draft(req, Some("missing")).await, Err(BotError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn sign_in_reassigns_all_pins_even_for_paused_bots_with_missing_folders() {
+        let tmp = TempDirGuard::new("account-pins");
+        let mgr = BotManager::load(tmp.path().join("data"), TestHost::with_healthy_codex());
+        let cwd = tmp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut req = sample_create_req(cwd.to_str().unwrap());
+        req.account_id = Some("codex-local-ws".into());
+        let active = mgr.create_bot(req.clone()).await.unwrap();
+        req.enabled = false;
+        let paused = mgr.create_bot(req.clone()).await.unwrap();
+        req.account_id = Some("other".into());
+        let other = mgr.create_bot(req).await.unwrap();
+        std::fs::remove_dir(cwd).unwrap();
+        let before = mgr.generation();
+        mgr.reassign_account_pins(&["codex-local-ws".into()], "codex-oauth-ws").await.unwrap();
+        assert_eq!(mgr.generation(), before + 1);
+        let disk: PersistedBotsFile = serde_json::from_slice(&std::fs::read(&mgr.inner.bots_path).unwrap()).unwrap();
+        for (bot, pin) in [(active, "codex-oauth-ws"), (paused, "codex-oauth-ws"), (other, "other")] {
+            let spec = mgr.get_bot(&bot.spec.id).await.unwrap().spec;
+            assert_eq!(spec.account_id.as_deref(), Some(pin));
+            assert_eq!(spec.enabled, bot.spec.enabled);
+            assert_eq!(disk.bots.iter().find(|b| b.id == spec.id).unwrap().account_id, spec.account_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn update_bot_preserves_the_interval_countdown_until_the_schedule_changes() {
+        let tmp = TempDirGuard::new("interval-edit");
+        let mgr = BotManager::load(tmp.path().join("data"), TestHost::with_healthy_codex());
+        let mut req = sample_create_req(tmp.path().to_str().unwrap());
+        req.schedule = BotSchedule {
+            schedule: BotScheduleKind::Interval { every_mins: 15 },
+            ..Default::default()
+        };
+        let bot = mgr.create_bot(req).await.unwrap();
+        let id = &bot.spec.id;
+        // Simulate ten minutes already elapsed without depending on clock resolution.
+        let due = bot.next_run_at.unwrap() - chrono::Duration::minutes(10);
+        mgr.inner.state.lock().await.bots_file.runtime.get_mut(id).unwrap().next_run_at = Some(due);
+        let mut schedule = bot.spec.schedule;
+        let saved = mgr.update_bot(id, UpdateBotRequest {
+            name: Some("Renamed".into()),
+            enabled: Some(true),
+            schedule: Some(schedule.clone()),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(saved.next_run_at, Some(due));
+
+        schedule.schedule = BotScheduleKind::Interval { every_mins: 30 };
+        let changed = mgr.update_bot(id, UpdateBotRequest {
+            schedule: Some(schedule),
+            ..Default::default()
+        }).await.unwrap();
+        assert_eq!(changed.next_run_at, Some(changed.spec.updated_at + chrono::Duration::minutes(30)));
     }
 
     #[tokio::test]
@@ -4120,6 +4281,8 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
                 accounts: vec![trap_codex, disabled_claude],
                 ..Default::default()
             })),
+            refreshed_ids: Default::default(),
+            refresh_result: Default::default(),
             events: StdMutex::new(Vec::new()),
             needs_you_alerts: StdMutex::new(Vec::new()),
             logins: Default::default(),
@@ -4408,7 +4571,10 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
                     enabled: Some(false),
                     ..Default::default()
                 };
-                mgr.update_bot(&spec.id, req).await.unwrap();
+                let paused = mgr.update_bot(&spec.id, req).await.unwrap();
+                assert!(!paused.spec.enabled);
+                assert_eq!(paused.status, BotStatus::Running);
+                assert_eq!(mgr.list_bots().await.bots[0].status, BotStatus::Running);
             }
 
             let now = Utc::now();
@@ -4463,6 +4629,248 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
                 assert!(!Path::new(&wt.path).exists(), "deleting the bot cleans up what it kept");
             }
         }
+    }
+
+    async fn stale_quota_bot(tmp: &TempDirGuard, now: DateTime<Utc>) -> (BotManager, Arc<TestHost>, String, AccountRecord) {
+        let host = TestHost::with_healthy_codex();
+        let fresh = {
+            let mut store = host.store.write().unwrap();
+            let acc = &mut Arc::make_mut(&mut store).accounts[0];
+            let fresh = acc.clone();
+            acc.last_synced_at = Some(now - chrono::Duration::minutes(20));
+            fresh
+        };
+        let bins = write_mock_cli(tmp.path(), "quota.sh", "echo ok");
+        let mgr = BotManager::load(tmp.path().join("data"), host.clone()).with_bins(bins);
+        let mut req = sample_create_req(tmp.path().to_str().unwrap());
+        req.schedule.active_hours = None;
+        req.schedule.schedule = BotScheduleKind::Interval { every_mins: 30 };
+        let id = mgr.create_bot(req).await.unwrap().spec.id;
+        (mgr, host, id, fresh)
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_admits_manual_and_scheduled_runs_only_after_syncing_the_stale_candidate() {
+        for trigger in [BotRunTrigger::Manual, BotRunTrigger::Scheduled] {
+            let tmp = TempDirGuard::new("refresh-admit");
+            let now = Utc::now();
+            let (mgr, host, id, fresh) = stale_quota_bot(&tmp, now).await;
+            let mut unknown = fresh.clone();
+            unknown.id = "never-synced".into();
+            unknown.last_synced_at = None;
+            Arc::make_mut(&mut *host.store.write().unwrap()).accounts.push(unknown);
+            *host.refresh_result.lock().unwrap() = Some(Box::pin(async move { fresh }));
+
+            let outcome = if trigger == BotRunTrigger::Manual {
+                mgr.run_now_at(&id, &RunNowRequest::default(), now).await.unwrap().0
+            } else {
+                let next = now + chrono::Duration::minutes(30);
+                mgr.dispatch_scheduled_run_at(&id, trigger, Some(next), false, now).await.unwrap()
+            };
+            let DispatchRunOutcome::Started { gate: Some(gate), .. } = outcome else { panic!("{outcome:?}") };
+            assert!(gate.admitted);
+            assert_eq!(gate.selected_account_id.as_deref(), Some("codex-1"));
+            assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+            wait_until("refreshed run", || mgr.active_run_count() == 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_rechecks_stale_accounts_once_even_when_depletion_ranks_higher() {
+        let tmp = TempDirGuard::new("refresh-mixed");
+        let now = Utc::now();
+        let (mgr, host, id, fresh) = stale_quota_bot(&tmp, now).await;
+        let mut empty = fresh.clone();
+        empty.id = "empty".into();
+        empty.windows[0].remaining_percent = Some(0.0);
+        empty.windows[0].used_percent = Some(100.0);
+        {
+            let mut store = host.store.write().unwrap();
+            let accounts = &mut Arc::make_mut(&mut store).accounts;
+            accounts.push(accounts[0].clone());
+            accounts.push(empty);
+        }
+        assert_eq!(mgr.dry_run(&id).await.unwrap().gate.deny_reason, Some(GateDenyReason::QuotaDepletedOrBankedTrap));
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(async move { fresh }));
+        let (outcome, _) = mgr.run_now_at(&id, &RunNowRequest::default(), now).await.unwrap();
+        assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+        assert!(matches!(outcome, DispatchRunOutcome::Started { .. }));
+        wait_until("refreshed run", || mgr.active_run_count() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_denial_preserves_a_schedule_saved_during_the_wait() {
+        let tmp = TempDirGuard::new("refresh-reschedule");
+        let now = Utc::now();
+        let (mgr, host, id, mut fresh) = stale_quota_bot(&tmp, now).await;
+        let (editor, bot_id) = (mgr.clone(), id.clone());
+        let mut schedule = mgr.get_bot(&id).await.unwrap().spec.schedule;
+        schedule.schedule = BotScheduleKind::Interval { every_mins: 120 };
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(async move {
+            editor.update_bot(&bot_id, UpdateBotRequest { schedule: Some(schedule), ..Default::default() }).await.unwrap();
+            fresh.windows[0].remaining_percent = Some(0.0);
+            fresh.windows[0].used_percent = Some(100.0);
+            fresh.windows[0].resets_at = Some(now + chrono::Duration::minutes(5));
+            fresh
+        }));
+        let old_slot = now + chrono::Duration::minutes(30);
+        let outcome = mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::Scheduled, Some(old_slot), false, now).await.unwrap();
+        assert!(matches!(outcome, DispatchRunOutcome::Denied { gate } if gate.deny_reason == Some(GateDenyReason::QuotaDepletedOrBankedTrap)));
+        let bot = mgr.get_bot(&id).await.unwrap();
+        assert_eq!(bot.next_run_at, Some(bot.spec.updated_at + chrono::Duration::minutes(120)));
+        assert_eq!(bot.deferred_until, None);
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_with_a_full_queue_preserves_a_schedule_saved_during_the_wait() {
+        let tmp = TempDirGuard::new("refresh-queue-full");
+        let now = Utc::now();
+        let (mgr, host, id, fresh) = stale_quota_bot(&tmp, now).await;
+        let mgr = Arc::new(mgr);
+        let mut schedule = mgr.get_bot(&id).await.unwrap().spec.schedule;
+        schedule.schedule = BotScheduleKind::Interval { every_mins: 120 };
+        {
+            let mut state = mgr.inner.state.lock().await;
+            state.bots_file.bots[0].schedule.catch_up_missed = false;
+            state.bots_file.runtime.get_mut(&id).unwrap().next_run_at = Some(now - chrono::Duration::seconds(5));
+        }
+        // Past the wake grace, so the due run refreshes its quota first.
+        *mgr.inner.scheduler_clock.lock().unwrap() = Some((now, now - chrono::Duration::minutes(10)));
+        let _full = Arc::clone(&mgr.inner.global_sem).try_acquire_many_owned(MAX_CONCURRENT_BOT_RUNS as u32).unwrap();
+        let (editor, bot_id) = (mgr.clone(), id.clone());
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(async move {
+            editor.update_bot(&bot_id, UpdateBotRequest { schedule: Some(schedule), ..Default::default() }).await.unwrap();
+            fresh
+        }));
+        scheduler::run_tick(&mgr, now).await;
+        assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+        let bot = mgr.get_bot(&id).await.unwrap();
+        assert_eq!(bot.next_run_at, Some(bot.spec.updated_at + chrono::Duration::minutes(120)));
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_polls_all_stale_candidates_concurrently() {
+        let tmp = TempDirGuard::new("refresh-concurrent");
+        let now = Utc::now();
+        let (mgr, host, id, fresh) = stale_quota_bot(&tmp, now).await;
+        {
+            let mut store = host.store.write().unwrap();
+            let accounts = &mut Arc::make_mut(&mut store).accounts;
+            let mut other = accounts[0].clone();
+            other.id = "codex-2".into();
+            accounts.push(other);
+        }
+        let sync = host.clone();
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(async move {
+            wait_until("second refresh", || sync.refreshed_ids.lock().unwrap().len() == 2).await;
+            fresh
+        }));
+        let (outcome, _) = mgr.run_now_at(&id, &RunNowRequest::default(), now).await.unwrap();
+        assert!(matches!(outcome, DispatchRunOutcome::Started { .. }));
+        assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1", "codex-2"]);
+        wait_until("refreshed run", || mgr.active_run_count() == 0).await;
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_that_never_answers_is_bounded_and_does_not_block_a_fresh_account() {
+        for other_synced in [false, true] {
+            let tmp = TempDirGuard::new("refresh-timeout");
+            let now = Utc::now();
+            let (mgr, host, id, mut fresh) = stale_quota_bot(&tmp, now).await;
+            fresh.id = "codex-2".into();
+            {
+                let mut store = host.store.write().unwrap();
+                let accounts = &mut Arc::make_mut(&mut store).accounts;
+                accounts.push(AccountRecord { last_synced_at: accounts[0].last_synced_at, ..fresh.clone() });
+            }
+            let sync = host.clone();
+            *host.refresh_result.lock().unwrap() = Some(Box::pin(async move {
+                if other_synced { Arc::make_mut(&mut *sync.store.write().unwrap()).accounts[1] = fresh; }
+                std::future::pending().await
+            }));
+            let req = RunNowRequest::default();
+            let run = mgr.run_now_at(&id, &req, now);
+            let (outcome, _) = tokio::time::timeout(QUOTA_REFRESH_WAIT * 10, run).await.expect("bounded wait").unwrap();
+            match outcome {
+                DispatchRunOutcome::Started { gate: Some(gate), .. } if other_synced => {
+                    assert_eq!(gate.selected_account_id.as_deref(), Some("codex-2"));
+                }
+                DispatchRunOutcome::Denied { gate } if !other_synced => assert_eq!(gate.deny_reason, Some(GateDenyReason::StaleQuota)),
+                other => panic!("{other:?}"),
+            }
+            wait_until("refreshed run", || mgr.active_run_count() == 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_denials_advance_the_slot_and_defer_using_the_new_quota() {
+        for depleted in [false, true] {
+            let tmp = TempDirGuard::new("refresh-deny");
+            let now = Utc::now();
+            let (mgr, host, id, mut fresh) = stale_quota_bot(&tmp, now).await;
+            let reset = now + chrono::Duration::minutes(5);
+            let next = now + chrono::Duration::minutes(30);
+            let reason = if depleted {
+                fresh.windows[0].remaining_percent = Some(0.0);
+                fresh.windows[0].used_percent = Some(100.0);
+                fresh.windows[0].resets_at = Some(reset);
+                *host.refresh_result.lock().unwrap() = Some(Box::pin(async move { fresh }));
+                GateDenyReason::QuotaDepletedOrBankedTrap
+            } else {
+                GateDenyReason::StaleQuota
+            };
+            let outcome = mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::Scheduled, Some(next), false, now).await.unwrap();
+            let DispatchRunOutcome::Denied { gate } = outcome else { panic!("{outcome:?}") };
+            assert_eq!(gate.deny_reason, Some(reason));
+            assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+            let bot = mgr.get_bot(&id).await.unwrap();
+            assert_eq!(bot.next_run_at, Some(next));
+            assert_eq!(bot.deferred_until, depleted.then_some(reset + chrono::Duration::seconds(scheduler::DEFERRED_WAKE_BUFFER_SECS)));
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_skips_dry_runs_wake_grace_held_wakes_bot_denials_and_fresh_depletion() {
+        let tmp = TempDirGuard::new("refresh-skip");
+        let now = Utc::now();
+        let (mgr, host, id, mut fresh) = stale_quota_bot(&tmp, now).await;
+        let next = now + chrono::Duration::minutes(30);
+        let slot = mgr.get_bot(&id).await.unwrap().next_run_at;
+        assert_eq!(mgr.dry_run(&id).await.unwrap().gate.deny_reason, Some(GateDenyReason::StaleQuota));
+        let wake = mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::Scheduled, Some(next), true, now).await.unwrap();
+        assert!(matches!(wake, DispatchRunOutcome::Denied { gate } if gate.deny_reason == Some(GateDenyReason::StaleQuota)));
+        assert_eq!(mgr.get_bot(&id).await.unwrap().next_run_at, slot);
+        mgr.inner.state.lock().await.bots_file.runtime.get_mut(&id).unwrap().deferred_until = Some(now);
+        let held = mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::CatchUp, Some(next), false, now).await.unwrap();
+        assert!(matches!(held, DispatchRunOutcome::Denied { gate } if gate.deny_reason == Some(GateDenyReason::StaleQuota)));
+
+        let restricted = mgr.create_bot(sample_create_req(tmp.path().to_str().unwrap())).await.unwrap();
+        let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let (outside, _) = mgr.run_now_at(&restricted.spec.id, &RunNowRequest::default(), midnight).await.unwrap();
+        assert!(matches!(outside, DispatchRunOutcome::Denied { gate } if gate.deny_reason == Some(GateDenyReason::OutsideActiveHours)));
+
+        fresh.windows[0].remaining_percent = Some(0.0);
+        fresh.windows[0].used_percent = Some(100.0);
+        Arc::make_mut(&mut *host.store.write().unwrap()).accounts[0] = fresh;
+        let (empty, _) = mgr.run_now_at(&id, &RunNowRequest::default(), now).await.unwrap();
+        assert!(matches!(empty, DispatchRunOutcome::Denied { gate } if gate.deny_reason == Some(GateDenyReason::QuotaDepletedOrBankedTrap)));
+        assert!(host.refreshed_ids.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_refresh_cannot_start_a_run_after_shutdown() {
+        let tmp = TempDirGuard::new("refresh-shutdown");
+        let now = Utc::now();
+        let (mgr, host, id, fresh) = stale_quota_bot(&tmp, now).await;
+        let stopping = mgr.clone();
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(async move {
+            stopping.shutdown();
+            fresh
+        }));
+        let result = mgr.run_now_at(&id, &RunNowRequest::default(), now).await;
+        assert!(matches!(result, Err(BotError::Conflict(_))));
+        assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+        assert!(mgr.list_runs(&id, 1).await.unwrap().runs.is_empty());
     }
 
     #[tokio::test]

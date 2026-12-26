@@ -1,70 +1,137 @@
-import { memo, useMemo, useState, type FormEvent } from 'react';
-import { AlertTriangle, ExternalLink, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { NewsSnapshot, PromoEvent, ProviderKind } from '../types';
+import { memo, useMemo, useState, useSyncExternalStore, type FormEvent } from 'react';
+import { AlertTriangle, ExternalLink, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import type { NewsSnapshot, PromoEvent, ProviderKind, UpcomingGlobalReset } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
-import { Countdown, formatShortDate, formatUserFriendlyError, providerMeta, RelativeTime } from '../utils';
+import { Countdown, formatShortDate, formatUserFriendlyError, providerMeta, RelativeTime, ticker } from '../utils';
 import { HardwareLed, LedMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 interface Props {
   news: NewsSnapshot;
   promos: PromoEvent[];
   lang: Lang;
+  privacy: boolean;
   refreshing: boolean;
   onRefreshNews: () => void;
-  onAddPromo: (payload: {
+  onAddPromo?: (payload: {
     provider: ProviderKind | null; title: string; description: string; event_type: string; expires_at: string | null;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
   onDeletePromo: (id: string) => Promise<void>;
 }
 
-const WATCHLIST: { provider: ProviderKind; label: string; url: string }[] = [
-  { provider: 'codex', label: '@thsottiaux (Tibo · Codex 리셋 담당)', url: 'https://x.com/thsottiaux' },
-  { provider: 'codex', label: '@embirico (Codex)', url: 'https://x.com/embirico' },
-  { provider: 'claude', label: '@ClaudeDevs (공식 리셋 공지)', url: 'https://x.com/ClaudeDevs' },
-  { provider: 'claude', label: '@bcherny (Claude Code 리드)', url: 'https://x.com/bcherny' },
-  { provider: 'claude', label: '@alexalbert__ (Anthropic)', url: 'https://x.com/alexalbert__' },
-  { provider: 'claude', label: '@trq212 (Claude Code)', url: 'https://x.com/trq212' },
-  { provider: 'claude', label: 'claude-resets.com (리셋 트래커)', url: 'https://claude-resets.com' },
-  { provider: 'antigravity', label: '@_mohansolo (Varun · AGY 리셋 담당)', url: 'https://x.com/_mohansolo' },
-  { provider: 'antigravity', label: '@OfficialLoganK (Gemini)', url: 'https://x.com/OfficialLoganK' },
-  { provider: 'antigravity', label: 'geminireset.app (리셋 트래커)', url: 'https://geminireset.app' },
-];
+/** `privateOnly`: nothing in it was typed with privacy mode off, so it may be shown again in privacy mode. */
+const emptyPromo = { title: '', description: '', provider: 'all', eventType: 'free_reset', expiresAt: '', saving: false, privateOnly: true };
+type PromoDraft = typeof emptyPromo;
+type PromoAction = Partial<Omit<PromoDraft, 'saving' | 'privateOnly'>> | 'start' | 'cancel' | 'saving' | 'saved' | 'failed';
+
+export function nextPromoDraft(draft: PromoDraft | null, action: PromoAction, privacy = false) {
+  if (action === 'start') return draft ?? emptyPromo;
+  if (action === 'cancel' || action === 'saved') return null;
+  if (action === 'saving' || action === 'failed') return draft && { ...draft, saving: action === 'saving' };
+  const prev = draft ?? emptyPromo;
+  return { ...prev, ...action, privateOnly: privacy && prev.privateOnly };
+}
+
+export function promoDraftLocked(draft: PromoDraft | null, privacy: boolean) {
+  return privacy && !!draft && !draft.privateOnly;
+}
+
+export function promoFormState(stored: PromoDraft | null, open: boolean, privacy: boolean) {
+  const addLocked = promoDraftLocked(stored, privacy);
+  return { draft: open && !addLocked ? stored : null, addLocked };
+}
+
+// Keep saves and edits alive across Quotas remounts without re-rendering App on each keystroke.
+export function createPromoEditor() {
+  let draft: PromoDraft | null = null;
+  let submitted: PromoDraft | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    snapshot: () => draft,
+    subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    update(action: PromoAction, privacy = false) {
+      draft = action === 'saved' && draft && draft !== submitted
+        ? { ...draft, saving: false }
+        : nextPromoDraft(draft, action, privacy);
+      if (action === 'saving') submitted = draft;
+      if (!draft?.saving) submitted = null;
+      listeners.forEach(fn => fn());
+    },
+  };
+}
+const editor = createPromoEditor();
+
+export function resetBanners(resets: UpcomingGlobalReset[], now: number) {
+  return resets.flatMap(reset => {
+    const until = reset.end_at ?? reset.target_at;
+    if (until && !(Date.parse(until) > now)) return [];
+    return [{ reset, rolling: !!reset.target_at && Date.parse(reset.target_at) <= now }];
+  });
+}
+
+export function promoPayload(provider: string, title: string, description: string, eventType: string, expiresAt: string) {
+  if (!title.trim()) return null;
+  return {
+    provider: provider === 'all' ? null : (provider as ProviderKind),
+    title: title.trim(),
+    description: description.trim() || title.trim(),
+    event_type: eventType,
+    expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+  };
+}
+
+export function watchlist(lang: Lang): { provider: ProviderKind; label: string; url: string }[] {
+  const t = tr(lang);
+  return [
+    { provider: 'codex', label: t('@thsottiaux (Tibo · Codex 리셋 담당)', '@thsottiaux (Tibo · Codex resets)'), url: 'https://x.com/thsottiaux' },
+    { provider: 'codex', label: '@embirico (Codex)', url: 'https://x.com/embirico' },
+    { provider: 'claude', label: t('@ClaudeDevs (공식 리셋 공지)', '@ClaudeDevs (Official reset announcements)'), url: 'https://x.com/ClaudeDevs' },
+    { provider: 'claude', label: t('@bcherny (Claude Code 리드)', '@bcherny (Claude Code lead)'), url: 'https://x.com/bcherny' },
+    { provider: 'claude', label: '@alexalbert__ (Anthropic)', url: 'https://x.com/alexalbert__' },
+    { provider: 'claude', label: '@trq212 (Claude Code)', url: 'https://x.com/trq212' },
+    { provider: 'claude', label: t('claude-resets.com (리셋 트래커)', 'claude-resets.com (Reset tracker)'), url: 'https://claude-resets.com' },
+    { provider: 'antigravity', label: t('@_mohansolo (Varun · AGY 리셋 담당)', '@_mohansolo (Varun · Antigravity resets)'), url: 'https://x.com/_mohansolo' },
+    { provider: 'antigravity', label: '@OfficialLoganK (Gemini)', url: 'https://x.com/OfficialLoganK' },
+    { provider: 'antigravity', label: t('geminireset.app (리셋 트래커)', 'geminireset.app (Reset tracker)'), url: 'https://geminireset.app' },
+  ];
+}
 
 const inputCls = 'rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]';
 
 export const NewsPanel = memo(function NewsPanel({
-  news, promos, lang, refreshing, onRefreshNews, onAddPromo, onDeletePromo,
+  news, promos, lang, privacy, refreshing, onRefreshNews, onAddPromo, onDeletePromo,
 }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
-  const [tab, setTab] = useState<'feed' | 'watchlist' | 'promos'>('feed');
-  const [addingPromo, setAddingPromo] = useState(false);
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [provider, setProvider] = useState('all');
-  const [eventType, setEventType] = useState('free_reset');
-  const [expiresAt, setExpiresAt] = useState('');
+  const stored = useSyncExternalStore(editor.subscribe, editor.snapshot, editor.snapshot);
+  const [open, setOpen] = useState(() => !!stored && !privacy);
+  const [tab, setTab] = useState<'feed' | 'watchlist' | 'promos'>(() => open ? 'promos' : 'feed');
+  const { draft, addLocked } = promoFormState(stored, open, privacy);
+  const { title, description, provider, eventType, expiresAt, saving: savingPromo } = draft ?? emptyPromo;
 
   const fc = news.codex_forecast;
-  const activeUpcomingResets = useMemo(() => {
-    const now = Date.now();
-    return (news.upcoming_resets ?? []).filter(ur => {
-      const until = ur.end_at ?? ur.target_at;
-      return !until || Date.parse(until) > now;
-    });
-  }, [news.upcoming_resets]);
+  const clock = ticker(30_000);
+  const now = useSyncExternalStore(clock.subscribe, () => news.upcoming_resets?.length ? clock.getSnapshot() : 0);
+  const activeUpcomingResets = useMemo(() => resetBanners(news.upcoming_resets ?? [], now), [news.upcoming_resets, now]);
+
+  const togglePromo = () => {
+    if (addLocked || savingPromo) return;
+    editor.update(draft ? 'cancel' : 'start');
+    setOpen(!draft);
+  };
 
   const handleSubmitPromo = async (e: FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
-    await onAddPromo({
-      provider: provider === 'all' ? null : (provider as ProviderKind),
-      title: title.trim(),
-      description: description.trim() || title.trim(),
-      event_type: eventType,
-      expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
-    });
-    setTitle(''); setDescription(''); setExpiresAt(''); setAddingPromo(false);
+    if (!onAddPromo || !draft || editor.snapshot()?.saving) return;
+    const payload = promoPayload(provider, title, description, eventType, expiresAt);
+    if (!payload) return;
+    editor.update('saving');
+    let saved = false;
+    try {
+      saved = await onAddPromo(payload);
+    } finally {
+      editor.update(saved ? 'saved' : 'failed');
+      if (saved && !editor.snapshot()) setOpen(false);
+    }
   };
 
   const odds = fc ? [
@@ -104,11 +171,9 @@ export const NewsPanel = memo(function NewsPanel({
 
         {activeUpcomingResets.length > 0 && (
           <div className="mt-3 space-y-2">
-            {activeUpcomingResets.map(ur => {
+            {activeUpcomingResets.map(({ reset: ur, rolling }) => {
               const pMeta = providerMeta(ur.provider);
               const localWhen = ur.target_at ? formatShortDate(ur.target_at, lang, true) : null;
-              const targetMs = ur.target_at ? Date.parse(ur.target_at) : NaN;
-              const rolling = Number.isFinite(targetMs) && targetMs <= Date.now();
               const inner = (
                 <>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -184,13 +249,13 @@ export const NewsPanel = memo(function NewsPanel({
             { id: 'watchlist', label: txt.watchlistTitle },
             { id: 'promos', label: promos.length > 0 ? `${txt.promoTitle} (${promos.length})` : txt.promoTitle },
           ]} />
-        {tab === 'promos' && (
+        {tab === 'promos' && onAddPromo && (
           <button
-            type="button"
-            onClick={() => setAddingPromo(v => !v)}
-            className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[5px] px-2 py-1 text-[11px] font-semibold"
+            type="button" disabled={savingPromo || addLocked}
+            onClick={togglePromo}
+            className="te-key inline-flex cursor-pointer items-center gap-0.5 rounded-[5px] px-2 py-1 text-[11px] font-semibold disabled:cursor-default disabled:opacity-50"
           >
-            <Plus className="h-3 w-3" /> {txt.add}
+            {draft ? <><X className="h-3 w-3" /> {t('취소', 'Cancel')}</> : <><Plus className="h-3 w-3" /> {txt.add}</>}
           </button>
         )}
       </div>
@@ -224,7 +289,7 @@ export const NewsPanel = memo(function NewsPanel({
 
       {tab === 'watchlist' && (
         <div className="flex flex-wrap gap-1.5 p-3.5">
-          {WATCHLIST.map(w => (
+          {watchlist(lang).map(w => (
             <a
               key={w.url}
               href={w.url}
@@ -240,16 +305,21 @@ export const NewsPanel = memo(function NewsPanel({
 
       {tab === 'promos' && (
         <div className="p-3.5">
-          {addingPromo && (
+          {onAddPromo && addLocked && (
+            <p role="status" className="mb-3 text-xs text-[var(--ink-secondary)]">
+              {t('작성 중인 프로모션을 이어서 편집하려면 프라이버시 모드를 꺼 주세요.', 'Turn off privacy mode to continue editing your promo.')}
+            </p>
+          )}
+          {draft && onAddPromo && (
             <form onSubmit={handleSubmitPromo} className="te-well mb-3 space-y-2 p-3">
               <div className="grid grid-cols-2 gap-2">
-                <select value={provider} onChange={e => setProvider(e.target.value)} className={inputCls}>
+                <select value={provider} onChange={e => editor.update({ provider: e.target.value }, privacy)} className={inputCls}>
                   <option value="all">{txt.all}</option>
                   <option value="codex">OpenAI Codex</option>
                   <option value="antigravity">Antigravity</option>
                   <option value="claude">Claude</option>
                 </select>
-                <select value={eventType} onChange={e => setEventType(e.target.value)} className={inputCls}>
+                <select value={eventType} onChange={e => editor.update({ eventType: e.target.value }, privacy)} className={inputCls}>
                   <option value="free_reset">Free Reset</option>
                   <option value="double_quota">2x Promo</option>
                   <option value="off_peak">Off-Peak</option>
@@ -258,16 +328,16 @@ export const NewsPanel = memo(function NewsPanel({
               </div>
               <input
                 type="text" required placeholder={t('예: Claude 주말 2x 프로모션', 'Claude 2x Weekend Promo')}
-                value={title} onChange={e => setTitle(e.target.value)} className={`w-full ${inputCls}`}
+                value={title} onChange={e => editor.update({ title: e.target.value }, privacy)} className={`w-full ${inputCls}`}
               />
               <input
                 type="text" placeholder={t('메모 (선택)', 'Note (optional)')}
-                value={description} onChange={e => setDescription(e.target.value)} className={`w-full ${inputCls}`}
+                value={description} onChange={e => editor.update({ description: e.target.value }, privacy)} className={`w-full ${inputCls}`}
               />
               <div className="flex items-center gap-2">
-                <input type="datetime-local" value={expiresAt} onChange={e => setExpiresAt(e.target.value)} className={`flex-1 text-[11px] ${inputCls}`} />
-                <button type="submit" className="te-key-primary cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold">
-                  {t('저장', 'Save')}
+                <input type="datetime-local" value={expiresAt} onChange={e => editor.update({ expiresAt: e.target.value }, privacy)} className={`flex-1 text-[11px] ${inputCls}`} />
+                <button type="submit" disabled={savingPromo} className="te-key-primary cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:opacity-50">
+                  {savingPromo ? t('저장 중...', 'Saving...') : t('저장', 'Save')}
                 </button>
               </div>
             </form>

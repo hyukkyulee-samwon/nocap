@@ -6,6 +6,7 @@ import {
   computeHeatLevel, Countdown, formatBurnDeadlineReason, formatCalendarDate, formatMoney, formatShortDate,
   formatTokens, getLocalTimeZoneShort, maskIdentity, providerMeta, RelativeTime, TIMELINE_HEAT_STEPS, useNow,
 } from '../utils';
+import { notificationMasker } from './modalShared';
 import { SegmentedControl, ToneChip } from './InstrumentPrimitives';
 import { accountQuota, CHANNELS, channelAliases, offsetLabel, percent, projectQuota, setPlayhead, usePlayhead } from './ThreeChannelMixer';
 
@@ -111,12 +112,7 @@ function textMasker(events: TimelineEvent[], accounts: PublicAccount[], privacy:
   return notificationMasker(labels, aliases ? replacements : undefined);
 }
 
-export function notificationMasker(labels: (string | null | undefined)[], aliases?: Map<string, string>) {
-  const names = [...new Set(labels)].filter((s): s is string => !!s?.trim()).sort((a, b) => b.length - a.length)
-    .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const pattern = new RegExp([String.raw`[^\s@<>()\[\],;:"·—]+@[^\s@<>()\[\],;:"·—]+`, ...names].join('|'), 'gi');
-  return (s: string) => s.replace(pattern, m => aliases ? aliases.get(m.toLowerCase()) ?? 'CH' : maskIdentity(m, true));
-}
+export { notificationMasker };
 
 function formatBurnBreakdown(burn: BurnSummary, lang: Lang, includeScore = false): string {
   const t = tr(lang);
@@ -894,9 +890,9 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
 
 const STEPS = 24;
 
-function availabilityTape(accounts: PublicAccount[], now: number, step: number) {
+export function availabilityTape(accounts: PublicAccount[], now: number, step: number) {
   return CHANNELS.map(provider => {
-    const quotas = accounts.filter(a => a.enabled && a.provider === provider).map(a => accountQuota(a));
+    const quotas = accounts.filter(a => a.enabled && a.provider === provider).map(a => accountQuota(a, undefined, now));
     const sample = (mins: number) => {
       const at = now + mins * 60_000;
       let available: number | null = null;

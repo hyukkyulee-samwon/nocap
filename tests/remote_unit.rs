@@ -1850,8 +1850,7 @@ async fn the_supervisor_leaves_a_disabled_gateway_alone_and_ends_with_the_app() 
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn cloudflare_unix_socket_sidecar_survives_app_restart_locks_port_and_reaps_on_disable() {
+fn cloudflare_sidecar_fixture() -> Fixture {
     use std::os::unix::fs::PermissionsExt;
 
     let root = std::path::PathBuf::from(format!(
@@ -1861,8 +1860,6 @@ async fn cloudflare_unix_socket_sidecar_survives_app_restart_locks_port_and_reap
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Write fake `cloudflared` via a short-lived child so no write FD leaks across exec.
-    let fake_cf = root.join("fake-cloudflared");
     let bridge_file = root.join("bridge_origin.txt");
     let script = format!(
         r#"#!/usr/bin/env python3
@@ -1888,9 +1885,16 @@ sys.stderr.flush()
 srv.serve_forever()
 "#
     );
+    write_fake_cli(&root.join("fake-cloudflared"), &script);
+    Fixture(root)
+}
+
+#[cfg(unix)]
+fn write_fake_cli(path: &std::path::Path, script: &str) {
+    // Write via a short-lived child so no write FD leaks across exec.
     let mut writer = std::process::Command::new("/bin/sh")
         .args(["-c", r#"cat > "$0" && chmod 700 "$0""#])
-        .arg(&fake_cf)
+        .arg(path)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
@@ -1900,25 +1904,44 @@ srv.serve_forever()
         stdin.write_all(script.as_bytes()).unwrap();
     }
     assert!(writer.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn cloudflare_gateway(root: &std::path::Path) -> RemoteGateway {
+    let auth = RemoteAuthStore::with_persistence(&root.join("remote_devices.json")).unwrap();
+    let mut gw = RemoteGateway::new(auth);
+    gw.sidecar_binary = Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_nocap")));
+    gw.cloudflared_binary = Some(root.join("fake-cloudflared"));
+    gw.skip_external_cloudflare_probe = true;
+    gw
+}
+
+#[cfg(unix)]
+fn tunnel_pid_alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloudflare_unix_socket_sidecar_survives_app_restart_locks_port_and_reaps_on_disable() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = cloudflare_sidecar_fixture();
+    let root = &fixture.0;
+    let bridge_file = root.join("bridge_origin.txt");
 
     // Occupy port 4748 equivalent (`occupied_port`) to prove Cloudflare mode never touches TCP!
     let occupied_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let occupied_port = occupied_tcp.local_addr().unwrap().port();
 
-    let grants_path = root.join("remote_devices.json");
     let sidecar_path = root.join("quick_tunnel.json");
     let expected_sock = root.join("run").join("remote.sock");
 
-    let make_gateway = || {
-        let auth = RemoteAuthStore::with_persistence(&grants_path).unwrap();
-        let mut gw = RemoteGateway::new(auth);
-        gw.sidecar_binary = Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_nocap")));
-        gw.cloudflared_binary = Some(fake_cf.clone());
-        gw.skip_external_cloudflare_probe = true;
-        gw
-    };
-
-    let gw1 = make_gateway();
+    let gw1 = cloudflare_gateway(root);
     let spy1 = Arc::new(Spy::default());
     let status1 = gw1
         .start_with_tunnel(
@@ -2015,7 +2038,7 @@ srv.serve_forever()
     assert_eq!(while_closed.status(), 503);
 
     // Simulate app relaunch: adopts the exact same running sidecar & URL in 0ms without respawning!
-    let gw2 = make_gateway();
+    let gw2 = cloudflare_gateway(root);
     let spy2 = Arc::new(Spy::default());
     let status2 = gw2
         .start_with_tunnel(
@@ -2049,15 +2072,69 @@ srv.serve_forever()
     assert!(!sidecar_path.exists());
     assert!(!expected_sock.exists());
     for pid in [sidecar_pid, cf_pid] {
-        let alive = std::process::Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success();
-        assert!(!alive, "pid {pid} survived explicit disable");
+        assert!(!tunnel_pid_alive(pid), "pid {pid} survived explicit disable");
     }
 
     drop(occupied_tcp);
-    drop(std::fs::remove_dir_all(&root));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cloudflare_switch_keeps_the_live_tunnel_until_tailscale_serve_succeeds() {
+    let _serial = remote::SERVE_ROUTES.lock().await;
+    let fixture = cloudflare_sidecar_fixture();
+    let root = &fixture.0;
+    let mut gw = cloudflare_gateway(root);
+    let fake_ts = root.join("fake-tailscale");
+    write_fake_cli(&fake_ts, r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+case "$*" in
+  'ip -4') echo '100.64.1.2' ;;
+  'status --json --peers=false') echo '{"Self":{"DNSName":"mac.test."},"CertDomains":["mac.test"]}' ;;
+  'serve status --json') cat config ;;
+  'serve --bg http://127.0.0.1:'*) printf '{"Web":{"mac.test:443":{"Handlers":{"/":{"Proxy":"%s"}}}}}\n' "$3" > config ;;
+  'serve --https=443 --set-path=/ off') echo '{}' > config ;;
+  *) exit 2 ;;
+esac
+"#);
+    let config = root.join("config");
+    std::fs::write(&config, r#"{"TCP":{"443":{"HTTPS":true}}}"#).unwrap();
+    let bridge = Arc::new(Spy::default());
+    let before = gw.start_with_tunnel("127.0.0.1".into(), 0, bridge.clone(), remote::TunnelMode::Cloudflare).await.unwrap();
+    gw.tailscale_binary = Some(fake_ts);
+    let endpoint = before.tunnel_url.as_deref().unwrap();
+    let invite = gw.create_pairing(endpoint, false, 120, true, true).await.unwrap();
+    let sidecar = root.join("quick_tunnel.json");
+    let last_url = root.join("quick_tunnel_last_url.txt");
+    let pids = || {
+        let meta: Value = serde_json::from_slice(&std::fs::read(&sidecar).ok()?).ok()?;
+        Some([meta["pid"].as_u64()? as u32, meta["cloudflared_pid"].as_u64()? as u32])
+    };
+    let original = pids().unwrap();
+    let switch = || gw.start_with_tunnel("127.0.0.1".into(), 0, bridge.clone(), remote::TunnelMode::TailscaleServe);
+    let conflict = switch().await;
+    let unchanged = gw.status();
+    let saved_url = std::fs::read_to_string(&last_url).ok();
+    let still_running = pids() == Some(original) && original.into_iter().all(tunnel_pid_alive);
+    let invite_valid = gw.auth.redeem_invite(&invite.code, "Phone").is_ok();
+    let next = gw.auth.create_invite(endpoint, 120, true, true);
+
+    std::fs::write(&config, "{}").unwrap();
+    let success = switch().await;
+    let reaped = !sidecar.exists() && !last_url.exists() && !original.into_iter().any(tunnel_pid_alive);
+    let invite_cleared = gw.auth.redeem_invite(&next.code, "Phone 2").is_err();
+    gw.stop().await;
+
+    assert!(conflict.unwrap_err().contains("port 443 is already in use"));
+    assert!(unchanged.enabled && unchanged.listening && still_running && invite_valid);
+    assert_eq!(unchanged.bind_address, before.bind_address);
+    assert_eq!(unchanged.tunnel_url, before.tunnel_url);
+    assert_eq!(unchanged.last_error, before.last_error);
+    assert_eq!(unchanged.tailscale_dns, before.tailscale_dns);
+    assert_eq!(saved_url, before.tunnel_url);
+    let switched = success.unwrap();
+    assert!(switched.enabled && switched.listening && reaped && invite_cleared);
+    assert_eq!(switched.tunnel_url.as_deref(), Some("https://mac.test"));
+    assert_eq!(switched.tunnel_mode.as_deref(), Some("tailscale_serve"));
 }

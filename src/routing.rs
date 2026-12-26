@@ -114,11 +114,24 @@ impl Pool<'_> {
         min_pct
     }
 
-    fn has_depleted_window(&self) -> bool {
+    fn depleted_windows(&self) -> impl Iterator<Item = &QuotaWindow> {
         self.windows
             .iter()
-            .filter_map(|w| percent_at(w, self.now))
-            .any(|v| v <= EMPTY_PCT)
+            .copied()
+            .filter(move |w| percent_at(w, self.now).is_some_and(|v| v <= EMPTY_PCT))
+    }
+
+    fn has_depleted_window(&self) -> bool {
+        self.depleted_windows().next().is_some()
+    }
+
+    fn has_usable_reset(&self, account: &PublicAccount, now: DateTime<Utc>) -> bool {
+        account.banked_resets.is_empty()
+            || account.banked_resets.iter().any(|b| {
+                b.usable_now != Some(false)
+                    && b.effective_expires_at.or(b.expires_at).is_none_or(|exp| exp > now)
+                    && advisor::credit_clears_exhausted_windows(account.provider, b, self.depleted_windows())
+            })
     }
 
     fn quota(&self) -> AccountModelQuota {
@@ -277,6 +290,11 @@ fn model_pool<'a>(
             )
         }
     }
+}
+
+pub(crate) fn default_pool_has_usable_reset(acc: &PublicAccount, now: DateTime<Utc>) -> bool {
+    model_pool(acc.provider, &acc.windows, acc.session_5h_mode, None, Some(now))
+        .has_usable_reset(acc, now)
 }
 
 #[optimize(speed)]
@@ -497,13 +515,7 @@ fn candidate<'a>(
     let redeem = depleted
         && !protected
         && rec.banked_count > 0
-        && (account.banked_resets.is_empty()
-            || account.banked_resets.iter().any(|b| {
-                b.usable_now != Some(false)
-                    && b.effective_expires_at
-                        .or(b.expires_at)
-                        .is_none_or(|exp| exp > dash.generated_at)
-            }));
+        && pool.has_usable_reset(account, dash.generated_at);
     let block = if protected {
         Some("Protected capacity")
     } else if redeem {
@@ -954,6 +966,39 @@ mod tests {
         query.model = None;
         query.task = Some(" TeSt ".into());
         assert!(plan_execution(&dash, &query).matched_task);
+    }
+
+    #[test]
+    fn claude_reset_must_cover_every_depleted_window_in_the_requested_pool() {
+        let mut acc = account(Claude, 0.0);
+        acc.api_banked_resets = serde_json::from_value(json!([{
+            "id": "grant", "source": "claude_api", "label": "Fable reset", "usable_now": true,
+            "clears": ["five_hour", "seven_day_overage_included"], "expires_at": now() + Duration::hours(12)
+        }])).unwrap();
+        let query = RoutingQuery::default();
+        let dash = dashboard(vec![acc.clone()]);
+        assert_eq!(dash.summary.total_banked_resets, 1);
+        assert!(dash.recommendations.is_empty());
+        assert!(plan_execution(&dash, &query).required_action.is_none());
+
+        let action = Some("Redeem Banked Reset");
+        acc.api_banked_resets[0].clears.push("seven_day".into());
+        let dash = dashboard(vec![acc.clone()]);
+        assert_eq!(dash.recommendations.len(), 1);
+        assert_eq!(plan_execution(&dash, &query).required_action.as_deref(), action);
+
+        acc.windows[0] = window("seven_day", "Weekly (7d)", 60.0, 3600);
+        acc.windows.push(window("five_hour", "Session (5h)", 0.0, 120));
+        acc.api_banked_resets[0].clears = vec!["five_hour".into()];
+        acc.windows.push(window("seven_day_overage_included", "Fable Weekly", 0.0, 3600));
+        let dash = dashboard(vec![acc.clone()]);
+        assert_eq!(plan_execution(&dash, &query).required_action.as_deref(), action);
+        let fable = RoutingQuery { model: Some("fable".into()), ..Default::default() };
+        assert!(plan_execution(&dash, &fable).required_action.is_none());
+        acc.api_banked_resets[0].clears.push("seven_day_overage_included".into());
+        assert_eq!(plan_execution(&dashboard(vec![acc.clone()]), &fable).required_action.as_deref(), action);
+        acc.windows[1] = window("five_hour", "Session (5h)", 70.0, 120);
+        assert_eq!(plan_execution(&dashboard(vec![acc]), &fable).required_action.as_deref(), action);
     }
 
     #[test]

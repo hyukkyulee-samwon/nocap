@@ -29,7 +29,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn clip_string(text: String, max_chars: usize) -> String {
+pub(crate) fn clip_string(text: String, max_chars: usize) -> String {
     match clip_end(&text, max_chars) {
         Some(end) => format!("{}…", &text[..end]),
         None => text,
@@ -265,7 +265,7 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
         }
         if line.starts_with("@@") {
             if line.trim() == "@@" || !line.contains("@@ -") {
-                out.push("@@ -1,1 +1,1 @@".into());
+                out.push("@@".into());
             } else {
                 out.push(line.into());
             }
@@ -277,6 +277,97 @@ fn codex_patch_to_unified_diff(raw: &str) -> (Option<String>, Vec<String>) {
     }
     let diff = (!out.is_empty()).then(|| clip_string(out.join("\n"), NATIVE_DIFF_MAX_CHARS));
     (diff, files)
+}
+
+// Keep literals intact so calls in strings or comments aren't mistaken for commands.
+fn program_tokens(mut src: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    while !src.is_empty() {
+        src = src.trim_start();
+        let Some(first) = src.chars().next() else { break };
+        if let Some(rest) = src.strip_prefix("//") {
+            src = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if let Some(rest) = src.strip_prefix("/*") {
+            src = rest.split_once("*/").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let mut end = first.len_utf8();
+        if matches!(first, '"' | '\'' | '`') {
+            let mut chars = src.char_indices().skip(1);
+            loop {
+                let Some((at, ch)) = chars.next() else { return tokens };
+                if ch == first { end = at + 1; break; }
+                if ch == '\\' { chars.next(); }
+            }
+        } else if ident(first) {
+            end = src.find(|c| !ident(c)).unwrap_or(src.len());
+        }
+        tokens.push(&src[..end]);
+        src = &src[end..];
+    }
+    tokens
+}
+
+fn program_literal(token: &str) -> Option<String> {
+    let quote = token.chars().next()?;
+    if !matches!(quote, '"' | '\'' | '`') { return None; }
+    if quote == '"' { return serde_json::from_str(token).ok(); }
+    let inner = token.strip_prefix(quote)?.strip_suffix(quote)?;
+    if quote == '`' && inner.contains("${") { return None; }
+    let mut json = String::from("\"");
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                c @ ('\'' | '`' | '$') => json.push(c),
+                c => { json.push('\\'); json.push(c); }
+            },
+            '"' => json.push_str("\\\""),
+            '\n' if quote == '`' => json.push_str("\\n"),
+            '\r' if quote == '`' => json.push_str("\\r"),
+            '\t' => json.push_str("\\t"),
+            c => json.push(c),
+        }
+    }
+    json.push('"');
+    serde_json::from_str(&json).ok()
+}
+
+fn command_literal(args: &[&str]) -> Option<String> {
+    if *args.first()? != "{" { return None; }
+    let mut depth = 0usize;
+    let mut cmd = None;
+    for (at, &token) in args.iter().enumerate() {
+        match token {
+            "{" | "(" | "[" => depth += 1,
+            "}" if depth == 1 => return cmd,
+            "}" | ")" | "]" => depth = depth.checked_sub(1)?,
+            "cmd" | "'cmd'" | "\"cmd\"" if depth == 1 && matches!(args.get(at - 1).copied(), Some("{" | ",")) => {
+                if cmd.is_some() || args.get(at + 1) != Some(&":") || !matches!(args.get(at + 3).copied(), Some("," | "}")) { return None; }
+                cmd = Some(program_literal(args.get(at + 2)?)?);
+            }
+            "." if depth == 1 && args.get(at + 1) == Some(&".") => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn exec_program(src: &str) -> (Option<String>, Option<String>) {
+    let tokens = program_tokens(src);
+    let patches: Vec<_> = tokens.iter().filter(|s| s.contains("*** End Patch"))
+        .filter_map(|s| program_literal(s))
+        .filter(|s| s.starts_with("*** Begin Patch") && s.trim_end().ends_with("*** End Patch")).collect();
+    let patch = (!patches.is_empty()).then(|| patches.join("\n"));
+    let mut calls = tokens.windows(4).enumerate().filter(|(_, w)| *w == ["tools", ".", "exec_command", "("]);
+    let command = calls.next().map(|(at, _)| {
+        if calls.next().is_none() && let Some(cmd) = command_literal(&tokens[at + 4..]) { return cmd; }
+        src.to_owned()
+    });
+    (command, patch)
 }
 
 fn value_to_output_text(val: &Value) -> Option<String> {
@@ -415,13 +506,13 @@ enum PendingAgCall {
 pub(crate) struct RichItemAcc {
     session_id: String,
     fallback_ts: String,
+    messages_only: bool,
     items: Vec<ChatItem>,
     latest_plan: Vec<PlanStep>,
     next_seq: usize,
     turn_idx: usize,
     pending_ag_calls: VecDeque<PendingAgCall>,
     tool_id_map: HashMap<String, String>,
-    last_user_text: Option<String>,
     last_assistant_text: Option<String>,
 }
 
@@ -430,15 +521,20 @@ impl RichItemAcc {
         Self {
             session_id,
             fallback_ts,
+            messages_only: false,
             items: Vec::with_capacity(64),
             latest_plan: Vec::new(),
             next_seq: 0,
             turn_idx: 0,
             pending_ag_calls: VecDeque::new(),
             tool_id_map: HashMap::new(),
-            last_user_text: None,
             last_assistant_text: None,
         }
+    }
+
+    pub(crate) fn messages_only(mut self, enabled: bool) -> Self {
+        self.messages_only = enabled;
+        self
     }
 
     fn next_id(&mut self) -> String {
@@ -456,6 +552,7 @@ impl RichItemAcc {
     }
 
     fn finalize_earlier_in_progress(&mut self) {
+        if self.messages_only { return; }
         for item in &mut self.items {
             if is_active_status(item.status.as_deref()) {
                 item.status = Some("completed".into());
@@ -464,12 +561,12 @@ impl RichItemAcc {
     }
 
     fn push_item(&mut self, item: ChatItem) -> String {
-        if item.role != ChatRole::User { self.last_user_text = None; }
+        if self.messages_only && item.kind != ChatItemKind::Message { return item.id; }
         let id = item.id.clone();
         self.items.push(item);
         // Keep bounded memory on huge transcripts while retaining plenty of recent context.
         const HARD_LIMIT: usize = NATIVE_RICH_ITEMS_CAP * 2;
-        if self.items.len() > HARD_LIMIT {
+        if !self.messages_only && self.items.len() > HARD_LIMIT {
             let drop_count = self.items.len() - NATIVE_RICH_ITEMS_CAP;
             self.items.drain(..drop_count);
         }
@@ -480,11 +577,7 @@ impl RichItemAcc {
         self.items.iter_mut().rev().find(|it| it.id == id)
     }
 
-    fn push_user_message(&mut self, text: String, ts: String, dedup: bool) {
-        if dedup && self.last_user_text.as_deref() == Some(text.as_str()) {
-            return;
-        }
-        self.last_user_text = Some(text.clone());
+    fn push_user_message(&mut self, text: String, ts: String) {
         self.last_assistant_text = None;
         self.finalize_earlier_in_progress();
         self.turn_idx += 1;
@@ -495,7 +588,7 @@ impl RichItemAcc {
             turn_id,
             role: ChatRole::User,
             kind: ChatItemKind::Message,
-            text: clip_string(text, NATIVE_MESSAGE_MAX_CHARS),
+            text: if self.messages_only { text } else { clip_string(text, NATIVE_MESSAGE_MAX_CHARS) },
             title: None,
             status: None,
             tool_name: None,
@@ -521,7 +614,7 @@ impl RichItemAcc {
             turn_id,
             role: ChatRole::Assistant,
             kind: ChatItemKind::Message,
-            text: clip_string(text, NATIVE_MESSAGE_MAX_CHARS),
+            text: if self.messages_only { text } else { clip_string(text, NATIVE_MESSAGE_MAX_CHARS) },
             title: None,
             status: Some("completed".into()),
             tool_name: None,
@@ -586,12 +679,12 @@ impl RichItemAcc {
                 }
                 if let Some(text) = obj.get("content").and_then(|c| extract_content_text(c, true)) {
                     self.pending_ag_calls.clear();
-                    self.push_user_message(text, ts, false);
+                    self.push_user_message(text, ts);
                 }
             }
             "PLANNER_RESPONSE" => {
                 // 1) Reasoning / thinking
-                if let Some(thought) = obj.get("thinking").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
+                if !self.messages_only && let Some(thought) = obj.get("thinking").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
                     let id = self.next_id();
                     let turn_id = Some(self.current_turn_id());
                     self.push_item(ChatItem {
@@ -622,7 +715,7 @@ impl RichItemAcc {
                     ];
                     for tc in calls {
                         let name = tc.get("name").and_then(Value::as_str).unwrap_or("").trim();
-                        if name.is_empty() {
+                        if name.is_empty() || (self.messages_only && name != "notify_user") {
                             continue;
                         }
                         let args = tc.get("args").unwrap_or(&Value::Null);
@@ -881,7 +974,12 @@ impl RichItemAcc {
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
         let ts = self.ts_or(obj.get("timestamp").and_then(Value::as_str));
 
+        if kind == "attachment" {
+            if let Some(text) = crate::sessions::queued_prompt(&obj) { self.push_user_message(text, ts); }
+            return;
+        }
         if kind == "system" {
+            if self.messages_only { return; }
             if obj.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
                 let id = self.next_id();
                 self.push_item(ChatItem {
@@ -914,7 +1012,7 @@ impl RichItemAcc {
         let parent_tool_use_id = obj.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_owned);
 
         if role == "user" {
-            if let Some(arr) = content.as_array() {
+            if !self.messages_only && let Some(arr) = content.as_array() {
                 let tool_use_result = obj.get("toolUseResult");
                 for block in arr {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
@@ -942,8 +1040,8 @@ impl RichItemAcc {
                     }
                 }
             }
-            if let Some(text) = extract_content_text(content, true) {
-                self.push_user_message(text, ts, false);
+            if let Some(text) = extract_content_text(content, true) && !text.starts_with("[Request interrupted") {
+                self.push_user_message(text, ts);
             }
             return;
         }
@@ -962,6 +1060,7 @@ impl RichItemAcc {
         let Some(arr) = content.as_array() else { return };
         for block in arr {
             let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if self.messages_only && btype != "text" { continue; }
             match btype {
                 "thinking" => {
                     if let Some(thought) = block
@@ -1129,6 +1228,11 @@ impl RichItemAcc {
         }
     }
 
+    pub(crate) fn push_codex_message(&mut self, user: bool, text: String, timestamp: Option<&str>) {
+        let ts = self.ts_or(timestamp);
+        if user { self.push_user_message(text, ts); } else { self.push_assistant_message(text, ts, false); }
+    }
+
     #[optimize(speed)]
     pub(crate) fn observe_codex_line(&mut self, line: &str) {
         if codex_line_is_unrendered(line) {
@@ -1148,7 +1252,7 @@ impl RichItemAcc {
         match (kind, ptype) {
             ("event_msg", "user_message") => {
                 if let Some(text) = p.get("message").and_then(Value::as_str).and_then(|s| clean_content_piece(s, true)) {
-                    self.push_user_message(text, ts, true);
+                    self.push_user_message(text, ts);
                 }
             }
             ("response_item", "message") => {
@@ -1157,15 +1261,15 @@ impl RichItemAcc {
                     && let Some(text) = p.get("content").and_then(|c| extract_content_text(c, role == "user"))
                 {
                     if role == "user" {
-                        self.push_user_message(text, ts, true);
+                        self.push_user_message(text, ts);
                     } else {
-                        self.push_assistant_message(text, ts, true);
+                        self.push_assistant_message(text, ts, false);
                     }
                 }
             }
             ("event_msg", "agent_message") => {
                 if let Some(text) = p.get("message").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
-                    self.push_assistant_message(text, ts, true);
+                    self.push_assistant_message(text, ts, false);
                 }
             }
             ("response_item", "reasoning") | ("event_msg", "agent_reasoning") => {
@@ -1210,13 +1314,15 @@ impl RichItemAcc {
             }
             ("response_item", "function_call" | "custom_tool_call") => {
                 let name = p.get("name").and_then(Value::as_str).unwrap_or("").trim();
-                if name.is_empty() {
+                // The transcript parser handles question cards. Never attach raw, possibly secret answers to a tool.
+                if name.is_empty() || matches!(name, "request_user_input" | "request_user_input_async") {
                     return;
                 }
                 let call_id = p.get("call_id").and_then(Value::as_str).map(str::to_owned);
                 let raw_args = p.get("arguments").or_else(|| p.get("input")).unwrap_or(&Value::Null);
                 let parsed_args = parse_maybe_json_value(raw_args);
 
+                if self.messages_only { return; }
                 if name == "update_plan" {
                     if let Some(plan) = parsed_args.get("plan") {
                         let steps = parse_plan_steps(plan);
@@ -1227,13 +1333,18 @@ impl RichItemAcc {
 
                 let id = self.next_id();
                 let turn_id = Some(self.current_turn_id());
-                let item = if name == "apply_patch" {
-                    let raw_patch = raw_args
-                        .as_str()
-                        .or_else(|| parsed_args.get("input").and_then(Value::as_str))
+                let program = raw_args.as_str().filter(|_| ptype == "custom_tool_call" && name == "exec" && !parsed_args.is_object());
+                let (command, patch) = program.map(exec_program).unwrap_or_default();
+                let change = if name == "apply_patch" {
+                    let raw_patch = parsed_args.get("input").and_then(Value::as_str)
                         .or_else(|| parsed_args.get("patch").and_then(Value::as_str))
+                        .or_else(|| raw_args.as_str())
                         .unwrap_or("");
-                    let (diff, files) = codex_patch_to_unified_diff(raw_patch);
+                    Some(codex_patch_to_unified_diff(raw_patch))
+                } else {
+                    patch.as_deref().map(codex_patch_to_unified_diff).filter(|(diff, _)| diff.is_some())
+                };
+                let item = if let Some((diff, files)) = change {
                     let changes: Vec<Value> = files.iter().map(|f| json!({ "path": f })).collect();
                     let title = files.first().map(|f| short_activity_path(f));
                     ChatItem {
@@ -1244,7 +1355,7 @@ impl RichItemAcc {
                         text: String::new(),
                         title,
                         status: Some("in_progress".into()),
-                        tool_name: Some("apply_patch".into()),
+                        tool_name: Some(name.to_owned()),
                         command: None,
                         cwd: None,
                         diff,
@@ -1253,7 +1364,7 @@ impl RichItemAcc {
                         metadata: json!({ "changes": changes }),
                         timestamp: ts,
                     }
-                } else if matches!(name, "exec_command" | "shell" | "shell_command" | "run_command" | "local_shell") {
+                } else if command.is_some() || matches!(name, "exec_command" | "shell" | "shell_command" | "run_command" | "local_shell") {
                     let cmd = parsed_args
                         .get("cmd")
                         .or_else(|| parsed_args.get("command"))
@@ -1277,7 +1388,7 @@ impl RichItemAcc {
                         title: parsed_args.get("description").and_then(Value::as_str).map(|s| clip_chars(s, 120)),
                         status: Some("in_progress".into()),
                         tool_name: Some(name.to_owned()),
-                        command: cmd.map(|c| clip_string(c, 2000)),
+                        command: command.or(cmd).map(|c| clip_string(c, 2000)),
                         cwd,
                         diff: None,
                         parent_tool_use_id: None,
@@ -1310,7 +1421,7 @@ impl RichItemAcc {
                         timestamp: ts,
                     }
                 } else {
-                    let compact = compact_params(&parsed_args, CODEX_ARG_KEYS);
+                    let compact = program.map_or_else(|| compact_params(&parsed_args, CODEX_ARG_KEYS), |s| json!({"input":clip_chars(s, 2000)}));
                     ChatItem {
                         id,
                         turn_id,
@@ -1396,7 +1507,7 @@ impl RichItemAcc {
                     let (failed, output) = codex_output_outcome(out_val);
                     item.status = Some(if failed { "failed" } else { "completed" }.into());
                     if let Some(out) = output
-                        && (item.kind != ChatItemKind::FileChange || item.diff.is_none() || failed)
+                        && (item.kind != ChatItemKind::FileChange || item.tool_name.as_deref() == Some("exec") || item.diff.is_none() || failed)
                     {
                         item.text = clip_string(out, NATIVE_TOOL_OUTPUT_MAX_CHARS);
                     }
@@ -1417,7 +1528,7 @@ impl RichItemAcc {
     }
 
     pub(crate) fn finish(mut self) -> (Vec<ChatItem>, Vec<PlanStep>) {
-        if self.items.len() > NATIVE_RICH_ITEMS_CAP {
+        if !self.messages_only && self.items.len() > NATIVE_RICH_ITEMS_CAP {
             let drop_count = self.items.len() - NATIVE_RICH_ITEMS_CAP;
             self.items.drain(..drop_count);
         }
@@ -1428,6 +1539,58 @@ impl RichItemAcc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_programs_display_literal_commands_patches_or_the_source() {
+        let render = |input: &str| {
+            let mut acc = RichItemAcc::new("s".into(), "now".into());
+            acc.observe_codex_line(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":input}}).to_string());
+            acc.finish().0.pop().unwrap()
+        };
+        for src in [r#"tools.exec_command({cmd:"echo \u0061"})"#, "tools.exec_command({cmd:'echo a'})",
+            "tools.exec_command({workdir:'dir',cmd:`echo a`})"] {
+            let item = render(src);
+            assert_eq!(item.kind, ChatItemKind::Command);
+            assert_eq!(item.command.as_deref(), Some("echo a"));
+        }
+        for src in ["tools.exec_command({cmd:'ls'}); tools.exec_command({cmd:'pwd'})", "tools.exec_command({cmd:value})",
+            "tools.exec_command({cmd:'prefix'+arg})", "tools.exec_command({cmd:`echo ${name}`})", "tools.exec_command({cmd:'oops})"] {
+            assert_eq!(render(src).command.as_deref(), Some(src));
+        }
+        for src in ["text('tools.exec_command(')", "tools.apply_patch('*** Begin Patch"] {
+            let item = render(src);
+            assert_eq!(item.kind, ChatItemKind::ToolCall);
+            assert_eq!(item.metadata["arguments"]["input"], src);
+        }
+        let quoted = r#"tools.apply_patch("*** Begin Patch\n*** Add File: a\n+\"hello\"\n*** End Patch")"#;
+        let template = "tools.apply_patch(`*** Begin Patch\n*** Delete File: b\n*** End Patch`)";
+        let added = render(quoted);
+        assert_eq!(added.kind, ChatItemKind::FileChange);
+        assert_eq!(added.diff.as_deref(), Some("--- /dev/null\n+++ a\n+\"hello\""));
+        assert_eq!(added.metadata["changes"], json!([{"path":"a"}]));
+        let deleted = render(template);
+        assert_eq!(deleted.diff.as_deref(), Some("--- b\n+++ /dev/null"));
+        assert_eq!(deleted.metadata["changes"], json!([{"path":"b"}]));
+        assert_eq!(render(&format!("{quoted};{template}")).metadata["changes"], json!([{"path":"a"},{"path":"b"}]));
+        let mut acc = RichItemAcc::new("s".into(), "now".into());
+        acc.observe_codex_line(&json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c","input":"tools.exec_command({cmd:'pwd'})"}}).to_string());
+        acc.observe_codex_line(&json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c","output":"here"}}).to_string());
+        let item = acc.finish().0.pop().unwrap();
+        assert_eq!((item.command.as_deref(), item.status.as_deref(), item.text.as_str()), (Some("pwd"), Some("completed"), "here"));
+        let json_call = render(r#"{"cmd":"ls"}"#);
+        assert_eq!(json_call.kind, ChatItemKind::ToolCall);
+        assert_eq!(json_call.metadata["arguments"]["cmd"], "ls");
+    }
+
+    #[test]
+    fn codex_patch_in_json_arguments_shows_the_file() {
+        let mut acc = RichItemAcc::new("s".into(), "now".into());
+        let args = json!({"input":"*** Begin Patch\n*** Add File: notes.txt\n+ok\n*** End Patch"});
+        acc.observe_codex_line(&json!({"type":"response_item","payload":{"type":"function_call","name":"apply_patch","arguments":args.to_string()}}).to_string());
+        let item = acc.finish().0.pop().unwrap();
+        assert_eq!(item.diff.as_deref(), Some("--- /dev/null\n+++ notes.txt\n+ok"));
+        assert_eq!(item.metadata["changes"], json!([{"path":"notes.txt"}]));
+    }
 
     #[test]
     fn codex_prefix_check_skips_exactly_the_rows_that_render_nothing() {
@@ -1465,6 +1628,19 @@ mod tests {
         let mut acc = RichItemAcc::new("s".into(), "now".into());
         acc.observe_claude_line(&json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Edit","input":{"file_path":"/a","old_string":"x","new_string":"y"}}]}}).to_string());
         assert_eq!(acc.finish().0[0].metadata, json!({"tool_use_id":"t","input":{"file_path":"/a"},"tool_input":{"file_path":"/a"},"changes":[{"path":"/a"}]}));
+    }
+
+    #[test]
+    fn codex_patch_keeps_unknown_hunk_ranges_out_of_file_boundaries() {
+        let cases: [Value; 2] = serde_json::from_str(include_str!("../tests/codex_archive_patches.json")).unwrap();
+        let patches = cases.each_ref().map(|c| c["patch"].as_str().unwrap());
+        let expected = cases.each_ref().map(|c| c["diff"].as_str().unwrap());
+        let (diff, files) = codex_patch_to_unified_diff(&format!("*** Begin Patch\n{}\n*** End Patch", patches.join("\n")));
+        assert_eq!(files, ["a.txt", "c.txt"]);
+        assert_eq!(diff.unwrap(), expected.join("\n"));
+        assert_eq!(patches.map(|p| codex_patch_to_unified_diff(p).0.unwrap()), expected);
+        let numbered = "@@ -12,1 +12,0 @@\n-gone";
+        assert_eq!(codex_patch_to_unified_diff(numbered).0.as_deref(), Some(numbered));
     }
 
     #[test]

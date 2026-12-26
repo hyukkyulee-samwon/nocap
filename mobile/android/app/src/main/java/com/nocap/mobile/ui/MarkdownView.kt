@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -282,7 +283,7 @@ internal fun OutputBlock(output: String, muted: Color = MaterialTheme.colorSchem
     var open by remember { mutableStateOf(false) }
     CodeBlock(preview.head, wrap = true)
     if (preview.omitted > 0) {
-        Text(stringResource(R.string.output_omitted, preview.omitted), color = muted,
+        Text(pluralStringResource(R.plurals.output_omitted, preview.omitted, preview.omitted), color = muted,
             style = MaterialTheme.typography.labelMedium)
         CodeBlock(preview.tail, wrap = true)
     }

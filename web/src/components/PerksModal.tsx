@@ -12,7 +12,7 @@ import {
 } from '../perksMeta';
 import { maskIdentity, providerMeta } from '../utils';
 import { fmtUsd, okPillStyle as okPill, perMonth, perkGroup, type PerkGroup, warnPillStyle as warnPill } from './AccountPerksStrip';
-import { CloseButton, inputStyle, modalBody, ModalShell, Notice, primaryStyle, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, inputStyle, modalBody, ModalShell, Notice, preventRepeatedEnter, primaryStyle, tr, useEscape, useLatest } from './modalShared';
 
 const EMPTY_PREVIEW = { country: null as string | null, summary: null as AccountPerksSummary | null, loading: false, error: null as string | null };
 
@@ -462,7 +462,7 @@ function ActionBtn({ variant, icon, busy, disabled, onClick, title, ariaPressed,
 }) {
   const bordered = variant === 'outline' || variant === 'ok' || variant === 'warn' || variant === 'muted';
   return (
-    <button type="button" onClick={onClick} disabled={disabled || busy} aria-pressed={ariaPressed} title={title} className={`inline-flex cursor-pointer items-center gap-1 rounded-lg ${bordered ? 'border ' : ''}px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:cursor-default disabled:opacity-55 ${className}`} style={BTN_VARIANTS[variant]}>
+    <button type="button" onClick={onClick} onKeyDown={preventRepeatedEnter} disabled={disabled || busy} aria-pressed={ariaPressed} title={title} className={`inline-flex cursor-pointer items-center gap-1 rounded-lg ${bordered ? 'border ' : ''}px-2.5 py-1 text-[11px] font-semibold transition hover:opacity-90 disabled:cursor-default disabled:opacity-55 ${className}`} style={BTN_VARIANTS[variant]}>
       {busy ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : icon}{children}
     </button>
   );

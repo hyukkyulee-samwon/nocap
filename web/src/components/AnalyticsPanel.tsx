@@ -1,9 +1,10 @@
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { BarChart3, Brain, ChevronDown, ChevronUp, Database, Download, Flame, Info, Sparkles, Zap } from 'lucide-react';
+import { BarChart3, Brain, ChevronDown, ChevronUp, Database, Download, Flame, Info, Loader2, Sparkles, Zap } from 'lucide-react';
 import { api } from '../api';
 import type { AccountEfficiencyRow, AnalyticsRange, ProviderKind, ProviderSpendRow, UsageAnalytics } from '../types';
 import { tr, type Lang } from '../i18n';
 import { formatCalendarDate, formatTokens, maskIdentity, providerMeta } from '../utils';
+import { reportRange } from './AlertsStrip';
 import { CollapsedSpectrumStrip, HardwareLed, HorizontalVuBar, LedMeter, SpectrumBarChart, ToneChip, SegmentedControl, type SpectrumBucket } from './InstrumentPrimitives';
 
 interface Props {
@@ -77,6 +78,14 @@ function MetricBarRow({ provider, title, badge, amount, pct, detail, monoTitle }
   );
 }
 
+export function fullBurnWeeksLabel(weeks: number, ko: boolean) {
+  return ko ? `95% 이상 사용 ${weeks}주` : `95%+ used in ${weeks} wk`;
+}
+
+export function localSessionCount(count: number, lang: Lang) {
+  return count.toLocaleString() + tr(lang)('회', count === 1 ? ' local session' : ' local sessions');
+}
+
 const AccountRow = memo(function AccountRow({ acc, ko, privacy }: { acc: AccountEfficiencyRow; ko: boolean; privacy: boolean }) {
   const { util, barPct, label, tone } = efficiency(acc, ko);
   const dot = providerMeta(acc.provider).dotColor;
@@ -106,7 +115,7 @@ const AccountRow = memo(function AccountRow({ acc, ko, privacy }: { acc: Account
             : (ko ? ` · 데이터 누적 중 (${acc.tracked_days}일)` : ` · collecting (${acc.tracked_days}d)`)}
         </span>
         <span>· {ko ? `활성 ${acc.active_days}/${acc.tracked_days}일` : `Active ${acc.active_days}/${acc.tracked_days} days`}</span>
-        <span>· {ko ? `100% 풀소진 ${acc.full_burn_weeks}주` : `Full quota used in ${acc.full_burn_weeks} wk`}</span>
+        <span>· {fullBurnWeeksLabel(acc.full_burn_weeks, ko)}</span>
         {acc.is_estimated && <span className="rounded bg-[var(--surface-subtle)] px-1.5 text-[var(--ink-muted)]">{ko ? '추정' : 'Estimated'}</span>}
       </div>
       {acc.status === 'under_used' && acc.tracked_days >= 5 && (
@@ -146,9 +155,11 @@ const ServiceRow = memo(function ServiceRow({ row, ko }: { row: ProviderSpendRow
   );
 });
 
-export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, onOpenRecap, onOpenVault, onToast, lang, privacy }: Props) {
+export default memo(function AnalyticsPanel({ analytics, range: selectedRange, onChangeRange, onOpenRecap, onOpenVault, onToast, lang, privacy }: Props) {
   const t = tr(lang);
   const ko = lang === 'ko';
+  const range = reportRange(analytics?.range);
+  const busy = selectedRange !== range;
   const [expanded, setExpanded] = useState(true);
   const [selectedTab, setTab] = useState<Tab | null>(null);
   const [accountSort, setAccountSort] = useState<Sort>('utilization');
@@ -226,7 +237,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
   };
 
   return (
-    <section className="bento-card overflow-hidden">
+    <section aria-busy={busy} className="bento-card overflow-hidden">
       <div className="p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
@@ -235,8 +246,9 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                 <BarChart3 className="h-3.5 w-3.5 opacity-75" />
                 {t(`${rangeLabel} 구독 본전 & 사용 리포트`, `${rangeLabel} Subscription Value & Usage`)}
               </h2>
-              <SegmentedControl ariaLabel={t('리포트 기간', 'Report period')} value={range} onChange={onChangeRange}
+              <SegmentedControl ariaLabel={t('리포트 기간', 'Report period')} value={selectedRange} onChange={onChangeRange}
                 options={RANGE_OPTIONS.map(o => ({ id: o.id, label: ko ? o.ko : o.en }))} />
+              {busy && <Loader2 role="status" aria-label={t('불러오는 중', 'Loading')} className="h-3.5 w-3.5 animate-spin text-[var(--ink-muted)]" />}
               {onOpenRecap && (
                 <button
                   type="button"
@@ -264,7 +276,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
               <span className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-num">
                 {t('참고', 'Reference')} · {apiRef(analytics.api_equivalent_usd_30d, analytics.roi_multiplier, ko)}
               </span>
-              <span className="font-mono-num">{analytics.total_sessions_30d.toLocaleString()}{t('회', ' local sessions')} · {formatTokens(analytics.total_tokens_30d)} tok</span>
+              <span className="font-mono-num">{localSessionCount(analytics.total_sessions_30d, lang)} · {formatTokens(analytics.total_tokens_30d)} tok</span>
             </div>
           </div>
 
@@ -371,7 +383,7 @@ export default memo(function AnalyticsPanel({ analytics, range, onChangeRange, o
                   </button>
                 )}
                 {(['csv', 'json'] as const).map(fmt => (
-                  <button key={fmt} type="button" disabled={exporting !== null} onClick={() => handleExport(fmt)}
+                  <button key={fmt} type="button" disabled={busy || exporting !== null} onClick={() => handleExport(fmt)}
                     className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2 py-0.5 font-mono-num font-semibold text-[var(--ink-secondary)] disabled:opacity-45">
                     <Download className="h-2.5 w-2.5" />{exporting === fmt ? '...' : fmt.toUpperCase()}
                   </button>

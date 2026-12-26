@@ -2,7 +2,7 @@
 mod antigravity;
 pub(crate) mod api_agent;
 #[allow(unused_imports)]
-pub use api_agent::{NativeApiModelRequest, NativeApiModelResponse, NativeApiRunner, NativeApiStreamChunk, NativeApiToolCall};
+pub use api_agent::{NativeApiError, NativeApiModelRequest, NativeApiModelResponse, NativeApiRunner, NativeApiStreamChunk, NativeApiToolCall};
 mod claude;
 mod codex;
 pub mod commands;
@@ -59,7 +59,7 @@ const REAP_INTERVAL: Duration = Duration::from_secs(60);
 const TRANSCRIPT_GRACE: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) };
 const TIMEOUT_DECISION: &str = "timeout";
 const REMOTE_WORKSPACE: &str = "nocap-workspace";
-const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(20);
 const PREAMBLE_BYTES: usize = 48 * 1024;
 const PREAMBLE_TURNS: usize = 40;
 const PREAMBLE_TURN_CHARS: usize = 4000;
@@ -80,17 +80,22 @@ const PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 type Result<T> = std::result::Result<T, String>;
 type Payload = HarnessEventPayload;
 
-#[cfg(all(unix, not(test)))]
-fn login_shell_env() -> &'static HashMap<String, String> {
-    const KEYS: &[&str] = &[
-        "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "CARGO_HOME", "RUSTUP_HOME",
-        "NVM_DIR", "PYENV_ROOT", "GOPATH", "PNPM_HOME", "BUN_INSTALL", "DEVELOPER_DIR",
-        "SSH_AUTH_SOCK", "PATH",
-    ];
-    static ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let deadline = Instant::now() + Duration::from_millis(1500);
-        let (send, recv) = std::sync::mpsc::channel();
+pub(crate) fn login_shell_env() -> &'static HashMap<String, String> {
+    static EMPTY: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(HashMap::new);
+    #[cfg(all(unix, not(test)))]
+    {
+        static ENV: OnceLock<HashMap<String, String>> = OnceLock::new();
+        static RETRY_AFTER: Mutex<Option<Instant>> = Mutex::new(None);
+        if let Some(env) = ENV.get() { return env; }
+        let mut retry = RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(env) = ENV.get() { return env; }
+        if retry.is_some_and(|at| Instant::now() < at) { return &EMPTY; }
+        const KEYS: &[&str] = &[
+            "ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "CARGO_HOME", "RUSTUP_HOME",
+            "NVM_DIR", "PYENV_ROOT", "GOPATH", "PNPM_HOME", "BUN_INSTALL", "DEVELOPER_DIR",
+            "SSH_AUTH_SOCK", "PATH",
+        ];
+        let (send, recv) = std::sync::mpsc::channel::<()>();
         let _ = std::thread::Builder::new().spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
             rt.block_on(async {
@@ -102,24 +107,29 @@ fn login_shell_env() -> &'static HashMap<String, String> {
                     .args(["-lic", script, "nocap"]).args(KEYS)
                     .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped())
                     .kill_on_drop(true).spawn() else { return };
-                if let Ok(Ok(out)) = tokio::time::timeout_at(deadline, child.wait_with_output()).await
+                // A slow shell goes on after the wait below, so that the next caller has its answer.
+                if let Ok(Ok(out)) = timeout(Duration::from_secs(20), child.wait_with_output()).await
                     && out.status.success()
                     && let Some((_, tail)) = out.stdout.split_once(|&b| b == 0)
                 {
-                    let env = tail.split(|&b| b == 0)
+                    let env: HashMap<_, _> = tail.split(|&b| b == 0)
                         .filter_map(|p| std::str::from_utf8(p).ok()?.split_once('='))
                         .filter(|(k, _)| KEYS.contains(k))
                         .map(|(k, v)| (k.to_owned(), v.to_owned()))
                         .collect();
-                    let _ = send.send(env);
+                    if !env.is_empty() { let _ = ENV.set(env); }
+                    let _ = send.send(());
                 }
             });
         });
-        recv.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default()
-    })
+        let _ = recv.recv_timeout(Duration::from_millis(1500));
+        if let Some(env) = ENV.get() { return env; }
+        *retry = Some(Instant::now() + Duration::from_secs(60));
+    }
+    &EMPTY
 }
 
-fn cli_dirs() -> Vec<PathBuf> {
+pub(crate) fn cli_dirs() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = dirs::home_dir() {
         paths.extend([".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"].map(|d| home.join(d)));
@@ -128,7 +138,6 @@ fn cli_dirs() -> Vec<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&path).filter(|d| d.is_absolute()));
     }
-    #[cfg(all(unix, not(test)))]
     if let Some(path) = login_shell_env().get("PATH") {
         for dir in std::env::split_paths(path) {
             if dir.is_absolute() && !paths.contains(&dir) {
@@ -163,22 +172,18 @@ fn binary_fingerprint(bin: &Path) -> Option<BinaryFingerprint> {
 
 fn cli_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    #[cfg(all(unix, not(test)))]
-    for (k, v) in login_shell_env() {
+    let login_env = login_shell_env();
+    for (k, v) in login_env {
         if k != "PATH" && std::env::var_os(k).is_none() {
             cmd.env(k, v);
         }
     }
-    #[cfg(not(test))]
-    {
-        static JOINED_PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
-        if let Some(path) = JOINED_PATH.get_or_init(|| std::env::join_paths(cli_dirs()).ok()) {
-            cmd.env("PATH", path);
-        }
-    }
-    #[cfg(test)]
-    if let Ok(path) = std::env::join_paths(cli_dirs()) {
+    static JOINED_PATH: OnceLock<std::ffi::OsString> = OnceLock::new();
+    if let Some(path) = JOINED_PATH.get() {
         cmd.env("PATH", path);
+    } else if let Ok(path) = std::env::join_paths(cli_dirs()) {
+        cmd.env("PATH", &path);
+        if !login_env.is_empty() { let _ = JOINED_PATH.set(path); }
     }
     cmd.env("LANG", "en_US.UTF-8").env("LC_ALL", "en_US.UTF-8");
     cmd
@@ -191,15 +196,15 @@ mod host {
     pub(super) struct PriorSession {
         pub title: String,
         pub cwd: Option<String>,
-        pub messages: Vec<(bool, String)>,
+        pub messages: Vec<(bool, String, Option<String>)>,
     }
 
     #[allow(dead_code)]
     mod sessions {
         pub struct Summary { pub title: String, pub cwd: Option<String> }
-        pub struct Message { pub role: String, pub text: String }
+        pub struct Message { pub role: String, pub text: String, pub timestamp: Option<String> }
         pub struct Detail { pub summary: Summary, pub messages: Vec<Message> }
-        pub fn get_session_detail(_: chat_protocol::Provider, _: &str) -> Option<Detail> { None }
+        pub fn get_session_for_continuation(_: chat_protocol::Provider, _: &str) -> Option<Detail> { None }
     }
     #[allow(dead_code)]
     mod notifier {
@@ -218,41 +223,36 @@ mod host {
         chat_api::desktop_harness::attachment_display_name(id)
     }
 
-    fn rollout_stem(dir: &std::path::Path, id: &str, depth: usize) -> Option<String> {
-        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+    pub(super) fn rollout_stem(dir: &std::path::Path, id: &str, depth: usize) -> Option<String> {
+        std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
             let kind = entry.file_type().ok()?;
             let path = entry.path();
             if kind.is_dir() && depth > 1 {
                 return rollout_stem(&path, id, depth - 1);
             }
-            if !kind.is_file() || path.extension()? != "jsonl" {
-                return None;
-            }
-            let stem = path.file_stem()?.to_str()?;
+            if !kind.is_file() { return None; }
+            let name = path.file_name()?.to_str()?;
+            let stem = name.strip_suffix(".jsonl").or_else(|| name.strip_suffix(".jsonl.zst"))?;
             (super::codex_thread_id(stem) == id).then(|| stem.to_owned())
-        })
+        }).max()
     }
 
     pub(super) fn session(provider: Provider, id: &str) -> Option<PriorSession> {
         #[allow(unused_imports)]
         use crate::*;
         let kind = serde_json::from_value(serde_json::Value::from(provider.as_str())).ok()?;
-        let rollout = if provider == Provider::Codex && uuid::Uuid::parse_str(id).is_ok() {
-            dirs::home_dir().and_then(|h| rollout_stem(&h.join(".codex/sessions"), id, 4))
-        } else {
-            None
-        };
-        let archive_id = rollout.as_deref().unwrap_or(id);
-        let detail = sessions::get_session_detail(kind, archive_id).or_else(|| {
+        let detail = sessions::get_session_for_continuation(kind, id).or_else(|| {
+            if provider != Provider::Codex { return None; }
             let native = super::codex_thread_id(id);
-            (provider == Provider::Codex && native != archive_id)
-                .then(|| sessions::get_session_detail(kind, native))
-                .flatten()
+            if native != id { return sessions::get_session_for_continuation(kind, native); }
+            uuid::Uuid::parse_str(id).ok()?;
+            let stem = rollout_stem(&dirs::home_dir()?.join(".codex/sessions"), id, 4)?;
+            sessions::get_session_for_continuation(kind, &stem)
         })?;
         Some(PriorSession {
             title: detail.summary.title,
             cwd: detail.summary.cwd,
-            messages: detail.messages.into_iter().map(|m| (m.role == "user", m.text)).collect(),
+            messages: detail.messages.into_iter().map(|m| (m.role == "user", m.text, m.timestamp)).collect(),
         })
     }
 
@@ -261,6 +261,11 @@ mod host {
         use crate::*;
         notifier::enqueue_notification(title, body, action);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn archive_texts_for_test(id: &str) -> Option<Vec<String>> {
+    Some(host::session(Provider::Codex, id)?.messages.into_iter().map(|(_, text, _)| text).collect())
 }
 
 fn worktree_repo(path: &Path) -> Option<PathBuf> {
@@ -358,10 +363,12 @@ async fn isolated_cwd(cwd: Option<String>, prompt: Option<String>) -> Result<(St
 }
 
 fn codex_thread_id(id: &str) -> &str {
-    id.len()
+    let stem = id.rsplit_once('_').filter(|(_, segment)| segment.len() == 36 && Uuid::parse_str(segment).is_ok())
+        .map_or(id, |(stem, _)| stem);
+    stem.len()
         .checked_sub(36)
         .filter(|_| id.starts_with("rollout-"))
-        .and_then(|at| id.get(at..))
+        .and_then(|at| stem.get(at..))
         .filter(|tail| Uuid::parse_str(tail).is_ok())
         .unwrap_or(id)
 }
@@ -394,24 +401,28 @@ fn compact_runs(text: &str) -> String {
 
 fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> { messages_in(&snapshot.items) }
 
-/// The messages in `items`, without a subagent's text, which is not part of the conversation with the user.
-fn messages_in(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = (bool, &str)> {
+/// Local commands, their replies and subagent messages stay out of copied conversations.
+fn message_items(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = &ChatItem> {
     items.iter()
         .filter(|i| i.kind == ChatItemKind::Message && i.parent_tool_use_id.is_none())
-        .filter(|i| matches!(i.role, ChatRole::User | ChatRole::Assistant) && !i.text.trim().is_empty())
-        .map(|i| (i.role == ChatRole::User, i.text.as_str()))
+        .filter(|i| !i.id.starts_with("local:") && !i.text.trim().is_empty())
+        .filter(|i| i.role == ChatRole::User || (i.role == ChatRole::Assistant && i.metadata["agent_id"].is_null()))
+}
+
+fn messages_in(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = (bool, &str)> {
+    message_items(items).map(|i| (i.role == ChatRole::User, i.text.as_str()))
 }
 
 fn prior_from_snapshot(snapshot: &ThreadSnapshot) -> host::PriorSession {
-    let mut messages: Vec<_> = snapshot_messages(snapshot)
-        .rev()
-        .take(PREAMBLE_TURNS)
-        .map(|(u, t)| (u, clip(t, PREAMBLE_TURN_CHARS)))
-        .collect();
-    // A long chat keeps the request it began with.
-    let left_out = snapshot_messages(snapshot).count() - messages.len();
-    if let Some((_, first)) = snapshot_messages(snapshot).take(left_out).find(|(user, _)| *user) {
-        messages.push((true, clip(first, PREAMBLE_TURN_CHARS)));
+    let prior = |i: &ChatItem| (i.role == ChatRole::User, clip(&i.text, PREAMBLE_TURN_CHARS), Some(i.timestamp.clone()));
+    let mut earlier = message_items(&snapshot.items);
+    let mut messages: Vec<_> = earlier.by_ref().rev().take(PREAMBLE_TURNS).map(prior).collect();
+    // Keep both requests even after a long run of assistant messages.
+    if let Some(first) = earlier.find(|i| i.role == ChatRole::User) {
+        if !messages.iter().any(|m| m.0) && let Some(last) = earlier.rfind(|i| i.role == ChatRole::User) {
+            messages.push(prior(last));
+        }
+        messages.push(prior(first));
     }
     messages.reverse();
     host::PriorSession { title: snapshot.thread.title.clone(), cwd: snapshot.thread.cwd.clone(), messages }
@@ -472,12 +483,17 @@ fn handover(snapshot: &ThreadSnapshot, seen: Option<&str>) -> Option<String> {
 }
 
 fn continuation_preamble(provider: Provider, prior: &host::PriorSession) -> String {
-    let messages: Vec<_> = prior.messages.iter().map(|(user, text)| (*user, text.as_str())).collect();
+    let messages: Vec<_> = prior.messages.iter().map(|(user, text, _)| (*user, text.as_str())).collect();
     let intro = format!(
         "This chat continues an earlier {} conversation. Its recent turns follow as context. Do not answer them again.",
         provider.display_name()
     );
     earlier_turns(&intro, &prior.title, prior.cwd.as_deref(), &messages)
+}
+
+fn continuation_from_snapshot(snapshot: &ThreadSnapshot) -> Option<String> {
+    let prior = prior_from_snapshot(snapshot);
+    (!prior.messages.is_empty()).then(|| continuation_preamble(snapshot.thread.provider, &prior))
 }
 
 /// Whether `native` is a session of this chat, be it the one in use or one a CLI left here before another took over.
@@ -1246,6 +1262,13 @@ async fn receipt(mut rx: ReceiptRx) -> Result<Receipt> {
     rx.wait_for(Option::is_some).await.map_err(|_| "dispatch_cancelled")?.clone().ok_or("dispatch_cancelled")?
 }
 
+struct PendingCodexAttachments {
+    turn_id: Option<String>,
+    item_id: Option<String>,
+    metadata: Value,
+    notes: String,
+}
+
 struct ThreadRuntime {
     native_history: api_agent::NativeThreadHistory,
     native_cancel: Option<watch::Sender<bool>>,
@@ -1264,8 +1287,7 @@ struct ThreadRuntime {
     generation: String,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
-    /// Attachments of the Codex turn being started or running. The turn id is unknown until `TurnStarted`.
-    pending_codex_attachments: Option<(Option<String>, Vec<Attachment>)>,
+    pending_codex_attachments: Option<PendingCodexAttachments>,
     /// The Codex turn that is over unless its `turn/completed` or a sign that it goes on arrives first.
     codex_settling: Option<codex::Settling>,
     /// The last Codex turn ended without its `turn/completed`, which is ignored should it still arrive.
@@ -1273,11 +1295,24 @@ struct ThreadRuntime {
     agy_stream: antigravity::StreamTurn,
     last_activity: Instant,
     preamble: Option<String>,
+    waiting_for_prompt: bool,
+    /// A new CLI may assign an ID before it has received anything it can resume.
+    native_unstarted: bool,
     sent_preamble: Option<String>,
     turn_clock: Option<(String, Instant)>,
     alerted_turns: HashSet<String>,
 }
 impl ThreadRuntime {
+    fn has_no_turn(&self) -> bool {
+        let snap = &self.state.snapshot;
+        self.last_started.is_none() && snap.thread.last_completed_seq.is_none() && snap.items.iter().all(|i| i.turn_id.is_none())
+    }
+
+    /// Whether there is a conversation to copy. What nocap itself answered, such as `/status`, is none.
+    fn has_conversation(&self) -> bool {
+        message_items(&self.state.snapshot.items).next().is_some()
+    }
+
     fn job_tx(&self) -> &mpsc::Sender<Job> {
         self.jobs.get_or_init(|| {
             let (tx, mut rx) = mpsc::channel::<Job>(RECEIPTS);
@@ -1302,10 +1337,14 @@ struct EncodedThread {
     json: Vec<u8>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PersistedThreadsFile {
     version: u32,
     threads: Vec<ThreadSnapshot>,
+    #[serde(default)]
+    pending_continuations: HashMap<String, String>,
+    #[serde(default)]
+    unstarted_sessions: HashMap<String, bool>,
 }
 
 #[cfg(not(test))]
@@ -1388,7 +1427,7 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
 /// The threads saved at `path`. A corrupt file is copied to `<path>.corrupt.<unix_s>.bak`, then read thread by thread so
 /// that a damaged or truncated entry costs no earlier one. The flag reports that copy: the file can be rewritten cleanly.
 #[optimize(size)]
-fn read_persisted_threads(path: &Path) -> (Vec<ThreadSnapshot>, bool) {
+fn read_persisted_threads(path: &Path) -> (PersistedThreadsFile, bool) {
     struct SalvageThreads<'a>(&'a mut Vec<Box<serde_json::value::RawValue>>);
     impl<'de> serde::de::DeserializeSeed<'de> for SalvageThreads<'_> {
         type Value = ();
@@ -1425,8 +1464,9 @@ fn read_persisted_threads(path: &Path) -> (Vec<ThreadSnapshot>, bool) {
 
     let bytes = std::fs::read(path).unwrap_or_default();
     if bytes.is_empty() { return Default::default(); }
-    if let Ok(file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) {
-        return (file.threads.into_iter().take(PERSIST_MAX_THREADS).collect(), false);
+    if let Ok(mut file) = serde_json::from_slice::<PersistedThreadsFile>(&bytes) {
+        file.threads.truncate(PERSIST_MAX_THREADS);
+        return (file, false);
     }
 
     let mut stamp = Utc::now().timestamp();
@@ -1451,7 +1491,7 @@ fn read_persisted_threads(path: &Path) -> (Vec<ThreadSnapshot>, bool) {
         Ok(()) => tracing::warn!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt; kept a copy at {}", backup.display()),
         Err(e) => tracing::error!(saved = saved.len(), recovered = threads.len(), "saved chats were corrupt and could not be backed up: {e}"),
     }
-    (threads, backed_up.is_ok())
+    (PersistedThreadsFile { threads, ..Default::default() }, backed_up.is_ok())
 }
 
 /// Atomically replaces `path` with `bytes` through a `0o600` temp file + rename, so readers never see a torn file.
@@ -1542,6 +1582,9 @@ pub struct CreateThreadReq {
     pub command_id: Option<String>,
     #[serde(default)]
     pub create_worktree: bool,
+    /// With `continue_from` and no prompt: open the chat idle instead of asking the CLI to carry on.
+    #[serde(default)]
+    pub wait_for_prompt: bool,
 }
 
 struct NewThread {
@@ -1551,6 +1594,7 @@ struct NewThread {
     continue_from: Option<ContinueFrom>,
     settings: ProviderSettings,
     prompt: Option<String>,
+    wait_for_prompt: bool,
     parent_thread_id: Option<String>,
     remote_shared: bool,
 }
@@ -1716,24 +1760,37 @@ impl HarnessManager {
     }
 
     fn restore_persisted_threads(&self, path: &Path) {
-        let (loaded, repair) = read_persisted_threads(path);
+        let (mut loaded, repair) = read_persisted_threads(path);
         let mut threads = self.threads_mut();
-        for raw in loaded {
+        for raw in loaded.threads {
             let id = raw.thread.thread_id.clone();
             if id.is_empty() || threads.contains_key(&id) { continue; }
             let snap = sanitize_restored_snapshot(raw);
             let mut native_history = api_agent::NativeThreadHistory::default();
             let mut preamble = None;
+            let mut waiting_for_prompt = false;
+            let mut no_turn = snap.thread.last_completed_seq.is_none();
+            let pending = loaded.pending_continuations.remove(&id).filter(|p| p.len() <= PERSIST_MAX_TEXT_BYTES);
             if api_agent::enabled(&snap.thread.settings) {
                 native_history.seed(snap.thread.provider, snapshot_messages(&snap));
             } else if let Some(waiting) = snap.thread.cli_sessions.iter().find(|s| s.provider == snap.thread.provider) {
-                preamble = handover(&snap, waiting.seen_item_id.as_deref());
+                // The saved snapshot may have dropped messages since the switch.
+                preamble = pending.filter(|p| !p.is_empty() && snap.items.len() >= PERSIST_MAX_ITEMS)
+                    .or_else(|| handover(&snap, waiting.seen_item_id.as_deref()));
+                no_turn = waiting.native_resume_id.is_none();
+            } else if let Some(pending) = pending {
+                preamble = (!pending.is_empty()).then_some(pending);
+                waiting_for_prompt = true;
             } else if snap.thread.native_resume_id.is_none() {
-                let prior = prior_from_snapshot(&snap);
-                if !prior.messages.is_empty() {
-                    preamble = Some(continuation_preamble(snap.thread.provider, &prior));
-                }
+                preamble = continuation_from_snapshot(&snap);
+                waiting_for_prompt = preamble.is_some();
             }
+            // Older files only saved the text. A reply or a Codex echo since the last switch proves the turn reached the CLI.
+            let native_unstarted = (waiting_for_prompt || preamble.is_some()) && (snap.thread.native_resume_id.is_none()
+                || loaded.unstarted_sessions.get(&id).copied().unwrap_or_else(|| {
+                    no_turn && !snap.items.iter().rev().take_while(|i| i.title.as_deref() != Some(CLI_SWITCH))
+                        .any(|i| i.turn_id.is_some() && (snap.thread.provider == Provider::Codex || i.role == ChatRole::Assistant))
+                }));
             let codex_applied = match &snap.thread.settings { ProviderSettings::Codex(s) => Some(s.clone()), _ => None };
             let epoch_arc: Arc<str> = Arc::from(snap.epoch.as_str());
             let thread_id_arc: Arc<str> = Arc::from(id.as_str());
@@ -1761,6 +1818,8 @@ impl HarnessManager {
                 agy_stream: Default::default(),
                 last_activity: Instant::now(),
                 preamble,
+                waiting_for_prompt,
+                native_unstarted,
                 sent_preamble: None,
                 turn_clock: None,
                 alerted_turns: HashSet::new(),
@@ -1772,26 +1831,44 @@ impl HarnessManager {
     }
 
     /// Ids to persist, newest first, plus copies of only those snapshots `encoded` does not already hold.
-    fn collect_persisted(&self, encoded: &HashMap<String, EncodedThread>) -> (Vec<String>, Vec<ThreadSnapshot>) {
+    fn collect_persisted(
+        &self, encoded: &HashMap<String, EncodedThread>, pending: &mut HashMap<String, String>,
+        unstarted: &mut HashMap<String, bool>,
+    ) -> (Vec<String>, Vec<ThreadSnapshot>) {
         let threads = self.threads();
-        let mut snaps: Vec<&ThreadSnapshot> = threads.values()
-            .filter(|r| r.ready && !r.closing)
-            .map(|r| &r.state.snapshot)
-            .collect();
-        snaps.sort_by(|a, b| b.thread.updated_at.cmp(&a.thread.updated_at));
-        snaps.truncate(PERSIST_MAX_THREADS);
-        let order = snaps.iter().map(|s| s.thread.thread_id.clone()).collect();
-        let changed = snaps.iter()
-            .filter(|s| encoded.get(&s.thread.thread_id).is_none_or(|e| e.seq != s.seq || e.epoch != s.epoch))
-            .map(|s| snapshot_for_disk(s))
-            .collect();
+        let mut ready: Vec<_> = threads.values().filter(|r| r.ready && !r.closing).collect();
+        ready.sort_by(|a, b| b.state.snapshot.thread.updated_at.cmp(&a.state.snapshot.thread.updated_at));
+        ready.truncate(PERSIST_MAX_THREADS);
+        let mut order = Vec::with_capacity(ready.len());
+        let mut changed = Vec::new();
+        for r in ready {
+            let snap = &r.state.snapshot;
+            let id = &snap.thread.thread_id;
+            order.push(id.clone());
+            // A fresh CLI can already have a native ID before it has received the source conversation, and one that
+            // comes back from API mode has missed a part. An empty value marks a Codex session without a rollout yet.
+            // At the limit a restored chat may already have lost the start of the handover.
+            let trimmed_handover = snap.items.len() >= PERSIST_MAX_ITEMS && r.preamble.is_some()
+                && !api_agent::enabled(&snap.thread.settings) && snap.thread.cli_sessions.iter().any(|s| s.provider == snap.thread.provider);
+            if r.waiting_for_prompt || trimmed_handover {
+                pending.insert(id.clone(), r.preamble.clone().unwrap_or_default());
+            }
+            if (r.waiting_for_prompt || r.preamble.is_some()) && snap.thread.native_resume_id.is_some() {
+                unstarted.insert(id.clone(), r.native_unstarted);
+            }
+            if encoded.get(id).is_none_or(|e| e.seq != snap.seq || e.epoch != snap.epoch) {
+                changed.push(snapshot_for_disk(snap));
+            }
+        }
         (order, changed)
     }
 
     fn persist_blocking(&self) -> Result<()> {
         let Some(p) = self.inner.persistence.get() else { return Ok(()) };
         let mut encoded = lock(&p.encoded);
-        let (order, changed) = self.collect_persisted(&encoded);
+        let mut pending = HashMap::new();
+        let mut unstarted = HashMap::new();
+        let (order, changed) = self.collect_persisted(&encoded, &mut pending, &mut unstarted);
         for snap in changed {
             let mut json = serde_json::to_vec(&snap).map_err(|e| format!("persist_encode: {e}"))?;
             json.shrink_to_fit();
@@ -1804,7 +1881,16 @@ impl HarnessManager {
             if i > 0 { bytes.push(b','); }
             bytes.extend_from_slice(&thread.json);
         }
-        bytes.extend_from_slice(b"]}");
+        bytes.push(b']');
+        if !pending.is_empty() {
+            bytes.extend_from_slice(b",\"pending_continuations\":");
+            serde_json::to_writer(&mut bytes, &pending).map_err(|e| format!("persist_encode: {e}"))?;
+        }
+        if !unstarted.is_empty() {
+            bytes.extend_from_slice(b",\"unstarted_sessions\":");
+            serde_json::to_writer(&mut bytes, &unstarted).map_err(|e| format!("persist_encode: {e}"))?;
+        }
+        bytes.push(b'}');
         write_private_file(&p.path, &bytes)
     }
 
@@ -2059,9 +2145,10 @@ impl HarnessManager {
 
     pub fn alert_visible(&self, alert: &MobileAlert) -> bool {
         match &alert.target {
-            MobileAlertTarget::Thread { thread_id, thread_epoch, .. } => self.threads().get(thread_id).is_some_and(|r| {
+            MobileAlertTarget::Thread { thread_id, thread_epoch, approval_id } => self.threads().get(thread_id).is_some_and(|r| {
                 r.ready && !r.closing && r.state.snapshot.thread.remote_shared
                     && thread_epoch.as_ref().is_none_or(|e| *e == r.state.snapshot.epoch)
+                    && approval_id.as_ref().is_none_or(|id| r.state.snapshot.pending_approvals.iter().any(|a| a.approval_id == *id))
             }),
             MobileAlertTarget::Inbox | MobileAlertTarget::Quotas | MobileAlertTarget::Bots { .. } => true,
         }
@@ -2073,6 +2160,18 @@ impl HarnessManager {
         self.threads().values().any(|r| {
             let t = &r.state.snapshot.thread;
             (t.provider == provider && t.thread_id == session_id) || owns_session(t, provider, native)
+        })
+    }
+
+    /// Only the current turn sends a completion. Idle chats and previous CLIs can run independently on disk.
+    pub fn running_native_session(&self, provider: Provider, session_id: &str, resume: Option<&str>) -> bool {
+        let raw = resume.unwrap_or(session_id);
+        let native = if provider == Provider::Codex { codex_thread_id(raw) } else { raw };
+        self.threads().values().any(|r| {
+            let t = &r.state.snapshot.thread;
+            // The built-in API agent keeps the CLI's resume ID without writing its transcript.
+            t.active_turn_id.is_some() && t.provider == provider && !api_agent::enabled(&t.settings)
+                && [session_id, native].into_iter().any(|id| t.thread_id == id || t.native_resume_id.as_deref() == Some(id))
         })
     }
 
@@ -2167,7 +2266,10 @@ impl HarnessManager {
     }
 
     fn native_id(&self, id: &str) -> Option<String> {
-        self.threads().get(id).and_then(|r| r.state.snapshot.thread.native_resume_id.clone())
+        let threads = self.threads();
+        let r = threads.get(id)?;
+        if r.native_unstarted { return None; }
+        r.state.snapshot.thread.native_resume_id.clone()
     }
 
     fn generation(&self, id: &str) -> Result<String> {
@@ -2275,30 +2377,38 @@ impl HarnessManager {
                 _ => None,
             }.cloned();
             if let Payload::ItemUpserted { item } = &mut payload && item.role == ChatRole::User {
-                if let Some(rest) = r.sent_preamble.as_deref().and_then(|sent| item.text.strip_prefix(sent)) {
-                    item.text = rest.to_owned();
-                }
-                if let Some((Some(att_turn), atts)) = &r.pending_codex_attachments
+                let mut text = item.text.as_str();
+                // A steer has its own user item in the same turn.
+                if let Some(pending) = &mut r.pending_codex_attachments
+                    && let Some(att_turn) = &pending.turn_id
                     && (turn == Some(att_turn.as_str()) || item.turn_id.as_deref() == Some(att_turn.as_str()))
+                    && pending.item_id.get_or_insert_with(|| item.id.clone()).as_str() == item.id.as_str()
                 {
-                    let meta = attachment_metadata_json(atts, false);
                     if let Some(obj) = item.metadata.as_object_mut() {
-                        obj.insert("attachments".into(), meta["attachments"].clone());
+                        obj.insert("attachments".into(), pending.metadata["attachments"].clone());
                     } else {
-                        item.metadata = meta;
+                        item.metadata = pending.metadata.clone();
                     }
+                    // Codex echoes non-image notes before the handover and the user's text.
+                    text = text.strip_prefix(pending.notes.as_str()).unwrap_or(text);
                 }
+                if let Some(sent) = &r.sent_preamble { text = text.strip_prefix(sent.as_str()).unwrap_or(text); }
+                if text.len() != item.text.len() { item.text = text.to_owned(); }
             }
             match &payload {
                 Payload::TurnStarted { turn_id, .. } => {
                     if r.last_started.as_ref() == Some(turn_id) { return; }
+                    if r.state.snapshot.thread.provider == Provider::Codex && !api_agent::enabled(&r.state.snapshot.thread.settings) {
+                        r.native_unstarted = false;
+                        if r.preamble.is_none() { r.waiting_for_prompt = false; }
+                    }
                     r.agy_stream = Default::default();
-                    if let Some((att_turn, _)) = &mut r.pending_codex_attachments { att_turn.get_or_insert_with(|| turn_id.clone()); }
+                    if let Some(pending) = &mut r.pending_codex_attachments { pending.turn_id.get_or_insert_with(|| turn_id.clone()); }
                     r.last_started = Some(turn_id.clone());
                     r.turn_clock = Some((turn_id.clone(), Instant::now()));
                 }
                 Payload::TurnCompleted { turn_id, status, .. } => {
-                    if r.pending_codex_attachments.as_ref().is_some_and(|(t, _)| t.as_ref() == Some(turn_id)) {
+                    if r.pending_codex_attachments.as_ref().is_some_and(|a| a.turn_id.as_ref() == Some(turn_id)) {
                         r.pending_codex_attachments = None;
                     }
                     let thread = &r.state.snapshot.thread;
@@ -2386,7 +2496,7 @@ impl HarnessManager {
             self.schedule_persist();
         }
         if retired { self.queue_stale_close(id); }
-        if let Some((provider, title)) = finished {
+        if let Some((provider, title)) = finished && self.mobile_alerts().session_done_enabled() {
             host::notify(&completion_title(provider), &clip(&title, 120), &format!("open_thread:{id}"));
         }
     }
@@ -2400,7 +2510,20 @@ impl HarnessManager {
         })
     }
 
+    #[cfg(test)]
     fn insert(&self, thread: HarnessThreadSummary, generation: String) -> Result<()> {
+        self.insert_with_source(thread, generation, None).map(|_| ())
+    }
+
+    fn source_shared(threads: &HashMap<String, ThreadRuntime>, source: &HarnessThreadSummary) -> bool {
+        // A reopened chat may reuse the same ID with a different sharing setting.
+        let live = threads.get(&source.thread_id).filter(|r| !r.closing && r.state.snapshot.epoch == source.epoch);
+        live.map_or(source.remote_shared, |r| r.state.snapshot.thread.remote_shared)
+    }
+
+    fn insert_with_source(
+        &self, mut thread: HarnessThreadSummary, generation: String, source: Option<&HarnessThreadSummary>,
+    ) -> Result<HarnessThreadSummary> {
         let mut threads = self.threads_mut();
         if self.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
         if threads.contains_key(&thread.thread_id) || threads.values().any(|r| {
@@ -2408,6 +2531,7 @@ impl HarnessManager {
         }) {
             return Err("thread_already_open".into());
         }
+        if let Some(source) = source { thread.remote_shared &= Self::source_shared(&threads, source); }
         let codex_applied = match &thread.settings { ProviderSettings::Codex(s) => Some(s.clone()), _ => None };
         let epoch_arc: Arc<str> = Arc::from(thread.epoch.as_str());
         let thread_id_arc: Arc<str> = Arc::from(thread.thread_id.as_str());
@@ -2417,7 +2541,7 @@ impl HarnessManager {
             ready: false,
             closing: false,
             state: OrderedThreadState::from_snapshot(ThreadSnapshot {
-                epoch: thread.epoch.clone(), thread, seq: 0, items: vec![], pending_approvals: vec![],
+                epoch: thread.epoch.clone(), thread: thread.clone(), seq: 0, items: vec![], pending_approvals: vec![],
                 latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
             }),
             history: VecDeque::new(),
@@ -2438,11 +2562,13 @@ impl HarnessManager {
             agy_stream: Default::default(),
             last_activity: Instant::now(),
             preamble: None,
+            waiting_for_prompt: false,
+            native_unstarted: false,
             sent_preamble: None,
             turn_clock: None,
             alerted_turns: HashSet::new(),
         });
-        Ok(())
+        Ok(thread)
     }
 
     async fn dispatch<F>(&self, id: &str, cmd: &str, args: Value, job: F) -> Result<Receipt>
@@ -2496,10 +2622,17 @@ impl HarnessManager {
         &self, provider: Provider, cwd: Option<String>, resume_id: Option<String>, continue_from: Option<ContinueFrom>,
         settings: Option<ProviderSettings>, initial_prompt: Option<String>, create_worktree: bool, command_id: &str,
     ) -> Result<HarnessThreadSummary> {
-        self.create_with_metadata(CreateThreadReq {
+        // Phone forks have no wait_for_prompt flag. Only a side question starts a turn.
+        let wait_for_prompt = continue_from.is_some() && initial_prompt.as_ref().is_none_or(|p| p.trim().is_empty());
+        let initial_prompt = initial_prompt.filter(|_| !wait_for_prompt);
+        self.create_thread_from(CreateThreadReq {
             provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree,
-            command_id: Some(command_id.to_owned()),
-        }, None, true).await
+            command_id: Some(command_id.to_owned()), wait_for_prompt,
+        }).await
+    }
+
+    pub async fn create_thread_from(&self, req: CreateThreadReq) -> Result<HarnessThreadSummary> {
+        self.create_with_metadata(req, None, true, false).await
     }
 
     /// A relay starts with only the reviewed prompt. Resuming or seeding history
@@ -2513,14 +2646,14 @@ impl HarnessManager {
             if !remote_shared { return Err("permission_denied".into()); }
             if let Some(id) = parent_thread_id.as_deref() { self.ensure_visible(id)?; }
         }
-        self.create_with_metadata(req, parent_thread_id, remote_shared).await
+        self.create_with_metadata(req, parent_thread_id, remote_shared, false).await
     }
 
     async fn create_with_metadata(
-        &self, req: CreateThreadReq, parent_thread_id: Option<String>, remote_shared: bool,
+        &self, req: CreateThreadReq, parent_thread_id: Option<String>, remote_shared: bool, ephemeral: bool,
     ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
-        let CreateThreadReq { provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree, command_id } = req;
+        let CreateThreadReq { provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree, command_id, wait_for_prompt } = req;
         let command_id = command_id.unwrap_or_else(uid);
         let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         self.pin_remote_defaults(&mut settings);
@@ -2556,12 +2689,12 @@ impl HarnessManager {
         };
         let isolate = create_worktree && resume_id.is_none();
         let scope = self.remote_scope.map(|s| (s.write, s.approvals));
-        let args = json!([scope, provider, cwd, native, continue_from, settings, initial_prompt, isolate, parent_thread_id, remote_shared]).to_string();
+        let args = json!([scope, provider, cwd, native, continue_from, settings, initial_prompt, isolate, parent_thread_id, remote_shared, wait_for_prompt]).to_string();
         let (rx, tx) = lock(&self.inner.global_commands).reserve(&command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
             let mut new = NewThread {
-                cwd, resume: resume_id, moved, continue_from, settings, prompt: initial_prompt, parent_thread_id, remote_shared,
+                cwd, resume: resume_id, moved, continue_from, settings, prompt: initial_prompt, wait_for_prompt, parent_thread_id, remote_shared,
             };
             tokio::spawn(async move {
                 let mut made = None;
@@ -2575,7 +2708,7 @@ impl HarnessManager {
                             Some(path)
                         };
                     }
-                    m.create(new).await
+                    m.create(new, ephemeral).await
                 }.await;
                 if let (Err(_), Some(path)) = (&res, made) {
                     let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(&path)).await;
@@ -2597,26 +2730,27 @@ impl HarnessManager {
         timeout(ARCHIVE_TIMEOUT, tokio::task::spawn_blocking(move || host::session(provider, &id))).await.ok()?.ok()?
     }
 
-    async fn continuation_source(&self, from: &ContinueFrom) -> Result<host::PriorSession> {
+    async fn continuation_source(&self, from: &ContinueFrom) -> Result<(host::PriorSession, Option<HarnessThreadSummary>)> {
         if let Some(r) = self.threads().get(&from.session_id) {
             let snap = &r.state.snapshot;
             if !self.visible(r) || snap.thread.provider != from.provider { return Err("thread_not_found".into()); }
-            return Ok(prior_from_snapshot(snap));
+            return Ok((prior_from_snapshot(snap), Some(snap.thread.clone())));
         }
         let prior = Self::archived(from.provider, &from.session_id).await;
         if !self.may_resume(from.provider, &from.session_id) { return Err("thread_not_found".into()); }
-        prior.ok_or_else(|| "session_unavailable".into())
+        Ok((prior.ok_or("session_unavailable")?, None))
     }
 
     fn seed_history(&self, id: &str, prior: &host::PriorSession) {
         if let Some(r) = self.threads_mut().get_mut(id)
             && api_agent::enabled(&r.state.snapshot.thread.settings)
         {
-            r.native_history.seed(r.state.snapshot.thread.provider, prior.messages.iter().map(|(u, t)| (*u, t.as_str())));
+            r.native_history.seed(r.state.snapshot.thread.provider, prior.messages.iter().map(|(u, t, _)| (*u, t.as_str())));
         }
-        for (n, (user, text)) in prior.messages.iter().filter(|(_, t)| !t.trim().is_empty()).enumerate() {
+        for (n, (user, text, timestamp)) in prior.messages.iter().filter(|(_, t, _)| !t.trim().is_empty()).enumerate() {
             let mut i = item(format!("hist:{n}"), None, ChatItemKind::Message, Value::Null);
             if *user { i.role = ChatRole::User; }
+            if let Some(ts) = timestamp && chrono::DateTime::parse_from_rfc3339(ts).is_ok() { i.timestamp.clone_from(ts); }
             i.text = text.clone();
             i.status = Some("completed".into());
             self.publish_event(id, None, Payload::ItemUpserted { item: i });
@@ -2644,9 +2778,9 @@ impl HarnessManager {
         }
     }
 
-    async fn create(&self, new: NewThread) -> Result<HarnessThreadSummary> {
+    async fn create(&self, new: NewThread, ephemeral: bool) -> Result<HarnessThreadSummary> {
         if self.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
-        let NewThread { mut cwd, resume, mut moved, continue_from, mut settings, prompt, parent_thread_id, remote_shared } = new;
+        let NewThread { mut cwd, resume, mut moved, continue_from, mut settings, prompt, wait_for_prompt, parent_thread_id, remote_shared } = new;
         let mut prompt = prompt.filter(|p| !p.trim().is_empty());
         let provider = settings.provider();
         let recover_cwd = cwd.is_none() && resume.is_some();
@@ -2656,11 +2790,12 @@ impl HarnessManager {
             (cwd, moved) = locate_cwd(reopened.as_ref().and_then(|p| p.cwd.clone()), self.is_remote(), true, self.inner.workspace_home.as_deref())?;
             if !self.may_resume(provider, archive_id) { return Err("thread_not_found".into()); }
         }
-        let (mut prior, mut preamble) = (None, None);
+        let (mut prior, mut preamble, mut source) = (None, None, None);
         if let Some(from) = &continue_from {
-            let earlier = self.continuation_source(from).await?;
+            let (earlier, live) = self.continuation_source(from).await?;
+            source = live;
             preamble = Some(continuation_preamble(from.provider, &earlier));
-            prompt.get_or_insert_with(|| CONTINUE_PROMPT.into());
+            if !wait_for_prompt { prompt.get_or_insert_with(|| CONTINUE_PROMPT.into()); }
             prior = Some(earlier);
         }
         let native_api = api_agent::enabled(&settings);
@@ -2672,7 +2807,7 @@ impl HarnessManager {
             let resume = resume.as_deref().map(codex_thread_id);
             if resume.is_some_and(|id| self.threads().contains_key(id)) { return Err("thread_already_open".into()); }
             let p = self.inner.codex.connection(self).await?;
-            let result = codex::open(self, &p, cwd.as_deref(), resume, None, s).await?;
+            let result = codex::open(self, &p, cwd.as_deref(), resume, None, s, ephemeral).await?;
             if resume.is_none() { codex::hydrate_started(&result, s); }
             id = string(&result["thread"], "id").ok_or("missing thread.id")?;
             history = result["thread"]["turns"].clone();
@@ -2681,14 +2816,17 @@ impl HarnessManager {
             generation = p.generation.clone();
         }
         let titled = |p: Option<&host::PriorSession>| p.map(|p| clip(&p.title, 80)).filter(|t| !t.is_empty());
+        // A resumed session keeps its own name, which is known only once it is open.
         let title = titled(prior.as_ref())
-            .or_else(|| prompt.as_deref().map(|s| s.chars().take(80).collect()))
+            .or_else(|| prompt.as_deref().filter(|_| resume.is_none()).map(|s| s.chars().take(80).collect()))
             .unwrap_or_else(|| provider.display_name().into());
         let mut thread = Self::new_summary(id.clone(), native, provider, title, cwd.clone(), settings.clone(), model, remote_shared);
         thread.parent_thread_id = parent_thread_id;
         let remote_parent = thread.parent_thread_id.clone().filter(|_| self.is_remote());
         let epoch = thread.epoch.clone();
-        self.insert(thread.clone(), generation)?;
+        let thread = self.insert_with_source(thread, generation, source.as_ref())?;
+        let recheck = source.as_ref().filter(|_| thread.remote_shared && !native_api && provider != Provider::Codex);
+        if ephemeral { self.inner.codex.note_ephemeral(&id); }
         drop(create_guard);
         self.publish_event(&id, None, Payload::ThreadUpdated { thread });
         let cwd = cwd.as_deref();
@@ -2703,7 +2841,7 @@ impl HarnessManager {
                     launched = self.launch_cli(&id, cwd, None, &settings).await;
                     preamble = reopened.as_ref().map(|e| continuation_preamble(provider, e));
                 }
-                if prompt.is_none() && let Some(title) = titled(reopened.as_ref()) {
+                if let Some(title) = titled(reopened.as_ref()) {
                     self.modify_summary(&id, |t| t.title = title);
                 }
                 prior = reopened.or(prior);
@@ -2716,10 +2854,18 @@ impl HarnessManager {
             let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
             return Err(e);
         }
+        // Claude and Antigravity do their handshake after insertion, before the history is copied.
+        if recheck.is_some_and(|s| !Self::source_shared(&self.threads(), s)) {
+            self.modify_summary(&id, |t| t.remote_shared = false);
+        }
         if let Some(prior) = &prior { self.seed_history(&id, prior); }
         {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(&id).filter(|r| !r.closing).ok_or("thread_not_found")?;
+            // A failed Claude resume can also leave a fresh CLI waiting for history.
+            r.waiting_for_prompt = !native_api && (preamble.is_some()
+                || (provider == Provider::Codex && resume.is_none() && r.last_started.is_none()));
+            r.native_unstarted = r.waiting_for_prompt;
             r.preamble = preamble;
             r.ready = true;
         }
@@ -2931,11 +3077,20 @@ impl HarnessManager {
         let (m, tid, prompt, attachments) = (self.clone(), id.to_owned(), prompt.to_owned(), attachments.to_vec());
         match self.dispatch(id, cmd, args, async move {
             let turn = m.start_turn(&tid, &prompt, settings, &attachments).await?;
+            m.name_untitled(&tid, &prompt);
             Ok(Receipt::Turn(TurnDispatchReceipt { thread_id: tid, turn_id: turn }))
         }).await? {
             Receipt::Turn(turn) => Ok(turn),
             _ => Err("command_id_conflict".into()),
         }
+    }
+
+    /// A chat opened without a prompt is called after its CLI until its first message names it.
+    fn name_untitled(&self, id: &str, prompt: &str) {
+        let title = clip(prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default(), 80);
+        let untitled = |t: &HarnessThreadSummary| [Provider::Codex, Provider::Claude, Provider::Antigravity].iter().any(|p| t.title == p.display_name());
+        if title.is_empty() || commands::is_slash_command(prompt) || !self.summary(id).is_ok_and(|t| untitled(&t)) { return; }
+        self.modify_summary(id, |t| if untitled(t) { t.title = title.clone(); });
     }
 
     async fn start_turn(&self, id: &str, prompt: &str, settings: Option<ProviderSettings>, attachments: &[AttachmentRef]) -> Result<String> {
@@ -2978,11 +3133,14 @@ impl HarnessManager {
                 let pipe = self.codex_pipe(id, cwd, settings).await?;
                 let previous = self.threads().get(id).and_then(|t| t.codex_applied.clone()).unwrap_or_default();
                 let skills = codex::mentioned_skills(&pipe, cwd, prompt).await;
-                let (said, used_preamble) = self.outgoing(id, prompt);
-                let input = codex::input(&said, &images, &skills);
+                let (said, used_preamble) = self.outgoing(&thread, prompt).await;
+                let (input, notes) = codex::input(&said, &images, &skills);
+                let pending = (!images.is_empty()).then(|| PendingCodexAttachments {
+                    turn_id: None, item_id: None, metadata: attachment_metadata_json(&images, false), notes,
+                });
                 // Before the request: Codex can echo the user message ahead of our handling of the reply.
                 if let Some(t) = self.threads_mut().get_mut(id) {
-                    t.pending_codex_attachments = (!images.is_empty()).then(|| (None, images.clone()));
+                    t.pending_codex_attachments = pending;
                 }
                 codex::start(self, &pipe, id, input, cwd, settings, &previous).await.map(|turn| (turn, used_preamble))
             };
@@ -2990,7 +3148,6 @@ impl HarnessManager {
                 Ok((turn, used_preamble)) => {
                     if let Some(t) = self.threads_mut().get_mut(id) {
                         t.codex_applied = Some(settings.clone());
-                        if let Some((att_turn, _)) = &mut t.pending_codex_attachments { *att_turn = Some(turn.clone()); }
                     }
                     if used_preamble { self.handed_over(id); }
                     Ok(turn)
@@ -3009,7 +3166,7 @@ impl HarnessManager {
             Ok(p) => p,
             Err(_) => {
                 let resume = self.native_id(id);
-                if resume.is_none() && self.threads().get(id).is_some_and(|r| r.last_started.is_some()) {
+                if resume.is_none() && self.threads().get(id).is_some_and(|r| !r.waiting_for_prompt && r.last_started.is_some()) {
                     return Err("session_unavailable".into());
                 }
                 if let Err(e) = self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await {
@@ -3023,7 +3180,7 @@ impl HarnessManager {
                 self.pipe(id)?
             }
         };
-        let (said, used_preamble) = self.outgoing(id, prompt);
+        let (said, used_preamble) = self.outgoing(&thread, prompt).await;
         self.ensure_visible(id)?;
         enum OutgoingTurn { Json(Value), AcpBlocks(Vec<Value>) }
         let msg = match thread.provider {
@@ -3053,7 +3210,11 @@ impl HarnessManager {
             _ => OutgoingTurn::Json(json!({"event":"user","message":{"content":said}})),
         };
         let turn = uid();
-        self.publish_event(id, Some(&turn), Payload::TurnStarted { turn_id: turn.clone(), model: thread.model });
+        let mut first = false;
+        self.publish(id, Some(&turn), |r| {
+            first = r.last_started.is_none();
+            Some(Payload::TurnStarted { turn_id: turn.clone(), model: thread.model })
+        });
         let mut user = item(uid(), Some(&turn), ChatItemKind::Message, Value::Null);
         user.role = ChatRole::User;
         user.text = prompt.into();
@@ -3066,10 +3227,15 @@ impl HarnessManager {
             OutgoingTurn::AcpBlocks(b) => self.inner.antigravity.send_acp_turn_blocks(&pipe, &turn, b).await,
         };
         if let Err(e) = sent {
-            self.finish(id, &turn, "failed", Some(e.clone()));
+            self.finish_failed(id, &turn, &e);
+            // A failed first write left no conversation that a retry would need to resume.
+            if first && let Some(r) = self.threads_mut().get_mut(id) && r.last_started.as_ref() == Some(&turn) {
+                r.last_started = None;
+            }
             return Err(e);
         }
         if used_preamble { self.handed_over(id); }
+        else if let Some(r) = self.threads_mut().get_mut(id) { r.native_unstarted = false; }
         Ok(turn)
     }
 
@@ -3190,6 +3356,7 @@ impl HarnessManager {
         let cmd = name.to_ascii_lowercase();
         let provider = thread.provider;
         if commands::is_blocked_cloud_slash(provider, &cmd) {
+            if has_images { return Err("slash_attachments_unsupported".into()); }
             let reply = format!("`/{cmd}` is blocked by nocap's **Local-Only Privacy Guard** so your local sessions on this Mac are never bridged to a shared provider cloud account. Use **nocap Mobile** (paired directly to this Mac) instead.");
             return Ok(Some(self.publish_local_slash_turn(id, trimmed, reply)));
         }
@@ -3253,13 +3420,24 @@ impl HarnessManager {
             let previous = self.generation(id)?;
             let mut resume = self.native_id(id);
             let running = self.summary(id)?.model;
-            let mut restored = codex::open(self, &pipe, cwd, resume.as_deref(), running.as_deref(), settings).await;
+            let mut restored = codex::open(self, &pipe, cwd, resume.as_deref(), running.as_deref(), settings, false).await;
+            // API turns can predate the first Codex rollout. A fresh thread needs the full recent history.
+            if restored.as_ref().is_err_and(|e| e.starts_with("no rollout found for thread id")) && resume.is_some()
+                && self.threads().get(id).is_some_and(|r| r.waiting_for_prompt || r.has_no_turn())
+            {
+                resume = None;
+                restored = codex::open(self, &pipe, cwd, None, None, settings, false).await;
+                if restored.is_ok() && let Some(r) = self.threads_mut().get_mut(id) {
+                    r.preamble = continuation_from_snapshot(&r.state.snapshot).or_else(|| r.preamble.take());
+                    r.waiting_for_prompt = true;
+                }
+            }
             if let Err(e) = &restored
                 && !matches!(e.as_str(), "rpc_timeout" | "write_timeout" | "transport_closed")
                 && let Some(kept) = self.forget_session(id)
             {
                 resume = None;
-                restored = codex::open(self, &pipe, cwd, None, running.as_deref(), settings).await.map_err(|_| e.clone());
+                restored = codex::open(self, &pipe, cwd, None, running.as_deref(), settings, false).await.map_err(|_| e.clone());
                 if restored.is_err() { self.recall_session(id, kept); }
             }
             let restored = restored?;
@@ -3270,7 +3448,14 @@ impl HarnessManager {
                 lock(&pipe.codex_aliases).insert(id.into(), native.clone());
                 pipe.has_codex_aliases.store(true, Ordering::Release);
             }
-            if resume.is_none() { self.modify_summary(id, |t| t.native_resume_id = Some(native)); }
+            if resume.is_none() {
+                // Codex saves a thread with its first turn. Until then there is nothing to resume.
+                if let Some(r) = self.threads_mut().get_mut(id) { r.native_unstarted = true; }
+                self.modify_summary(id, |t| {
+                    t.native_resume_id = Some(native);
+                    if t.model.is_none() { t.model = string(&restored, "model"); }
+                });
+            }
         }
         Ok(pipe)
     }
@@ -3283,25 +3468,41 @@ impl HarnessManager {
         let argument = argument.map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned);
         let (m, tid, args, cmd) = (self.clone(), id.to_owned(), json!(["command", command, argument]), uid());
         match self.dispatch(id, &cmd, args, async move {
-            Ok(Receipt::Command(Box::new(m.thread_command(&tid, &command, argument.as_deref()).await?)))
+            let response = if matches!(command.as_str(), "fork" | "side") {
+                let ephemeral = command == "side";
+                let child = m.fork(&tid, ephemeral).await?;
+                ThreadCommandResponse { ok: true, kind: if ephemeral { "side_forked" } else { "forked" }.into(), thread: Some(child), text: None }
+            } else {
+                m.thread_command(&tid, &command, argument.as_deref()).await?
+            };
+            Ok(Receipt::Command(Box::new(response)))
         }).await? {
             Receipt::Command(mut r) => { r.thread = r.thread.map(|t| self.project_summary(t)); Ok(*r) }
             _ => Err("command_id_conflict".into()),
         }
     }
 
-    async fn thread_command(&self, id: &str, command: &str, argument: Option<&str>) -> Result<ThreadCommandResponse> {
-        let thread = self.summary(id)?;
+    fn command_settings<'a>(&self, thread: &'a HarnessThreadSummary) -> Result<&'a CodexSettings> {
         if api_agent::enabled(&thread.settings) { return Err("unsupported_in_api_mode".into()); }
         let ProviderSettings::Codex(settings) = &thread.settings else { return Err("thread_command_unsupported".into()) };
         self.authorize_turn(&thread.settings)?;
+        Ok(settings)
+    }
+
+    async fn thread_command(&self, id: &str, command: &str, argument: Option<&str>) -> Result<ThreadCommandResponse> {
+        let thread = self.summary(id)?;
+        let settings = self.command_settings(&thread)?;
         if matches!(command, "compact" | "review") && thread.active_turn_id.is_some() { return Err("turn_in_progress".into()); }
         let said = |k: &str, text: String| ThreadCommandResponse { ok: true, kind: k.into(), thread: None, text: Some(text) };
         let cwd = thread.cwd.as_deref();
         self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
-        let pipe = self.codex_pipe(id, cwd, settings).await?;
-        if command == "side" && pipe.retired.load(Ordering::Acquire) { return Err("turn_in_progress".into()); }
+        // Skills only depend on the folder. Without the chat's thread, Codex leaves out the MCP servers of its project.
+        let pipe = if command == "skills" {
+            self.inner.codex.connection(self).await?
+        } else {
+            self.codex_pipe(id, cwd, settings).await?
+        };
         match command {
             "compact" => {
                 codex::call(&pipe, "thread/compact/start", json!({"threadId":id})).await?;
@@ -3315,41 +3516,58 @@ impl HarnessManager {
                 }
                 Ok(said("review_started", format!("Review started for {about}.")))
             }
-            "fork" | "side" => {
-                let ephemeral = command == "side";
-                let child = self.fork(&pipe, &thread, settings, ephemeral).await?;
-                Ok(ThreadCommandResponse { ok: true, kind: if ephemeral { "side_forked" } else { "forked" }.into(), thread: Some(child), text: None })
-            }
             "mcp" => Ok(said("info", codex::mcp_summary(&codex::call(&pipe, "mcpServerStatus/list", json!({"threadId":id})).await?))),
             "skills" => Ok(said("info", codex::skills_summary(&codex::call(&pipe, "skills/list", codex::skills_params(cwd)).await?))),
             _ => Err("unknown_thread_command".into()),
         }
     }
 
-    async fn fork(&self, pipe: &Arc<Pipe>, parent: &HarnessThreadSummary, settings: &CodexSettings, ephemeral: bool) -> Result<HarnessThreadSummary> {
-        let id = &parent.thread_id;
+    async fn fork(&self, id: &str, ephemeral: bool) -> Result<HarnessThreadSummary> {
+        let parent = self.summary(id)?;
+        let settings = self.command_settings(&parent)?;
+        let shared = !ephemeral && parent.remote_shared;
+        // History that was copied, or came from another CLI or API credits, has no Codex rollout to fork.
+        // Creation takes its own lifecycle and create locks.
+        let unstarted = self.native_id(id).is_none();
+        if self.threads().get(id).is_some_and(|r| (unstarted || r.has_no_turn()) && r.has_conversation()) {
+            let req = CreateThreadReq {
+                provider: Provider::Codex, cwd: parent.cwd, settings: Some(parent.settings),
+                continue_from: Some(ContinueFrom { provider: Provider::Codex, session_id: id.into() }),
+                wait_for_prompt: true, resume_id: None, initial_prompt: None, create_worktree: false, command_id: None,
+            };
+            return self.create_with_metadata(req, None, shared, ephemeral).await;
+        }
+        self.inner.codex.retire_if_updated(self).await;
+        let _guard = self.inner.codex.lifecycle.read().await;
+        let pipe = self.codex_pipe(id, parent.cwd.as_deref(), settings).await?;
+        if ephemeral && pipe.retired.load(Ordering::Acquire) { return Err("turn_in_progress".into()); }
         let params = codex::fork_params(id, ephemeral, parent.cwd.as_deref(), settings)?;
-        let forked = match codex::call(pipe, "thread/fork", params).await {
+        let forked = match codex::call(&pipe, "thread/fork", params).await {
             Ok(f) => f,
             Err(e) => {
-                let unstarted = self.threads().get(id).is_none_or(|r| r.last_started.is_none() && r.state.snapshot.items.is_empty());
+                let unstarted = self.threads().get(id).is_none_or(|r| r.has_no_turn() && !r.has_conversation());
                 return Err(if unstarted { "side_requires_turn".into() } else { e });
             }
         };
         let child_id = string(&forked["thread"], "id").ok_or("missing thread.id")?;
         let child = Self::new_summary(
             child_id.clone(), Some(child_id.clone()), Provider::Codex, parent.title.clone(), parent.cwd.clone(),
-            parent.settings.clone(), string(&forked, "model").or_else(|| parent.model.clone()), !ephemeral && parent.remote_shared,
+            parent.settings.clone(), string(&forked, "model").or_else(|| parent.model.clone()), shared,
         );
-        self.insert(child.clone(), pipe.generation.clone())?;
+        let child = self.insert_with_source(child, pipe.generation.clone(), Some(&parent))?;
         if ephemeral { self.inner.codex.note_ephemeral(&child_id); }
         self.publish_event(&child_id, None, Payload::ThreadUpdated { thread: child });
         if !ephemeral { codex::restore_forked(self, &child_id, &forked["thread"]["turns"]); }
         {
             let mut threads = self.threads_mut();
             let untold = threads.get(id).and_then(|r| r.preamble.clone());
-            if let Some(r) = threads.get_mut(&child_id) { r.preamble = untold; r.ready = true; }
+            if let Some(r) = threads.get_mut(&child_id) {
+                r.waiting_for_prompt = untold.is_some();
+                r.preamble = untold;
+                r.ready = true;
+            }
         }
+        self.schedule_persist();
         self.summary(&child_id)
     }
 
@@ -3358,7 +3576,10 @@ impl HarnessManager {
         let thread = self.summary(id)?;
         self.authorize_turn(&thread.settings)?;
         if question.trim().is_empty() { return Err("empty_question".into()); }
-        if let Some(r) = self.threads_mut().get_mut(id) { r.last_activity = Instant::now(); }
+        if let Some(r) = self.threads_mut().get_mut(id) {
+            if r.preamble.is_some() { return Err(claude::SIDE_QUESTION_UNSUPPORTED.into()); }
+            r.last_activity = Instant::now();
+        }
         let pipe = match self.pipe(id) {
             Ok(p) if thread.provider == Provider::Claude => p,
             _ => return Err(claude::SIDE_QUESTION_UNSUPPORTED.into()),
@@ -3366,13 +3587,24 @@ impl HarnessManager {
         claude::side_question(&pipe, question, history).await
     }
 
-    fn outgoing(&self, id: &str, prompt: &str) -> (String, bool) {
-        if prompt.trim_start().starts_with('/') { return (prompt.trim_start().into(), false); }
-        if let Some(r) = self.threads_mut().get_mut(id) && let Some(preamble) = &r.preamble {
+    /// `/speckit.plan` can be a command or a file, so a name with a dot has to be in the CLI's list of commands.
+    async fn is_command(&self, thread: &HarnessThreadSummary, prompt: &str) -> bool {
+        if commands::is_slash_command(prompt) { return true; }
+        let Some(name) = prompt.split_whitespace().next().and_then(|w| w.strip_prefix('/')) else { return false };
+        name.contains('.') && !name.contains('/') && self.thread_commands(thread).await.iter().any(|e| e.trigger == "/" && e.name == name)
+    }
+
+    async fn outgoing(&self, thread: &HarnessThreadSummary, prompt: &str) -> (String, bool) {
+        let command = self.is_command(thread, prompt).await;
+        // After try_handle_inline_slash, Codex turn/start passes text straight to TurnInput::UserInput
+        // (codex-rs/app-server/src/request_processors/turn_processor.rs, turn_start_inner). It parses no slash commands.
+        if (!command || thread.provider == Provider::Codex)
+            && let Some(r) = self.threads_mut().get_mut(&thread.thread_id) && let Some(preamble) = &r.preamble
+        {
             r.sent_preamble = Some(preamble.clone());
             return (format!("{preamble}{prompt}"), true);
         }
-        (prompt.into(), false)
+        (if command { prompt.trim_start() } else { prompt }.into(), false)
     }
 
     /// Lets a CLI that came back to the chat start over when its old session cannot be resumed, e.g. because the CLI
@@ -3405,17 +3637,30 @@ impl HarnessManager {
 
     /// The CLI in charge has been told what it missed.
     fn handed_over(&self, id: &str) {
+        let mut was_waiting = false;
         self.publish(id, None, |r| {
+            was_waiting = std::mem::take(&mut r.waiting_for_prompt);
+            r.native_unstarted = false;
             r.preamble = None;
             let mut thread = r.state.snapshot.thread.clone();
             let provider = thread.provider;
             thread.cli_sessions.retain(|s| s.provider != provider);
             (thread.cli_sessions.len() != r.state.snapshot.thread.cli_sessions.len()).then_some(Payload::ThreadUpdated { thread })
         });
+        if was_waiting { self.schedule_persist(); }
     }
 
     fn finish(&self, id: &str, turn: &str, status: &str, error: Option<String>) {
         self.publish_event(id, Some(turn), Payload::TurnCompleted { turn_id: turn.into(), status: status.into(), error })
+    }
+
+    // A disconnect may already have ended the turn.
+    fn finish_failed(&self, id: &str, turn: &str, error: &str) {
+        self.publish(id, Some(turn), |r| {
+            (r.state.snapshot.thread.active_turn_id.as_deref() == Some(turn)).then(|| Payload::TurnCompleted {
+                turn_id: turn.into(), status: "failed".into(), error: Some(error.into()),
+            })
+        });
     }
 
     fn steer_item(turn: &str, input: &str) -> Payload {
@@ -3459,8 +3704,7 @@ impl HarnessManager {
             if m.try_handle_inline_slash(&tid, &thread, &input, false, true).await?.is_some() { return Ok(Receipt::Done); }
             let pipe = m.pipe(&tid)?;
             // As in `outgoing`: a CLI only takes a slash command that comes first.
-            let trimmed = input.trim_start();
-            let said: &str = if trimmed.starts_with('/') { trimmed } else { &input };
+            let said: &str = if m.is_command(&thread, &input).await { input.trim_start() } else { &input };
             if let ProviderSettings::Antigravity(settings) = &thread.settings {
                 let agy = &m.inner.antigravity;
                 if agy.is_acp(&pipe) {
@@ -3541,24 +3785,32 @@ impl HarnessManager {
                 if o == n || transport_changed || api_agent::enabled(&settings) => {}
             (ProviderSettings::Antigravity(o), ProviderSettings::Antigravity(n)) => {
                 if t.active_turn_id.is_some() { return Err("turn_active".into()); }
-                if let Ok(pipe) = self.pipe(id) && self.inner.antigravity.apply_acp_settings(&pipe, o, n).await.is_err() {
-                    pipe.close().await;
+                if let Ok(pipe) = self.pipe(id) {
+                    if self.inner.antigravity.apply_acp_settings(&pipe, o, n).await.is_err() {
+                        pipe.close().await;
+                    } else if o.model.is_some() && n.model.is_none() {
+                        // A live ACP session keeps its current model on reset.
+                        resolved = t.model;
+                    }
                 }
             }
             _ => return Err("settings_provider_mismatch".into()),
         }
+        let leaving_empty = transport_changed && api_agent::enabled(&settings) && self.native_id(id).is_none();
         if billing_changed && (api_agent::enabled(&t.settings) || api_agent::enabled(&settings)) {
             let old = {
                 let mut threads = self.threads_mut();
                 let r = threads.get_mut(id).ok_or("thread_not_found")?;
                 if transport_changed {
+                    r.waiting_for_prompt = false;
                     if api_agent::enabled(&settings) {
                         r.native_history.seed(t.provider, snapshot_messages(&r.state.snapshot));
                     } else {
-                        let prior = prior_from_snapshot(&r.state.snapshot);
-                        r.preamble = (!prior.messages.is_empty()).then(|| continuation_preamble(t.provider, &prior));
+                        r.preamble = continuation_from_snapshot(&r.state.snapshot);
+                        r.waiting_for_prompt = r.preamble.is_some();
                         r.native_history = Default::default();
                     }
+                    r.native_unstarted = r.waiting_for_prompt && r.state.snapshot.thread.native_resume_id.is_none();
                 }
                 r.last_started = None;
                 r.codex_applied = None;
@@ -3572,11 +3824,14 @@ impl HarnessManager {
         }
         self.modify_summary(id, |t| {
             if billing_changed {
+                if leaving_empty { t.native_resume_id = None; }
                 t.api_credit_route = None;
                 t.model = settings.model().map(str::to_owned);
             }
             if let Some(model) = resolved.or_else(|| settings.model().map(str::to_owned)) {
                 t.model = Some(model);
+            } else if t.settings.model().is_some() {
+                t.model = None;
             }
             t.settings = settings;
         });
@@ -3638,25 +3893,27 @@ impl HarnessManager {
             let mut kept = thread.settings.clone();
             kept.clear_api_credit_account();
             let (native_resume_id, model) = (thread.native_resume_id.take(), thread.model.take());
-            // A CLI may not be able to resume a session in which nothing was said.
-            let native_resume_id = native_resume_id.filter(|_| !snap.items.is_empty());
+            // Codex can start a turn and be interrupted before its first echo.
+            let native_resume_id = native_resume_id.filter(|_| !r.native_unstarted && (old.provider == Provider::Codex || !snap.items.is_empty()));
             thread.cli_sessions.push(CliSession { provider: old.provider, native_resume_id, settings: kept, model, seen_item_id });
             let (native, model, seen) = returning.map_or((None, None, None), |s| (s.native_resume_id, s.model, s.seen_item_id));
             let untold = handover(snap, seen.as_deref());
             if untold.is_some() {
                 thread.cli_sessions.push(CliSession {
-                    provider, native_resume_id: native.clone(), settings: settings.clone(), model: model.clone(), seen_item_id: seen,
+                    provider, native_resume_id: native.clone(), settings: settings.clone(), model, seen_item_id: seen,
                 });
             }
             marker = Some(cli_switch_marker(snap, old.provider, provider));
             thread.provider = provider;
             thread.native_resume_id = native;
-            thread.model = resolved.or_else(|| settings.model().map(str::to_owned)).or(model);
+            thread.model = resolved.or_else(|| settings.model().map(str::to_owned));
             thread.settings = settings;
             thread.status = ThreadRunStatus::Idle;
             (thread.last_error, thread.interrupted_reason, thread.api_credit_route) = (None, None, None);
             thread.updated_at = now();
             left = Some(std::mem::replace(&mut r.generation, uid()));
+            r.waiting_for_prompt = false;
+            r.native_unstarted = false;
             r.preamble = untold;
             r.native_history = Default::default();
             (r.sent_preamble, r.last_started, r.codex_applied, r.pending_codex_attachments) = (None, None, None, None);
@@ -3820,9 +4077,14 @@ impl HarnessManager {
             tx,
         };
         let mut opened = false;
+        let mut interrupt = None;
         self.publish(&thread, a.turn_id.clone().as_deref(), |r| {
             if r.generation != p.generation || !p.alive() || (a.turn_id.is_some() && r.state.snapshot.thread.active_turn_id != a.turn_id) {
                 return None;
+            }
+            // These replies only dismiss the request. Capture the turn now, even for an elicitation without a turnId.
+            if a.provider == Provider::Codex && matches!(a.kind, ApprovalKind::Permissions | ApprovalKind::UserInput | ApprovalKind::McpElicitation) {
+                interrupt = r.state.snapshot.thread.active_turn_id.clone();
             }
             lock(&self.inner.approvals.pending).insert(id.clone(), pending);
             r.codex_settling = None;
@@ -3854,7 +4116,17 @@ impl HarnessManager {
             } else {
                 None
             };
-            let _ = p.send(reply(decision)).await;
+            let cancel = decision.as_ref().is_some_and(|d| d.decision == "cancel");
+            if p.send(reply(decision)).await.is_ok() && cancel
+                && let (Some(turn), Some(inner)) = (interrupt, owner.upgrade())
+            {
+                let m = HarnessManager::local(inner);
+                if m.belongs(&thread, &p) && let Err(e) = m.interrupt_turn(&thread, Some(&turn), &uid()).await
+                    && !matches!(e.as_str(), "no_active_turn" | "turn_mismatch")
+                {
+                    tracing::warn!("Codex turn interrupt failed after cancelling an approval");
+                }
+            }
         });
     }
 
@@ -3884,6 +4156,22 @@ impl HarnessManager {
     #[allow(dead_code)]
     pub fn set_rpc_timeout(&self, patience: Duration) {
         self.inner.patience.store(patience.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn elapse_long_turn(&self, id: &str) {
+        self.threads_mut().get_mut(id).unwrap().turn_clock.as_mut().unwrap().1 -= LONG_TURN;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub async fn reap_idle_thread(&self, id: &str) -> bool {
+        if self.summary(id).unwrap().provider == Provider::Codex {
+            return self.inner.codex.reap_if_idle(self, Duration::ZERO).await;
+        }
+        self.threads_mut().get_mut(id).unwrap().last_activity -= BACKGROUND_IDLE_TIMEOUT;
+        self.reap_idle(IDLE_TIMEOUT) == 1
     }
 
     #[cfg(test)]
@@ -3986,11 +4274,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_completion_watcher_skips_only_the_running_chat_session() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let provider = Provider::Codex;
+        let native = uid();
+        let file = format!("rollout-2026-01-01-{native}");
+        let mut chat = HarnessManager::new_summary("chat".into(), Some(native.clone()), provider, "Work".into(),
+            None, ProviderSettings::default_for(provider), None, true);
+        chat.cli_sessions.push(CliSession {
+            provider: Provider::Claude, native_resume_id: Some("previous".into()), settings: ProviderSettings::default_for(Provider::Claude),
+            model: None, seen_item_id: None,
+        });
+        m.insert(chat, uid()).unwrap();
+        assert!(!m.running_native_session(provider, &file, Some(&native)));
+        m.publish_event("chat", Some("t"), Payload::TurnStarted { turn_id: "t".into(), model: None });
+        assert!(m.running_native_session(provider, &file, Some(&native)));
+        assert!(m.running_native_session(provider, &file, None));
+        assert!(!m.running_native_session(Provider::Claude, "previous", None));
+        assert!(!m.running_native_session(provider, "other", None));
+        m.finish("chat", "t", "completed", None);
+        assert!(!m.running_native_session(provider, &file, Some(&native)));
+        m.modify_summary("chat", |t| {
+            t.settings = ProviderSettings::Codex(CodexSettings { api_credit_account_id: Some("auto".into()), ..Default::default() });
+        });
+        m.publish_event("chat", Some("api"), Payload::TurnStarted { turn_id: "api".into(), model: None });
+        assert!(m.has_native_session(provider, &file, Some(&native)));
+        assert!(!m.running_native_session(provider, &file, Some(&native)));
+    }
+
+    #[test]
+    fn rollout_stem_matches_compressed_threads_and_their_newest_segment() {
+        let root = std::env::temp_dir().join(uid());
+        std::fs::create_dir(&root).unwrap();
+        let thread = Uuid::new_v4().to_string();
+        let first = format!("rollout-2026-01-01-{thread}");
+        let second = format!("rollout-2026-01-02-{thread}_{}", Uuid::new_v4());
+        std::fs::write(root.join(format!("{first}.jsonl.zst")), []).unwrap();
+        assert_eq!(host::rollout_stem(&root, &thread, 4), Some(first));
+        std::fs::write(root.join(format!("{second}.jsonl.zst")), []).unwrap();
+        assert_eq!(codex_thread_id(&second), thread);
+        assert_eq!(host::rollout_stem(&root, &thread, 4), Some(second));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_commands_stay_out_of_continuations_and_handovers() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = claude_chat(&m, ProviderSettings::default_for(Provider::Claude), None);
+        m.publish_local_slash_turn(&id, "/status", "local usage".into());
+        let local = m.get_snapshot(&id).unwrap();
+        assert_eq!(local.items.len(), 2);
+        assert!(handover(&local, None).is_none());
+        assert!(continuation_from_snapshot(&local).is_none());
+        m.seed_history(&id, &host::PriorSession {
+            title: "Chat".into(), cwd: None, messages: vec![(true, "real request".into(), None)],
+        });
+        let snap = m.get_snapshot(&id).unwrap();
+        assert_eq!(snapshot_messages(&snap).collect::<Vec<_>>(), [(true, "real request")]);
+        assert_eq!(prior_from_snapshot(&snap).messages.len(), 1);
+    }
+
+    #[test]
+    fn continuation_keeps_the_latest_request_before_a_long_run_of_replies() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = claude_chat(&m, ProviderSettings::default_for(Provider::Claude), None);
+        let mut messages = vec![(true, "first".into(), None), (true, "latest".into(), None)];
+        messages.extend((0..PREAMBLE_TURNS).map(|i| (false, format!("reply {i}"), None)));
+        m.seed_history(&id, &host::PriorSession { title: "Chat".into(), cwd: None, messages });
+        let snap = m.get_snapshot(&id).unwrap();
+        let text = continuation_from_snapshot(&snap).unwrap();
+        assert!(text.contains("[User]\nfirst") && text.contains("[User]\nlatest"));
+    }
+
+    #[test]
     fn continuation_keeps_forty_substantive_turns_within_budget() {
         let prior = host::PriorSession {
             title: "Project".into(),
             cwd: None,
-            messages: (0..41).map(|n| (true, format!("turn {n}: {}", "abcd ".repeat(200)))).collect(),
+            messages: (0..41).map(|n| (true, format!("turn {n}: {}", "abcd ".repeat(200)), None)).collect(),
         };
         let prompt = continuation_preamble(Provider::Codex, &prior);
         // The request a chat began with outlasts the turns right after it.

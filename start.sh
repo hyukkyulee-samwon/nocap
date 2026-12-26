@@ -4,14 +4,22 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 
-if [ ! -f "web/dist/index.html" ]; then
-  echo "Building frontend..."
+echo "Building frontend..."
+(
+  cd web
   if command -v bun >/dev/null 2>&1; then
-    (cd web && bun run build)
+    install=(bun install --frozen-lockfile)
   else
-    (cd web && npm run build)
+    install=(npm install)
   fi
-fi
+  # A failed or interrupted install can leave a fresh node_modules too, so only a finished one is marked.
+  installed=node_modules/.nocap-installed
+  if [[ ! -e $installed || bun.lock -nt $installed || package.json -nt $installed ]]; then
+    "${install[@]}"
+    touch "$installed"
+  fi
+  "${install[0]}" run build
+)
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 [[ "$TARGET_DIR" = /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"

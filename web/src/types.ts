@@ -28,7 +28,7 @@ export interface BillingSyncPayload {
 }
 export interface BillingInfo {
   renewal_day: number | null; next_renewal_date: string | null; monthly_cost: number | null; currency: string | null;
-  plan_name: string | null; custom_weekly_tokens?: number | null; auto_renew: boolean;
+  plan_name: string | null; custom_weekly_tokens?: number | null; auto_renew: boolean; manual_auto_renew?: boolean;
   renewal_source?: 'api' | 'api_anchor' | 'play_store' | 'claude_web' | 'manual' | null;
   extra_credits_is_prepaid?: boolean; manual_promo_credits_usd?: number | null; manual_promo_credits_expires_at?: string | null; country?: string | null;
 }
@@ -92,7 +92,7 @@ export interface AutoRedeemStatusSummary {
   last_attempt_credit_label?: string | null; last_attempt_detail?: string | null;
 }
 export interface TelegramStatus {
-  enabled: boolean; connected: boolean; pairing: boolean; bot_username: string | null; deep_link: string | null;
+  enabled: boolean; connected: boolean; pairing: boolean; pairing_expired: boolean; bot_username: string | null; deep_link: string | null;
   chat_label: string | null; chat_id_masked: string | null; notify_alerts: boolean; notify_sessions: boolean;
   allow_remote_commands: boolean; last_error: string | null;
 }
@@ -171,6 +171,7 @@ export interface StudioRunRequest {
   image_size?: '1024x1024' | '1536x1024' | '1024x1536' | 'auto'; image_quality?: 'low' | 'medium' | 'high' | 'auto'; targets?: StudioTarget[];
 }
 export interface StudioResultItem {
+  notice?: 'max_tokens' | 'refusal' | 'blocked' | 'incomplete';
   provider: ProviderKind; account_id: string; account_label: string; model: string; text: string; images: string[];
   citations: StudioCitation[]; input_tokens: number; output_tokens: number; est_cost_usd: number; latency_ms: number; failovers: number; error?: string;
 }
@@ -515,7 +516,7 @@ export interface GitStatusInfo {
 }
 export interface CreateHarnessThreadRequest {
   provider: ProviderKind; cwd?: string; resume_id?: string; continue_from?: ContinueFrom;
-  create_worktree?: boolean; settings?: ProviderSettings; initial_prompt?: string;
+  create_worktree?: boolean; settings?: ProviderSettings; initial_prompt?: string; wait_for_prompt?: boolean;
 }
 export type WsClientMsg =
   | { op: 'subscribe'; targets: SubscribeTarget[] } | { op: 'unsubscribe'; thread_ids: string[] }

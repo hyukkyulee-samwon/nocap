@@ -39,7 +39,6 @@ async function botRequest<T>(
     const active = inflightGet.get(path);
     if (active) return active as Promise<T>;
   }
-  if (!isGet) invalidateBotsCache();
   const reqEpoch = cacheEpoch;
 
   const run = (async (): Promise<T> => {
@@ -87,6 +86,8 @@ async function botRequest<T>(
       if (timedOut) throw new HttpError(504, 'request_timeout');
       throw e;
     } finally {
+      // The next refresh must skip even polls started while the write was in flight.
+      if (!isGet) invalidateBotsCache();
       clearTimeout(timer);
       outer?.removeEventListener('abort', fwd);
     }
@@ -94,7 +95,7 @@ async function botRequest<T>(
 
   if (isGet && !init?.signal) {
     inflightGet.set(path, run);
-    run.finally(() => {
+    return run.finally(() => {
       if (inflightGet.get(path) === run) inflightGet.delete(path);
     });
   }

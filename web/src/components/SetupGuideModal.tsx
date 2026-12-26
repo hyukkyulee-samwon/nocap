@@ -26,6 +26,7 @@ interface Props {
   lang: Lang;
   dark: boolean;
   privacy: boolean;
+  onDemoBlocked?: () => void;
   menuBarMode: MenuBarMode;
   syncIntervalMins: number;
   serviceStatus: ServiceStatusItem[];
@@ -68,7 +69,6 @@ type RuleTuple<K extends string> = readonly [K, string, string, string, string];
 const DEFAULT_COUNTDOWN_MINUTES = [60, 30, 15, 5, 1, 0];
 const SYNC_INTERVALS = [5, 10, 15, 30] as const;
 const REDEEM_LEAD_MINS = [3, 5, 10, 15] as const;
-const HOURS = Array.from({ length: 24 }, (_, h) => h);
 const RELEASES_URL = 'https://github.com/hyukkyulee-samwon/nocap/releases';
 const BOTFATHER_URL = 'https://t.me/BotFather?start=newbot';
 
@@ -95,7 +95,7 @@ const MENU_BAR_MODES: readonly RuleTuple<MenuBarMode>[] = [
   ['overall', '통합 %', 'Overall %', '전체 활성 계정의 가중 통합 잔여량 % 표시 (예: 82%)', 'Capacity-weighted overall remaining % across active accounts'],
   ['providers', '서비스별', 'C·L·A', '서비스별 평균 잔여량 표시 (C Codex · L Claude · A Antigravity)', 'Per-service remaining % (C Codex · L Claude · A Antigravity)'],
   ['cook_first', '#1', '#1', '1순위 소진 계정의 잔여량 % 표시 (예: #1 68%)', 'Remaining % of your #1 burn-priority account (e.g. #1 68%)'],
-  ['urgent_reset', '리셋 타이머', 'Timer', '가장 임박한 주간 리셋 또는 리셋권 만료까지 남은 시간 (예: L 1d14h)', 'Countdown to the soonest weekly reset or banked expiry (e.g. L 1d14h)'],
+  ['urgent_reset', '리셋 타이머', 'Timer', '가장 임박한 주간 리셋이나 리셋권 만료까지 남은 시간, 없으면 5시간 창 (예: L 1d14h)', 'Countdown to the soonest weekly reset or banked expiry, otherwise the 5-hour window (e.g. L 1d14h)'],
 ];
 const UPDATE_PREFS: readonly RuleTuple<UpdatePrefKey>[] = [
   ['auto_check', '백그라운드 자동 확인 (6시간마다)', 'Auto-check every 6 hours', 'GitHub Releases에서 새 버전을 주기적으로 확인합니다.', 'Periodically checks GitHub Releases for new versions.'],
@@ -138,6 +138,58 @@ const TG_TOGGLES: readonly RuleTuple<TgToggleKey>[] = [
 ];
 const INSTALL_MODE_LABELS: Record<UpdateStatus['install_mode'], string> = { app_bundle: 'macOS App', git_repo: 'Git Repo', binary: 'Binary' };
 
+export function updateControls(status: Pick<UpdateStatus, 'updating' | 'prefs' | 'repo_dir'> | null, busy: Record<string, boolean>, waitingForRestart: boolean) {
+  const installing = !!(busy.applyUpdate || status?.updating);
+  const locked = !!(installing || waitingForRestart || busy.checkUpdate || busy.updatePrefs);
+  const autoInstallBlocked = status?.repo_dir != null ? 'repo' : !status?.prefs.auto_check ? 'checks' : null;
+  return { installing, locked, autoInstallBlocked };
+}
+
+export function updateCheckFailed(status: Pick<UpdateStatus, 'update_available' | 'last_error'>) {
+  return !status.update_available && Boolean(status.last_error);
+}
+
+export function updateVersionLabel(status: Pick<UpdateStatus, 'update_kind' | 'latest_version' | 'latest_commit'>) {
+  return status.update_kind === 'commit' || !status.latest_version ? status.latest_commit : `v${status.latest_version}`;
+}
+
+export function demoSettingsActionAllowed(key: string) {
+  return key === 'svc' || key === 'check' || key === 'checkUpdate';
+}
+
+export async function handleSettingsTestAlert({ lang, onDemoBlocked, onToast }: Pick<Props, 'lang' | 'onDemoBlocked' | 'onToast'>, send = api.testNotification) {
+  if (onDemoBlocked) return onDemoBlocked();
+  const t = tr(lang === 'ko');
+  try { await send(); onToast(t('테스트 알림을 보냈습니다.', 'Sent a macOS test notification.')); }
+  catch { onToast(t('알림 전송 실패', 'Notification failed')); }
+}
+
+export function settingsDisabled(saved: object | null, busy = false) {
+  return saved === null || busy;
+}
+
+export function notificationSettings(saved: NotificationSettings | null, enabled?: boolean): NotificationSettings {
+  return {
+    ...DEFAULT_NOTIF, ...saved,
+    enabled: saved?.enabled ?? enabled ?? true,
+    session_done: saved?.session_done ?? true,
+    perk_credit_expiry: saved?.perk_credit_expiry ?? true,
+    reset_countdown_minutes: saved?.reset_countdown_minutes ?? DEFAULT_COUNTDOWN_MINUTES,
+  };
+}
+
+export function automationPill(settings: AutoStart5hSettings | AutoRedeemBankedSettings, label: string, ko: boolean): PillSpec {
+  const t = tr(ko);
+  const selected = settings.claude || settings.codex || ('antigravity' in settings && settings.antigravity);
+  return [settings.enabled && selected, label, settings.enabled ? t('수동 · 서비스 선택 필요', 'Manual · Select providers') : t('수동만', 'Manual only')];
+}
+
+export function telegramPairingWarning(status: Pick<TelegramStatus, 'pairing_expired'> | null, ko: boolean) {
+  if (!status?.pairing_expired) return null;
+  const t = tr(ko);
+  return { pill: t('링크 만료', 'Link expired'), message: t('연결 링크가 만료되었습니다.', 'The link has expired.'), action: t('새 링크 만들기', 'Create a new link') };
+}
+
 const errMsg = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 const formatCheckedAt = (iso: string | null, ko: boolean) => {
   if (!iso) return ko ? '아직 확인 안 함' : 'Never checked';
@@ -169,7 +221,7 @@ function usePoll(active: boolean, ms: number, tick: (cancelled: () => boolean) =
 }
 
 export default function SetupGuideModal({
-  open, initialTab = 'general', autoCheckUpdateSeq = 0, lang, dark, privacy,
+  open, initialTab = 'general', autoCheckUpdateSeq = 0, lang, dark, privacy, onDemoBlocked,
   menuBarMode, syncIntervalMins, serviceStatus, notifications, autoStart5h,
   autoRedeemBanked, autoRedeemStatus, autoFailover, updateStatus, onUpdateStatusChange,
   onChangeLang, onToggleDark, onTogglePrivacy, onChangeMenuBarMode, onChangeSyncInterval,
@@ -183,9 +235,10 @@ export default function SetupGuideModal({
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
-  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [waitingForRestart, setWaitingForRestart] = useState(false);
+  const update = updateControls(updateStatus, busy, waitingForRestart);
   const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
+  const tgWarning = telegramPairingWarning(telegram, ko);
   const [tgTokenInput, setTgTokenInput] = useState('');
   const [tgError, setTgError] = useState<string | null>(null);
   const [liveServiceStatus, setLiveServiceStatus] = useState<ServiceStatusItem[]>(serviceStatus);
@@ -200,12 +253,13 @@ export default function SetupGuideModal({
   }, []);
 
   const withBusy = useCallback(async (key: string, fn: () => Promise<void>, onErr?: string | ((e: unknown) => void)) => {
+    if (onDemoBlocked && !demoSettingsActionAllowed(key)) return onDemoBlocked();
     setBusyKey(key, true);
     try { await fn(); } catch (e) {
       if (typeof onErr === 'function') onErr(e);
       else if (onErr) onToast(onErr);
     } finally { setBusyKey(key, false); }
-  }, [onToast, setBusyKey]);
+  }, [onToast, setBusyKey, onDemoBlocked]);
 
   const refreshServiceStatus = useCallback(async () => {
     if (serviceStatusInFlightRef.current) return;
@@ -227,7 +281,8 @@ export default function SetupGuideModal({
     const u = await api.checkUpdates(true);
     onUpdateStatusChange(u);
     if (!silent) {
-      const ver = u.latest_version ? `v${u.latest_version}` : u.latest_commit;
+      if (updateCheckFailed(u)) return onToast(t('업데이트 확인 실패', 'Update check failed'));
+      const ver = updateVersionLabel(u);
       onToast(u.update_available
         ? t(`새 버전(${ver})이 있습니다!`, `Update available (${ver})!`)
         : t(`최신 버전(v${u.current_version})을 사용 중입니다.`, `You are on the latest version (v${u.current_version}).`));
@@ -243,11 +298,11 @@ export default function SetupGuideModal({
   useEffect(() => { if (serviceStatus.length > 0) setLiveServiceStatus(serviceStatus); }, [serviceStatus]);
   useEffect(() => { if (open) setActiveTab(initialTab); }, [open, initialTab]);
   useEffect(() => {
-    if (!open || autoCheckUpdateSeq === lastAutoCheckSeq.current) return;
+    if (!open || update.locked || autoCheckUpdateSeq === lastAutoCheckSeq.current) return;
     lastAutoCheckSeq.current = autoCheckUpdateSeq;
     setActiveTab('general');
     handleCheckUpdate(false);
-  }, [open, autoCheckUpdateSeq, handleCheckUpdate]);
+  }, [open, update.locked, autoCheckUpdateSeq, handleCheckUpdate]);
 
   useEffect(() => {
     if (!open) return;
@@ -262,8 +317,7 @@ export default function SetupGuideModal({
 
   useEffect(() => {
     if (updateStatus?.current_commit && !preUpdateCommitRef.current) preUpdateCommitRef.current = updateStatus.current_commit;
-    if (!updateStatus?.updating && applyingUpdate) setApplyingUpdate(false);
-  }, [updateStatus?.current_commit, updateStatus?.updating, applyingUpdate]);
+  }, [updateStatus?.current_commit]);
 
   useEffect(() => { if (waitingForRestart) restartMetaRef.current = { attempts: 0, sawDisconnect: false }; }, [waitingForRestart]);
 
@@ -285,10 +339,7 @@ export default function SetupGuideModal({
       const u = await api.getUpdateStatus();
       if (cancelled()) return;
       onUpdateStatusChangeRef.current(u);
-      if (!u.updating) {
-        setApplyingUpdate(false);
-        if (!u.last_error && u.progress?.toLowerCase().includes('restarting')) setWaitingForRestart(true);
-      }
+      if (!u.updating && !u.last_error && u.progress?.toLowerCase().includes('restarting')) setWaitingForRestart(true);
     } catch { if (!cancelled()) setWaitingForRestart(true); }
   });
 
@@ -296,7 +347,6 @@ export default function SetupGuideModal({
     const meta = restartMetaRef.current;
     if (++meta.attempts > 35) {
       setWaitingForRestart(false);
-      setApplyingUpdate(false);
       onToastRef.current(t('재시작 응답이 지연되고 있습니다. 잠시 후 새로고침해 주세요.', 'Restart is taking longer than expected. Please reload shortly.'));
       return;
     }
@@ -313,16 +363,15 @@ export default function SetupGuideModal({
 
   if (!open) return null;
 
-  const notifState: NotificationSettings = {
-    ...DEFAULT_NOTIF, ...notifications,
-    enabled: notifications?.enabled ?? status?.notifications_enabled ?? true,
-    session_done: notifications?.session_done ?? true,
-    perk_credit_expiry: notifications?.perk_credit_expiry ?? true,
-    reset_countdown_minutes: notifications?.reset_countdown_minutes?.length ? notifications.reset_countdown_minutes : DEFAULT_COUNTDOWN_MINUTES,
-  };
+  const presenting = Boolean(onDemoBlocked);
+  const notifState = notificationSettings(notifications, status?.notifications_enabled);
   const auto5hState: AutoStart5hSettings = { ...DEFAULT_AUTO5H, ...autoStart5h };
   const autoRedeemState: AutoRedeemBankedSettings = { ...DEFAULT_REDEEM, ...autoRedeemBanked };
   const failoverState: AutoFailoverSettings = { ...DEFAULT_FAILOVER, ...autoFailover };
+  const notifDisabled = settingsDisabled(notifications, busy.notif);
+  const auto5hDisabled = settingsDisabled(autoStart5h, busy.auto5h);
+  const redeemDisabled = settingsDisabled(autoRedeemBanked, busy.redeem);
+  const failoverDisabled = settingsDisabled(autoFailover, busy.failover);
   const activeFailoverProviders = failoverState.enabled
     ? FAILOVER_PROVIDERS.filter(([k]) => failoverState[k]).map(([, kLbl, eLbl]) => t(kLbl, eLbl))
     : [];
@@ -347,28 +396,23 @@ export default function SetupGuideModal({
       : t('macOS 로그인 시 자동 실행이 꺼졌습니다.', 'Launch at Login disabled.'));
   }, (e) => onToast(errMsg(e, 'Failed to update Launch at Login')));
 
-  const handleApplyUpdate = async () => {
+  const handleApplyUpdate = () => withBusy('applyUpdate', async () => {
     preUpdateCommitRef.current = updateStatus?.current_commit ?? null;
-    setApplyingUpdate(true);
-    try {
-      onUpdateStatusChange(await api.applyUpdate());
-      onToast(t('업데이트를 설치 중입니다. 완료되면 앱이 자동으로 재시작됩니다.', 'Installing update — nocap will restart automatically when ready.'));
-    } catch (e) { setApplyingUpdate(false); onToast(errMsg(e, 'Update failed')); }
-  };
+    onUpdateStatusChange(await api.applyUpdate());
+    onToast(t('업데이트를 설치 중입니다. 완료되면 앱이 자동으로 재시작됩니다.', 'Installing update — nocap will restart automatically when ready.'));
+  }, (e) => onToast(errMsg(e, t('업데이트에 실패했습니다.', 'Update failed.'))));
 
-  const handleToggleUpdatePref = async (key: UpdatePrefKey) => {
+  const handleToggleUpdatePref = (key: UpdatePrefKey) => withBusy('updatePrefs', async () => {
     if (!updateStatus) return;
-    try {
-      const next = !updateStatus.prefs[key];
-      onUpdateStatusChange(await api.setUpdatePrefs({ [key]: next }));
-      onToast(key === 'auto_check'
-        ? next ? t('백그라운드 자동 업데이트 확인이 켜졌습니다.', 'Background update checks enabled.') : t('백그라운드 자동 업데이트 확인이 꺼졌습니다.', 'Background update checks paused.')
-        : next ? t('새 릴리즈 자동 설치가 켜졌습니다.', 'Automatic release installation enabled.') : t('자동 설치가 꺼졌습니다 (새 버전 알림만 표시).', 'Auto-install disabled (notify only).'));
-    } catch { onToast(t('설정 저장 실패', 'Failed to save preference')); }
-  };
+    const saved = await api.setUpdatePrefs({ [key]: !updateStatus.prefs[key] });
+    onUpdateStatusChange(saved);
+    onToast(key === 'auto_check'
+      ? saved.prefs[key] ? t('백그라운드 자동 업데이트 확인이 켜졌습니다.', 'Background update checks enabled.') : t('백그라운드 자동 업데이트 확인이 꺼졌습니다.', 'Background update checks paused.')
+      : saved.prefs[key] ? t('새 릴리즈 자동 설치가 켜졌습니다.', 'Automatic release installation enabled.') : t('자동 설치가 꺼졌습니다 (새 버전 알림만 표시).', 'Auto-install disabled (notify only).'));
+  }, t('설정 저장 실패', 'Failed to save preference'));
 
   const saveNotif = (patch: Partial<NotificationSettings>, errKo = '알림 설정 저장 실패', errEn = 'Failed to save notification setting') =>
-    withBusy('notif', () => onUpdateNotifications({ ...notifState, ...patch }), t(errKo, errEn));
+    !notifDisabled && withBusy('notif', () => onUpdateNotifications({ ...notifState, ...patch }), t(errKo, errEn));
 
   const toggleCountdown = (minute: number) => {
     const mins = notifState.reset_countdown_minutes;
@@ -378,26 +422,28 @@ export default function SetupGuideModal({
   };
 
   const saveAuto5h = (patch: Partial<AutoStart5hSettings>) =>
-    withBusy('auto5h', () => onUpdateAutoStart5h({ ...auto5hState, ...patch }), t('5h 자동 시동 설정 저장 실패', 'Failed to save 5h auto-start settings'));
+    !auto5hDisabled && withBusy('auto5h', () => onUpdateAutoStart5h({ ...auto5hState, ...patch }), t('5h 자동 시동 설정 저장 실패', 'Failed to save 5h auto-start settings'));
 
   const saveAutoRedeem = (patch: Partial<AutoRedeemBankedSettings>) =>
-    withBusy('redeem', () => onUpdateAutoRedeemBanked({ ...autoRedeemState, ...patch }), t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings'));
+    !redeemDisabled && withBusy('redeem', () => onUpdateAutoRedeemBanked({ ...autoRedeemState, ...patch }), t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings'));
 
   const saveFailover = (patch: Partial<AutoFailoverSettings>) =>
-    withBusy('failover', () => onUpdateAutoFailover({ ...failoverState, ...patch }), t('자동 페일오버 설정 저장 실패', 'Failed to save auto-failover settings'));
+    !failoverDisabled && withBusy('failover', () => onUpdateAutoFailover({ ...failoverState, ...patch }), t('자동 페일오버 설정 저장 실패', 'Failed to save auto-failover settings'));
 
-  const handlePairTelegram = () => {
-    if (!tgTokenInput.trim()) return;
+  const handlePairTelegram = (renew = false) => {
+    if (!renew && !tgTokenInput.trim()) return;
     setTgError(null);
     return withBusy('tg', async () => {
-      const st = await api.pairTelegram(tgTokenInput.trim());
+      const st = await api.pairTelegram(renew ? '' : tgTokenInput.trim());
       setTelegram(st);
       setTgTokenInput('');
       if (st.pairing && st.deep_link) {
         window.open(st.deep_link, '_blank', 'noopener,noreferrer');
         onToast(t('텔레그램 봇 확인 완료! 열린 텔레그램에서 [Start] 버튼만 누르면 자동 연결됩니다.', 'Bot verified! Tap [Start] in Telegram to finish automatic pairing.'));
       } else if (st.connected) onToast(t('텔레그램 봇이 연결되었습니다!', 'Telegram bot connected!'));
-    }, (e) => setTgError(errMsg(e, 'Telegram pairing failed')));
+    }, (e) => setTgError(e instanceof Error && e.message === 'telegram_bot_token_required'
+      ? t('텔레그램 봇 토큰을 입력해 주세요.', 'Enter your Telegram bot token.')
+      : errMsg(e, t('텔레그램 연결에 실패했습니다.', 'Telegram pairing failed'))));
   };
 
   const patchTg = (patch: Partial<Record<'enabled' | TgToggleKey, boolean>>) =>
@@ -472,7 +518,7 @@ export default function SetupGuideModal({
             <SectionCard
               icon={ArrowUpCircle} title={t('소프트웨어 업데이트', 'Software Updates')}
               highlight={Boolean(updateStatus?.update_available)}
-              pill={updateStatus ? [
+              pill={updateStatus && !updateCheckFailed(updateStatus) ? [
                 !updateStatus.update_available, t('최신 버전', 'Up to date'),
                 updateStatus.update_kind === 'release' && updateStatus.latest_version
                   ? t(`v${updateStatus.latest_version} 업데이트 가능`, `v${updateStatus.latest_version} available`)
@@ -492,15 +538,17 @@ export default function SetupGuideModal({
                 </div>
               )}
               {!privacy && updateStatus?.progress && <p className="mt-2.5 font-mono-num text-[11px] font-medium text-(--ok-ink)">{updateStatus.progress}</p>}
-              {updateErr && <p className="mt-2 text-[11px] text-(--danger-ink)" title={updateStatus?.last_error ?? undefined}>{updateErr.hint ? `${updateErr.title} — ${updateErr.hint}` : updateErr.title}</p>}
+              {updateErr && <p className="mt-2 text-[11px] text-(--danger-ink)" title={privacy ? undefined : updateStatus?.last_error ?? undefined}>
+                {updateErr.hint ? `${updateErr.title} — ${updateErr.hint}` : privacy ? t('업데이트 실패', 'Update failed') : updateErr.title}
+              </p>}
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 {updateStatus?.update_available && updateStatus.can_self_update && (
-                  <ActionBtn variant="primary" disabled={applyingUpdate || updateStatus.updating || waitingForRestart} onClick={handleApplyUpdate}>
+                  <ActionBtn variant="primary" disabled={update.locked} onClick={handleApplyUpdate}>
                     <ArrowUpCircle className="h-3.5 w-3.5" />
-                    {waitingForRestart ? t('nocap 재시작 중...', 'Restarting nocap...') : applyingUpdate || updateStatus.updating ? t('업데이트 설치 중...', 'Installing Update...') : t('지금 업데이트 & 재시작', 'Update & Restart')}
+                    {waitingForRestart ? t('nocap 재시작 중...', 'Restarting nocap...') : update.installing ? t('업데이트 설치 중...', 'Installing Update...') : t('지금 업데이트 & 재시작', 'Update & Restart')}
                   </ActionBtn>
                 )}
-                <ActionBtn variant="secondary" disabled={Boolean(busy.checkUpdate) || Boolean(updateStatus?.updating) || waitingForRestart} onClick={() => handleCheckUpdate(false)}>
+                <ActionBtn variant="secondary" disabled={update.locked} onClick={() => handleCheckUpdate(false)}>
                   <RefreshCw className={`h-3.5 w-3.5 ${busy.checkUpdate ? 'animate-spin' : ''}`} />
                   {busy.checkUpdate ? t('확인 중...', 'Checking...') : t('지금 업데이트 확인', 'Check for Updates')}
                 </ActionBtn>
@@ -510,9 +558,12 @@ export default function SetupGuideModal({
               </div>
               {updateStatus && (
                 <div className="mt-3.5 space-y-2.5 border-t border-(--border) pt-3">
-                  {UPDATE_PREFS.map(([key, kT, eT, kD, eD]) => (
-                    <ToggleRow key={key} title={t(kT, eT)} description={t(kD, eD)} checked={updateStatus.prefs[key]} onChange={() => handleToggleUpdatePref(key)} />
-                  ))}
+                  {UPDATE_PREFS.map(([key, kT, eT, kD, eD]) => {
+                    const blocked = key === 'auto_install_releases' && update.autoInstallBlocked;
+                    const description = blocked === 'repo' ? t('로컬 Git 저장소를 사용하는 경우 직접 업데이트해야 합니다.', 'Updates are manual when using a local Git repository.')
+                      : blocked === 'checks' ? t('자동 설치를 사용하려면 백그라운드 자동 확인을 켜세요.', 'Turn on background checks to use automatic installation.') : t(kD, eD);
+                    return <ToggleRow key={key} title={t(kT, eT)} description={description} checked={updateStatus.prefs[key]} disabled={update.locked || (!!blocked && !updateStatus.prefs[key])} onChange={() => handleToggleUpdatePref(key)} />;
+                  })}
                 </div>
               )}
             </SectionCard>
@@ -536,7 +587,7 @@ export default function SetupGuideModal({
                     <div className="text-xs font-medium">{t('메뉴바 표시 형식', 'Menu Bar Display')}</div>
                     <p className="mt-0.5 text-[11px] text-(--ink-secondary)">{t(menuBarEntry[3], menuBarEntry[4])}</p>
                   </div>
-                  <OptionGroup value={menuBarMode} wrap options={MENU_BAR_MODES.map(([id, k, e]) => ({ id, label: t(k, e) }))} onChange={onChangeMenuBarMode} />
+                  <OptionGroup value={menuBarMode} wrap disabled={busy.menuBar} options={MENU_BAR_MODES.map(([id, k, e]) => ({ id, label: t(k, e) }))} onChange={(mode) => withBusy('menuBar', () => onChangeMenuBarMode(mode))} />
                 </div>
               )}
               <div className={`flex flex-wrap items-center justify-between gap-2 ${status?.is_macos !== false ? 'border-t border-(--border) pt-3' : ''}`}>
@@ -544,36 +595,21 @@ export default function SetupGuideModal({
                   <div className="text-xs font-semibold">{t('자동 동기화 주기', 'Background Sync Interval')}</div>
                   <div className="text-[11px] text-(--ink-muted)">{t('API 부하를 줄이면서 전 기기 쿼터·ROI 델타를 자동 동기화 (기본 10분 · 수동 새로고침은 언제든 즉시)', 'Balances API rate-limit safety and cross-device quota/ROI sync (default 10m; manual Refresh is always instant)')}</div>
                 </div>
-                <OptionGroup value={syncIntervalMins} mono options={SYNC_INTERVALS.map((m) => ({ id: m, label: ko ? `${m}분` : `${m}m` }))} onChange={onChangeSyncInterval} />
+                <OptionGroup value={syncIntervalMins} mono disabled={busy.interval} options={SYNC_INTERVALS.map((m) => ({ id: m, label: ko ? `${m}분` : `${m}m` }))} onChange={(mins) => withBusy('interval', () => onChangeSyncInterval(mins))} />
               </div>
             </div>
 
             <SectionCard
               icon={Play} iconClassName="h-3.5 w-3.5 fill-current"
               title={t('5시간 세션 타이머 자동 시동', 'Auto-Start 5h Session Timer')}
-              pill={[auto5hState.enabled, t('자동 켜짐', 'Auto ON'), t('수동만', 'Manual only')]}
-              description={t('맥이 켜져 있는 동안 5h 창이 100%로 멈춰 있으면 최소 프롬프트(1~10 tok · 세션 기록 미저장)를 자동 전송해 리셋 시계를 바로 시작합니다. (주간 한도 0%일 때는 건너뜀 · 수동 ▶ 5h 시동 상시 가능)', 'Whenever your Mac is awake and a 5h rolling window sits idle at 100%, sends a tiny 1-token ephemeral ping to start the reset clock immediately (skips when weekly quota is 0%).')}
+              pill={automationPill(auto5hState, t('자동 켜짐', 'Auto ON'), ko)}
+              description={t('맥이 켜져 있는 동안 5h 창이 100%로 멈춰 있으면 짧은 요청(세션 기록 미저장)을 자동으로 보내 리셋 시계를 바로 시작합니다. (주간 한도 0%일 때는 건너뜀 · 수동 ▶ 5h 시동 상시 가능)', 'Whenever your Mac is awake and a 5h rolling window sits idle at 100%, nocap sends a short request without saving session history to start the reset clock immediately (skips when weekly quota is 0%).')}
               subtext={t('5시간 세션 한도가 있는 계정에만 적용됩니다 (Claude Ultra $200 등 주간 전용 플랜은 자동 제외)', 'Applies only to accounts with a 5-hour limit (weekly-only plans like Claude Ultra $200 are excluded)')}
-              toggle={{ checked: auto5hState.enabled, disabled: busy.auto5h, onChange: () => saveAuto5h({ enabled: !auto5hState.enabled }) }}
+              toggle={{ checked: auto5hState.enabled, disabled: auto5hDisabled, onChange: () => saveAuto5h({ enabled: !auto5hState.enabled }) }}
             >
               {auto5hState.enabled && (
                 <div className="mt-3.5 space-y-2.5 border-t border-(--border) pt-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold">{t('활성 시간대', 'Active Hours')} <span className="font-normal text-(--ink-muted)">({getLocalTimeZoneShort()})</span></span>
-                    <div className="flex items-center gap-1 text-[11px]">
-                      {(['active_start_hour', 'active_end_hour'] as const).map((key, i) => (
-                        <span key={key} className="contents">
-                          {i > 0 && <span className="text-(--ink-muted)">–</span>}
-                          <select aria-label={i ? t('종료 시각', 'End hour') : t('시작 시각', 'Start hour')} value={auto5hState[key]} disabled={busy.auto5h}
-                            onChange={(e) => saveAuto5h({ [key]: Number(e.currentTarget.value) })}
-                            className="rounded-lg border border-(--border) bg-(--surface) px-1.5 py-1 font-mono-num text-(--ink) disabled:opacity-50">
-                            {HOURS.map((h) => <option key={h} value={h}>{String(h).padStart(2, '0')}:00</option>)}
-                          </select>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                  <ProviderPills label={t('대상 서비스', 'Providers')} disabled={busy.auto5h} items={AUTO5H_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: auto5hState[key] }))} onToggle={(key, next) => saveAuto5h({ [key]: next })} />
+                  <ProviderPills label={t('대상 서비스', 'Providers')} disabled={auto5hDisabled} items={AUTO5H_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: auto5hState[key] }))} onToggle={(key, next) => saveAuto5h({ [key]: next })} />
                 </div>
               )}
             </SectionCard>
@@ -581,21 +617,21 @@ export default function SetupGuideModal({
             <SectionCard
               icon={Ticket} iconClassName="h-3.5 w-3.5"
               title={t('만료 직전 리셋권 자동 사용', 'Auto-Redeem Expiring Banked Resets')}
-              pill={[autoRedeemState.enabled, t(`${autoRedeemState.lead_minutes}분 전 자동`, `Auto -${autoRedeemState.lead_minutes}m`), t('수동만', 'Manual only')]}
+              pill={automationPill(autoRedeemState, t(`${autoRedeemState.lead_minutes}분 전 자동`, `Auto -${autoRedeemState.lead_minutes}m`), ko)}
               description={t(
                 `미사용 API 리셋권 만료 ${autoRedeemState.lead_minutes}분 전에 사용량을 다시 확인합니다. 대상 창 중 하나라도 1% 이상 사용했으면 자동으로 사용하고, 모두 0%면 건너뜁니다. 자동 사용 1시간·15분·5분·1분 전과 완료·건너뜀·실패 시 macOS, 모바일, 앱 내 배너, 텔레그램으로 알립니다.`,
                 `We refresh usage ${autoRedeemState.lead_minutes}m before an unused Claude/Codex API banked reset expires. It redeems automatically if any covered window has ≥1% usage and skips if all are at 0%. Get alerts on macOS, mobile, in-app banners and Telegram 1 hour, 15 minutes, 5 minutes and 1 minute before auto-redeem, and when it succeeds, skips or fails.`,
               )}
               subtext={t('발동 60분 전부터 Mac 유휴 절전을 자동 방지합니다 (단, 노트북 덮개 닫힘·전원 종료 등 완전 잠자기 상태에서는 실행 불가)', 'Automatically prevents Mac idle sleep 60m before scheduled auto-redeem (cannot run on a closed-lid sleeping or powered-off Mac)')}
-              toggle={{ checked: autoRedeemState.enabled, disabled: busy.redeem, onChange: () => saveAutoRedeem({ enabled: !autoRedeemState.enabled }) }}
+              toggle={{ checked: autoRedeemState.enabled, disabled: redeemDisabled, onChange: () => saveAutoRedeem({ enabled: !autoRedeemState.enabled }) }}
             >
               {autoRedeemState.enabled && (
                 <div className="mt-3.5 space-y-2.5 border-t border-(--border) pt-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold">{t('자동 발동 시점', 'Trigger Before Expiry')}</span>
-                    <OptionGroup value={autoRedeemState.lead_minutes} mono disabled={busy.redeem} options={REDEEM_LEAD_MINS.map((m) => ({ id: m, label: ko ? `${m}분 전` : `-${m}m` }))} onChange={(m) => saveAutoRedeem({ lead_minutes: m })} />
+                    <OptionGroup value={autoRedeemState.lead_minutes} mono disabled={redeemDisabled} options={REDEEM_LEAD_MINS.map((m) => ({ id: m, label: ko ? `${m}분 전` : `-${m}m` }))} onChange={(m) => saveAutoRedeem({ lead_minutes: m })} />
                   </div>
-                  <ProviderPills label={t('대상 서비스', 'Providers')} disabled={busy.redeem} items={REDEEM_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: autoRedeemState[key] }))} onToggle={(key, next) => saveAutoRedeem({ [key]: next })} />
+                  <ProviderPills label={t('대상 서비스', 'Providers')} disabled={redeemDisabled} items={REDEEM_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: autoRedeemState[key] }))} onToggle={(key, next) => saveAutoRedeem({ [key]: next })} />
                   <AutoRedeemStatusPill status={autoRedeemStatus} lang={lang} privacy={privacy} />
                 </div>
               )}
@@ -611,13 +647,13 @@ export default function SetupGuideModal({
               ]}
               description={t('켜고 선택한 서비스만 활성 계정이 0%에 도달했을 때 여분이 남은 예비 계정으로 자동 전환합니다. 끄거나 선택하지 않은 서비스는 절대 자동 전환하지 않으며, 0% 도달 시 1클릭 수동 전환 제안 알림만 보냅니다.', 'Automatically switches to a spare account when an active account hits 0% — only for the providers you enable below. Disabled providers stay strictly manual and only send a one-click switch suggestion alert.')}
               subtext={t('수동 모드에서도 대시보드 카드의 전환 버튼, 알림 클릭, 텔레그램 /switch로 언제든 직접 전환할 수 있습니다.', 'Even in manual mode, you can switch anytime via account cards, notification actions, or Telegram /switch.')}
-              toggle={{ checked: failoverState.enabled, disabled: busy.failover, onChange: () => saveFailover({ enabled: !failoverState.enabled }) }}
+              toggle={{ checked: failoverState.enabled, disabled: failoverDisabled, onChange: () => saveFailover({ enabled: !failoverState.enabled }) }}
             >
               {failoverState.enabled && (
                 <div className="mt-3.5 space-y-2 border-t border-(--border) pt-3">
                   <ProviderPills
                     label={t('자동 전환 대상 서비스', 'Auto-failover providers')}
-                    disabled={busy.failover}
+                    disabled={failoverDisabled}
                     items={FAILOVER_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: failoverState[key] }))}
                     onToggle={(key, next) => saveFailover({ [key]: next })}
                   />
@@ -677,8 +713,9 @@ export default function SetupGuideModal({
                 <ToggleRow
                   icon={privacy ? EyeOff : Eye}
                   title={t('프라이버시 모드 (이메일·경로 숨김)', 'Privacy Mode (Mask emails & paths)')}
-                  description={t('화면 공유나 스크린샷 시 이메일, 계정명, 프로젝트 경로를 마스킹합니다.', 'Hides emails, account identifiers, and project paths for screen sharing.')}
-                  checked={privacy} onChange={() => onTogglePrivacy(!privacy)}
+                  description={presenting ? t('프레젠테이션 모드에서는 프라이버시 모드가 항상 켜져 있습니다.', 'Privacy mode stays on during presentations.')
+                    : t('화면 공유나 스크린샷 시 이메일, 계정명, 프로젝트 경로를 마스킹합니다.', 'Hides emails, account identifiers, and project paths for screen sharing.')}
+                  checked={privacy} disabled={presenting} onChange={() => onTogglePrivacy(!privacy)}
                 />
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-(--border) pt-3">
@@ -703,27 +740,27 @@ export default function SetupGuideModal({
         {activeTab === 'notifications' && (
           <>
             <SectionCard
-              icon={Bell} alignCenter title={t('macOS 알림 사용', 'Enable macOS Notifications')}
+              icon={Bell} alignCenter title={t('nocap 알림 사용', 'Enable nocap notifications')}
               pill={[notifState.enabled, t('켜짐', 'Enabled'), t('꺼짐', 'Muted')]}
-              description={t('공식 글로벌 리셋 예고, 소진 1순위 변경, 서비스 장애, 리셋권 만료·지급을 배너로 즉시 알려드립니다.', 'Receive native macOS alerts for global resets, #1 priority changes, outages, and expiring resets.')}
-              toggle={{ checked: notifState.enabled, disabled: busy.notif, onChange: () => saveNotif({ enabled: !notifState.enabled }) }}
+              description={t('공식 글로벌 리셋 예고, 소진 1순위 변경, 서비스 장애, 리셋권 만료·지급을 즉시 알려드립니다. 끄면 휴대폰과 텔레그램의 쿼터·작업 완료 알림도 멈춥니다. 승인 요청과 봇 알림은 계속 옵니다.', 'Receive alerts for global resets, #1 priority changes, outages, and expiring resets. Off also stops quota and completion alerts on the phone and in Telegram. Approval requests and bot alerts keep coming.')}
+              toggle={{ checked: notifState.enabled, disabled: notifDisabled, onChange: () => saveNotif({ enabled: !notifState.enabled }) }}
             />
 
             <div className={`space-y-3 ${CARD_CLS}`}>
               <div className="text-xs font-bold">{t('중요 변경 · 리셋 알림 항목', 'Important Changes & Alert Rules')}</div>
-              {!notifState.enabled && <p className="text-[11px] text-(--ink-muted)">{t('macOS 배너가 꺼져 있어도 이 규칙은 텔레그램 미러링에 그대로 적용됩니다.', 'macOS banners are muted — these rules still drive Telegram mirroring.')}</p>}
+              {!notifState.enabled && <p className="text-[11px] text-(--ink-muted)">{t('알림을 다시 켜면 아래 규칙에 따라 Mac과 휴대폰, 텔레그램으로 다시 알림을 보냅니다.', 'Turn notifications back on to resume these alerts on your Mac, phone and Telegram.')}</p>}
               {NOTIF_RULES.map(([key, kT, eT, kD, eD, countdown], idx) => (
                 <div key={key} className={idx > 0 ? 'border-t border-(--border) pt-3' : undefined}>
-                  <ToggleRow title={t(kT, eT)} description={t(kD, eD)} checked={Boolean(notifState[key])} disabled={busy.notif} onChange={() => saveNotif({ [key]: !notifState[key] })} />
+                  <ToggleRow title={t(kT, eT)} description={t(kD, eD)} checked={Boolean(notifState[key])} disabled={notifDisabled} onChange={() => saveNotif({ [key]: !notifState[key] })} />
                   {countdown && notifState.reset_countdown_enabled && (
                     <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                       {COUNTDOWN_STEPS.map(([min, kL, eL]) => {
                         const on = notifState.reset_countdown_minutes.includes(min), last = on && notifState.reset_countdown_minutes.length === 1;
                         return (
                         <button
-                          key={min} type="button" disabled={busy.notif || last} onClick={() => toggleCountdown(min)}
+                          key={min} type="button" disabled={notifDisabled || last} onClick={() => toggleCountdown(min)}
                           title={last ? t('최소 1개 시점은 유지해야 합니다', 'Keep at least one milestone') : undefined}
-                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition cursor-pointer disabled:cursor-not-allowed ${busy.notif ? 'disabled:opacity-50' : ''} ${on ? '' : `${SURFACE_CLS} text-(--ink-secondary)`}`}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold transition cursor-pointer disabled:cursor-not-allowed ${notifDisabled ? 'disabled:opacity-50' : ''} ${on ? '' : `${SURFACE_CLS} text-(--ink-secondary)`}`}
                           style={on ? primaryStyle : undefined}
                         >
                           {t(kL, eL)}
@@ -739,7 +776,7 @@ export default function SetupGuideModal({
             <SectionCard
               icon={Send} iconClassName="h-3.5 w-3.5"
               title={t('텔레그램 모바일 알림 · 원격 제어', 'Telegram Mobile Alerts & Remote Bot')}
-              pill={[Boolean(telegram?.connected), privacy ? t('연결됨', 'Connected') : telegram?.bot_username ? `@${telegram.bot_username}` : t('연결됨', 'Connected'), telegram?.pairing ? t('Start 대기 중...', 'Waiting for Start...') : t('미연결', 'Not connected')]}
+              pill={[Boolean(telegram?.connected), privacy ? t('연결됨', 'Connected') : telegram?.bot_username ? `@${telegram.bot_username}` : t('연결됨', 'Connected'), tgWarning?.pill ?? (telegram?.pairing ? t('Start 대기 중...', 'Waiting for Start...') : t('미연결', 'Not connected'))]}
               description={t('외출 중에도 아이폰으로 글로벌 리셋 예고·작업 완료 알림을 받고, 텔레그램에서 /cook · /start5h · /switch 로 원격 제어합니다. (100% 아웃바운드 폴링 · 포트 개방 불필요)', 'Receive push alerts on your phone and run /cook, /start5h, /switch, /sessions remotely via your own private Telegram bot (zero open ports).')}
               toggle={telegram?.connected ? { checked: telegram.enabled, disabled: busy.tg, onChange: () => patchTg({ enabled: !telegram.enabled }) } : undefined}
               toggleAriaLabel={t('텔레그램 사용', 'Enable Telegram')}
@@ -794,12 +831,19 @@ export default function SetupGuideModal({
                         placeholder="123456789:ABCdefGHIjklMNOpqr..."
                         className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 font-mono-num text-xs" style={inputStyle}
                       />
-                      <ActionBtn variant="primary" disabled={busy.tg || !tgTokenInput.trim()} onClick={handlePairTelegram} className="shrink-0">
+                      <ActionBtn variant="primary" disabled={busy.tg || !tgTokenInput.trim()} onClick={() => handlePairTelegram()} className="shrink-0">
                         <Send className="h-3 w-3" />{busy.tg ? t('확인 중...', 'Verifying...') : t('연결 & 자동 페어링', 'Connect & Pair')}
                       </ActionBtn>
                     </div>
                   </div>
-                  {telegram?.pairing && telegram.deep_link && (
+                  {tgWarning ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--warn-border) bg-(--warn-bg) px-3 py-2.5">
+                      <span className="text-[11px] text-(--warn-ink)">{tgWarning.message}</span>
+                      <ActionBtn variant="secondary" compact disabled={busy.tg} onClick={() => handlePairTelegram(true)}>
+                        <RefreshCw className="h-3 w-3" />{tgWarning.action}
+                      </ActionBtn>
+                    </div>
+                  ) : telegram?.pairing && telegram.deep_link && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--border-strong) bg-(--ok-bg) px-3 py-2.5">
                       <div className="text-[11px] text-(--ok-ink)">
                         <strong>@{privacy ? '••••••' : telegram.bot_username}</strong>{' '}
@@ -833,7 +877,7 @@ export default function SetupGuideModal({
                   <Bell className="h-3.5 w-3.5" />{t('알림 기록 보기', 'View Notification History')}
                 </ActionBtn>
               )}
-              <ActionBtn variant="secondary" onClick={() => api.testNotification().then(() => onToast(t('테스트 알림을 보냈습니다.', 'Sent a macOS test notification.'))).catch(() => onToast(t('알림 전송 실패', 'Notification failed')))}>
+              <ActionBtn variant="secondary" onClick={() => handleSettingsTestAlert({ lang, onDemoBlocked, onToast })}>
                 <Bell className="h-3.5 w-3.5" />{t('테스트 알림 보내기', 'Send Test Alert')}
               </ActionBtn>
               {status?.is_macos && (

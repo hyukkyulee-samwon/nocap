@@ -265,8 +265,38 @@ pub fn extract_codex_official_signal(forecast: &CodexResetForecast, now: DateTim
 }
 
 fn has_future_reset_cue(lower: &str) -> bool {
-    ["tomorrow", "tonight", "will reset", "scheduled", "upcoming", "around "].iter().any(|k| lower.contains(k))
+    ["tomorrow", "tonight", "will reset", "upcoming", "around "].iter().any(|k| lower.contains(k))
+        || (!lower.contains("yesterday") && (lower.trim_start().starts_with("reset at ") || lower.contains("global reset at ")))
+        || lower.contains("next reset at ")
         || (lower.contains("in ") && (lower.contains("hour") || lower.contains("hr")))
+}
+
+/// What a text says outright, with or without a clock time: `Some(true)` the reset is done, `Some(false)` it is still to come.
+fn stated_reset(lower: &str) -> Option<bool> {
+    // A voucher names its end date, not the time of a reset.
+    if lower.contains("banked") || lower.contains("usable until") { return None; }
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut stated = None;
+    for rest in (0..words.len()).map(|i| &words[i..]) {
+        match rest {
+            ["has" | "have", "been", "reset", ..] | ["was" | "were" | "just", "reset", ..] | ["we", "ve", "reset", ..]
+            | ["reset", "is", "done" | "live", ..] | ["reset", "done", ..] | ["is", "online", ..] | ["resetting", "now", ..] => return Some(true),
+            ["tomorrow" | "tonight" | "scheduled" | "upcoming", ..] | ["later", "today", ..] | ["next", "week", ..]
+            | ["will" | "ll", "reset", ..] | ["will" | "ll", "be", "reset", ..] | ["going", "to", "reset", ..] => stated = Some(false),
+            ["in", after @ ..] => {
+                let unit = match after {
+                    ["a", "couple", "of", unit, ..] | ["a", "few", unit, ..] | ["a" | "an", unit, ..] => *unit,
+                    // Also "30min" and "1-2 hours".
+                    [n, ..] if n.starts_with(|c: char| c.is_ascii_digit()) =>
+                        after.iter().map(|w| w.trim_start_matches(|c: char| c.is_ascii_digit())).find(|w| !w.is_empty()).unwrap_or_default(),
+                    _ => "",
+                };
+                if matches!(unit, "min" | "mins" | "minute" | "minutes" | "hr" | "hrs" | "hour" | "hours") { stated = Some(false); }
+            }
+            _ => {}
+        }
+    }
+    stated
 }
 
 pub fn is_immediate_official_reset(item: &NewsFeedItem) -> bool {
@@ -275,21 +305,35 @@ pub fn is_immediate_official_reset(item: &NewsFeedItem) -> bool {
     }
     let lower = item.text.to_ascii_lowercase();
     lower.contains("reset")
-        && !(has_future_reset_cue(&lower)
+        && stated_reset(&lower).unwrap_or_else(|| !(has_future_reset_cue(&lower)
             && item.published_at.as_deref().and_then(parse_feed_timestamp)
-                .is_some_and(|a| parse_announced_reset_time(&item.text, a).is_some()))
+                .is_some_and(|a| parse_announced_reset_time(&item.text, a).is_some())))
 }
 
 pub fn extract_upcoming_reset_from_feed_item(item: &NewsFeedItem, provider: ProviderKind, now: DateTime<Utc>) -> Option<UpcomingGlobalReset> {
     let lower = item.text.to_ascii_lowercase();
-    if !lower.contains("reset") || ["is online", "has been reset", "was reset", "just reset", "banked reset"].iter().any(|p| lower.contains(p)) {
+    if !lower.contains("reset") || lower.contains("banked") || lower.contains("usable until") {
         return None;
     }
     let announced_at = item.published_at.as_deref().and_then(parse_feed_timestamp)?;
-    if (now - announced_at).num_hours() > 48 || !has_future_reset_cue(&lower) {
-        return None;
-    }
-    let target_at = parse_announced_reset_time(&item.text, announced_at)?;
+    if (now - announced_at).num_hours() > 48 { return None; }
+    let target_at = match stated_reset(&lower) {
+        // A completed reset may be followed by a separate announcement.
+        Some(true) => lower.split(['.', '!', '?', '\n'])
+            .filter(|s| s.contains("reset") || s.contains("next one"))
+            .find_map(|s| {
+                // The next reset can follow the completed one in the same sentence.
+                let s = if let Some(i) = s.find("next reset").or_else(|| s.find("next one"))
+                    && stated_reset(&s[..i]) == Some(true) { &s[i..] } else { s };
+                match stated_reset(s) {
+                    Some(true) => None,
+                    None if !has_future_reset_cue(s) => None,
+                    _ => parse_announced_reset_time(s, announced_at),
+                }
+            })?,
+        None if !has_future_reset_cue(&lower) => return None,
+        _ => parse_announced_reset_time(&lower, announced_at)?,
+    };
     let end_at = target_at + Duration::hours(1);
     (end_at > now).then(|| UpcomingGlobalReset {
         id: format!("feed-reset-{}", item.id), provider, author: item.author.clone(),
@@ -470,6 +514,65 @@ mod tests {
             id: id.into(), source: src.into(), provider: Some(prov), author: "A".into(),
             title: text.into(), text: text.into(), url: None, published_at: Some(at.into()),
             kind: kind.into(), is_reset_signal: true,
+        }
+    }
+
+    #[test]
+    fn future_resets_without_times_are_news_only_and_done_or_banked_resets_still_notify() {
+        let at = "2026-12-01T06:19:52Z";
+        let item = |text: &str| fi("r", "geminireset.app", ProviderKind::Antigravity, text, at, "official");
+        for text in [
+            "We will reset Gemini quota tomorrow.", "Tomorrow we reset again for everyone!",
+            "Resetting limits in an hour", "Reset is scheduled for later today", "Reset tonight",
+            "Reset later today", "Reset next week", "We will reset", "Limits will be reset",
+            "Going to reset limits", "Upcoming reset", "Reset in a minute", "Reset in a few mins",
+            "Reset in a couple of hours", "Reset in 10 min", "Reset in 30 minutes", "Reset in 30min", "Resetting in 1-2 hours",
+            "We'll reset limits once the fix is out",
+        ] {
+            let signal = item(text);
+            assert!(!is_immediate_official_reset(&signal), "{text}");
+            assert!(extract_upcoming_reset_from_feed_item(&signal, ProviderKind::Antigravity, dt(at)).is_none(), "{text}");
+        }
+        for text in [
+            "We just reset limits, thanks for the patience over the last hours",
+            "Reset is done. The next one is scheduled for tomorrow.",
+            "Everyone gets a banked reset, usable until tomorrow", "Reset in a Gemini session",
+            "Reset around launch", "Reset in the last hour", "Unscheduled reset",
+        ] { assert!(is_immediate_official_reset(&item(text)), "{text}"); }
+        for done in ["has been reset", "have been reset", "was reset", "were reset", "just reset", "we've reset", "reset is done", "reset done", "reset is live", "is online", "resetting now"] {
+            assert!(is_immediate_official_reset(&item(&format!("Next reset tomorrow. {done}."))), "{done}");
+        }
+        for text in ["Reset around 4pm PT", "Reset in the next hour at 4pm PT", "Banked reset, usable until tomorrow at 4pm PT", "Reset in 2 hrs"] {
+            assert!(!is_immediate_official_reset(&item(text)), "{text}");
+        }
+        for text in ["Reset is done. The next one is scheduled for tomorrow at 4pm PST.", "Limits will be reset at 4pm PST tomorrow"] {
+            let upcoming = extract_upcoming_reset_from_feed_item(&item(text), ProviderKind::Antigravity, dt(at)).unwrap();
+            assert_eq!(upcoming.target_at.unwrap().to_rfc3339(), "2026-12-02T00:00:00+00:00", "{text}");
+        }
+    }
+
+    #[test]
+    fn a_clock_time_on_a_completed_reset_is_not_the_next_reset() {
+        let at = "2026-12-01T06:19:52Z";
+        let item = |text: &str| fi("r", "geminireset.app", ProviderKind::Antigravity, text, at, "official");
+        let upcoming = |text| extract_upcoming_reset_from_feed_item(&item(text), ProviderKind::Antigravity, dt(at));
+        for text in [
+            "Limits have been reset around 4pm PT.", "Reset is done around 4pm PT.", "We've reset limits at 4pm PT.",
+            "Limits were reset. We'll post details tomorrow at 7pm PT.", "Reset in a Gemini session. Details at 4pm PT.",
+            "Yesterday's global reset at 4pm PT was the last one this week.", "Reset at 4pm PT yesterday.",
+        ] {
+            assert!(is_immediate_official_reset(&item(text)));
+            assert!(upcoming(text).is_none(), "{text}");
+        }
+        let next = "Global reset at 4pm PT";
+        assert!(!is_immediate_official_reset(&item(next)));
+        assert_eq!(upcoming(next).unwrap().target_at, Some(dt("2026-12-02T00:00:00Z")));
+        for both in [
+            "Limits were reset around 4pm PT. The next one is scheduled for tomorrow at 7pm PT.",
+            "Limits were reset, and the next one is scheduled for tomorrow at 7pm PT.",
+            "Reset is done, next reset tomorrow at 7pm PT.",
+        ] {
+            assert_eq!(upcoming(both).unwrap().target_at, Some(dt("2026-12-02T03:00:00Z")), "{both}");
         }
     }
 

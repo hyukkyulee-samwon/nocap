@@ -1,7 +1,7 @@
 import { createElement, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ChatItem } from './types';
-import ChatItemRenderer, { chatTree, cliSwitch, sameActivityGroup, sameItemNode } from './components/studio/ChatItemRenderer';
+import ChatItemRenderer, { attachmentImageView, chatTree, cliSwitch, sameActivityGroup, sameItemNode } from './components/studio/ChatItemRenderer';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; toContain(expected: unknown): void; not: BunMatchers; }
 interface BunTestApi { describe(name: string, fn: () => void): void; test: (name: string, fn: () => void) => void; expect(actual: unknown): BunMatchers; }
@@ -17,6 +17,16 @@ const cliChange = (from: unknown, to: unknown) => make('switch', { kind: 'artifa
 const html = (items: ChatItem[], props: Partial<ComponentProps<typeof ChatItemRenderer>> = {}) => renderToStaticMarkup(createElement(ChatItemRenderer, { items, provider: 'claude', ko: false, streaming: false, ...props }));
 const separators = (markup: string) => Array.from(markup.matchAll(/<div role="separator" aria-label="([^"]*)".*?<\/div>/g), m => ({ label: m[1], text: m[0].replace(/<[^>]*>/g, '') }));
 const count = (text: string, part: string) => text.split(part).length - 1;
+
+test('images without a preview keep the file card and only unavailable images show the broken card', () => {
+  const errors = new Map([['photo.heic', 'no-preview'], ['scan.tiff', 'no-preview'], ['gone.png', 'failed']] as const);
+  expect(attachmentImageView('image', 'ok.png', errors)).toBe('image');
+  expect(attachmentImageView('image', 'photo.heic', errors)).toBe('file');
+  expect(attachmentImageView('image', 'scan.tiff', errors)).toBe('file');
+  expect(attachmentImageView('image', 'gone.png', errors)).toBe('broken');
+  expect(attachmentImageView('image', undefined, errors)).toBe('file');
+  expect(attachmentImageView('document', 'notes.pdf', errors)).toBe('file');
+});
 
 describe('memo comparators', () => {
   const agents = Array.from({ length: 50 }, (_, i) => agent('s' + i, { status: 'in_progress' }));

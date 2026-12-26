@@ -2183,7 +2183,7 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
             val file = when (summary.files.size) {
                 0 -> title
                 1 -> ToolCallRules.shortPath(summary.files[0])
-                else -> stringResource(R.string.diff_files, summary.files.size)
+                else -> pluralStringResource(R.plurals.diff_files, summary.files.size, summary.files.size)
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}, isWorking) {}

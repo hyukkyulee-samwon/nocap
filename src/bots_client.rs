@@ -184,6 +184,85 @@ async fn decode_http_error(resp: reqwest::Response, ko: bool) -> String {
     }
 }
 
+/// Why a bot's work was not merged, in the words of `botWorktreeError` in the web UI.
+fn refused_merge_text(raw: &str, ko: bool) -> Option<String> {
+    let (code, detail) = raw.split_once(": ").unwrap_or((raw, ""));
+    let named = |name: &str| (!name.is_empty() && name != "[path]").then(|| name.to_owned());
+    if code == "base_branch_not_checked_out" {
+        let base = detail.strip_prefix("check out ").and_then(|s| s.strip_suffix(" first")).and_then(named);
+        return Some(match base {
+            Some(base) if ko => format!("먼저 {base} 브랜치를 체크아웃해 주세요."),
+            Some(base) => format!("Check out {base} first."),
+            None => pick(ko, "기준 브랜치를 먼저 체크아웃해 주세요.", "Check out the base branch first.").into(),
+        });
+    }
+    let text = match code {
+        "base_branch_unknown" => pick(ko,
+            "이 작업이 시작된 브랜치를 알 수 없어 병합하지 않았습니다. 브랜치는 그대로 있으니 Git에서 직접 병합해 주세요.",
+            "Not merged: nocap does not know which branch this work was started from. The branch is still there; merge it yourself with git."),
+        "invalid_base_branch" => pick(ko,
+            "병합 대상 브랜치가 올바르지 않아 병합하지 않았습니다. Git에서 대상 브랜치를 확인해 주세요.",
+            "Not merged: invalid destination branch. Check the branch in Git."),
+        "base_dirty" if detail == "git status failed" => pick(ko,
+            "병합 대상 브랜치의 상태를 확인하지 못해 병합하지 않았습니다. Git 상태를 확인한 뒤 다시 시도해 주세요.",
+            "Not merged: could not check the destination. Check git status and retry."),
+        "base_dirty" => pick(ko,
+            "병합하지 않았습니다. 병합 대상 브랜치를 체크아웃한 폴더에서 변경 사항을 커밋하거나 스태시한 뒤 다시 시도해 주세요.",
+            "Not merged: commit or stash changes where the destination branch is checked out, then retry."),
+        "would_overwrite_ignored" => pick(ko,
+            "병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요.",
+            "Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry."),
+        "merge_conflict" => pick(ko,
+            "충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요.",
+            "Merge canceled. Resolve the conflicts in Git and retry."),
+        "merge_signing_failed" => pick(ko,
+            "병합 커밋에 서명하지 못해 병합하지 않았습니다. GPG 설정을 확인하거나 터미널에서 병합해 주세요.",
+            "Not merged: the merge commit could not be signed. Check your GPG setup, or merge in a terminal."),
+        "merge_failed" => pick(ko,
+            "병합하지 못했습니다. Git 상태를 확인하거나 터미널에서 병합해 주세요.",
+            "Merge failed. Check git status or merge in a terminal."),
+        "worktree_sensitive_only" => pick(ko,
+            "민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요.",
+            "Not merged: only sensitive files remain. Review them in the worktree."),
+        "worktree_dirty" => pick(ko,
+            "병합하지 않았습니다. 워크트리의 Git 상태와 변경 사항을 확인한 뒤 다시 시도해 주세요.",
+            "Not merged. Check git status and review the worktree changes before retrying."),
+        "worktree_autocommit_failed" => pick(ko,
+            "변경 사항을 자동으로 커밋하지 못해 병합하지 않았습니다. 워크트리에서 직접 커밋한 뒤 다시 시도해 주세요.",
+            "Not merged: automatic commit failed. Commit the changes in the worktree and retry."),
+        "tampered_worktree_gitfile" => pick(ko,
+            "워크트리의 Git 정보가 바뀌어 있어 병합하지 않고 워크트리와 브랜치를 삭제했습니다.",
+            "Not merged: the worktree's Git metadata had been changed, so nocap deleted the worktree and its branch."),
+        "not_a_nocap_worktree" => pick(ko,
+            "nocap 워크트리인지 확인할 수 없어 병합하지 않았습니다. Git에서 브랜치를 확인해 주세요.",
+            "Not merged: could not verify the nocap worktree. Check the branch in Git."),
+        "worktree_not_found" | "cwd_not_found" => pick(ko,
+            "워크트리 폴더를 찾지 못해 병합하지 않았습니다. Git에서 브랜치를 확인해 주세요.",
+            "Not merged: worktree folder not found. Check the branch in Git."),
+        "worktree_create_failed" => pick(ko,
+            "임시 워크트리를 만들지 못해 병합하지 않았습니다. 폴더 권한과 디스크 공간을 확인해 주세요.",
+            "Not merged: could not create a temporary worktree. Check folder permissions and disk space."),
+        "not_a_git_repo" | "git_repo_has_no_commits" => pick(ko,
+            "병합할 저장소나 커밋을 찾지 못했습니다. Git에서 저장소와 커밋을 확인해 주세요.",
+            "Not merged: check that the folder is a Git repository with commits."),
+        "git_unavailable" => pick(ko,
+            "Git을 사용할 수 없어 병합하지 않았습니다. Git이 정상적으로 실행되는지 확인한 뒤 다시 시도해 주세요.",
+            "Not merged: Git is unavailable. Check that Git runs and retry."),
+        "worktree_inspection_failed" => pick(ko,
+            "워크트리 상태를 확인하지 못해 병합하지 않았습니다. Git 상태를 확인한 뒤 다시 시도해 주세요.",
+            "Not merged: could not inspect the worktree. Check git status and retry."),
+        _ => return None,
+    };
+    // The daemon may put [path] in place of a nested path and the punctuation after it.
+    let files = matches!(code, "merge_conflict" | "would_overwrite_ignored")
+        .then(|| [" merge aborted", " nothing was merged"].iter().find_map(|end| detail.split_once(end)).map_or(detail, |(files, _)| files))
+        .and_then(|files| named(files.trim_end_matches(';')));
+    Some(match files {
+        Some(files) => format!("{text} · {files}"),
+        None => text.to_owned(),
+    })
+}
+
 /// Redacts secrets via Vault patterns, strips control characters, and truncates
 /// on a safe UTF-8 scalar boundary.
 pub fn sanitize_and_truncate(raw: &str, max_chars: usize) -> String {
@@ -562,8 +641,10 @@ impl GateDenyReason {
             (Self::BelowProtectedCapacity, false) => {
                 "Surplus quota below Protected Capacity + safety margin".into()
             }
-            (Self::StaleQuota, true) => "쿼터 동기화 데이터가 오래됨 (새로고침 필요)".into(),
-            (Self::StaleQuota, false) => "Quota snapshot is stale (refresh required)".into(),
+            (Self::StaleQuota, _) => pick(ko,
+                "쿼터 정보가 오래되었습니다. 실제 실행 시 먼저 쿼터를 새로고침한 뒤 다시 확인합니다.",
+                "Quota data is stale. A real run refreshes quota first, then checks again.",
+            ).into(),
             (Self::UnknownQuota, true) => "쿼터 잔여량을 확인할 수 없음".into(),
             (Self::UnknownQuota, false) => "Quota remaining percentage is unknown".into(),
             (Self::Session5hHeadroomLow, true) => "5시간 세션 창 여유량 부족".into(),
@@ -828,7 +909,11 @@ impl NeedsYouAction {
         }
     }
 
-    pub fn tg_button_text(&self) -> String {
+    pub fn tg_button_text(&self, item: &NeedsYouItem) -> String {
+        // Older worktree items still carry a neutral dismiss label.
+        if self.id == "dismiss" && let Some(label) = item.confirm_label(&self.id, true) {
+            return label.to_owned();
+        }
         let icon = match self.style {
             NeedsYouActionStyle::Primary => "✅ ",
             NeedsYouActionStyle::Danger => "🗑️ ",
@@ -870,6 +955,15 @@ impl NeedsYouItem {
                 .worktree_branch
                 .as_deref()
                 .is_some_and(|b| !b.trim().is_empty())
+    }
+
+    fn confirm_label(&self, action_id: &str, ko: bool) -> Option<&'static str> {
+        match action_id {
+            "merge_worktree" => Some(pick(ko, "✅ 워크트리 병합", "✅ Merge worktree")),
+            "discard_worktree" if self.has_worktree() => Some(pick(ko, "🗑️ 워크트리 폐기", "🗑️ Discard worktree")),
+            "dismiss" if self.has_worktree() => Some(pick(ko, "🗑️ 닫고 삭제", "🗑️ Dismiss and delete")),
+            _ => None,
+        }
     }
 }
 
@@ -981,7 +1075,7 @@ fn ko_weekday(wd: Weekday) -> &'static str {
 
 fn fmt_local_time(dt: DateTime<Utc>, ko: bool) -> String {
     let local: DateTime<Local> = dt.with_timezone(&Local);
-    let tz = advisor::local_tz_short();
+    let tz = advisor::local_tz_short_for_offset(local.offset().local_minus_utc());
     if ko {
         format!(
             "{}. {}. ({}) {} {tz}",
@@ -1124,7 +1218,7 @@ pub fn resolve_needs_you_callback<'a>(
             for item in items {
                 let has_wt = item.has_worktree();
                 for act in &item.suggested_actions {
-                    if has_wt && act.id == "acknowledge" {
+                    if (has_wt && act.id == "acknowledge") || act.id.starts_with("confirm:") {
                         continue;
                     }
                     if needs_you_callback_data(&item.id, &act.id) == callback_data {
@@ -1137,6 +1231,12 @@ pub fn resolve_needs_you_callback<'a>(
                     }
                     if needs_you_callback_data(&item.id, fallback) == callback_data {
                         return Some((item, fallback.to_owned()));
+                    }
+                    if item.confirm_label(fallback, true).is_some() {
+                        let confirmed = format!("confirm:{fallback}");
+                        if needs_you_callback_data(&item.id, &confirmed) == callback_data {
+                            return Some((item, confirmed));
+                        }
                     }
                 }
             }
@@ -1436,12 +1536,14 @@ pub async fn post_respond_needs_you_at(
             action_id: action_trimmed.to_owned(),
             note: clean_note,
         })
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(180)) // a merge in a large repository, or one that waits for a signature
         .send()
         .await
         .map_err(|e| format_daemon_error(base_url, e, ko))?;
     if !resp.status().is_success() {
-        return Err(decode_http_error(resp, ko).await);
+        let error = decode_http_error(resp, ko).await;
+        let raw = error.split_once(if ko { " · " } else { ": " }).map_or(error.as_str(), |(_, raw)| raw);
+        return Err(refused_merge_text(raw, ko).unwrap_or(error));
     }
     let val = resp
         .json::<Value>()
@@ -1729,7 +1831,7 @@ pub fn format_trigger_run_text(
         }
         TriggerBotRunResult::ConcurrencyLimited => {
             if ko {
-                format!("⏳ 전역 동시 실행 한도에 도달하여 대기 중입니다: {safe_name} ({bot_id})")
+                format!("⏳ 전역 동시 실행 한도에 도달해 실행하지 않았습니다. 다른 봇의 실행이 끝난 뒤 다시 시도해 주세요. {safe_name} ({bot_id})")
             } else {
                 format!("Global bot concurrency limit reached: {safe_name} ({bot_id})")
             }
@@ -1810,6 +1912,20 @@ pub fn format_bot_runs_text(
     out.trim_end().to_owned()
 }
 
+fn needs_you_deadline(item: &NeedsYouItem, dt: DateTime<Utc>, ko: bool) -> String {
+    let (cd, tm) = (fmt_countdown(dt, ko), fmt_local_time(dt, ko));
+    match (item.status == NeedsYouStatus::Pending && item.has_worktree(), ko) {
+        // The countdown of the last minute is a word ("임박" / "due now") that fits neither sentence below.
+        (true, _) if (dt - Utc::now()).num_minutes() <= 0 => {
+            format!("{} ({tm})", pick(ko, "곧 변경 사항 자동 삭제", "changes about to be deleted"))
+        }
+        (true, true) => format!("{cd} 뒤 변경 사항 자동 삭제 ({tm})"),
+        (true, false) => format!("changes deleted in {cd} ({tm})"),
+        (false, true) => format!("{cd} 남음 ({tm})"),
+        (false, false) => format!("expires in {cd} ({tm})"),
+    }
+}
+
 pub fn format_needs_you_text(list: &NeedsYouListResponse, lang: &str) -> String {
     let ko = is_ko(lang);
     if list.items.is_empty() {
@@ -1831,13 +1947,7 @@ pub fn format_needs_you_text(list: &NeedsYouListResponse, lang: &str) -> String 
     for item in &list.items {
         let exp = item
             .expires_at
-            .map(|dt| {
-                if ko {
-                    format!(" · {} 남음 ({})", fmt_countdown(dt, true), fmt_local_time(dt, true))
-                } else {
-                    format!(" · expires in {} ({})", fmt_countdown(dt, false), fmt_local_time(dt, false))
-                }
-            })
+            .map(|dt| format!(" · {}", needs_you_deadline(item, dt, ko)))
             .unwrap_or_default();
         let _ = writeln!(
             out,
@@ -2047,7 +2157,7 @@ pub fn build_needs_you_item_keyboard(item: &NeedsYouItem) -> Option<Value> {
             .iter()
             .map(|act| {
                 json!({
-                    "text": act.tg_button_text(),
+                    "text": act.tg_button_text(item),
                     "callback_data": needs_you_callback_data(&item.id, &act.id),
                 })
             })
@@ -2082,7 +2192,7 @@ pub fn format_needs_you_telegram_html_and_keyboard(
         let sid = escape_html(short_id(&item.id));
         let exp = item
             .expires_at
-            .map(|dt| format!(" · ⏳ {} 남음 ({})", fmt_countdown(dt, true), fmt_local_time(dt, true)))
+            .map(|dt| format!(" · ⏳ {}", needs_you_deadline(item, dt, true)))
             .unwrap_or_default();
         let _ = writeln!(
             out,
@@ -2123,7 +2233,7 @@ pub fn format_needs_you_telegram_html_and_keyboard(
                     .iter()
                     .map(|act| {
                         json!({
-                            "text": format!("#{} {}", idx + 1, act.tg_button_text()),
+                            "text": format!("#{} {}", idx + 1, act.tg_button_text(item)),
                             "callback_data": needs_you_callback_data(&item.id, &act.id),
                         })
                     })
@@ -2257,6 +2367,34 @@ pub async fn try_handle_telegram_bot_command_at(
     Some(reply)
 }
 
+fn telegram_worktree_confirmation(
+    item: &NeedsYouItem,
+    action_id: &str,
+    ko: bool,
+) -> Option<(String, Option<Value>)> {
+    let label = item.confirm_label(action_id, ko)?;
+    let title = escape_html(&sanitize_and_truncate(&item.title, 100));
+    let branch = item.worktree_branch.as_deref().filter(|s| !s.trim().is_empty())
+        .map(|s| format!("\n<code>{}</code>", escape_html(&sanitize_and_truncate(s, 100))))
+        .unwrap_or_default();
+    let warning = if action_id == "merge_worktree" {
+        pick(ko,
+            "이 작업이 시작된 브랜치에 병합한 뒤 이 워크트리를 삭제합니다. 커밋되지 않은 민감 파일(.env, 키, .claude/ 등)과 Git 무시 파일은 병합되지 않고 함께 삭제됩니다.",
+            "Merges into the branch this work was started from, then deletes this worktree. Uncommitted sensitive files (.env, keys, .claude/ and similar) and git-ignored files are not merged and are deleted with it.")
+    } else {
+        pick(ko,
+            "이 워크트리와 병합되지 않은 변경을 삭제합니다. 여기서는 되돌릴 수 없습니다.",
+            "Deletes this worktree and its unmerged changes. This can't be undone here.")
+    };
+    let question = pick(ko, "계속할까요?", "Continue?");
+    let html = format!("<b>{title}</b>{branch}\n\n{warning}\n{question}");
+    let keyboard = json!({ "inline_keyboard": [[
+        { "text": label, "callback_data": needs_you_callback_data(&item.id, &format!("confirm:{action_id}")) },
+        { "text": pick(ko, "취소", "Cancel"), "callback_data": "cb:needs_you" }
+    ]] });
+    Some((html, Some(keyboard)))
+}
+
 pub async fn try_handle_telegram_bot_callback(
     client: &Client,
     cfg: &TelegramSettings,
@@ -2321,7 +2459,11 @@ pub async fn try_handle_telegram_bot_callback_at(
                     Some(quick_actions_keyboard()),
                 ));
             };
-            match post_respond_needs_you_at(client, base_url, &item.id, &action_id, None, true).await {
+            if let Some(question) = telegram_worktree_confirmation(item, action_id.trim(), true) {
+                return Some(question);
+            }
+            let action_id = action_id.strip_prefix("confirm:").unwrap_or(&action_id);
+            match post_respond_needs_you_at(client, base_url, &item.id, action_id, None, true).await {
                 Ok(resp) => (
                     truncate_html_safe(&escape_html(&format_respond_needs_you_text(&resp, "ko"))),
                     Some(quick_actions_keyboard()),
@@ -2819,6 +2961,44 @@ mod tests {
     }
 
     #[test]
+    fn bot_times_use_the_offset_at_the_displayed_date() {
+        use chrono::TimeZone;
+        for month in [1, 7] {
+            let dt = Utc.with_ymd_and_hms(2030, month, 15, 12, 0, 0).unwrap();
+            let tz = advisor::local_tz_short_for_offset(dt.with_timezone(&Local).offset().local_minus_utc());
+            for ko in [false, true] {
+                assert!(fmt_local_time(dt, ko).ends_with(&format!(" {tz}")));
+            }
+        }
+    }
+
+    #[test]
+    fn only_pending_worktrees_warn_that_changes_will_be_deleted() {
+        let mut list = NeedsYouListResponse { items: vec![sample_needs_you("pending")], pending_count: 1 };
+        let dt = list.items[0].expires_at.unwrap();
+        let ko_suffix = format!(" 뒤 변경 사항 자동 삭제 ({})", fmt_local_time(dt, true));
+        let en = format_needs_you_text(&list, "en");
+        assert!(en.contains(" · changes deleted in ") && en.contains(&format!("({})", fmt_local_time(dt, false))));
+        assert!(format_needs_you_text(&list, "ko").contains(&ko_suffix));
+        let (html, _) = format_needs_you_telegram_html_and_keyboard(&list, false);
+        assert!(html.contains(" · ⏳ ") && html.contains(&ko_suffix));
+        list.items[0].expires_at = Some(Utc::now());
+        assert!(format_needs_you_text(&list, "en").contains(" · changes about to be deleted ("));
+        assert!(format_needs_you_text(&list, "ko").contains(" · 곧 변경 사항 자동 삭제 ("));
+        list.items[0].expires_at = Some(dt);
+
+        list.items[0].worktree_branch = None;
+        assert!(format_needs_you_telegram_html_and_keyboard(&list, false).0.contains(" 남음 ("));
+        assert!(format_needs_you_text(&list, "en").contains(" · expires in "));
+        assert!(format_needs_you_text(&list, "ko").contains(" 남음 ("));
+        list.items[0].worktree_path = Some("fixture".into());
+        list.items[0].status = NeedsYouStatus::Resolved;
+        list.pending_count = 0;
+        assert!(format_needs_you_text(&list, "en").contains(" · expires in "));
+        assert!(format_needs_you_text(&list, "ko").contains(" 남음 ("));
+    }
+
+    #[test]
     fn cli_parser_supports_all_subcommands_languages_and_rejects_bad_flags() {
         let parse = |raw: &str| {
             let v: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
@@ -2904,6 +3084,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&a).unwrap(), json!("session_5h_headroom_low"));
         assert!(trap.describe(false).contains("Banked Reset trap"));
         assert!(trap.describe(true).contains("리셋권 착시"));
+        assert!(GateDenyReason::StaleQuota.describe(false).contains("real run refreshes quota first"));
+        assert!(GateDenyReason::StaleQuota.describe(true).contains("실제 실행 시 먼저"));
 
         let t1: QuotaTriggerMode = serde_json::from_value(json!({"kind": "idle_5h"})).unwrap();
         let t2: QuotaTriggerMode = serde_json::from_value(json!({"kind": "idle5h"})).unwrap();
@@ -2935,6 +3117,48 @@ mod tests {
                 parse_loopback_base_url(non_loopback).is_none(),
                 "must reject non-loopback override {non_loopback}"
             );
+        }
+    }
+
+    #[test]
+    fn concurrency_limited_manual_run_is_not_queued() {
+        let message = format_trigger_run_text("Docs", "bot-1", &TriggerBotRunResult::ConcurrencyLimited, "ko");
+        assert!(message.contains("전역 동시 실행 한도에 도달해 실행하지 않았습니다. 다른 봇의 실행이 끝난 뒤 다시 시도해 주세요."));
+        assert!(!message.contains("대기 중"));
+    }
+
+    #[test]
+    fn telegram_needs_confirmation_for_merge_and_worktree_deletion_only() {
+        let mut item = sample_needs_you("ny-1");
+        for has_worktree in [true, false] {
+            if !has_worktree {
+                item.worktree_branch = None;
+            }
+            for (action, expected) in [
+                ("merge_worktree", true),
+                ("dismiss", has_worktree),
+                ("discard_worktree", has_worktree),
+                ("acknowledge", false),
+                ("snooze_4h", false),
+            ] {
+                assert_eq!(telegram_worktree_confirmation(&item, action, false).is_some(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_bot_stays_running_in_clients_until_its_run_finishes() {
+        let spec = crate::bots::BotSpec { id: "bot-1".into(), enabled: false, ..Default::default() };
+        let mut rt = crate::bots::BotRuntimeState { active_run_id: Some("run-1".into()), ..Default::default() };
+        for (status, label) in [(BotStatus::Running, "[running]"), (BotStatus::Paused, "[paused]")] {
+            let bot: BotView = serde_json::from_value(json!(rt.to_view(spec.clone(), 0))).unwrap();
+            assert!(!bot.spec.enabled);
+            assert_eq!(bot.status, status);
+            let list = BotsListResponse { bots: vec![bot], ..Default::default() };
+            assert!(format_bots_list_text(&list, "en").contains(label));
+            let (_, keyboard) = format_bots_telegram_html_and_keyboard(&list, true);
+            assert!(!keyboard.unwrap().to_string().contains(&bot_run_callback_data("bot-1")));
+            rt.active_run_id = None;
         }
     }
 
@@ -3025,9 +3249,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_merge_says_why_in_words() {
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let error = answer.clone();
+        let app = Router::new()
+            .route("/api/bots/needs-you", get(|| async {
+                Json(NeedsYouListResponse { items: vec![sample_needs_you("ny-item-0001")], pending_count: 1 })
+            }))
+            .route("/api/bots/needs-you/{item_id}/respond", post(move || async move {
+                (StatusCode::CONFLICT, Json(json!({ "error": *error.lock().unwrap() })))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let cfg = TelegramSettings { enabled: true, chat_id: Some(4242), allow_remote_commands: true, ..Default::default() };
+        let press = needs_you_callback_data("ny-item-0001", "confirm:merge_worktree");
+        let respond = ["respond", "ny-item-0001", "merge_worktree"].map(str::to_owned);
+        let client = Client::new();
+        for (raw, ko, en) in [
+            ("merge_conflict: app.ts, lib.ts; merge aborted, main is unchanged",
+                "충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요. · app.ts, lib.ts",
+                "Merge canceled. Resolve the conflicts in Git and retry. · app.ts, lib.ts"),
+            ("merge_conflict: [path] merge aborted, main is unchanged",
+                "충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요.",
+                "Merge canceled. Resolve the conflicts in Git and retry."),
+            ("base_branch_not_checked_out: check out feature first",
+                "먼저 feature 브랜치를 체크아웃해 주세요.", "Check out feature first."),
+            ("git_unavailable",
+                "Git을 사용할 수 없어 병합하지 않았습니다. Git이 정상적으로 실행되는지 확인한 뒤 다시 시도해 주세요.",
+                "Not merged: Git is unavailable. Check that Git runs and retry."),
+            ("Item is already resolved", "HTTP 409 Conflict · Item is already resolved", "HTTP 409 Conflict: Item is already resolved"),
+        ] {
+            *answer.lock().unwrap() = raw.to_owned();
+            let (html, _) = try_handle_telegram_bot_callback_at(&client, &base_url, &cfg, 4242, &press).await.unwrap();
+            assert_eq!(html, format!("❌ 결정 처리 실패: {ko}"));
+            let cli = execute_bots_cli_at(&client, &base_url, &parse_bots_cli_args(&respond, "en").unwrap()).await;
+            assert_eq!(cli.unwrap_err(), en);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn loopback_cli_mcp_and_telegram_dispatch_end_to_end() {
         let bot = sample_bot("bot-health-01", "Test & Build Health", BotStatus::Idle);
-        let ny = sample_needs_you("ny-item-0001");
+        let mut ny = sample_needs_you("ny-item-0001");
+        ny.suggested_actions.push(NeedsYouAction {
+            id: "dismiss".into(),
+            label_en: "Dismiss".into(),
+            label_ko: "닫기".into(),
+            style: NeedsYouActionStyle::Secondary,
+        });
+        let (responded, mut responses) = tokio::sync::mpsc::unbounded_channel();
 
         let bot_for_list = bot.clone();
         let ny_for_list = ny.clone();
@@ -3156,6 +3428,7 @@ mod tests {
                 "/api/bots/needs-you/{item_id}/respond",
                 post(
                     move |AxumPath(item_id): AxumPath<String>, Json(req): Json<RespondNeedsYouRequest>| {
+                        responded.send((item_id.clone(), req.action_id.clone())).unwrap();
                         let mut item = ny_for_resp.clone();
                         async move {
                             item.id = item_id;
@@ -3365,11 +3638,34 @@ mod tests {
             "worktree item callback resolver must reject acknowledge hash"
         );
 
-        let (ny_reply, _) =
-            try_handle_telegram_bot_callback_at(&client, &base_url, &cfg, 4242, &ny_cb)
+        let (_, inbox) = try_handle_telegram_bot_command_at(&client, &base_url, &cfg, 4242, "/needs_you")
+            .await.unwrap();
+        assert_eq!(inbox.unwrap()["inline_keyboard"][1][0]["text"], "#1 🗑️ 닫고 삭제");
+        assert_eq!(notif_kb["inline_keyboard"][1][0]["text"], "🗑️ 닫고 삭제");
+        for (action, first_cb) in [
+            ("merge_worktree", ny_cb),
+            ("dismiss", needs_you_callback_data(&ny.id, "dismiss")),
+            ("discard_worktree", format!("bot_ny:{}:discard_worktree", ny.id)),
+        ] {
+            let (question, keyboard) =
+                try_handle_telegram_bot_callback_at(&client, &base_url, &cfg, 4242, &first_cb)
+                    .await.unwrap();
+            assert!(responses.try_recv().is_err(), "{action} acted on the first press");
+            assert!(question.contains("&lt;fix&gt;&amp;test") && question.contains("nocap/bot-alpha-fix"));
+            assert!(question.contains(if action == "merge_worktree" { "민감 파일" } else { "병합되지 않은 변경" }));
+            let keyboard = keyboard.unwrap();
+            let row = &keyboard["inline_keyboard"][0];
+            let confirm = row[0]["callback_data"].as_str().unwrap();
+            assert_eq!(confirm, needs_you_callback_data(&ny.id, &format!("confirm:{action}")));
+            assert_eq!(row[1]["text"], "취소");
+            assert_eq!(row[1]["callback_data"], "cb:needs_you");
+            let (ny_reply, _) = try_handle_telegram_bot_callback_at(&client, &base_url, &cfg, 4242, confirm)
                 .await
                 .unwrap();
-        assert!(ny_reply.contains("결정 처리 완료") && ny_reply.contains("merge_worktree"));
+            assert_eq!(responses.try_recv().unwrap(), (ny.id.clone(), action.to_owned()));
+            assert!(responses.try_recv().is_err());
+            assert!(ny_reply.contains("결정 처리 완료") && ny_reply.contains(action));
+        }
 
         cfg.allow_remote_commands = false;
         assert!(

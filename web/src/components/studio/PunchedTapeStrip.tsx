@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { ApprovalRequest, ChatItem, JsonValue, ThreadRunStatus } from '../../types';
+import { isChangePhase, phaseOf } from './itemPhase';
 
 type Phase = 'PLAN' | 'READ' | 'EDIT' | 'TEST' | 'REPLY';
 const toolPhase = (it: ChatItem): Phase | undefined => {
@@ -17,11 +18,20 @@ const toolPhase = (it: ChatItem): Phase | undefined => {
 
 function collectFiles(item: ChatItem, files: Set<string>) {
   const record = (v?: JsonValue) => v && typeof v === 'object' && !Array.isArray(v) ? v : undefined;
-  const meta = record(item.metadata), input = record(meta?.input) ?? record(meta?.tool_input);
-  const paths = [meta?.path, meta?.file_path, input?.file_path, input?.path, record(meta?.tool_use_result)?.filePath];
-  if (Array.isArray(meta?.changes)) for (const c of meta.changes) paths.push(record(c)?.path);
-  for (const match of (item.diff ?? item.text).matchAll(/^\+\+\+ (?:b\/)?([^\t\n]+)/gm)) paths.push(match[1]);
+  const meta = record(item.metadata), result = record(meta?.tool_use_result);
+  const input = record(meta?.input) ?? record(meta?.tool_input) ?? (meta?.tool_result ? record(record(meta.block)?.input) : undefined);
+  const paths = [result?.filePath ?? meta?.path ?? meta?.file_path ?? input?.file_path ?? input?.path];
+  if (Array.isArray(meta?.changes)) for (const change of meta.changes) {
+    const c = record(change), kind = record(c?.kind);
+    paths.push(kind?.move_path ?? kind?.movePath ?? c?.path);
+  }
   for (const p of paths) if (typeof p === 'string' && p && p !== '/dev/null') files.add(p);
+  // Native paths win. Otherwise read paired headers, including the old path on deletion.
+  if (files.size) return;
+  for (const [, from, to] of (item.diff ?? item.text).matchAll(/^--- ([^\t\r\n]+)(?:\t[^\n]*)?\r?\n\+\+\+ ([^\t\r\n]+)/gm)) {
+    const path = to === '/dev/null' ? from.replace(/^a\//, '') : to.replace(/^b\//, '');
+    if (path && path !== '/dev/null') files.add(path);
+  }
 }
 
 const itemFacts = new WeakMap<ChatItem, { phase?: Phase; files?: Set<string> }>();
@@ -29,7 +39,7 @@ function factsOf(item: ChatItem) {
   let facts = itemFacts.get(item);
   if (!facts) {
     facts = { phase: toolPhase(item) };
-    if (facts.phase === 'EDIT') collectFiles(item, facts.files = new Set<string>());
+    if (facts.phase === 'EDIT' && isChangePhase(phaseOf(item.status))) collectFiles(item, facts.files = new Set<string>());
     itemFacts.set(item, facts);
   }
   return facts;
@@ -42,7 +52,7 @@ const TapeCell = memo(function TapeCell({ id, phase, label, active, cell, onSele
 });
 
 export type TapeSelection = { id: string };
-export function TapeAnchor({ selected, children }: { selected?: TapeSelection; children: ReactNode }) {
+export function TapeAnchor({ selected, className = '', children }: { selected?: TapeSelection; className?: string; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!selected) return;
@@ -52,7 +62,7 @@ export function TapeAnchor({ selected, children }: { selected?: TapeSelection; c
     });
     return () => cancelAnimationFrame(frame);
   }, [selected]);
-  return <div ref={ref} tabIndex={-1} className="min-w-0 rounded-[7px] outline-none focus:ring-1 focus:ring-[var(--signal)]">{children}</div>;
+  return <div ref={ref} tabIndex={-1} className={'min-w-0 rounded-[7px] outline-none focus:ring-1 focus:ring-[var(--signal)] ' + className}>{children}</div>;
 }
 
 interface Props {

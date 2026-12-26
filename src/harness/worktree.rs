@@ -30,6 +30,9 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Status is polled and can say "unknown", so it gives up sooner.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(60);
+/// A merge that is killed halfway leaves a half-written checkout that `merge --abort` cannot undo, so this
+/// only ends one that hangs.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
 const STATUS_PARALLELISM: usize = 4;
 const SLUG_MAX: usize = 32;
 const SUFFIX_LEN: usize = 8;
@@ -122,10 +125,27 @@ fn git_bin() -> &'static str {
     BIN.get_or_init(|| if Path::new("/usr/bin/git").exists() { "/usr/bin/git" } else { "git" })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_GIT_CONFIG_GLOBAL: std::cell::RefCell<PathBuf> = std::cell::RefCell::new("/dev/null".into());
+}
+
 fn git_command() -> Command {
     let mut cmd = Command::new(git_bin());
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut paths: Vec<_> = std::env::split_paths(&path).collect();
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from) {
+        if !paths.contains(&dir) {
+            paths.push(dir);
+        }
+    }
+    if let Ok(path) = std::env::join_paths(paths) {
+        cmd.env("PATH", path);
+    }
     #[cfg(test)]
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    TEST_GIT_CONFIG_GLOBAL.with_borrow(|file| {
+        cmd.env("GIT_CONFIG_GLOBAL", file).env("GIT_CONFIG_NOSYSTEM", "1");
+    });
     cmd.args([
         "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null",
@@ -217,7 +237,8 @@ fn retry_with<T>(quick: bool, mut sleep: impl FnMut(Duration), mut run: impl FnM
             }
             GitFail::Failed | GitFail::Unavailable => None,
         };
-        let Some(wait) = wait.filter(|w| started.elapsed() + *w <= RETRY_BUDGET) else { return Err(fail) };
+        // On a busy Mac the first run alone can use up the budget. Its lock may be free by now.
+        let Some(wait) = wait.filter(|w| retries == 0 || started.elapsed() + *w <= RETRY_BUDGET) else { return Err(fail) };
         sleep(wait);
         retries += 1;
     }
@@ -234,7 +255,7 @@ pub(crate) fn is_transient(stderr: &str) -> bool {
     })
 }
 
-fn run_git(mut cmd: Command, limit: Duration) -> GitResult<String> {
+fn run_git_output(mut cmd: Command, limit: Duration) -> GitResult<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let deadline = Instant::now() + limit;
     let mut child = cmd
         .spawn()
@@ -244,6 +265,11 @@ fn run_git(mut cmd: Command, limit: Duration) -> GitResult<String> {
         let _ = child.wait();
         return Err(GitFail::Unavailable);
     };
+    Ok((status, out, err))
+}
+
+fn run_git(cmd: Command, limit: Duration) -> GitResult<String> {
+    let (status, out, err) = run_git_output(cmd, limit)?;
     if status.success() {
         Ok(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']).to_owned())
     } else if is_transient(&String::from_utf8_lossy(&err)) {
@@ -869,6 +895,9 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
             }
             return Err(failed.into());
         }
+        if let Some(base) = repo.worktrees.iter().find(|w| Path::new(&w.path) == repo.toplevel).and_then(|w| w.branch.as_deref()) {
+            let _ = git_retry(&cwd, &["config", &format!("branch.{branch}.nocap-merge-base"), base], QUERY_TIMEOUT);
+        }
         let release_branch = || git_retry(&cwd, &["branch", "-d", &branch], QUERY_TIMEOUT);
         if unsafe { mkdirat(parent_dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
             let err = io::Error::last_os_error();
@@ -1047,20 +1076,130 @@ fn managed_worktrees(cwd: &Path, active: &HashMap<PathBuf, String>) -> Result<Ve
     }).collect())
 }
 
-/// Merges a clean nocap worktree's branch into `base` (default: the primary checkout's branch) where `base` is checked out.
-#[optimize(size)]
-pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
-    let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
-    let (repo, branch) = managed_checkout(&path, true)?;
+fn default_merge_base(repo: &Repo, branch: &str) -> Result<String> {
+    // Only exit 1 means a missing key/ref. A failed query must not redirect a merge.
+    let lookup = |args: &[&str]| -> Result<Option<String>> {
+        let mut cmd = git_command();
+        cmd.arg("-C").arg(&repo.root).args(args);
+        let (status, out, _) = run_git_output(cmd, QUERY_TIMEOUT).map_err(|_| GIT_UNAVAILABLE)?;
+        match status.code() {
+            Some(0) => Ok(Some(String::from_utf8(out).map_err(|_| "base_branch_unknown")?.trim_end_matches(['\n', '\r']).to_owned())),
+            Some(1) => Ok(None),
+            _ => Err(GIT_UNAVAILABLE.into()),
+        }
+    };
+    if let Some(base) = lookup(&["config", "--local", "--get", &format!("branch.{branch}.nocap-merge-base")])?
+        && lookup(&["show-ref", "--verify", "--quiet", &format!("refs/heads/{base}")])?.is_some()
+    {
+        return Ok(base);
+    }
+    let base = repo.worktrees.first().and_then(|w| w.branch.clone()).ok_or("base_branch_unknown")?;
+    let log = git(&repo.root, &["reflog", "show", "--format=%H", &format!("refs/heads/{branch}")], QUERY_TIMEOUT)
+        .ok_or("base_branch_unknown")?;
+    if let Some(start) = log.lines().next_back() {
+        git(&repo.root, &["merge-base", "--is-ancestor", start, &format!("refs/heads/{base}")], QUERY_TIMEOUT)
+            .ok_or("base_branch_unknown")?;
+    }
+    Ok(base)
+}
+
+fn checkout_required(base: &str) -> String {
+    format!("base_branch_not_checked_out: check out {base} first")
+}
+
+fn merge_target(repo: &Repo, branch: &str, base: Option<&str>) -> Result<(String, PathBuf)> {
     let base = match base.map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => b.to_owned(),
-        None => repo.worktrees.first().and_then(|w| w.branch.clone()).ok_or("base_branch_unknown")?,
+        None => default_merge_base(repo, branch)?,
     };
     if base == branch || base.starts_with('-') || git(&repo.root, &["check-ref-format", "--branch", &base], QUERY_TIMEOUT).is_none() {
         return Err("invalid_base_branch".into());
     }
+    // Git goes on listing a checkout whose folder was deleted by hand.
     let target = repo.worktrees.iter().find(|w| w.branch.as_deref() == Some(base.as_str()))
-        .map(|w| PathBuf::from(&w.path)).ok_or_else(|| format!("base_branch_not_checked_out: check out {base} first"))?;
+        .map(|w| PathBuf::from(&w.path)).filter(|p| p.is_dir()).ok_or_else(|| checkout_required(&base))?;
+    Ok((base, target))
+}
+
+pub(crate) fn worktree_merge_target(path: &Path) -> Result<(String, PathBuf)> {
+    let (repo, branch) = managed_checkout(path, false)?;
+    merge_target(&repo, &branch, None)
+}
+
+pub(crate) fn display_git_path(path: &str) -> String {
+    path.replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), "�")
+}
+
+fn check_ignored_overwrites(target: &Path, base: &str, branch: &str) -> Result<()> {
+    // Lossy UTF-8 conversion before the filesystem check could miss the file at risk.
+    fn paths(out: &[u8]) -> impl Iterator<Item = &Path> {
+        use std::os::unix::ffi::OsStrExt;
+        out.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| Path::new(std::ffi::OsStr::from_bytes(p)))
+    }
+    let diff = |args: &[&str]| -> Result<Vec<u8>> {
+        let mut cmd = git_command();
+        cmd.arg("-C").arg(target).args(["diff", "--name-only", "-z", "--no-renames"]).args(args).arg("--");
+        let (status, out, _) = run_git_output(cmd, QUERY_TIMEOUT).map_err(|_| "merge_failed")?;
+        if !status.success() { return Err("merge_failed".into()); }
+        Ok(out)
+    };
+    let changed = diff(&["--diff-filter=d", &format!("{base}...{branch}")])?;
+    let added = diff(&["--diff-filter=A", base, branch])?;
+    // Where the base has renamed a folder, git moves the files along that the branch added to it. Only the
+    // merged tree tells (git 2.38 and later); a merge with conflicts prints one as well and exits with 1.
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(target).args(["merge-tree", "--write-tree", "--no-messages", base, branch]);
+    let (status, out, _) = run_git_output(cmd, CHECKOUT_TIMEOUT).map_err(|_| "merge_failed")?;
+    let moved = match String::from_utf8_lossy(&out).lines().next() {
+        Some(tree) if matches!(status.code(), Some(0 | 1)) => diff(&["--diff-filter=A", base, tree])?,
+        _ => Vec::new(),
+    };
+    let changed: HashSet<_> = paths(&changed).collect();
+    let mut checked = HashSet::new();
+    let mut blocked = Vec::new();
+    for name in paths(&added).filter(|name| changed.contains(name)).chain(paths(&moved)) {
+        // Walk from the root so a symlink in a parent is itself checked, never followed.
+        let mut rel = PathBuf::new();
+        for part in name.components() {
+            rel.push(part);
+            let folder = match fs::symlink_metadata(target.join(&rel)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => return Err("merge_failed".into()),
+                Ok(m) if m.is_dir() && rel != name => continue,
+                Ok(m) => m.is_dir(),
+            };
+            if checked.insert(rel.clone()) {
+                let mut spec = std::ffi::OsString::from(":(top,icase,literal)");
+                spec.push(&rel);
+                let mut cmd = git_command();
+                cmd.arg("-C").arg(target).args(["ls-files", "-z"]);
+                // A folder that becomes a file can hold ignored files next to tracked ones, so ask for those.
+                if folder { cmd.arg("--others"); }
+                cmd.arg("--").arg(spec);
+                let listed = !run_git(cmd, QUERY_TIMEOUT).map_err(|_| "merge_failed")?.is_empty();
+                if listed == folder {
+                    blocked.push(display_git_path(&text(&rel)));
+                }
+            }
+            break;
+        }
+    }
+    if !blocked.is_empty() {
+        let mut names = blocked[..blocked.len().min(5)].join(", ");
+        if blocked.len() > 5 {
+            names.push_str(&format!(" (+{})", blocked.len() - 5));
+        }
+        return Err(format!("would_overwrite_ignored: {names}; nothing was merged"));
+    }
+    Ok(())
+}
+
+/// Merge where the requested branch (by default the worktree's starting branch) is checked out.
+#[optimize(size)]
+pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
+    let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
+    let (repo, branch) = managed_checkout(&path, true)?;
+    let (base, target) = merge_target(&repo, &branch, base)?;
     for (dir, what) in [(&repo.toplevel, "worktree_dirty"), (&target, "base_dirty")] {
         match dirty_count(dir) {
             Some(0) => {}
@@ -1073,18 +1212,33 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
     if ahead == "0" {
         return Ok(outcome(format!("{base} already contains {branch}")));
     }
+    check_ignored_overwrites(&target, &base, &branch)?;
     let mut args = vec!["merge", "--no-ff", "--no-edit"];
     let anonymous = git(&target, &["config", "user.email"], QUERY_TIMEOUT).is_none();
     if anonymous { args.splice(0..0, ["-c", "user.name=nocap", "-c", "user.email=nocap@localhost"]); }
     let message = format!("Merge {branch} into {base}");
     args.extend(["-m", &message, &branch]);
+    // The checkout may have switched branches while Git was inspecting the incoming paths.
+    match git_answer(&target, &["symbolic-ref", "--quiet", "HEAD"], QUERY_TIMEOUT) {
+        Ok(head) if head == format!("refs/heads/{base}") => {}
+        Err(GitFail::Contended | GitFail::Unavailable) => return Err(GIT_UNAVAILABLE.into()),
+        _ => return Err(checkout_required(&base)),
+    }
     // Not retried: a merge that failed partway may not be safe to repeat.
-    let merged = git(&target, &args, CHECKOUT_TIMEOUT);
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(&target).args(args);
+    let merged = run_git_output(cmd, MERGE_TIMEOUT);
     invalidate_cache(&repo.common_dir);
-    if merged.is_none() {
-        let conflicts = git(&target, &["diff", "--name-only", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
-        let _ = git_retry(&target, &["merge", "--abort"], CHECKOUT_TIMEOUT);
-        return Err(match conflicts.lines().collect::<Vec<_>>().join(", ") {
+    if !matches!(&merged, Ok((status, _, _)) if status.success()) {
+        let conflicts = git(&target, &["diff", "--name-only", "-z", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
+        let _ = git_retry(&target, &["merge", "--abort"], MERGE_TIMEOUT);
+        if let Ok((_, _, stderr)) = merged {
+            let err = String::from_utf8_lossy(&stderr);
+            if ["cannot run gpg", "gpg failed to sign", "failed to write commit object"].into_iter().any(|s| err.contains(s)) {
+                return Err("merge_signing_failed: could not sign the merge commit".into());
+            }
+        }
+        return Err(match conflicts.split_terminator('\0').map(display_git_path).collect::<Vec<_>>().join(", ") {
             c if c.is_empty() => format!("merge_failed: could not merge {branch} into {base}; merge aborted"),
             c => format!("merge_conflict: {c}; merge aborted, {base} is unchanged"),
         });
@@ -1218,6 +1372,14 @@ mod tests {
             Err(GitFail::Contended)
         });
         assert_eq!(done.unwrap(), "value");
+
+        let mut slow = true;
+        let done = retry_with(false, |_| {}, || {
+            if !std::mem::take(&mut slow) { return Ok("value"); }
+            thread::sleep(RETRY_BUDGET);
+            Err(GitFail::Contended)
+        });
+        assert_eq!(done.unwrap(), "value", "a slow first run is repeated once");
     }
 
     #[test]
@@ -1713,6 +1875,211 @@ mod tests {
         assert_eq!(prune_orphan_worktrees(Path::new(&live.path), &active).unwrap(), vec![clean.path.clone()]);
         assert!(!Path::new(&clean.path).exists() && Path::new(&dirty.path).join("wip.txt").is_file() && Path::new(&live.path).is_dir());
         assert_eq!(list_managed_worktrees(&t.0, &HashMap::new()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn merge_returns_to_the_linked_checkout_where_the_work_started() {
+        let main = Temp::repo();
+        main.git(&["branch", "-M", "main"]);
+        let before = main.git(&["rev-parse", "HEAD"]);
+        let feature = Temp::new();
+        main.git(&["worktree", "add", "-b", "feature", feature.path()]);
+        fs::write(feature.0.join("unfinished.txt"), "WIP").unwrap();
+        feature.git(&["add", "."]);
+        feature.commit("feature WIP");
+        let inside = Temp(create_worktree(feature.path(), Some("수정")).unwrap().path.into());
+        fs::write(inside.0.join("fix.txt"), "fix").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("fix");
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap().base_branch, "feature");
+        assert!(feature.0.join("fix.txt").is_file());
+        assert_eq!(main.git(&["rev-parse", "HEAD"]), before);
+        assert!(!main.0.join("unfinished.txt").exists() && !main.0.join("fix.txt").exists());
+        fs::remove_dir_all(&feature.0).unwrap();
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "base_branch_not_checked_out: check out feature first");
+    }
+
+    #[test]
+    fn merge_waits_for_the_original_branch_and_checks_the_start_of_legacy_work() {
+        let t = Temp::repo();
+        t.git(&["branch", "-M", "main"]);
+        t.git(&["checkout", "-b", "feature"]);
+        fs::write(t.0.join("unfinished.txt"), "WIP").unwrap();
+        t.git(&["add", "."]);
+        t.commit("feature WIP");
+        let wt = create_worktree(t.path(), None).unwrap();
+        let key = format!("branch.{}.nocap-merge-base", wt.branch.unwrap());
+        let inside = Temp(wt.path.into());
+        fs::write(inside.0.join("fix.txt"), "fix").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("fix");
+        t.git(&["checkout", "main"]);
+        let before = t.git(&["rev-parse", "main"]);
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "base_branch_not_checked_out: check out feature first");
+        t.git(&["config", "--unset", &key]);
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "base_branch_unknown");
+        assert_eq!(t.git(&["rev-parse", "main"]), before);
+        t.git(&["config", &key, "feature"]);
+        t.git(&["checkout", "feature"]);
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap().base_branch, "feature");
+        assert!(t.0.join("fix.txt").is_file());
+    }
+
+    #[test]
+    fn deleted_starting_branch_can_fall_back_to_main_after_integration() {
+        let t = Temp::repo();
+        t.git(&["branch", "-M", "main"]);
+        t.git(&["checkout", "-b", "feature"]);
+        fs::write(t.0.join("feature.txt"), "feature").unwrap();
+        t.git(&["add", "."]);
+        t.commit("feature");
+        let wt = create_worktree(t.path(), None).unwrap();
+        assert_eq!(t.git(&["config", "--get", &format!("branch.{}.nocap-merge-base", wt.branch.unwrap())]), "feature");
+        let inside = Temp(wt.path.into());
+        fs::write(inside.0.join("fix.txt"), "fix").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("fix");
+        t.git(&["checkout", "main"]);
+        t.git(&["-c", "user.name=nocap", "-c", "user.email=nocap@example.invalid", "merge", "--ff-only", "feature"]);
+        t.git(&["branch", "-d", "feature"]);
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap().base_branch, "main");
+        assert!(t.0.join("fix.txt").is_file());
+    }
+
+    #[test]
+    fn merge_preserves_ignored_settings_before_clean_and_conflicting_merges() {
+        for conflict in [false, true] {
+            let t = Temp::repo();
+            fs::write(t.0.join(".gitignore"), "local.json\n").unwrap();
+            t.git(&["add", "."]);
+            t.commit("ignore local settings");
+            fs::write(t.0.join("local.json"), "my settings").unwrap();
+            let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+            fs::write(inside.0.join(".gitignore"), "").unwrap();
+            fs::write(inside.0.join("local.json"), "agent settings").unwrap();
+            if conflict {
+                fs::write(t.0.join("README.md"), "ours").unwrap();
+                fs::write(inside.0.join("README.md"), "theirs").unwrap();
+                t.git(&["add", "."]);
+                t.commit("ours");
+            }
+            inside.git(&["add", "."]);
+            inside.commit("theirs");
+            let before = t.git(&["rev-parse", "HEAD"]);
+            assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "would_overwrite_ignored: local.json; nothing was merged");
+            assert_eq!(fs::read_to_string(t.0.join("local.json")).unwrap(), "my settings");
+            assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+            assert!(t.git(&["status", "--porcelain"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn merge_refuses_to_replace_an_ignored_folder_with_a_file() {
+        for tracked in [false, true] {
+            let t = Temp::repo();
+            fs::write(t.0.join(".gitignore"), "out/\n").unwrap();
+            fs::create_dir(t.0.join("out")).unwrap();
+            if tracked {
+                fs::write(t.0.join("out/app"), "app").unwrap();
+                t.git(&["add", "-f", "out/app"]);
+            }
+            t.git(&["add", "."]);
+            t.commit("ignore output");
+            fs::write(t.0.join("out/settings"), "local").unwrap();
+            let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+            if tracked { fs::remove_dir_all(inside.0.join("out")).unwrap(); }
+            fs::write(inside.0.join("out"), "file").unwrap();
+            inside.git(&["add", "."]);
+            inside.commit("new file");
+            assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "would_overwrite_ignored: out; nothing was merged");
+            assert_eq!(fs::read_to_string(t.0.join("out/settings")).unwrap(), "local");
+        }
+    }
+
+    #[test]
+    fn merge_refuses_to_move_a_new_file_over_an_ignored_one_in_a_renamed_folder() {
+        let t = Temp::repo();
+        fs::create_dir(t.0.join("config")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(t.0.join("config").join(name), format!("{name}\n").repeat(9)).unwrap();
+        }
+        fs::write(t.0.join(".gitignore"), "local.json\n").unwrap();
+        t.git(&["add", "."]);
+        t.commit("seed");
+        fs::write(t.0.join("config/local.json"), "my settings").unwrap();
+        let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+        fs::write(inside.0.join(".gitignore"), "").unwrap();
+        fs::write(inside.0.join("config/local.json"), "agent settings").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("agent settings");
+        t.git(&["mv", "config", "settings"]);
+        t.commit("rename the folder");
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "would_overwrite_ignored: settings/local.json; nothing was merged");
+        assert_eq!(fs::read_to_string(t.0.join("settings/local.json")).unwrap(), "my settings");
+    }
+
+    #[test]
+    fn merge_allows_untouched_untracked_paths_case_renames_and_new_nested_files() {
+        let t = Temp::repo();
+        for dir in ["src", "docs"] {
+            fs::create_dir(t.0.join(dir)).unwrap();
+            fs::write(t.0.join(dir).join("old"), "old").unwrap();
+        }
+        fs::write(t.0.join("local"), "original").unwrap();
+        t.git(&["add", "."]);
+        t.commit("seed");
+        let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+        t.git(&["rm", "--cached", "local"]);
+        fs::write(t.0.join(".gitignore"), "local\n").unwrap();
+        fs::write(t.0.join("local"), "mine").unwrap();
+        t.git(&["add", ".gitignore"]);
+        t.commit("untrack local");
+        inside.git(&["mv", "README.md", "tmp.md"]);
+        inside.git(&["mv", "tmp.md", "readme.md"]);
+        fs::remove_dir_all(inside.0.join("docs")).unwrap();
+        for name in ["docs", "src/new", "src/새 문서 [id].tsx"] {
+            fs::write(inside.0.join(name), "new").unwrap();
+        }
+        inside.git(&["add", "."]);
+        inside.commit("new files");
+        merge_worktree_into_base(&inside.0, None).unwrap();
+        assert_eq!(fs::read_to_string(t.0.join("local")).unwrap(), "mine");
+        assert!(t.git(&["ls-files"]).lines().any(|p| p == "readme.md"));
+        assert!(t.0.join("src/new").is_file() && t.0.join("src/새 문서 [id].tsx").is_file() && t.0.join("docs").is_file());
+    }
+
+    #[test]
+    fn merge_conflicts_show_korean_paths() {
+        let t = Temp::repo();
+        let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+        for (repo, side) in [(&t, "ours"), (&inside, "theirs")] {
+            fs::write(repo.0.join("한글 문서.md"), side).unwrap();
+            repo.git(&["add", "."]);
+            repo.commit(side);
+        }
+        let err = merge_worktree_into_base(&inside.0, None).unwrap_err();
+        assert!(err.starts_with("merge_conflict: 한글 문서.md;"), "{err}");
+    }
+
+    #[test]
+    fn signing_failure_aborts_without_an_unsigned_merge() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Temp::repo();
+        let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+        fs::write(inside.0.join("new"), "new").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("change");
+        let gpg = t.0.join(".git/failing-gpg");
+        fs::write(&gpg, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&gpg, fs::Permissions::from_mode(0o700)).unwrap();
+        t.git(&["config", "commit.gpgsign", "true"]);
+        t.git(&["config", "gpg.program", gpg.to_str().unwrap()]);
+        let before = t.git(&["rev-parse", "HEAD"]);
+        let err = merge_worktree_into_base(&inside.0, None).unwrap_err();
+        assert!(err.starts_with("merge_signing_failed:"), "{err}");
+        assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
+        assert!(t.git(&["status", "--porcelain"]).is_empty());
+        assert!(!t.0.join(".git/MERGE_HEAD").exists());
     }
 
     #[test]

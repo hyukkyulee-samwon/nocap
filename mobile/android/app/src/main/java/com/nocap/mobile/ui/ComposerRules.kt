@@ -122,8 +122,8 @@ internal object ComposerRules {
 
     /**
      * Every command [provider] takes, each once. Its own commands lead in their fixed order. [entries] is
-     * read first and keeps each command's trigger, description, argument hint and aliases as the Mac sent
-     * them; [advertised] is the older list of bare names.
+     * read first and keeps the Mac's hints except for commands the phone takes without arguments.
+     * [advertised] is the older list of bare names.
      */
     fun catalog(provider: Provider, entries: List<SlashCommandInfo>, advertised: List<String>): List<SlashSuggestion> {
         val retired = retired(provider)
@@ -145,8 +145,9 @@ internal object ComposerRules {
             val local = merged[key]
             // Hide TUI-only local built-ins from the Mac catalog that mobile does not implement locally.
             if (builtin && execution == "local" && local == null) continue
-            merged[key] = if (local == null) remote else local.copy(description = remote.description,
-                argumentHint = remote.argumentHint ?: local.argumentHint, aliases = remote.aliases.ifEmpty { local.aliases })
+            val hint = if (noArgumentCommand(key, provider) == ChatCommand.Send) remote.argumentHint ?: local?.argumentHint else null
+            merged[key] = if (local == null) remote.copy(argumentHint = hint) else local.copy(description = remote.description,
+                argumentHint = hint, aliases = remote.aliases.ifEmpty { local.aliases })
         }
         return merged.values.toList()
     }
@@ -198,6 +199,10 @@ internal object ComposerRules {
             return ChatCommand.Plan(args)
         }
         if (args.isNotEmpty()) return ChatCommand.Send
+        return noArgumentCommand(name, provider)
+    }
+
+    private fun noArgumentCommand(name: String, provider: Provider): ChatCommand {
         return when (name) {
             "/diff" -> ChatCommand.Diff
             "/fork" -> ChatCommand.Fork

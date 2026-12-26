@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -41,6 +42,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.*
 import java.time.Duration
@@ -160,7 +163,15 @@ fun BotsScreen(
     }
     val strings = rememberBotsStrings()
     val tokens = LocalInstrumentTokens.current
-    val now = remember(ui.snapshot?.generatedAt, ui.refreshing, ui.loading) { Instant.now() }
+    // Pending reviews can outlive the last active run, when polling stops.
+    val now by produceState(remember { Instant.now() }, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = Instant.now()
+                delay(15_000L)
+            }
+        }
+    }
 
     val showScopeStrip = !permissions.online || permissions.scopeMode != BotScopeMode.FullAccess
     val showFeedback = ui.error != null || ui.notice != null
@@ -221,8 +232,8 @@ fun BotsScreen(
             if (showFeedback) {
                 item(key = "bots_feedback") {
                     BotsFeedbackStrip(
-                        error = ui.error?.let(strings::errorMessage),
-                        notice = ui.notice,
+                        error = ui.error?.let { strings.errorMessage(it, privacy) },
+                        notice = ui.notice?.let { strings.noticeText(it, privacy) },
                         onDismiss = controller::dismissBanner,
                     )
                 }
@@ -316,8 +327,8 @@ fun BotsScreen(
                         }
                     } else {
                         items(shownPending, key = { "ny:${it.id}" }) { item ->
-                            val expiryText = remember(item.expiresAt, now, strings) {
-                                formatExpiryBadge(item.expiresAt, now, strings)
+                            val expiryText = remember(item.expiresAt, item.worktreeBranch, now, strings) {
+                                formatExpiryBadge(item, now, strings)
                             }
                             NeedsYouDecisionCard(
                                 item = item,
@@ -328,7 +339,7 @@ fun BotsScreen(
                                 isResponding = item.id in ui.respondingItemIds,
                                 highlighted = item.id == ui.focusedNeedsYouId,
                                 onRespond = { actionId, note ->
-                                    controller.respondNeedsYou(item.id, actionId, note, strings.decisionRecordedNotice)
+                                    controller.respondNeedsYou(item.id, actionId, note)
                                 },
                             )
                         }
@@ -822,8 +833,24 @@ private fun BotInstrumentCard(
             val canToggleBot = permissions.canToggleBot(bot)
             val canTriggerBot = permissions.canTriggerRun(bot)
             val scopeLocked = !permissions.allowWrite || (bot.isWorktreeWrite && !permissions.allowApprovals)
+            val warnings = strings.botPauseWarnings(bot)
+            var confirmPause by remember(bot.id, bot.enabled, warnings.isEmpty()) { mutableStateOf(false) }
+            if (confirmPause) {
+                AlertDialog(
+                    onDismissRequest = { confirmPause = false },
+                    title = { Text(strings.pauseTitle) },
+                    text = { Text(warnings.joinToString("\n")) },
+                    confirmButton = {
+                        TextButton(enabled = canToggleBot && !isToggling, onClick = {
+                            confirmPause = false
+                            onToggleEnabled(false)
+                        }) { Text(strings.actionPause) }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmPause = false }) { Text(stringResource(R.string.cancel)) } },
+                )
+            }
             InstrumentKey(
-                onClick = { onToggleEnabled(!bot.enabled) },
+                onClick = { if (warnings.isEmpty()) onToggleEnabled(!bot.enabled) else confirmPause = true },
                 enabled = canToggleBot && !isToggling,
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
             ) {
@@ -963,6 +990,11 @@ private fun NeedsYouDecisionCard(
         }
 
         if (pending) {
+            var confirming by remember(item.id, privacy) { mutableStateOf<String?>(null) }
+            val canRespond = permissions.canRespondNeedsYou && !isResponding
+            if (privacy && actions.any { it.id == "merge_worktree" }) {
+                Text(strings.privacyMergeBlockedHint, style = MaterialTheme.typography.bodySmall, color = tokens.mutedInk)
+            }
             InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 0.dp) {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
                     if (note.isEmpty()) {
@@ -992,9 +1024,14 @@ private fun NeedsYouDecisionCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (action in actions) {
-                    val canAct = permissions.canRespondNeedsYou && !isResponding
+                    val canAct = canRespond && !(privacy && action.id == "merge_worktree")
+                    val needsConfirmation = item.needsConfirmation(action.id)
+                    val deletesOnDismiss = needsConfirmation && action.id == "dismiss"
+                    val label = if (deletesOnDismiss) strings.dismissAndDelete else action.localizedLabel(strings.korean)
                     InstrumentKey(
-                        onClick = { onRespond(action.id, note) },
+                        onClick = {
+                            if (needsConfirmation) confirming = action.id else onRespond(action.id, note)
+                        },
                         enabled = canAct,
                         primary = action.isPrimary && canAct,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -1004,9 +1041,25 @@ private fun NeedsYouDecisionCard(
                             Spacer(Modifier.width(4.dp))
                         }
                         Text(
-                            text = action.localizedLabel(strings.korean),
-                            color = if (action.isDanger && canAct && !action.isPrimary) colors.error else Color.Unspecified,
+                            text = label,
+                            color = if ((action.isDanger || deletesOnDismiss) && canAct && !action.isPrimary) colors.error else Color.Unspecified,
                             maxLines = 1,
+                        )
+                    }
+                    if (confirming == action.id && needsConfirmation) {
+                        AlertDialog(
+                            onDismissRequest = { confirming = null },
+                            title = { Text(label) },
+                            text = { Text(strings.decisionWarning(action.id)) },
+                            confirmButton = {
+                                TextButton(enabled = canAct, onClick = {
+                                    confirming = null
+                                    onRespond(action.id, note)
+                                }) {
+                                    Text(label, color = if (action.id == "merge_worktree") Color.Unspecified else colors.error)
+                                }
+                            },
+                            dismissButton = { TextButton(onClick = { confirming = null }) { Text(stringResource(R.string.cancel)) } },
                         )
                     }
                 }
@@ -1224,10 +1277,15 @@ internal fun formatAbsoluteLocal(iso: String?): String {
     return hhmmFormatter.format(target.atZone(ZoneId.systemDefault()))
 }
 
-private fun formatExpiryBadge(expiresIso: String?, now: Instant, strings: BotsStrings): String? {
-    val exp = QuotasFormatting.instant(expiresIso) ?: return null
+internal fun formatExpiryBadge(item: RemoteNeedsYouItem, now: Instant, strings: BotsStrings): String? {
+    val exp = QuotasFormatting.instant(item.expiresAt) ?: return null
+    if (!exp.isAfter(now)) return strings.expiredBadge
     val mins = Duration.between(now, exp).toMinutes()
-    if (mins <= 0) return strings.expiredBadge
-    val span = if (mins >= 60) "${mins / 60}h" else "${mins}m"
-    return "${strings.expiresPrefix} $span"
+    val span = when {
+        mins >= 60 -> "${mins / 60}h"
+        mins > 0 -> "${mins}m"
+        else -> "<1m"
+    }
+    val prefix = if (item.worktreeBranch.isNullOrBlank()) strings.expiresPrefix else strings.changesDeletedPrefix
+    return "$prefix $span"
 }

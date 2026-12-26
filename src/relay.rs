@@ -489,6 +489,25 @@ struct Source {
 }
 
 impl Source {
+    fn from_archive(provider: Provider, id: String) -> Option<Self> {
+        // The objective needs the original goal even when progress updates fill the detail tail.
+        let detail = sessions::get_session_for_continuation(provider_kind(provider), &id)?;
+        let summary = detail.summary;
+        Some(Self {
+            provider,
+            thread_id: None,
+            session_id: Some(id),
+            resume_id: summary.resume_id,
+            title: summary.title,
+            cwd: summary.cwd,
+            shared: !summary.is_background_worker,
+            items: detail.items,
+            messages: detail.messages,
+            plan: detail.latest_plan,
+            diff: None,
+        })
+    }
+
     fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
         let thread = snapshot.thread;
         Self {
@@ -528,6 +547,7 @@ impl Source {
                 self.messages.is_empty()
                     && i.kind == ChatItemKind::Message
                     && i.parent_tool_use_id.is_none()
+                    && !i.id.starts_with("local:")
                     && matches!(i.role, ChatRole::User | ChatRole::Assistant)
             })
             .map(|i| (i.role, i.text.as_str()));
@@ -546,29 +566,15 @@ async fn load_source(harness: &HarnessManager, req: &RemoteRelayPreviewReq) -> R
         return Err("thread_not_found".into());
     }
     let archive_id = id.to_owned();
-    let detail = timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || sessions::get_session_detail(provider_kind(provider), &archive_id)),
+    let mut source = timeout(
+        harness::ARCHIVE_TIMEOUT,
+        tokio::task::spawn_blocking(move || Source::from_archive(provider, archive_id)),
     )
     .await
     .ok()
     .and_then(Result::ok)
     .flatten()
     .ok_or("session_unavailable")?;
-    let summary = detail.summary;
-    let mut source = Source {
-        provider,
-        thread_id: None,
-        session_id: Some(id.to_owned()),
-        resume_id: summary.resume_id,
-        title: summary.title,
-        cwd: summary.cwd,
-        shared: !summary.is_background_worker,
-        items: detail.items,
-        messages: detail.messages,
-        plan: detail.latest_plan,
-        diff: None,
-    };
     source.shared &= source.remotely_visible(&harness.remote_only());
     if harness.is_remote() && !source.shared {
         return Err("thread_not_found".into());
@@ -856,12 +862,17 @@ pub fn assemble_relay_prompt(
     included_section_ids: &[String],
     custom_prompt: Option<&str>,
 ) -> String {
-    let mut prompt = custom_prompt.filter(|s| !s.trim().is_empty()).unwrap_or(&preview.suggested_prompt).to_owned();
+    let mut text = custom_prompt.unwrap_or(&preview.suggested_prompt);
+    while let Some((first, rest)) = text.split_once('\n') && first.trim().is_empty() {
+        text = rest;
+    }
+    let mut prompt = if text.trim().is_empty() { String::new() } else { text.to_owned() };
     for id in ORDER {
         if included_section_ids.iter().any(|selected| selected == id)
             && let Some(section) = preview.sections.iter().find(|s| s.id == id)
         {
-            prompt.push_str("\n\n## ");
+            if !prompt.is_empty() { prompt.push_str("\n\n"); }
+            prompt.push_str("## ");
             prompt.push_str(&section.title);
             prompt.push('\n');
             prompt.push_str(&section.content);
@@ -897,11 +908,7 @@ pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: 
         // is out of quota (and any banked reset that could refill it).
         let reason = if crate::routing::resolve_model_quota(acc, None).depleted {
             let can_redeem = rec.banked_count > 0
-                && (acc.banked_resets.is_empty()
-                    || acc.banked_resets.iter().any(|b| {
-                        b.usable_now != Some(false)
-                            && b.effective_expires_at.or(b.expires_at).is_none_or(|exp| exp > dash.generated_at)
-                    }));
+                && crate::routing::default_pool_has_usable_reset(acc, dash.generated_at);
             if can_redeem { "target_banked_reset_required" } else { "target_not_ready" }
         } else if rec.eligible_remaining_pct.is_some_and(|p| p <= 0.0) {
             "target_protected_capacity"
@@ -985,6 +992,7 @@ pub async fn execute_relay_handoff(
         req.preserve_remote_shared.unwrap_or(preview.preserve_remote_shared)
     };
     let prompt = assemble_relay_prompt(&preview, &req.included_section_ids, req.custom_prompt.as_deref());
+    if prompt.is_empty() { return Err("empty_prompt".into()); }
     let dedupe_key = launch_key(pid, req, shared, &prompt);
     enum LaunchSlot {
         AlreadyDone(Result<String, String>),
@@ -1081,6 +1089,7 @@ pub async fn execute_relay_handoff(
                 initial_prompt: Some(prompt),
                 command_id: Some(relay_command_id(pid, &dedupe_key)),
                 create_worktree: req.create_worktree,
+                wait_for_prompt: false,
             },
             preview.source_thread_id,
             shared,
@@ -1294,6 +1303,41 @@ while read -r _; do :; done
     }
 
     #[test]
+    fn saved_codex_progress_does_not_replace_the_relay_goal_with_a_follow_up() {
+        let f = Fixture::new();
+        let dir = f.0.join(".codex/sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut rows = Vec::new();
+        for n in 1..=40 {
+            rows.push(json!({"type":"event_msg","payload":{"type":"user_message","message":format!("Request {n}")}}));
+            if n == 40 {
+                rows.push(json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"Checking"}}));
+            }
+            rows.push(json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":format!("Answer {n}")}}));
+        }
+        let text = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        fs::write(dir.join(format!("rollout-1-{id}.jsonl")), text).unwrap();
+        sessions::CODEX_FIXTURE_HOME.set(Some(f.0.clone()));
+        let source = Source::from_archive(Provider::Codex, id);
+        sessions::CODEX_FIXTURE_HOME.set(None);
+        let content = objective(&source.unwrap(), "Test").unwrap().content;
+        assert!(content.lines().any(|line| line == "Goal: Request 1"));
+        assert!(content.lines().any(|line| line == "Latest request: Request 40"));
+    }
+
+    #[test]
+    fn local_commands_do_not_replace_the_latest_request() {
+        let mut snap = snapshot();
+        let expected = build_preview(Source::from_snapshot(snap.clone()), GitState::default(), &dashboard(), None);
+        for (role, text) in [(ChatRole::User, "/status"), (ChatRole::Assistant, "Local usage")] {
+            snap.items.push(ChatItem { id: format!("local:{}", snap.items.len()), role, text: text.into(), ..snap.items[0].clone() });
+        }
+        let actual = build_preview(Source::from_snapshot(snap), GitState::default(), &dashboard(), None);
+        assert_eq!(actual.sections, expected.sections);
+    }
+
+    #[test]
     fn prompt_includes_only_selected_sections_in_canonical_order() {
         let mut p = build_preview(Source::from_snapshot(snapshot()), GitState::default(), &dashboard(), None);
         let expected =
@@ -1303,6 +1347,11 @@ while read -r _; do :; done
         assert_eq!(assemble_relay_prompt(&p, &ids, Some("Continue")), expected);
         assert_eq!(assemble_relay_prompt(&p, &[], None), p.suggested_prompt);
         assert_eq!(assemble_relay_prompt(&p, &[], Some("Only this")), "Only this");
+        assert_eq!(assemble_relay_prompt(&p, &[], Some("\r\n \n    indent")), "    indent");
+        for empty in ["", " \n\t"] {
+            assert_eq!(assemble_relay_prompt(&p, &ids, Some(empty)), expected.trim_start_matches("Continue\n\n"));
+            assert_eq!(assemble_relay_prompt(&p, &[], Some(empty)), "");
+        }
     }
 
     #[test]
@@ -1484,6 +1533,8 @@ while read -r _; do :; done
         assert_eq!(execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap_err(), "preview_mismatch");
         execute.source_provider = Some(Provider::Codex);
 
+        let empty = RemoteRelayExecuteReq { custom_prompt: Some(String::new()), included_section_ids: vec![], ..execute.clone() };
+        assert_eq!(execute_relay_handoff(&harness, &dash, &empty, false).await.unwrap_err(), "empty_prompt");
         let reply = execute_relay_handoff(&harness, &dash, &execute, false).await.unwrap();
         assert!(reply.ok && reply.thread_id.is_some());
         harness.shutdown().await;
@@ -1574,6 +1625,12 @@ while read -r _; do :; done
             "target_banked_reset_required"
         );
         assert_eq!(harness.list_threads().len(), 1);
+
+        let mut active = dash_banked.clone();
+        active.accounts[0].is_active_local = true;
+        active.accounts[0].windows[0].resets_at = None;
+        active.accounts[0].banked_resets[0].clears = vec!["five_hour".into(), "seven_day_overage_included".into()];
+        assert_eq!(check_target_dispatch_readiness(&active, Provider::Claude).unwrap_err(), "target_not_ready");
 
         // 3. Exhausted account with no banked reset (or no ready capacity) is rejected as target_not_ready.
         let dash_not_ready = build_dash(vec![claude_account("c-empty", 0.0, 3600, None)], vec![]);

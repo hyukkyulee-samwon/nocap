@@ -37,13 +37,15 @@ class MutationRetryTest {
 
     @Test fun relayRetryLaunchesTheSamePreviewWhileTheMacStillHasIt() {
         val empty = RelayHandoffState(RemoteRelayPreviewReq(sourceThreadId = "t"), error = "offline")
-        assertFalse("the preview itself failed to load", empty.retryLaunches)
+        assertFalse("the preview itself failed to load", empty.canLaunchPreview)
         val lost = empty.copy(unconfirmed = true, preview = RemoteRelayPreview(
             sourceProvider = Provider.Codex, sourceLabel = "", recommendedTarget = Provider.Claude, reason = "",
             suggestedPrompt = "", previewId = "p-1",
         ))
-        assertTrue(lost.retryLaunches)
-        assertFalse(lost.copy(previewStale = true).retryLaunches)
+        assertTrue(lost.canLaunchPreview)
+        assertFalse(lost.copy(previewStale = true).canLaunchPreview)
+        assertFalse(lost.copy(executing = true).canLaunchPreview)
+        assertFalse(lost.copy(completed = true).canLaunchPreview)
         assertTrue(RelayHandoffState.isStalePreview("preview_expired"))
         assertFalse(RelayHandoffState.isStalePreview("http_502"))
         assertFalse(RelayHandoffState.isStalePreview(null))

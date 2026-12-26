@@ -4,7 +4,7 @@ import qrcode from 'qrcode-generator';
 import { CloseButton, ModalShell, modalBody, modalHeader, useEscape } from '../modalShared';
 import { api } from '../../api';
 import type { LocalIsolationReport, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus } from '../../types';
-import type { Lang } from '../../i18n';
+import { tr, type Lang } from '../../i18n';
 
 qrcode.stringToBytes = v => Array.from(new TextEncoder().encode(v));
 const BTN = 'te-key inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-45';
@@ -14,7 +14,15 @@ const INSTALL = 'brew install cloudflared';
 const TAILSCALE_DNS_CONSOLE = 'https://login.tailscale.com/admin/dns';
 const TS_ERR = /Tailscale HTTPS is off|MagicDNS is off|\(DNS page\)/i;
 const TAG = { base: 'inline-flex items-center rounded-[4px] border px-1.5 py-px font-mono text-[10px] font-medium leading-4', ok: 'border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok-ink)]', warn: 'border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn-ink)]', plain: 'border-[var(--border)] text-[var(--ink-muted)]' };
-const LEVELS = { view: ['보기 전용', 'View only'], chat: ['채팅만', 'Chat only'], approve: ['채팅 + 도구 승인', 'Chat + tool approvals'] } as const;
+export const LEVELS = { view: ['보기 전용', 'View only'], chat: ['채팅 + 기본 조작', 'Chat + basic controls'], approve: ['채팅 + 도구 승인', 'Chat + tool approvals'] } as const;
+const basicControls = (lang: Lang) => tr(lang)('메시지 전송, 계정 전환, 5시간 창 시동, 새로고침, 알림 켜기·끄기, 봇 일시정지와 읽기 전용 봇 실행이 가능합니다.',
+  'Can send messages, switch accounts, start 5-hour windows, refresh, turn alerts on or off, pause bots and run read-only bots.');
+export function pairingLevelDescription(level: keyof typeof LEVELS, lang: Lang) {
+  const t = tr(lang);
+  if (level === 'view') return t('대화를 볼 수만 있습니다.', 'Watch conversations only.');
+  return basicControls(lang) + (level === 'chat' ? t(' 도구 승인은 Mac에서만 처리합니다.', ' Tool approvals stay on the Mac.')
+    : t(' 휴대전화에서 도구 승인도 할 수 있습니다.', ' You can also approve tools from the phone.'));
+}
 const isDeviceOnline = (d: RemoteDeviceInfo, now: number) => (typeof d.connected === 'boolean' ? d.connected : !!d.last_seen_at && now - Date.parse(d.last_seen_at) < 60_000);
 function lastSeen(value: string | undefined, now: number, ko: boolean) {
   const at = value ? Date.parse(value) : NaN; if (Number.isNaN(at)) return ko ? '활동 기록 없음' : 'No activity yet';
@@ -75,32 +83,45 @@ const PairingQR = memo(function PairingQR({ uri, ko }: { uri: string; ko: boolea
   return <svg viewBox={`0 0 ${matrix.size} ${matrix.size}`} role="img" aria-label={ko ? '페어링 QR 코드' : 'Pairing QR code'} shapeRendering="crispEdges" className="h-[168px] w-[168px] shrink-0 rounded-[8px] border border-[var(--border)] bg-white shadow-sm"><rect width="100%" height="100%" fill="white"/><path d={matrix.path} fill="black"/></svg>;
 });
 
+type Pairing = { invite: RemotePairingInvite; known: string[]; joinedId: string | null } | 'expired' | null;
+export function pairingAfterStatus(pairing: Pairing, remote: RemoteStatus): Pairing {
+  if (!remote.enabled) return null;
+  if (!pairing || pairing === 'expired') return pairing;
+  if (pairing.joinedId !== null) return remote.devices.some(d => d.device_id === pairing.joinedId) ? pairing : null;
+  const joined = remote.devices.find(d => !pairing.known.includes(d.device_id));
+  if (joined) return { ...pairing, joinedId: joined.device_id };
+  // The listener clears invites on shutdown, even when desktop keeps enabled true for a restart.
+  const managed = remote.tunnel_mode === 'cloudflare' || remote.tunnel_mode === 'tailscale_serve';
+  return !remote.listening || (managed && remote.tunnel_url && remote.tunnel_url !== pairing.invite.endpoint) ? 'expired' : pairing;
+}
+
 export default function RemotePairingModal({ lang, privacy, onClose }: { lang: Lang; privacy: boolean; onClose: () => void }) {
   const ko = lang === 'ko', t = (k: string, e: string) => (ko ? k : e);
   const gen = useRef(0), locked = useRef(false), polling = useRef<number | null>(null), qrStageRef = useRef<HTMLDivElement>(null);
-  const [status, setStatus] = useState<RemoteStatus | null>(null), [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
-  const [pairing, setPairing] = useState<{ invite: RemotePairingInvite; known: string[]; joinedId: string | null } | null>(null);
+  const [status, storeStatus] = useState<RemoteStatus | null>(null), [isolation, setIsolation] = useState<LocalIsolationReport | null>(null);
+  const [pairing, setPairing] = useState<Pairing>(null);
+  const setStatus = useCallback((remote: RemoteStatus) => { storeStatus(remote); setPairing(p => pairingAfterStatus(p, remote)); }, []);
   const [cfg, setCfg] = useState<{ choice?: RemoteStatus['tunnel_mode']; bind: string; endpoint: string; write: boolean; approvals: boolean }>({ bind: '', endpoint: '', write: true, approvals: true });
   const [now, setNow] = useState(Date.now), [reveal, setReveal] = useState(false), [loadError, setLoadError] = useState('');
   const [op, setOp] = useState({ busy: false, stage: '', error: '', feedback: '' }), visible = !privacy || reveal;
   const load = useCallback(async () => {
     if (locked.current || polling.current !== null) return;
     const ticket = ++gen.current; polling.current = ticket;
-    try { const remote = await api.getRemoteStatus(); if (ticket !== gen.current) return; setStatus(remote); setLoadError(''); if (!remote.enabled) setPairing(null); }
+    try { const remote = await api.getRemoteStatus(); if (ticket !== gen.current) return; setStatus(remote); setLoadError(''); }
     catch (e) { if (ticket === gen.current) setLoadError(String(e)); }
     finally { if (polling.current === ticket) polling.current = null; }
-  }, []);
+  }, [setStatus]);
   useEffect(() => {
     let alive = true; void load();
     api.getLocalIsolation().then(iso => { if (alive) setIsolation(iso); }, () => {});
     return () => { alive = false; ++gen.current; polling.current = null; };
   }, [load]);
-  const invite = pairing?.invite ?? null, seconds = invite ? Math.max(0, Math.ceil((Date.parse(invite.expires_at) - now) / 1000)) : 0;
-  const joined = pairing && status?.enabled ? status.devices.find(d => (pairing.joinedId !== null ? d.device_id === pairing.joinedId : !pairing.known.includes(d.device_id))) : undefined;
-  const detectedId = joined?.device_id, awaiting = !!invite && (joined ? joined.connected === false : seconds > 0);
+  const current = pairing === 'expired' ? null : pairing;
+  const invite = current?.invite ?? null, seconds = invite ? Math.max(0, Math.ceil((Date.parse(invite.expires_at) - now) / 1000)) : 0;
+  const joined = current?.joinedId ? status?.devices.find(d => d.device_id === current.joinedId) : undefined;
+  const awaiting = !!invite && (joined ? joined.connected === false : seconds > 0);
   useEffect(() => { const id = window.setInterval(load, awaiting ? 1500 : 5000); return () => clearInterval(id); }, [awaiting, load]);
   useEffect(() => { const id = window.setInterval(() => setNow(Date.now()), invite ? 1000 : 10_000); return () => clearInterval(id); }, [invite]);
-  useEffect(() => { if (!pairing) return; if (detectedId && pairing.joinedId === null) setPairing(p => p && { ...p, joinedId: detectedId }); else if (pairing.joinedId !== null && !detectedId) setPairing(null); }, [pairing, detectedId]);
   useEffect(() => {
     if (invite && window.innerWidth < 768) qrStageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [invite]);
@@ -143,8 +164,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
       if (!status.enabled) { setStage(direct ? t('게이트웨이 시작 중…', 'Starting gateway…') : t('터널 및 DNS 준비 중… 최대 25초', 'Preparing tunnel… up to 25s')); remote = await api.enableRemote({ bind_addr: direct ? bindAddr : '127.0.0.1', port, tunnel: mode }); setStatus(remote); }
       else setStage(mode === 'cloudflare' && !status.tunnel_url ? t('Cloudflare 터널 확인 중…', 'Verifying tunnel…') : t('페어링 QR 생성 중…', 'Generating QR…'));
       const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined, ...grant });
-      if (mode === 'cloudflare' && !remote.tunnel_url) setStatus(await api.getRemoteStatus().catch(() => remote));
       setNow(Date.now()); setPairing({ invite: value, known: remote.devices.map(d => d.device_id), joinedId: null });
+      if (mode === 'cloudflare' && !remote.tunnel_url) setStatus(await api.getRemoteStatus().catch(() => remote));
     });
   };
   const isoRows = isolation?.claude && isolation?.codex && isolation?.antigravity && [
@@ -242,17 +263,12 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                     </div>
                     <button type="button" className={`${BTN_PRIMARY} w-full md:w-auto`} onClick={() => act(async () => {
                       setStage(t('Tailscale HTTPS로 전환 중…', 'Switching to Tailscale HTTPS…'));
-                      const wasEnabled = Boolean(status.enabled || status.desired_enabled);
-                      if (wasEnabled) setStatus(await api.disableRemote());
-                      setPairing(null);
                       try {
                         setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'tailscale_serve' }));
+                        setPairing(null);
                         setCfg(c => ({ ...c, endpoint: '', choice: 'tailscale_serve' }));
                       } catch (err) {
-                        if (wasEnabled) {
-                          setStage(t('기존 Cloudflare 터널 복구 중…', 'Restoring Cloudflare tunnel…'));
-                          try { setStatus(await api.enableRemote({ bind_addr: '127.0.0.1', port, tunnel: 'cloudflare' })); } catch { /* surface primary Tailscale error */ }
-                        }
+                        try { setStatus(await api.getRemoteStatus()); } catch { /* surface primary Tailscale error */ }
                         throw err;
                       }
                     })}>
@@ -359,7 +375,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                         <Tag tone={level === 'approve' ? TAG.ok : level === 'chat' ? TAG.warn : TAG.plain}>{LEVELS[level][ko ? 0 : 1]}</Tag>
                       </div>
                       <div className="grid grid-cols-2 gap-0.5 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] p-0.5">
-                        {([[false, LEVELS.view], [true, ['채팅', 'Chat']]] as const).map(([v, lbl]) => (
+                        {([[false, LEVELS.view], [true, LEVELS.chat]] as const).map(([v, lbl]) => (
                           <label key={String(v)} className="cursor-pointer rounded-[5px] py-1 text-center font-medium text-[var(--ink-muted)] has-[:checked]:bg-[var(--btn-primary-bg)] has-[:checked]:text-[var(--btn-primary-ink)] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-[var(--ink)]">
                             <input type="radio" name="pair-level" className="sr-only" checked={cfg.write === v} onChange={() => { setCfg(c => ({ ...c, write: v })); setPairing(null); }}/>
                             {lbl[ko ? 0 : 1]}
@@ -375,7 +391,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                         </span>
                       </button>
                       <p className={`text-[11px] leading-snug ${level === 'chat' ? 'text-[var(--warn-ink)]' : 'text-[var(--ink-muted)]'}`}>
-                        {level === 'view' ? t('대화를 볼 수만 있습니다.', 'Watch conversations only.') : level === 'chat' ? t('메시지 전송만 가능 · 도구 승인은 Mac에서만 처리합니다.', 'Can send messages; tool approvals stay on Mac.') : t('메시지 전송과 도구 승인을 모두 휴대전화에서 처리할 수 있습니다.', 'Can send messages and approve tools from phone.')}
+                        {pairingLevelDescription(level, lang)}
                       </p>
                     </fieldset>
 
@@ -398,17 +414,17 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                         )}
                       </div>
 
-                      {invite && status.enabled ? (
+                      {pairing && status.enabled ? (
                         joined ? (
                           <div role="status" className={`flex items-center gap-3 rounded-[7px] border p-3.5 ${joined.connected === true ? TAG.ok : TAG.warn}`}>
                             {joined.connected === true ? <CircleCheck size={26} aria-hidden="true" className="shrink-0"/> : <Smartphone size={26} aria-hidden="true" className="shrink-0"/>}
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-semibold">{joined.connected === true ? t('✓ 연결됨', '✓ Connected') : joined.connected === false ? t('페어링 완료 · 앱 연결 대기 중…', 'Paired · waiting for socket…') : t('페어링 완료', 'Paired')}</p>
-                              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? t('채팅', 'Chat') : t('보기 전용', 'View only'), joined.allow_approvals && t('도구 승인', 'Tool approvals')].filter(Boolean).join(' · ')}</p>
+                              <p className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{[joined.name, joined.allow_write ? LEVELS.chat[ko ? 0 : 1] : !joined.allow_approvals && LEVELS.view[ko ? 0 : 1], joined.allow_approvals && t('도구 승인', 'Tool approvals')].filter(Boolean).join(' · ')}</p>
                             </div>
                             <button type="button" className={BTN} onClick={() => setPairing(null)}>{t('완료', 'Done')}</button>
                           </div>
-                        ) : seconds > 0 ? (
+                        ) : invite && seconds > 0 ? (
                           <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-stretch">
                             <PairingQR uri={invite.pair_uri} ko={ko}/>
                             <div className="flex min-w-0 flex-1 flex-col justify-between gap-2 self-stretch">
@@ -451,7 +467,7 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                           const revoking = failedRevocations.has(d.device_id), online = isDeviceOnline(d, now);
                           return (
                             <li key={d.device_id} className={CARD_ROW}>
-                              <div className="min-w-0 flex-1">
+                              <div className="min-w-0 flex-1 basis-28">
                                 <p className="flex items-center gap-1.5 font-medium">
                                   <span aria-hidden="true" className="relative flex size-2 shrink-0">
                                     {online && <span className="absolute inline-flex size-full animate-ping rounded-full bg-[var(--ok-ink)] opacity-60"/>}
@@ -467,10 +483,11 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                                 </p>
                               </div>
                               <div className="flex flex-wrap items-center gap-1">
-                                {([['allow_write', t('채팅', 'Chat'), d.allow_write], ['allow_approvals', t('도구 승인', 'Approvals'), d.allow_approvals]] as const).map(([field, lbl, on]) => (
+                                {([['allow_write', LEVELS.chat[ko ? 0 : 1], d.allow_write], ['allow_approvals', t('도구 승인', 'Approvals'), d.allow_approvals]] as const).map(([field, lbl, on]) => (
                                   <button key={field} type="button" role="switch" aria-checked={on} disabled={revoking}
+                                    title={field === 'allow_write' ? basicControls(lang) : undefined}
                                     className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--border)] py-1 pl-1.5 pr-2 text-[10.5px] font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-45 aria-checked:border-[var(--ok-border)] aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]"
-                                    onClick={() => act(async () => { const saved = await api.updateRemoteDevicePermissions(d.device_id, field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on }); setStatus(c => c && { ...c, devices: c.devices.map(dev => (dev.device_id === saved.device_id ? saved : dev)) }); })}>
+                                    onClick={() => act(async () => { const saved = await api.updateRemoteDevicePermissions(d.device_id, field === 'allow_write' ? { allow_write: !on } : { allow_approvals: !on }); storeStatus(c => c && { ...c, devices: c.devices.map(dev => (dev.device_id === saved.device_id ? saved : dev)) }); })}>
                                     <span aria-hidden="true" className={`size-1.5 rounded-full ${on ? 'bg-[var(--ok-ink)]' : 'bg-[var(--border-strong)]'}`}/>{lbl}
                                   </button>
                                 ))}

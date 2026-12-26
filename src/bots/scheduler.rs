@@ -91,6 +91,10 @@ impl CronSchedule {
         let Some(local) = local_time_at(dt_utc, resolve_tz_offset(tz, dt_utc)) else {
             return false;
         };
+        self.matches_local(local)
+    }
+
+    fn matches_local(&self, local: NaiveDateTime) -> bool {
         let min_ok = (self.min & (1u64 << local.minute())) != 0;
         let hour_ok = (self.hour & (1u32 << local.hour())) != 0;
         let month_ok = (self.month & (1u16 << local.month())) != 0;
@@ -360,9 +364,9 @@ fn local_time_at(at_utc: DateTime<Utc>, offset: chrono::FixedOffset) -> Option<N
 
 /// Computes the earliest timestamp strictly after `after_utc` matching `cron` in timezone `tz`.
 ///
-/// Uses bitmask calendar jumps across month/day/hour/minute rather than linear minute scans,
-/// and validates timezone offsets across DST transitions. A search that runs into either end of
-/// chrono's range yields `None`.
+/// Restricted hours use the first occurrence of a repeated minute and run missed gap slots
+/// once when the clock jumps forward. Every-hour schedules follow both hours in real time.
+/// Calendar jumps that run into either end of chrono's range yield `None`.
 #[optimize(speed)]
 pub fn next_cron_after(
     cron: &CronSchedule,
@@ -375,10 +379,25 @@ pub fn next_cron_after(
 
     let mut current_utc = next_utc_minute_after(after_utc)?;
     let max_utc = saturating_add_utc(current_utc, chrono::Duration::days(CRON_MAX_SEARCH_DAYS));
+    let restricted_hours = cron.hour != (1 << 24) - 1;
 
     while current_utc <= max_utc {
         let offset = resolve_tz_offset(tz, current_utc);
         let mut local_dt = local_time_at(current_utc, offset)?;
+        if restricted_hours
+            && let Some(prev) = current_utc.checked_sub_signed(chrono::Duration::minutes(1))
+        {
+            let before = resolve_tz_offset(tz, prev);
+            if before.local_minus_utc() < offset.local_minus_utc() {
+                let mut missed = local_time_at(current_utc, before)?;
+                while missed < local_dt {
+                    if cron.matches_local(missed) {
+                        return Some(current_utc);
+                    }
+                    missed = missed.checked_add_signed(chrono::Duration::minutes(1))?;
+                }
+            }
+        }
         if local_dt.second() != 0 || local_dt.nanosecond() != 0 {
             local_dt = local_dt
                 .with_second(0)?
@@ -443,8 +462,20 @@ pub fn next_cron_after(
             continue;
         }
 
-        // Candidate matches in `offset`; verify `resolve_tz_offset` agrees at the candidate UTC
-        // instant (handles DST spring-forward / fall-back transitions cleanly).
+        // Try yesterday's offset even when the search started inside the repeated hour.
+        if restricted_hours
+            && let Some(yesterday) = current_utc.checked_sub_signed(chrono::Duration::days(1))
+        {
+            let before = resolve_tz_offset(tz, yesterday);
+            if before.local_minus_utc() > offset.local_minus_utc()
+                && let Some(first) = before.from_local_datetime(&local_dt).single()
+                && resolve_tz_offset(tz, first.with_timezone(&Utc)) == before
+            {
+                current_utc = current_utc.checked_add_signed(chrono::Duration::minutes(1))?;
+                continue;
+            }
+        }
+
         let candidate_utc = offset
             .from_local_datetime(&local_dt)
             .single()?
@@ -907,7 +938,7 @@ async fn apply_planned_action(
     match action {
         DueAction::NotDue => {
             if backoff_clamped
-                && let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await
+                && let Err(err) = mgr.apply_scheduler_runtime_at(&bot, rt, now).await
             {
                 tracing::warn!(
                     bot_id = %bot.id,
@@ -919,7 +950,7 @@ async fn apply_planned_action(
         DueAction::AdvanceOnly { next_run_at } => {
             if rt.next_run_at != next_run_at || backoff_clamped {
                 rt.next_run_at = next_run_at;
-                if let Err(err) = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await {
+                if let Err(err) = mgr.apply_scheduler_runtime_at(&bot, rt, now).await {
                     tracing::warn!(
                         bot_id = %bot.id,
                         error = %err,
@@ -933,7 +964,7 @@ async fn apply_planned_action(
             next_run_at,
         } => {
             if backoff_clamped {
-                let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt.clone(), now).await;
+                let _ = mgr.apply_scheduler_runtime_at(&bot, rt.clone(), now).await;
             }
             match mgr
                 .dispatch_scheduled_run_at(&bot.id, trigger, next_run_at, in_wake_grace, now)
@@ -948,12 +979,12 @@ async fn apply_planned_action(
                         && rt.next_run_at.is_some_and(|due| due < now)
                     {
                         rt.next_run_at = Some(now);
-                        let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
+                        let _ = mgr.apply_scheduler_runtime_at(&bot, rt, now).await;
                     }
                 }
                 Ok(crate::bots::DispatchRunOutcome::AlreadyRunning { .. }) => {
                     rt.next_run_at = next_run_at;
-                    let _ = mgr.apply_scheduler_runtime_at(&bot.id, rt, now).await;
+                    let _ = mgr.apply_scheduler_runtime_at(&bot, rt, now).await;
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1288,6 +1319,26 @@ mod tests {
         assert_eq!(
             compute_next_run(&ny_sched, utc(2026, 10, 31, 13, 0, 0)).unwrap(),
             Some(utc(2026, 11, 1, 14, 0, 0))
+        );
+
+        let ny_next = |expr, after| {
+            next_cron_after(&parse_cron(expr).unwrap(), after, &ny_sched.timezone)
+        };
+        assert_eq!(
+            ny_next("30 1 * * *", utc(2026, 11, 1, 5, 30, 0)),
+            Some(utc(2026, 11, 2, 6, 30, 0))
+        );
+        assert_eq!(
+            ny_next("30 2 * * *", utc(2026, 3, 7, 7, 30, 0)),
+            Some(utc(2026, 3, 8, 7, 0, 0))
+        );
+        assert_eq!(
+            ny_next("30 2 * * *", utc(2026, 3, 8, 7, 0, 0)),
+            Some(utc(2026, 3, 9, 6, 30, 0))
+        );
+        assert_eq!(
+            ny_next("0 * * * *", utc(2026, 11, 1, 5, 0, 0)),
+            Some(utc(2026, 11, 1, 6, 0, 0))
         );
 
         // Daytime active hours [9, 18) in UTC: hourly cron at 17:30 skips 18:00..08:00 -> 09:00 tomorrow.

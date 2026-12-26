@@ -59,6 +59,20 @@ object MobileAlertRules {
     internal fun enteredRepair(previous: String, current: String) =
         previous != "repair_required" && current == "repair_required"
 
+    internal fun enteredAuthRevoked(previous: String, current: String) =
+        previous != "auth_revoked" && current == "auth_revoked"
+
+    internal fun alertText(alert: MobileAlert, korean: Boolean): Pair<String, String> {
+        if (alert.target.kind != "thread" && alert.target.kind != "inbox") return alert.title to alert.body
+        return when (alert.category) {
+            MobileAlertCategory.SessionDone -> if (korean) "작업 완료" to "응답이 완료되었습니다."
+                else "Task finished" to "The reply is ready."
+            MobileAlertCategory.ApprovalNeeded -> if (korean) "승인 요청" to "승인할 요청이 있습니다."
+                else "Approval needed" to "A request is waiting for your approval."
+            MobileAlertCategory.QuotaReset -> alert.title to alert.body
+        }
+    }
+
     fun evaluate(
         prev: AlertPrefsState,
         alertHead: AlertCursor?,
@@ -286,11 +300,12 @@ class MobileAlertNotifier(context: Context) {
             MobileAlertCategory.ApprovalNeeded -> APPROVALS
             MobileAlertCategory.QuotaReset -> QUOTA_RESETS
         }
+        val (title, body) = MobileAlertRules.alertText(alert, context.resources.configuration.locales[0].language == "ko")
         val notification = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_nocap)
-            .setContentTitle(alert.title)
-            .setContentText(alert.body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(alert.body))
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setWhen(alert.createdAtMs)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)

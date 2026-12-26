@@ -202,18 +202,23 @@ export function restoreDrafts(): { drafts: Record<string, string>; privateDrafts
   return { drafts, privateDrafts };
 }
 
-type DraftUpdate = (key: string, update: React.SetStateAction<string>) => void;
+type DraftUpdate = (key: string, update: React.SetStateAction<string>, isPrivate?: boolean) => void;
 /** The open Sessions view's setter. */
 let openView: DraftUpdate | null = null;
 /** Updates a draft from a send that may finish after its view is gone: goes to the view open now, else to the saved copy. */
-const updateDraft: DraftUpdate = (key, update) => {
-  if (openView) { openView(key, update); return; }
+const updateDraft: DraftUpdate = (key, update, isPrivate) => {
+  if (openView) { openView(key, update, isPrivate); return; }
   const prev = readStoredDrafts(), cur = prev[key]?.text ?? '', text = typeof update === 'function' ? update(cur) : update;
   if (text === cur) return;
-  const next = { ...prev }, kept = { ...prev[key], text };
+  const next = { ...prev }, kept = { ...prev[key], text, ...(isPrivate ? { private: true } : {}) };
   if (text || kept.queued) next[key] = kept; else delete next[key];
   writeStoredDrafts(prev, next);
 };
+/** With no Sessions view open: saves text as a chat's draft unless one is waiting there. False if it was not saved. */
+export function saveClosedDraft(key: string, text: string, isPrivate: boolean): boolean {
+  if (readStoredDrafts()[key]?.text) return false;
+  updateDraft(key, text, isPrivate); return readStoredDrafts()[key]?.text === text;
+}
 export function useDraftUpdater(setDraft: DraftUpdate): DraftUpdate {
   useLayoutEffect(() => { openView = setDraft; return () => { if (openView === setDraft) openView = null; }; }, [setDraft]);
   return updateDraft;

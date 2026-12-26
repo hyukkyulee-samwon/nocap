@@ -45,7 +45,10 @@
     <string name="device_name">Device name</string>
     <string name="diff">Diff</string>
     <string name="diff_empty">No changes in this chat yet.</string>
-    <string name="diff_files">%1$d files</string>
+    <plurals name="diff_files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
     <string name="diff_sheet_title">Changes</string>
     <string name="disconnect">Disconnect</string>
     <string name="dismiss">Dismiss</string>
@@ -223,6 +226,8 @@
     <string name="plan_feedback_hint">What should Claude change in the plan? (optional)</string>
     <string name="plan_only_badge">Plan only</string>
     <string name="error_antigravity_desktop_only">To send a message in this chat, use the Antigravity desktop app on your Mac.</string>
+    <string name="error_api_credit_mode_desktop_only">A chat that uses API credits can only be controlled on your Mac.</string>
+    <string name="error_attachment_not_found">Your Mac no longer has the attached files. Upload them again, then send.</string>
     <string name="error_approval_scope_required">Turn on approval permission for this phone on your Mac to use that mode.</string>
     <string name="error_remote_cwd_not_allowed">That Mac folder is outside the allowed workspace scope.</string>
     <string name="error_cwd_not_found">That folder no longer exists on your Mac.</string>
@@ -267,7 +272,10 @@
     <string name="inbox_empty_title">All quiet</string>
     <string name="inbox_empty_body">Start an agent with + below, or pick a project to see its chats.</string>
     <string name="inbox_approve_now">Review</string>
-    <string name="project_chats_count">%1$d chats</string>
+    <plurals name="project_chats_count">
+        <item quantity="one">%1$d chat</item>
+        <item quantity="other">%1$d chats</item>
+    </plurals>
     <string name="project_other">General</string>
     <string name="worktree_toggle">Isolate in Git worktree</string>
     <string name="worktree_hint">Creates a separate branch &amp; folder so parallel agents never collide.</string>
@@ -336,9 +344,9 @@
     <string name="wrong_side_cmd_btw">%1$s has no /side. Use /btw for a side question.</string>
     <string name="side_chat_codex">Side conversation (/side)</string>
     <string name="side_chat_btw">Side question (/btw)</string>
-    <string name="side_hint_codex">Temporary fork · never pollutes the main conversation</string>
-    <string name="side_hint_claude">Quick question without tools · the main task keeps going</string>
-    <string name="side_hint_agy">Ask without interrupting the current task</string>
+    <string name="side_hint_codex">Asks in a separate chat · same access as this chat, stays in the list</string>
+    <string name="side_hint_claude">Asks in a separate chat while the main task goes on · same access as this chat</string>
+    <string name="side_hint_agy">Asks in a separate chat without interrupting the current task</string>
     <string name="side_full_screen">Open full screen</string>
     <string name="side_insert">Insert into main draft</string>
     <string name="side_context">Ask a question using this chat’s context.</string>
@@ -396,7 +404,10 @@
     <string name="history_edited">Edited</string>
     <string name="wrap">Wrap</string>
     <string name="no_wrap">No wrap</string>
-    <string name="output_omitted">… %1$d lines omitted …</string>
+    <plurals name="output_omitted">
+        <item quantity="one">… %1$d line omitted …</item>
+        <item quantity="other">… %1$d lines omitted …</item>
+    </plurals>
     <string name="full_output">View full output</string>
     <string name="output">Output</string>
     <string name="diff_file_n">File %1$d</string>

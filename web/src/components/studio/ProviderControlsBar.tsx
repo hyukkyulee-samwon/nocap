@@ -163,13 +163,32 @@ export const CliPicker = memo(function CliPicker({ provider, capabilities, disab
 });
 
 const CREDIT_MODELS: Record<ProviderKind, string[]> = { codex: ['gpt-5.4', 'gpt-5.2', 'gpt-5', 'gpt-4.1', 'o4-mini'], antigravity: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-3-pro-preview'], claude: [] };
-const XHIGH_MODELS = new Set(['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.3-codex', 'gpt-5.2', 'gpt-5.2-codex', 'o3']);
-const STD_EFFORT_MODELS = new Set(['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5-codex', 'gpt-5.1', 'gpt-5.1-codex', 'gpt-5.1-codex-mini', 'o1', 'o3-mini', 'o4-mini']);
 const EMPTY_STR: string[] = [], EMPTY_MODELS: ModelOption[] = [], EMPTY_CHOICES: Choice[] = [];
-const apiEfforts = (provider: ProviderKind, model?: string) => {
-  if (provider !== 'codex' || !model) return EMPTY_STR;
-  const id = model.replace(/-\d{4}-\d{2}-\d{2}$/, '');
-  return XHIGH_MODELS.has(id) || /^gpt-6(?:[.-]|$)/.test(id) ?LISTS.xhighEfforts : STD_EFFORT_MODELS.has(id) ? LISTS.stdEfforts : EMPTY_STR;
+// Mirrors default_studio_model in api_credits.rs for the selected account.
+export function apiDefaultModel(provider: 'codex' | 'antigravity', verified: string[] = EMPTY_STR) {
+  const preferred = provider === 'codex' ? ['gpt-5.4', 'gpt-5.2', 'gpt-5', 'gpt-4.1', 'gpt-4o'] : CREDIT_MODELS.antigravity;
+  const allowed = (id: string) => !/-(pro|tts|audio|image|live|realtime|search)|deep-research/i.test(id);
+  for (const id of preferred) if (verified.includes(id)) return id;
+  for (const id of preferred) {
+    const variant = verified.find(v => v.startsWith(id + '-') && allowed(v.slice(id.length)));
+    if (variant) return variant;
+  }
+  return verified.find(allowed) ?? verified[0] ?? preferred[0];
+}
+export const codexApiDefault = (verified?: string[]) => apiDefaultModel('codex', verified);
+export const apiEfforts = (provider: ProviderKind, model?: string, saved?: string) => {
+  if (provider === 'antigravity') {
+    const id = model?.trim().replace(/^models\//, '');
+    if (id && (!/^gemini-(2\.5-|3|4)/.test(id) || /-(image|tts|audio|live)/.test(id))) return EMPTY_STR;
+    const levels = id?.includes('-flash') ? LISTS.stdEfforts : LISTS.xhighEfforts;
+    // A saved desktop Minimal has its own Gemini budget (512 tokens), so it isn't clamped to Low.
+    return saved === 'minimal' ? ['minimal', ...levels] : levels;
+  }
+  if (provider !== 'codex') return EMPTY_STR;
+  const id = model?.trim() || codexApiDefault(), version = /^gpt-(\d+)(?:\.(\d+))?(?:-|$)/.exec(id);
+  if (/^(o[134]|codex-mini)(?:-|$)/.test(id)) return LISTS.stdEfforts;
+  if (!version || +version[1] < 5 || id.includes('-chat')) return EMPTY_STR;
+  return +version[1] > 5 || +version[2] >= 2 || id.startsWith('gpt-5.1-codex-max') ? LISTS.xhighEfforts : LISTS.stdEfforts;
 };
 const BILLING_HINTS: Record<ProviderKind, [string, string]> = {
   codex: ['OpenAI Responses API with monthly API credits & auto-failover.', 'OpenAI Responses API (월간 무료 API 크레딧 우선 소진 + 자동 페일오버)'],
@@ -179,12 +198,12 @@ const BILLING_HINTS: Record<ProviderKind, [string, string]> = {
 
 export default memo(function ProviderControlsBar({
   settings, runningModel, cap, onChange, disabled, ko, observedModels = EMPTY_STR, allowModelInput,
-  privacy = false, renderSecondary, billingDisabled, apiCreditChoices, apiModelChoices = EMPTY_STR, apiModelsForAccount,
+  privacy = false, renderSecondary, billingDisabled, apiCreditChoices, apiModelChoices = EMPTY_STR, apiModelsForAccount, apiDefaultModels,
 }: {
   settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities; onChange: (next: ProviderSettings) => void;
   disabled?: boolean; ko: boolean; observedModels?: string[]; allowModelInput?: boolean; privacy?: boolean;
   renderSecondary?: (controls: ReactNode) => ReactNode;
-  billingDisabled?: boolean; apiCreditChoices?: Choice[]; apiModelChoices?: string[]; apiModelsForAccount?: (selector: string) => string[];
+  billingDisabled?: boolean; apiCreditChoices?: Choice[]; apiModelChoices?: string[]; apiModelsForAccount?: (selector: string) => string[]; apiDefaultModels?: string[];
 }) {
   const t = (k: string, e: string) => (ko ? k : e), suggestionsId = useId(), provider = settings.provider, agy = provider === 'antigravity';
   const apiMode = Boolean(settings.api_credit_account_id), nativeApi = apiMode && provider !== 'claude';
@@ -201,7 +220,8 @@ export default memo(function ProviderControlsBar({
     const name = claudeModelName(id, '');
     return name === id ? undefined : cat.find(m => claudeModelName(m.id, m.display_name) === name);
   };
-  const defaultModel = models.find(m => m.is_default), effectiveModel = model ?? runningId, selected = effectiveModel ? advertised(effectiveModel) : defaultModel;
+  const defaultModel = models.find(m => m.is_default), effectiveModel = model ?? (nativeApi ? apiDefaultModel(provider, apiDefaultModels ?? apiModelChoices) : runningId);
+  const selected = effectiveModel ? advertised(effectiveModel) : defaultModel;
   const { modelsById, modelChoices } = useMemo(() => {
     // Claude: a live catalog from the Mac is authoritative (new models show their advertised names);
     // the frozen CLAUDE_MODELS list is only an offline fallback.
@@ -212,7 +232,7 @@ export default memo(function ProviderControlsBar({
     return { modelsById: map, modelChoices: Array.from(map, ([id, lbl]) => ({ id, label: lbl })) };
   }, [provider, models, agy, nativeApi, privacy, observedModels, apiMode, apiModelChoices]);
   const effortsFor = (opt?: ModelOption, id = opt?.id, useNative = nativeApi) => {
-    if (useNative) return apiEfforts(provider, id);
+    if (useNative) return apiEfforts(provider, id, settings.effort);
     if ((provider === 'codex' && /^gpt-4/i.test(id ?? '')) || (agy && id && EFFORT_IN_ID.test(id))) return EMPTY_STR;
     if (opt) return id?.startsWith('gemini-') || id?.startsWith('o4-mini') ? opt.supported_efforts.filter(e => e !== 'xhigh') : opt.supported_efforts;
     return provider === 'codex' ? EMPTY_STR : LISTS.efforts;
@@ -226,7 +246,7 @@ export default memo(function ProviderControlsBar({
       claudeMode: toChoices(cap?.permission_modes.length ? cap.permission_modes : LISTS.claudeModes),
       agyMode: toChoices(!nativeApi && cap?.permission_modes.length ? cap.permission_modes : LISTS.agyModes),
     };
-  }, [selected, effectiveModel, apiMode, nativeApi, provider, agy, ko, cap?.sandbox_modes, cap?.approval_policies, cap?.permission_modes]);
+  }, [selected, effectiveModel, apiMode, nativeApi, provider, agy, ko, settings.effort, cap?.sandbox_modes, cap?.approval_policies, cap?.permission_modes]);
   function changeBilling(selector?: string) {
     const next = selector && !apiMode ? apiCreditSettings(settings, selector) : { ...settings, api_credit_account_id: selector };
     if (selector && next.provider === 'codex') delete next.service_tier;
@@ -245,7 +265,7 @@ export default memo(function ProviderControlsBar({
   }
   const unavailable = t('사용 불가', 'Unavailable'), hiddenModel = t('모델 숨김', 'Model hidden'), resolved = (s: string) => s + t(' (기본)', ' (default)');
   const runningOpt = runningId ? advertised(runningId) : undefined;
-  const runningLabel = runningId && (!nativeApi || modelsById.has(runningId))
+  const runningLabel = runningId && (!nativeApi || (modelsById.has(runningId) && runningId === effectiveModel))
     ? modelsById.get(runningId) ?? (runningOpt && modelsById.get(runningOpt.id)) ?? (privacy ? hiddenModel : provider === 'claude' ? claudeModelName(runningId, '') : reportedModel)
     : undefined;
   const defaultLabel = (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model'), modelFallback = runningLabel ?? defaultLabel;

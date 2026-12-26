@@ -27,22 +27,29 @@ mod sessions {
         pub title: String,
         pub cwd: Option<String>,
     }
+    #[derive(Clone)]
     pub struct Message {
         pub role: String,
         pub text: String,
+        pub timestamp: Option<String>,
     }
     pub struct Detail {
         pub summary: Summary,
         pub messages: Vec<Message>,
     }
-    type Entry = (Provider, String, String, Vec<(String, String)>);
+    type Entry = (Provider, String, String, Vec<Message>);
     static ARCHIVE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
     pub fn archive(provider: Provider, id: &str, title: &str, said: &[(&str, &str)]) {
-        let said = said.iter().map(|(role, text)| (role.to_string(), text.to_string()));
-        let entry = (provider, id.into(), title.into(), said.collect());
+        archive_timed(provider, id, title, &said.iter().map(|&(role, text)| (role, text, None)).collect::<Vec<_>>());
+    }
+    pub fn archive_timed(provider: Provider, id: &str, title: &str, said: &[(&str, &str, Option<&str>)]) {
+        let messages = said.iter().map(|&(role, text, timestamp)| Message {
+            role: role.into(), text: text.into(), timestamp: timestamp.map(str::to_owned),
+        });
+        let entry = (provider, id.into(), title.into(), messages.collect());
         ARCHIVE.lock().unwrap().push(entry);
     }
-    pub fn get_session_detail(provider: Provider, id: &str) -> Option<Detail> {
+    pub fn get_session_for_continuation(provider: Provider, id: &str) -> Option<Detail> {
         let archive = ARCHIVE.lock().unwrap();
         let (_, _, title, said) = archive.iter().find(|e| e.0 == provider && e.1 == id)?;
         Some(Detail {
@@ -50,13 +57,7 @@ mod sessions {
                 title: title.clone(),
                 cwd: Some("/past/project".into()),
             },
-            messages: said
-                .iter()
-                .map(|(role, text)| Message {
-                    role: role.clone(),
-                    text: text.clone(),
-                })
-                .collect(),
+            messages: said.clone(),
         })
     }
 }
@@ -103,7 +104,11 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
+        // A debounced save can rename threads.json while remove_dir_all is walking the fixture.
+        fs::remove_dir_all(&self.0).or_else(|e| match e.kind() {
+            std::io::ErrorKind::DirectoryNotEmpty => fs::remove_dir_all(&self.0),
+            _ => Err(e),
+        }).unwrap();
     }
 }
 const PRELUDE: &str = r#"
@@ -174,6 +179,12 @@ for r in frames():
         emit(dict(id=r['id'],result=dict(turn=dict(id=turn,status='inProgress'))))
         note('turn/started',turn=dict(id=turn))
         if prompt=='hold': continue
+        if prompt in ('item/permissions/requestApproval','item/tool/requestUserInput'):
+            ask(turn,prompt)
+            continue
+        if prompt=='mcpServer/elicitation/request':
+            emit(dict(id=turn,method=prompt,params=dict(threadId=t)))
+            continue
         sys.stderr.buffer.write(b'x'*131072)
         sys.stderr.flush()
         delta('안녕')
@@ -236,6 +247,7 @@ for r in frames():
             dict(name='retired',description='Old',path='/skills/retired/SKILL.md',enabled=False)])])))
     elif method is None:
         result=r['result']
+        if r['id']==turn: continue
         if r['id']=='opaque-77':
             delta(result['decision'])
             ask(77,'item/commandExecution/requestApproval',command='again')
@@ -686,7 +698,9 @@ async fn codex_stream_controls_approval_and_wire_settings() {
     m.update_settings(id, ProviderSettings::default_for(Provider::Codex))
         .await
         .unwrap();
+    assert_eq!(m.get_snapshot(id).unwrap().thread.model, None);
     m.send_turn(id, "hold", None, "auto").await.unwrap();
+    assert_eq!(m.get_snapshot(id).unwrap().thread.model.as_deref(), Some("default-model"));
     let frames = log(&f, "codex");
     let auto = &frames
         .iter()
@@ -714,6 +728,133 @@ async fn codex_stream_controls_approval_and_wire_settings() {
     until(&m, id, |s| s.thread.status == ThreadRunStatus::Idle).await;
     m.reset_codex_runtime().await;
     assert!(m.stderr_bytes(id).is_err());
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_turn_alerts_follow_the_same_switch_on_desktop_and_phone() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let m = switching(&f);
+    let id = create(&m, &f, Provider::Codex).await;
+    for (turn, enabled, count) in [("muted", false, 0), ("on", true, 1), ("off", false, 1)] {
+        m.mobile_alerts().set_session_done_enabled(enabled);
+        m.publish_event(&id, Some(turn), HarnessEventPayload::TurnStarted { turn_id: turn.into(), model: None });
+        m.elapse_long_turn(&id);
+        m.publish_event(&id, Some(turn), HarnessEventPayload::TurnCompleted { turn_id: turn.into(), status: "completed".into(), error: None });
+        assert_eq!(notifier::sent(&id).len(), count);
+        assert_eq!(m.mobile_alerts().recent_alerts(10).len(), count);
+    }
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_resolves_the_default_once_after_a_pin_is_cleared() {
+    for restart in [true, false] {
+        let f = Fixture::new();
+        let path = f.0.join("threads.json");
+        let mut m = switching(&f).with_persistence(&path);
+        let id = create(&m, &f, Provider::Codex).await;
+        let pin = ProviderSettings::Codex(CodexSettings { model: Some("pinned".into()), ..Default::default() });
+        m.update_settings(&id, pin).await.unwrap();
+        if restart { say(&m, &id, "pinned ask").await; }
+        m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+        if restart {
+            m.shutdown().await;
+            m = f.manager().with_persistence(&path);
+        }
+        assert_eq!(m.get_snapshot(&id).unwrap().thread.model, None);
+        let first = say(&m, &id, "back").await;
+        assert_eq!(first.thread.model.as_deref(), Some("default-model"));
+        say(&m, &id, "again").await;
+        let frames = log(&f, "codex");
+        let turns: Vec<_> = frames.iter().filter(|r| r["method"] == "turn/start").map(|r| &r["params"]).collect();
+        if restart {
+            assert_eq!(turns[0]["model"], "pinned");
+            assert!(frames.iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == id));
+        }
+        assert_eq!(turns[turns.len() - 2]["model"], "default-model");
+        assert!(turns.last().unwrap().get("model").is_none());
+        assert_eq!(frames.iter().filter(|r| r["method"] == "thread/start" && r["params"]["ephemeral"] == true).count(), 1);
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn clearing_effort_uses_the_resumed_codex_models_default() {
+    let f = Fixture::new();
+    f.install("codex", &CODEX_ECHO.replace("model='default-model'",
+        "model=params.get('model','default-model'),reasoningEffort='low' if params.get('model') == 'm' else 'medium'"));
+    let m = f.manager();
+    let id = m.create_thread(Provider::Codex, f.cwd(), Some("cx-1".into()), None, None, "resume").await.unwrap().thread_id;
+    let pin = ProviderSettings::Codex(CodexSettings { effort: Some("high".into()), ..Default::default() });
+    m.update_settings(&id, pin).await.unwrap();
+    say(&m, &id, "first").await;
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    say(&m, &id, "next").await;
+    let frames = log(&f, "codex");
+    let turn = frames.iter().rfind(|r| r["method"] == "turn/start").unwrap();
+    assert_eq!(turn["params"]["effort"], "low");
+    assert!(turn["params"].get("model").is_none());
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_requires_a_reported_default_only_to_remove_an_applied_pin() {
+    let f = Fixture::new();
+    f.install("codex", &CODEX_ECHO.replace(",model='default-model'", ""));
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let pin = ProviderSettings::Codex(CodexSettings { model: Some("pinned".into()), ..Default::default() });
+    m.update_settings(&id, pin.clone()).await.unwrap();
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    say(&m, &id, "first ask").await;
+    let frames = log(&f, "codex");
+    assert!(frames.iter().find(|r| r["method"] == "turn/start").unwrap()["params"].get("model").is_none());
+    m.update_settings(&id, pin).await.unwrap();
+    say(&m, &id, "pinned ask").await;
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    assert_eq!(m.send_turn(&id, "back", None, "back").await.unwrap_err(), "Codex did not resolve model");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_cancel_replies_before_interrupting_only_the_requesting_turn() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let m = f.manager();
+    let id = create(&m, &f, Provider::Codex).await;
+    let phone = m.with_remote_scope(true, true);
+    for (method, result) in [
+        ("item/permissions/requestApproval", json!({"permissions":{}})),
+        ("item/tool/requestUserInput", json!({"answers":{}})),
+        ("mcpServer/elicitation/request", json!({"action":"cancel"})),
+    ] {
+        let turn = m.send_turn(&id, method, None, method).await.unwrap().turn_id;
+        let a = next_approval(&m, &id).await;
+        let alert = m.mobile_alerts().recent_alerts(1).pop().unwrap();
+        assert!(phone.alert_visible(&alert));
+        let client = if a.kind == ApprovalKind::UserInput { &phone } else { &m };
+        client.resolve_approval(&a.approval_id, decision(&a, "cancel")).unwrap();
+        assert!(!phone.alert_visible(&alert));
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert_eq!(completion(&m, &id, &turn).0, "interrupted");
+        let frames = log(&f, "codex");
+        let [reply, stop] = frames.last_chunk::<2>().unwrap();
+        assert_eq!(reply, &json!({"id":turn,"result":result}));
+        assert_eq!(stop["method"], "turn/interrupt");
+        assert_eq!(stop["params"], json!({"threadId":id,"turnId":turn}));
+    }
+
+    let late = m.send_turn(&id, "item/tool/requestUserInput", None, "late").await.unwrap().turn_id;
+    let a = next_approval(&m, &id).await;
+    m.resolve_approval(&a.approval_id, decision(&a, "cancel")).unwrap();
+    // The next turn starts before the asynchronous reply is written.
+    m.publish_event(&id, Some("next"), HarnessEventPayload::TurnStarted { turn_id: "next".into(), model: None });
+    logged(&f, "codex", |r| r["id"] == late).await;
+    m.run_thread_command(&id, "skills", None).await.unwrap();
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.active_turn_id.as_deref(), Some("next"));
+    assert_eq!(log(&f, "codex").iter().filter(|r| r["method"] == "turn/interrupt").count(), 3);
     m.shutdown().await;
 }
 
@@ -2597,12 +2738,14 @@ async fn continue_from_carries_a_bounded_preamble_into_a_fresh_chat() {
     const INTRO: &str = "This chat continues an earlier OpenAI Codex conversation.";
     const CARRY_ON: &str = "이전 대화에 이어서 계속 진행해 주세요.";
 
-    // A continued chat is a new native conversation: `resume_id` is dropped.
-    let t = m
-        .create_thread_ext(Provider::Claude, f.cwd(), Some("resume".into()), from(&past), None, None, "continue")
-        .await
-        .unwrap();
+    // Omitting wait_for_prompt keeps the automatic first turn and drops resume_id.
+    let req = serde_json::from_value(json!({
+        "provider": "claude", "cwd": f.cwd(), "resume_id": "resume",
+        "continue_from": from(&past), "command_id": "continue"
+    })).unwrap();
+    let t = m.create_thread_from(req).await.unwrap();
     assert_eq!(t.title, "지난 대화");
+    assert!(t.remote_shared);
     assert_eq!(t.native_resume_id.as_deref(), Some("session-authoritative"));
     let argv = fs::read_to_string(f.0.join("claude.argv")).unwrap();
     assert!(!argv.contains("--resume"), "{argv}");
@@ -2651,6 +2794,924 @@ async fn continue_from_carries_a_bounded_preamble_into_a_fresh_chat() {
     }
     assert_eq!(m.list_threads().len(), open);
     m.shutdown().await;
+}
+
+fn legacy_threads(path: &std::path::Path) -> PathBuf {
+    // A final debounced write from the old manager must not replace the simulated older file.
+    let mut saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("pending_continuations");
+    let legacy = path.with_file_name("legacy.json");
+    fs::write(&legacy, saved.to_string()).unwrap();
+    legacy
+}
+
+#[tokio::test]
+async fn empty_codex_chat_starts_fresh_only_until_its_first_turn() {
+    for reconnect in ["restart", "reset", "legacy"] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let mut path = f.0.join("threads.json");
+        let m = switching(&f).with_persistence(&path);
+        let id = create(&m, &f, Provider::Codex).await;
+        m.set_remote_shared(&id, false).unwrap();
+        let m = if reconnect != "reset" {
+            m.shutdown().await;
+            if reconnect == "legacy" { path = legacy_threads(&path); }
+            f.manager().with_persistence(&path)
+        } else {
+            m.reset_codex_runtime().await;
+            m
+        };
+        let first = say(&m, &id, "first ask").await;
+        let native = first.thread.native_resume_id.unwrap();
+        assert_ne!(native, id);
+        assert_eq!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume"), reconnect == "legacy");
+        m.shutdown().await;
+        let m = f.manager().with_persistence(&path);
+        let second = say(&m, &id, "second ask").await;
+        assert_eq!(second.thread.native_resume_id.as_ref(), Some(&native));
+        assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == native));
+        assert_eq!(told(&f, Provider::Codex), ["first ask", "second ask"]);
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_codex_turn_without_items_still_resumes_after_restart() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let path = f.0.join("threads.json");
+    let m = f.manager().with_persistence(&path);
+    let id = create(&m, &f, Provider::Codex).await;
+    m.send_turn(&id, "hold", None, "first").await.unwrap();
+    m.interrupt_turn(&id, None, "stop").await.unwrap();
+    let idle = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    assert!(idle.items.is_empty() && idle.thread.last_completed_seq.is_none());
+    m.shutdown().await;
+    let m = f.manager().with_persistence(&path);
+    switch(&m, &id, Provider::Claude).await;
+    let back = switch(&m, &id, Provider::Codex).await;
+    assert_eq!(back.native_resume_id.as_ref(), Some(&id));
+    m.send_turn(&id, "hold", None, "next").await.unwrap();
+    assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == id));
+    m.shutdown().await;
+}
+
+async fn enter_codex_api_mode(m: &HarnessManager, id: &str) {
+    enter_api_mode(m, id, ProviderSettings::Codex(CodexSettings { api_credit_account_id: Some("auto".into()), ..Default::default() })).await;
+}
+fn api_answer(model: &str) -> harness::NativeApiModelResponse {
+    harness::NativeApiModelResponse {
+        account_id: "fixture".into(), account_label: "fixture".into(), model: model.into(), failovers: 0,
+        raw_output: json!([]), tool_calls: vec![], assistant_text: "api answer".into(),
+        input_tokens: 1, output_tokens: 1, cached_input_tokens: 0, reasoning_tokens: 0,
+    }
+}
+async fn enter_api_mode(m: &HarnessManager, id: &str, paid: ProviderSettings) {
+    m.set_native_api_runner(Arc::new(|_, _| Box::pin(async { Ok(api_answer("api")) })));
+    m.update_settings(id, paid).await.unwrap();
+}
+
+#[tokio::test]
+async fn unpinning_an_idle_cli_does_not_offer_the_old_model_as_default() {
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        let f = Fixture::new();
+        let m = switching(&f);
+        let id = create(&m, &f, provider).await;
+        assert!(m.reap_idle_thread(&id).await);
+        let pin = serde_json::from_value(json!({"provider":provider,"model":"pinned"})).unwrap();
+        assert_eq!(m.update_settings(&id, pin).await.unwrap().model.as_deref(), Some("pinned"));
+        let cleared = m.update_settings(&id, ProviderSettings::default_for(provider)).await.unwrap();
+        assert_eq!(cleared.model, None);
+        let actual = if provider == Provider::Claude { "sonnet" } else { "fixture" };
+        assert_eq!(say(&m, &id, "next").await.thread.model.as_deref(), Some(actual));
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn returning_to_codex_with_an_explicit_unpin_resolves_the_default() {
+    let f = Fixture::new();
+    let m = switching(&f);
+    let pin = ProviderSettings::Codex(CodexSettings { model: Some("pinned".into()), ..Default::default() });
+    let id = create(&m, &f, Provider::Codex).await;
+    m.update_settings(&id, pin).await.unwrap();
+    say(&m, &id, "first").await;
+    switch(&m, &id, Provider::Claude).await;
+    let auto = ProviderSettings::Codex(CodexSettings { effort: Some("low".into()), ..Default::default() });
+    let back = m.switch_cli(&id, Provider::Codex, Some(auto), "back").await.unwrap();
+    assert_eq!(back.model, None);
+    say(&m, &id, "next").await;
+    let frames = log(&f, "codex");
+    let turn = frames.iter().rfind(|r| r["method"] == "turn/start").unwrap();
+    assert_eq!(turn["params"]["model"], "default-model");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn unpinning_a_credit_model_clears_it_until_the_next_answer() {
+    for (provider, pin, default) in [
+        (Provider::Antigravity, "gemini-2.5-flash", "gemini-2.5-pro"),
+        (Provider::Codex, "gpt-5-mini", "gpt-5.4"),
+        (Provider::Claude, "haiku", "sonnet"),
+    ] {
+        let f = Fixture::new();
+        let m = switching(&f);
+        let settings = |model: Option<&str>| serde_json::from_value(json!({
+            "provider":provider, "api_credit_account_id":"auto", "model":model, "effort":"xhigh"
+        })).unwrap();
+        let id = create(&m, &f, provider).await;
+        let pinned = m.update_settings(&id, settings(Some(pin))).await.unwrap();
+        assert_eq!(pinned.model.as_deref(), Some(pin));
+        let cleared = m.update_settings(&id, settings(None)).await.unwrap();
+        assert_eq!(cleared.model, None, "{provider:?}");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        if provider == Provider::Claude {
+            f.install("claude", &CLAUDE_NATIVE.replace("if text=='/usage':", "if text=='next': result()\n        elif text=='/usage':"));
+            m.set_claude_api_hooks(Arc::new(|_, account_id| Box::pin(async move {
+                Ok(harness::ClaudeApiLaunchEnv { account_id, api_key_or_token: "fixture".into(), base_url: None, tracked_by_proxy: false })
+            })), Arc::new(|_, _, _, _, _| {}), Arc::new(|_| {}));
+        } else {
+            m.set_native_api_runner(Arc::new(move |req, _| {
+                tx.send((req.model, req.effort)).unwrap();
+                Box::pin(async move { Ok(api_answer(default)) })
+            }));
+        }
+        let answered = say(&m, &id, "next").await.thread;
+        if provider != Provider::Claude {
+            assert_eq!(rx.try_recv().unwrap(), (None, Some("xhigh".into())));
+        }
+        assert_eq!(answered.model.as_deref(), Some(default));
+        assert_eq!(m.update_settings(&id, settings(None)).await.unwrap().model, answered.model);
+        if provider == Provider::Claude {
+            m.update_settings(&id, settings(Some(pin))).await.unwrap();
+            let resolved = m.update_settings(&id, settings(None)).await.unwrap();
+            assert_eq!(resolved.model.as_deref(), Some("claude-fable-5-2"));
+        }
+        m.shutdown().await;
+    }
+}
+
+/// A chat that is with Codex now, although its only turn so far ran on API credits or in another CLI.
+async fn unstarted_codex_chat(m: &HarnessManager, f: &Fixture, paid: bool) -> String {
+    if !paid {
+        let id = create(m, f, Provider::Claude).await;
+        say(m, &id, "first ask").await;
+        switch(m, &id, Provider::Codex).await;
+        return id;
+    }
+    let credits = ProviderSettings::Codex(CodexSettings { api_credit_account_id: Some("auto".into()), ..Default::default() });
+    let id = m.create_thread(Provider::Codex, f.cwd(), None, Some(credits), None, "create").await.unwrap().thread_id;
+    m.set_native_api_runner(Arc::new(|_, _| Box::pin(async { Ok(api_answer("api")) })));
+    say(m, &id, "first ask").await;
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn codex_lists_skills_without_a_native_thread_and_mcp_servers_with_one() {
+    for (paid, older) in [(true, false), (false, false), (false, true)] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let path = f.0.join("threads.json");
+        let m = switching(&f).with_persistence(&path);
+        let id = unstarted_codex_chat(&m, &f, paid).await;
+        assert_eq!(say(&m, &id, "/skills").await.thread.native_resume_id, None);
+        let frames = log(&f, "codex");
+        assert!(frames.iter().any(|r| r["method"] == "skills/list" && r["params"] == json!({"cwds":[f.cwd()]})));
+        assert!(!frames.iter().any(|r| r["method"] == "thread/start"));
+        // Codex only knows the MCP servers of a project through a thread in it.
+        let asked = || log(&f, "codex").iter().filter(|r| r["method"] == "mcpServerStatus/list")
+            .map(|r| r["params"]["threadId"].as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>();
+        let empty = say(&m, &id, "/mcp").await.thread.native_resume_id.unwrap();
+        assert_eq!(asked(), [empty.as_str()]);
+        m.shutdown().await;
+        if older { // Files from before `unstarted_sessions`.
+            let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            saved.as_object_mut().unwrap().remove("unstarted_sessions").unwrap();
+            fs::write(&path, saved.to_string()).unwrap();
+        }
+        // Nothing was said in that thread, so Codex cannot resume it.
+        let m = f.manager().with_persistence(&path);
+        let native = say(&m, &id, "next").await.thread.native_resume_id.unwrap();
+        assert_ne!(native, empty);
+        let sent = told(&f, Provider::Codex);
+        assert_eq!((sent.len(), sent[0].matches("[User]\nfirst ask\n\n[Assistant]\n").count()), (1, 1));
+        let resumed = || log(&f, "codex").iter().filter(|r| r["method"] == "thread/resume").count();
+        m.reset_codex_runtime().await;
+        m.run_thread_command(&id, "skills", None).await.unwrap();
+        assert_eq!(resumed(), 0);
+        m.run_thread_command(&id, "mcp", None).await.unwrap();
+        assert_eq!(resumed(), 1);
+        assert_eq!(asked(), [empty, native.clone()]);
+        assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id, Some(native));
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_side_chats_and_forks_copy_a_chat_codex_has_not_started() {
+    for paid in [true, false] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let path = f.0.join("threads.json");
+        let m = switching(&f).with_persistence(&path);
+        let id = unstarted_codex_chat(&m, &f, paid).await;
+        for (command, kind) in [("side", "side_forked"), ("fork", "forked"), ("mcp", "info"), ("side", "side_forked")] {
+            let response = m.run_thread_command(&id, command, None).await.unwrap();
+            assert_eq!(response.kind, kind);
+            let Some(child) = response.thread else { continue };
+            assert_eq!(child.status, ThreadRunStatus::Idle);
+            assert!(m.get_snapshot(&child.thread_id).unwrap().items.iter().any(|i| i.text == "first ask"));
+            say(&m, &child.thread_id, command).await;
+        }
+        m.shutdown().await;
+        let m = f.manager().with_persistence(&path);
+        for prompt in ["next", "again"] { say(&m, &id, prompt).await; }
+        let sent = told(&f, Provider::Codex);
+        assert_eq!(sent.len(), 5);
+        for (text, prompt) in sent.iter().zip(["side", "fork", "side", "next"]) {
+            assert_eq!(text.matches("[User]\nfirst ask\n\n[Assistant]\n").count(), 1);
+            assert!(text.ends_with(&format!("--- end of earlier conversation ---\n\n{prompt}")));
+        }
+        assert_eq!(sent[4], "again");
+        assert!(!log(&f, "codex").iter().any(|r| r["method"] == "thread/fork" || r["method"] == "thread/resume"));
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_side_chats_and_forks_do_not_copy_what_nocap_answered_itself() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let m = switching(&f);
+    let id = create(&m, &f, Provider::Codex).await;
+    assert_eq!(say(&m, &id, "/status").await.items.len(), 2);
+    for command in ["side", "fork"] {
+        assert_eq!(m.run_thread_command(&id, command, None).await.unwrap_err(), "side_requires_turn");
+    }
+    assert_eq!(m.list_threads().len(), 1);
+    switch(&m, &id, Provider::Claude).await;
+    say(&m, &id, "first ask").await;
+    assert_eq!(told(&f, Provider::Claude), ["first ask"]);
+    switch(&m, &id, Provider::Codex).await;
+    let child = m.run_thread_command(&id, "fork", None).await.unwrap().thread.unwrap();
+    say(&m, &child.thread_id, "next").await;
+    let sent = told(&f, Provider::Codex);
+    assert!(sent[0].contains("[User]\nfirst ask"));
+    assert!(!sent[0].contains("/status") && !sent[0].contains("## OpenAI Codex Status"));
+    assert!(m.get_snapshot(&id).unwrap().items.iter().any(|i| i.text == "/status"));
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_missing_rollout_replays_the_whole_pending_chat_only_once() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let path = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&path);
+    let id = waiting_fork(&m, &f, Provider::Codex).await;
+    enter_codex_api_mode(&m, &id).await;
+    say(&m, &id, "paid ask").await;
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    m.shutdown().await;
+    // Old clients could save a native ID before turn/start, alongside only the last handover.
+    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["threads"][0]["thread"]["native_resume_id"] = json!("missing");
+    saved["pending_continuations"][&id] = json!("api answer");
+    fs::write(&path, saved.to_string()).unwrap();
+    let m = f.manager().with_persistence(&path);
+    let native = say(&m, &id, "next").await.thread.native_resume_id.unwrap();
+    assert_ne!(native, "missing");
+    let sent = told(&f, Provider::Codex);
+    assert!(sent[0].contains("[User]\nfirst ask\n\n[Assistant]\nearlier reply\n\n[User]\npaid ask\n\n[Assistant]\napi answer"));
+    assert!(sent[0].ends_with("\n\nnext"));
+    assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == "missing"));
+    m.shutdown().await;
+    fs::remove_file(f.0.join("rollouts").join(&native)).unwrap();
+    let m = f.manager().with_persistence(&path);
+    assert_eq!(m.send_turn(&id, "again", None, "again").await.unwrap_err(), format!("no rollout found for thread id {native}"));
+    assert_eq!(told(&f, Provider::Codex), sent);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn returning_to_subscription_preserves_the_pending_api_exchange_across_restart() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let path = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&path);
+    let id = create(&m, &f, Provider::Codex).await;
+    say(&m, &id, "subscription ask").await;
+    enter_codex_api_mode(&m, &id).await;
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id.as_ref(), Some(&id));
+    let api = say(&m, &id, "api ask").await;
+    assert!(api.items.iter().any(|i| i.text == "api answer"));
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+    m.shutdown().await;
+
+    let m = f.manager().with_persistence(&path);
+    let snap = say(&m, &id, "back").await;
+    assert_eq!(snap.thread.native_resume_id.as_ref(), Some(&id));
+    assert!(snap.items.iter().any(|i| i.role == ChatRole::User && i.text == "back"));
+    m.shutdown().await;
+    let m = f.manager().with_persistence(&path);
+    say(&m, &id, "again").await;
+    let sent = told(&f, Provider::Codex);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].contains("[User]\napi ask\n\n[Assistant]\napi answer"));
+    assert!(sent[1].ends_with("\n\nback"));
+    assert_eq!(sent[2], "again");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn antigravity_also_hears_about_the_api_exchange_after_a_restart() {
+    let f = Fixture::new();
+    let path = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&path);
+    let id = create(&m, &f, Provider::Antigravity).await;
+    let native = say(&m, &id, "subscription ask").await.thread.native_resume_id;
+    assert!(native.is_some());
+    let paid = ProviderSettings::Antigravity(AntigravitySettings { api_credit_account_id: Some("auto".into()), ..Default::default() });
+    enter_api_mode(&m, &id, paid).await;
+    say(&m, &id, "api ask").await;
+    m.update_settings(&id, ProviderSettings::default_for(Provider::Antigravity)).await.unwrap();
+    m.shutdown().await;
+    let m = f.manager().with_persistence(&path);
+    assert_eq!(say(&m, &id, "back").await.thread.native_resume_id, native);
+    assert!(launches(&f, "agy").last().unwrap().contains(&format!("--conversation={}", native.unwrap())));
+    say(&m, &id, "again").await;
+    let sent = told(&f, Provider::Antigravity);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].contains("[User]\napi ask\n\n[Assistant]\napi answer") && sent[1].ends_with("\n\nback"), "{}", sent[1]);
+    assert_eq!(sent[2], "again");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_first_turn_survives_billing_changes_and_restart() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let f = Fixture::new();
+        let path = f.0.join("threads.json");
+        f.install("claude", &claude_fixture());
+        f.install("codex", CODEX);
+        let m = f.manager().with_persistence(&path);
+        let id = create(&m, &f, provider).await;
+        // Codex can be stopped before it echoes any item. Only the local command is in the transcript.
+        if provider == Provider::Codex { say(&m, &id, "/status").await; }
+        m.send_turn(&id, "hold", None, "first").await.unwrap();
+        m.interrupt_turn(&id, None, "stop").await.unwrap();
+        let first = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert!(first.thread.last_completed_seq.is_none());
+        let native = first.thread.native_resume_id.unwrap();
+        let paid = serde_json::from_value(json!({"provider":provider, "api_credit_account_id":"auto"})).unwrap();
+        m.update_settings(&id, paid).await.unwrap();
+        m.update_settings(&id, ProviderSettings::default_for(provider)).await.unwrap();
+        m.shutdown().await;
+        let m = f.manager().with_persistence(&path);
+        m.send_turn(&id, "hold", None, "next").await.unwrap();
+        if provider == Provider::Claude {
+            assert!(fs::read_to_string(f.0.join("claude.argv")).unwrap().contains(&format!("--resume={native}")));
+        } else {
+            assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == native));
+        }
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_api_round_trip_before_the_first_native_turn_starts_fresh_once() {
+    for (exchange, restart_in_api) in [(true, false), (false, false), (true, true), (false, true)] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let path = f.0.join("threads.json");
+        let mut m = switching(&f).with_persistence(&path);
+        let id = create(&m, &f, Provider::Codex).await;
+        enter_codex_api_mode(&m, &id).await;
+        assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id, None);
+        if exchange { say(&m, &id, "api ask").await; }
+        if restart_in_api {
+            m.shutdown().await;
+            m = f.manager().with_persistence(&path);
+            assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id, None);
+        }
+        m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+        if !restart_in_api {
+            m.shutdown().await;
+            m = f.manager().with_persistence(&path);
+        }
+        let first = say(&m, &id, "back").await;
+        let native = first.thread.native_resume_id.unwrap();
+        assert_ne!(native, id);
+        assert_eq!(first.thread.model.as_deref(), Some("m"));
+        let frames = log(&f, "codex");
+        assert!(!frames.iter().any(|r| r["method"] == "thread/resume"));
+        assert_eq!(frames.iter().filter(|r| r["method"] == "thread/start").count(), 2);
+        let sent = told(&f, Provider::Codex);
+        assert_eq!(sent.len(), 1);
+        if exchange {
+            assert_eq!(sent[0].matches("[User]\napi ask\n\n[Assistant]\napi answer").count(), 1);
+            assert!(sent[0].ends_with("\n\nback"));
+        } else {
+            assert_eq!(sent[0], "back");
+        }
+        m.shutdown().await;
+        let m = f.manager().with_persistence(&path);
+        say(&m, &id, "again").await;
+        let frames = log(&f, "codex");
+        let resumes: Vec<_> = frames.iter().filter(|r| r["method"] == "thread/resume").collect();
+        assert_eq!(resumes.len(), 1);
+        assert_eq!(resumes[0]["params"]["threadId"], native);
+        assert_eq!(told(&f, Provider::Codex)[1..], ["again"]);
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn phone_forks_wait_for_a_message_but_side_questions_start_immediately() {
+    async fn command(ws: &mut Client, frame: Value) -> Value {
+        let command_id = frame["command_id"].clone();
+        ws_send(ws, frame).await;
+        loop {
+            let reply = ws_recv(ws).await;
+            if reply["op"] == "hello" || reply["op"] == "mobile_alert" { continue; }
+            assert_eq!(reply["op"], "command_ack", "{reply}");
+            assert_eq!(reply["command_id"], command_id);
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            return reply;
+        }
+    }
+    for initial in [None, Some(" "), Some("side question")] {
+        let f = Fixture::new();
+        f.install("claude", &claude_fixture());
+        let m = f.manager();
+        let past = Uuid::new_v4().to_string();
+        sessions::archive(Provider::Claude, &past, "fixture", &[("user", "first ask"), ("assistant", "earlier reply")]);
+        let (revoke, _) = tokio::sync::broadcast::channel(4);
+        let (mut ws, server) = ws_connect(&m, move || Some(harness::ws::WsDevice {
+            id: "device".into(), revocations: revoke.subscribe(),
+            scope: Box::new(|| Some(harness::RemoteScope { write: true, approvals: true })),
+        })).await;
+        assert_eq!(ws_recv(&mut ws).await["op"], "hello");
+        let mut frame = json!({"op":"create_thread","command_id":"fork","provider":"claude","cwd":f.cwd(),
+            "continue_from":{"provider":"claude","session_id":past}});
+        if let Some(prompt) = initial { frame["initial_prompt"] = json!(prompt); }
+        let ack = command(&mut ws, frame).await;
+        let id = ack["thread_id"].as_str().unwrap();
+        let words = if let Some(question) = initial.filter(|s| !s.trim().is_empty()) {
+            assert!(ack["turn_id"].is_string());
+            question
+        } else {
+            let snap = m.get_snapshot(id).unwrap();
+            assert!(ack["turn_id"].is_null() && snap.thread.active_turn_id.is_none());
+            assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+            let users: Vec<_> = snap.items.iter().filter(|i| i.role == ChatRole::User).map(|i| (i.text.as_str(), i.turn_id.as_deref())).collect();
+            assert_eq!(users, [("first ask", None)]);
+            assert!(told(&f, Provider::Claude).is_empty());
+            command(&mut ws, json!({"op":"send_turn","command_id":"next","thread_id":id,"prompt":"second ask"})).await;
+            "second ask"
+        };
+        next_approval(&m, id).await;
+        let sent = told(&f, Provider::Claude);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].matches("[User]\nfirst ask").count(), 1);
+        assert!(sent[0].ends_with(&format!("[Assistant]\nearlier reply\n--- end of earlier conversation ---\n\n{words}")));
+        assert!(!sent[0].contains("이전 대화에 이어서 계속 진행해 주세요."));
+        server.abort();
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn continue_from_waits_for_the_first_message_even_across_restart() {
+    for reconnect in ["live", "restart", "reset"] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let path = f.0.join("threads.json");
+        let m = switching(&f).with_persistence(&path);
+        let past = Uuid::new_v4().to_string();
+        sessions::archive(Provider::Claude, &past, "지난 대화", &[("user", "first ask"), ("assistant", "마지막 답변")]);
+        let req = serde_json::from_value(json!({
+            "provider": "codex", "cwd": f.cwd(), "wait_for_prompt": true,
+            "continue_from": { "provider": "claude", "session_id": past }
+        })).unwrap();
+        let t = m.create_thread_from(req).await.unwrap();
+        let id = &t.thread_id;
+        let check_idle = |m: &HarnessManager| {
+            let snap = m.get_snapshot(id).unwrap();
+            assert_eq!(snap.thread.title, "지난 대화");
+            assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
+            assert!(snap.thread.active_turn_id.is_none());
+            assert!(told(&f, Provider::Codex).is_empty());
+            let history: Vec<_> = snap.items.iter().map(|i| (i.id.as_str(), i.role, i.text.as_str())).collect();
+            assert_eq!(history, [("hist:0", ChatRole::User, "first ask"), ("hist:1", ChatRole::Assistant, "마지막 답변")]);
+        };
+        check_idle(&m);
+        let m = if reconnect == "restart" {
+            m.shutdown().await;
+            f.manager().with_persistence(&path)
+        } else {
+            if reconnect == "reset" { m.reset_codex_runtime().await; }
+            m
+        };
+        check_idle(&m);
+        let snap = say(&m, id, "second ask").await;
+        let native = snap.thread.native_resume_id.unwrap();
+        assert_eq!(native == *id, reconnect == "live");
+        assert!(!log(&f, "codex").iter().any(|r| r["method"] == "thread/resume"));
+        assert!(snap.items.iter().any(|i| i.role == ChatRole::User && i.text == "second ask"));
+        assert!(!snap.items.iter().any(|i| i.text.contains("--- earlier conversation ---")));
+        m.shutdown().await;
+        let m = f.manager().with_persistence(&path);
+        assert_eq!(m.get_snapshot(id).unwrap().thread.native_resume_id, Some(native.clone()));
+        say(&m, id, "third ask").await;
+        let frames = log(&f, "codex");
+        let resumed: Vec<_> = frames.iter().filter(|r| r["method"] == "thread/resume").map(|r| &r["params"]["threadId"]).collect();
+        assert_eq!(resumed, [&json!(native)]);
+        let sent = told(&f, Provider::Codex);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].starts_with("This chat continues an earlier Claude Code conversation."), "{sent:?}");
+        assert!(sent[0].contains("Title: 지난 대화\nFolder: /past/project\n"));
+        assert_eq!(sent[0].matches("[User]\nfirst ask").count(), 1);
+        assert!(sent[0].ends_with("[Assistant]\n마지막 답변\n--- end of earlier conversation ---\n\nsecond ask"));
+        assert_eq!(sent[1], "third ask");
+        m.shutdown().await;
+    }
+}
+
+async fn waiting_fork(m: &HarnessManager, f: &Fixture, provider: Provider) -> String {
+    let past = format!("past-{}", Uuid::new_v4());
+    sessions::archive(Provider::Codex, &past, "fixture", &[("user", "first ask"), ("assistant", "earlier reply")]);
+    m.create_thread_from(serde_json::from_value(json!({
+        "provider": provider, "cwd": f.cwd(), "wait_for_prompt": true,
+        "continue_from": { "provider": "codex", "session_id": past }
+    })).unwrap()).await.unwrap().thread_id
+}
+
+#[tokio::test]
+async fn waiting_fork_paths_and_codex_slash_text_keep_history_and_whitespace() {
+    for (provider, prompt) in [
+        (Provider::Claude, "  /Users/me/main.rs apply the plan"),
+        (Provider::Antigravity, "/file.txt read this"),
+        (Provider::Codex, " /code-review now"),
+    ] {
+        let f = Fixture::new();
+        let m = switching(&f);
+        let id = waiting_fork(&m, &f, provider).await;
+        let snap = say(&m, &id, prompt).await;
+        assert!(snap.items.iter().any(|i| i.text == prompt));
+        say(&m, &id, "again").await;
+        let sent = told(&f, provider);
+        assert_eq!(sent[0].matches("[User]\nfirst ask").count(), 1);
+        assert!(sent[0].ends_with(&format!("--- end of earlier conversation ---\n\n{prompt}")));
+        assert_eq!(sent[1..], ["again"]);
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_file_echo_shows_only_the_prompt_and_steers_have_no_files() {
+    let f = Fixture::new();
+    f.install("codex", &CODEX_ECHO.replace("    elif method == 'turn/interrupt':", r#"
+    elif method == 'turn/steer':
+        note('item/completed',turnId=turn,item=dict(id=turn+'s',type='userMessage',content=params['input']))
+        note('item/completed',turnId=turn,item=dict(id=turn+'u',type='userMessage',content=[dict(type='text',text=text)]))
+        emit(dict(id=r['id'],result=dict(turnId=turn)))
+    elif method == 'turn/interrupt':"#));
+    let m = f.manager();
+    let id = waiting_fork(&m, &f, Provider::Codex).await;
+    let file = Upload::new("notes.txt", b"details");
+    let prompt = "\n[Attached file: example]\nhold";
+    let turn = m.send_turn_with_attachments(&id, prompt, None, &[file.attachment()], "send").await.unwrap().turn_id;
+    m.steer_turn(&id, &turn, "redirect", "steer").await.unwrap();
+    let sent = told(&f, Provider::Codex);
+    assert!(sent[0].starts_with("[Attached file: ") && sent[0].contains("earlier reply") && sent[0].ends_with(prompt));
+    let snap = m.get_snapshot(&id).unwrap();
+    let users: Vec<_> = snap.items.iter().filter(|i| i.role == ChatRole::User && i.turn_id.as_ref() == Some(&turn)).collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].text, prompt);
+    assert_eq!(users[0].metadata["attachments"][0]["name"], "notes.txt");
+    assert_eq!(users[1].text, "redirect");
+    assert!(users[1].metadata.get("attachments").is_none());
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_fork_runs_a_listed_command_with_a_dot_in_its_name() {
+    for (provider, file) in [(Provider::Claude, ".claude/commands/speckit.plan.md"), (Provider::Antigravity, ".agents/workflows/speckit.plan.md")] {
+        let f = Fixture::new();
+        let file = f.0.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "Plan it").unwrap();
+        let m = switching(&f);
+        let id = waiting_fork(&m, &f, provider).await;
+        for prompt in [" /speckit.plan now", "/notes.txt read this"] { say(&m, &id, prompt).await; }
+        let sent = told(&f, provider);
+        assert_eq!(sent[0], "/speckit.plan now");
+        assert_eq!(sent[1].matches("[User]\nfirst ask").count(), 1);
+        assert!(sent[1].ends_with("\n\n/notes.txt read this"));
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn waiting_fork_resumes_after_a_command_and_delivers_history_once() {
+    for provider in [Provider::Claude, Provider::Antigravity, Provider::Codex] {
+        for restart in [true, false] {
+            let f = Fixture::new();
+            fs::create_dir(f.0.join("rollouts")).unwrap();
+            let path = f.0.join("threads.json");
+            let mut m = switching(&f);
+            if restart { m = m.with_persistence(&path); }
+            let id = waiting_fork(&m, &f, provider).await;
+            let prompt = if provider == Provider::Codex { "/review" } else { "  /team:check_2-a /file" };
+            let native = say(&m, &id, prompt).await.thread.native_resume_id.unwrap();
+            if provider == Provider::Codex {
+                assert!(log(&f, "codex").iter().any(|r| r["method"] == "review/start"));
+                assert!(told(&f, provider).is_empty());
+            } else {
+                assert_eq!(told(&f, provider), [prompt.trim_start()]);
+            }
+            if restart {
+                m.shutdown().await;
+                m = f.manager().with_persistence(&path);
+            } else {
+                assert!(m.reap_idle_thread(&id).await, "{provider:?}");
+            }
+            assert_eq!(say(&m, &id, "next").await.thread.native_resume_id.as_ref(), Some(&native));
+            match provider {
+                Provider::Claude => assert!(launches(&f, "claude").last().unwrap().contains(&format!("--resume={native}"))),
+                Provider::Antigravity => assert!(launches(&f, "agy").last().unwrap().contains(&format!("--conversation={native}"))),
+                Provider::Codex => assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == native)),
+            }
+            say(&m, &id, "again").await;
+            let sent = told(&f, provider);
+            let next = &sent[sent.len() - 2];
+            assert_eq!(next.matches("[User]\nfirst ask").count(), 1);
+            assert!(next.ends_with("\n\nnext"));
+            assert_eq!(sent.last().unwrap(), "again");
+            m.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn waiting_fork_recovers_copied_history_without_a_codex_rollout() {
+    for route in ["legacy", "api", "api-restart"] {
+        let f = Fixture::new();
+        fs::create_dir(f.0.join("rollouts")).unwrap();
+        let path = f.0.join("threads.json");
+        let mut m = switching(&f).with_persistence(&path);
+        let id = waiting_fork(&m, &f, Provider::Codex).await;
+        if route == "legacy" {
+            m.shutdown().await;
+            m = f.manager().with_persistence(legacy_threads(&path));
+        } else {
+            enter_codex_api_mode(&m, &id).await;
+            assert_eq!(m.get_snapshot(&id).unwrap().thread.native_resume_id, None);
+            if route == "api-restart" {
+                say(&m, &id, "api ask").await;
+                m.shutdown().await;
+                m = f.manager().with_persistence(&path);
+            }
+            m.update_settings(&id, ProviderSettings::default_for(Provider::Codex)).await.unwrap();
+        }
+        let native = say(&m, &id, "back").await.thread.native_resume_id.unwrap();
+        assert_ne!(id, native);
+        let frames = log(&f, "codex");
+        assert_eq!(frames.iter().filter(|v| v["method"] == "thread/resume").count(), usize::from(route == "legacy"));
+        assert_eq!(frames.iter().filter(|v| v["method"] == "thread/start").count(), 2);
+        let sent = told(&f, Provider::Codex);
+        assert_eq!(sent[0].matches("[User]\nfirst ask\n\n[Assistant]\nearlier reply").count(), 1);
+        assert_eq!(sent[0].contains("api answer"), route == "api-restart");
+        assert!(sent[0].ends_with("\n\nback"));
+        m.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn waiting_fork_defers_claude_side_questions_until_history_is_delivered() {
+    let f = Fixture::new();
+    f.install("claude", &CLAUDE_NATIVE.replace("if text=='/usage':", "if text.endswith('next'): result()\n        elif text=='/usage':"));
+    let m = f.manager();
+    let id = waiting_fork(&m, &f, Provider::Claude).await;
+    let asks = || log(&f, "claude").iter().filter(|r| r["request"]["subtype"] == "side_question").count();
+    assert_eq!(m.ask_side_question(&id, "what?", &[]).await.unwrap_err(), "side_question_unsupported");
+    assert_eq!(asks(), 0);
+    say(&m, &id, "next").await;
+    assert_eq!(m.ask_side_question(&id, "what?", &[]).await.unwrap().response, "beside: what?");
+    assert_eq!(asks(), 1);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_fork_can_open_an_idle_codex_side_chat_or_another_fork() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let m = switching(&f);
+    let id = waiting_fork(&m, &f, Provider::Codex).await;
+    m.update_settings(&id, codex(Some("on-request"), Some("read-only"))).await.unwrap();
+    for (command, shared) in [("side", true), ("fork", false), ("fork", true)] {
+        let parent = m.set_remote_shared(&id, shared).unwrap();
+        let response = m.run_thread_command(&id, command, None).await.unwrap();
+        let side = command == "side";
+        assert_eq!(response.kind, if side { "side_forked" } else { "forked" });
+        let child = response.thread.unwrap();
+        assert_eq!((&child.settings, &child.cwd, child.remote_shared), (&parent.settings, &parent.cwd, !side && shared));
+        assert_eq!(child.status, ThreadRunStatus::Idle);
+        assert!(child.active_turn_id.is_none());
+        assert_eq!(m.get_snapshot(&child.thread_id).unwrap().items, m.get_snapshot(&id).unwrap().items);
+        let frames = log(&f, "codex");
+        assert!(!frames.iter().any(|r| r["method"] == "thread/fork"));
+        let start = frames.iter().rfind(|r| r["method"] == "thread/start").unwrap();
+        assert_eq!(start["params"]["ephemeral"] == true, side);
+        say(&m, &child.thread_id, "question").await;
+        let sent = told(&f, Provider::Codex);
+        assert!(sent.last().unwrap().ends_with("[Assistant]\nearlier reply\n--- end of earlier conversation ---\n\nquestion"));
+    }
+    say(&m, &id, "parent").await;
+    let sent = told(&f, Provider::Codex);
+    assert_eq!(sent.len(), 4);
+    assert!(sent[3].contains("earlier reply") && !sent[3].contains("question"));
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_fork_keeps_archive_and_live_times_across_another_fork() {
+    let f = Fixture::new();
+    let m = switching(&f);
+    let past = format!("past-{}", Uuid::new_v4());
+    let times = ["2025-01-01T12:00:00+09:00", "2025-01-01T03:01:00.500Z"];
+    sessions::archive_timed(Provider::Claude, &past, "history", &[
+        ("user", "first", Some(times[0])), ("assistant", "second", Some(times[1])),
+        ("user", "third", None), ("assistant", "fourth", Some("invalid")),
+    ]);
+    let fork = async |provider: Provider, source: &str, target: Provider| {
+        m.create_thread_from(serde_json::from_value(json!({
+            "provider": target, "cwd": f.cwd(), "wait_for_prompt": true,
+            "continue_from": { "provider": provider, "session_id": source }
+        })).unwrap()).await.unwrap().thread_id
+    };
+    let before = chrono::Utc::now();
+    let id = fork(Provider::Claude, &past, Provider::Antigravity).await;
+    let live = say(&m, &id, "next").await;
+    assert_eq!([live.items[0].timestamp.as_str(), live.items[1].timestamp.as_str()], times);
+    for item in &live.items[2..4] {
+        let time = chrono::DateTime::parse_from_rfc3339(&item.timestamp).unwrap().to_utc();
+        assert!((before..=chrono::Utc::now()).contains(&time));
+    }
+    assert!(live.items.len() > 4);
+    let child = fork(Provider::Antigravity, &id, Provider::Claude).await;
+    let copy = m.get_snapshot(&child).unwrap();
+    let messages = |s: &ThreadSnapshot| s.items.iter().filter(|i| i.kind == ChatItemKind::Message)
+        .map(|i| (i.text.clone(), i.timestamp.clone())).collect::<Vec<_>>();
+    assert_eq!(messages(&copy), messages(&live));
+    assert!(chrono::DateTime::parse_from_rfc3339(&copy.thread.updated_at).unwrap() >= before);
+    let sent = told(&f, Provider::Antigravity);
+    assert!(sent[0].ends_with("[User]\nfirst\n\n[Assistant]\nsecond\n\n[User]\nthird\n\n[Assistant]\nfourth\n--- end of earlier conversation ---\n\nnext"));
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_codex_fork_resumes_with_its_pending_handover_after_restart() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let path = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&path);
+    let id = create(&m, &f, Provider::Codex).await;
+    say(&m, &id, "already known").await;
+    switch(&m, &id, Provider::Claude).await;
+    say(&m, &id, "new decision").await;
+    switch(&m, &id, Provider::Codex).await;
+    let child = m.run_thread_command(&id, "fork", None).await.unwrap().thread.unwrap().thread_id;
+    m.shutdown().await;
+    let m = f.manager().with_persistence(&path);
+    assert_eq!(say(&m, &child, "next").await.thread.native_resume_id.as_ref(), Some(&child));
+    assert!(log(&f, "codex").iter().any(|r| r["method"] == "thread/resume" && r["params"]["threadId"] == child));
+    say(&m, &child, "again").await;
+    let sent = told(&f, Provider::Codex);
+    assert_eq!(sent[1].matches("[User]\nnew decision").count(), 1);
+    assert!(!sent[1].contains("[User]\nalready known") && sent[1].ends_with("\n\nnext"));
+    assert_eq!(sent[2], "again");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn claude_resume_fallback_delivers_history_once_after_restart() {
+    let f = Fixture::new();
+    f.install("claude", &CLAUDE_ECHO.replace("for r in frames():",
+        "emit(dict(type='system',subtype='init',session_id=session,model='sonnet'))\nfor r in frames():"));
+    let path = f.0.join("threads.json");
+    let past = Uuid::new_v4().to_string();
+    sessions::archive(Provider::Claude, &past, "Earlier", &[("user", "original request")]);
+    fs::write(f.0.join("claude.forgot"), []).unwrap();
+    let m = f.manager().with_persistence(&path);
+    let gone = f.0.join(".claude/worktrees/merged").display().to_string();
+    let thread = m.create_thread(Provider::Claude, Some(gone), Some(past), None, None, "resume").await.unwrap();
+    until(&m, &thread.thread_id, |s| s.thread.native_resume_id.as_deref() == Some("cl-2")).await;
+    m.shutdown().await;
+
+    fs::remove_file(f.0.join("claude.forgot")).unwrap();
+    let m = f.manager().with_persistence(&path);
+    say(&m, &thread.thread_id, "continue").await;
+    say(&m, &thread.thread_id, "next").await;
+    let sent = told(&f, Provider::Claude);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].matches("[User]\noriginal request").count(), 1);
+    assert!(sent[0].ends_with("\n\ncontinue"));
+    assert_eq!(sent[1], "next");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_first_write_can_be_retried_after_switching_to_claude() {
+    let f = Fixture::new();
+    let m = switching(&f);
+    let id = create(&m, &f, Provider::Codex).await;
+    say(&m, &id, "first ask").await;
+    switch(&m, &id, Provider::Claude).await;
+    fs::write(f.0.join("claude.drop"), []).unwrap();
+    assert!(m.send_turn(&id, "follow up", None, "failed").await.is_err());
+    let failed = m.get_snapshot(&id).unwrap();
+    assert!(failed.thread.active_turn_id.is_none() && failed.thread.native_resume_id.is_none());
+    let turn = failed.items.last().unwrap().turn_id.clone().unwrap();
+    fs::remove_file(f.0.join("claude.drop")).unwrap();
+    say(&m, &id, "follow up").await;
+    let sent = told(&f, Provider::Claude);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("[User]\nfirst ask") && sent[0].ends_with("\n\nfollow up"));
+    let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else { panic!() };
+    assert_eq!(events.iter().filter(|e| matches!(&e.payload, HarnessEventPayload::TurnCompleted { turn_id, .. } if turn_id == &turn)).count(), 1);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn continue_from_reopens_an_empty_claude_session_without_resume() {
+    let f = Fixture::new();
+    f.install("claude", &CLAUDE_ECHO.replace("for r in frames():",
+        "emit(dict(type='system',subtype='init',session_id=session,model='sonnet'))\nfor r in frames():"));
+    let path = f.0.join("threads.json");
+    let m = f.manager().with_persistence(&path);
+    let past = Uuid::new_v4().to_string();
+    sessions::archive(Provider::Codex, &past, "지난 대화", &[("user", "first ask")]);
+    let req = serde_json::from_value(json!({
+        "provider": "claude", "cwd": f.cwd(), "wait_for_prompt": true,
+        "continue_from": { "provider": "codex", "session_id": past }
+    })).unwrap();
+    let id = m.create_thread_from(req).await.unwrap().thread_id;
+    until(&m, &id, |s| s.thread.native_resume_id.as_deref() == Some("cl-1")).await;
+    m.shutdown().await;
+
+    fs::write(f.0.join("claude.forgot"), []).unwrap();
+    let m = f.manager().with_persistence(&path);
+    fs::write(f.0.join("claude.drop"), []).unwrap();
+    assert!(m.send_turn(&id, "second ask", None, "failed-write").await.is_err());
+    assert!(m.get_snapshot(&id).unwrap().items.iter().any(|i| i.text == "second ask"));
+    assert!(told(&f, Provider::Claude).is_empty());
+    fs::remove_file(f.0.join("claude.drop")).unwrap();
+    let snap = say(&m, &id, "second ask").await;
+    assert_eq!(snap.thread.native_resume_id.as_deref(), Some("cl-2"));
+    assert_eq!(launches(&f, "claude"), ["[]", "[]", "[]"]);
+    let sent = told(&f, Provider::Claude);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].matches("[User]\nfirst ask").count(), 1);
+    assert!(sent[0].ends_with("\n\nsecond ask"));
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_continuation_checks_sharing_at_insertion_before_the_first_event() {
+    for (target, close) in [(Provider::Codex, false), (Provider::Codex, true), (Provider::Claude, false)] {
+        let f = Fixture::new();
+        let m = switching(&f);
+        let (script, pause) = if target == Provider::Codex { (CODEX_ECHO, "loaded.add(t)") } else { (CLAUDE_ECHO, "drop =") };
+        f.install(target.as_str(), &script.replacen(pause, &format!(
+            "import time\n        while not (root/'ready').exists(): time.sleep(.01)\n        {pause}"
+        ), 1));
+        let source = waiting_fork(&m, &f, Provider::Antigravity).await;
+        if close { m.set_remote_shared(&source, false).unwrap(); }
+        let req = serde_json::from_value(json!({
+            "provider": target, "cwd": f.cwd(), "wait_for_prompt": true,
+            "continue_from": { "provider": "antigravity", "session_id": source }
+        })).unwrap();
+        let (created, ()) = tokio::join!(m.create_thread_from(req), async {
+            logged(&f, target.as_str(), |v| v["method"] == "thread/start" || v["request"]["subtype"] == "initialize").await;
+            if close { m.close_thread(&source).await.unwrap(); }
+            else { m.set_remote_shared(&source, false).unwrap(); }
+            fs::write(f.0.join("ready"), []).unwrap();
+        });
+        let child = created.unwrap();
+        let id = &child.thread_id;
+        assert!(!child.remote_shared);
+        assert!(m.get_snapshot(id).unwrap().items.iter().any(|i| i.text == "first ask"));
+        assert!(m.with_remote_scope(true, true).get_snapshot(id).is_none());
+        let ReplayResult::Events(events) = m.replay_since(id, None, 0) else { panic!() };
+        let hidden = events.iter().position(|e| matches!(&e.payload, HarnessEventPayload::ThreadUpdated { thread } if !thread.remote_shared)).unwrap();
+        if target == Provider::Codex { assert_eq!(hidden, 0); }
+        assert!(!events[..hidden].iter().any(|e| matches!(e.payload, HarnessEventPayload::ItemUpserted { .. })));
+        m.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -2714,6 +3775,7 @@ async fn live_continuations_use_visible_message_history_across_providers() {
         .await
         .unwrap();
     next_approval(&m, &fork.thread_id).await;
+    assert!(!fork.remote_shared && device.get_snapshot(&fork.thread_id).is_none());
     let frames = log(&f, "codex");
     let turn = frames.iter().find(|v| v["method"] == "turn/start").unwrap();
     let prompt = turn["params"]["input"][0]["text"].as_str().unwrap();
@@ -2751,6 +3813,35 @@ async fn live_continuations_use_visible_message_history_across_providers() {
             .count(),
         1
     );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_chat_is_named_by_its_session_or_else_by_its_first_message() {
+    let f = Fixture::new();
+    let m = switching(&f);
+    let title = |id: &str| m.get_snapshot(id).unwrap().thread.title;
+    let open = async |p: Provider, resume: Option<&str>, prompt: Option<&str>| m
+        .create_thread(p, f.cwd(), resume.map(Into::into), None, prompt.map(Into::into), &Uuid::new_v4().to_string()).await.unwrap().thread_id;
+    for provider in [Provider::Claude, Provider::Antigravity, Provider::Codex] {
+        let id = open(provider, None, None).await;
+        assert_eq!(title(&id), provider.display_name());
+        say(&m, &id, "\n  고쳐 줘 \nsecond line").await;
+        assert_eq!(title(&id), "고쳐 줘");
+        say(&m, &id, "something else").await;
+        assert_eq!(title(&id), "고쳐 줘");
+    }
+    let id = open(Provider::Claude, None, None).await;
+    say(&m, &id, "/usage").await;
+    assert_eq!(title(&id), Provider::Claude.display_name());
+
+    let session = format!("resumed-{}", Uuid::new_v4());
+    sessions::archive(Provider::Claude, &session, "예전 세션", &[("user", "질문"), ("assistant", "답")]);
+    for (resume, name) in [(session, "예전 세션"), (format!("unknown-{}", Uuid::new_v4()), "이어서 해 줘")] {
+        let id = open(Provider::Claude, Some(&resume), Some("이어서 해 줘")).await;
+        assert_eq!(title(&id), name);
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+    }
     m.shutdown().await;
 }
 
@@ -3286,9 +4377,10 @@ async fn attachments_are_validated_and_reach_each_provider_natively() {
     let jpeg = Upload::new("photo.JPEG", b"synthetic jpeg fixture");
     for id in [&codex_id, &claude_id, &agy_id] {
         let before = m.get_snapshot(id).unwrap().items;
-        let error = m.send_turn_with_attachments(id, "/status foo", None, &[png.attachment()], "slash-image")
-            .await.unwrap_err();
-        assert_eq!(error, "slash_attachments_unsupported");
+        for prompt in ["/status foo", "/remote-control"] {
+            let error = m.send_turn_with_attachments(id, prompt, None, &[png.attachment()], prompt).await.unwrap_err();
+            assert_eq!(error, "slash_attachments_unsupported");
+        }
         assert_eq!(m.get_snapshot(id).unwrap().items, before);
     }
 
@@ -4011,17 +5103,42 @@ async fn claude_api_credit_mode_switches_cleanly_on_idle_and_revokes_session() {
 /// CLIs that answer every message at once and keep their session, for chats that move between them.
 const CODEX_ECHO: &str = r#"
 t, n = 'cx-1', 0
+rollouts = root/'rollouts'
+loaded = set()
 for r in frames():
     method, params = r.get('method'), r.get('params', {})
     if method == 'initialize': emit(dict(id=r['id'],result={}))
+    elif method == 'thread/start' and params.get('ephemeral') and not rollouts.exists():
+        emit(dict(id=r['id'],result=dict(thread=dict(id='defaults'),model='default-model')))
+    elif method == 'thread/unsubscribe': emit(dict(id=r['id'],result={}))
+    elif method in ('skills/list','mcpServerStatus/list'): emit(dict(id=r['id'],result=dict(data=[])))
     elif method in ('thread/start','thread/resume'):
-        if method == 'thread/resume' and (root/'codex.forgot').exists():
+        if rollouts.exists(): t = params['threadId'] if method == 'thread/resume' else f'cx-{os.getpid()}-{len(loaded)}'
+        if method == 'thread/resume' and ((root/'codex.forgot').exists() or (rollouts.exists() and not (rollouts/t).exists())):
             emit(dict(id=r['id'],error=dict(code=-32600,message='no rollout found for thread id '+params['threadId'])))
             continue
         if (root/'codex.forgot').exists(): t = 'cx-2'
+        loaded.add(t)
         emit(dict(id=r['id'],result=dict(thread=dict(id=t),model='m')))
+    elif method == 'thread/fork':
+        if not (rollouts/params['threadId']).exists():
+            emit(dict(id=r['id'],error=dict(code=-32600,message='no rollout found for thread')))
+            continue
+        t = f'fork-{len(loaded)}'
+        loaded.add(t)
+        (rollouts/t).touch()
+        history = [dict(id='old',items=[dict(id='a1',type='agentMessage',text='earlier reply')])]
+        emit(dict(id=r['id'],result=dict(thread=dict(id=t,turns=history),model='m')))
+    elif method == 'review/start':
+        t = params['threadId']
+        (rollouts/t).touch()
+        emit(dict(method='turn/started',params=dict(threadId=t,turn=dict(id='review'))))
+        emit(dict(id=r['id'],result=dict(reviewThreadId=t,turn=dict(id='review',status='inProgress'))))
+        emit(dict(method='turn/completed',params=dict(threadId=t,turn=dict(id='review',status='completed'))))
     elif method == 'turn/start':
-        assert params['threadId'] == t, params['threadId']
+        t = params['threadId']
+        assert t in loaded, t
+        if rollouts.exists(): (rollouts/t).touch()
         n += 1
         turn, text = f'{os.getpid()}-{n}', params['input'][0]['text']
         note = lambda m, **p: emit(dict(method=m,params=dict(threadId=t,**p)))
@@ -4044,7 +5161,10 @@ if (root/'claude.broken').exists() or (resumed and (root/'claude.forgot').exists
 session, n = ('cl-2' if (root/'claude.forgot').exists() else 'cl-1'), 0
 for r in frames():
     if r['type'] == 'control_request':
+        drop = (root/'claude.drop').exists()
+        if drop: os.close(0)
         emit(dict(type='control_response',response=dict(subtype='success',request_id=r['request_id'],response={})))
+        if drop: import time; time.sleep(10)
     elif r['type'] == 'user':
         n += 1
         emit(dict(type='system',subtype='init',session_id=session,model='sonnet'))
@@ -4127,7 +5247,7 @@ async fn a_chat_moves_between_clis_and_each_resumes_its_own_session() {
     let sent = told(&f, Provider::Antigravity);
     let missed = sent.last().unwrap();
     assert!(missed.starts_with(BACK) && missed.ends_with("\n\nfourth ask"), "{missed}");
-    assert!(missed.contains("second ask") && missed.contains("codex: third ask") && !missed.contains("first ask"), "{missed}");
+    assert!(missed.contains("second ask") && missed.contains("codex: third ask") && !missed.contains("[User]\nfirst ask"), "{missed}");
 
     // And back on Codex, whose session ID is not the chat's.
     switch(&m, &id, Provider::Codex).await;
@@ -4154,6 +5274,29 @@ async fn a_chat_moves_between_clis_and_each_resumes_its_own_session() {
 }
 
 #[tokio::test]
+async fn a_pending_handover_survives_trimming_the_saved_chat() {
+    let f = Fixture::new();
+    let store = f.0.join("threads.json");
+    let m = switching(&f).with_persistence(&store);
+    let id = create(&m, &f, Provider::Codex).await;
+    say(&m, &id, "first ask").await;
+    for n in 0..205 {
+        m.publish_event(&id, None, HarnessEventPayload::CommandOutputDelta { item_id: format!("cmd-{n}"), delta: "output".into() });
+    }
+    switch(&m, &id, Provider::Claude).await;
+    m.shutdown().await;
+
+    let m = f.manager().with_persistence(&store);
+    assert!(!m.get_snapshot(&id).unwrap().items.iter().any(|i| i.text == "first ask"));
+    say(&m, &id, "next").await;
+    say(&m, &id, "again").await;
+    let sent = told(&f, Provider::Claude);
+    assert!(sent[0].contains("[User]\nfirst ask\n\n[Assistant]\ncodex: first ask"));
+    assert_eq!(sent[1], "again");
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_handover_survives_a_restart_and_a_deleted_session() {
     let f = Fixture::new();
     let store = f.0.join("threads.json");
@@ -4172,7 +5315,7 @@ async fn a_handover_survives_a_restart_and_a_deleted_session() {
     say(&m, &id, "third ask").await;
     let sent = told(&f, Provider::Claude);
     let missed = sent.last().unwrap();
-    assert!(missed.contains("codex: second ask") && !missed.contains("first ask") && missed.ends_with("\n\nthird ask"), "{missed}");
+    assert!(missed.contains("codex: second ask") && !missed.contains("[User]\nfirst ask") && missed.ends_with("\n\nthird ask"), "{missed}");
     assert_eq!(launches(&f, "claude").last().unwrap(), r#"["--resume=cl-1"]"#);
 
     // A CLI that cannot start at all keeps its session for the next try.

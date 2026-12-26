@@ -4,6 +4,7 @@ import type { ProviderKind } from '../../types';
 import type { AgentStatus } from './SessionTree';
 import { accentStyle, ProviderMark, providerStyle } from './ProviderControlsBar';
 import { HardwareLed } from '../InstrumentPrimitives';
+import { modalEscapeAction } from '../modalShared';
 
 export const iconButton = 'rounded-[6px] p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45';
 export const SIDEBAR_WIDTH_VAR = '--sessions-sidebar-width';
@@ -67,27 +68,110 @@ export const ScrollTopButton = memo(function ScrollTopButton({ ko, onClick }: { 
 });
 
 interface FindHit { card: HTMLElement; range: Range; }
-const EMPTY_FOUND = { hits: [] as FindHit[], capped: false }, SKIP_TAGS = new Set(['FOOTER', 'SCRIPT', 'STYLE']);
+const EMPTY_FOUND = { hits: [] as FindHit[], capped: false, needle: '' }, SKIP_TAGS = new Set(['FOOTER', 'SCRIPT', 'STYLE']);
+const FIND_LIMIT = 500;
 
-function findHits(root: HTMLElement, needle: string) {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: n => (n.nodeType === 1 ? (SKIP_TAGS.has(n.nodeName) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP) : NodeFilter.FILTER_ACCEPT) });
+export function findWindowStart(total: number, at: number, size = FIND_LIMIT) {
+  return Math.max(0, Math.min(total - size, at - Math.floor(size / 2)));
+}
+
+export function findViewportMatch(total: number, top: number, bottomAt: (i: number) => number | undefined) {
+  let lo = 0, hi = total, at = total;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    let i = mid, bottom = bottomAt(i);
+    // Skip hidden matches, then exclude the whole probed span from the next search.
+    while (bottom === undefined && i + 1 < hi) bottom = bottomAt(++i);
+    if (bottom === undefined) hi = mid;
+    else if (bottom < top) lo = i + 1;
+    else { at = i; hi = mid; }
+  }
+  return at;
+}
+
+const BLOCK_TAGS = new Set('ARTICLE SECTION DIV P PRE LI HEADER SUMMARY BUTTON TR TD TH H1 H2 H3 H4 H5 H6 BR BLOCKQUOTE DETAILS'.split(' '));
+const fold = (text: string) => text.normalize('NFC').toLowerCase();
+let graphemes: Intl.Segmenter | undefined;
+export function findHits(root: HTMLElement, needle: string, savedStart?: number) {
+  if (!needle) return { hits: [], capped: false, start: 0 };
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, { acceptNode: n => {
+    if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+    const el = n as HTMLElement;
+    if (SKIP_TAGS.has(el.nodeName) || el.hidden || el.getAttribute('aria-hidden') === 'true') return NodeFilter.FILTER_REJECT;
+    return BLOCK_TAGS.has(el.nodeName) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+  } });
+  const original = new Map<number, number[]>();
   const nodes: Text[] = [], starts: number[] = []; let text = '';
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    // The walker sees block boundaries already. Inline emphasis can still split a word.
+    if (n.nodeType === 1) { text += '\0'; continue; }
     const v = (n as Text).data; if (!v) continue;
-    const low = v.toLowerCase(); nodes.push(n as Text); starts.push(text.length); text += low.length === v.length ? low : v;
+    const normalized = v.normalize('NFC');
+    let low = normalized.toLowerCase();
+    if (normalized.length !== v.length || low.length !== normalized.length) {
+      if (typeof Intl.Segmenter === 'function') original.set(nodes.length, []);
+      else low = v;
+    }
+    nodes.push(n as Text); starts.push(text.length); text += low;
+  }
+  // Only map a length-changing node if a hit actually needs its original UTF-16 offsets.
+  const positionsFor = (i: number) => {
+    const positions = original.get(i);
+    if (!positions || positions.length) return positions;
+    const value = nodes[i].data;
+    graphemes ??= new Intl.Segmenter();
+    for (const { index, segment } of graphemes.segment(value)) {
+      const size = fold(segment).length;
+      for (let j = 0; j < size; j++) positions.push(index);
+    }
+    positions.push(value.length);
+    return positions;
+  };
+  const offsets: number[] = [];
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) offsets.push(at);
+  const rangeAt = (i: number) => {
+    const at = offsets[i], end = at + needle.length;
+    let first = 0, hi = starts.length;
+    while (first + 1 < hi) { const mid = Math.floor((first + hi) / 2); if (starts[mid] <= at) first = mid; else hi = mid; }
+    let last = first;
+    while (last + 1 < nodes.length && starts[last + 1] < end) last++;
+    const from = at - starts[first], to = end - starts[last], positions = positionsFor(last);
+    let stop = to;
+    if (positions) while (stop < positions.length && positions[stop] === positions[stop - 1]) stop++;
+    const range = document.createRange(); range.setStart(nodes[first], positionsFor(first)?.[from] ?? from); range.setEnd(nodes[last], positions?.[stop] ?? stop);
+    return range;
+  };
+  let start = savedStart ?? 0;
+  if (offsets.length <= FIND_LIMIT) start = 0;
+  else if (start >= offsets.length) start = offsets.length - FIND_LIMIT;
+  else if (savedStart === undefined) {
+    const at = findViewportMatch(offsets.length, root.getBoundingClientRect().top, i => {
+      const range = rangeAt(i);
+      return range.getClientRects().length ? range.getBoundingClientRect().bottom : undefined;
+    });
+    start = findWindowStart(offsets.length, at);
   }
   const hits: FindHit[] = [], cards = new Map<Element, HTMLElement | null>();
-  let first = 0, at = text.indexOf(needle);
-  for (; at >= 0 && hits.length < 500; at = text.indexOf(needle, at + needle.length)) {
-    while (first + 1 < nodes.length && starts[first + 1] <= at) first++;
-    let last = first, end = at + needle.length;
-    while (last + 1 < nodes.length && starts[last + 1] < end) last++;
-    const range = document.createRange(); range.setStart(nodes[first], at - starts[first]); range.setEnd(nodes[last], end - starts[last]);
-    const p = nodes[first].parentElement; if (!p || !range.getClientRects().length) continue;
+  let i = start;
+  for (; i < offsets.length && hits.length < FIND_LIMIT; i++) {
+    const range = rangeAt(i), p = range.startContainer.parentElement;
+    if (!p || !range.getClientRects().length) continue;
     let card = cards.get(p); if (card === undefined) { card = p.closest<HTMLElement>('article, section, details') ?? p.closest<HTMLElement>('pre, li, p, div'); cards.set(p, card); }
     if (card) hits.push({ card, range });
   }
-  return { hits, capped: at >= 0 };
+  return { hits, capped: start > 0 || i < offsets.length, start };
+}
+function revealFindHit(root: HTMLElement, range: Range, beforeReveal?: () => void) {
+  const pre = range.startContainer.parentElement?.closest('pre');
+  if (pre) {
+    const box = pre.getBoundingClientRect(), hit = range.getBoundingClientRect();
+    if (pre.scrollHeight > pre.clientHeight && (hit.top < box.top || hit.bottom > box.bottom)) pre.scrollTop += hit.top - box.top - pre.clientHeight * 0.35;
+    if (pre.scrollWidth > pre.clientWidth && (hit.left < box.left + 48 || hit.right > box.right)) pre.scrollLeft += hit.left - box.left - 48; // clear sticky line numbers
+  }
+  const view = root.getBoundingClientRect(), rect = range.getBoundingClientRect();
+  if (rect.top >= view.top + 64 && rect.bottom <= view.bottom - 32) return;
+  beforeReveal?.();
+  root.scrollTo({ top: root.scrollTop + rect.top - view.top - root.clientHeight * 0.35, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 }
 function paintMatches(all: Range[], active?: Range) {
   if (typeof Highlight === 'undefined' || !CSS.highlights) return;
@@ -95,23 +179,48 @@ function paintMatches(all: Range[], active?: Range) {
   if (active) CSS.highlights.set('nocap-find-active', new Highlight(active)); else CSS.highlights.delete('nocap-find-active');
 }
 
-export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }: { scope: RefObject<HTMLElement | null>; focusNonce: number; onClose: () => void; onReveal?: () => void; ko: boolean }) {
+/** Streaming changes can arrive without a pause. Keep the first scan and delay later scans by at most a second. */
+export function scanSchedule(scan: () => void) {
+  let latest = 0, first = true;
+  const run = () => { timer = undefined; first = false; scan(); };
+  let timer: number | undefined = window.setTimeout(run, 120);
+  return {
+    changed() {
+      if (first) return; // the scan that is coming sees this change too
+      const now = performance.now();
+      if (timer === undefined) latest = now + 1000; else clearTimeout(timer);
+      timer = window.setTimeout(run, Math.max(0, Math.min(160, latest - now)));
+    },
+    stop() { clearTimeout(timer); },
+  };
+}
+
+export function ConversationSearch({ scope, focusNonce, onClose, onExpand, onReveal, ko }: { scope: RefObject<HTMLElement | null>; focusNonce: number; onClose: () => void; onExpand: (active: boolean) => void; onReveal?: () => void; ko: boolean }) {
   const [query, setQuery] = useState(''), [found, setFound] = useState(EMPTY_FOUND), [active, setActive] = useState(0);
-  const field = useRef<HTMLInputElement>(null), scannedFor = useRef(''), reveal = useRef(false), beforeReveal = useRef(onReveal); beforeReveal.current = onReveal;
-  const needle = query.normalize('NFC').toLowerCase(), { hits } = found, current = hits.length ? Math.min(active, hits.length - 1) : -1;
+  const field = useRef<HTMLInputElement>(null), reveal = useRef(false), beforeReveal = useRef(onReveal), expand = useRef(onExpand);
+  const compositionEndedAt = useRef(-Infinity);
+  beforeReveal.current = onReveal; expand.current = onExpand;
+  const needle = fold(query), { hits } = found.needle === needle ? found : EMPTY_FOUND, current = hits.length ? Math.min(active, hits.length - 1) : -1;
   useEffect(() => { field.current?.focus(); field.current?.select(); }, [focusNonce]);
   useEffect(() => {
     const root = scope.current;
-    if (!root || !needle.trim()) { scannedFor.current = ''; setFound(p => (p.hits.length || p.capped ? EMPTY_FOUND : p)); return; }
+    if (!root || !needle.trim()) { expand.current(false); setFound(EMPTY_FOUND); return; }
+    let start: number | undefined;
     const scan = () => {
-      const next = findHits(root, needle);
-      if (scannedFor.current !== needle) { scannedFor.current = needle; const top = root.getBoundingClientRect().top, idx = next.hits.findIndex(h => h.range.getBoundingClientRect().bottom >= top); setActive(idx < 0 ? Math.max(0, next.hits.length - 1) : idx); reveal.current = true; }
-      setFound(next);
+      expand.current(true);
+      obs.takeRecords();
+      const next = findHits(root, needle, start);
+      if (start === undefined) {
+        start = next.start;
+        const top = root.getBoundingClientRect().top, idx = next.hits.findIndex(h => h.range.getBoundingClientRect().bottom >= top);
+        setActive(idx < 0 ? Math.max(0, next.hits.length - 1) : idx); reveal.current = true;
+      }
+      setFound({ ...next, needle });
     };
-    let timer = window.setTimeout(scan, 120);
-    const obs = new MutationObserver(() => { clearTimeout(timer); timer = window.setTimeout(scan, 160); });
-    obs.observe(root, { childList: true, subtree: true, characterData: true });
-    return () => { obs.disconnect(); clearTimeout(timer); };
+    const schedule = scanSchedule(scan);
+    const obs = new MutationObserver(schedule.changed);
+    obs.observe(root, { childList: true, subtree: true, characterData: true, attributeFilter: ['aria-hidden', 'hidden', 'open'] });
+    return () => { obs.disconnect(); schedule.stop(); };
   }, [scope, needle]);
   useLayoutEffect(() => {
     const cards = new Set(hits.map(h => h.card)), hit = current >= 0 ? hits[current] : undefined;
@@ -120,24 +229,34 @@ export function ConversationSearch({ scope, focusNonce, onClose, onReveal, ko }:
   }, [hits, current]);
   useEffect(() => {
     const root = scope.current, hit = current >= 0 ? hits[current] : undefined; if (!reveal.current || !root || !hit) return;
-    reveal.current = false; const view = root.getBoundingClientRect(), rect = hit.range.getBoundingClientRect();
-    if (rect.top >= view.top + 64 && rect.bottom <= view.bottom - 32) return;
-    beforeReveal.current?.();
-    root.scrollTo({ top: root.scrollTop + rect.top - view.top - root.clientHeight * 0.35, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    reveal.current = false; revealFindHit(root, hit.range, beforeReveal.current);
   }, [scope, hits, current]);
-  const step = (d: number) => { if (hits.length) { reveal.current = true; setActive((Math.max(current, 0) + d + hits.length) % hits.length); } };
+  const step = (d: number) => {
+    if (!hits.length || !scope.current) return;
+    const next = (current + d + hits.length) % hits.length;
+    setActive(next);
+    revealFindHit(scope.current, hits[next].range, beforeReveal.current);
+  };
   const lbl = ko ? '대화에서 찾기' : 'Find in conversation', ctrl = 'rounded-[5px] p-1 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-35 disabled:hover:bg-transparent';
   return <div role="search" className="absolute right-4 top-2 z-20 flex max-w-[calc(100%-2rem)] items-center gap-0.5 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] py-1 pl-2.5 pr-1 shadow-lg">
     <Search size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
     <input ref={field} type="text" value={query} spellCheck={false} autoComplete="off" aria-label={lbl} placeholder={lbl} className="mx-1.5 w-44 min-w-0 bg-transparent text-[12.5px] text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"
-      onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); step(e.shiftKey ? -1 : 1); } }}/>
-    <span aria-live="polite" className="min-w-14 shrink-0 px-1 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">{!needle.trim() ? '' : hits.length ? `${current + 1} / ${hits.length}${found.capped ? '+' : ''}` : (ko ? '결과 없음' : 'No results')}</span>
+      onChange={e => setQuery(e.target.value)} onCompositionEnd={() => { compositionEndedAt.current = performance.now(); }}
+      onKeyDown={e => {
+        if (e.key === 'Escape') {
+          const action = modalEscapeAction(e.nativeEvent, compositionEndedAt.current, performance.now());
+          e.stopPropagation();
+          if (action !== 'ignore') e.preventDefault();
+          if (action === 'dismiss') onClose();
+        } else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
+      }}/>
+    <span aria-live="polite" className="min-w-14 shrink-0 px-1 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">{!needle.trim() ? '' : hits.length ? `${current + 1} / ${hits.length}${found.capped ? '+' : ''}` : found.needle === needle ? (ko ? '결과 없음' : 'No results') : ''}</span>
     {([[!hits.length, () => step(-1), ko ? '이전 (⇧↵)' : 'Previous (⇧↵)', ko ? '이전 결과' : 'Previous match', <ChevronUp key="u" size={14}/>], [!hits.length, () => step(1), ko ? '다음 (↵)' : 'Next (↵)', ko ? '다음 결과' : 'Next match', <ChevronDown key="d" size={14}/>], [false, onClose, ko ? '닫기 (Esc)' : 'Close (Esc)', ko ? '찾기 닫기' : 'Close find', <X key="x" size={14}/>]] as [boolean, () => void, string, string, React.ReactNode][])
       .map(([dis, fn, title, aria, icon]) => <button key={aria} type="button" disabled={dis} onClick={fn} className={ctrl} title={title} aria-label={aria}>{icon}</button>)}
   </div>;
 }
 
-const LANDING_KEYS: [string, string, string][] = [['⌘⇧O', 'New chat', '새 대화'], ['⌘K', 'Search chats', '대화 검색'], ['⌘\\', 'Sidebar', '사이드바']];
+const LANDING_KEYS: [string, string, string][] = [['⌘⇧O', 'New chat', '새 대화'], ['⌘⇧F', 'Search chats', '대화 검색'], ['⌘K', 'Commands', '명령 팔레트'], ['⌘\\', 'Sidebar', '사이드바']];
 const cardCls = 'group/card relative flex cursor-pointer flex-col overflow-hidden rounded-[10px] border border-[var(--border)] bg-[var(--surface)] text-left shadow-xs transition-colors hover:border-[var(--signal)] hover:bg-[var(--surface-hover)]';
 export const WorkspaceLanding = memo(function WorkspaceLanding({ ko, order, counts, cookProvider, onNewChat }: { ko: boolean; order: ProviderKind[]; counts: Record<ProviderKind, number>; cookProvider?: ProviderKind; onNewChat: (p: ProviderKind) => void }) {
   return <div className="mx-auto flex min-h-[60vh] max-w-2xl flex-col items-center justify-center px-2 py-12 text-center">

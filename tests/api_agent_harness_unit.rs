@@ -4,7 +4,7 @@ mod harness;
 
 use chat_protocol::*;
 use harness::{
-    HarnessManager, NativeApiModelRequest, NativeApiModelResponse, NativeApiStreamChunk,
+    HarnessManager, NativeApiError, NativeApiModelRequest, NativeApiModelResponse, NativeApiStreamChunk,
     NativeApiToolCall, ReplayResult,
 };
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use uuid::Uuid;
 struct Round {
     request: NativeApiModelRequest,
     stream: mpsc::UnboundedSender<NativeApiStreamChunk>,
-    reply: oneshot::Sender<Result<NativeApiModelResponse, String>>,
+    reply: oneshot::Sender<Result<NativeApiModelResponse, NativeApiError>>,
 }
 
 /// Long enough for a round of some twenty `sandbox-exec` launches on a busy machine.
@@ -523,6 +523,126 @@ async fn workspace_blocks_escape_aliases_and_config_store_searches() {
     assert!(!f.dir.join("missing").exists());
     next.reply.send(Ok(response())).unwrap();
     f.finished(&id, &turn, "completed").await;
+}
+
+#[tokio::test]
+async fn native_history_keeps_interrupted_input_and_only_rolls_back_first_round_refusals() {
+    for (provider, mode, key) in [
+        (Provider::Codex, "never", "input"),
+        (Provider::Antigravity, "auto", "contents"),
+    ] {
+        for (outcome, next_refused) in ["stop", "transport", "refused", "stop_after_tool", "refused_after_tool"].into_iter().flat_map(|o| [(o, false), (o, true)]) {
+            let mut f = Fixture::new();
+            let id = f.create(provider, mode).await;
+            let path = f.dir.join("work").canonicalize().unwrap().join("example.png");
+            fs::write(&path, [0, 1, 255]).unwrap();
+            let image = harness::Attachment {
+                id: "example.png".into(), path: path.display().to_string(), name: "example.png".into(),
+                mime: "image/png", size: 3, kind: harness::AttachmentKind::Image,
+            };
+            let thread = f.manager.get_snapshot(&id).unwrap().thread;
+            let turn = f.manager.start_native_turn_with_approval_timeout(
+                thread, "first", &[image], Duration::from_secs(30),
+            ).unwrap();
+            let mut round = f.next().await;
+            let input = round.request.payload[key][0].clone();
+            if provider == Provider::Codex {
+                assert_eq!(input["content"][0]["image_url"], "data:image/png;base64,AAH/");
+                assert_eq!(input["content"][1]["text"], "first");
+            } else {
+                assert_eq!(input["parts"][0]["inlineData"]["data"], "AAH/");
+                assert_eq!(input["parts"][1]["text"], "first");
+            }
+            if outcome.ends_with("_after_tool") {
+                let mut answer = tool_response(vec![call("list", "list_dir", json!({}))]);
+                if provider == Provider::Antigravity {
+                    answer.raw_output = json!({"role":"model","parts":[{"functionCall":{"id":"list","name":"list_dir","args":{}}}]});
+                }
+                round.reply.send(Ok(answer)).unwrap();
+                round = f.next().await;
+                let history = &round.request.payload[key];
+                assert_eq!(history[0], input);
+                if provider == Provider::Codex {
+                    assert_eq!(history.as_array().unwrap().len(), 4);
+                    assert_eq!(history[2]["type"], "function_call");
+                    assert_eq!(history[3]["type"], "function_call_output");
+                } else {
+                    assert_eq!(history.as_array().unwrap().len(), 3);
+                    assert_eq!(history[1]["parts"][0]["functionCall"]["id"], "list");
+                    assert_eq!(history[2]["parts"][0]["functionResponse"]["id"], "list");
+                }
+            }
+            let mut expected = round.request.payload[key].as_array().unwrap().clone();
+            if outcome == "refused" { expected.clear(); }
+            if outcome.starts_with("stop") {
+                round.stream.send(NativeApiStreamChunk::TextDelta("partial".into())).unwrap();
+                f.snapshot(&id, |s| s.items.iter().any(|i| i.text == "partial")).await;
+                bounded(f.manager.interrupt_turn(&id, Some(&turn), "stop")).await.unwrap();
+                f.finished(&id, &turn, "interrupted").await;
+            } else {
+                let error = if outcome == "transport" {
+                    "synthetic transport error".into()
+                } else {
+                    NativeApiError { message: "invalid input".into(), request_refused: true }
+                };
+                round.reply.send(Err(error)).unwrap();
+                f.finished(&id, &turn, "failed").await;
+            }
+            if next_refused {
+                let second = f.send(&id, "second").await;
+                f.next().await.reply.send(Err(NativeApiError { message: "invalid input".into(), request_refused: true })).unwrap();
+                f.finished(&id, &second, "failed").await;
+                // The provider may have refused the unanswered first message. Tool results stay.
+                if !outcome.ends_with("_after_tool") { expected.clear(); }
+            }
+            let follow = f.send(&id, "continue").await;
+            let next = f.next().await;
+            expected.push(if provider == Provider::Codex {
+                json!({"role":"user","content":"continue"})
+            } else {
+                json!({"role":"user","parts":[{"text":"continue"}]})
+            });
+            assert_eq!(next.request.payload[key], Value::Array(expected), "{provider:?} {outcome} {next_refused}");
+            next.reply.send(Ok(response())).unwrap();
+            f.finished(&id, &follow, "completed").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_api_settings_apply_before_each_write_and_model_request() {
+    for readonly in [true, false] {
+        let mut f = Fixture::new();
+        let id = f.create(Provider::Codex, "never").await;
+        let turn = f.send(&id, "inspect and write").await;
+        f.next().await.reply.send(Ok(tool_response(vec![call("list", "list_dir", json!({}))]))).unwrap();
+        let second = f.next().await;
+        assert_eq!(second.request.model.as_deref(), Some("fixture-model"));
+        assert_eq!(second.request.effort.as_deref(), Some("high"));
+        let mut next = settings(Provider::Codex, if readonly { "never" } else { "on-request" });
+        if let ProviderSettings::Codex(s) = &mut next {
+            s.model = Some("new-model".into());
+            s.effort = Some("low".into());
+            if readonly { s.sandbox_mode = Some("read-only".into()); }
+        }
+        f.manager.update_settings(&id, next).await.unwrap();
+        second.reply.send(Ok(tool_response(vec![call(
+            "write", "write_file", json!({"path":"demo","content":"example"}),
+        )]))).unwrap();
+        if !readonly {
+            let snap = f.snapshot(&id, |s| s.thread.status == ThreadRunStatus::NeedsApproval).await;
+            let approval = &snap.pending_approvals[0];
+            assert_eq!(approval.tool_name.as_deref(), Some("write_file"));
+            resolve(&f.manager, approval, "decline").unwrap();
+        }
+        let third = f.next().await;
+        assert_eq!(outputs(&third)[1]["error"], if readonly { "read-only workspace: tool denied" } else { "tool execution denied" });
+        assert!(!f.dir.join("work/demo").exists());
+        assert_eq!(third.request.model.as_deref(), Some("new-model"));
+        assert_eq!(third.request.effort.as_deref(), Some("low"));
+        third.reply.send(Ok(response())).unwrap();
+        f.finished(&id, &turn, "completed").await;
+    }
 }
 
 #[tokio::test]

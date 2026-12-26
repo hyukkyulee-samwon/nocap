@@ -3,11 +3,11 @@ import { Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { TASK_OPTIONS, type Lang } from '../i18n';
 import type { BankedResetCredit, BillingSyncPayload, InstalledBrowser, PublicAccount } from '../types';
-import { formatShortDate, isWeeklyOnlyManualPlan, maskIdentity, resolveSession5hMode } from '../utils';
+import { changedPlanIsWeeklyOnly, formatShortDate, isWeeklyOnlyManualPlan, maskIdentity, resolveSession5hMode } from '../utils';
 import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import {
   CloseButton, CurrencySelect, Field, INPUT_CLS, Input, LabeledInput, ModalShell, Notice, Pill, Segmented,
-  inputStyle, primaryStyle, safeIso, safeNum, tr, useEscape, useLatest,
+  inputStyle, notificationMasker, primaryStyle, safeIso, safeNum, tr, useEscape, useLatest,
 } from './modalShared';
 
 interface Props {
@@ -27,8 +27,8 @@ const BORDER = { borderColor: 'var(--border)' };
 const END_POLICY = {
   claude: {
     tone: 'danger',
-    ko: 'Claude 구독이 끝나면 남은 주간 쿼터와 미사용 Banked Resets(cedar_ember)가 즉시 소멸합니다. 리셋권의 실제 만료일은 늦어도 구독 종료일이며, 유료 플랜이 없는 동안에는 Extra Usage 크레딧도 동결됩니다.',
-    en: 'When your Claude subscription ends, you immediately lose any remaining weekly quota and unused Banked Resets (cedar_ember). Resets expire no later than the subscription end date. Extra Usage credits freeze while you have no active paid plan.',
+    ko: 'Claude 구독이 끝나면 남은 주간 쿼터와 미사용 Banked Resets가 즉시 소멸합니다. 리셋권의 실제 만료일은 늦어도 구독 종료일이며, 유료 플랜이 없는 동안에는 Extra Usage 크레딧도 동결됩니다.',
+    en: 'When your Claude subscription ends, you immediately lose any remaining weekly quota and unused Banked Resets. Resets expire no later than the subscription end date. Extra Usage credits freeze while you have no active paid plan.',
   },
   codex: {
     tone: 'warn',
@@ -55,6 +55,90 @@ const Section = ({ children, className = 'space-y-3 border-t border-dashed pt-4'
   <div className={className} style={BORDER}>{children}</div>
 );
 
+export function withManualReset(resets: BankedResetCredit[], label: string, expiry: string, id: string, explicit = false, validity?: Pick<ValidityState, 'badInput'>) {
+  if (validity?.badInput) return null;
+  if (!explicit && !label.trim() && !expiry) return resets;
+  const expires_at = safeIso(expiry);
+  if (expiry && !expires_at) return null;
+  const name = label.trim() || `Banked Reset #${resets.length + 1}`;
+  return [...resets, { id, label: name, expires_at, source: 'manual' }];
+}
+
+export function canAddResetOnEnter(e: Pick<KeyboardEvent, 'isComposing' | 'keyCode' | 'repeat'>, label: string, expiry: string) {
+  return !e.isComposing && e.keyCode !== 229 && !e.repeat && Boolean(label.trim() || expiry);
+}
+
+export function editedPlan(account: PublicAccount, manualPricing: boolean, override: string) {
+  const planName = manualPricing ? override.trim() || null : null;
+  const plan = account.source === 'manual' && manualPricing ? override.trim() : undefined;
+  const weeklyOnly = resolveSession5hMode(account) === 'weekly_only';
+  // For an unchanged plan the server's mode wins: it also knows the monthly price and the last error.
+  const hideSessionOverride = plan === undefined
+    ? weeklyOnly || (manualPricing && override !== (account.billing.plan_name || account.plan || '') && isWeeklyOnlyManualPlan(account.provider, override))
+    : plan === (account.plan ?? '') ? weeklyOnly : changedPlanIsWeeklyOnly(account, plan);
+  return { plan, planName, hideSessionOverride };
+}
+
+export type BillingSyncResult = BillingSyncPayload & { interactive?: boolean };
+
+export function renewalPatch(saved: PublicAccount['billing'], autoRenew: boolean, reset: boolean) {
+  if (reset) return { reset_renewal: true };
+  return autoRenew === (saved.auto_renew ?? true) ? {} : { auto_renew: autoRenew };
+}
+
+// A sync or account merge can change the stored account while this editor is open.
+export function accountPatch(account: PublicAccount, saved: PublicAccount['billing'], edits: Parameters<typeof api.patchAccount>[1]) {
+  const patch = { ...edits };
+  if (patch.plan === (account.plan ?? '')) delete patch.plan;
+  if (patch.native_app_note === account.native_app_note.trim()) delete patch.native_app_note;
+  if (patch.preferred_browser === (account.preferred_browser || 'default')) delete patch.preferred_browser;
+  const tags = patch.task_tags;
+  if (tags && tags.length === account.task_tags.length && tags.every((tag, i) => tag === account.task_tags[i])) delete patch.task_tags;
+  if (patch.enabled === account.enabled) delete patch.enabled;
+  if (patch.manual_banked_resets) {
+    const before = account.banked_resets.filter(r => r.source === 'manual');
+    const after = patch.manual_banked_resets;
+    if (before.length === after.length && before.every((r, i) => r === after[i])) delete patch.manual_banked_resets;
+  }
+  if (patch.billing) {
+    // A custom price or capacity also shows the detected plan in the manual form.
+    if (!saved.plan_name && (saved.monthly_cost !== null || saved.custom_weekly_tokens !== null) && patch.billing.plan_name === account.plan) {
+      patch.billing = { ...patch.billing, plan_name: saved.plan_name };
+    }
+    const before = { ...saved, currency: saved.currency || 'USD', extra_credits_is_prepaid: !!saved.extra_credits_is_prepaid };
+    const next = patch.billing;
+    const keys = Object.keys(next) as (keyof typeof next)[];
+    if (keys.every(k => (next[k] ?? null) === (before[k] ?? null))) {
+      delete patch.billing;
+    } else if (next.renewal_day === (saved.renewal_day ?? null) && next.next_renewal_date === (saved.next_renewal_date ?? null)) {
+      patch.preserve_renewal_dates = true;
+    } else {
+      patch.billing = { ...next };
+      delete patch.billing.renewal_source;
+    }
+  }
+  return patch;
+}
+
+export function billingSyncUpdate(saved: PublicAccount['billing'], detail: BillingSyncResult) {
+  const interactive = detail.interactive !== false;
+  const autoRenew = !interactive && saved.manual_auto_renew ? undefined : detail.auto_renew;
+  const merge = <T extends string | boolean>(before: T, next?: T) => (current: T) =>
+    interactive || current === before ? next ?? current : current;
+  return {
+    interactive,
+    saved: {
+      ...saved, renewal_day: detail.renewal_day ?? saved.renewal_day,
+      next_renewal_date: detail.next_renewal_date ?? saved.next_renewal_date,
+      auto_renew: autoRenew ?? saved.auto_renew,
+      ...(interactive && { manual_auto_renew: false }),
+    },
+    day: merge(String(saved.renewal_day ?? ''), detail.renewal_day ? String(detail.renewal_day) : undefined),
+    date: merge(saved.next_renewal_date ?? '', detail.next_renewal_date),
+    autoRenew: merge(saved.auto_renew ?? true, autoRenew),
+  };
+}
+
 export default function EditAccountModal(props: Props) {
   return props.account ? <EditAccountInner key={props.account.id} {...props} account={props.account} /> : null;
 }
@@ -68,6 +152,9 @@ function EditAccountInner({
   const origPlan = b.plan_name || account.plan || '';
 
   const [label, setLabel] = useState(account.label);
+  const [showLabel, setShowLabel] = useState(false);
+  const maskLabel = privacy && !showLabel;
+  const maskReset = useMemo(() => maskLabel ? notificationMasker([account.label, account.email]) : null, [maskLabel, account.label, account.email]);
   const [manualPricing, setManualPricing] = useState(b.monthly_cost !== null || Boolean(b.plan_name) || b.custom_weekly_tokens !== null);
   const [planOverride, setPlanOverride] = useState(origPlan);
   const [nativeNote, setNativeNote] = useState(account.native_app_note);
@@ -79,7 +166,7 @@ function EditAccountInner({
   const [nextRenewalDate, setNextRenewalDate] = useState(b.next_renewal_date || '');
   const [monthlyCost, setMonthlyCost] = useState(b.monthly_cost != null ? String(b.monthly_cost) : '');
   const [customWeeklyB, setCustomWeeklyB] = useState(
-    b.custom_weekly_tokens ? String(Math.round((b.custom_weekly_tokens / 1_000_000_000) * 100) / 100) : '',
+    b.custom_weekly_tokens != null ? String(b.custom_weekly_tokens / 1_000_000_000) : '',
   );
   const [currency, setCurrency] = useState(b.currency || 'USD');
   const [billingCountry, setBillingCountry] = useState(b.country ?? '');
@@ -87,7 +174,9 @@ function EditAccountInner({
   const [extraCreditsIsPrepaid, setExtraCreditsIsPrepaid] = useState(Boolean(b.extra_credits_is_prepaid));
   const [manualPromoUsd, setManualPromoUsd] = useState(b.manual_promo_credits_usd != null ? String(b.manual_promo_credits_usd) : '');
   const [manualPromoExp, setManualPromoExp] = useState(b.manual_promo_credits_expires_at || '');
-  const [renewalSource, setRenewalSource] = useState(b.renewal_source ?? null);
+  const [savedBilling, setSavedBilling] = useState(b);
+  const [resetRenewal, setResetRenewal] = useState(false);
+  const renewalSource = savedBilling.renewal_source;
   const [syncingBilling, setSyncingBilling] = useState(false);
 
   const [manualResets, setManualResets] = useState<BankedResetCredit[]>(() =>
@@ -95,13 +184,14 @@ function EditAccountInner({
   );
   const [newResetLabel, setNewResetLabel] = useState('');
   const [newResetExpiry, setNewResetExpiry] = useState('');
+  const [invalidExpiry, setInvalidExpiry] = useState(false);
   const [sessionOverride, setSessionOverride] = useState('');
   const [weeklyOverride, setWeeklyOverride] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const savedBilling = useRef(b);
   const resetSeq = useRef(0);
+  const expiryInput = useRef<HTMLInputElement>(null);
   const onSavedRef = useLatest(onSaved);
   useEscape(true, onClose, () => saving);
 
@@ -109,9 +199,7 @@ function EditAccountInner({
   const browserOptions = useMemo(() => browsers.filter((br) => br.installed || br.id === preferredBrowser), [browsers, preferredBrowser]);
   const hasCustomCountry = useMemo(() => Boolean(billingCountry && !COUNTRY_OPTIONS.some((c) => c.code === billingCountry)), [billingCountry]);
 
-  const hideSessionOverride =
-    resolveSession5hMode(account) === 'weekly_only' ||
-    (manualPricing && planOverride !== origPlan && isWeeklyOnlyManualPlan(account.provider, planOverride));
+  const { plan, planName, hideSessionOverride } = editedPlan(account, manualPricing, planOverride);
 
   const canSyncClaudeBilling = Boolean(
     account.provider === 'claude' && typeof window !== 'undefined' &&
@@ -126,26 +214,24 @@ function EditAccountInner({
     const isClaude = account.provider === 'claude';
     const eventName = isClaude ? 'nocap-claude-billing-synced' : 'nocap-google-billing-synced';
     const handler = (ev: Event) => {
-      const detail = (ev as CustomEvent<BillingSyncPayload>).detail;
+      const detail = (ev as CustomEvent<BillingSyncResult>).detail;
       if (!detail || detail.account_id !== account.id) return;
-      setSyncingBilling(false);
+      if (detail.interactive !== false) setSyncingBilling(false);
       if (detail.status === 'matched') {
-        savedBilling.current = {
-          ...savedBilling.current,
-          renewal_day: detail.renewal_day ?? savedBilling.current.renewal_day,
-          next_renewal_date: detail.next_renewal_date ?? savedBilling.current.next_renewal_date,
-          auto_renew: detail.auto_renew ?? savedBilling.current.auto_renew,
-        };
-        if (detail.renewal_day) setRenewalDay(String(detail.renewal_day));
-        if (detail.next_renewal_date) setNextRenewalDate(detail.next_renewal_date);
-        if (typeof detail.auto_renew === 'boolean') setAutoRenew(detail.auto_renew);
-        setRenewalSource(isClaude ? 'claude_web' : 'play_store');
-        onSavedRef.current();
+        if (detail.interactive === false && renewalSource === 'manual') return;
+        const update = billingSyncUpdate(savedBilling, detail);
+        setSavedBilling({ ...update.saved, renewal_source: isClaude ? 'claude_web' : 'play_store' });
+        if (!resetRenewal || update.interactive) {
+          setRenewalDay(update.day);
+          setNextRenewalDate(update.date);
+        }
+        setAutoRenew(update.autoRenew);
+        if (update.interactive) { setResetRenewal(false); onSavedRef.current(); }
       }
     };
     window.addEventListener(eventName, handler);
     return () => window.removeEventListener(eventName, handler);
-  }, [account.id, account.provider, onSavedRef]);
+  }, [account.id, account.provider, onSavedRef, savedBilling, resetRenewal]);
 
   const handleSyncBilling = () => {
     if (canSyncClaudeBilling) {
@@ -161,54 +247,58 @@ function EditAccountInner({
     }
   };
 
-  const handleAddReset = () => {
+  const collectResets = (explicit = false) => {
     const id = `manual-br-${Date.now()}-${++resetSeq.current}`;
-    setManualResets((prev) => [
-      ...prev,
-      { id, label: newResetLabel.trim() || `Banked Reset #${prev.length + 1}`, expires_at: safeIso(newResetExpiry), source: 'manual' },
-    ]);
+    const resets = withManualReset(manualResets, newResetLabel, newResetExpiry, id, explicit, expiryInput.current?.validity);
+    setInvalidExpiry(!resets);
+    return resets;
+  };
+
+  const handleAddReset = () => {
+    const resets = collectResets(true);
+    if (!resets) return;
+    setManualResets(resets);
     setNewResetLabel('');
     setNewResetExpiry('');
   };
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    const resets = collectResets();
+    if (!resets) return;
     setSaving(true);
     setSaveError(null);
     try {
       const parsedDay = renewalDay.trim() ? parseInt(renewalDay, 10) : NaN;
       const normalizedDay = Number.isFinite(parsedDay) ? Math.max(1, Math.min(31, parsedDay)) : null;
       const normalizedNextDate = nextRenewalDate.trim() || null;
-      const renewalEdited =
-        normalizedDay !== (savedBilling.current.renewal_day ?? null) ||
-        normalizedNextDate !== (savedBilling.current.next_renewal_date ?? null) ||
-        autoRenew !== (savedBilling.current.auto_renew ?? true);
       const parsedWeeklyB = safeNum(customWeeklyB, 0);
 
-      await api.patchAccount(account.id, {
-        label: label.trim() || account.label,
+      await api.patchAccount(account.id, accountPatch(account, savedBilling, {
+        label: label === account.label ? undefined : label.trim() || account.label,
+        plan,
         native_app_note: nativeNote.trim(),
         preferred_browser: preferredBrowser || 'default',
         task_tags: taskTags,
         enabled,
+        ...renewalPatch(savedBilling, autoRenew, resetRenewal),
         billing: {
           renewal_day: normalizedDay,
           next_renewal_date: normalizedNextDate,
           monthly_cost: manualPricing ? safeNum(monthlyCost, 0) : null,
           currency,
-          plan_name: manualPricing && planOverride.trim() !== '' ? planOverride.trim() : null,
+          plan_name: planName,
           custom_weekly_tokens: manualPricing && parsedWeeklyB !== null ? Math.round(parsedWeeklyB * 1_000_000_000) : null,
-          auto_renew: autoRenew,
-          renewal_source: renewalEdited ? undefined : renewalSource,
+          renewal_source: renewalSource,
           extra_credits_is_prepaid: extraCreditsIsPrepaid,
           manual_promo_credits_usd: safeNum(manualPromoUsd),
           manual_promo_credits_expires_at: manualPromoExp || null,
           country: billingCountry.trim() || null,
         },
-        manual_banked_resets: manualResets,
+        manual_banked_resets: resets,
         session_remaining: !hideSessionOverride && sessionOverride.trim() !== '' ? (safeNum(sessionOverride, 0) ?? undefined) : undefined,
         weekly_remaining: weeklyOverride.trim() !== '' ? (safeNum(weeklyOverride, 0) ?? undefined) : undefined,
-      });
+      }));
       onSaved();
       onClose();
     } catch (err) {
@@ -220,7 +310,8 @@ function EditAccountInner({
   };
 
   const policy = END_POLICY[account.provider];
-  const badge = RENEWAL_BADGE[renewalSource ?? 'none'] ?? RENEWAL_BADGE.none;
+  const manualRenewal = renewalSource === 'manual' || savedBilling.manual_auto_renew;
+  const badge = RENEWAL_BADGE[resetRenewal ? 'none' : manualRenewal ? 'manual' : renewalSource ?? 'none'] ?? RENEWAL_BADGE.none;
   const renewalHelp =
     account.provider === 'codex'
       ? t('OpenAI 구독 API에서 다음 결제일과 자동 갱신 여부를 자동 동기화합니다. 직접 입력하면 수동 값으로 고정됩니다.', 'Auto-synced from OpenAI subscription API. Editing below pins a manual override.')
@@ -257,8 +348,15 @@ function EditAccountInner({
           {saveError && <Notice tone="danger" className="rounded-xl font-medium">{saveError}</Notice>}
         <div className="space-y-3">
           <h3 className="text-xs font-semibold">{t('기본 정보', 'General')}</h3>
-          <LabeledInput label={t('계정 별칭', 'Label')} value={label} onChange={setLabel} />
-          <LabeledInput label={t('선호 네이티브 앱 / 용도', 'Preferred Native App / Workflow')} value={nativeNote} onChange={setNativeNote} />
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <LabeledInput label={t('계정 별칭', 'Label')} value={maskIdentity(label, maskLabel)} readOnly={maskLabel} onChange={setLabel} />
+            </div>
+            {privacy && <button type="button" className="te-key cursor-pointer rounded-[6px] px-3 py-2 text-xs" onClick={() => setShowLabel(v => !v)}>
+              {maskLabel ? t('표시 및 편집', 'Reveal & edit') : t('숨기기', 'Hide')}
+            </button>}
+          </div>
+          <LabeledInput label={t('선호 네이티브 앱 / 용도', 'Preferred Native App / Workflow')} value={maskLabel && nativeNote ? '••••' : nativeNote} readOnly={maskLabel} onChange={setNativeNote} />
           <div>
             <Field label={t('전용 브라우저 (Usage 페이지 열기)', 'Dedicated Browser (Open Usage Page)')}>
               <select value={preferredBrowser} onChange={(e) => setPreferredBrowser(e.target.value)} className={INPUT_CLS} style={inputStyle}>
@@ -359,7 +457,7 @@ function EditAccountInner({
               </div>
               <LabeledInput
                 label={t('주간 예상 총 토큰 직접 지정 (단위: B = 10억 토큰, 비워두면 자동 계산)', 'Custom Weekly Capacity (in Billions of tokens; blank for auto)')}
-                type="number" step="0.1" placeholder={t('예: 18 (= 18B tokens/주)', 'e.g. 18 (= 18B tokens/wk)')} value={customWeeklyB} onChange={setCustomWeeklyB}
+                type="number" step="any" placeholder={t('예: 18 (= 18B tokens/주)', 'e.g. 18 (= 18B tokens/wk)')} value={customWeeklyB} onChange={setCustomWeeklyB}
               />
             </div>
           )}
@@ -392,8 +490,8 @@ function EditAccountInner({
                   {syncBtnLabel}
                 </button>
               )}
-              {renewalSource === 'manual' && (account.provider === 'codex' || account.provider === 'claude') && (
-                <button type="button" onClick={() => { setRenewalDay(''); setNextRenewalDate(''); }} className="text-[10.5px] font-medium underline hover:opacity-80 cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+              {manualRenewal && !resetRenewal && (
+                <button type="button" onClick={() => { setResetRenewal(true); setRenewalDay(''); setNextRenewalDate(''); setAutoRenew(savedBilling.auto_renew); }} className="text-[10.5px] font-medium underline hover:opacity-80 cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
                   {t('비우고 자동 동기화로 되돌리기', 'Reset to auto-sync')}
                 </button>
               )}
@@ -402,12 +500,12 @@ function EditAccountInner({
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>{renewalHelp}</p>
 
             <div className="grid grid-cols-2 gap-2.5">
-              <LabeledInput label={t('매월 결제일 (1~31)', 'Monthly Renewal Day (1–31)')} type="number" min={1} max={31} placeholder="15" value={renewalDay} onChange={setRenewalDay} />
-              <LabeledInput label={t('다음 결제일 지정 (선택)', 'Next Renewal Date (optional)')} type="date" value={nextRenewalDate} onChange={setNextRenewalDate} />
+              <LabeledInput label={t('매월 결제일 (1~31)', 'Monthly Renewal Day (1–31)')} type="number" min={1} max={31} placeholder="15" value={renewalDay} onChange={v => { setResetRenewal(false); setRenewalDay(v); }} />
+              <LabeledInput label={t('다음 결제일 지정 (선택)', 'Next Renewal Date (optional)')} type="date" value={nextRenewalDate} onChange={v => { setResetRenewal(false); setNextRenewalDate(v); }} />
             </div>
 
             <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
-              <input type="checkbox" checked={autoRenew} onChange={(e) => setAutoRenew(e.target.checked)} />
+              <input type="checkbox" checked={autoRenew} onChange={(e) => { setResetRenewal(false); setAutoRenew(e.target.checked); }} />
               {t('구독 자동 갱신 중 (해지 예정이면 체크 해제)', 'Subscription auto-renews (uncheck if cancelling)')}
             </label>
             {!autoRenew && (
@@ -443,7 +541,7 @@ function EditAccountInner({
               {apiResets.map((r) => (
                 <div key={r.id} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
                   <span>
-                    {r.label}
+                    {maskReset?.(r.label) ?? r.label}
                     {!autoRenew && r.survival_policy === 'survives_on_resubscribe' && (
                       <span className="ml-1 text-[10px]" style={{ color: 'var(--ink-muted)' }}>{t('(재구독 시 유지)', '(retained on resubscription)')}</span>
                     )}
@@ -465,7 +563,7 @@ function EditAccountInner({
             {manualResets.map((r) => (
               <div key={r.id} className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs" style={BORDER}>
                 <div>
-                  <span className="font-medium">{r.label}</span>
+                  <span className="font-medium">{maskReset?.(r.label) ?? r.label}</span>
                   <span className="ml-2 font-mono-num text-[11px]" style={{ color: 'var(--ink-muted)' }}>
                     {r.expires_at ? formatShortDate(r.expires_at, lang, true) : t('만료 미지정', 'No expiry')}
                   </span>
@@ -480,14 +578,20 @@ function EditAccountInner({
           <div className="grid grid-cols-12 gap-2">
             <Input
               type="text" placeholder={t('리셋권 이름', 'Reset label')} value={newResetLabel} onChange={setNewResetLabel}
-              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddReset(); } }}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                e.preventDefault();
+                if (canAddResetOnEnter(e.nativeEvent, newResetLabel, newResetExpiry)) handleAddReset();
+              }}
               className="col-span-5 rounded-lg border px-2.5 py-1.5 text-xs"
             />
-            <Input type="datetime-local" value={newResetExpiry} onChange={setNewResetExpiry} className="col-span-5 rounded-lg border px-2 py-1.5 text-[11px]" />
+            <Input ref={expiryInput} type="datetime-local" value={newResetExpiry} onChange={v => { setInvalidExpiry(false); setNewResetExpiry(v); }}
+              onInvalid={() => setInvalidExpiry(true)} className="col-span-5 rounded-lg border px-2 py-1.5 text-[11px]" />
             <button type="button" onClick={handleAddReset} className="col-span-2 inline-flex items-center justify-center gap-1 rounded-lg border text-xs font-medium cursor-pointer" style={{ borderColor: 'var(--border-strong)', color: 'var(--ink)' }}>
               <Plus className="h-3.5 w-3.5" /> {t('추가', 'Add')}
             </button>
           </div>
+          {invalidExpiry && <Notice tone="danger">{t('리셋권 만료 날짜와 시간을 확인해 주세요.', 'Check the reset expiry date and time.')}</Notice>}
         </Section>
 
         <Section className="space-y-2 border-t pt-4">

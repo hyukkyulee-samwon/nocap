@@ -1,0 +1,362 @@
+import { createElement, type ComponentProps } from 'react';
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { api } from './api';
+import RecapModal, { currentRecap, recapKeyDown, recapPreview, recapSaveFolder, sharedRecapPayload } from './components/RecapModal';
+import SetupGuideModal, { automationPill, demoSettingsActionAllowed, handleSettingsTestAlert, notificationSettings, settingsDisabled, telegramPairingWarning, updateCheckFailed, updateControls, updateVersionLabel } from './components/SetupGuideModal';
+import VaultModal, { finishVaultSearch, recentVaultSessions, shouldBootstrapVault, syncVaultOnce, vaultMarkdown, vaultSearchRequest } from './components/VaultModal';
+import type { RecapResponse, VaultSessionRecord, VaultSyncResult } from './types';
+
+interface BunMatchers {
+  toBe(expected: unknown): void;
+  toEqual(expected: unknown): void;
+  not: BunMatchers;
+}
+interface BunTestApi {
+  spyOn(target: object, name: string): { mockImplementation(fn: (initial: unknown) => unknown): { mockRestore(): void } };
+  describe(name: string, fn: () => void): void;
+  test(name: string, fn: () => void | Promise<void>): void;
+  expect(actual: unknown): BunMatchers;
+}
+const bunTestModuleId: string = 'bun:test';
+const { describe, expect, test, spyOn } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
+
+const modal = { open: true, lang: 'en' as const, onClose: () => {} };
+const buttons = (html: string) => html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+const disabled = (button: string) => button.includes(' disabled=""');
+const buttonText = (button: string) => button.replace(/<[^>]+>/g, '');
+
+describe('Vault', () => {
+  test('recent chats cap the combined list after filtering by provider', () => {
+    const newest = Array.from({ length: 20 }, (_, id) => ({ id, provider: 'codex' }));
+    const older = { id: 20, provider: 'claude' };
+    const sessions = [...newest, older];
+    expect(recentVaultSessions(sessions, 'all')).toEqual(newest);
+    expect(recentVaultSessions(sessions, 'claude')).toEqual([older]);
+    expect(recentVaultSessions(sessions, 'antigravity')).toEqual([]);
+  });
+
+  test('provider changes keep the submitted search and server limit, with a fresh identity even on return', () => {
+    const first = vaultSearchRequest('  news  ', 'all')!;
+    const next = vaultSearchRequest(first.q, 'claude')!;
+    expect(next).toEqual({ q: 'news', provider: 'claude', limit: 40 });
+    const back = vaultSearchRequest(next.q, 'all');
+    expect(back).toEqual(first);
+    expect(back).not.toBe(first);
+    expect(vaultSearchRequest('  ', 'codex')).toBe(null);
+  });
+
+  test('late hits and errors cannot end a newer search, replace filtered totals, or undo Clear', () => {
+    const all = vaultSearchRequest('news', 'all')!;
+    const filtered = vaultSearchRequest(all.q, 'codex')!;
+    const answer = { query: 'news', total_hits: 56, searched_months: 3, search_ms: 9, hits: [] };
+    expect(finishVaultSearch(filtered, all, answer)).toBe(filtered);
+    const complete = finishVaultSearch(filtered, filtered, answer);
+    expect(complete?.result?.total_hits).toBe(56);
+    expect(finishVaultSearch(complete, all, 'timeout')).toBe(complete);
+    expect(finishVaultSearch(null, filtered, answer)).toBe(null);
+    expect(finishVaultSearch(filtered, filtered, 'timeout')?.error).toBe('timeout');
+  });
+
+  test('resubmitting a cleared search after enabling redaction cannot reuse unmasked hits', async () => {
+    const original = globalThis.fetch;
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    let searches = 0;
+    try {
+      globalThis.fetch = async (_, init) => {
+        if (init?.method === 'PATCH') return Response.json({ redact_secrets: true });
+        return ++searches === 1 ? pending : Response.json({ hits: [{ snippet: 'masked' }] });
+      };
+      const search = () => api.searchVault('configuration', 'all', 40);
+      const before = search();
+      await api.updateVaultSettings({ redact_secrets: true });
+      const after = search();
+      finish(Response.json({ hits: [{ snippet: 'unmasked' }] }));
+      expect((await before).hits[0].snippet).toBe('unmasked');
+      expect((await after).hits[0].snippet).toBe('masked');
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test('private Vault masks recent chats, search hits and opened records in both languages and hides paths on both tabs', () => {
+    const dir = '/Users/example/private';
+    const session: VaultSessionRecord = {
+      v: 1, session_key: 'codex:1', provider: 'codex', month: '2026-11', started_at: 'start', ended_at: 'end',
+      project: 'alpha', models: ['demo'], user_turns: 1, assistant_turns: 1, tool_calls: 0,
+      turns: [{ ts: 'start', role: 'user', text: 'Original conversation 본문' }, { ts: 'end', role: 'assistant', model: 'demo', text: '비공개 답변 예시' }],
+    };
+    const status = {
+      vault_dir: dir, total_sessions: 2, total_user_turns: 1, total_assistant_turns: 1, total_redactions: 0,
+      providers: [], months: [{ month: '2026-11', sessions: 2, user_turns: 1, assistant_turns: 1 }],
+      recent_sessions: [{ ...session, first_prompt: 'Secret title' }, { ...session, session_key: 'private-key', first_prompt: '' }],
+    };
+    const search = { result: { query: 'Secret title', total_hits: 1, hits: [{ ...session, snippet: 'Secret snippet' }] } };
+    function render(view: string, privacy: boolean, lang: 'en' | 'ko') {
+      // Seed the modal's state after the status, search or record request has finished.
+      const state = [status, false, false, false, null, null, null, view === 'months' ? 'months' : 'browse',
+        '', 'all', view === 'search' ? search : null, view === 'reader' ? session : null];
+      const hook = spyOn(React, 'useState').mockImplementation(initial => [state.length ? state.shift() : initial, () => {}]);
+      try { return renderToStaticMarkup(createElement(VaultModal, { ...modal, lang, privacy })); }
+      finally { hook.mockRestore(); }
+    }
+    for (const lang of ['en', 'ko'] as const) {
+      for (const [view, marker] of Object.entries({ recent: 'Secret title', search: 'Secret snippet', reader: 'Original conversation', months: '2026-11.jsonl.zst' })) {
+        const hidden = render(view, true, lang), visible = render(view, false, lang);
+        expect(visible.includes(marker) && visible.includes(dir)).toBe(true);
+        expect(/Secret title|private-key|Secret snippet|Original conversation|비공개 답변 예시|alpha|\/Users\/example/.test(hidden)).toBe(false);
+        if (view === 'months') expect(hidden.includes(marker)).toBe(true);
+        else {
+          expect(hidden.includes(lang === 'ko' ? 'Codex 대화' : 'Codex chat')).toBe(true);
+          expect(hidden.includes('workspace')).toBe(true);
+          expect(visible.includes('alpha')).toBe(true);
+        }
+      }
+    }
+    expect(vaultMarkdown(session)).toBe('# Codex Session (start)\nProject: alpha\nModels: demo\n### User · start\n\nOriginal conversation 본문\n\n### Assistant (demo) · end\n\n비공개 답변 예시\n');
+  });
+
+  test('an empty vault starts a sync only when enabled and not already bootstrapped or syncing', () => {
+    const empty = { total_sessions: 0, last_sync_at: null, auto_sync: true };
+    expect(shouldBootstrapVault({ ...empty, auto_sync: false }, false, false)).toBe(false);
+    expect(shouldBootstrapVault(empty, false, false)).toBe(true);
+    expect(shouldBootstrapVault(empty, true, false)).toBe(false);
+    expect(shouldBootstrapVault(empty, false, true)).toBe(false);
+    expect(shouldBootstrapVault({ ...empty, total_sessions: 1 }, false, false)).toBe(false);
+    expect(shouldBootstrapVault({ ...empty, last_sync_at: '2026-12-25' }, false, false)).toBe(false);
+  });
+
+  test('reopening follows one pending sync, permits close, and releases the job after success or failure', async () => {
+    let calls = 0;
+    const result = { new_sessions: 1 } as VaultSyncResult;
+    const start = async () => { calls++; return result; };
+    const first = syncVaultOnce(start);
+    const html = renderToStaticMarkup(createElement(VaultModal, { ...modal, privacy: true }));
+    expect(html.includes('Syncing vault')).toBe(true);
+    expect(buttons(html).filter(disabled).map(buttonText)).toEqual(['Syncing...']);
+    expect(buttons(html).some(b => b.includes('aria-label="Close"') && !disabled(b))).toBe(true);
+    expect(syncVaultOnce(start)).toBe(first);
+    expect(await first).toBe(result);
+    expect(calls).toBe(1);
+    const error = new Error('sync');
+    expect(await syncVaultOnce(async () => { throw error; }).catch(e => e)).toBe(error);
+    expect(await syncVaultOnce(start)).toBe(result);
+    expect(calls).toBe(2);
+  });
+});
+
+describe('Recap', () => {
+  test('the open dialog can take focus before the preview loads', () => {
+    const html = renderToStaticMarkup(createElement(RecapModal, { ...modal, privacy: false }));
+    const dialog = html.match(/<div\b[^>]*aria-modal="true"[^>]*>/)?.[0];
+    expect(dialog?.includes('tabindex="-1"')).toBe(true);
+  });
+
+  test('a ready Recap routes the first arrow from the dialog to the preview exactly once', () => {
+    const moves: number[] = [];
+    function press(key: string, ready = true, metaKey = false) {
+      let handled = false;
+      recapKeyDown({ key, metaKey, preventDefault: () => { handled = true; } } as React.KeyboardEvent<HTMLElement>,
+        ready ? delta => moves.push(delta) : undefined);
+      return handled;
+    }
+    expect(press('ArrowRight', false)).toBe(false);
+    expect(press('ArrowRight')).toBe(true);
+    expect(press('ArrowLeft')).toBe(true);
+    expect(press('ArrowLeft', true, true)).toBe(false);
+    expect(press('Escape')).toBe(false);
+    expect(moves).toEqual([1, -1]);
+  });
+
+  test('private Recap masks cards and inspection while preserving the selected share content', () => {
+    const scan = { sessions: 3, quote: 'Secret title', shortest: 'alpha', say: 'phrase', words: [['private', 3]], anger_words: [['word', 1]] } as RecapResponse['payload'];
+    const shared = sharedRecapPayload(scan, true, true);
+    expect(recapPreview(shared, true)).toEqual({ sessions: 3, words: [], anger_words: [] });
+    expect(shared).toEqual(scan);
+    expect(recapPreview(shared, false)).toEqual(scan);
+    expect(scan.quote).toBe('Secret title');
+    const html = renderToStaticMarkup(createElement(RecapModal, { ...modal, privacy: true }));
+    const toggle = html.match(/<input[^>]*type="checkbox"[^>]*>/)?.[0] ?? '';
+    expect(!disabled(toggle) && toggle.includes('checked')).toBe(true);
+  });
+
+  test('separate seconds and ranges get distinct local Downloads folders', () => {
+    const now = new Date(2026, 0, 2, 3, 4, 5);
+    const names = [recapSaveFolder('year', now), recapSaveFolder('year', new Date(+now + 1000)), recapSaveFolder('30d', now)];
+    expect(names).toEqual(['nocap-recap-year-2026-01-02-030405', 'nocap-recap-year-2026-01-02-030406', 'nocap-recap-30d-2026-01-02-030405']);
+    for (const name of names) expect(/^[A-Za-z0-9_-]{1,80}$/.test(name)).toBe(true);
+  });
+
+  test('sharing switches independently remove both messages and both amounts without changing the scan', () => {
+    const stats = { range: 'year', messages: 5, words: [['hello', 2]] } as RecapResponse['payload'];
+    const quotes = { quote: 'Try again', shortest: 'Hi' }, money = { sub_usd: 20, api_usd: 80 };
+    const payload = { ...stats, ...quotes, ...money };
+    expect(sharedRecapPayload(payload, false, false)).toEqual(stats);
+    expect(sharedRecapPayload(payload, true, false)).toEqual({ ...stats, ...quotes });
+    expect(sharedRecapPayload(payload, false, true)).toEqual({ ...stats, ...money });
+    expect(sharedRecapPayload(payload, true, true)).toEqual({ ...stats, ...quotes, ...money });
+  });
+
+  test('no cards or share data during a scan, after failure, or for another period', () => {
+    const year = { payload: { range: 'year' } } as RecapResponse;
+    expect(currentRecap(year, 'year', true)).toBe(null);
+    expect(currentRecap(year, '30d', false)).toBe(null);
+    expect(currentRecap(null, '30d', false)).toBe(null);
+    expect(currentRecap(year, 'year', false)).toBe(year);
+    const html = renderToStaticMarkup(createElement(RecapModal, { ...modal, privacy: false }));
+    expect(html.includes('Scanning all local AI logs')).toBe(true);
+    expect(html.includes('visibility:hidden')).toBe(true);
+    expect(buttons(html).filter(disabled).map(buttonText)).toEqual(['Copy GitHub Pages Share Link', 'Save All 9:16 PNG Cards']);
+  });
+});
+
+describe('Settings', () => {
+  const status = { prefs: { auto_check: true, auto_install_releases: true }, repo_dir: null, updating: false };
+
+  test('Update stays locked during the initial request, install and restart, then unlocks when idle', () => {
+    expect(updateControls(status, { applyUpdate: true }, false)).toEqual({ installing: true, locked: true, autoInstallBlocked: null });
+    expect(updateControls({ ...status, updating: true }, {}, false).locked).toBe(true);
+    expect(updateControls(status, {}, true).locked).toBe(true);
+    expect(updateControls(status, { updatePrefs: true }, false).locked).toBe(true);
+    expect(updateControls(status, { applyUpdate: false }, false).locked).toBe(false);
+  });
+
+  test('automatic installation requires background checks and no local source repository', () => {
+    expect(updateControls({ ...status, repo_dir: '/repo' }, {}, false).autoInstallBlocked).toBe('repo');
+    const paused = { ...status, prefs: { ...status.prefs, auto_check: false } };
+    expect(updateControls(paused, {}, false).autoInstallBlocked).toBe('checks');
+    expect(paused.prefs.auto_install_releases).toBe(true);
+  });
+
+  test('missing notification settings use defaults while saved empty milestones and disabled rules survive', () => {
+    const fallback = notificationSettings(null, false);
+    expect(fallback.enabled).toBe(false);
+    expect(fallback.reset_countdown_minutes).toEqual([60, 30, 15, 5, 1, 0]);
+    const saved = { ...fallback, reset_countdown_minutes: [], session_done: false, perk_credit_expiry: false };
+    expect(notificationSettings(saved, true)).toEqual(saved);
+  });
+
+  test('only an expired Telegram link offers a replacement', () => {
+    expect(telegramPairingWarning(null, false)).toBe(null);
+    expect(telegramPairingWarning({ pairing_expired: false }, true)).toBe(null);
+    const expired = { pairing_expired: true };
+    expect(telegramPairingWarning(expired, true)).toEqual({ pill: '링크 만료', message: '연결 링크가 만료되었습니다.', action: '새 링크 만들기' });
+    expect(telegramPairingWarning(expired, false)).toEqual({ pill: 'Link expired', message: 'The link has expired.', action: 'Create a new link' });
+  });
+
+  test('5h and auto-redeem need at least one provider to run', () => {
+    const redeem = { enabled: true, claude: false, codex: false, lead_minutes: 5 };
+    expect(automationPill(redeem, 'Auto', false)).toEqual([false, 'Auto', 'Manual · Select providers']);
+    expect(automationPill({ ...redeem, enabled: false }, 'Auto', true)[2]).toBe('수동만');
+    const timer = { enabled: true, claude: false, codex: false, antigravity: true, active_start_hour: 8, active_end_hour: 21 };
+    expect(automationPill(timer, 'Auto', false)[0]).toBe(true);
+    expect(automationPill({ ...timer, antigravity: false }, 'Auto', false)[0]).toBe(false);
+  });
+
+  function settingsHtml(overrides: Partial<ComponentProps<typeof SetupGuideModal>> = {}) {
+    const noop = () => {}, save = async () => {};
+    const props: ComponentProps<typeof SetupGuideModal> = {
+      ...modal, dark: false, privacy: false, menuBarMode: 'overall', syncIntervalMins: 10, serviceStatus: [],
+      notifications: null, autoFailover: null, updateStatus: null,
+      autoRedeemBanked: { enabled: false, lead_minutes: 3, claude: true, codex: true },
+      autoStart5h: { enabled: true, claude: true, codex: true, antigravity: true, active_start_hour: 8, active_end_hour: 21 },
+      onUpdateStatusChange: noop, onChangeLang: noop, onToggleDark: noop, onTogglePrivacy: noop,
+      onChangeMenuBarMode: save, onChangeSyncInterval: save, onUpdateNotifications: save,
+      onUpdateAutoStart5h: save, onUpdateAutoRedeemBanked: save, onUpdateAutoFailover: save,
+      onDiscover: save, onOpenAddAccount: noop, onStatusUpdated: noop, onToast: noop,
+    };
+    return renderToStaticMarkup(createElement(SetupGuideModal, { ...props, ...overrides }));
+  }
+
+  test('update notices name the available commit even when the latest release is known', () => {
+    const versions = { latest_version: '1.9.32', latest_commit: 'abcdef1' };
+    expect(updateVersionLabel({ ...versions, update_kind: 'commit' })).toBe('abcdef1');
+    expect(updateVersionLabel({ ...versions, update_kind: 'release' })).toBe('v1.9.32');
+  });
+
+  const failed = { ...status, current_version: '1', current_commit: 'a', latest_version: null, latest_commit: null,
+    update_available: false, update_kind: null, release_notes: null, release_url: null, download_url: null,
+    install_mode: 'app_bundle' as const, can_self_update: true, progress: null, last_error: 'offline', checked_at: null };
+
+  test('a successful HTTP response containing a lookup error cannot claim the app is current', () => {
+    expect(updateCheckFailed(failed)).toBe(true);
+    expect(settingsHtml({ updateStatus: failed }).includes('Up to date')).toBe(false);
+    const current = { ...failed, last_error: null };
+    expect(updateCheckFailed(current)).toBe(false);
+    expect(settingsHtml({ updateStatus: current }).includes('Up to date')).toBe(true);
+    const available = { ...failed, update_available: true };
+    expect(updateCheckFailed(available)).toBe(false);
+    expect(settingsHtml({ updateStatus: available }).includes('Update available')).toBe(true);
+  });
+
+  test('private update errors hide paths in both text and tooltips', () => {
+    const path = '/Users/owner/Applications/nocap.app';
+    for (const last_error of ['Update target is not writable: ' + path, 'Connection timed out at ' + path]) {
+      const updateStatus = { ...failed, update_available: true, last_error };
+      expect(settingsHtml({ updateStatus }).includes(path)).toBe(true);
+      const masked = settingsHtml({ updateStatus, privacy: true });
+      expect(masked.includes(path)).toBe(false);
+      expect(masked.includes(last_error.startsWith('Update') ? 'Update failed' : 'Connection timed out')).toBe(true);
+    }
+  });
+
+  test('demo permits status checks and blocks preference changes and discovery', () => {
+    for (const key of ['check', 'svc', 'checkUpdate']) expect(demoSettingsActionAllowed(key)).toBe(true);
+    for (const key of ['notif', 'failover', 'auto5h', 'redeem', 'tg', 'menuBar', 'interval', 'autostart', 'updatePrefs', 'region', 'discover', 'cli', 'applyUpdate']) {
+      expect(demoSettingsActionAllowed(key)).toBe(false);
+    }
+    const html = settingsHtml({ privacy: true, onDemoBlocked: () => {} });
+    expect(html.includes('Privacy mode stays on during presentations.')).toBe(true);
+  });
+
+  test('the Settings test alert handler shows the demo notice without sending a notification', async () => {
+    for (const lang of ['en', 'ko'] as const) {
+      const calls: string[] = [], onToast = (msg: string) => calls.push(msg);
+      const send = async () => { calls.push('sent'); return { ok: true }; };
+      await handleSettingsTestAlert({ lang, onDemoBlocked: () => calls.push('blocked'), onToast }, send);
+      expect(calls).toEqual(['blocked']);
+      await handleSettingsTestAlert({ lang, onToast }, send);
+      expect(calls).toEqual(['blocked', 'sent', lang === 'ko' ? '테스트 알림을 보냈습니다.' : 'Sent a macOS test notification.']);
+    }
+  });
+
+  test('blocked auto-install can be turned off but cannot be turned on', () => {
+    for (const repo_dir of [null, '/repo']) {
+      for (const checked of [true, false]) {
+        const html = settingsHtml({ updateStatus: {
+          ...status, repo_dir, prefs: { auto_check: !!repo_dir, auto_install_releases: checked },
+          current_version: '1', current_commit: 'a', latest_version: null, latest_commit: null, update_available: false,
+          update_kind: null, release_notes: null, release_url: null, download_url: null, install_mode: 'app_bundle',
+          can_self_update: true, progress: null, last_error: null, checked_at: null,
+        } });
+        expect(buttons(html).filter(b => b.includes('aria-label="Auto-install GitHub releases"')).map(disabled)).toEqual([!checked]);
+      }
+    }
+  });
+
+  test('unloaded or saving groups cannot submit defaults, and loaded groups unlock independently', () => {
+    expect(settingsDisabled(null)).toBe(true);
+    expect(settingsDisabled({ enabled: false }, true)).toBe(true);
+    expect(settingsDisabled({ enabled: false })).toBe(false);
+    const general = buttons(settingsHtml({ autoStart5h: null }));
+    const switches = (list: string[]) => list.filter(b => b.includes('role="switch"'));
+    expect(switches(general).filter(disabled).map(b => b.match(/aria-label="([^"]+)"/)?.[1])).toEqual([
+      'Auto-Start 5h Session Timer', '0% Quota Auto-Failover',
+    ]);
+    const providers = ['Claude', 'Antigravity', 'Codex (5h plans)'];
+    expect(general.filter(b => providers.includes(buttonText(b))).map(disabled)).toEqual([true, true, true]);
+    const alerts = buttons(settingsHtml({ initialTab: 'notifications' }));
+    expect(switches(alerts).filter(disabled).length).toBe(11);
+    const steps = ['1h', '30m', '15m', '5m', '1m', 'Done'];
+    expect(alerts.filter(disabled).map(buttonText).filter(label => steps.includes(label))).toEqual(steps);
+  });
+
+  test('5h controls retain the toggle and providers without an hours picker', () => {
+    const html = settingsHtml();
+    expect(html.includes('aria-label="Auto-Start 5h Session Timer"')).toBe(true);
+    expect(html.includes('Codex (5h plans)')).toBe(true);
+    expect(html.includes('Active Hours')).toBe(false);
+    expect(html.includes('Start hour')).toBe(false);
+  });
+});

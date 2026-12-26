@@ -1004,19 +1004,25 @@
         id: p[0], name: pName(p[0]), color: pColor(p[0]),
         tokens: posNum(p[1]), sessions: posNum(p[2]), messages: posNum(p[3]), tools: posNum(p[4]), anger: posNum(p[5]),
       }))
-      .filter(p => p.tokens > 0 || p.messages > 0 || p.sessions > 0);
+      .filter(p => p.tokens > 0 || p.messages > 0 || p.sessions > 0 || p.tools > 0);
   }
 
   function parseTimeline(raw) {
     if (!Array.isArray(raw)) return [];
     return raw
       .filter(b => Array.isArray(b) && b.length >= 4 && b[0])
-      .slice(0, 14)
+      .slice(-14)
       .map(b => {
         const cl = posNum(b[1]), cx = posNum(b[2]), ag = posNum(b[3]);
         return { label: esc(b[0], 10), claude: cl, codex: cx, antigravity: ag, total: cl + cx + ag };
       })
       .filter(b => b.total > 0);
+  }
+
+  function shareNotice({ quote, shortest, shareIncludesMessages }) {
+    return quote || shortest || shareIncludesMessages
+      ? "링크에는 통계와 자주 쓴 단어, 짧은 메시지가 담기며<br>어떠한 서버에도 데이터가 저장되지 않습니다."
+      : "링크에는 통계와 자주 쓴 단어만 담기며<br>어떠한 서버에도 데이터가 저장되지 않습니다.";
   }
 
   function buildSlides(D) {
@@ -1052,7 +1058,7 @@
     x.books = x.out / 100000;
 
     const pSum = Math.max(1, providers.reduce((a, p) => a + p.tokens, 0));
-    providers.forEach(p => { p.pct = Math.max(1, Math.round((p.tokens / pSum) * 100)); });
+    providers.forEach(p => { p.pct = p.tokens ? Math.max(1, Math.round((p.tokens / pSum) * 100)) : 0; });
     x.activeProviders = providers.length;
     x.secondPct = providers[1] ? providers[1].pct : 0;
 
@@ -1340,12 +1346,12 @@
         backdrop: "prism", tag: "SHARE", bodyCls: "center", interactive: true, skipSnap: true,
         html: `
           <div class="headline fit" style="font-size:8cqw">이미지로 저장하거나<br>링크로 공유해 보세요</div>
-          <div class="copy" style="font-size:3cqw">링크에는 집계된 통계 숫자만 담기며<br>어떠한 서버에도 데이터가 저장되지 않습니다.</div>
+          <div class="copy" style="font-size:3cqw">${shareNotice(D)}</div>
           <div class="btns" style="gap:1.8cqw">
             <button id="b-img" style="padding:3cqw 3.6cqw;font-size:3.6cqw">9:16 PNG 이미지로 저장</button>
             <div class="btn-row">
               <button id="b-link" class="outline">공유 링크 복사</button>
-              ${EMBED ? `<a class="cta outline" href="${SHARE_BASE}#d=${encodePayload(currentData || raw)}" target="_blank" rel="noopener noreferrer">공개 페이지 열기</a>` : `<button id="b-make" class="outline">내 결산 만들기</button>`}
+              ${EMBED ? `<button id="b-open" class="outline">공개 페이지 열기</button>` : `<button id="b-make" class="outline">내 결산 만들기</button>`}
             </div>
           </div>
           ${EMBED ? "" : `
@@ -1409,10 +1415,21 @@
       return;
     }
     toast(`브라우저에서 파일 ${files.length}개 로컬 분석 중…`);
+    const payload = await droppedJsonlPayload(files);
+    if (!payload) {
+      toast("지원되는 Claude · Codex · Antigravity 대화 기록을 찾지 못했어요");
+      return;
+    }
+    location.hash = "#d=" + encodePayload(payload);
+    toast("내 결산 카드 완성! 링크를 복사해 공유해 보세요");
+  }
+
+  /* BEGIN droppedJsonlPayload */
+  async function droppedJsonlPayload(files) {
     const provMap = {
-      claude:      { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
-      codex:       { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
-      antigravity: { tok: 0, sess: new Set(), msgs: 0, tools: 0, anger: 0 },
+      claude:      { tok: 0, sess: new Map(), msgs: 0, tools: 0, anger: 0 },
+      codex:       { tok: 0, sess: new Map(), msgs: 0, tools: 0, anger: 0 },
+      antigravity: { tok: 0, sess: new Map(), msgs: 0, tools: 0, anger: 0 },
     };
     const modelMap = new Map();
     const monthMap = new Map();
@@ -1462,13 +1479,47 @@
       }
     };
 
-    const addHuman = (prov, dt, rawText) => {
-      if (!rawText) return;
-      let s = String(rawText).trim();
+    const ignored = /^(# AGENTS\.md instructions|\[Request interrupted|Base directory for this skill:|The following is a <SYSTEM_MESSAGE>)/;
+    const cleanText = raw => {
+      if (typeof raw !== "string") return "";
+      let s = raw.trim();
+      if (ignored.test(s)) return "";
       const ur = s.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
-      if (ur) s = ur[1].trim();
-      s = s.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ").replace(/\s+/g, " ").trim();
-      if (!s || s.startsWith("<") || s.length < 1) return;
+      if (ur) {
+        s = ur[1].trim();
+        if (ignored.test(s)) return "";
+      }
+      // A text that is one single block, such as <skill>…</skill>, comes from the app, also if it holds other tags.
+      const tag = /^<([\w-]+)/.exec(s)?.[1];
+      if (tag && s.indexOf(`</${tag}>`) === s.length - tag.length - 3) return "";
+      s = s.replace(/<[^>]+>[\s\S]*?<\/[^>]+>/g, " ").trim();
+      return s.startsWith("<") || ignored.test(s) ? "" : s;
+    };
+    const parseObject = raw => {
+      try { return typeof raw === "string" ? JSON.parse(raw) : raw; } catch { return null; }
+    };
+    const secretQuestion = q => q?.isSecret === true || q?.is_secret === true;
+    const codexText = raw => {
+      const block = typeof raw === "string" && raw.trim().match(/^<send_user_message_question_reply>([\s\S]*)<\/send_user_message_question_reply>$/);
+      if (!block) return cleanText(raw);
+      const rows = parseObject(block[1]);
+      if (!Array.isArray(rows)) return "";
+      const answers = [];
+      for (const row of rows) {
+        if (secretQuestion(row) || typeof row?.answer !== "string" || !row.answer.trim()) continue;
+        if (typeof row.question !== "string" || !row.question.trim()) return "";
+        answers.push(row.answer.trim());
+      }
+      return answers.join("\n\n");
+    };
+    const messageText = (content, claude = false, clean = cleanText) => {
+      if (!Array.isArray(content)) return clean(content);
+      return content.filter(b => b && (claude ? b.type === "text" : !["tool_use", "tool_result", "thinking"].includes(b.type)))
+        .map(b => clean(b.text)).filter(Boolean).join("\n");
+    };
+
+    const addHuman = (prov, dt, text) => {
+      const s = text.replace(/\s+/g, " ");
       totalMsgs++;
       provMap[prov].msgs++;
       const { ds } = recordDay(dt);
@@ -1507,85 +1558,221 @@
       }
     };
 
-    for (const file of files.slice(0, 400)) {
+    const addSession = (prov, id, turns) => {
+      const sessions = provMap[prov].sess;
+      const count = (sessions.get(id) || 0) + turns;
+      sessions.set(id, count);
+      longest = Math.max(longest, count);
+    };
+    const claudeAnswers = new Map(), claudeUsers = new Set(), seenTools = new Set(), seenCardReplies = new Set();
+    const firstSeen = (seen, id) => {
+      if (!id) return true;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    };
+    const codexCalls = new Set(["custom_tool_call", "function_call", "local_shell_call", "web_search_call", "mcp_tool_call"]);
+    const codexTotal = u => u.total_tokens ?? ((u.input_tokens || 0) + (u.output_tokens || 0));
+    const hasUsage = u => u && (Number.isSafeInteger(u.total_tokens) || Number.isSafeInteger(u.input_tokens) || Number.isSafeInteger(u.output_tokens));
+    const stamp = (v, dt) => typeof v?.timestamp === "string" && v.timestamp ? (dt ? dt.getTime() : Date.parse(v.timestamp)) : NaN;
+    const cardText = (args, output) => {
+      const answers = parseObject(output)?.answers;
+      if (!answers || !Array.isArray(args?.questions)) return "";
+      return args.questions.map(q => {
+        if (!q?.id || secretQuestion(q)) return "";
+        const parts = answers[q.id]?.answers;
+        if (!Array.isArray(parts) || !(q?.question || q?.title)) return "";
+        return parts.filter(a => typeof a === "string").map(a => (a.startsWith("user_note: ") ? a.slice(11) : a).trim())
+          .filter(Boolean).join("\n");
+      }).filter(Boolean).join("\n\n");
+    };
+    const subagent = src => typeof src === "string" ? /subagent/i.test(src) : src && typeof src === "object" && "subagent" in src;
+
+    for (const file of files) {
       let text = "";
       try { text = await file.text(); } catch { continue; }
       const fallbackDt = new Date(file.lastModified || Date.now());
-      let fileTurns = 0, prevCodexTok = 0, codexModel = "gpt-codex";
-      for (const line of text.split(/\r?\n/)) {
+      const lines = text.split(/\r?\n/);
+      const stem = file.name.replace(/\.jsonl?$/i, "");
+      const inSubagents = (file.webkitRelativePath || "").split("/").includes("subagents");
+      let claudeId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(stem) ? stem : "";
+      let claudeMain = false, claudeTurns = 0, agTurns = 0;
+
+      // Determine the cutoff before counting prompts or claiming global tool IDs.
+      // Only the first header owns the baseline. Prefer token_count over fallback records.
+      let meta = null, headless = false, inherited = false, first = true, start = NaN;
+      let primary = false, through = -Infinity, fallbackThrough = -Infinity;
+      const copied = ms => inherited && ms >= start && ms - start < 1000;
+      for (const line of lines) {
+        if (!line) continue;
+        if (!first && !line.includes('"session_meta"') && !((inherited || !primary) && line.includes('"token_count"'))
+            && !(inherited && !primary && line.includes('"token_usage_record"'))) continue;
+        const v = parseObject(line);
+        if (first) { start = stamp(v); first = false; }
+        if (!v) continue;
+        const pl = v.payload || v;
+        if (v.type === "session_meta") {
+          if (!meta) {
+            meta = pl;
+            inherited = ["history_base", "forked_from_id", "parent_thread_id", "subagent_history_start_ordinal"].some(k => meta[k] != null);
+          }
+          if (/^exec$/i.test(pl.source) || /^codex_exec$/i.test(pl.originator) ||
+              subagent(pl.source) || subagent(pl.originator) || subagent(pl.thread_source)) headless = true;
+        } else if (v.type === "event_msg" && pl.type === "token_count" && hasUsage(pl.info?.total_token_usage)) {
+          primary = true;
+          const ms = stamp(v);
+          if (copied(ms)) through = ms;
+        } else if (v.type === "token_usage_record" && hasUsage(pl.thread_token_usage)) {
+          const ms = stamp(v);
+          if (copied(ms)) fallbackThrough = ms;
+        }
+      }
+      if (!primary) through = fallbackThrough;
+      const cards = new Map(), seenCards = new Set();
+      let prevCodexTok = null, prevCodexOut = 0, codexModel = "gpt-6-codex";
+      const agResults = [];
+      let hasPlannerCalls = false;
+      let codexActive = false, codexTurns = 0, pendingUser = null;
+      for (const line of lines) {
         if (!line || line.length < 10) continue;
         // Fast skip huge dumps without JSON.parse
-        if (line.includes('"tool_result"') || (line.includes('"GENERIC"') && !line.includes("_tokens"))) continue;
+        if (line.includes('"tool_result"') && !line.includes('"text"') && /"type"\s*:\s*"user"/.test(line) && /"type"\s*:\s*"tool_result"/.test(line)) continue;
+        if (hasPlannerCalls && line.includes('"GENERIC"') && !line.includes('_tokens"') &&
+            !line.includes('"tool_calls"') && /"type"\s*:\s*"GENERIC"/.test(line)) continue;
         let v;
         try { v = JSON.parse(line); } catch { continue; }
         const dt = new Date(v.timestamp || v.created_at || fallbackDt);
         const safeDt = isNaN(dt.getTime()) ? fallbackDt : dt;
 
         // Claude format
-        if (v.type === "user" || v.type === "assistant") {
-          const sid = v.sessionId || file.name;
-          provMap.claude.sess.add(sid);
+        if (v.type === "user" || v.type === "assistant" || v.type === "attachment") {
+          const queued = v.type === "attachment" && v.attachment;
+          if (v.type === "attachment" && (queued?.type !== "queued_command" || queued.commandMode !== "prompt" ||
+              queued.isMeta || (queued.origin?.kind != null && queued.origin.kind !== "human"))) continue;
+          if (!claudeId && v.sessionId) claudeId = v.sessionId;
+          const main = !inSubagents && !v.isSidechain && !v.isMeta && !v.isCompactSummary;
           const msg = v.message || {};
           if (v.type === "assistant") {
             const u = msg.usage;
             if (u) {
               const t = (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
-              addTok("claude", safeDt, t, u.output_tokens || 0, msg.model);
+              const out = u.output_tokens || 0;
+              if (main && t > 0) claudeMain = true;
+              if (!msg.id) addTok("claude", safeDt, t, out, msg.model);
+              else {
+                const prev = claudeAnswers.get(msg.id);
+                if (!prev || t > prev.total) {
+                  claudeAnswers.set(msg.id, { dt: safeDt, total: t, out: Math.max(out, prev?.out || 0), model: msg.model });
+                } else prev.out = Math.max(prev.out, out);
+              }
             }
             if (Array.isArray(msg.content)) {
-              for (const b of msg.content) if (b && b.type === "tool_use") { totalTools++; provMap.claude.tools++; }
+              for (const b of msg.content) if (b?.type === "tool_use" && firstSeen(seenTools, b.id)) {
+                if (main) claudeMain = true;
+                recordDay(safeDt);
+                totalTools++; provMap.claude.tools++;
+              }
             }
-          } else if (!v.isSidechain && !v.isMeta) {
-            const c = msg.content;
-            const txt = typeof c === "string" ? c : Array.isArray(c) ? c.filter(b => b && b.type === "text").map(b => b.text).join("\n") : "";
-            if (txt) { addHuman("claude", safeDt, txt); fileTurns++; }
+          } else if (main) {
+            const txt = messageText(queued ? queued.prompt : msg.content, true);
+            if (txt && firstSeen(claudeUsers, v.uuid)) { addHuman("claude", safeDt, txt); claudeTurns++; }
           }
           continue;
         }
         // Antigravity format
-        if (v.type === "USER_INPUT" || v.type === "PLANNER_RESPONSE") {
-          provMap.antigravity.sess.add(file.webkitRelativePath || file.name);
+        if (v.type === "USER_INPUT" || v.type === "PLANNER_RESPONSE" || v.type === "GENERIC") {
           if (v.type === "USER_INPUT" && (!v.source || v.source === "USER_EXPLICIT")) {
-            addHuman("antigravity", safeDt, typeof v.content === "string" ? v.content : "");
-            fileTurns++;
-          } else if (v.type === "PLANNER_RESPONSE") {
+            const txt = messageText(v.content);
+            if (txt) { addHuman("antigravity", safeDt, txt); agTurns++; }
+          } else if (v.type !== "USER_INPUT") {
             const t = (v.input_tokens || 0) + (v.output_tokens || 0) + (v.cache_read_tokens || 0) + (v.cache_write_tokens || 0);
             addTok("antigravity", safeDt, t, v.output_tokens || 0, v.model || "gemini");
-            if (Array.isArray(v.tool_calls)) { totalTools += v.tool_calls.length; provMap.antigravity.tools += v.tool_calls.length; }
+            if (Array.isArray(v.tool_calls) && v.tool_calls.length) {
+              hasPlannerCalls = true;
+              recordDay(safeDt);
+              totalTools += v.tool_calls.length;
+              provMap.antigravity.tools += v.tool_calls.length;
+            } else if (!hasPlannerCalls && v.type === "GENERIC" && v.source === "MODEL") agResults.push(safeDt);
           }
           continue;
         }
         // Codex format
-        if (v.type === "session_meta" || v.type === "turn_context" || v.type === "event_msg" || v.type === "response_item") {
+        if (v.type === "turn_context" || v.type === "event_msg" || v.type === "response_item" || v.type === "token_usage_record") {
           const pl = v.payload || v;
-          provMap.codex.sess.add(pl.id || file.name);
           if (v.type === "turn_context" && pl.model) codexModel = pl.model;
-          if (v.type === "event_msg" && pl.type === "token_count" && pl.info && pl.info.total_token_usage) {
-            const tot = pl.info.total_token_usage;
-            const tt = tot.total_tokens || ((tot.input_tokens || 0) + (tot.output_tokens || 0));
-            if (tt > prevCodexTok) {
-              addTok("codex", safeDt, tt - prevCodexTok, Math.round((tt - prevCodexTok) * 0.08), codexModel);
+          if (pl.type === "thread_settings_applied" && pl.thread_settings?.model) codexModel = pl.thread_settings.model;
+          const ms = stamp(v, dt);
+          const fallback = v.type === "token_usage_record";
+          if (fallback || (v.type === "event_msg" && pl.type === "token_count")) {
+            if (fallback && primary) continue;
+            const tot = fallback ? pl.thread_token_usage : pl.info?.total_token_usage;
+            if (!hasUsage(tot)) continue;
+            const tt = codexTotal(tot), out = tot.output_tokens || 0;
+            const last = fallback ? pl.last_token_usage : pl.info.last_token_usage;
+            if (copied(ms)) {
               prevCodexTok = tt;
+              prevCodexOut = out;
+              continue;
             }
-          } else if (v.type === "event_msg" && pl.type === "user_message" && pl.message) {
-            addHuman("codex", safeDt, pl.message);
-            fileTurns++;
-          } else if (v.type === "response_item" && /tool_call|function_call|shell_call/.test(pl.type || "")) {
+            if (prevCodexTok === null) {
+              const useLast = inherited && hasUsage(last);
+              prevCodexTok = useLast ? Math.max(0, tt - codexTotal(last)) : 0;
+              prevCodexOut = useLast ? Math.max(0, out - (last.output_tokens || 0)) : 0;
+            }
+            if (tt > prevCodexTok) {
+              codexActive = true;
+              addTok("codex", safeDt, tt - prevCodexTok, Math.max(0, out - prevCodexOut), codexModel);
+              prevCodexTok = tt;
+              prevCodexOut = out;
+            }
+            continue;
+          }
+          if (!headless && v.type === "response_item" && pl.type === "function_call" && ["request_user_input", "request_user_input_async"].includes(pl.name) && pl.call_id && firstSeen(seenCards, pl.call_id)) {
+            cards.set(pl.call_id, parseObject(pl.arguments ?? pl.input));
+            pendingUser = null;
+          }
+          if (ms <= through) continue;
+          if (v.type === "response_item" && codexCalls.has(pl.type) && firstSeen(seenTools, pl.call_id)) {
+            codexActive = true;
+            recordDay(safeDt);
             totalTools++; provMap.codex.tools++;
+          } else if (v.type === "response_item" && pl.type === "function_call_output" && cards.has(pl.call_id)) {
+            const txt = cardText(cards.get(pl.call_id), pl.output);
+            cards.delete(pl.call_id);
+            // A fork can copy a whole exchange or just the question. Deduplicate only answered cards.
+            if (txt && firstSeen(seenCardReplies, pl.call_id)) { addHuman("codex", safeDt, txt); codexTurns++; pendingUser = null; }
+          } else if (!headless && ((v.type === "response_item" && pl.role === "user") || (v.type === "event_msg" && pl.type === "user_message"))) {
+            const txt = v.type === "response_item" ? messageText(pl.content, false, codexText) : codexText(pl.message);
+            if (!txt) continue;
+            if (pendingUser && pendingUser.type !== v.type && pendingUser.txt === txt) {
+              pendingUser = null;
+              continue;
+            }
+            pendingUser = { type: v.type, txt };
+            addHuman("codex", safeDt, txt);
+            codexTurns++;
+          } else if (pl.role === "assistant" || pl.type === "agent_message") {
+            pendingUser = null; // Other rows may stand between a prompt and its mirror, a reply may not.
           }
         }
       }
-      if (fileTurns > longest) longest = fileTurns;
+      if (claudeMain || claudeTurns) addSession("claude", claudeId || file.name, claudeTurns);
+      // Older Antigravity files report results without planner calls.
+      if (!hasPlannerCalls && agResults.length) {
+        for (const dt of agResults) recordDay(dt);
+        totalTools += agResults.length;
+        provMap.antigravity.tools += agResults.length;
+      }
+      if (agTurns) addSession("antigravity", file, agTurns); // one file is one chat, and all are called transcript.jsonl
+      if (!headless && (codexActive || codexTurns)) addSession("codex", meta?.id || file.name, codexTurns);
     }
+    for (const a of claudeAnswers.values()) addTok("claude", a.dt, a.total, a.out, a.model);
 
     const providers = Object.entries(provMap)
-      .filter(([, p]) => p.tok > 0 || p.msgs > 0 || p.sess.size > 0)
+      .filter(([, p]) => p.tok > 0 || p.msgs > 0 || p.sess.size > 0 || p.tools > 0)
       .sort((a, b) => b[1].tok - a[1].tok)
       .map(([k, p]) => [k, p.tok, p.sess.size, p.msgs, p.tools, p.anger]);
-    if (!providers.length) {
-      toast("지원되는 Claude · Codex · Antigravity 대화 기록을 찾지 못했어요");
-      return;
-    }
+    if (!providers.length) return null;
     const sortedDays = [...daySet].sort();
     let streak = 0, cur = 0, prevMs = 0;
     for (const d of sortedDays) {
@@ -1600,7 +1787,7 @@
     const timeline = [...monthMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))
       .map(([, v]) => [v.label, v.claude, v.codex, v.antigravity]);
 
-    const payload = {
+    return {
       v: 2,
       scope: "local",
       year: maxDay ? +maxDay.slice(0, 4) : new Date().getFullYear(),
@@ -1632,9 +1819,8 @@
       shortest,
       quote,
     };
-    location.hash = "#d=" + encodePayload(payload);
-    toast("내 결산 카드 완성! 링크를 복사해 공유해 보세요");
   }
+  /* END droppedJsonlPayload */
 
   const $ = id => document.getElementById(id);
   const deck = $("deck");
@@ -1781,7 +1967,8 @@
     artScrim.style.background = bp.scrim;
   }
 
-  function go(idx) {
+  const go = idx => { if (!capturing) show(idx); };
+  function show(idx) {
     if (!slides.length) return;
     const prevIdx = curIdx;
     curIdx = Math.max(0, Math.min(slides.length - 1, idx));
@@ -1808,6 +1995,7 @@
     }
   }
   const tiltPoint = (cx, cy) => {
+    if (capturing) return;
     const b = deck.getBoundingClientRect();
     applyTilt((cx - b.left) / b.width - 0.5, (cy - b.top) / b.height - 0.5, false);
   };
@@ -1834,8 +2022,71 @@
     if (Math.abs(dx) > 45) go(curIdx + (dx < 0 ? 1 : -1));
   }, { passive: true });
 
-  /* Capture 1080x1920 PNG cards */
+  /* Capture 1080x1920 PNG cards. WebKit paints pictures inside an SVG image late or never, so artwork, scrim and particles
+     go straight onto the canvas, and html-to-image only renders the slide itself. */
+  const SNAP_W = 1080, SNAP_H = 1920, FLOATING = ["artLayer", "artScrim", "fx"];
+  const pause = ms => new Promise(r => setTimeout(r, ms));
+  const snapCanvas = (w = SNAP_W, h = SNAP_H) => { const c = document.createElement("canvas"); c.width = w; c.height = h; return c; };
+  const loadImage = async src => { const im = new Image(); im.src = src; await im.decode(); return im; };
+  const probe = im => { const x = snapCanvas(54, 96).getContext("2d", { willReadFrequently: true }); x.drawImage(im, 0, 0, 54, 96); return x.getImageData(0, 0, 54, 96).data; };
+  const probeDiff = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
+  const slideImage = async () => loadImage(await window.htmlToImage.toSvg(deck, {
+    pixelRatio: 1, canvasWidth: SNAP_W, canvasHeight: SNAP_H, style: { background: "transparent" },
+    filter: n => !FLOATING.includes(n.id) && !(n.classList && (n.classList.contains("progress") || n.classList.contains("tapzones")))
+  }));
+
+  /* The first drawings of a fresh SVG image can lack parts: repeat until three in a row are equal and the holo card shows its picture. */
+  async function drawSlide(slide) {
+    const holo = slide.querySelector(".holo-card");
+    let bare = null;
+    if (holo) {
+      const keep = holo.style.backgroundImage;
+      holo.style.backgroundImage = "none";
+      try { bare = probe(await slideImage()); } finally { holo.style.backgroundImage = keep; }
+    }
+    const im = await slideImage(), c = snapCanvas(), x = c.getContext("2d"), t0 = performance.now();
+    for (let last = null, same = 0; ;) {
+      await pause(60);
+      x.clearRect(0, 0, SNAP_W, SNAP_H);
+      x.drawImage(im, 0, 0, SNAP_W, SNAP_H);
+      const now = probe(c), t = performance.now() - t0;
+      same = last && probeDiff(now, last) === 0 ? same + 1 : 0;
+      last = now;
+      if ((same >= 2 && t > 150 && (!bare || probeDiff(now, bare) > 1)) || t > 6000) return c;
+    }
+  }
+
+  function fillScrim(x, css) {
+    const [, deg, stops] = css.match(/^linear-gradient\((\d+)deg,\s*(.+)\)$/), a = deg * Math.PI / 180;
+    const half = (Math.abs(SNAP_W * Math.sin(a)) + Math.abs(SNAP_H * Math.cos(a))) / 2, dx = Math.sin(a) * half, dy = -Math.cos(a) * half;
+    const g = x.createLinearGradient(SNAP_W / 2 - dx, SNAP_H / 2 - dy, SNAP_W / 2 + dx, SNAP_H / 2 + dy);
+    for (const [, color, at] of stops.matchAll(/(rgba?\([^)]*\)|#[0-9a-f]+)\s+([\d.]+)%/gi)) g.addColorStop(at / 100, color);
+    x.fillStyle = g;
+    x.fillRect(0, 0, SNAP_W, SNAP_H);
+  }
+
+  async function captureSlide(idx) {
+    const c = snapCanvas(), x = c.getContext("2d"), bp = BACKDROPS[slides[idx].backdrop] || BACKDROPS.prism;
+    x.fillStyle = "#06070b";
+    x.fillRect(0, 0, SNAP_W, SNAP_H);
+    if (bp.img) {
+      const art = await loadImage(bp.img), k = Math.max(SNAP_W / art.naturalWidth, SNAP_H / art.naturalHeight), w = art.naturalWidth * k, h = art.naturalHeight * k;
+      x.drawImage(art, (SNAP_W - w) / 2, (SNAP_H - h) / 2, w, h);
+    }
+    fillScrim(x, bp.scrim);
+    if ((FX_PALETTES[slides[idx].backdrop] || FX_PALETTES.prism).length) {
+      x.globalCompositeOperation = "screen";
+      x.drawImage(fxCanvas, 0, 0, SNAP_W, SNAP_H);
+      x.globalCompositeOperation = "source-over";
+    }
+    x.drawImage(await drawSlide(slideEls[idx]), 0, 0);
+    return c.toDataURL("image/png");
+  }
+
+  /* While cards are rendered nothing else may change the slide; the last new content waits until the end. */
+  let capturing = false, lateRender = null;
   async function captureAll(sendToParent) {
+    if (capturing) return;
     if (!window.htmlToImage) {
       toast("이미지 변환 라이브러리를 불러오지 못했습니다");
       if (sendToParent && window.parent !== window) {
@@ -1851,22 +2102,21 @@
       document.querySelector(".ov-b").hidden = true;
       $("ov").hidden = false;
     }
+    capturing = true;
     deck.classList.add("snap");
     const images = [];
     try {
       for (const idx of indices) {
-        go(idx);
-        await new Promise(r => setTimeout(r, 240));
+        show(idx);
+        await pause(240);
         autoFitSlide(slideEls[idx]);
-        const dataUrl = await window.htmlToImage.toPng(deck, {
-          pixelRatio: 1, canvasWidth: 1080, canvasHeight: 1920,
-          filter: n => !(n.classList && (n.classList.contains("progress") || n.classList.contains("tapzones")))
-        });
-        images.push({ name: `nocap-recap-${String(images.length + 1).padStart(2, "0")}.png`, data_url: dataUrl });
+        images.push({ name: `nocap-recap-${String(images.length + 1).padStart(2, "0")}.png`, data_url: await captureSlide(idx) });
       }
     } finally {
       deck.classList.remove("snap");
-      go(keep);
+      capturing = false;
+      show(keep);
+      if (lateRender) { const next = lateRender; lateRender = null; next(); }
     }
     if (sendToParent && window.parent !== window) {
       window.parent.postMessage({ type: "nocap-recap-captured", images }, location.origin);
@@ -1885,6 +2135,7 @@
   };
 
   function render(data, keepPos = false) {
+    if (capturing) { lateRender = () => render(data, keepPos); return; }
     currentData = data;
     document.body.classList.toggle("is-landing", !data);
     slides = data ? buildSlides(data) : landingSlides();
@@ -1916,6 +2167,7 @@
     };
 
     const bind = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+    bind("b-open", () => window.parent.postMessage({ type: "nocap-recap-request-open" }, location.origin));
     bind("b-img", () => {
       if (EMBED && window.parent !== window) {
         window.parent.postMessage({ type: "nocap-recap-request-save" }, location.origin);
@@ -2014,7 +2266,7 @@
   addEventListener("message", e => {
     if (e.origin !== location.origin || !e.data || typeof e.data !== "object") return;
     if (e.data.type === "nocap-recap-update" && e.data.payload) {
-      render(e.data.payload, true);
+      render({ ...e.data.payload, shareIncludesMessages: e.data.shareIncludesMessages }, true);
     } else if (e.data.type === "nocap-recap-capture") {
       captureAll(true).catch(() => {
         if (window.parent !== window) {

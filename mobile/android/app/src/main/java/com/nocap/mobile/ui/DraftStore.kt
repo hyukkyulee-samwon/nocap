@@ -63,6 +63,9 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     var sent by mutableStateOf(initial.sent)
         private set
     private var queued = initial.queued
+    var queueing by mutableStateOf(false)
+        private set
+    private var moveAfterQueue: Draft? = null
     /** A given-up message's text as it was put back, for as long as it still leads the field untouched. */
     private var restored: String? = null
 
@@ -135,6 +138,15 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
         onChange()
     }
 
+    fun refused(error: String?, sentFiles: List<AttachmentRef>, uploadAgain: String) {
+        restoreSent()
+        if (ErrorRules.head(error.orEmpty()) != "attachment_not_found") return
+        // A late refusal can arrive after the message was put back. Only its original upload IDs have expired.
+        attachments = files.map {
+            if (it.toRef() in sentFiles) it.copy(uploading = false, remoteId = null, error = uploadAgain) else it
+        }
+    }
+
     /** The message arrived. If it had been given up on, and so put back, it must not go out a second time. */
     fun delivered(attachments: List<AttachmentRef>) {
         if (sent == null) {
@@ -154,6 +166,29 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
             onChange()
         }
         return attempt.commandId
+    }
+
+    /** A reopened preview shares the outstanding request, even if the user has changed the text. */
+    fun beginQueue(prompt: String, newId: () -> String): String? {
+        if (queueing) return null
+        queueing = true
+        return queueId(prompt, newId)
+    }
+
+    fun endQueue() {
+        queueing = false
+        moveAfterQueue?.let { moveTextTo(it) }
+        moveAfterQueue = null
+    }
+
+    fun moveTextTo(target: Draft) {
+        if (text.isBlank()) return
+        if (queueing) {
+            moveAfterQueue = target
+            return
+        }
+        target.text = if (target.text.isEmpty()) text else target.text + "\n" + text
+        text = ""
     }
 
     /** The Mac took [prompt] under [commandId]. A later prompt still waiting for its answer keeps its own id. */
@@ -194,6 +229,12 @@ internal class DraftStore(
     val all: Map<String, Draft> get() = drafts
 
     operator fun get(key: String): Draft = drafts.getOrPut(key) { open(SavedDraft()) }
+
+    fun moveText(from: String, to: String) {
+        val source = drafts[from] ?: return
+        if (from == to || source.text.isEmpty()) return
+        source.moveTextTo(this[to])
+    }
 
     /** Nothing is written before this has run, so a draft on disk is never lost to an empty one. True if it read the file. */
     suspend fun load(): Boolean = loading.withLock {

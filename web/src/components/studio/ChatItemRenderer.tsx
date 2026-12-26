@@ -1,12 +1,13 @@
-import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { Children, createContext, memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { AudioLines, Bot, Brain, Check, ChevronRight, Circle, CircleSlash, CircleX, Copy, Download, FileText, Film, Globe, Image as ImageIcon, ListChecks, Paperclip, Pencil, Search, Terminal, TriangleAlert, Wrench, type LucideIcon } from 'lucide-react';
 import { attachmentUrl } from '../../api';
 import type { AttachmentKind, ChatAttachmentMeta, ChatItem, JsonValue, PlanStep, ProviderKind, SessionMessage } from '../../types';
 import { formatShortDate } from '../../utils';
-import { BrokenImage, ImageLightbox } from '../ImageLightbox';
+import { BrokenImage, ImageLightbox, type LightboxItem } from '../ImageLightbox';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { attachmentKindLabel, formatAttachmentSize, inferAttachmentKind } from './ComposerExtras';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
+import { isChangePhase, phaseOf, type Phase } from './itemPhase';
 import { TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
@@ -14,20 +15,17 @@ const card = 'min-w-0 rounded-lg border border-[var(--chat-card-border)] bg-[var
 const pulse = 'animate-pulse motion-reduce:animate-none';
 const providerNames: Record<ProviderKind, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 const WINDOW_STEP = 80;
-const PHASE_MAP: Record<string, Phase> = {
-  inprogress: 'active', running: 'active', started: 'active', active: 'active', streaming: 'active', pending: 'pending',
-  completed: 'done', complete: 'done', success: 'done', succeeded: 'done', done: 'done', failed: 'failed', error: 'failed', errored: 'failed',
-  skipped: 'skipped', declined: 'stopped', denied: 'stopped', cancelled: 'stopped', canceled: 'stopped', interrupted: 'stopped',
-};
-type Phase = 'active' | 'done' | 'failed' | 'stopped' | 'skipped' | 'pending' | 'other';
-const phaseOf = (status?: string): Phase | undefined => (status ? PHASE_MAP[status.toLowerCase().replace(/[\s_-]/g, '')] ?? 'other' : undefined);
-const stepPhase = (s: string) => { const p = phaseOf(s); return p === 'done' || p === 'active' || p === 'skipped' || p === 'failed' ? p : 'pending'; };
+export const ConversationSearchContext = createContext(false);
+/** Whether the pane follows the newest row, and how to add rows above without moving the text. */
+export const ReadingPlaceContext = createContext<{ following: () => boolean; keep: (update: () => void) => void } | null>(null);
+const stepPhase = (s: string) => { const p = phaseOf(s); return p === 'done' || p === 'active' || p === 'skipped' || p === 'failed' || p === 'stopped' ? p : 'pending'; };
 const isActivePhase = (p?: Phase) => p === 'active' || p === 'pending';
 
-const stepLooks: Record<'done' | 'active' | 'skipped' | 'failed' | 'pending', [LucideIcon | undefined, string, string, string, string]> = {
+const stepLooks: Record<ReturnType<typeof stepPhase>, [LucideIcon | undefined, string, string, string, string]> = {
   done: [Check, 'text-[var(--ok-ink)]', 'text-[var(--ink-muted)]', 'Done', '완료'],
   active: [undefined, '', 'font-medium text-[var(--ink)]', 'In progress', '진행 중'],
   skipped: [CircleSlash, 'text-[var(--ink-muted)]', 'text-[var(--ink-muted)] line-through', 'Skipped', '건너뜀'],
+  stopped: [CircleSlash, 'text-[var(--ink-muted)]', 'text-[var(--ink-muted)]', 'Stopped', '중단됨'],
   failed: [CircleX, 'text-[var(--danger-ink)]', 'text-[var(--danger-ink)]', 'Failed', '실패'],
   pending: [Circle, 'text-[var(--ink-muted)]', '', 'Pending', '대기'],
 };
@@ -35,7 +33,7 @@ const stepLooks: Record<'done' | 'active' | 'skipped' | 'failed' | 'pending', [L
 export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = true }: { steps: PlanStep[]; text?: string; ko: boolean; streaming?: boolean }) {
   const [all, setAll] = useState(false);
   const states = steps.map(s => stepPhase(s.status)), count = (st: typeof states[number]) => states.filter(s => s === st).length;
-  const skipped = count('skipped'), failed = count('failed'), hidden = Math.max(0, steps.length - 7);
+  const skipped = count('skipped'), stopped = count('stopped'), failed = count('failed'), hidden = Math.max(0, steps.length - 7);
   const cur = states.includes('active') ? states.indexOf('active') : states.indexOf('pending');
   const first = all ? 0 : Math.min(Math.max(cur - 3, 0), hidden), rows = all ? steps : steps.slice(first, first + 7);
   return <section className={card + ' space-y-2 px-3.5 py-3 text-[13px]'}>
@@ -43,6 +41,7 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = tr
       <h3 className="te-label">{L(ko, 'Plan', '계획')}</h3>
       {steps.length > 0 && <span className="font-mono-num text-[var(--ink-secondary)]">{L(ko, `${count('done')}/${steps.length} steps`, `${count('done')}/${steps.length} 단계`)}</span>}
       {skipped > 0 && <span>· {L(ko, `${skipped} skipped`, `건너뜀 ${skipped}`)}</span>}
+      {stopped > 0 && <span>· {L(ko, `${stopped} stopped`, `중단 ${stopped}개`)}</span>}
       {failed > 0 && <span className="text-[var(--danger-ink)]">· {L(ko, `${failed} failed`, `실패 ${failed}`)}</span>}
     </header>
     {text && <p className="whitespace-pre-wrap">{text}</p>}
@@ -110,14 +109,25 @@ export { ImageLightbox };
 
 const downloadBtnCls = 'inline-flex h-7 shrink-0 items-center gap-1 rounded-[5px] border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
 
+type PreviewErrors = ReadonlyMap<string, 'no-preview' | 'failed'>;
+export function attachmentImageView(kind: AttachmentKind, url: string | undefined, state: PreviewErrors) {
+  if (kind !== 'image' || !url) return 'file';
+  const error = state.get(url);
+  return error === 'failed' ? 'broken' : error === 'no-preview' ? 'file' : 'image';
+}
+
 export const MessageAttachments = memo(function MessageAttachments({ attachments, ko, redacted, alignEnd }: {
   attachments: ChatAttachmentMeta[]; ko: boolean; redacted?: boolean; alignEnd?: boolean;
 }) {
-  const [lightbox, setLightbox] = useState<string | null>(null), [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const [lightbox, setLightbox] = useState<{ items: LightboxItem[]; initialIndex: number } | null>(null), [errors, setErrors] = useState<PreviewErrors>(() => new Map());
+  const checkImage = async (url: string) => {
+    const available = await fetch(url, { method: 'HEAD' }).then(r => r.ok, () => false);
+    setErrors(prev => new Map(prev).set(url, available ? 'no-preview' : 'failed'));
+  };
   const gallery = useMemo(() => attachments.flatMap(a => {
-    const src = a.id && (a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)) === 'image' ? attachmentUrl(a.id) : undefined;
-    return src && !failed.has(src) ? [{ src, name: attachmentDisplayName(a, ko) }] : [];
-  }), [attachments, failed, ko]);
+    const src = a.id ? attachmentUrl(a.id) : undefined;
+    return src && attachmentImageView(a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path), src, errors) === 'image' ? [{ src, name: attachmentDisplayName(a, ko) }] : [];
+  }), [attachments, errors, ko]);
   if (!attachments.length) return null;
   const wrap = 'flex min-w-0 flex-wrap gap-2 ' + (alignEnd ? 'justify-end' : 'justify-start');
   if (redacted) {
@@ -136,12 +146,13 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
       const kind = a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path);
       const Icon = attachmentIcon(kind), name = attachmentDisplayName(a, ko), sizeText = formatAttachmentSize(a.size);
       const url = a.id ? attachmentUrl(a.id) : undefined, key = a.id ?? a.path ?? `${kind}-${idx}`;
-      if (kind === 'image' && url) {
-        if (failed.has(url)) return <BrokenImage key={key} name={name} ko={ko}/>;
+      const view = attachmentImageView(kind, url, errors);
+      if (view === 'broken') return <BrokenImage key={key} name={name} ko={ko}/>;
+      if (view === 'image' && url) {
         return <figure key={key} className="group/att relative max-w-[260px] overflow-hidden rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]">
-          <button type="button" onClick={() => setLightbox(url)} title={L(ko, 'Click to expand', '클릭하여 확대')}
+          <button type="button" onClick={() => setLightbox({ items: gallery, initialIndex: gallery.findIndex(g => g.src === url) })} title={L(ko, 'Click to expand', '클릭하여 확대')}
             className="block cursor-zoom-in focus-visible:outline focus-visible:outline-1">
-            <img src={url} alt={name} loading="lazy" onError={() => setFailed(prev => new Set(prev).add(url))} className="max-h-56 max-w-[260px] object-cover"/>
+            <img src={url} alt={name} loading="lazy" onError={() => void checkImage(url)} className="max-h-56 max-w-[260px] object-cover"/>
           </button>
           <figcaption className="flex items-center gap-1.5 px-2 py-1 text-[11px] text-[var(--ink-secondary)]">
             <span className="min-w-0 flex-1 truncate">{name}</span>
@@ -186,7 +197,7 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
         {url && <a href={url} download={name} className={downloadBtnCls}><Download size={12} aria-hidden="true"/>{L(ko, 'Download', '다운로드')}</a>}
       </div>;
     })}</div>
-    {lightbox && <ImageLightbox items={gallery} initialIndex={Math.max(0, gallery.findIndex(g => g.src === lightbox))} ko={ko} onClose={() => setLightbox(null)}/>}
+    {lightbox && <ImageLightbox {...lightbox} ko={ko} onClose={() => setLightbox(null)}/>}
   </>;
 });
 
@@ -194,7 +205,9 @@ export const ChatMessage = memo(function ChatMessage({ role, text, attachments, 
   messageId?: string; archived?: boolean; incomplete?: boolean; completed?: boolean; role: ChatItem['role']; text: string;
   attachments?: ChatAttachmentMeta[]; provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean; lead?: boolean; streaming?: boolean; bare?: boolean;
 }) {
-  const [full, setFull] = useState(false), user = role === 'user', limit = user ? 4000 : 16000, clipped = !full && text.length > limit;
+  const [full, setFull] = useState(false), searching = useContext(ConversationSearchContext), user = role === 'user', limit = user ? 4000 : 16000;
+  const long = text.length > limit, clipped = long && !full && !searching;
+  useLayoutEffect(() => { if (searching && long) setFull(true); }, [searching, long]);
   const shown = clipped ? text.slice(0, limit) + (user ? '\n…' : '\n\n…') : text, time = timestamp ? formatShortDate(timestamp, ko ? 'ko' : 'en') : '';
   const hasAttachments = !!attachments?.length, hasText = !!text.trim();
   const quiet = 'opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none';
@@ -235,12 +248,39 @@ const EarlierBtn = ({ hidden, ko, onMore, onAll }: { hidden: number; ko: boolean
   {hidden > WINDOW_STEP && <button type="button" onClick={onAll} className="cursor-pointer rounded-[5px] px-2 py-1 font-mono text-[11px] text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">{L(ko, 'All', '전체')}</button>}
 </div>;
 
+export function historyWindowLimit(limit: number, length: number, searching: boolean, targetRow = -1) {
+  return Math.max(limit, searching ? length : targetRow >= 0 ? length - targetRow : 0);
+}
+
+/** Keep the first mounted row (`held`) while the reader is above the end. Dropping it would move the text. */
+export const historyWindowStart = (limit: number, length: number, searching: boolean, targetRow = -1, held = -1) => {
+  const start = Math.max(0, length - historyWindowLimit(limit, length, searching, targetRow));
+  return held >= 0 ? Math.min(held, start) : start;
+};
+
+function useHistoryWindow(length: number, targetRow = -1, idAt: (i: number) => string = String) {
+  const [limit, setLimit] = useState(WINDOW_STEP), searching = useContext(ConversationSearchContext), place = useContext(ReadingPlaceContext), first = useRef({ at: 0, id: '' });
+  const { at, id } = first.current;
+  let held = -1;
+  if (id && place && !place.following()) {
+    held = at < length && idAt(at) === id ? at : 0; // rows are added at the end, so a long chat is rarely searched
+    while (held < length && idAt(held) !== id) held++;
+    if (held === length) held = -1;
+  }
+  const start = historyWindowStart(limit, length, searching, targetRow, held), shown = historyWindowLimit(limit, length, searching, targetRow);
+  useLayoutEffect(() => { first.current = { at: start, id: start < length ? idAt(start) : '' }; });
+  // Keep the matched row mounted when Find closes, without expanding for future messages.
+  useLayoutEffect(() => { if (shown > limit) setLimit(shown); }, [shown, limit]);
+  const more = (rows: number) => { const update = () => setLimit(length - start + rows); if (place) place.keep(update); else update(); };
+  return [start, more] as const;
+}
+
 export const Transcript = memo(function Transcript({ messages, provider, ko, redacted, streaming }: {
   messages: SessionMessage[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean;
 }) {
-  const [limit, setLimit] = useState(WINDOW_STEP), start = Math.max(0, messages.length - limit), slice = start > 0 ? messages.slice(start) : messages;
+  const [start, more] = useHistoryWindow(messages.length), slice = start > 0 ? messages.slice(start) : messages;
   return <>
-    {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(messages.length)}/>}
+    {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => more(WINDOW_STEP)} onAll={() => more(start)}/>}
     {slice.map((m, idx) => {
       const i = start + idx, live = streaming && i === messages.length - 1 && m.role === 'assistant';
       return <ChatMessage key={i} messageId={String(i)} archived role={m.role} text={m.text} attachments={m.attachments} timestamp={m.timestamp} provider={provider} ko={ko} redacted={redacted} lead={i === 0 || messages[i - 1].role === 'user'} streaming={live} incomplete={live}/>;
@@ -303,7 +343,7 @@ function cachedPatch(item: ChatItem) {
   if (patch === undefined) patchCache.set(item, patch = claudePatch(item));
   return patch;
 }
-export const itemDiff = (item: ChatItem) => (item.kind === 'file_change' || item.kind === 'diff' ? item.diff ?? item.text : item.kind === 'tool_call' ? item.diff || cachedPatch(item) : '');
+const itemDiff = (item: ChatItem) => (item.kind === 'file_change' || item.kind === 'diff' ? item.diff ?? item.text : item.kind === 'tool_call' ? item.diff || cachedPatch(item) : '');
 
 const toolIcons: Record<string, LucideIcon> = {};
 for (const [icon, names] of [
@@ -327,6 +367,9 @@ const subagentTools = new Set(['invoke_subagent', 'Task', 'Agent']);
 const isSubagentCall = (it: ChatItem) => it.kind === 'subagent' || (it.kind === 'tool_call' && subagentTools.has(it.tool_name ?? ''));
 const subagentsLabel = (n: number, ko: boolean) => L(ko, `Started ${n} subagents`, `에이전트 ${n}개 실행`);
 const isAutoDenied = (it: ChatItem, p: ProviderKind) => p === 'antigravity' && it.status?.toLowerCase() === 'denied';
+export function countsAsChange(it: ChatItem, provider: ProviderKind) {
+  return isChangePhase(phaseOf(it.status)) && !isAutoDenied(it, provider);
+}
 const isWritingReply = (it: ChatItem, activeTurnId?: string) => {
   if (it.role !== 'assistant' || it.kind !== 'message') return false;
   const p = phaseOf(it.status); return isActivePhase(p) || (!!activeTurnId && it.turn_id === activeTurnId && (!p || p === 'other'));
@@ -449,6 +492,11 @@ function ItemAnchor({ id, children }: { id: string; children: ReactNode }) {
 }
 
 const outCls = 'overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] leading-relaxed text-[var(--ink-secondary)]';
+export function failedPatchMessage(phase: Phase | undefined, text: string, patch: string) {
+  if (phase !== 'failed' || !patch) return '';
+  const message = text.trim();
+  return message && message !== patch.trim() ? text : '';
+}
 const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; streaming: boolean; children?: ReactNode }) {
   const [choice, setChoice] = useState<boolean>(), [raw, setRaw] = useState(false), hasChildren = Children.count(children) > 0;
   useReveal([item], setChoice);
@@ -458,7 +506,8 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
   const open = choice ?? ((hasChildren && !folded) || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase)) || phase === 'failed')));
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
-  const content: ReactNode = patch ? <UnifiedDiff diff={patch} ko={ko}/>
+  const failure = failedPatchMessage(phase, item.text, patch);
+  const content: ReactNode = patch ? <>{failure && <pre className={outCls + ' max-h-60'}>{failure}</pre>}<UnifiedDiff diff={patch} ko={ko}/></>
     : (item.kind === 'command' || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
       {command && <p className="whitespace-pre-wrap break-all border-b border-dashed border-[var(--chat-term-border)] px-3 py-2"><span aria-hidden="true" className="select-none text-[var(--chat-term-muted)]">$ </span>{command}</p>}
       {item.cwd && <p className={'truncate px-3 pt-2 text-[var(--chat-term-muted)] ' + (text ? '' : 'pb-2')}>{item.cwd}</p>}
@@ -520,7 +569,8 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
     count++; if (s.runsCommand) cmds++; if (s.icon === FileText) reads++; if (s.icon === Search) searches++; if (s.icon === Pencil) edits++;
     if (streaming && isActivePhase(p)) active = { position: count, summary: s };
     if (p === 'failed') failed++; if (isAutoDenied(item, provider)) denied++; else if (p === 'stopped') stopped++;
-    if (sec !== undefined) duration = (duration ?? 0) + sec; if (patch) patches.push(patch);
+    if (sec !== undefined) duration = (duration ?? 0) + sec;
+    if (patch && isChangePhase(p)) patches.push(patch);
     descendants.get(item.id)?.forEach(visit);
   };
   items.forEach(visit);
@@ -701,10 +751,44 @@ function parsePatch(text: string, known: ReadonlySet<string>): FileEdit[] {
 }
 
 /** An added or deleted file may arrive as its plain content, which is a one-sided hunk without the signs. */
-function contentPatch(text: string, sign: '+' | '-') {
+function contentPatch(text: string, sign: '+' | '-', plain = false) {
   const lines = text.split(/\r?\n/); if (lines.at(-1) === '') lines.pop();
-  if (lines.every(l => !l || l[0] === sign || l[0] === '\\' || /^(?:diff |index |--- |\+\+\+ |@@ |new file |deleted file )/.test(l))) return text;
+  if (!plain && lines.every(l => !l || l[0] === sign || l[0] === '\\' || /^(?:diff |index |--- |\+\+\+ |@@ |new file |deleted file )/.test(l))) return text;
   return [sign === '+' ? `@@ -0,0 +1,${lines.length} @@` : `@@ -1,${lines.length} +0,0 @@`, ...lines.map(l => sign + l)].join('\n');
+}
+
+function codexChange(c: Record<string, JsonValue>) {
+  const how = rec(c.kind), type = str(how?.type) ?? str(c.kind), path = str(how?.move_path) ?? str(how?.movePath) ?? str(c.path);
+  const text = typeof c.diff === 'string' ? c.diff : '';
+  return { path, body: type === 'add' ? contentPatch(text, '+') : type === 'delete' ? contentPatch(text, '-') : text };
+}
+
+// Only the turn drawer joins separate tool calls. Keep the original output in the timeline.
+function namedPatch(item: ChatItem) {
+  const patch = itemDiff(item), meta = rec(item.metadata);
+  if (item.kind === 'tool_call') {
+    const result = rec(meta?.tool_use_result), path = str(result?.filePath);
+    if (!patch && path && result?.type === 'create' && typeof result.content === 'string' && result.content) {
+      return `--- ${path}\n+++ ${path}\n${contentPatch(result.content, '+', true)}`;
+    }
+    return patch;
+  }
+  // Live writes have a git prefix. An archived path can literally start with b/.
+  const path = (item.tool_name === 'write_file' || item.tool_name === 'write_to_file') && item.title?.replace(/^\/+/, '');
+  if (path && patch.startsWith(`--- /dev/null\n+++ b/${path}\n`)) return patch.replace('+++ b/', '+++ ');
+  // The Codex adapter already supplies headers for multi-file patches.
+  const changes = meta?.changes, change = Array.isArray(changes) && changes.length === 1 ? rec(changes[0]) : undefined;
+  if (!patch || !change || change.diff !== patch || /^(?:diff --git |--- .*\r?\n\+\+\+ )/.test(patch)) return patch;
+  const part = codexChange(change);
+  return part.path ? `--- ${part.path}\n+++ ${part.path}\n${part.body}` : patch;
+}
+
+const reviewCache = new WeakMap<ChatItem, string>();
+export function reviewDiff(item: ChatItem) {
+  if (item.kind !== 'file_change' && !(item.kind === 'tool_call' && item.tool_name === 'Write')) return itemDiff(item);
+  let patch = reviewCache.get(item);
+  if (patch === undefined) reviewCache.set(item, patch = namedPatch(item));
+  return patch;
 }
 
 function readEdits(item: ChatItem): FileEdit[] {
@@ -715,15 +799,16 @@ function readEdits(item: ChatItem): FileEdit[] {
   // Without a diff, the text of a file change is usually the tool's plain output.
   let patch = call || kind === 'diff' || item.diff != null || patchStart.test(item.text) ? itemDiff(item) : '';
   if (call && !patch) {
-    if (!editTools.has(tool)) return [];
+    // Claude marks the request completed before approval. An interrupted request can have no result.
+    if (!editTools.has(tool) || (rec(meta?.block)?.type === 'tool_use' && !meta?.tool_result && !result)) return [];
     if (tool === 'apply_patch') patch = inputs.map(patchText).find(Boolean) ?? '';
-    else if (result?.type === 'create') patch = contentPatch(str(result.content) ?? '', '+'); // Claude reports a new file without hunks.
+    else if (result?.type === 'create' && typeof result.content === 'string' && result.content) patch = reviewDiff(item) || contentPatch(result.content, '+', true);
   }
   const changes = (Array.isArray(meta?.changes) ? meta.changes : []).map(c => rec(c)).filter(c => !!c);
   if (changes.some(c => typeof c.diff === 'string')) return changes.flatMap(c => { // Codex: `item.diff` is these patches joined.
-    const how = rec(c.kind), type = str(how?.type) ?? str(c.kind), path = str(how?.move_path) ?? str(how?.movePath) ?? str(c.path), text = str(c.diff) ?? '';
+    const { path, body } = codexChange(c);
     if (!path) return [];
-    const parts = parsePatch(type === 'add' ? contentPatch(text, '+') : type === 'delete' ? contentPatch(text, '-') : text, noPaths);
+    const parts = parsePatch(body, noPaths);
     return { path: tidy(path), body: parts.flatMap(p => p.body), added: parts.reduce((n, p) => n + p.added, 0), removed: parts.reduce((n, p) => n + p.removed, 0) };
   });
   const listed = changes.flatMap(c => str(c.path) ?? []), only = listed.length ? undefined : [result, meta, ...inputs].map(pathOf).find(Boolean);
@@ -750,8 +835,8 @@ function itemEdits(item: ChatItem) {
 function changedFiles(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, cwd?: string): ChangedFile[] {
   const edits: (FileEdit & { cwd?: string })[] = [], cwds = new Set<string>(), dir = (p?: string) => (p ? tidy(p).replace(/\/+$/, '') : '') || undefined;
   const visit = (it: ChatItem) => {
-    const own = dir(it.cwd), phase = phaseOf(it.status); if (own) cwds.add(own);
-    if (phase !== 'failed' && phase !== 'stopped' && phase !== 'skipped' && !isAutoDenied(it, provider)) for (const e of itemEdits(it)) edits.push({ ...e, cwd: own });
+    const own = dir(it.cwd); if (own) cwds.add(own);
+    if (countsAsChange(it, provider)) for (const e of itemEdits(it)) edits.push({ ...e, cwd: own });
     descendants.get(it.id)?.forEach(visit);
   };
   items.forEach(visit);
@@ -861,7 +946,6 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
   selection?: TapeSelection;
   items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
-  const [limit, setLimit] = useState(WINDOW_STEP);
   const { roots, rows, turns, children, focus, parentIds, cwd } = useMemo(() => {
     const { roots, childMap, parentIds, focus: curFocus } = chatTree(items);
     const rows = activityRuns(roots);
@@ -884,11 +968,9 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
   const foldKey = useMemo(() => JSON.stringify(foldedAgents(roots, children, { streaming: streaming ?? true, activeTurnId })), [roots, children, streaming, activeTurnId]);
   const folded = useMemo(() => new Set<string>(JSON.parse(foldKey)), [foldKey]);
   const targetRow = reveal ? rows.findIndex(run => run.some(item => reveal.path.has(item.id))) : -1;
-  useLayoutEffect(() => {
-    if (targetRow >= 0) setLimit(n => Math.max(n, rows.length - targetRow));
-  }, [selection, targetRow, rows.length]);
+  const [start, more] = useHistoryWindow(rows.length, targetRow, i => rows[i][0].id);
   let latest = -1; if (streaming) for (let i = rows.length - 1; i >= 0 && !isBreak(rows[i][0]); i--) latest = i;
-  const start = Math.max(0, rows.length - limit), visible = start > 0 ? rows.slice(start) : rows;
+  const visible = start > 0 ? rows.slice(start) : rows;
   const working = (its: ChatItem[]): boolean => its.some(it => isActivePhase(phaseOf(it.status)) || working(children.get(it.id) ?? []));
   const changesAfter = (i: number) => {
     const turn = turns.get(i); if (!turn || redacted) return null;
@@ -897,7 +979,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     return streaming && (current || working(turn.items)) ? null : <ChangedFilesCard key={'files:' + turn.items[0].id} items={turn.items} descendants={children} provider={rowProviders[i]} ko={ko} cwd={cwd}/>;
   };
   return <RevealContext.Provider value={reveal}><FoldContext.Provider value={folded}><div>
-    {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => setLimit(n => n + WINDOW_STEP)} onAll={() => setLimit(rows.length)}/>}
+    {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => more(WINDOW_STEP)} onAll={() => more(start)}/>}
     {visible.flatMap((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
       return [<RunRow key={it.id} run={run} childrenMap={children} provider={rowProviders[i]} skin={rowProviders[i] === provider ? undefined : rowProviders[i]} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && (!activeTurnId || !it.turn_id || it.turn_id === activeTurnId)} streaming={streaming ?? true}

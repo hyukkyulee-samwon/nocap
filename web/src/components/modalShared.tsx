@@ -1,9 +1,31 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
+import { maskIdentity } from '../utils';
+import { COMMIT_KEY_MS } from './studio/composerInput';
 
 /** Bilingual picker: `const t = tr(ko); t('한국어', 'English')`. */
 export const tr = (ko: boolean) => (k: string, e: string) => (ko ? k : e);
+
+export function preventRepeatedEnter(e: Pick<KeyboardEvent, 'key' | 'repeat' | 'preventDefault'>) {
+  if (e.key === 'Enter' && e.repeat) e.preventDefault();
+}
+
+// Project names can contain spaces. Stop at a quote, line break or notification separator.
+export const HOME_PATH_SRC = String.raw`/(?:Users|home)/(?:(?! [·—] )[^\r\n"')])+`;
+export function notificationMasker(labels: (string | null | undefined)[], aliases?: Map<string, string>) {
+  const names = [...new Set(labels)].filter((s): s is string => !!s?.trim()).sort((a, b) => b.length - a.length)
+    .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp([HOME_PATH_SRC, String.raw`[^\s@<>()\[\],;:"·—]+@[^\s@<>()\[\],;:"·—]+`, ...names].join('|'), 'gi');
+  return (s: string) => s.replace(pattern, m => /^\/(?:Users|home)\//.test(m) ? '~/•••' : aliases ? aliases.get(m.toLowerCase()) ?? 'CH' : maskIdentity(m, true));
+}
+
+/** Chat and bot notifications read "<event> · <project or bot>" over a prompt, command or run summary. The Mac app hides the same parts. */
+export function notificationPreview({ action, title, body }: { action?: string; title: string; body: string }, privacy: boolean) {
+  const hide = privacy && (action === 'open_session_chat' || action === 'open_sessions' || action?.startsWith('open_thread:')
+    || action === 'open_bots' || action?.startsWith('bot_'));
+  return hide ? { title: title.split(' · ', 1)[0], body: '' } : { title, body };
+}
 
 export const inputStyle: CSSProperties = {
   backgroundColor: 'var(--surface)',
@@ -37,12 +59,23 @@ export function useLatest<T>(value: T) {
 const modalStack: (() => void)[] = [];
 export const isModalOpen = () => modalStack.length > 0 || !!document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]');
 
+let compositionEndedAt = -Infinity;
+function recordCompositionEnd() { compositionEndedAt = performance.now(); }
+
+export function modalEscapeAction(e: Pick<KeyboardEvent, 'key' | 'defaultPrevented' | 'isComposing' | 'keyCode' | 'repeat'>, endedAt: number, now: number) {
+  if (e.key !== 'Escape' || e.defaultPrevented) return 'ignore';
+  if (now - endedAt < COMMIT_KEY_MS) return 'consume';
+  if (e.isComposing || e.keyCode === 229) return 'ignore';
+  return e.repeat ? 'consume' : 'dismiss';
+}
+
 function dismissTop(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+  const action = modalEscapeAction(e, compositionEndedAt, performance.now());
+  if (action === 'ignore') return;
   if (document.querySelector('dialog[open]')) return; // Native dialogs handle cancel themselves.
   e.preventDefault();
   e.stopImmediatePropagation();
-  if (!e.repeat) modalStack.at(-1)?.();
+  if (action === 'dismiss') modalStack.at(-1)?.();
 }
 
 export function useEscape(active: boolean, onClose: () => void, blocked?: () => boolean) {
@@ -51,11 +84,18 @@ export function useEscape(active: boolean, onClose: () => void, blocked?: () => 
   useLayoutEffect(() => {
     if (!active) return;
     const dismiss = () => { if (!block.current?.()) close.current(); };
-    if (!modalStack.length) window.addEventListener('keydown', dismissTop, true);
+    if (!modalStack.length) {
+      window.addEventListener('compositionend', recordCompositionEnd, true);
+      window.addEventListener('keydown', dismissTop, true);
+    }
     modalStack.push(dismiss);
     return () => {
       modalStack.splice(modalStack.indexOf(dismiss), 1);
-      if (!modalStack.length) window.removeEventListener('keydown', dismissTop, true);
+      if (!modalStack.length) {
+        window.removeEventListener('compositionend', recordCompositionEnd, true);
+        window.removeEventListener('keydown', dismissTop, true);
+        compositionEndedAt = -Infinity;
+      }
     };
   }, [active, close, block]);
 }
@@ -93,6 +133,7 @@ export function Field({ label, children, className }: { label: ReactNode; childr
 }
 
 type InputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'onChange' | 'value'> & {
+  ref?: React.Ref<HTMLInputElement>;
   value: string;
   onChange: (v: string) => void;
 };
@@ -165,6 +206,43 @@ export function CloseButton({ onClick, label = 'Close', disabled }: { onClick: (
   );
 }
 
+export function tabNeighbor<T>(controls: readonly T[], target: T, backwards: boolean): T | undefined {
+  const index = controls.indexOf(target);
+  return backwards ? controls[index - 1] ?? controls.at(-1) : controls[index + 1] ?? controls[0];
+}
+
+export function trapTab(e: React.KeyboardEvent<HTMLElement>) {
+  if (e.key !== 'Tab' || e.defaultPrevented) return;
+  const dialog = e.currentTarget, target = e.target as HTMLElement;
+  if (!dialog.contains(target)) return;
+  const controls = Array.from(dialog.querySelectorAll<HTMLElement>('a[href], button, input, textarea, select, [tabindex]'))
+    .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
+  const first = controls[0], last = controls.at(-1), next = tabNeighbor(controls, target, e.shiftKey);
+  if (!first || (e.shiftKey ? target === first || target === dialog : target === last)) {
+    e.preventDefault();
+    next?.focus();
+    return;
+  }
+  // WebKit skips buttons unless macOS Keyboard navigation is on, so Tab can leave from any control.
+  setTimeout(() => {
+    if (dialog.isConnected && !dialog.contains(document.activeElement)) next?.focus();
+  }, 0);
+}
+
+export function dialogReturnTarget(dialog: HTMLElement, previous: HTMLElement | null) {
+  const { activeElement, body } = dialog.ownerDocument;
+  return previous?.isConnected && (activeElement === body || dialog.contains(activeElement)) ? previous : null;
+}
+
+export function focusDialog(el: HTMLElement, previous: Element | null = document.activeElement) {
+  // The opener is gone when its dialog closed in the same commit. That dialog has handed the focus back by now.
+  if (!previous?.isConnected) previous = document.activeElement;
+  if (!el.contains(document.activeElement)) (el.querySelector<HTMLElement>('[data-autofocus]') ?? el).focus({ preventScroll: true });
+  return () => {
+    if (previous instanceof HTMLElement) dialogReturnTarget(el, previous)?.focus({ preventScroll: true });
+  };
+}
+
 /**
  * Backdrop + dialog card. Backdrop click closes only when the press also started
  * on the backdrop (so text-selection drags out of inputs never dismiss the modal).
@@ -189,14 +267,7 @@ export function ModalShell({
   // Capture before React commits any autoFocus controls inside the dialog.
   const [previous] = useState(() => typeof document === 'undefined' ? null : document.activeElement);
   useLayoutEffect(() => {
-    const el = dialog.current;
-    if (!el) return;
-    if (!el.contains(document.activeElement)) (el.querySelector<HTMLElement>('[data-autofocus]') ?? el).focus({ preventScroll: true });
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected && (el.contains(document.activeElement) || document.activeElement === document.body)) {
-        previous.focus({ preventScroll: true });
-      }
-    };
+    if (dialog.current) return focusDialog(dialog.current, previous);
   }, [previous]);
   const shell = framed ? 'flex flex-col overflow-hidden' : '';
   const overlay = (
@@ -211,16 +282,7 @@ export function ModalShell({
       }}
     >
       <div ref={dialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={label} aria-labelledby={labelledBy}
-        onKeyDown={e => {
-          if (e.key !== 'Tab' || e.defaultPrevented) return;
-          const controls = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('a[href], button, input, textarea, select, [tabindex]'))
-            .filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length);
-          const first = controls[0], last = controls.at(-1);
-          if (!first || (e.shiftKey ? e.target === first || e.target === e.currentTarget : e.target === last)) {
-            e.preventDefault();
-            (e.shiftKey ? last : first)?.focus();
-          }
-        }}
+        onKeyDown={trapTab}
         className={`max-h-[min(90dvh,calc(100vh-2rem))] w-full rounded-[10px] border text-[var(--ink)] shadow-2xl outline-none ${shell} ${className}`} style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)' }}>
         {children}
       </div>

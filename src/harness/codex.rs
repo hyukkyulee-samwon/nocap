@@ -323,10 +323,11 @@ fn params(cwd: Option<&str>, s: &CodexSettings) -> Value {
 }
 /// `running` is the model a resumed thread last ran, if known. It decides the effort when no model is chosen.
 pub(super) async fn open(
-    m: &HarnessManager, p: &Pipe, cwd: Option<&str>, resume: Option<&str>, running: Option<&str>, s: &CodexSettings,
+    m: &HarnessManager, p: &Pipe, cwd: Option<&str>, resume: Option<&str>, running: Option<&str>, s: &CodexSettings, ephemeral: bool,
 ) -> Result<Value> {
     sandbox(s)?;
     let mut v = params(cwd, s);
+    if ephemeral { v["ephemeral"] = json!(true); }
     set_opts(&mut v, &[("sandbox", s.sandbox_mode.as_deref()), ("threadId", resume)]);
     let model = s.model.as_deref().or(running);
     let effort = if model.is_none() && resume.is_some() { s.effort.clone() } else { m.inner.codex.effort(model, s.effort.as_deref()) };
@@ -509,7 +510,8 @@ pub(super) async fn mentioned_skills(p: &Pipe, cwd: Option<&str>, prompt: &str) 
     if !prompt.split('$').skip(1).any(|r| r.starts_with(char::is_alphanumeric)) { return Vec::new(); }
     call(p, "skills/list", skills_params(cwd)).await.map(|r| named_skills(prompt, &r)).unwrap_or_default()
 }
-pub(super) fn input(prompt: &str, attachments: &[Attachment], skills: &[(String, String)]) -> Value {
+/// The wire input and the exact file-note prefix to remove from its echo.
+pub(super) fn input(prompt: &str, attachments: &[Attachment], skills: &[(String, String)]) -> (Value, String) {
     let mut out = Vec::with_capacity(attachments.len() + skills.len() + 1);
     let mut notes = Vec::new();
     for a in attachments {
@@ -519,9 +521,11 @@ pub(super) fn input(prompt: &str, attachments: &[Attachment], skills: &[(String,
             notes.push(a.text_note());
         }
     }
-    out.push(json!({"type":"text","text":with_attachment_notes(prompt, &notes)}));
+    let text = with_attachment_notes(prompt, &notes);
+    let prefix = text[..text.len() - prompt.len()].to_owned();
+    out.push(json!({"type":"text","text":text}));
     out.extend(skills.iter().map(|(n, p)| json!({"type":"skill","name":n,"path":p})));
-    Value::Array(out)
+    (Value::Array(out), prefix)
 }
 pub(super) fn review_target(argument: Option<&str>) -> (Value, String) {
     let arg = argument.map(str::trim).filter(|a| !a.is_empty());
@@ -570,6 +574,13 @@ pub(super) fn skills_summary(reply: &Value) -> String {
     }
     if lines.is_empty() { "No skills are installed.".into() } else { format!("Skills ({})\n{}", lines.len(), lines.join("\n")) }
 }
+async fn thread_defaults(p: &Pipe, id: &str, native_id: Option<&str>, params: Value) -> Result<Value> {
+    let defaults = call(p, "thread/start", params).await?;
+    let temp_id = defaults["thread"]["id"].as_str().filter(|s| !s.trim().is_empty()).ok_or("missing ephemeral thread.id")?;
+    if temp_id == id || Some(temp_id) == native_id { return Err("expected a new ephemeral thread".into()); }
+    call(p, "thread/unsubscribe", json!({"threadId": temp_id})).await?;
+    Ok(defaults)
+}
 pub(super) async fn start(
     manager: &HarnessManager, p: &Pipe, id: &str, input: Value, cwd: Option<&str>, s: &CodexSettings, previous: &CodexSettings,
 ) -> Result<String> {
@@ -577,21 +588,30 @@ pub(super) async fn start(
     (v["threadId"], v["input"]) = (json!(id), input);
     if let Some(mode) = sandbox(s)? && s.sandbox_mode != previous.sandbox_mode { v["sandboxPolicy"] = json!({"type":mode}); }
     if previous.service_tier.is_some() && s.service_tier.is_none() { v["serviceTier"] = Value::Null; }
+    let thread = manager.summary(id)?;
+    let running = thread.model;
     let (r_sb, r_pol, r_mod, r_eff) = (
         previous.sandbox_mode.is_some() && s.sandbox_mode.is_none(),
         previous.approval_policy.is_some() && s.approval_policy.is_none(),
-        previous.model.is_some() && s.model.is_none(),
+        s.model.is_none() && (previous.model.is_some() || running.is_none()),
         previous.effort.is_some() && s.effort.is_none(),
     );
     if r_sb || r_pol || r_mod || r_eff {
         let mut ep = json!({"ephemeral": true, "cwd": cwd});
-        if let Some(model) = &s.model { ep["model"] = json!(model); }
-        let defaults = call(p, "thread/start", ep).await?;
-        let temp_id = defaults["thread"]["id"].as_str().ok_or("missing ephemeral thread.id")?;
-        if temp_id == id { return Err("expected a new ephemeral thread".into()); }
-        call(p, "thread/unsubscribe", json!({"threadId": temp_id})).await?;
-        for (reset, src, dst) in [(r_sb, "sandbox", "sandboxPolicy"), (r_pol, "approvalPolicy", "approvalPolicy"), (r_mod, "model", "model")] {
+        // A resumed model can have a different default effort from a new thread.
+        let effort_model = if r_eff && !r_mod { running.as_ref() } else { None };
+        if let Some(model) = s.model.as_ref().or(effort_model) { ep["model"] = json!(model); }
+        let defaults = match thread_defaults(p, id, thread.native_resume_id.as_deref(), ep).await {
+            // Codex can choose the model itself. Clearing an applied override still needs its default.
+            Err(_) if r_mod && previous.model.is_none() && !r_sb && !r_pol && !r_eff => Value::Null,
+            result => result?,
+        };
+        for (reset, src, dst) in [(r_sb, "sandbox", "sandboxPolicy"), (r_pol, "approvalPolicy", "approvalPolicy")] {
             if reset { v[dst] = defaults.get(src).filter(|val| !val.is_null()).ok_or_else(|| format!("Codex did not resolve {src}"))?.clone(); }
+        }
+        if r_mod {
+            if defaults["model"].is_string() { v["model"] = defaults["model"].clone(); }
+            else if previous.model.is_some() { return Err("Codex did not resolve model".into()); }
         }
         if r_eff {
             let effort = match string(&defaults, "reasoningEffort") {
@@ -603,10 +623,14 @@ pub(super) async fn start(
             if let Some(e) = effort { v["effort"] = json!(e); }
         }
     }
-    let running = manager.summary(id)?.model;
     if let Some(e) = manager.inner.codex.effort(v["model"].as_str().or(running.as_deref()), s.effort.as_deref()) { v["effort"] = json!(e); }
+    let default_model = if r_mod { string(&v, "model") } else { None };
     manager.ensure_visible(id)?;
-    string(&call(p, "turn/start", v).await?["turn"], "id").ok_or_else(|| "missing turn.id".into())
+    let turn = string(&call(p, "turn/start", v).await?["turn"], "id").ok_or("missing turn.id")?;
+    if let Some(model) = default_model {
+        manager.modify_summary(id, |t| { t.model.get_or_insert(model); });
+    }
+    Ok(turn)
 }
 fn text_parts(v: &Value) -> String {
     array(v).filter_map(|b| b.as_str().or_else(|| b["text"].as_str())).collect::<Vec<_>>().join("\n")
@@ -1139,7 +1163,13 @@ while IFS= read -r line; do
   [ -f "$root/mute" ] && continue
   case "$line" in
     *'"model/list"'*) r='{models}' ;;
-    *'"thread/start"'*) r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
+    *'"thread/start"'*)
+      if [ -f "$root/defaults" ]; then
+        IFS= read -r fields < "$root/defaults"
+        printf '{{"id":%s,%s}}\n' "$id" "$fields"
+        continue
+      fi
+      r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
     *'"thread/resume"'*) r='{{"thread":{{"id":"native"}}}}' ;;
     *'"thread/fork"'*) r='{{"thread":{{"id":"side"}}}}' ;;
     *'"turn/start"'*)
@@ -1643,6 +1673,33 @@ done
     }
 
     #[tokio::test]
+    async fn an_unavailable_default_model_only_blocks_an_explicit_reset() {
+        let f = FakeCodex::new();
+        let none = CodexSettings::default();
+        let (p, id) = f.thread(none.clone()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+        let input = json!([{"type":"text","text":"first message"}]);
+        let pinned = CodexSettings { model: Some("m".into()), ..Default::default() };
+        let replies = [
+            ("error", json!({"code":-1,"message":"refused"})),
+            ("result", json!({"model":"wrong","thread":{}})),
+            ("result", json!({"model":"wrong","thread":{"id":id}})),
+            ("result", json!({"model":"wrong","thread":{"id":"native"}})),
+        ];
+        for (n, (key, body)) in replies.iter().enumerate() {
+            std::fs::write(f.dir.join("defaults"), format!("\"{key}\":{body}\n")).unwrap();
+            assert!(start(&f.m, &p, &id, input.clone(), None, &none, &pinned).await.is_err());
+            assert_eq!(start(&f.m, &p, &id, input.clone(), None, &none, &none).await.unwrap(), "started");
+            let turns = f.sent("turn/start");
+            assert_eq!(turns.len(), n + 1);
+            assert_eq!(turns[n]["input"], input);
+            assert!(turns[n].get("model").is_none());
+            assert!(f.sent("thread/unsubscribe").is_empty());
+        }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn efforts_are_clamped_to_the_model_and_the_setting_is_kept() {
         let f = FakeCodex::new();
         let set = |model: Option<&str>, effort: Option<&str>| CodexSettings { model: model.map(str::to_owned), effort: effort.map(str::to_owned), ..Default::default() };
@@ -1656,16 +1713,18 @@ done
         f.m.inner.codex.models(&f.m).await.unwrap();
         for (model, effort, sent) in [("m", "max", Some("high")), ("m", "low", Some("low")), ("m", "minimal", Some("low")), ("plain", "high", None), ("unlisted", "ultra", Some("ultra"))] {
             assert_eq!(start(&set(Some(model), Some(effort)), &none).await, sent.map(|e| json!(e)), "{model} {effort}");
-            open(&f.m, &p, None, None, None, &set(Some(model), Some(effort))).await.unwrap();
+            open(&f.m, &p, None, None, None, &set(Some(model), Some(effort)), false).await.unwrap();
             assert_eq!(f.sent("thread/start").pop().unwrap()["config"]["model_reasoning_effort"].as_str(), sent, "{model} {effort}");
         }
         // Back to the defaults, which resolve to a model without reasoning.
         assert_eq!(start(&none, &set(Some("m"), Some("high"))).await, None);
         assert_eq!(f.sent("turn/start").pop().unwrap()["model"], "plain");
+        assert_eq!(f.m.summary(&id).unwrap().model.as_deref(), Some("plain"));
+        assert_eq!(start(&set(None, Some("high")), &none).await, None, "the following turn uses the resolved model's limits");
         assert_eq!(start(&set(None, Some("high")), &set(Some("m"), Some("high"))).await, None);
         // A resumed thread without a chosen model runs on whichever it had.
         for (running, sent) in [(Some("m"), "high"), (None, "max")] {
-            open(&f.m, &p, None, Some("native"), running, &set(None, Some("max"))).await.unwrap();
+            open(&f.m, &p, None, Some("native"), running, &set(None, Some("max")), false).await.unwrap();
             assert_eq!(f.sent("thread/resume").pop().unwrap()["config"]["model_reasoning_effort"], sent);
         }
         assert_eq!(f.m.get_snapshot(&id).unwrap().thread.settings, ProviderSettings::Codex(set(Some("m"), Some("max"))));
@@ -1840,7 +1899,7 @@ done
 
     #[test]
     fn turn_input_carries_images_text_and_named_skills() {
-        assert_eq!(input("hi", &[], &[]), json!([{"type":"text","text":"hi"}]));
+        assert_eq!(input("hi", &[], &[]).0, json!([{"type":"text","text":"hi"}]));
         let images = [Attachment {
             id: "a.png".into(),
             path: "/tmp/nocap-attachments/a.png".into(),
@@ -1850,7 +1909,7 @@ done
             kind: AttachmentKind::Image,
         }];
         let skills = [("deploy".to_string(), "/s/deploy/SKILL.md".to_string())];
-        assert_eq!(input("ship $deploy", &images, &skills), json!([{"type":"localImage","path":"/tmp/nocap-attachments/a.png"},{"type":"text","text":"ship $deploy"},{"type":"skill","name":"deploy","path":"/s/deploy/SKILL.md"}]));
+        assert_eq!(input("ship $deploy", &images, &skills).0, json!([{"type":"localImage","path":"/tmp/nocap-attachments/a.png"},{"type":"text","text":"ship $deploy"},{"type":"skill","name":"deploy","path":"/s/deploy/SKILL.md"}]));
         let audio = [Attachment {
             id: "m.m4a".into(),
             path: "/tmp/nocap-attachments/m.m4a".into(),
@@ -1859,7 +1918,7 @@ done
             size: 42,
             kind: AttachmentKind::Audio,
         }];
-        assert_eq!(input("transcribe", &audio, &[]), json!([{"type":"text","text":format!("{}\ntranscribe", audio[0].text_note())}]));
+        assert_eq!(input("transcribe", &audio, &[]).0, json!([{"type":"text","text":format!("{}\ntranscribe", audio[0].text_note())}]));
         let listed = json!({"data":[
             {"cwd":"/w","skills":[{"name":"deploy","path":"/s/deploy/SKILL.md","enabled":true},{"name":"deploy-prod","path":"/s/deploy-prod/SKILL.md"},{"name":"plugin:lint","path":"/p/lint/SKILL.md"},{"name":"off","path":"/s/off/SKILL.md","enabled":false},{"name":"no-path"}]},
             {"cwd":"/other","skills":[{"name":"deploy","path":"/other/deploy/SKILL.md"}]}]});

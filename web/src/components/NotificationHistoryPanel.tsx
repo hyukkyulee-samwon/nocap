@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -25,7 +25,7 @@ import type {
   NotificationHistoryItem,
 } from '../types';
 import { formatRelativeTime, maskIdentity } from '../utils';
-import { CloseButton, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, focusDialog, HOME_PATH_SRC, notificationPreview, tr, trapTab, useEscape, useLatest } from './modalShared';
 
 type FilterTab = 'all' | NotificationCategory;
 
@@ -33,7 +33,7 @@ interface Props {
   open: boolean;
   lang: Lang;
   privacy: boolean;
-  presentationMode?: boolean;
+  onDemoBlocked?: () => void;
   accountLabels?: string[];
   notifEnabled: boolean;
   togglingNotif: boolean;
@@ -48,7 +48,6 @@ interface Props {
 const EMPTY_COUNTS: NotificationCategoryCounts = { quota: 0, session: 0, system: 0 };
 const EMPTY_LABELS: string[] = [];
 
-const HOME_SRC = String.raw`/(?:Users|home)/[^\s"')]+`;
 const EMAIL_SRC = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`;
 /** Masks in one pass, so an inserted placeholder is never matched again. */
 function notificationTextMasker(privacy: boolean, labels: string[]): (text: string) => string {
@@ -56,9 +55,17 @@ function notificationTextMasker(privacy: boolean, labels: string[]): (text: stri
   const names = [...new Set(labels)].filter(l => l.trim()).sort((a, b) => b.length - a.length);
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // The lookahead keeps the label a@b.co from matching inside a@b.com.
-  const pattern = new RegExp([HOME_SRC, ...names.filter(n => n.includes('@')).map(n => esc(n) + String.raw`(?![A-Za-z0-9-]|\.[A-Za-z0-9])`),
+  const pattern = new RegExp([HOME_PATH_SRC, ...names.filter(n => n.includes('@')).map(n => esc(n) + String.raw`(?![A-Za-z0-9-]|\.[A-Za-z0-9])`),
     EMAIL_SRC, ...names.filter(n => !n.includes('@')).map(esc)].join('|'), 'g');
   return text => text.replace(pattern, m => (/^\/(?:Users|home)\//.test(m) ? '~/•••' : maskIdentity(m, true)));
+}
+
+export function notificationDisplayText(privacy: boolean, labels: string[]) {
+  const mask = notificationTextMasker(privacy, labels);
+  return (item: Pick<NotificationHistoryItem, 'action' | 'title' | 'body'>) => {
+    const { title, body } = notificationPreview(item, privacy);
+    return { title: mask(title), body: mask(body) };
+  };
 }
 
 const clockFormat = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -131,9 +138,16 @@ interface NotificationRowProps {
   isSelected: boolean;
   isDeleting: boolean;
   onToggleSelect: (id: string) => void;
-  onMarkRead: (item: NotificationHistoryItem) => Promise<void>;
+  onMarkRead: (item: NotificationHistoryItem, following?: boolean) => Promise<void>;
   onAction: (item: NotificationHistoryItem) => void;
   onDelete: (item: NotificationHistoryItem) => void;
+}
+
+export const isNotificationRowKey = (key: string, target: EventTarget, row: EventTarget) => target === row && (key === 'Enter' || key === ' ');
+
+export function notificationWriteAction(presentationMode: boolean, following = false) {
+  if (!presentationMode) return 'write';
+  return following ? 'skip' : 'block';
 }
 
 const NotificationRow = memo(function NotificationRow({
@@ -159,7 +173,7 @@ const NotificationRow = memo(function NotificationRow({
       onToggleSelect(item.id);
       return;
     }
-    void onMarkRead(item);
+    void onMarkRead(item, !!hint);
     if (hint) onAction(item);
   };
 
@@ -220,7 +234,7 @@ const NotificationRow = memo(function NotificationRow({
         className="min-w-0 flex-1 cursor-pointer rounded-md focus-visible:outline-2"
         onClick={activate}
         onKeyDown={(e) => {
-          if (e.key !== 'Enter' && e.key !== ' ') return;
+          if (!isNotificationRowKey(e.key, e.target, e.currentTarget)) return;
           e.preventDefault();
           activate();
         }}
@@ -273,8 +287,7 @@ const NotificationRow = memo(function NotificationRow({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                void onMarkRead(item);
-                onAction(item);
+                activate();
               }}
               className="te-key ml-auto inline-flex items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 font-semibold cursor-pointer"
             >
@@ -313,7 +326,7 @@ export default function NotificationHistoryPanel({
   open,
   lang,
   privacy,
-  presentationMode = false,
+  onDemoBlocked,
   accountLabels = EMPTY_LABELS,
   notifEnabled,
   togglingNotif,
@@ -326,6 +339,12 @@ export default function NotificationHistoryPanel({
 }: Props) {
   const ko = lang === 'ko';
   const t = tr(ko);
+  const presentationMode = !!onDemoBlocked;
+  const canWrite = useCallback((following = false) => {
+    const action = notificationWriteAction(presentationMode, following);
+    if (action === 'block') onDemoBlocked?.();
+    return action === 'write';
+  }, [presentationMode, onDemoBlocked]);
 
   const [items, setItems] = useState<NotificationHistoryItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -370,14 +389,8 @@ export default function NotificationHistoryPanel({
     };
   }, []);
 
-  // Move keyboard focus into the dialog on open and restore the trigger on close.
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement as HTMLElement | null;
-    panelRef.current?.focus();
-    return () => {
-      if (previous && typeof previous.focus === 'function') previous.focus();
-    };
+  useLayoutEffect(() => {
+    if (open && panelRef.current) return focusDialog(panelRef.current);
   }, [open]);
 
   useEscape(open, () => {
@@ -439,12 +452,8 @@ export default function NotificationHistoryPanel({
   })) : items), [items, presentationMode]);
 
   const maskedText = useMemo(() => {
-    const mask = notificationTextMasker(privacy, accountLabels);
-    // Bot bodies carry the run summary, which the Needs You inbox hides in privacy mode too.
-    return new Map(visibleItems.map((item) => [item, {
-      title: mask(item.title),
-      body: privacy && /^bot_(?:needs_you|run_done)/.test(item.action) ? '' : mask(item.body),
-    }] as const));
+    const display = notificationDisplayText(privacy, accountLabels);
+    return new Map(visibleItems.map(item => [item, display(item)] as const));
   }, [visibleItems, privacy, accountLabels]);
 
   const filteredItems = useMemo(() => {
@@ -489,11 +498,13 @@ export default function NotificationHistoryPanel({
     return groups;
   }, [filteredItems, lang, todayKey]);
 
-  const beginMutation = useCallback(() => {
+  const beginMutation = useCallback((following = false) => {
+    if (!canWrite(following)) return false;
     mutationsInFlightRef.current += 1;
     ++loadSeqRef.current;
     loadAbortRef.current?.abort();
-  }, []);
+    return true;
+  }, [canWrite]);
 
   const endMutation = useCallback(() => {
     mutationsInFlightRef.current = Math.max(0, mutationsInFlightRef.current - 1);
@@ -501,9 +512,8 @@ export default function NotificationHistoryPanel({
   }, []);
 
   const handleMarkOneRead = useCallback(
-    async (item: NotificationHistoryItem) => {
-      if (item.read) return;
-      beginMutation();
+    async (item: NotificationHistoryItem, following = false) => {
+      if (item.read || !beginMutation(following)) return;
       setItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, read: true } : it)));
       syncUnread(Math.max(0, unreadRef.current - 1));
       let failed = false;
@@ -523,8 +533,7 @@ export default function NotificationHistoryPanel({
   );
 
   const handleMarkAllRead = async () => {
-    if (unreadCount === 0 || bulkBusy) return;
-    beginMutation();
+    if (unreadCount === 0 || bulkBusy || !beginMutation()) return;
     setBulkBusy(true);
     try {
       const res = await api.markNotificationsRead({ all: true });
@@ -541,8 +550,7 @@ export default function NotificationHistoryPanel({
   };
 
   const handleDeleteOne = async (item: NotificationHistoryItem) => {
-    if (deletingIds.has(item.id)) return;
-    beginMutation();
+    if (deletingIds.has(item.id) || !beginMutation()) return;
     setDeletingIds((prev) => new Set(prev).add(item.id));
     setItems((prev) => prev.filter((it) => it.id !== item.id));
     setTotal((prev) => Math.max(0, prev - 1));
@@ -573,8 +581,7 @@ export default function NotificationHistoryPanel({
 
   const handleDeleteSelected = async () => {
     const visibleIds = filteredItems.filter((it) => selectedIds.has(it.id)).map((it) => it.id);
-    if (visibleIds.length === 0 || bulkBusy) return;
-    beginMutation();
+    if (visibleIds.length === 0 || bulkBusy || !beginMutation()) return;
     setBulkBusy(true);
     let failed = false;
     try {
@@ -601,8 +608,7 @@ export default function NotificationHistoryPanel({
   };
 
   const handleConfirmClear = async (scope: FilterTab) => {
-    if (bulkBusy) return;
-    beginMutation();
+    if (bulkBusy || !beginMutation()) return;
     setBulkBusy(true);
     let failed = false;
     try {
@@ -631,7 +637,7 @@ export default function NotificationHistoryPanel({
   };
 
   const handleSendTest = async () => {
-    if (testing) return;
+    if (testing || !canWrite()) return;
     setTesting(true);
     try {
       await api.testNotification();
@@ -699,6 +705,7 @@ export default function NotificationHistoryPanel({
       <aside
         ref={panelRef}
         tabIndex={-1}
+        onKeyDown={trapTab}
         role="dialog"
         aria-modal="true"
         aria-label={t('알림 기록', 'Notification History')}
@@ -737,7 +744,7 @@ export default function NotificationHistoryPanel({
               </div>
               <p className="text-[10.5px] leading-tight" style={{ color: 'var(--ink-muted)' }}>
                 {notifEnabled
-                  ? t('macOS 알림 + 앱 내 영구 기록', 'macOS alerts + in-app history')
+                  ? t('Mac · 휴대폰 · 텔레그램 알림 + 앱 내 기록', 'Mac, phone and Telegram alerts + in-app history')
                   : t('알림 일시 정지됨 · 이전 기록 보관 중', 'Alerts paused · past history kept')}
               </p>
             </div>
@@ -748,13 +755,14 @@ export default function NotificationHistoryPanel({
               type="button"
               disabled={togglingNotif}
               onClick={async () => {
+                if (!canWrite()) return;
                 await onToggleNotifications();
                 await loadHistory(true);
               }}
               title={
                 notifEnabled
-                  ? t('macOS 배너 알림 끄기', 'Mute macOS alerts')
-                  : t('macOS 배너 알림 켜기', 'Enable macOS alerts')
+                  ? t('모든 알림 끄기', 'Mute all alerts')
+                  : t('모든 알림 켜기', 'Enable alerts')
               }
               className="te-key inline-flex items-center gap-1 rounded-[5px] px-2 py-1 font-mono text-[10.5px] font-semibold cursor-pointer disabled:opacity-50"
               style={
@@ -884,7 +892,7 @@ export default function NotificationHistoryPanel({
                 {clearTargetCount > 0 && (
                   <button
                     type="button"
-                    onClick={() => setConfirmClear(category)}
+                    onClick={() => { if (canWrite()) setConfirmClear(category); }}
                     className="te-key inline-flex shrink-0 items-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-semibold cursor-pointer"
                     style={{
                       '--te-key-bg': 'var(--danger-bg)',
@@ -974,11 +982,11 @@ export default function NotificationHistoryPanel({
                 {confirmClear === 'all'
                   ? t(
                       `알림 기록 ${total}건을 모두 삭제할까요?`,
-                      `Delete all ${total} notifications?`,
+                      total === 1 ? 'Delete 1 notification?' : `Delete all ${total} notifications?`,
                     )
                   : t(
                       `이 카테고리의 알림 ${categoryCounts[confirmClear]}건을 삭제할까요?`,
-                      `Delete ${categoryCounts[confirmClear]} notifications in this tab?`,
+                      `Delete ${categoryCounts[confirmClear]} notification${categoryCounts[confirmClear] === 1 ? '' : 's'} in this tab?`,
                     )}
               </span>
               <div className="flex items-center gap-1.5">
@@ -1054,8 +1062,8 @@ export default function NotificationHistoryPanel({
                 <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-muted)' }}>
                   {total === 0
                     ? t(
-                        '글로벌 리셋, 5h 타이머, 에이전트 작업 완료 등 macOS로 전송되는 모든 알림이 이곳에 자동으로 기록됩니다.',
-                        'Every alert sent to macOS—resets, 5h timers, finished agent sessions, and outages—is logged here automatically.',
+                        '글로벌 리셋, 5h 타이머, 에이전트 작업 완료 등 nocap이 보낸 알림이 이곳에 자동으로 기록됩니다.',
+                        'Alerts that nocap sends, such as resets, 5h timers, finished agent sessions and outages, are logged here automatically.',
                       )
                     : t(
                         '다른 카테고리를 선택하거나 검색어를 지워보세요.',

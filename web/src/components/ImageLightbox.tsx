@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Image as ImageIcon, X } from 'lucide-react';
-import { useEscape, useLatest } from './modalShared';
+import { focusDialog, trapTab, useEscape, useLatest } from './modalShared';
 
 export interface LightboxItem { src: string; name: string }
 
@@ -43,11 +43,7 @@ export function ImageLightbox({ items, initialIndex = 0, ko, onClose }: { items:
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
   }, [count, latestStep]);
-  useEffect(() => {
-    const previous = document.activeElement;
-    root.current?.focus({ preventScroll: true });
-    return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true }); };
-  }, []);
+  useLayoutEffect(() => (root.current ? focusDialog(root.current) : undefined), []);
   useLayoutEffect(() => {
     const el = frame.current;
     if (!zoom || !el) return;
@@ -68,7 +64,7 @@ export function ImageLightbox({ items, initialIndex = 0, ko, onClose }: { items:
     className={`${btn} absolute top-1/2 z-10 size-10 -translate-y-1/2 ${delta < 0 ? 'left-3' : 'right-3'}`}>{delta < 0 ? <ChevronLeft size={20} aria-hidden="true"/> : <ChevronRight size={20} aria-hidden="true"/>}</button>;
 
   return createPortal(
-    <div ref={root} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} onClick={e => { e.stopPropagation(); onClose(); }}
+    <div ref={root} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} onKeyDown={trapTab} onClick={e => { e.stopPropagation(); onClose(); }}
       className="fixed inset-0 z-[80] flex flex-col items-center justify-center gap-3 bg-black/85 p-4 outline-none backdrop-blur-sm">
       <div className="flex w-full max-w-5xl items-center justify-between gap-2 text-white" onClick={e => e.stopPropagation()}>
         <span className="min-w-0 truncate text-xs font-medium text-white/90">{label}{count > 1 && <span className="ml-2 font-mono-num text-white/60">{at + 1} / {count}</span>}</span>

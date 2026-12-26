@@ -1,0 +1,4 @@
+[
+  { "patch": "*** Update File: a.txt\n@@\n+import x", "diff": "--- a.txt\n+++ a.txt\n@@\n+import x" },
+  { "patch": "*** Update File: c.txt\n@@ function\n-old\n+new", "diff": "--- c.txt\n+++ c.txt\n@@\n-old\n+new" }
+]

@@ -486,15 +486,26 @@ async fn list_templates() -> Response {
     Json(templates::builtin_templates()).into_response()
 }
 
+#[derive(Deserialize)]
+struct DryRunDraftRequest {
+    bot_id: Option<String>,
+    #[serde(flatten)]
+    draft: CreateBotRequest,
+}
+
 async fn dry_run_draft(
     State(mgr): MgrState,
-    payload: Result<Json<CreateBotRequest>, JsonRejection>,
+    payload: Result<Json<DryRunDraftRequest>, JsonRejection>,
 ) -> Response {
     let req = match extract_json(payload) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    match mgr.dry_run_draft(req).await {
+    let id = match req.bot_id.as_deref().map(|id| validate_resource_id(id, "bot id")).transpose() {
+        Ok(id) => id,
+        Err(err) => return bot_error_response(err),
+    };
+    match mgr.dry_run_draft(req.draft, id.as_deref()).await {
         Ok(report) => Json(report).into_response(),
         Err(err) => bot_error_response(err),
     }
@@ -733,6 +744,17 @@ mod tests {
         let (status, body) = map_bot_error(&err);
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.error.contains("pending"));
+    }
+
+    #[test]
+    fn draft_body_accepts_an_optional_bot_id_without_changing_the_form() {
+        for id in [None, Some("bot-1")] {
+            let mut body = serde_json::json!({"name":"Edited","gate":{"max_runs_per_day":2}});
+            if let Some(id) = id { body["bot_id"] = id.into(); }
+            let req: DryRunDraftRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(req.bot_id.as_deref(), id);
+            assert_eq!((req.draft.name.as_str(), req.draft.gate.max_runs_per_day), ("Edited", 2));
+        }
     }
 
     #[test]

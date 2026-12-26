@@ -521,10 +521,11 @@ impl BotRuntimeState {
     }
 
     pub fn to_view(&self, spec: BotSpec, pending_needs_you_count: usize) -> BotView {
-        let status = if !spec.enabled {
-            BotStatus::Paused
-        } else if self.active_run_id.is_some() {
+        // Pausing lets the current run finish, so a paused bot can still be running.
+        let status = if self.active_run_id.is_some() {
             BotStatus::Running
+        } else if !spec.enabled {
+            BotStatus::Paused
         } else if pending_needs_you_count > 0 && self.status != BotStatus::Error {
             BotStatus::NeedsYou
         } else {
@@ -959,6 +960,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait BotHost: Send + Sync + 'static {
     fn store_snapshot(&self) -> BoxFuture<'_, Arc<PersistedStore>>;
+    fn refresh_account_quota<'a>(&'a self, _account_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
     #[allow(dead_code)]
     fn news_snapshot(&self) -> BoxFuture<'_, NewsSnapshot>;
     fn api_credit_summaries(&self, now: DateTime<Utc>) -> BoxFuture<'_, Vec<ApiCreditAccountSummary>>;
@@ -1740,8 +1744,12 @@ mod tests {
         assert_eq!(view_ny.pending_needs_you_count, 2);
 
         spec.enabled = false;
-        let view_paused = rt.to_view(spec, 2);
+        let view_paused = rt.to_view(spec.clone(), 2);
         assert_eq!(view_paused.status, BotStatus::Paused);
+
+        // Paused mid-run: still running until the run ends.
+        rt.active_run_id = Some("run-1".into());
+        assert_eq!(rt.to_view(spec, 0).status, BotStatus::Running);
     }
 
     #[test]

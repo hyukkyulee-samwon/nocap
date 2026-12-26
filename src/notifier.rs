@@ -3,7 +3,7 @@ use crate::harness::mobile_alerts::MobileAlertBus;
 use crate::models::{
     AccountRecord, AccountSource, AutoRedeemBankedSettings, DashboardResponse,
     NotificationSettings, ProviderKind, PublicAccount, Session5hMode, UpcomingGlobalReset,
-    is_aggregate_weekly_window, is_primary_5h_window,
+    is_aggregate_weekly_window, is_auth_error, is_primary_5h_window,
 };
 use chat_protocol::{MobileAlertCategory, MobileAlertTarget};
 use chrono::{DateTime, Duration, Local, Utc};
@@ -911,6 +911,7 @@ impl Notifier {
     }
 
     fn evaluate_at(&self, dashboard: &DashboardResponse, settings: &NotificationSettings, now: DateTime<Utc>) -> Vec<(String, String)> {
+        self.mobile.set_session_done_enabled(settings.enabled && settings.session_done);
         if !settings.enabled {
             return Vec::new();
         }
@@ -1127,21 +1128,28 @@ impl Notifier {
     }
 
     fn eval_perk_credits(&self, st: &mut NotifierState, acc: &PublicAccount, now: DateTime<Utc>, fired: &mut Vec<(String, String)>) {
-        let (Some(date), Some(days)) = (acc.next_renewal_iso.as_deref().map(str::trim).filter(|d| !d.is_empty()), acc.renewal_days_left) else { return };
+        let mut credits = acc.perks.items.iter()
+            .filter(|i| i.resets_monthly && i.category == "api_credits" && i.availability != "unavailable_in_region")
+            .peekable();
+        if credits.peek().is_none() { return; }
+        let Some(renewal) = acc.next_renewal_iso.as_deref().and_then(|s| s.parse::<chrono::NaiveDate>().ok()) else { return };
+        let today = now.with_timezone(&Local).date_naive();
+        let date = crate::api_credits::monthly_credit_date(&acc.billing, renewal, today, true);
+        let days = (date - today).num_days();
         if !(0..=3).contains(&days) { return; }
-        let (shown, when) = (date.get(..10).unwrap_or(date), if days == 0 { "오늘".into() } else { format!("D-{days}") });
+        let when = if days == 0 { "오늘".into() } else { format!("D-{days}") };
         let who = format!("{} ({})", crate::harness::mobile_alerts::public_text(&acc.label), acc.token_estimate.tier_label);
-        for item in acc.perks.items.iter().filter(|i| i.resets_monthly && i.category == "api_credits" && i.availability != "unavailable_in_region") {
+        for item in credits {
             let state = if item.claimed { "claimed" } else { "unclaimed" };
             if !st.should_fire(&format!("perk-credit-{}-{}-{state}-{date}", acc.id, item.id), now, 24) { continue; }
             let usd = item.estimated_monthly_usd;
             let (title, body) = if item.claimed {
                 let amt = usd.map(|v| format!(" ${v:.0}")).unwrap_or_default();
                 let det = usd.map_or_else(|| "이번 달 미사용 팀 공유(풀) API 크레딧 잔액은".to_owned(), |v| format!("이번 달 미사용 API 크레딧(${v:.0})은"));
-                (format!("🎁 {} 월간 API 크레딧{amt} 소멸 {when}", acc.provider_name), format!("{who} — {det} 이월되지 않고 결제일({shown})에 소멸됩니다. 그 전에 소진하세요."))
+                (format!("🎁 {} 월간 API 크레딧{amt} 소멸 {when}", acc.provider_name), format!("{who} — {det} 이월되지 않고 초기화일({date})에 소멸됩니다. 그 전에 소진하세요."))
             } else {
                 let amt = usd.map(|v| format!("(${v:.0}/월)")).unwrap_or_default();
-                (format!("🎁 {} 월간 API 크레딧 미연동 ({when})", acc.provider_name), format!("{who} — 매달 자동 지급되는 API 크레딧{amt}이 아직 1회 연동 전입니다. 결제일({shown}) 전 연동하면 매달 자동 적립됩니다."))
+                (format!("🎁 {} 월간 API 크레딧 미연동 ({when})", acc.provider_name), format!("{who} — 매달 자동 지급되는 API 크레딧{amt}이 아직 1회 연동 전입니다. 초기화일({date}) 전 연동하면 매달 자동 적립됩니다."))
             };
             fired.push(self.quota_alert(acc.provider, title, body));
         }
@@ -1178,6 +1186,7 @@ impl Notifier {
         settings: &NotificationSettings,
         now: DateTime<Utc>,
     ) -> (Vec<(String, String)>, Vec<String>) {
+        self.mobile.set_session_done_enabled(settings.enabled && settings.session_done);
         if !settings.enabled {
             return (Vec::new(), Vec::new());
         }
@@ -1198,6 +1207,7 @@ impl Notifier {
                 if settings.reset_countdown_enabled && rem <= 5.0 {
                     for &(m, label) in &[(60u32, "1시간"), (30, "30분"), (15, "15분"), (5, "5분"), (1, "1분"), (0, "")] {
                         if !settings.reset_countdown_minutes.contains(&m) || !in_countdown_window(secs_left, m)
+                            || (m == 0 && (now < reset_at || acc.last_error.as_deref().is_some_and(is_auth_error)))
                             || !st.should_fire(&format!("countdown-{}-{}-{bucket}-{m}", acc.id, win.id), now, 24)
                         {
                             continue;
@@ -1391,12 +1401,27 @@ mod tests {
         d
     }
     fn set_ren(d: &mut DashboardResponse, ren: DateTime<Utc>, now: DateTime<Utc>) {
-        d.accounts[0].next_renewal_iso = Some(ren.date_naive().to_string());
-        d.accounts[0].renewal_days_left = Some((ren.date_naive() - now.date_naive()).num_days());
+        let date = ren.with_timezone(&Local).date_naive();
+        d.accounts[0].next_renewal_iso = Some(date.to_string());
+        d.accounts[0].renewal_days_left = Some((date - now.with_timezone(&Local).date_naive()).num_days());
     }
     fn perk_alerts(a: &[(String, String)]) -> Vec<&(String, String)> { a.iter().filter(|(t, _)| t.starts_with("🎁 ") && t.contains("API 크레딧")).collect() }
     fn svc(ind: &str, desc: &str, at: DateTime<Utc>) -> ServiceStatusItem {
         ServiceStatusItem { provider: ProviderKind::Claude, name: "Claude".into(), indicator: ind.into(), description: desc.into(), url: "https://status.claude.com".into(), updated_at: at }
+    }
+
+    #[test]
+    fn chat_completions_follow_both_notification_switches_on_refresh_and_timer_ticks() {
+        let n = Notifier::new();
+        let d = build_dashboard(&PersistedStore::default(), NewsSnapshot::default(), "ko");
+        for (enabled, session_done) in [(false, true), (true, true), (true, false), (true, true)] {
+            let settings = NotificationSettings { enabled, session_done, ..Default::default() };
+            n.evaluate_at(&d, &settings, d.generated_at);
+            assert_eq!(n.mobile.session_done_enabled(), enabled && session_done);
+            n.mobile.set_session_done_enabled(!(enabled && session_done));
+            n.evaluate_reset_timers_at(&[], &[], &Default::default(), &HashSet::new(), &settings, d.generated_at);
+            assert_eq!(n.mobile.session_done_enabled(), enabled && session_done);
+        }
     }
 
     #[test]
@@ -1440,6 +1465,28 @@ mod tests {
     }
 
     #[test]
+    fn monthly_credit_alerts_follow_the_timeline_between_yearly_renewals() {
+        let mut acc = make_acc(50.0, 604_800, "Weekly", 604_800);
+        acc.billing.country = Some("US".into());
+        acc.billing.next_renewal_date = Some("2028-08-31".into());
+        acc.claimed_perks.push("claude_api_credits".into());
+        let store = PersistedStore { accounts: vec![acc], ..Default::default() };
+        let n = Notifier::new();
+        let settings = NotificationSettings::default();
+        for (day, expected) in [(25, None), (26, Some("D-3")), (29, Some("오늘"))] {
+            let now = chrono::NaiveDate::from_ymd_opt(2028, 2, day).unwrap().and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).unwrap().to_utc();
+            let dash = crate::advisor::build_dashboard_at(&store, NewsSnapshot::default(), "ko", now);
+            assert_eq!(dash.accounts[0].next_renewal_iso.as_deref(), Some("2028-08-31"));
+            let fired = n.evaluate_at(&dash, &settings, now);
+            if let Some(when) = expected {
+                assert_eq!(fired.len(), 1);
+                assert!(fired[0].0.ends_with(when) && fired[0].1.contains("2028-02-29"));
+                assert!(n.evaluate_at(&dash, &settings, now).is_empty());
+            } else { assert!(fired.is_empty()); }
+        }
+    }
+
+    #[test]
     fn perk_credit_expiry_lifecycle_unclaimed_pooled_and_filters() {
         let s = NotificationSettings::default();
         let ren = DateTime::UNIX_EPOCH + Duration::days(40);
@@ -1450,7 +1497,7 @@ mod tests {
         let a = n.evaluate_at(&dash, &s, d(3));
         assert!(a.len() == 2 && a.iter().any(|(t, _)| t.contains("재결제 D-3")));
         let p = perk_alerts(&a)[0];
-        assert!(p.0.contains("월간 API 크레딧 $200 소멸 D-3") && p.1.contains("미사용 API 크레딧($200)은 이월되지 않고") && p.1.contains(&ren.date_naive().to_string()));
+        assert!(p.0.contains("월간 API 크레딧 $200 소멸 D-3") && p.1.contains("미사용 API 크레딧($200)은 이월되지 않고") && p.1.contains(&ren.with_timezone(&Local).date_naive().to_string()));
         assert!(!p.0.contains("perk-fixture@example.invalid") && !p.1.contains("perk-fixture@example.invalid"));
         assert!(perk_alerts(&n.evaluate_at(&dash, &s, d(3))).is_empty());
         assert!(perk_alerts(&n.evaluate_at(&dash, &s, d(3) + Duration::hours(12))).is_empty());
@@ -1484,15 +1531,23 @@ mod tests {
         let (s, base, ar, fin) = (NotificationSettings::default(), Utc::now(), AutoRedeemBankedSettings::default(), HashSet::new());
         let n = Notifier::new();
         let mut acc = make_acc(0.0, 18_000, "Session (5h)", 3600);
-        acc.windows[0].resets_at = Some(base + Duration::seconds(3600));
-        for (off, exp, ref_id) in [(2700, Some("15분"), false), (2715, None, false), (3300, Some("5분"), false), (3540, Some("1분"), false), (3602, Some("리셋 완료"), true)] {
-            let (f, r) = n.evaluate_reset_timers_at(&[acc.clone()], &[], &ar, &fin, &s, base + Duration::seconds(off));
+        acc.windows[0].resets_at = Some(base + Duration::milliseconds(3_600_500));
+        for (off, exp, ref_id) in [(2700, Some("15분"), false), (2715, None, false), (3300, Some("5분"), false), (3540, Some("1분"), false),
+            (3600, None, false), (3602, Some("리셋 완료"), true)] {
+            let (f, r) = n.evaluate_reset_timers_at(std::slice::from_ref(&acc), &[], &ar, &fin, &s, base + Duration::seconds(off));
             assert_eq!(exp.is_some(), f.len() == 1);
             if let Some(tok) = exp { assert!(f[0].0.contains(tok)); }
             assert_eq!(!r.is_empty(), ref_id);
         }
         let mob = n.mobile.recent_alerts(32);
         assert!(mob.len() == 4 && mob.iter().all(|a| a.category == MobileAlertCategory::QuotaReset && a.target == MobileAlertTarget::Quotas && !a.body.contains("@example.com")));
+
+        let failed = Notifier::new();
+        acc.last_error = Some("HTTP 401".into());
+        let at = acc.windows[0].resets_at.unwrap();
+        assert!(failed.evaluate_reset_timers_at(std::slice::from_ref(&acc), &[], &ar, &fin, &s, at).0.is_empty());
+        acc.last_error = Some("HTTP 429".into());
+        assert_eq!(failed.evaluate_reset_timers_at(&[acc], &[], &ar, &fin, &s, at).0.len(), 1);
 
         let mut wait = make_acc(0.0, 18_000, "Session (5h)", 10);
         wait.windows[0].resets_at = Some(base + Duration::seconds(10));

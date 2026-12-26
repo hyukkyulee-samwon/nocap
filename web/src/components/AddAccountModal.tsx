@@ -19,6 +19,22 @@ interface Props {
 
 type TabId = 'oauth' | 'local' | 'manual';
 
+export function oauthCompletion(status: OAuthSessionView['status'] | null, tab: TabId) {
+  if (status !== 'completed') return null;
+  return tab === 'oauth' ? 'close' : 'notice';
+}
+
+export function codexManualCode(session: Pick<OAuthSessionView, 'provider' | 'workflow'> | null, lang: Lang) {
+  if (session?.provider !== 'codex' || session.workflow !== 'manual_code') return null;
+  const t = tr(lang === 'ko');
+  return {
+    title: t('로그인 후 주소를 붙여넣어 주세요', 'Paste the URL after signing in'),
+    hint: t('브라우저에서 로그인한 뒤 오류 화면이 떠도 주소창의 전체 주소(http://localhost:1455/auth/callback?…)를 복사해 아래에 붙여넣어 주세요.',
+      'Sign in, then copy the entire URL (http://localhost:1455/auth/callback?…) from the browser address bar and paste it below, even if the page shows an error.'),
+    placeholder: t('주소창의 전체 주소 붙여넣기', 'Paste the entire callback URL'),
+  };
+}
+
 const FALLBACK_BROWSERS: InstalledBrowser[] = [
   { id: 'firefox', name: 'Firefox', installed: true },
   { id: 'chrome', name: 'Google Chrome', installed: true },
@@ -38,6 +54,24 @@ const INIT_MANUAL = {
 
 const SEC_BTN = { borderColor: 'var(--border)', color: 'var(--ink-secondary)' };
 const OAUTH_TIMEOUT_MS = 10 * 60_000;
+
+export async function writeSignInUrl(url: string | Promise<string>, lang: Lang = 'en') {
+  // WebKit needs write() during the click, before the sign-in URL is available.
+  const text = typeof url !== 'string' && typeof ClipboardItem === 'function' && typeof navigator.clipboard?.write === 'function'
+    ? url.then(value => new Blob([value], { type: 'text/plain' })) : null;
+  try {
+    if (text) {
+      await Promise.all([text, navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })])]);
+    } else {
+      const value = typeof url === 'string' ? url : await url;
+      await navigator.clipboard.writeText(value);
+    }
+  } catch {
+    // Finish session creation and preserve its error even if the clipboard refused first.
+    await (text ?? url);
+    throw new Error(tr(lang === 'ko')('로그인 링크를 복사하지 못했습니다. 다시 열기를 눌러 주세요.', 'Could not copy the sign-in link. Use Reopen to continue.'));
+  }
+}
 
 /** m:ss left until the browser-callback wait gives up. */
 function Remaining({ until }: { until: number }) {
@@ -79,16 +113,18 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   const sessionId = session?.id ?? null;
   const sessionStatus = session?.status ?? null;
   const sessionWorkflow = session?.workflow ?? null;
+  const completion = oauthCompletion(sessionStatus, tab);
+  const connected = t('계정이 연결되었습니다.', 'Account connected.');
+  const timeoutMessage = t('10분 안에 로그인이 완료되지 않아 대기를 멈췄습니다. 브라우저 탭을 닫았다면 [다시 시도]를 눌러 주세요.', 'Stopped waiting after 10 minutes without sign-in. If you closed the browser tab, press Try again.');
 
   useEffect(() => {
     if (!sessionId || sessionStatus !== 'waiting' || sessionWorkflow !== 'browser_callback') return;
     let cancelled = false;
     let inFlight = false;
-    let closeTimer: number | null = null;
     const timer = window.setInterval(async () => {
       if (Date.now() >= deadline) {
         window.clearInterval(timer);
-        setSession((s) => s && s.status === 'waiting' ? { ...s, status: 'failed', error: t('10분 안에 로그인이 완료되지 않아 대기를 멈췄습니다. 브라우저 탭을 닫았다면 [다시 시도]를 눌러 주세요.', 'Stopped waiting after 10 minutes without sign-in. If you closed the browser tab, press Try again.') } : s);
+        setSession((s) => s && s.status === 'waiting' ? { ...s, status: 'failed', error: timeoutMessage } : s);
         return;
       }
       if (cancelled || inFlight) return;
@@ -100,11 +136,6 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
         if (latest.status === 'completed') {
           window.clearInterval(timer);
           onSuccessRef.current();
-          closeTimer = window.setTimeout(() => {
-            if (cancelled) return;
-            setSession(null);
-            onCloseRef.current();
-          }, 800);
         } else if (latest.status === 'failed') {
           window.clearInterval(timer);
           setError(latest.error || t('OAuth 로그인 실패', 'OAuth sign-in failed'));
@@ -118,11 +149,17 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
     return () => {
       cancelled = true;
       window.clearInterval(timer);
-      if (closeTimer !== null) window.clearTimeout(closeTimer);
     };
-  }, [sessionId, sessionStatus, sessionWorkflow, deadline, ko, onSuccessRef, onCloseRef]);
+  }, [sessionId, sessionStatus, sessionWorkflow, deadline, ko, timeoutMessage, onSuccessRef]);
+
+  useEffect(() => {
+    if (completion !== 'close') return;
+    const timer = window.setTimeout(() => onCloseRef.current(), 800);
+    return () => window.clearTimeout(timer);
+  }, [sessionId, completion, onCloseRef]);
 
   const run = async (fn: () => Promise<void>, fallbackErr: string, clearInfo = false) => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     if (clearInfo) setInfo(null);
@@ -135,29 +172,37 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
     }
   };
 
-  const copyAuthUrl = async (url: string) => {
-    await navigator.clipboard.writeText(url);
+  const resetOAuth = () => {
+    setSession(null);
+    setManualCode('');
+    setError(null);
+    setInfo(null);
+  };
+
+  const copyAuthUrl = async (url: string | Promise<string>) => {
+    await writeSignInUrl(url, lang);
     setInfo(t('로그인 링크를 복사했습니다. 원하는 브라우저에 붙여넣어 로그인하세요.', 'Sign-in URL copied. Paste it into any browser or profile to authenticate.'));
   };
 
   const handleStartOAuth = (target: string) =>
     run(async () => {
-      const s = await api.startOAuth(provider, label);
-      setDeadline(Date.now() + OAUTH_TIMEOUT_MS);
-      setSession(s);
-      if (target === 'copy') await copyAuthUrl(s.auth_url);
-      else await api.openOAuthInBrowser(s.id, target);
+      const started = api.startOAuth(provider, label, lang).then(s => {
+        setDeadline(Date.now() + OAUTH_TIMEOUT_MS);
+        setSession(s);
+        return s;
+      });
+      if (target === 'copy') await copyAuthUrl(started.then(s => s.auth_url));
+      else await api.openOAuthInBrowser((await started).id, target);
     }, t('OAuth 시작 실패', 'Failed to start OAuth'), true);
 
   const handleSubmitCode = (e: FormEvent) => {
     e.preventDefault();
     if (!session || !manualCode.trim()) return;
     void run(async () => {
-      await api.submitOAuthCode(session.id, manualCode.trim());
+      const { account_id } = await api.submitOAuthCode(session.id, manualCode.trim());
       setManualCode('');
-      setSession(null);
+      setSession(s => s?.id === session.id ? { ...s, status: 'completed', account_id } : s);
       onSuccess();
-      onClose();
     }, t('인증 코드 교환 실패', 'Code exchange failed'));
   };
 
@@ -202,11 +247,12 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
     }, t('계정 생성 실패', 'Failed to add account'));
   };
 
+  const manualCodex = codexManualCode(session, lang);
   const codePlaceholder = session?.provider === 'claude'
     ? session.workflow === 'manual_code'
       ? t('Anthropic 화면의 code#state 또는 콜백 URL 붙여넣기', 'Paste code#state or callback URL from Anthropic')
       : t('(자동 완료 안 될 때) 콜백 URL 또는 code#state 붙여넣기', '(Optional) Paste callback URL or code#state if needed')
-    : t('(자동 완료 안 될 때) 콜백 URL 붙여넣기', '(Optional) Paste callback URL if needed');
+    : manualCodex?.placeholder ?? t('(자동 완료 안 될 때) 콜백 URL 붙여넣기', '(Optional) Paste callback URL if needed');
 
   const tabs: readonly [TabId, string][] = [
     ['oauth', t('OAuth 멀티로그인', 'Multi-Account OAuth')],
@@ -235,20 +281,22 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
         ))}
       </div>
 
-      {error && <Notice tone="danger">{error}</Notice>}
+      {error && (tab !== 'oauth' || error !== session?.error) && <Notice tone="danger">{error}</Notice>}
       {info && <Notice tone="ok">{info}</Notice>}
+      {completion === 'notice' && <Notice tone="ok"><span role="status">{connected}</span></Notice>}
 
       {tab === 'oauth' && (
         <div className="mt-4 space-y-4">
           <p className="text-xs leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-            {t('기존 네이티브 앱 로그인을 덮어쓰지 않고 같은 서비스의 계정을 여러 개 연결합니다.', 'Connect multiple accounts from the same provider without touching your native CLI or desktop sessions.')}
+            {t('같은 서비스의 계정을 여러 개 연결할 수 있습니다. 현재 Codex 계정에 다시 로그인하면 CLI 로그인도 갱신됩니다.', 'Connect multiple accounts from the same provider. Signing in again to the current Codex account also updates the CLI login.')}
           </p>
 
           <div className="grid grid-cols-3 gap-2">
             {PROVIDERS.map((p) => (
               <button
                 key={p.id}
-                onClick={() => { setProvider(p.id); setSession(null); setError(null); }}
+                disabled={busy}
+                onClick={() => { setProvider(p.id); resetOAuth(); }}
                 className="rounded-lg border p-3 text-left transition cursor-pointer"
                 style={{
                   borderColor: provider === p.id ? 'var(--ink)' : 'var(--border)',
@@ -305,14 +353,14 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
               {session.status === 'completed' ? (
                 <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--ok-ink)' }}>
                   <CheckCircle2 className="h-4 w-4" />
-                  {t('계정이 연결되었습니다.', 'Account connected.')}
+                  {connected}
                 </div>
               ) : session.status === 'failed' ? (
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-medium" style={{ color: 'var(--danger-ink)' }}>
                     {session.error || t('OAuth 로그인에 실패했습니다.', 'OAuth sign-in failed.')}
                   </span>
-                  <button type="button" onClick={() => { setSession(null); setError(null); }} className="shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer" style={inputStyle}>
+                  <button type="button" disabled={busy} onClick={resetOAuth} className="shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-medium transition hover:opacity-80 cursor-pointer" style={inputStyle}>
                     {t('다시 시도', 'Try again')}
                   </button>
                 </div>
@@ -322,23 +370,24 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
                     <span className="inline-flex items-center gap-2 font-medium">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       {session.workflow === 'manual_code'
-                        ? t('인증 코드를 아래에 붙여넣어 주세요', 'Paste the auth code below')
+                        ? manualCodex?.title ?? t('인증 코드를 아래에 붙여넣어 주세요', 'Paste the auth code below')
                         : <>{t('로그인 완료 대기 중...', 'Waiting for browser sign-in...')} <span className="font-mono-num" style={{ color: 'var(--ink-muted)' }}><Remaining until={deadline} /></span></>}
                     </span>
                     <div className="flex shrink-0 items-center gap-2.5">
                       <a href={session.auth_url} target="_blank" rel="noreferrer" className="underline" style={{ color: 'var(--ink-secondary)' }}>
                         {t('다시 열기', 'Reopen')}
                       </a>
-                      <button type="button" onClick={() => void copyAuthUrl(session.auth_url).catch(() => {})} className="underline cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                      <button type="button" disabled={busy} onClick={() => void run(() => copyAuthUrl(session.auth_url), t('복사 실패', 'Copy failed'), true)} className="underline cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
                         {t('복사', 'Copy')}
                       </button>
-                      <button type="button" onClick={() => { setSession(null); setManualCode(''); setError(null); setInfo(null); }} className="underline cursor-pointer" style={{ color: 'var(--ink-muted)' }}>
+                      <button type="button" disabled={busy} onClick={resetOAuth} className="underline cursor-pointer" style={{ color: 'var(--ink-muted)' }}>
                         {t('새로 시작', 'Restart')}
                       </button>
                     </div>
                   </div>
                   {(session.workflow === 'manual_code' || session.provider === 'codex' || session.provider === 'claude') && (
                     <form onSubmit={handleSubmitCode} className="space-y-2">
+                      {manualCodex && <p className="text-xs leading-relaxed [overflow-wrap:anywhere]" style={{ color: 'var(--ink-secondary)' }}>{manualCodex.hint}</p>}
                       <Input type="text" value={manualCode} onChange={setManualCode} placeholder={codePlaceholder} className="w-full rounded-lg border px-3 py-2 text-xs" />
                       {manualCode.trim() && (
                         <button type="submit" disabled={busy} className="w-full rounded-lg py-2 text-xs font-semibold cursor-pointer" style={primaryStyle}>
