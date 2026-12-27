@@ -214,7 +214,7 @@ class MobileAlertNotifier(context: Context) {
                 background,
                 NotificationChannel(SESSION_DONE, "작업 완료 알림 / Task Completion", high),
                 NotificationChannel(APPROVALS, "도구 승인 요청 / Tool Approvals", high),
-                NotificationChannel(QUOTA_RESETS, "쿼터 리셋 알림 / Quota Resets", high),
+                NotificationChannel(QUOTA_RESETS, "한도 및 계정 전환 알림 / Quota & account switching", high),
                 NotificationChannel(CHANNEL_RESET_REMINDERS, "리셋권 Mac 오픈 리마인드 / Banked Reset Mac Reminders", high),
                 NotificationChannel(CONNECTION_ALERTS, "Mac 연결 알림 / Mac connection alerts", high),
             )

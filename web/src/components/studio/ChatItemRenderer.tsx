@@ -11,6 +11,7 @@ import { isChangePhase, phaseOf, type Phase } from './itemPhase';
 import { AnonymousTimeline, TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
+export const subscriptionLimitMessage: [string, string] = ['Usage limit reached. Check your account before sending another message.', '사용 한도에 도달했습니다. 다음 메시지를 보내기 전에 계정을 확인하세요.'];
 const card = 'min-w-0 rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]';
 const pulse = 'animate-pulse motion-reduce:animate-none';
 const providerNames: Record<ProviderKind, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
@@ -543,7 +544,13 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
   const switched = cliSwitch(item);
   if (switched) return <Divider>{switched.from && switched.to ? L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`) : text}</Divider>;
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
-  if (kind === 'error') return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]"><strong><TriangleAlert size={14} className="mr-2 inline"/>{title || L(ko, 'Error', '오류')}</strong><p className="whitespace-pre-wrap break-words">{text}</p></section>;
+  if (kind === 'error') {
+    const limit = title === 'codex_error' && text === 'subscription_limit';
+    return <section role="alert" className="min-w-0 space-y-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[13px] text-[var(--danger-ink)]">
+      <strong><TriangleAlert size={14} className="mr-2 inline"/>{(!limit && title) || L(ko, 'Error', '오류')}</strong>
+      <p className="whitespace-pre-wrap break-words">{limit ? L(ko, ...subscriptionLimitMessage) : text}</p>
+    </section>;
+  }
   return <WorkStep streaming={streaming} item={item} provider={provider} ko={ko}>{children}</WorkStep>;
 });
 

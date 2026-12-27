@@ -17,6 +17,7 @@ import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../..
 import {
   Countdown,
   formatShortDate,
+  has5hShape, quotaPool,
   maskIdentity,
   providerMeta,
   RelativeTime,
@@ -47,7 +48,17 @@ import {
 } from './botsTypes';
 
 /** Everything the card reads from an account. A new read must be added here and in BotsView. */
-export type BotCardAccount = Pick<PublicAccount, 'id' | 'label' | 'provider' | 'source' | 'enabled' | 'is_active_local'> & { remaining_pct: number | null };
+export type BotCardAccount = Pick<PublicAccount, 'id' | 'label' | 'provider' | 'source' | 'enabled' | 'is_active_local'> & { windows: PublicAccount['windows']; weeklyOnly: boolean };
+
+export function botMeterRemaining(account: BotCardAccount, model?: string | null) {
+  const { windows } = quotaPool(account, account.weeklyOnly, 1, undefined, model);
+  const remaining = (w: PublicAccount['windows'][number]) => w.remaining_percent ?? Infinity;
+  const lowest = Math.min(...windows.map(remaining));
+  if (lowest <= 1) return lowest;
+  if (!windows.length || windows.some(w => w.remaining_percent == null)) return null;
+  const weekly = windows.filter(w => !has5hShape(w));
+  return weekly.length ? Math.min(...weekly.map(remaining)) : lowest;
+}
 
 export interface BotCardProps {
   bot: BotView;
@@ -271,7 +282,7 @@ export const BotCard = memo(function BotCard({
     } | null = null;
 
     for (const acc of candidates) {
-      const rem = acc.remaining_pct;
+      const rem = botMeterRemaining(acc, spec.model);
       const prot = activeProtectedPct(protectedCapacity, acc.provider);
       const surplus = rem !== null ? rem - prot - spec.gate.safety_margin_pct : null;
       if (!best || (surplus ?? -999) > (best.surplus ?? -999)) {
@@ -290,7 +301,7 @@ export const BotCard = memo(function BotCard({
       floorPct: floor,
       admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
     };
-  }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider]);
+  }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider, spec.model]);
 
   const displayName = maskBotName(spec.name, index, presentationMode);
   const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);

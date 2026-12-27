@@ -38,12 +38,49 @@ const PAREN_CADENCE_SUFFIX_RE = /[\s\-_:/·]*\((?:5h|7d|5[- ]hour|7[- ]day|sessi
 const WORD_CADENCE_SUFFIX_RE = /(^|[\s\-_:/·)])(?:five_hour|seven_day|5[-_ ]hour|7[-_ ]day|session|weekly|5h|7d)[\s\-_:/·]*$/i;
 const LEADING_ID_CADENCE_RE = /^(?:five[_-]hour|seven[_-]day|session|weekly)[_-]+/i;
 
-function has5hShape(w: QuotaWindow): boolean {
+export function has5hShape(w: QuotaWindow): boolean {
   return /^five_hour$/i.test(w.id) || (w.window_seconds !== null && w.window_seconds <= 21600) || /5h|session/i.test(w.label);
 }
 
-function hasWeeklyShape(w: QuotaWindow): boolean {
+export function hasWeeklyShape(w: QuotaWindow): boolean {
   return /^seven_day$/i.test(w.id) || (w.window_seconds !== null && w.window_seconds >= 86400) || /weekly|7d/i.test(w.label);
+}
+
+// Keep model-specific limits and the two independent Antigravity pools separate.
+export function quotaPool(account: Pick<PublicAccount, 'provider' | 'windows'>, weeklyOnly: boolean, threshold?: number, now?: number, model?: string | null): { pool?: string; windows: QuotaWindow[] } {
+  const text = (w: QuotaWindow) => `${w.id} ${w.label}`;
+  const windows = account.windows.filter(w => !(weeklyOnly && has5hShape(w)) && !EXTRA_USAGE_RE.test(w.id) && !EXTRA_USAGE_RE.test(w.label));
+  const primary = (w: QuotaWindow) => is5hSessionWindow(w) || isAggregateWeeklyWindow(w);
+  const scope = (name: string) => name.toLowerCase().replace('overage_included', 'fable').match(/sonnet|opus|haiku|fable/)?.[0];
+  if (account.provider === 'claude') {
+    const tag = scope(model ?? '');
+    return { windows: windows.filter(w => scope(text(w)) ? scope(text(w)) === tag : primary(w)) };
+  }
+  if (account.provider === 'codex') {
+    return { windows: windows.filter(w => /spark/i.test(model ?? '') ? /spark/i.test(text(w)) : !w.id.startsWith('codex-add-') && primary(w)) };
+  }
+
+  const family = (name: string) => /gemini/i.test(name) ? 'Gemini' : /claude|3p/i.test(name) || scope(name) ? 'Claude' : undefined;
+  const bucket = (pool: string) => {
+    const meters = windows.filter(w => family(text(w)) === pool);
+    const useModels = !meters.some(has5hShape);
+    return { pool, windows: meters.filter(w => model || has5hShape(w) || hasWeeklyShape(w) || (useModels && w.window_seconds == null)) };
+  };
+  const requested = model && family(model);
+  if (requested) return bucket(requested);
+  const pools = [bucket('Gemini'), bucket('Claude')].filter(p => p.windows.length);
+  const rank = (p: typeof pools[number]) => {
+    const values = p.windows.map(w => {
+      const n = w.remaining_percent;
+      if (now != null && isWindowResetElapsed(w, now)) return threshold == null ? 100 : n != null && n >= 99 ? n : null;
+      return n;
+    });
+    const lowest = Math.min(...values.map(n => n == null || !Number.isFinite(n) ? Infinity : n > 0 && n < 1 ? 1 : Math.round(n)));
+    const limit = threshold ?? 1;
+    if (lowest <= limit) return 2 + limit - lowest;
+    return values.every(Number.isFinite) ? 0 : 1;
+  };
+  return pools.sort((a, b) => rank(a) - rank(b))[0] ?? { windows: windows.filter(primary) };
 }
 
 function windowCadenceRank(w: QuotaWindow): number {

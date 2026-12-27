@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { analyticsRefreshDue, analyticsUpdate, DashboardRefreshWarning, demoCardClickAllowed, needsAccountSetup, reconcileDashboard, toastMessage } from './App';
+import { analyticsRefreshDue, analyticsUpdate, DashboardRefreshWarning, demoCardClickAllowed, latestAutomaticSwitch, needsAccountSetup, reconcileDashboard, toastMessage } from './App';
 import { affectsDashboard, api, invalidateDashboard } from './api';
 import { codexManualCode, oauthCompletion, writeSignInUrl } from './components/AddAccountModal';
 import { reportRange, utilizationKpi } from './components/AlertsStrip';
@@ -112,6 +112,23 @@ test('a successful dashboard poll recovers failed or pre-discovery Usage without
   expect(due()).toBe(false);
 });
 
+describe('automatic account switching', () => {
+  test('only the newest automatic event is shown, even after a later manual switch', () => {
+    const event = { provider: 'claude' as const, timestamp: '2026-12-27T09:00:00Z', outcome: 'skipped' };
+    const manual = { ...event, outcome: 'switched', reason: 'manual', from_label: 'Manual' };
+    const recent = { ...event, reason: 'auto_failover: no_backup', from_account_id: 'secret-id', from_label: 'Work', to_label: null };
+    const status = { enabled_providers: [], recent_events: [manual, recent, { ...manual, reason: 'auto_failover' }] };
+    expect(latestAutomaticSwitch(status, false)).toEqual({ ...event, reason: recent.reason, from_label: 'Work', to_label: null });
+    expect(latestAutomaticSwitch(status, true)).toEqual({ ...event, reason: recent.reason });
+    expect(latestAutomaticSwitch({ ...status, recent_events: [{ ...recent, reason: 'auto_failover: private details', outcome: 'failed' }] }, true))
+      .toEqual({ ...event, outcome: 'failed' });
+    expect(latestAutomaticSwitch({ ...status, recent_events: [manual] }, false)).toBe(undefined);
+    expect(latestAutomaticSwitch({ ...status, recent_events: [{ ...recent, outcome: 'switched', verified: false }] }, true))
+      .toEqual({ ...event, outcome: 'failed' });
+    expect(latestAutomaticSwitch(null, false)).toBe(undefined);
+  });
+});
+
 describe('mixer and timeline resets', () => {
   test('the renewal stays on the card’s local calendar day through midnight', () => {
     const acc = { ...account, next_renewal_iso: '2026-12-31', renewal_days_left: 0 };
@@ -163,6 +180,32 @@ describe('mixer and timeline resets', () => {
     const quota = accountQuota(acc, undefined, now);
     expect(projectQuota(quota, now, now)).toEqual({ five: 100, week: 58, available: 58, closed: false });
     expect(projectQuota(quota, now, now + 60000).available).toBe(0);
+  });
+
+  test('Antigravity selects one pool at the displayed threshold without borrowing missing windows', () => {
+    const week = meter('Claude Weekly', 60, 20);
+    const select = (pct: number, threshold = 5) => accountQuota({ ...account, provider: 'antigravity', session_5h_mode: 'capped',
+      windows: [meter('Gemini 5h', 80, 5), meter('Gemini 5h', pct, 5), week] }, { session_remaining: 80 } as BurnRecommendation, now, threshold);
+    expect(select(5.49).pool).toBe('Claude');
+    expect(select(5.49).five.pct).toBe(null);
+    expect(select(5.5).pool).toBe('Gemini');
+    expect(select(5.5).five.pct).toBe(5.5);
+    expect(select(5.5).week.pct).toBe(null);
+    expect(select(0, 0).pool).toBe('Claude');
+    expect(select(0.3, 0).pool).toBe('Gemini');
+    const pending = { ...account, provider: 'antigravity' as const, session_5h_mode: 'capped' as const,
+      windows: [meter('Gemini 5h', 0, -1), meter('Gemini Weekly', 85, 5), week] };
+    expect(accountQuota(pending, undefined, now, 5).pool).toBe('Claude');
+    const gemini = { ...meter('Gemini Pro', 4, null), window_seconds: null };
+    const claude = { ...meter('Claude Sonnet', 23, null), window_seconds: null };
+    const sparse = (windows: QuotaWindow[]) => accountQuota({ ...pending, windows }, undefined, now, 5);
+    expect(sparse([gemini, claude]).five.pct).toBe(23);
+    expect(sparse([gemini, claude, meter('Gemini 5h', 70, 5)]).five.pct).toBe(70);
+    const split = accountQuota({ ...account, provider: 'antigravity', session_5h_mode: 'capped',
+      windows: [meter('Gemini 5h', 4, null), week] }, undefined, now, 5);
+    expect([split.pool, split.five.pct, split.week.pct]).toEqual(['Claude', null, 60]);
+    expect(availabilityTape([{ ...account, provider: 'antigravity', session_5h_mode: 'capped',
+      windows: [meter('Gemini 5h', 4, null), week] }], now, 15, 5)[2].current.available).toBe(60);
   });
 
   test('Antigravity switches back to the refilled Gemini pool without mixing its windows with Claude', () => {
@@ -228,6 +271,14 @@ describe('quota forms and messages', () => {
       expect(message.includes('private-project')).toBe(false);
       expect(message.includes('Could not write')).toBe(true);
       expect(message.includes('Retry')).toBe(true);
+    }
+  });
+
+  test('the enabled checkbox explains automatic use only for accounts with a login', () => {
+    for (const lang of ['ko', 'en'] as const) for (const has_credentials of [true, false]) {
+      const html = renderToStaticMarkup(createElement(EditAccountModal, { account: { ...account, has_credentials },
+        browsers: [], lang, privacy: false, onClose() {}, onSaved() {} }));
+      expect(html.includes(lang === 'ko' ? '계정 자동 전환을 켜면' : 'Automatic switching can use this account')).toBe(has_credentials);
     }
   });
 

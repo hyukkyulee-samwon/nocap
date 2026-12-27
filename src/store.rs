@@ -1,6 +1,6 @@
 use crate::models::{
     AccountCredentials, AccountRecord, AccountSource, AccountSwitchAuditRecord, AccountUsageLedger, ApiCreditVaultMeta,
-    AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BillingInfo, DailyQuotaDelta,
+    AutoFailoverPatch, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BillingInfo, DailyQuotaDelta,
     NotificationSettings, PersistedStore, PromoEvent, ProviderKind, TelegramSettings,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -165,7 +165,7 @@ impl Store {
         }
     }
 
-    fn read_arc(&self) -> Arc<PersistedStore> { Arc::clone(&*self.inner.data.read().unwrap_or_else(|e| e.into_inner())) }
+    pub(crate) fn read_arc(&self) -> Arc<PersistedStore> { Arc::clone(&*self.inner.data.read().unwrap_or_else(|e| e.into_inner())) }
     pub fn store_path(&self) -> &PathBuf { &self.inner.path }
     pub(crate) fn load_failed(&self) -> bool { self.inner.load_failed.load(Ordering::Acquire) }
     pub async fn snapshot(&self) -> PersistedStore { (*self.read_arc()).clone() }
@@ -350,6 +350,9 @@ impl Store {
             let gone = s.accounts.remove(idx);
             s.merged_account_ids.retain(|old, new| old != id && new != id);
             s.usage_ledger.remove(id);
+            s.manual_switch_holds.retain(|_, held| held != id);
+            s.held_models.retain(|p, _| s.manual_switch_holds.contains_key(p));
+            s.switch_reports.remove(id);
             s.api_credit_vaults.remove(id);
             s.active_api_accounts.retain(|_, v| v != id);
             // A manual entry holds no login: it neither keeps one importable nor has one to keep away.
@@ -379,14 +382,73 @@ impl Store {
         self.read_arc().is_removed_login(provider, external_id, email)
     }
 
-    pub async fn record_switch_audit(&self, mut record: AccountSwitchAuditRecord) -> Result<bool, String> {
+    #[allow(dead_code)]
+    pub async fn record_switch_audit(&self, record: AccountSwitchAuditRecord) -> Result<bool, String> {
+        self.record_switch(record, false, None).await
+    }
+
+    pub async fn record_switch(&self, record: AccountSwitchAuditRecord, hold: bool, key: Option<(String, i64)>) -> Result<bool, String> {
+        self.record_login_switch(record, hold, key, None).await
+    }
+
+    pub async fn record_login_switch(&self, mut record: AccountSwitchAuditRecord, hold: bool, report_key: Option<(String, i64)>, model: Option<&str>) -> Result<bool, String> {
         self.mutate_if(|s| {
             // An account deleted while the switch was running must not be named again.
             let gone = |id: &Option<String>| id.as_ref().is_some_and(|id| !s.accounts.iter().any(|a| a.id == *id));
             if gone(&record.from_account_id) { (record.from_account_id, record.from_label) = (None, None); }
             if gone(&record.to_account_id) { (record.to_account_id, record.to_label) = (None, None); }
+            if record.outcome == "switched" {
+                s.manual_switch_holds.remove(&record.provider);
+                s.held_models.remove(&record.provider);
+                if hold && let Some(id) = &record.to_account_id {
+                    s.manual_switch_holds.insert(record.provider, id.clone());
+                    if let Some(m) = model { s.held_models.insert(record.provider, m.to_owned()); }
+                }
+            }
+            let mut notify = report_key.is_none() || s.notifications.enabled;
+            if let (Some((pool, reset)), Some(id)) = (report_key, &record.from_account_id) {
+                let reports = s.switch_reports.entry(id.clone()).or_default();
+                let key = format!("{}:{pool}", record.outcome);
+                let sent = format!("sent:{key}");
+                // Providers adjust reset estimates. Keep the original deadline until the window ends.
+                let learned_reset = reset != 0 && reports.get(&key) == Some(&0);
+                let new_case = reports.get(&key).is_none_or(|&old|
+                    old != reset && old != 0 && old <= record.timestamp.timestamp());
+                if new_case {
+                    reports.insert(key, reset);
+                    reports.remove(&sent);
+                } else if learned_reset {
+                    reports.insert(key, reset);
+                }
+                notify &= !reports.contains_key(&sent);
+                if notify { reports.insert(sent, reset); }
+                let changed = new_case || s.switch_audit.iter().rev().find(|r| r.provider == record.provider)
+                    .is_none_or(|r| r.outcome != record.outcome || r.from_account_id != record.from_account_id
+                        || r.to_account_id != record.to_account_id || r.reason != record.reason);
+                let retry = !changed && record.outcome == "failed" && record.to_account_id.is_some();
+                if changed { s.push_switch_audit(record); }
+                else if retry { s.record_switch_audit(record); }
+                return (notify, changed || retry || learned_reset || notify);
+            }
             let changed = s.record_switch_audit(record);
-            (changed, changed)
+            (changed && notify, changed)
+        }).await
+    }
+
+    pub async fn clear_switch_reports(&self, recovered: &[String]) -> Result<(), String> {
+        self.mutate_if(|s| {
+            let before = s.switch_reports.len();
+            for id in recovered { s.switch_reports.remove(id); }
+            ((), before != s.switch_reports.len())
+        }).await
+    }
+
+    pub async fn clear_switch_hold(&self, provider: ProviderKind, id: &str) -> Result<(), String> {
+        self.mutate_if(|s| {
+            if s.manual_switch_holds.get(&provider).is_none_or(|held| held != id) { return ((), false); }
+            s.manual_switch_holds.remove(&provider);
+            s.held_models.remove(&provider);
+            ((), true)
         }).await
     }
 
@@ -470,29 +532,41 @@ impl Store {
         let _guard = self.lock_failover_policy().await;
         self.mutate(|s| { s.protected_capacity = by_provider.clone(); by_provider }).await
     }
-    pub async fn update_auto_failover(&self, v: AutoFailoverSettings) -> Result<AutoFailoverSettings, String> {
+    pub async fn update_preferences(&self, menu: Option<String>, interval: Option<u32>, patch: Option<AutoFailoverPatch>, legacy: Option<bool>) -> Result<AutoFailoverSettings, String> {
         let _guard = self.lock_failover_policy().await;
+        if self.load_failed() { return Err("account_store_unavailable".into()); }
         self.mutate(|s| {
-            s.auto_failover = v.clone();
-            s.auto_failover_codex = v.provider_enabled(ProviderKind::Codex);
-            v
+            if let Some(mode) = menu {
+                s.menu_bar_mode = match mode.as_str() { "overall" | "providers" | "cook_first" | "urgent_reset" => mode, _ => "overall".into() };
+            }
+            if let Some(mins) = interval { s.sync_interval_mins = match mins { 5 | 10 | 15 | 30 => mins, _ => 10 }; }
+            let cfg = &mut s.auto_failover;
+            if let Some(p) = patch {
+                if let Some(v) = p.enabled { cfg.enabled = v; }
+                if let Some(v) = p.codex { cfg.codex = v; }
+                if let Some(v) = p.claude { cfg.claude = v; }
+                if let Some(v) = p.antigravity { cfg.antigravity = v; }
+                if let Some(v) = p.threshold_percent { cfg.threshold_percent = v; }
+            } else if let Some(v) = legacy {
+                if v && !cfg.enabled { cfg.claude = false; cfg.antigravity = false; }
+                cfg.codex = v;
+                if v || !cfg.claude && !cfg.antigravity { cfg.enabled = v; }
+            }
+            s.auto_failover_codex = cfg.provider_enabled(ProviderKind::Codex);
+            cfg.clone()
         }).await
     }
+
+    pub async fn update_auto_failover(&self, patch: AutoFailoverPatch) -> Result<AutoFailoverSettings, String> {
+        self.update_preferences(None, None, Some(patch), None).await
+    }
+
+    #[cfg(test)]
     pub async fn set_auto_failover_codex(&self, v: bool) -> Result<bool, String> {
-        let _guard = self.lock_failover_policy().await;
-        self.mutate(|s| {
-            s.auto_failover.codex = v;
-            if v { s.auto_failover.enabled = true; }
-            else if !s.auto_failover.claude && !s.auto_failover.antigravity { s.auto_failover.enabled = false; }
-            s.auto_failover_codex = s.auto_failover.provider_enabled(ProviderKind::Codex);
-            s.auto_failover_codex
-        }).await
+        Ok(self.update_preferences(None, None, None, Some(v)).await?.codex)
     }
     pub async fn update_telegram(&self, v: TelegramSettings) -> Result<TelegramSettings, String> { self.mutate(|s| { s.telegram = v.clone(); v }).await }
-    pub async fn set_menu_bar_mode(&self, mode: String) -> Result<String, String> {
-        let v = match mode.as_str() { "overall" | "providers" | "cook_first" | "urgent_reset" => mode, _ => "overall".into() };
-        self.mutate(|s| { s.menu_bar_mode = v.clone(); v }).await
-    }
+    #[cfg(test)]
     pub async fn set_sync_interval_mins(&self, mins: u32) -> Result<u32, String> {
         let v = match mins { 5 | 10 | 15 | 30 => mins, _ => 10 };
         self.mutate(|s| { s.sync_interval_mins = v; v }).await
@@ -720,6 +794,7 @@ fn merge_synced_billing(ex: &mut BillingInfo, synced: &BillingInfo) {
     };
     if merge_billing {
         ex.renewal_day = synced.renewal_day;
+        ex.subscription_ends_at = synced.subscription_ends_at;
         ex.sync_auto_renew(synced.auto_renew, false);
         ex.renewal_source = synced.renewal_source.clone();
         if ex.auto_renew || synced.next_renewal_date.is_some() {
@@ -795,6 +870,7 @@ fn fill_account_gaps(keep: &mut AccountRecord, dup: &AccountRecord) {
         a.renewal_day = b.renewal_day;
         a.next_renewal_date = b.next_renewal_date.clone();
         a.renewal_source = b.renewal_source.clone();
+        a.subscription_ends_at = b.subscription_ends_at;
         // Whether the plan renews or ends on that date belongs to the date.
         if b.renewal_day.is_some() || b.next_renewal_date.is_some() { a.sync_auto_renew(b.auto_renew, false); }
     }
@@ -837,6 +913,8 @@ fn move_account_history(s: &mut PersistedStore, old: &str, new: &str) {
         }
     }
     // `delete_account` takes the name of a deleted account out of the switch history by its id.
+    for held in s.manual_switch_holds.values_mut() { if held == old { *held = new.to_owned(); } }
+    if let Some(reports) = s.switch_reports.remove(old) { s.switch_reports.entry(new.to_owned()).or_insert(reports); }
     for r in &mut s.switch_audit {
         for id in [&mut r.from_account_id, &mut r.to_account_id] { if id.as_deref() == Some(old) { *id = Some(new.to_owned()); } }
     }
@@ -958,6 +1036,7 @@ pub fn record_account_usage_delta(ledgers: &mut HashMap<String, AccountUsageLedg
             // the same window means a larger plan, so only the baseline moves.
             if definite_new_week || (shifted_forward && curr_used < prev) { delta = curr_used; }
             else if curr_used > prev + 0.05 { delta = curr_used - prev; }
+            else if curr_used > prev { return; }
         }
     }
     entry.last_weekly_used_pct = Some(curr_used);
@@ -1438,6 +1517,17 @@ mod tests {
     }
 
     #[test]
+    fn small_usage_samples_accumulate_with_fast_polling() {
+        let now = Utc::now();
+        let mut ledgers = HashMap::new();
+        for used in [94.44, 94.48, 94.52] {
+            record_account_usage_delta(&mut ledgers, &make_acc(used, now + Duration::days(3)), now);
+        }
+        let total = ledgers["test-claude"].daily_deltas.iter().map(|d| d.used_pct_delta).sum::<f64>();
+        assert!((total - 0.08).abs() < 0.001);
+    }
+
+    #[test]
     fn quota_delta_tracks_resets_fable_and_reset_shifts() {
         let now = Utc::now();
         let mut ledgers = HashMap::new();
@@ -1557,6 +1647,7 @@ mod tests {
         let acc = login("local", ProviderKind::Codex, AccountSource::LocalAuto, Some("ws"));
         assert!(!store.save_discovered_account(acc, None, true).await.unwrap());
         assert!(store.load_failed());
+        assert!(store.update_auto_failover(Default::default()).await.is_err());
         assert_eq!(std::fs::read(store.store_path()).unwrap(), b"{");
         std::fs::remove_dir_all(dir).unwrap();
     }

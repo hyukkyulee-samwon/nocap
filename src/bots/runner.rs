@@ -485,17 +485,16 @@ pub(super) async fn execute_bot_run_inner(
     #[cfg(unix)]
     cmd.process_group(0);
 
+    let subscription = manager.filter(|_| !requires_api_credit_proxy(&req.bot));
     // Worktree creation and persistence can outlast a local account switch.
-    if let Some(manager) = manager
-        && !requires_api_credit_proxy(&req.bot)
-        && !manager.principal_still_matches(&req).await
+    if let Some(manager) = subscription && !manager.principal_still_matches(&req).await
     {
         if let Some(wt) = worktree_ctx {
             cleanup_worktree_verified_async(wt.wt_root, Some(wt.expected_gitfile)).await;
         }
         return finish_early(
             &req, started_at, started_mono, BotRunOutcome::Failed,
-            "Local CLI login changed before launch. Run the gate again.".to_owned(), false,
+            "Local CLI quota or login changed before launch. Run the gate again.".to_owned(), false,
         );
     }
     let spawn_result = cmd.spawn();
@@ -677,6 +676,11 @@ pub(super) async fn execute_bot_run_inner(
         max_output_bytes,
     );
     let mut total_redactions = stdout_hits.saturating_add(stderr_hits) as usize;
+
+    if outcome == BotRunOutcome::Failed && let Some(m) = subscription && let Some(id) = &req.account_id
+        && stderr_text.lines().any(subscription_limit_diagnostic) {
+        m.host.report_login_limit(req.provider, id, req.bot.model.as_deref());
+    }
 
     // Refine transient_failure for auth/config failures reported by the CLI. All of stderr counts,
     // even what the combined text had no room for.
@@ -1629,6 +1633,19 @@ fn build_run_summary(
         }
         BotRunOutcome::SkippedByGate => "Skipped by quota gate.".to_owned(),
     }
+}
+
+fn subscription_limit_diagnostic(line: &str) -> bool {
+    let line = line.trim().to_ascii_lowercase();
+    ["error: usage limit", "error: you've hit your usage limit", "error: you've hit your session limit",
+        "error: quota exceeded", "error: individual quota reached"].iter().any(|s| line.starts_with(s))
+}
+
+#[test]
+fn only_cli_diagnostics_report_quota() {
+    assert!(subscription_limit_diagnostic("ERROR: You've hit your usage limit."));
+    assert!(!subscription_limit_diagnostic("tool output: ERROR: usage limit"));
+    assert!(!subscription_limit_diagnostic("HTTP 429"));
 }
 
 fn looks_like_auth_or_config_error(text: &str) -> bool {

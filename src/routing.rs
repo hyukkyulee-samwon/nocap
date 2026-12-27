@@ -98,7 +98,57 @@ struct Pool<'a> {
     now: Option<DateTime<Utc>>,
 }
 
-impl Pool<'_> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SwitchLimit<'a> {
+    pub percent: u8,
+    pub window: &'a QuotaWindow,
+}
+
+pub(crate) struct SwitchQuota<'a> {
+    pub limit: Option<SwitchLimit<'a>>,
+    pub lowest: Option<SwitchLimit<'a>>,
+    pub remaining: Option<f64>,
+}
+
+// AccountCard hides resetting meters and displays positive fractions below one as <1%.
+fn switch_reading(w: &QuotaWindow, now: Option<DateTime<Utc>>) -> Option<f64> {
+    w.remaining_percent.filter(|n| (0.0..=100.0).contains(n) && !now.is_some_and(|t| w.is_elapsed_at(t) && *n < 99.0))
+}
+
+pub(crate) fn displayed_percent(raw: f64) -> u8 {
+    if raw > 0.0 && raw < 1.0 { 1 } else { raw.round() as u8 }
+}
+
+impl SwitchLimit<'_> {
+    pub fn display(self) -> String {
+        if self.window.remaining_percent.is_some_and(|p| p > 0.0 && p < 1.0) { "<1%".into() }
+        else { format!("{}%", self.percent) }
+    }
+}
+
+impl<'a> Pool<'a> {
+    fn switch_remaining(&self) -> Option<f64> {
+        self.windows.iter().map(|w| switch_reading(w, self.now)).try_fold(100.0_f64, |n, p| Some(n.min(p?)))
+            .filter(|_| !self.windows.is_empty())
+    }
+
+    fn lowest_meter(&self) -> Option<SwitchLimit<'a>> {
+        self.windows.iter().copied().filter_map(|window| {
+            let raw = switch_reading(window, self.now)?;
+            let percent = displayed_percent(raw);
+            Some(SwitchLimit { percent, window })
+        }).min_by_key(|m| (m.percent, &m.window.id))
+    }
+
+    fn switch_quota(&self, threshold: u8) -> SwitchQuota<'a> {
+        let meter = self.lowest_meter();
+        SwitchQuota {
+            limit: meter.filter(|m| m.percent <= threshold),
+            lowest: meter,
+            remaining: self.switch_remaining(),
+        }
+    }
+
     fn remaining(&self) -> Option<f64> {
         if self.windows.is_empty() {
             return None;
@@ -166,18 +216,63 @@ impl Pool<'_> {
     }
 }
 
-fn model_pool<'a>(
+pub(crate) fn switch_for_model<'a>(acc: &'a AccountRecord, threshold: u8, now: DateTime<Utc>, model: Option<&str>) -> SwitchQuota<'a> {
+    let model = model.filter(|_| acc.provider != ProviderKind::Antigravity);
+    select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, Some(now), Some(threshold)).switch_quota(threshold)
+}
+
+/// What is left in the scope of `model`. `None` when the readings do not show it.
+pub(crate) fn scope_remaining(acc: &AccountRecord, model: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
+    let pool = select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, Some(now), Some(0));
+    pool.switch_remaining().filter(|_| model.is_none() || pool.label != Some("Claude"))
+}
+
+pub(crate) fn public_switch_quota_at<'a>(acc: &'a PublicAccount, threshold: u8, now: DateTime<Utc>, model: Option<&str>) -> SwitchQuota<'a> {
+    select_pool(acc.provider, &acc.windows, acc.session_5h_mode, model, Some(now), Some(threshold)).switch_quota(threshold)
+}
+
+pub(crate) fn switch_display(provider: ProviderKind, windows: &[QuotaWindow], mode: Option<Session5hMode>, settings: &AutoFailoverSettings, model: Option<&str>) -> String {
+    let threshold = if settings.provider_enabled(provider) { settings.threshold_percent } else { DEFAULT_SWITCH_THRESHOLD };
+    select_pool(provider, windows, mode, model, Some(Utc::now()), Some(threshold))
+        .lowest_meter().map_or_else(|| "—".into(), SwitchLimit::display)
+}
+
+pub(crate) fn antigravity_windows(windows: &[QuotaWindow], threshold: u8, now: DateTime<Utc>) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+    let pool = select_pool(ProviderKind::Antigravity, windows, None, None, Some(now), Some(threshold));
+    let tightest = |weekly| pool.windows.iter().copied()
+        .filter(|w| is_aggregate_weekly_window(w) == weekly)
+        .min_by(|a, b| a.effective_remaining_pct_at(now).unwrap_or(101.).total_cmp(&b.effective_remaining_pct_at(now).unwrap_or(101.)));
+    (tightest(false), tightest(true))
+}
+
+pub(crate) fn spare_remaining(provider: ProviderKind, windows: &[QuotaWindow], mode: Option<Session5hMode>, model: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
+    let available = |model| {
+        let pool = select_pool(provider, windows, mode, model, Some(now), Some(0));
+        if provider == ProviderKind::Claude && mode == Some(Session5hMode::Capped)
+            && !pool.windows.iter().any(|w| is_primary_5h_window(w)) { return None; }
+        pool.switch_remaining()
+    };
+    if provider == ProviderKind::Antigravity && windows.iter().any(|w| ag_pool(w).is_some()) {
+        return [available(Some("gemini")), available(Some("claude"))].into_iter().flatten().max_by(f64::total_cmp);
+    }
+    let general = available(None)?;
+    Some(if model.is_some() { general.min(available(model)?) } else { general })
+}
+
+fn select_pool<'a>(
     provider: ProviderKind,
     windows: &'a [QuotaWindow],
     mode: Option<Session5hMode>,
     model: Option<&str>,
     now: Option<DateTime<Utc>>,
+    switch_threshold: Option<u8>,
 ) -> Pool<'a> {
     let model = model.map(str::trim).filter(|s| !s.is_empty());
-    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w);
+    let primary = |w: &QuotaWindow| is_primary_5h_window(w) || is_aggregate_weekly_window(w) || w.id == "cli-main";
     let usable = windows.iter().filter(|w| {
         !(mode == Some(Session5hMode::WeeklyOnly) && is_primary_5h_window(w))
             && !advisor::contains_ascii_icase(&w.label, "extra usage")
+            && !w.id.eq_ignore_ascii_case("claude-extra-usage")
     });
     let make = |label, windows: Vec<_>| Pool {
         label: Some(label),
@@ -188,13 +283,15 @@ fn model_pool<'a>(
     match provider {
         ProviderKind::Antigravity => {
             let family = |name| {
+                let session = usable.clone().any(|w| ag_pool(w) == Some(name) && is_primary_5h_window(w));
                 make(
                     name,
                     usable
                         .clone()
                         .filter(|w| {
                             ag_pool(w) == Some(name)
-                                && (primary(w) || w.window_seconds.is_none_or(|s| s <= 21_600 || s >= 86_400))
+                                && (primary(w) || !session && w.window_seconds.is_none()
+                                    || switch_threshold.is_none() && w.window_seconds.is_none_or(|s| s <= 21_600 || s >= 86_400))
                         })
                         .collect(),
                 )
@@ -217,15 +314,16 @@ fn model_pool<'a>(
                 .into_iter()
                 .filter(|p| !p.windows.is_empty())
                 .min_by_key(|p| {
-                    if p.has_depleted_window() {
-                        2
-                    } else {
-                        match p.remaining() {
-                            Some(v) if v > EMPTY_PCT => 0,
-                            None => 1,
-                            _ => 2,
-                        }
+                    // A zero in just one pool must not relax the early-switch minimum.
+                    if let Some(threshold) = switch_threshold {
+                        let q = p.switch_quota(threshold);
+                        return match q.limit {
+                            Some(limit) => (2, std::cmp::Reverse(limit.percent)),
+                            None => (u8::from(q.remaining.is_none()), std::cmp::Reverse(0)),
+                        };
                     }
+                    let rank = if p.has_depleted_window() { 2 } else { u8::from(p.remaining().is_none()) };
+                    (rank, std::cmp::Reverse(0))
                 })
                 .unwrap_or_default()
         }
@@ -293,7 +391,7 @@ fn model_pool<'a>(
 }
 
 pub(crate) fn default_pool_has_usable_reset(acc: &PublicAccount, now: DateTime<Utc>) -> bool {
-    model_pool(acc.provider, &acc.windows, acc.session_5h_mode, None, Some(now))
+    select_pool(acc.provider, &acc.windows, acc.session_5h_mode, None, Some(now), None)
         .has_usable_reset(acc, now)
 }
 
@@ -310,7 +408,7 @@ pub fn resolve_model_quota_at(
     requested_model: Option<&str>,
     now: DateTime<Utc>,
 ) -> AccountModelQuota {
-    model_pool(acc.provider, &acc.windows, acc.session_5h_mode, requested_model, Some(now)).quota()
+    select_pool(acc.provider, &acc.windows, acc.session_5h_mode, requested_model, Some(now), None).quota()
 }
 
 /// Percentages exactly as last synced, for bots::gate, which reads the raw windows itself.
@@ -319,7 +417,7 @@ pub fn resolve_record_model_quota(
     acc: &AccountRecord,
     requested_model: Option<&str>,
 ) -> AccountModelQuota {
-    model_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, None).quota()
+    select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, None, None).quota()
 }
 
 pub fn resolve_record_model_quota_at(
@@ -327,7 +425,7 @@ pub fn resolve_record_model_quota_at(
     requested_model: Option<&str>,
     now: DateTime<Utc>,
 ) -> AccountModelQuota {
-    model_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, Some(now)).quota()
+    select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), requested_model, Some(now), None).quota()
 }
 
 #[allow(dead_code, reason = "Host failover entry point")]
@@ -483,12 +581,13 @@ fn candidate<'a>(
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty());
-    let pool = model_pool(
+    let pool = select_pool(
         account.provider,
         &account.windows,
         account.session_5h_mode,
         model,
         Some(dash.generated_at),
+        None,
     );
     if model.is_some() && pool.windows.is_empty() {
         return None;
@@ -732,7 +831,7 @@ pub fn simulate_dashboard_at_offset(
                 && plan.selected.as_ref().is_none_or(|r| a.id == r.account_id)
         });
         let pool = acc
-            .map(|a| model_pool(provider, &a.windows, a.session_5h_mode, None, Some(simulated_at)))
+            .map(|a| select_pool(provider, &a.windows, a.session_5h_mode, None, Some(simulated_at), None))
             .unwrap_or_default();
         let (session_5h_pct, weekly_7d_pct) = pool.gauges();
         let next_reset_label = pool

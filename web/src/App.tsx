@@ -1,7 +1,7 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Search, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
-import { api, invalidateDashboard, type RelayPreviewRequest } from './api';
+import { api, HttpError, invalidateDashboard, type RelayPreviewRequest } from './api';
 import type { BotsNavigation } from './components/bots/botsTypes';
 import type { BotDraftSnapshot } from './components/bots/BotEditorModal';
 import type { BillingSyncResult } from './components/EditAccountModal';
@@ -74,7 +74,7 @@ type LiveAlert = Omit<LiveNotification, 'action'> & { action?: string; tone: 'ok
 declare global {
   interface Window {
     __nocapNativeGoogleBilling?: boolean; __nocapNativeClaudeBilling?: boolean; __nocapNativeApiCreditBalance?: boolean;
-    __nocapOpenSettings?: (tab?: SettingsTab, checkUpdate?: boolean) => void;
+    __nocapOpenSettings?: (tab?: SettingsTab | 'autoFailover', checkUpdate?: boolean) => void;
     __nocapOpenNotifications?: () => void;
     __nocapOpenCommandPalette?: () => void;
     __nocapOnLiveNotifications?: (items: LiveNotification[]) => void;
@@ -210,6 +210,17 @@ const PaceMarkerPopover = memo(function PaceMarkerPopover({ lang }: { lang: Lang
 
 const alias =(index: number) => 'AGENT ' + String(index + 1).padStart(2, '0');
 
+// Capture the result before presentation mode drops the audit log. Never forward IDs or error text.
+export function latestAutomaticSwitch(status: DashboardResponse['auto_failover_status'], privacy: boolean) {
+  const event = status?.recent_events?.find(e => e.reason?.startsWith('auto_failover'));
+  if (!event) return;
+  const { timestamp, provider, from_label, to_label } = event;
+  const outcome = event.outcome === 'switched' && event.verified === false ? 'failed' : event.outcome;
+  const result = { timestamp, provider, outcome,
+    ...(outcome === 'skipped' && event.reason === 'auto_failover: no_backup' ? { reason: event.reason } : {}) };
+  return privacy ? result : { ...result, from_label, to_label };
+}
+
 // Project display-only data before passing it to dashboard panels, including tooltips.
 function demoDashboard(data: DashboardResponse, lang: Lang): DashboardResponse {
   const labels = new Map(data.accounts.map((a, i) => [a.id, alias(i)]));
@@ -283,8 +294,8 @@ function bodyMentionsAccount(body: string, account?: string | null): boolean {
   return masked.length > 0 && body.includes(masked);
 }
 
-const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory }: {
-  data: DashboardResponse | null; lang: Lang; privacy: boolean; presentationMode: boolean; onOpenHistory: () => void;
+const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory, onSwitch }: {
+  data: DashboardResponse | null; lang: Lang; privacy: boolean; presentationMode: boolean; onOpenHistory: () => void; onSwitch: () => void;
 }) {
   const t = tr(lang);
   const [liveAlert, setLiveAlert] = useState<(LiveAlert & { stickyOutcome?: boolean }) | null>(null);
@@ -338,12 +349,13 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
     window.__nocapOnLiveNotifications = items => {
       // Native drains oldest first. Prefer the newest reset in a mixed batch.
       const fresh = items.filter(item => !seen.current.has(item.id)).reverse();
+      if (fresh.some(n => n.action === 'open_account_switching')) onSwitch();
       const item = fresh.find(n => resetAlert.test(n.title + ' ' + n.action)) ?? fresh[0];
       if (item) showNotification(item, Date.now());
       for (const n of fresh) seen.current.add(n.id);
     };
     return () => { delete window.__nocapOnLiveNotifications; };
-  }, [showNotification]);
+  }, [showNotification, onSwitch]);
 
   useEffect(() => {
     if (!data) return;
@@ -395,7 +407,7 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
 
   if (presentationMode || !liveAlert) return null;
   // Mask at render time so either privacy switch also protects a banner already on screen.
-  const { title, body } = notificationPreview(liveAlert, privacy);
+  const { title, body } = notificationPreview(liveAlert, privacy, lang === 'ko');
   const safe = privacy ? notificationMasker([
     ...(data?.accounts.map(a => a.label) ?? []), status?.last_attempt_account_label, status?.next_account_label,
   ]) : (text: string) => text;
@@ -421,7 +433,7 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
   );
 });
 
-interface ConfirmState{ title: string; body: string; confirmLabel: string; danger?: boolean; onConfirm: () => Promise<void> }
+interface ConfirmState{ title: string; body: string; confirmLabel: string; danger?: boolean; suggestion?: boolean; onConfirm: () => Promise<void> }
 
 export function autoRenewToast(label: string, autoRenew: boolean, lang: Lang) {
   const t = tr(lang);
@@ -490,6 +502,27 @@ export function relayCompletion(current: RelayPreviewRequest | null, source: Rel
     : t('릴레이 대화를 시작하지 못했습니다.', 'Could not start the relay chat.') } as const;
 }
 
+// A dropped PATCH can still be waiting for the store to flush when the tab reloads.
+const SWITCH_SAVE = 'nocap-pending-switch-settings';
+type SwitchSave = { until: number; patch: Partial<AutoFailoverSettings> };
+function pendingSwitchSave() {
+  let pending: SwitchSave | undefined;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(SWITCH_SAVE) ?? 'null');
+    if (saved?.until > Date.now() && saved.patch) pending = saved;
+  } catch { /* storage disabled */ }
+  return {
+    get current() { return pending; },
+    set current(value: SwitchSave | undefined) {
+      pending = value;
+      try {
+        if (value) sessionStorage.setItem(SWITCH_SAVE, JSON.stringify(value));
+        else sessionStorage.removeItem(SWITCH_SAVE);
+      } catch { /* keep the in-window value */ }
+    },
+  };
+}
+
 /** Native navigation closes every layer above the views so the destination stays visible.
  * A plain view change preserves typed input in Add Account, Edit Account and relay review.
  * In demo mode those dialogs only show a notice, so they close too. */
@@ -530,6 +563,7 @@ export default function App() {
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [analytics, setAnalytics] = useState<UsageAnalytics | null>(null);
   const displayData = useMemo(() => presentationMode && data ? demoDashboard(data, lang) : data, [data, presentationMode, lang]);
+  const poolThreshold = data?.auto_failover?.enabled && data.auto_failover.antigravity ? data.auto_failover.threshold_percent : undefined;
   const displayAnalytics = useMemo(() => presentationMode && analytics ? {
     ...analytics,
     by_account: analytics.by_account?.map((a, i) => ({ ...a, label: alias(i), email: null })),
@@ -555,7 +589,7 @@ export default function App() {
   const [remoteBadge, setRemoteBadge] = useState<'online' | 'waiting' | 'off' | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | 'autoFailover'>('general');
   const [autoCheckUpdateSeq, setAutoCheckUpdateSeq] = useState(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
@@ -568,6 +602,9 @@ export default function App() {
   const [pendingApiSessionLaunch, setPendingApiSessionLaunch] = useState<{ provider: ProviderKind; accountId: string; seq: number; commandId: string } | null>(null);
   const [pendingSwitchAccountId, setPendingSwitchAccountId] = useState<string | null>(null);
   const [apiKeySetupTarget, setApiKeySetupTarget] = useState<{ accountId: string; seq: number } | null>(null);
+  const [switchFeedback, setSwitchFeedback] = useState('');
+  const [switchSave] = useState(pendingSwitchSave);
+  const [switchUnconfirmed, setSwitchUnconfirmed] = useState(!!switchSave.current);
   const [toast, setToast] = useState<string | null>(null);
   // A detailed error shown before masking may quote a prompt or other private text.
   useLayoutEffect(() => { if (privacy) setToast(null); }, [privacy]);
@@ -577,7 +614,7 @@ export default function App() {
   const refs = useRef({
     analyticsSeq: 0, analyticsRange, analyticsRollback: null as AnalyticsRange | null,
     analyticsReport: null as UsageAnalytics | null, analyticsPending: false, analyticsRetryAt: 0,
-    dashboardSeq: 0, lastFetch: 0, activating: false,
+    dashboardSeq: 0, dashboardAt: 0, savedSwitch: undefined as DashboardResponse['auto_failover'], lastFetch: 0, activating: false,
     refreshingAll: false, discovering: false,
     starting5h: new Map<string, Set<string>>(), toastTimer: null as number | null,
     autoStartTimer: null as number | null, nativeNav: false, apiPinLock: false, handoffSeq: 0,
@@ -603,7 +640,7 @@ export default function App() {
   const jumpToAnalytics = useCallback(() => document.getElementById('nocap-analytics-anchor')?.scrollIntoView({
     behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start',
   }), []);
-  const openSettings = useCallback((tab?: SettingsTab, checkUpdate = false) => {
+  const openSettings = useCallback((tab?: SettingsTab | 'autoFailover', checkUpdate = false) => {
     setCmdkOpen(false);
     const count = accountsRef.current?.length ?? setupStatus?.accounts_count ?? 1;
     setSettingsTab(tab ?? (count === 0 && !data?.account_store_unavailable ? 'setup' : 'general'));
@@ -650,32 +687,71 @@ export default function App() {
     refreshAnalytics();
   }, [refreshAnalytics]);
 
-  const applyDashboard = useCallback((next: DashboardResponse) => {
-    ++refs.current.dashboardSeq;
-    refs.current.lastFetch = Date.now();
-    setData(prev => reconcileDashboard(prev, next));
-    setLoading(false);
-    setLoadError(null);
-  }, []);
-
-  const loadDashboard = useCallback(async (): Promise<void> => {
-    const seq = ++refs.current.dashboardSeq;
+  const dashboardRead = useRef<{ seq: number; lang: Lang; promise: Promise<DashboardResponse | undefined> } | null>(null);
+  const readDashboard = useCallback(async (seq: number): Promise<DashboardResponse | undefined> => {
     refs.current.lastFetch = Date.now();
     try {
       const res = await api.getDashboard(lang);
       if (seq !== refs.current.dashboardSeq) return;
+      refs.current.dashboardAt = Date.parse(res.generated_at);
+      refs.current.savedSwitch = undefined;
+      const pending = switchSave.current;
+      if (!pending || Date.now() >= pending.until || Object.entries(pending.patch).every(([k, v]) => res.auto_failover?.[k as keyof AutoFailoverSettings] === v)) {
+        if (pending) switchSave.current = undefined;
+        setSwitchUnconfirmed(false);
+        setSwitchFeedback('');
+      }
       setData(prev => reconcileDashboard(prev, res));
       setLoadError(null);
       if (analyticsRefreshDue(refs.current, res, Date.now())) refreshAnalytics();
+      return res;
     } catch (e) {
       if (seq !== refs.current.dashboardSeq) return;
-      if (e instanceof DOMException && e.name === 'AbortError') return loadDashboard();
+      if (e instanceof DOMException && e.name === 'AbortError') return await readDashboard(seq);
       console.error(e);
       setLoadError(e instanceof Error ? e.message : 'Failed to connect to nocap server');
     } finally {
+      if (dashboardRead.current?.seq === seq) dashboardRead.current = null;
       if (seq === refs.current.dashboardSeq) setLoading(false);
     }
-  }, [lang, refreshAnalytics]);
+  }, [lang, refreshAnalytics, switchSave]);
+
+  const loadDashboard = useCallback(() => {
+    // A poll joining a suggestion or settings check shares its result and sequence.
+    const read = dashboardRead.current;
+    if (read?.seq === refs.current.dashboardSeq && read.lang === lang) return read.promise;
+    const seq = ++refs.current.dashboardSeq;
+    const promise = readDashboard(seq);
+    dashboardRead.current = { seq, lang, promise };
+    return promise;
+  }, [lang, readDashboard]);
+
+  const applyDashboard = useCallback((next: DashboardResponse) => {
+    // Mutations and API Studio can deliver a snapshot after a newer poll or settings save.
+    const { dashboardAt, savedSwitch } = refs.current;
+    const at = Date.parse(next.generated_at);
+    if (at < dashboardAt || (savedSwitch && reuseIfUnchanged(savedSwitch, next.auto_failover) !== savedSwitch)) {
+      void loadDashboard();
+      return;
+    }
+    ++refs.current.dashboardSeq;
+    refs.current.dashboardAt = at;
+    refs.current.lastFetch = Date.now();
+    setData(prev => reconcileDashboard(prev, next));
+    setLoading(false);
+    setLoadError(null);
+  }, [loadDashboard]);
+
+  const refreshSwitch = useCallback(() => {
+    invalidateDashboard();
+    dashboardRead.current = null;
+    return loadDashboard();
+  }, [loadDashboard]);
+
+  const openAutoFailover = useCallback(() => {
+    void refreshSwitch();
+    openSettings('autoFailover');
+  }, [openSettings, refreshSwitch]);
 
   const refreshAfterAccountChange = useCallback(() => {
     setApiCreditRevision(r => r + 1);
@@ -779,6 +855,9 @@ export default function App() {
   }, []);
 
   useEffect(() => { void loadDashboard(); }, [loadDashboard]);
+  useEffect(() => {
+    if (setupOpen && settingsTab === 'general') void loadDashboard();
+  }, [setupOpen, settingsTab, loadDashboard]);
   useEffect(() => { refreshAnalytics(); }, []);
 
   const hasPendingIdle5h = useMemo(() => {
@@ -811,7 +890,7 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [trigger, hasImminentAutoRedeem, redeemClock]);
 
-  const pollMs = hasImminentAutoRedeem ? 5_000 : hasPendingIdle5h ? 6_000 : 30_000;
+  const pollMs = switchUnconfirmed ? 1_000 : hasImminentAutoRedeem || data?.auto_failover?.enabled ? 5_000 : hasPendingIdle5h ? 6_000 : 30_000;
   useEffect(() => {
     const tick = () => { if (document.visibilityState !== 'hidden') void loadDashboard(); };
     const onVis = () => { if (Date.now() - refs.current.lastFetch >= Math.min(8_000, pollMs)) tick(); };
@@ -865,7 +944,7 @@ export default function App() {
     const { openView, closeOverlays } = nativeOverlayActions(setView, () => {
       setCmdkOpen(false); setDemoControlBlocked(false);
       setSetupOpen(o => (o === null ? null : false));
-      setPerksAccountId(null); setConfirmDialog(null);
+      setPerksAccountId(null); setConfirmDialog(null); setPendingSwitchAccountId(null);
       setNotifHistoryOpen(false); setPairingOpen(false); setVaultOpen(false); setRecapOpen(false);
     }, () => { setAddOpen(false); setEditing(null); closeRelay(); }, !!blockDemo);
     const navigate = (req: SessionsNavigation) => {
@@ -880,7 +959,11 @@ export default function App() {
       window.dispatchEvent(new CustomEvent(eventName, { detail: payload }));
       if (payload?.status === 'matched') void loadDashboard();
     };
-    window.__nocapOpenSettings = (tab, checkUpdate) => { setCmdkOpen(false); setNotifHistoryOpen(false); openSettings(tab ?? 'general', Boolean(checkUpdate)); };
+    window.__nocapOpenSettings = (tab, checkUpdate) => {
+      setNotifHistoryOpen(false);
+      if (tab === 'autoFailover') refreshSwitch();
+      openSettings(tab ?? 'general', Boolean(checkUpdate));
+    };
     window.__nocapOpenNotifications = () => {
       closeOverlays();
       setNotifHistoryOpen(true);
@@ -913,7 +996,7 @@ export default function App() {
       delete window.__nocapOnClaudeBillingSynced; delete window.__nocapOnApiCreditBalanceSynced;
       delete window.__nocapOpenCommandPalette;
     };
-  }, [openSettings, loadDashboard, setView, closeRelay, blockDemo]);
+  }, [openSettings, loadDashboard, refreshSwitch, setView, closeRelay, blockDemo]);
 
   useEscape(!!confirmDialog, () => setConfirmDialog(null), () => confirmBusy);
 
@@ -921,47 +1004,44 @@ export default function App() {
   useEffect(() => { if (perksAccountId && data && !perksAccount) setPerksAccountId(null); }, [perksAccountId, data, perksAccount]);
 
   // Unified account switcher for Codex / Claude / Antigravity
-  const handleActivateProvider = useCallback((acc: PublicAccount) => {
+  const handleActivateProvider = useCallback((acc: PublicAccount, suggestion = false) => {
     if (refs.current.activating) return;
     const label = maskIdentity(acc.label, privacyRef.current);
     const meta = {
       codex: {
         title: t('Codex CLI 계정 전환', 'Switch Codex CLI Account'),
         body: t(
-          `Codex CLI 인증(~/.codex/auth.json)을 "${label}" 계정으로 전환할까요?\n• 로컬 Codex 백그라운드 서버(daemon)도 함께 재시작되어 새 CLI 세션에 즉시 반영됩니다.\n• Codex 데스크톱 앱은 앱 재시작 시 반영됩니다.`,
-          `Switch Codex CLI auth (~/.codex/auth.json) to "${label}"?\n• Also restarts the local Codex background daemon so new CLI sessions pick up the account immediately.\n• Restart Codex Desktop App separately if open.`,
+          `Codex 계정을 "${label}" 계정으로 바꿀까요? 새 터미널 세션부터 적용됩니다. Codex 앱은 다시 열어 주세요.`,
+          `Switch Codex to "${label}"? New terminal sessions will use it. Reopen the Codex app to apply the change.`,
         ),
         fail: t('Codex CLI 계정 전환 실패', 'Failed to switch Codex CLI account'),
-        call: () => api.activateCodexAccount(acc.id, lang),
-        okMsg: (name: string, restarted: boolean, note?: string | null) => {
-          const suffix = restarted ? t(' (백그라운드 서버 재시작 완료 · 새 CLI 세션 즉시 적용)', ' (local daemon restarted · applies immediately)') : note && !privacyRef.current ? ` (${note})` : '';
-          return t(`Codex CLI가 "${name}" 계정으로 전환되었습니다${suffix}.`, `Codex CLI switched to "${name}"${suffix}.`);
-        },
+        call: () => api.activateCodexAccount(acc.id, lang, suggestion),
+        okMsg: (name: string) => t(`Codex CLI가 "${name}" 계정으로 전환되었습니다.`, `Codex CLI switched to "${name}".`),
       },
       claude: {
         title: t('Claude Code CLI 계정 전환', 'Switch Claude Code CLI Account'),
         body: t(
-          `Claude Code CLI 인증(macOS Keychain & ~/.claude.json)을 "${label}" 계정으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• 새로 여는 Claude Code CLI 세션에 즉시 적용됩니다.\n• Claude 데스크톱 앱(Claude.app)은 별도 웹 쿠키 세션이라 CLI에만 적용됩니다. 앱은 카드의 "앱 열기" 버튼으로 계정별 독립 창을 열 수 있습니다.`,
-          `Switch Claude Code CLI authentication (macOS Keychain & ~/.claude.json) to "${label}"?\n• nocap securely backs up the active account’s latest token so you can switch back anytime.\n• New Claude Code CLI sessions use this account immediately.\n• This switch applies only to the CLI. Claude Desktop (Claude.app) uses separate web cookies. Use "Open App" on the account card to open its dedicated window.`,
+          `Claude Code를 "${label}" 계정으로 바꿀까요? 새 세션부터 적용됩니다. Claude 데스크톱 앱의 계정은 그대로입니다.`,
+          `Switch Claude Code to "${label}"? New sessions will use it. Your Claude desktop account stays the same.`,
         ),
         fail: t('Claude CLI 계정 전환 실패', 'Failed to switch Claude CLI account'),
-        call: () => api.activateClaudeAccount(acc.id, lang),
+        call: () => api.activateClaudeAccount(acc.id, lang, suggestion),
         okMsg: (name: string) => t(`Claude CLI가 "${name}" 계정으로 전환되었습니다.`, `Claude CLI switched to "${name}".`),
       },
       antigravity: {
         title: t('Antigravity 계정 전환', 'Switch Antigravity Account'),
         body: t(
-          `Antigravity 인증(macOS Keychain)을 "${label}" 계정으로 전환할까요?\n• 기존 활성 계정의 최신 토큰은 nocap에 안전하게 백업되어 언제든 다시 돌아올 수 있습니다.\n• Antigravity 앱/CLI를 재시작하면 새 계정이 즉시 적용됩니다.`,
-          `Switch Antigravity authentication in macOS Keychain to "${label}"?\n• nocap securely backs up the current account’s latest token so you can switch back anytime.\n• Restart the Antigravity app or CLI to use the new account.`,
+          `Antigravity를 "${label}" 계정으로 바꿀까요? 앱이나 CLI를 다시 열면 적용됩니다.`,
+          `Switch Antigravity to "${label}"? Reopen the app or CLI to use it.`,
         ),
         fail: t('Antigravity 계정 전환 실패', 'Failed to switch Antigravity account'),
-        call: () => api.activateAntigravityAccount(acc.id, lang),
-        okMsg: (name: string) => t(`Antigravity를 "${name}" 계정으로 전환했습니다. 앱/CLI를 재시작해 주세요.`, `Antigravity switched to "${name}". Restart the app or CLI to apply.`),
+        call: () => api.activateAntigravityAccount(acc.id, lang, suggestion),
+        okMsg: (name: string) => t(`Antigravity를 "${name}" 계정으로 전환했습니다.`, `Antigravity switched to "${name}".`),
       },
     }[acc.provider];
 
     setConfirmDialog({
-      title: meta.title, body: meta.body, confirmLabel: t('지금 전환', 'Switch Now'),
+      title: meta.title, body: meta.body, confirmLabel: t('지금 전환', 'Switch Now'), suggestion,
       onConfirm: async () => {
         if (refs.current.activating) return;
         refs.current.activating = true; setActivatingId(acc.id);
@@ -969,7 +1049,8 @@ export default function App() {
           const res = await meta.call();
           if (!res.ok) throw new Error(res.daemon_note || meta.fail);
           applyDashboard(res.dashboard);
-          showToast(meta.okMsg(maskIdentity(res.activated_label, privacyRef.current), res.daemon_restarted, res.daemon_note));
+          const message = privacyRef.current ? t('계정을 바꿨습니다.', 'Account switched.') : meta.okMsg(res.activated_label);
+          showToast(res.daemon_note ? `${message} ${res.daemon_note}` : message);
         } catch (e) { showToast(safeErrorMessage(e, meta.fail)); }
         finally { refs.current.activating = false; setActivatingId(null); }
       },
@@ -1321,15 +1402,42 @@ export default function App() {
       r => t(`자동 동기화 주기가 ${r.sync_interval_mins}분으로 설정되었습니다.`, `Background sync interval set to every ${r.sync_interval_mins}m.`),
       t('설정 저장 실패', 'Failed to save sync interval')), [lang, savePref]);
 
-  const handleUpdateAutoFailover = useCallback((next: AutoFailoverSettings) =>
-    savePref(() => api.updateAutoFailover(next), s => ({ auto_failover: s, auto_failover_codex: s.enabled && s.codex }),
-      s => {
-        if (!s.enabled) return t('자동 페일오버를 껐습니다 (0% 도달 시 수동 전환 제안 알림만 전송).', 'Auto-failover disabled (manual switch suggestion alerts only).');
-        const active = [s.codex && 'Codex', s.claude && 'Claude', s.antigravity && 'Antigravity'].filter(Boolean) as string[];
-        if (active.length === 0) return t('자동 페일오버가 켜졌습니다. 아래에서 자동 전환할 서비스를 선택하세요.', 'Auto-failover enabled. Select providers below to auto-switch.');
-        return t(`자동 페일오버 저장됨 (${active.join(' · ')}) · 미선택 서비스는 수동 알림만 유지`, `Auto-failover saved (${active.join(' · ')}) · unselected providers stay manual.`);
-      },
-      t('설정 저장 실패', 'Failed to save auto-failover setting')), [lang, savePref]);
+  const handleUpdateAutoFailover = useCallback(async (next: Partial<AutoFailoverSettings>) => {
+    if (blockDemo) return blockDemo();
+    if (!data?.auto_failover || data.account_store_unavailable || switchUnconfirmed) return;
+    const announce = (message: string) => { setSwitchFeedback(message); showToast(message); };
+    setSwitchFeedback('');
+    try {
+      if (data.auto_failover.threshold_percent == null) {
+        // Legacy servers replace all flags. Rebuild from a fresh read unless the server upgraded.
+        const fresh = await refreshSwitch();
+        const saved = fresh?.auto_failover;
+        if (!saved || fresh.account_store_unavailable) throw new Error();
+        if (saved.enabled !== data.auto_failover.enabled)
+          return announce(t('다른 창에서 전환 방식을 바꿨습니다. 설정을 다시 확인하세요.', 'Switching mode changed in another window. Check the settings again.'));
+        if (saved.threshold_percent == null) next = { ...saved, ...next };
+      }
+      switchSave.current = { until: Date.now() + 60_000, patch: next };
+      await api.updateAutoFailover(next);
+      switchSave.current = undefined;
+      const fresh = await refreshSwitch();
+      if (!fresh?.auto_failover || fresh.account_store_unavailable) throw new Error();
+      const s = fresh.auto_failover;
+      refs.current.savedSwitch = s;
+      const active = [s.codex && 'Codex', s.claude && 'Claude', s.antigravity && 'Antigravity'].filter(Boolean).join(' · ');
+      if (!s.enabled || !active) return announce(t('수동 전환을 사용합니다.', 'Account switching is manual.'));
+      if (s.threshold_percent == null) return announce(t('이 서버는 1%에서만 계정을 전환합니다. 비율을 바꾸려면 nocap을 업데이트하세요.', 'This server switches at 1%. Update nocap to choose another percentage.'));
+      announce(t(`계정 자동 전환 · ${s.threshold_percent}% 이하 · ${active}`, `Automatic account switching at ${s.threshold_percent}% or less · ${active}`));
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 400) {
+        switchSave.current = undefined;
+        return announce(t('0%, 1%, 3%, 5%, 10% 중에서 선택하세요.', 'Choose 0%, 1%, 3%, 5% or 10%.'));
+      }
+      setSwitchUnconfirmed(true);
+      announce(t('계정 전환 설정이 저장됐는지 확인할 수 없습니다. 새로고침하세요.', 'Couldn’t confirm your account switching settings. Refresh to check.'));
+      refreshSwitch();
+    }
+  }, [lang, data?.auto_failover, data?.account_store_unavailable, switchUnconfirmed, showToast, blockDemo, refreshSwitch, switchSave]);
 
   const handleUpdateNotifications = useCallback((next: NotificationSettings) =>
     savePref(() => api.updateNotifications(next), s => ({ notifications: s }),
@@ -1368,26 +1476,30 @@ export default function App() {
     void loadDashboard();
   }, [loadDashboard]);
 
+  useEscape(!!pendingSwitchAccountId, () => setPendingSwitchAccountId(null));
   useEffect(() => {
     if (!pendingSwitchAccountId) return;
+    if (view !== 'quotas' || cmdkOpen || otherOverlayOpen) { setPendingSwitchAccountId(null); return; }
+    if (activatingId || confirmBusy) return;
     if (blockDemo) { setPendingSwitchAccountId(null); blockDemo(); return; }
-    if (!data) return;
-    const id = pendingSwitchAccountId;
-    setPendingSwitchAccountId(null);
-    const target = data.accounts.find(a => a.id === id);
-    if (target && target.enabled && target.has_credentials && !target.is_active_local) {
-      handleActivateProvider(target);
-    } else if (target?.is_active_local) {
-      showToast(t('이미 해당 계정이 활성화되어 있습니다.', 'That account is already active.'));
-    } else {
-      showToast(t('전환 가능한 예비 계정을 찾을 수 없습니다.', 'Backup account is no longer available to switch.'));
-    }
-  }, [pendingSwitchAccountId, data, handleActivateProvider, showToast, lang, blockDemo]);
+    let cancelled = false;
+    void refreshSwitch().then(fresh => {
+      if (cancelled) return;
+      setPendingSwitchAccountId(null);
+      const target = fresh?.accounts.find(a => a.id === pendingSwitchAccountId);
+      if (target?.is_active_local) showToast(t('이미 이 계정을 쓰고 있습니다.', 'You’re already using this account.'));
+      else if (target?.enabled && target.has_credentials) handleActivateProvider(target, true);
+      else showToast(fresh ? t('제안한 계정으로는 지금 바꿀 수 없습니다.', 'The suggested account is no longer available.')
+        : t('계정을 확인하지 못했습니다. 다시 시도하세요.', 'Couldn’t check the account. Please try again.'));
+    });
+    return () => { cancelled = true; };
+  }, [pendingSwitchAccountId, view, cmdkOpen, otherOverlayOpen, activatingId, confirmBusy, refreshSwitch, handleActivateProvider, showToast, lang, blockDemo]);
 
   const handleNotificationAction = useCallback((item: NotificationHistoryItem) => {
     if (blockDemo && demoBlocksNotification(item.action)) return blockDemo();
     setNotifHistoryOpen(false);
     if (item.action.startsWith('switch_account:')) {
+      setSetupOpen(false);
       const rest = item.action.slice('switch_account:'.length);
       const sep = rest.indexOf(':');
       const prefix = sep >= 0 ? rest.slice(0, sep) : '';
@@ -1430,9 +1542,10 @@ export default function App() {
       return;
     }
     if (item.action === 'open_sessions') { setView('sessions'); return; }
+    if (item.action === 'open_account_switching') { openAutoFailover(); return; }
     if (item.action === 'open_update') { openSettings('general', true); return; }
     if (view !== 'quotas') setView('quotas');
-  }, [openSettings, setView, view, blockDemo]);
+  }, [openSettings, openAutoFailover, setView, view, blockDemo]);
 
   const handleToggleNotifications = useCallback(async () => {
     if (!data || togglingNotif) return;
@@ -1877,7 +1990,7 @@ export default function App() {
         {view !== 'quotas' && data?.account_store_unavailable && (
           <DashboardRefreshWarning accountsUnavailable error={loadError} lang={lang} retry={loadDashboard} />
         )}
-        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} />
+        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} onSwitch={refreshSwitch} />
       </header>
 
       {/* Always mounted: screen readers only announce changes inside an existing live region. */}
@@ -1924,6 +2037,7 @@ export default function App() {
       {view === 'sessions' ? (
         <LazySlot lang={lang} fallback={loadFallback}>
           <SessionsView
+            onAccountSwitch={refreshSwitch} poolThreshold={poolThreshold}
             lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenRelay={onOpenRelay}
             accounts={displayData?.accounts ?? EMPTY_ACCOUNTS}
             recommendations={displayData?.recommendations ?? EMPTY_RECS} apiCreditSummaries={data?.api_credit_summaries}
@@ -1974,6 +2088,7 @@ export default function App() {
                 <div className="flex flex-col gap-3 lg:col-span-8">
                   <AdvisorHero
                     {...mixerExtras}
+                    autoFailover={switchUnconfirmed || data?.account_store_unavailable ? null : displayData.auto_failover} onOpenAutoFailover={openAutoFailover}
                     recommendations={displayData.recommendations} accounts={displayData.accounts} lang={lang} privacy={maskDashboardLabels}
                     activatingId={activatingId} onDiscover={presentationMode ? openAddAccount : handleDiscover} onAddAccount={openAddAccount}
                     onSelectAccount={selectAccount} onActivateCodex={activateAccount}
@@ -2013,7 +2128,7 @@ export default function App() {
               </div>
 
               <TimelineStrip
-                {...timelineExtras}
+                {...timelineExtras} poolThreshold={poolThreshold}
                 events={displayData.timeline} accounts={displayData.accounts} lang={lang} privacy={maskDashboardLabels} autoRedeem={displayData.auto_redeem_status}
                 onSelectAccount={selectAccount} onToggleAutoRenew={presentationMode ? undefined : handleToggleAutoRenew}
                 activatingId={activatingId} onActivateAccount={activateAccount}
@@ -2138,11 +2253,14 @@ export default function App() {
       {setupOpen !== null && (
         <LazySlot lang={lang}>
           <SetupGuideModal
-            open={setupOpen} initialTab={settingsTab} autoCheckUpdateSeq={autoCheckUpdateSeq} onDemoBlocked={blockDemo}
+            open={setupOpen} initialTab={settingsTab === 'autoFailover' ? 'general' : settingsTab} focusAutoFailover={settingsTab === 'autoFailover'}
+            autoCheckUpdateSeq={autoCheckUpdateSeq} onDemoBlocked={blockDemo}
             lang={lang} dark={dark} privacy={privacy} menuBarMode={data?.menu_bar_mode ?? 'overall'}
             syncIntervalMins={data?.sync_interval_mins ?? 10} serviceStatus={data?.service_status ?? EMPTY_STATUS}
             notifications={data?.notifications ?? null} autoStart5h={data?.auto_start_5h ?? null}
-            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={displayData?.auto_redeem_status} autoFailover={data?.auto_failover ?? null}
+            autoRedeemBanked={data?.auto_redeem_banked ?? null} autoRedeemStatus={displayData?.auto_redeem_status} autoFailover={switchUnconfirmed || data?.account_store_unavailable ? null : data?.auto_failover ?? null}
+            switchFeedback={data?.account_store_unavailable ? t('계정 파일을 읽을 수 없어 설정을 바꿀 수 없습니다.', 'Settings are unavailable because the account file could not be read.') : switchFeedback || (switchUnconfirmed ? t('전환 설정을 확인하는 중입니다.', 'Checking account switching settings…') : '')}
+            accounts={displayData?.accounts} lastAutoSwitch={latestAutomaticSwitch(data?.auto_failover_status, privacy)}
             updateStatus={updateStatus} onUpdateStatusChange={setUpdateStatus} onChangeLang={setLang}
             onToggleDark={setDark} onTogglePrivacy={setPrivacy} onChangeMenuBarMode={handleChangeMenuBarMode}
             onChangeSyncInterval={handleChangeSyncInterval} onUpdateNotifications={handleUpdateNotifications}
@@ -2164,7 +2282,7 @@ export default function App() {
                 className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium text-[var(--ink-secondary)] disabled:opacity-45">
                 {t('취소', 'Cancel')}
               </button>
-              <button type="button" autoFocus disabled={confirmBusy}
+              <button type="button" autoFocus={!confirmDialog.suggestion} disabled={confirmBusy}
                 onKeyDown={preventRepeatedEnter}
                 onClick={async () => {
                   const action = confirmDialog.onConfirm;

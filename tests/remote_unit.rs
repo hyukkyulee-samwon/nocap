@@ -144,7 +144,7 @@ impl RemoteBridge for Spy {
                 latest_diff: None,
                 latest_plan: vec![],
                 token_usage: None,
-                rate_limit: None,
+                rate_limit: None, account_switched: false,
                 epoch: "epoch".into(),
                 seq: 1,
             })
@@ -1863,8 +1863,8 @@ async fn the_supervisor_leaves_a_disabled_gateway_alone_and_ends_with_the_app() 
 fn cloudflare_sidecar_fixture() -> Fixture {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = std::path::PathBuf::from(format!(
-        "/tmp/ncp-u-{}",
+    let root = std::env::temp_dir().join(format!(
+        "nc-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     std::fs::create_dir_all(&root).unwrap();

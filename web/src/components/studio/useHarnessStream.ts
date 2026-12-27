@@ -18,9 +18,10 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
   switch (p.kind) {
     case 'thread_updated':
       // These describe the CLI that had the chat before.
-      if (p.thread.provider !== snap.thread.provider) { delete next.token_usage; delete next.rate_limit; next.latest_plan = []; next.latest_diff = null; }
+      if (p.thread.provider !== snap.thread.provider) { delete next.token_usage; delete next.rate_limit; delete next.account_switched; next.latest_plan = []; next.latest_diff = null; }
       next.thread = { ...p.thread, last_seq: ev.seq }; break;
     case 'turn_started':
+      delete next.account_switched;
       next.latest_diff = null; next.latest_plan = [];
       Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined, interrupted_reason: undefined, ...(p.model ? { model: p.model } : {}) });
       break;
@@ -73,7 +74,10 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
       break;
     case 'diff_updated': next.latest_diff = p.diff; break;
     case 'token_usage_updated': next.token_usage = p.usage; break;
-    case 'rate_limit_updated': next.rate_limit = p.rate_limit; break;
+    case 'rate_limit_updated':
+      if (p.rate_limit.status === 'account_switched') { delete next.rate_limit; next.account_switched = true; }
+      else if (!next.account_switched) next.rate_limit = p.rate_limit;
+      break;
     case 'approval_opened':
       next.pending_approvals = [...next.pending_approvals.filter(a => a.approval_id !== p.approval.approval_id), p.approval];
       thread.pending_approval_count = next.pending_approvals.length; thread.status = 'needs_approval';
@@ -341,6 +345,7 @@ export function useHarnessStream(
   isVisible?: (thread: HarnessThreadSummary) => boolean,
   watchedSession?: WatchedSessionTarget | null,
   activeIds = '',
+  onAccountSwitch?: () => void,
 ) {
   const extras = Array.isArray(extraThreadIds) ? extraThreadIds : noIds, missingHandler = typeof extraThreadIds === 'function' ? extraThreadIds : onMissing;
   const [threads, setThreads] = useState<HarnessThreadSummary[]>([]), [capabilities, setCapabilities] = useState<ProviderCapabilities[]>([]), [cookOrder, setCookOrder] = useState<CookOrderProjection[] | null>(null);
@@ -351,6 +356,8 @@ export function useHarnessStream(
   const [capsError, setCapsError] = useState(''), connectionError = socketError || capsError;
   const capsRef = useRef<ReturnType<typeof createCapabilityLoader> | null>(null), currentIds = useRef(activeIds);
   useLayoutEffect(() => { currentIds.current = activeIds; capsRef.current?.setAccounts(activeIds); }, [activeIds]);
+  const switchRef = useRef(onAccountSwitch);
+  useLayoutEffect(() => { switchRef.current = onAccountSwitch; }, [onAccountSwitch]);
   const refreshRef = useRef<(probe: boolean) => Promise<void>>(async () => {}), refresh = useCallback((probe = false) => refreshRef.current(probe), []);
   const linkRef = useRef<Link>(offline), sessionsRef = useRef(new Map<string, ReturnType<typeof openThread>>()), missingRef = useRef(missingHandler);
   const watchTargetRef = useRef<WatchedSessionTarget | null>(null), sentWatchRef = useRef<WatchedSessionTarget | null>(null);
@@ -442,6 +449,7 @@ export function useHarnessStream(
             if (next) { endResync(); setWatchEnded(false); commitWatched(next); } else requestResync();
           }
         } else if (msg.op === 'event') {
+          if (msg.event.payload.kind === 'rate_limit_updated' && msg.event.payload.rate_limit.status === 'account_switched') switchRef.current?.();
           const s = sessions.get(msg.event.thread_id);
           if (s) s.receive(msg.event); else if (msg.event.payload.kind === 'thread_updated') noteThread({ ...msg.event.payload.thread, last_seq: msg.event.seq });
         } else if (msg.op === 'history_expired') sessions.get(msg.thread_id)?.expired(msg.epoch);

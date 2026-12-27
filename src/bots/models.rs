@@ -959,6 +959,7 @@ impl std::error::Error for BotError {}
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub trait BotHost: Send + Sync + 'static {
+    fn report_login_limit(&self, _: ProviderKind, _: &str, _: Option<&str>) {}
     fn store_snapshot(&self) -> BoxFuture<'_, Arc<PersistedStore>>;
     fn refresh_account_quota<'a>(&'a self, _account_id: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})

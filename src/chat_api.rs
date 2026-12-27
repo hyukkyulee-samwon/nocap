@@ -790,7 +790,7 @@ impl RemoteBridge for AppRemoteBridge {
             } else {
                 crate::refresh_all_accounts(&state).await;
             }
-            crate::evaluate_notifications_now(&state).await;
+            crate::run_post_sync_passes(&state, false).await;
             self.fresh_quotas(req.lang, req.range).await
         })
     }
@@ -799,20 +799,21 @@ impl RemoteBridge for AppRemoteBridge {
             let state = self.state.upgrade().ok_or("unavailable")?;
             let start = tokio::spawn(async move {
                 crate::start_manual_window(&state, &req.account_id, req.window_id.as_deref()).await?;
-                crate::evaluate_notifications_now(&state).await;
+                crate::run_post_sync_passes(&state, false).await;
                 Ok(())
             }).await.map_err(|_| "unavailable")?;
             if let Err(err) = start { return remote_start_5h_error(err, req.lang.as_deref().unwrap_or("en")); }
             self.fresh_quotas(req.lang, req.range).await
         })
     }
-    fn activate_account(&self, req: RemoteActivateAccountReq) -> Bf<'_, Result<RemoteActionReply, String>> {
+    fn activate_account(&self, dev: AuthenticatedDevice, req: RemoteActivateAccountReq) -> Bf<'_, Result<RemoteActionReply, String>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or("unavailable")?;
-            tokio::spawn(async move {
-                crate::switch_active_account(&state, provider_kind(req.provider), &req.account_id, "remote").await
+            let (_, _, note) = tokio::spawn({
+                let state = state.clone();
+                async move { crate::switch_active_account_from(&state, provider_kind(req.provider), &req.account_id, "remote", None, Some(&dev.device_id)).await }
             }).await.map_err(|_| "unavailable")?.map_err(|_| "activation_failed")?;
-            Ok(ok_reply())
+            Ok(RemoteActionReply { message: note.map(|n| crate::switch_note(&n, state.language()).to_owned()), ..ok_reply() })
         })
     }
     fn toggle_notifications(&self, req: RemoteToggleNotificationsReq) -> Bf<'_, Result<RemoteActionReply, String>> {
@@ -822,6 +823,7 @@ impl RemoteBridge for AppRemoteBridge {
             let mut settings = state.store.snapshot_arc().await.notifications.clone();
             settings.enabled = req.enabled;
             state.store.update_notifications(settings).await.map_err(|_| "unavailable")?;
+            crate::run_auto_failover(&state.switch_checks);
             Ok(ok_reply())
         })
     }
@@ -984,14 +986,6 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
             remote_bot_respond_needs_you_with_manager(&state.bots, &dev, &item_id, action_id, note).await
-        })
-    }
-    fn activate_codex_account(&self, id: String) -> Bf<'_, Result<String, String>> {
-        Box::pin(async move {
-            let state = self.state.upgrade().ok_or("gateway stopped")?;
-            let (label, _, _) = tokio::spawn(async move { crate::switch_active_account(&state, models::ProviderKind::Codex, &id, "remote").await })
-                .await.map_err(|e| format!("Codex 전환 작업 중단: {e}"))??;
-            Ok(label)
         })
     }
     fn handle_ws(&self, socket: WebSocket, dev: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> Bf<'_, ()> {
@@ -2742,7 +2736,7 @@ mod tests {
         let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
         ThreadSnapshot {
             epoch: thread.epoch.clone(), thread, items: project_transcript(transcript, |_, _| true).unwrap().items,
-            pending_approvals: vec![], seq: 0, token_usage: None, rate_limit: None, latest_plan: vec![], latest_diff: None,
+            pending_approvals: vec![], seq: 0, token_usage: None, rate_limit: None, account_switched: false, latest_plan: vec![], latest_diff: None,
         }
     }
 

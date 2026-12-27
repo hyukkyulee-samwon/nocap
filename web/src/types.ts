@@ -60,7 +60,9 @@ export interface NotificationHistoryMutationResponse {
 }
 export interface AutoStart5hSettings { enabled: boolean; active_start_hour: number; active_end_hour: number; claude: boolean; antigravity: boolean; codex: boolean; }
 export interface AutoRedeemBankedSettings { enabled: boolean; lead_minutes: number; claude: boolean; codex: boolean; }
-export interface AutoFailoverSettings { enabled: boolean; codex: boolean; claude: boolean; antigravity: boolean; }
+export interface AutoFailoverSettings { enabled: boolean; codex: boolean; claude: boolean; antigravity: boolean; threshold_percent: number; }
+// Older servers switch at a fixed 1% and omit the threshold, even on PATCH.
+export type AutoFailoverResponse = Omit<AutoFailoverSettings, 'threshold_percent'> & { threshold_percent?: number };
 export interface AccountSwitchAuditRecord {
   timestamp: string;
   provider: ProviderKind;
@@ -310,7 +312,7 @@ export interface DashboardResponse {
   account_store_unavailable?: boolean;
   generated_at: string; summary: DashboardSummary; recommendations: BurnRecommendation[]; timeline: TimelineEvent[];
   accounts: PublicAccount[]; news: NewsSnapshot; promo_events: PromoEvent[]; notifications: NotificationSettings;
-  auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; auto_failover?: AutoFailoverSettings; keep_awake_for_banked_redeem?: boolean;
+  auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; auto_failover?: AutoFailoverResponse; keep_awake_for_banked_redeem?: boolean;
   auto_redeem_status?: AutoRedeemStatusSummary | null;
   auto_failover_status?: AutoFailoverStatusSummary | null;
   auto_failover_codex?: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; service_status: ServiceStatusItem[];
@@ -453,7 +455,7 @@ export interface HarnessEvent {
 }
 export interface ThreadSnapshot {
   thread: HarnessThreadSummary; items: ChatItem[]; pending_approvals: ApprovalRequest[]; latest_diff?: string;
-  latest_plan: PlanStep[]; token_usage?: TurnTokenUsage; rate_limit?: LiveRateLimit; epoch: string; seq: number;
+  latest_plan: PlanStep[]; token_usage?: TurnTokenUsage; rate_limit?: LiveRateLimit; account_switched?: boolean; epoch: string; seq: number;
 }
 export type InterruptedReason = 'interrupted_by_restart' | 'transport_closed' | string;
 export interface ThreadRecoveryWorkspace {

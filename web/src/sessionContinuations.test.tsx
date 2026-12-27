@@ -66,7 +66,8 @@ function unmountSessions() {
 }
 afterEach(unmountSessions);
 
-function savedChat(beside?: SessionSummary, inside = false, selected = summary, saved = savedDraft, key = selected.provider + ':' + selected.id, items?: ChatItem[]) {
+function savedChat(beside?: SessionSummary, inside = false, selected = summary, saved = savedDraft, key = selected.provider + ':' + selected.id, items?: ChatItem[],
+  overrides?: Partial<React.ComponentProps<typeof SessionsView>>) {
   const state: unknown[] = [beside ? [selected, beside] : [selected]];
   const stored: Record<string, string | undefined> = { 'nocap-sessions-selected': key, 'nocap-sessions-drafts-v1': saved,
     ...(beside && { 'nocap-sessions-split-open': '1', 'nocap-sessions-split-key': beside.provider + ':' + beside.id }) };
@@ -77,7 +78,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     let reloadSessions!: () => void, scroll: any, listen!: () => () => void, restore!: () => void, retry: (() => void) | undefined, refIndex = 0;
     const layouts: (() => void | (() => void))[] = [];
     let diffButton: { pressed: boolean; onClick(): void } | undefined, diffDrafts: any, search: any, approval: React.ComponentProps<typeof ApprovalCard> | undefined;
-    let badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined;
+    let notice: React.ReactNode, badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined;
     const hooks = [
       spyOn(React, 'useState').mockImplementation(initial => {
         const i = index++;
@@ -100,7 +101,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     Object.assign(globalThis, { window: { innerWidth: 1200 }, localStorage: { getItem, setItem(k: string, v: string) { stored[k] = v; }, removeItem(k: string) { delete stored[k]; } } });
     function Capture() {
       const noop = () => {};
-      const view = SessionsView({ lang: 'en', privacy, presentationMode, privacyRef: { current: privacy }, accounts: [], recommendations: [], navigation: null, pendingApiSessionLaunch,
+      const view = SessionsView({ lang: 'en', privacy, presentationMode, privacyRef: { current: privacy }, accounts: [], ...overrides, recommendations: [], navigation: null, pendingApiSessionLaunch,
         onToast: noop, onActivateClaude: noop, onActivateCodex: noop, onActivateAntigravity: noop, onNavigated: noop, onOpenRelay: noop, onOpenPairing: noop });
       side = find(view, 'mainTitle')?.props;
       diffDrafts = find(view, 'onCommentLine')?.props.drafts;
@@ -128,12 +129,14 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
         timeline = find(content, 'selected');
       }
       const field = find(content, 'onSend')!;
-      scroll = find(content, 'scroll')!.props.scroll;
+      const viewport = find(content, 'scroll')!.props;
+      scroll = viewport.scroll;
+      notice = viewport.children.at(-1);
       main = field.props;
       if (inside) composer = (field.type as React.MemoExoticComponent<any>).type(field.props);
       return null;
     }
-    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline }; }
+    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline, notice }; }
     finally {
       for (const hook of hooks) hook.mockRestore();
       for (const [key, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
@@ -296,7 +299,7 @@ function capturePanel(render: () => React.ReactElement) {
     function Capture() { view = render(); return null; }
     try { renderToStaticMarkup(<Capture/>); }
     finally { hooks.forEach(h => h.mockRestore()); }
-    return { view, layout: () => effects.forEach(run => run()) };
+    return { view, layout: () => effects.map(run => run()) };
   };
 }
 
@@ -364,10 +367,12 @@ test('App starts with blocked storage and keeps view changes when writes fail', 
 });
 
 async function withApp(check: (render: ReturnType<typeof capturePanel>) => Promise<void> | void) {
-  const saved = ['document', 'localStorage', 'window'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+  const saved = ['document', 'localStorage', 'sessionStorage', 'window'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
   try {
     Object.assign(globalThis, { document: { body: { nodeType: 1 } }, window: { setTimeout() { return 1; }, clearTimeout() {} },
       localStorage: { getItem: (k: string) => k === 'nocap-view' ? 'api' : null } });
+    const session = new Map<string, string>();
+    Object.assign(globalThis, { sessionStorage: { getItem: (k: string) => session.get(k), setItem: (k: string, v: string) => session.set(k, v), removeItem: (k: string) => session.delete(k) } });
     await check(capturePanel(App));
   } finally {
     for (const [k, d] of saved) if (d) Object.defineProperty(globalThis, k, d); else Reflect.deleteProperty(globalThis, k);
@@ -440,14 +445,226 @@ test('News refresh contacts the server only outside demo mode', () => withApp(as
   }
 }));
 
+test('the quota shortcut opens General at account switching and reflects only the saved percentage', () => withApp(async render => {
+  const legacy = { enabled: true, codex: true, claude: false, antigravity: false };
+  const event = { provider: 'codex', timestamp: '2026-12-27T12:00:00Z', outcome: 'switched' };
+  const dashboard = {
+    generated_at: event.timestamp, accounts: [], recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [],
+    auto_failover: { ...legacy, threshold_percent: 0 },
+    auto_failover_status: { recent_events: [{ ...event, reason: 'auto_failover', from_label: 'Work', to_label: 'Home' }] },
+  };
+  find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated(dashboard);
+  find(render().view, 'aria-label', 'Primary views')!.props.children[0].props.onClick();
+  const shortcut = () => {
+    const props = find(render().view, 'onOpenAutoFailover')!.props;
+    const panel = capturePanel(() => (ThreeChannelMixer as React.MemoExoticComponent<any>).type(props))();
+    return find(panel.view, 'aria-haspopup', 'dialog')!.props;
+  };
+  expect(shortcut().children.includes('Auto switch: 0%')).toBe(true);
+  let loads = 0;
+  const load = spyOn(api, 'getDashboard').mockImplementation(async () => ++loads === 1 ? dashboard : { ...dashboard, auto_failover: legacy });
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => ({ generated_at: dashboard.generated_at, by_account: [], top_projects: [] }));
+  shortcut().onClick();
+  await Promise.resolve();
+  expect(loads).toBe(1);
+  const settings = () => find(render().view, 'onUpdateAutoFailover')!.props;
+  const opened = settings();
+  expect([opened.open, opened.initialTab, opened.focusAutoFailover]).toEqual([true, 'general', true]);
+  const modal = capturePanel(() => SetupGuideModal(opened)!);
+  const sent: unknown[] = [], original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const patch = JSON.parse(String(init?.body));
+    sent.push([url, init?.method, patch]);
+    return patch.threshold_percent === 7 ? Response.json({ error: 'server detail' }, { status: 400 }) : Response.json(legacy);
+  };
+  try {
+    const card = find(modal().view, 'aria-label', 'Automatic account switching')!;
+    expect(card.props.tabIndex).toBe(-1);
+    const saving = find(card, 'ariaLabel', 'Switch at')!.props.onChange(10);
+    const group = find(modal().view, 'ariaLabel', 'Switch at')!;
+    const busy = renderToStaticMarkup(group);
+    expect(busy.includes('aria-disabled="true"')).toBe(true);
+    expect(busy.includes(' disabled=""')).toBe(false);
+    await group.props.onChange(5);
+    await saving;
+    expect(sent).toEqual([['/api/auto-failover', 'PATCH', { threshold_percent: 10 }]]);
+    expect(settings().autoFailover).toEqual(legacy);
+    expect(shortcut().children.includes('Auto switch: 1%')).toBe(true);
+    const toast = render().view.props.children.find((child: any) => child?.containerInfo);
+    expect(renderToStaticMarkup(toast.children).includes('Update nocap')).toBe(true);
+    await settings().onUpdateAutoFailover({ ...legacy, threshold_percent: 7 });
+    expect(settings().autoFailover).toEqual(legacy);
+    const rejected = render().view.props.children.find((child: any) => child?.containerInfo);
+    expect(renderToStaticMarkup(rejected.children).includes('Choose 0%, 1%, 3%, 5% or 10%.')).toBe(true);
+    const latest = settings();
+    const feedback = capturePanel(() => SetupGuideModal(latest)!)();
+    expect(find(find(feedback.view, 'aria-label', 'Automatic account switching'), 'role', 'status')?.props.children).toBe('Choose 0%, 1%, 3%, 5% or 10%.');
+    find(render().view, 'title', 'Demo / Presentation Mode')!.props.onClick();
+    expect(settings().lastAutoSwitch).toEqual(event);
+    settings().onClose();
+    find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
+    expect(settings().focusAutoFailover).toBe(false);
+  } finally { globalThis.fetch = original; load.mockRestore(); usage.mockRestore(); }
+}));
+
+test('notification history refreshes switch results and checks suggestions against the current login', () => withApp(async render => {
+  const dashboard = { generated_at: '2026-12-27T00:00:00Z', recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [],
+    accounts: [{ id: 'backup', label: 'New label', token_estimate: { tier_label: 'Plus' }, enabled: true, is_active_local: true, has_credentials: true, provider: 'codex', windows: [], billing: {} }],
+    auto_failover_status: { recent_events: [{ timestamp: '2026-12-27T00:00:00Z', provider: 'codex', outcome: 'skipped', reason: 'auto_failover: no_backup' }] } };
+  let loads = 0, check!: () => () => void, poll!: () => Promise<unknown>;
+  let checkDeps: unknown[] = [];
+  const load = spyOn(api, 'getDashboard').mockImplementation(async () => { loads++; return dashboard; });
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => ({ generated_at: dashboard.generated_at, by_account: [], top_projects: [] }));
+  const effects = spyOn(React, 'useEffect').mockImplementation((fn, deps) => {
+    if (deps?.[0] === 'backup') { check = fn; checkDeps = deps; }
+    if (deps?.[1] === 30_000 && typeof deps[0] === 'function') poll = deps[0];
+  });
+  const open = (action: string) => {
+    find(render().view, 'onOpenHistory')!.props.onOpenHistory();
+    find(render().view, 'onUnreadCountChange')!.props.onAction({ action });
+  };
+  const openSuggestion = () => { open('switch_account:codex:backup'); render(); return check(); };
+  try {
+    open('open_account_switching');
+    await Promise.resolve();
+    const settings = find(render().view, 'onUpdateAutoFailover')!.props;
+    expect([settings.focusAutoFailover, settings.lastAutoSwitch.reason, loads]).toEqual([true, 'auto_failover: no_backup', 1]);
+    settings.onClose();
+    openSuggestion();
+    await poll();
+    await Promise.resolve();
+    expect(loads).toBe(2);
+    const toast = render().view.props.children.find((child: any) => child?.containerInfo);
+    expect(renderToStaticMarkup(toast.children).includes('already using this account')).toBe(true);
+
+    find(render().view, 'title', 'Privacy Mask')!.props.onClick();
+    render().layout();
+    dashboard.accounts[0].is_active_local = false;
+    const cancel = openSuggestion();
+    expect(checkDeps.includes('quotas')).toBe(true);
+    find(render().view, 'aria-label', 'Primary views')!.props.children[1].props.onClick();
+    render();
+    expect(checkDeps.includes('sessions')).toBe(true);
+    cancel();
+    check();
+    await poll();
+    expect(find(render().view, 'children', 'Switch Now')).toBe(undefined);
+    openSuggestion();
+    await poll();
+    const confirm = find(render().view, 'children', 'Switch Now')!.props;
+    expect(confirm.autoFocus).toBe(false);
+    const note = 'Codex is still restarting in the background.';
+    const activate = spyOn(api, 'activateCodexAccount').mockImplementation(async () =>
+      ({ ok: true, activated_label: 'pro-02@example.test', daemon_note: note, dashboard }));
+    try { await confirm.onClick(); } finally { activate.mockRestore(); }
+    const result = render().view.props.children.find((child: any) => child?.containerInfo);
+    expect(!!find(result.children, 'children', 'Account switched. ' + note)).toBe(true);
+  } finally { effects.mockRestore(); load.mockRestore(); usage.mockRestore(); }
+}));
+
+test('an old settings response and a delayed API panel cannot undo a newer manual choice', () => withApp(async render => {
+  const automatic = { enabled: true, codex: true, claude: false, antigravity: false, threshold_percent: 10 };
+  const manual = { ...automatic, enabled: false };
+  const old = { generated_at: '2026-12-27T00:00:00Z', accounts: [], recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [], auto_failover: automatic };
+  const current = { ...old, generated_at: '2026-12-27T00:01:00Z', auto_failover: manual };
+  const apply = find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated;
+  apply(old);
+  find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
+  const panel = () => find(render().view, 'onUpdateAutoFailover')!.props;
+  let finish!: () => void;
+  let saves = 0;
+  const save = spyOn(api, 'updateAutoFailover').mockImplementation(async () => ++saves === 1 ? new Promise(resolve => { finish = () => resolve(automatic); }) : manual);
+  const load = spyOn(api, 'getDashboard').mockImplementation(async () => current);
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => ({ generated_at: current.generated_at, by_account: [], top_projects: [] }));
+  try {
+    const pending = panel().onUpdateAutoFailover({ threshold_percent: 5 });
+    // The second window saved Manual without this window polling.
+    finish();
+    await pending;
+    expect(panel().autoFailover).toEqual(manual);
+    expect(panel().switchFeedback.includes('10%')).toBe(false);
+    apply(old);
+    expect(panel().autoFailover).toEqual(manual);
+    await Promise.resolve();
+    await panel().onUpdateAutoFailover({ enabled: false });
+    apply({ ...old, generated_at: current.generated_at });
+    expect(panel().autoFailover).toEqual(manual);
+    await Promise.resolve();
+    apply({ ...current, account_store_unavailable: true });
+    expect(panel().autoFailover).toBe(null);
+    await panel().onUpdateAutoFailover({ enabled: true });
+    expect(saves).toBe(2);
+  } finally { save.mockRestore(); load.mockRestore(); usage.mockRestore(); }
+}));
+
+test('legacy saves reread all flags, stop on a mode change and switch to partial updates after upgrade', () => withApp(async render => {
+  const legacy = { enabled: true, codex: true, claude: false, antigravity: false };
+  const dashboard = { generated_at: '2026-12-27T00:01:00Z', accounts: [], recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [], auto_failover: legacy };
+  const apply = find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated;
+  apply(dashboard);
+  find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
+  const panel = () => find(render().view, 'onUpdateAutoFailover')!.props;
+  const requests: unknown[] = [];
+  let saved: typeof legacy & { threshold_percent?: number } = { ...legacy, enabled: false };
+  const load = spyOn(api, 'getDashboard').mockImplementation(async () => ({ ...dashboard, auto_failover: saved }));
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => ({ generated_at: dashboard.generated_at, by_account: [], top_projects: [] }));
+  const save = spyOn(api, 'updateAutoFailover').mockImplementation(async next => { requests.push(next); return saved = { ...saved, ...next }; });
+  try {
+    await panel().onUpdateAutoFailover({ claude: true });
+    expect([requests, panel().autoFailover.enabled]).toEqual([[], false]);
+    saved = { ...legacy, enabled: false, antigravity: true };
+    await panel().onUpdateAutoFailover({ enabled: true });
+    expect(requests).toEqual([{ ...legacy, antigravity: true }]);
+    saved = { ...saved, threshold_percent: 10 };
+    await panel().onUpdateAutoFailover({ claude: true });
+    expect(requests[1]).toEqual({ claude: true });
+    expect(panel().autoFailover.threshold_percent).toBe(10);
+  } finally { load.mockRestore(); usage.mockRestore(); save.mockRestore(); }
+}));
+
+test('a lost save reply hides the unconfirmed mode and reconciles without exposing server errors', () => withApp(async render => {
+  const manual = { enabled: false, codex: true, claude: false, antigravity: false, threshold_percent: 5 };
+  const current = { generated_at: '2026-12-27T00:01:00Z', accounts: [], recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [], auto_failover: { ...manual, enabled: true } };
+  find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated({ ...current, auto_failover: manual });
+  find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
+  const panel = () => find(render().view, 'onUpdateAutoFailover')!.props;
+  let finish!: () => void;
+  const save = spyOn(api, 'updateAutoFailover').mockImplementation(async () => { throw Error('Permission denied (os error 13)'); });
+  let poll!: () => Promise<unknown>;
+  const effects = spyOn(React, 'useEffect').mockImplementation((_, deps) => { if (deps?.[1] === 1_000 && typeof deps[0] === 'function') poll = deps[0]; });
+  const load = spyOn(api, 'getDashboard').mockImplementation(() => new Promise(resolve => { finish = () => resolve({ ...current, auto_failover: manual }); }));
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => ({ generated_at: current.generated_at, by_account: [], top_projects: [] }));
+  try {
+    await panel().onUpdateAutoFailover({ enabled: true });
+    expect(panel().autoFailover).toBe(null);
+    expect(panel().switchFeedback.includes('Couldn’t confirm')).toBe(true);
+    expect(panel().switchFeedback.includes('Permission denied')).toBe(false);
+    finish();
+    await Promise.resolve();
+    expect(panel().autoFailover).toBe(null);
+    render = capturePanel(App);
+    find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
+    expect(panel().autoFailover).toBe(null);
+    const first = poll();
+    finish();
+    await first;
+    expect(panel().autoFailover).toBe(null);
+    load.mockRestore();
+    const committed = spyOn(api, 'getDashboard').mockImplementation(async () => current);
+    try { await poll(); } finally { committed.mockRestore(); }
+    expect(panel().autoFailover).toEqual(current.auto_failover);
+  } finally { effects.mockRestore(); save.mockRestore(); load.mockRestore(); usage.mockRestore(); }
+}));
+
 test('empty quota channels use the selected language', () => {
   const stores = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read());
   try {
     for (const lang of ['ko', 'en'] as const) {
       const props = { accounts: [], recommendations: [], lang } as unknown as React.ComponentProps<typeof ThreeChannelMixer>;
-      const html = renderToStaticMarkup(<ThreeChannelMixer {...props}/>);
+      const html = renderToStaticMarkup(<ThreeChannelMixer {...props} onOpenAutoFailover={() => {}}/>);
       expect(html.includes(lang === 'ko' ? 'AI 믹서' : 'AI MIXER')).toBe(true);
       expect(html.includes(lang === 'ko' ? '비어 있음' : 'EMPTY')).toBe(true);
+      expect(html.includes(lang === 'ko' ? '자동 전환: 수동' : 'Auto switch: Manual')).toBe(true);
     }
   } finally { stores.mockRestore(); }
 });
@@ -473,6 +690,25 @@ test('saved promos mask account labels, emails and home paths, including after c
   try { expect(find(render().view, 'value', 'double_quota')!.props.children).toBe('2배 프로모션'); }
   finally { toggle(); }
 });
+
+test('removing the focused service restores the Manual button without stealing focus elsewhere', () => withApp(() => {
+  Object.assign(window, { addEventListener() {}, removeEventListener() {} });
+  const autoFailover = { enabled: true, codex: true, claude: false, antigravity: false, threshold_percent: 1 };
+  const props = { open: true, initialTab: 'general', lang: 'en', autoFailover, serviceStatus: [], onClose() {} } as unknown as React.ComponentProps<typeof SetupGuideModal>;
+  const modal = capturePanel(() => SetupGuideModal(props)!);
+  const focused: string[] = [];
+  for (const activeElement of [document.body, {}]) {
+    Object.assign(document, { activeElement });
+    autoFailover.enabled = true;
+    const card = find(modal().view, 'aria-label', 'Automatic account switching')!.props;
+    card.ref.current = { querySelector: (selector: string) => ({ focus: () => focused.push(selector) }) };
+    card.onFocusCapture();
+    autoFailover.enabled = false;
+    const cleanups: unknown[] = modal().layout();
+    for (const cleanup of cleanups) if (typeof cleanup === 'function') cleanup();
+  }
+  expect(focused).toEqual(['button[aria-pressed="true"]']);
+}));
 
 test('Telegram pairing ignores IME and repeat keys and protects the input until the request finishes', async () => {
   const props = { open: true, initialTab: 'notifications', lang: 'ko', serviceStatus: [], onToast() {}, onClose() {} } as unknown as React.ComponentProps<typeof SetupGuideModal>;
@@ -1093,9 +1329,9 @@ test('Clear closes only temporary Codex copies still in the side panel, even if 
 });
 
 /** The live chats as the server lists them. */
-const serve = (threads: HarnessThreadSummary[], supports_steer = false, provider = 'claude') => {
+const serve = (threads: HarnessThreadSummary[], supports_steer = false, provider = 'claude', snapshotsById = {}) => {
   const real: (...args: any[]) => object = harnessStream.useHarnessStream;
-  return spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads, capabilities: [{ provider, available: true, supports_steer }] }));
+  return spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads, snapshotsById, capabilities: [{ provider, available: true, supports_steer }] }));
 };
 
 test('a slow refresh in a split pane does not keep an acknowledged send busy', async () => {
@@ -1767,3 +2003,39 @@ test('the side panel explains an error in the words of the main chat instead of 
     expect(side.error).toBe('Codex reported an internal error.');
   } finally { hook.mockRestore(); Object.assign(api, original); }
 });
+
+test('a rejected send keeps its limit notice across visits and ignores an older switch marker', async () => {
+  const open = thread('limited-chat', { provider: 'codex' });
+  const snap = { thread: open, items: [], latest_plan: [], pending_approvals: [], account_switched: true };
+  const original = api.sendHarnessTurn, hook = serve([open], false, 'codex', { [open.thread_id]: snap });
+  const visit = () => savedChat(undefined, false, summary, '{}', 'live:' + open.thread_id)();
+  let calls = 0;
+  try {
+    api.sendHarnessTurn = async thread_id => {
+      if (++calls === 1) throw new HttpError(400, 'usageLimitExceeded');
+      return { ok: true, thread_id };
+    };
+    expect(await visit().main.onSend({ prompt })).toBe(false);
+    expect(renderToStaticMarkup(visit().notice).includes('Usage limit reached')).toBe(true);
+    expect(calls).toBe(1);
+    expect(await visit().main.onSend({ prompt })).toBe(true);
+    expect(renderToStaticMarkup(visit().notice)).toBe('');
+  } finally { hook.mockRestore(); api.sendHarnessTurn = original; }
+});
+
+test('a reopened chat needs its own switch marker even after a verified provider switch', () => withApp(render => {
+  const open = { ...thread('limit', { provider: 'codex' }), last_error: 'subscription_limit', updated_at: '2026-12-27T00:00:00Z' };
+  const event = { provider: open.provider, outcome: 'switched', verified: true, timestamp: '2026-12-27T00:01:00Z' };
+  find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated({ generated_at: event.timestamp, accounts: [], recommendations: [],
+    timeline: [], news: { feed_items: [] }, promo_events: [], auto_failover_status: { recent_events: [event] } });
+  find(render().view, 'aria-label', 'Primary views')!.props.children[1].props.onClick();
+  const props = find(render().view, 'onAccountSwitch')!.props;
+  const snap = { thread: open, items: [], latest_plan: [], pending_approvals: [], account_switched: undefined as boolean | undefined };
+  const hook = serve([open], false, 'codex', { limit: snap });
+  const notice = () => renderToStaticMarkup(savedChat(undefined, false, summary, '{}', 'live:limit', undefined, props)().notice);
+  try {
+    expect(notice().includes('Usage limit reached')).toBe(true);
+    snap.account_switched = true;
+    expect(notice().includes('Account switched. Your next message uses the new account.')).toBe(true);
+  } finally { hook.mockRestore(); }
+}));

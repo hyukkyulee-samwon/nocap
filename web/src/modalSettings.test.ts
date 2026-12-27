@@ -3,7 +3,7 @@ import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { api } from './api';
 import RecapModal, { currentRecap, recapKeyDown, recapPreview, recapSaveFolder, sharedRecapPayload } from './components/RecapModal';
-import SetupGuideModal, { automationPill, demoSettingsActionAllowed, handleSettingsTestAlert, notificationSettings, settingsDisabled, telegramPairingWarning, updateCheckFailed, updateControls, updateVersionLabel } from './components/SetupGuideModal';
+import SetupGuideModal, { automationPill, demoSettingsActionAllowed, handleSettingsTestAlert, notificationSettings, settingsDisabled, switchMode, telegramPairingWarning, updateCheckFailed, updateControls, updateVersionLabel } from './components/SetupGuideModal';
 import VaultModal, { finishVaultSearch, recentVaultSessions, shouldBootstrapVault, syncVaultOnce, vaultMarkdown, vaultSearchRequest } from './components/VaultModal';
 import type { RecapResponse, VaultSessionRecord, VaultSyncResult } from './types';
 
@@ -290,6 +290,91 @@ describe('Settings', () => {
     return renderToStaticMarkup(createElement(SetupGuideModal, { ...props, ...overrides }));
   }
 
+  const manual = { enabled: false, codex: false, claude: false, antigravity: false, threshold_percent: 1 };
+  const automatic = { ...manual, enabled: true, codex: true, claude: true };
+  const pressed = (button: string) => button.includes('aria-pressed="true"');
+
+  test('mode changes send only the master switch and any first-time provider choices', () => {
+    const few = { codex: 0, claude: 1, antigravity: 0 };
+    expect(switchMode(manual, true, { codex: 3, claude: 2, antigravity: 1 })).toEqual({ enabled: true, codex: true, claude: true });
+    expect(switchMode(manual, true, few)).toEqual({ enabled: true, codex: true, claude: true, antigravity: true });
+    expect(switchMode(automatic, false, few)).toEqual({ enabled: false });
+    expect(switchMode({ ...automatic, enabled: false, threshold_percent: 0 }, true, few)).toEqual({ enabled: true });
+  });
+
+  test('disabled active and quota-only cards do not count as switchable logins', () => {
+    const html = settingsHtml({ autoFailover: automatic, accounts: [
+      { provider: 'codex', enabled: false, is_active_local: true, has_credentials: true },
+      { provider: 'codex', enabled: true, has_credentials: true }, { provider: 'codex', enabled: true, has_credentials: false },
+    ] });
+    expect(html.includes('Codex (1 account)')).toBe(true);
+    expect(html.includes('two enabled accounts')).toBe(true);
+    expect(html.includes('Enable the current login')).toBe(true);
+  });
+
+  test('account switching comes first, defaults to manual and offers five thresholds only in automatic mode', () => {
+    for (const lang of ['ko', 'en'] as const) {
+      const ko = lang === 'ko', title = ko ? '계정 자동 전환' : 'Automatic account switching';
+      const label = ko ? '전환 시점' : 'Switch at';
+      const off = settingsHtml({ lang, autoFailover: manual });
+      expect(off.includes(`aria-label="${title}"`)).toBe(true);
+      expect(off.indexOf(title) < off.indexOf(ko ? '5시간 세션 타이머 자동 시동' : 'Auto-Start 5h Session Timer')).toBe(true);
+      expect(off.includes(label)).toBe(false);
+      expect(off.includes(ko ? '서비스 · 활성화한 계정' : 'Services · enabled accounts')).toBe(false);
+      expect(off.includes(ko ? '알림이 켜져 있고 여유가 있는 다른 계정' : 'With notifications on')).toBe(true);
+      expect(off.includes('/switch')).toBe(true);
+      expect(buttons(off).filter(pressed).map(buttonText).includes(ko ? '수동 (기본값)' : 'Manual (default)')).toBe(true);
+      const on = settingsHtml({ lang, autoFailover: automatic, accounts: [
+        { provider: 'codex', enabled: true, has_credentials: true }, { provider: 'codex', enabled: false, has_credentials: true },
+        { provider: 'claude', enabled: true, has_credentials: true }, { provider: 'claude', enabled: true, has_credentials: true },
+      ] });
+      expect(on.includes(label)).toBe(true);
+      const options = buttons(on).filter(b => /^\d+%$/.test(buttonText(b)));
+      expect(options.map(buttonText)).toEqual(['0%', '1%', '3%', '5%', '10%']);
+      expect(options.filter(pressed).map(buttonText)).toEqual(['1%']);
+      expect(options.some(disabled)).toBe(false);
+      expect(on.includes(ko ? 'Codex (계정 1개)' : 'Codex (1 account)')).toBe(true);
+      expect(on.includes(ko ? 'Antigravity (계정 0개)' : 'Antigravity (0 accounts)')).toBe(true);
+      expect(on.includes(ko ? '계정이 2개' : 'two enabled accounts')).toBe(false);
+      expect(on.includes('/switch')).toBe(false);
+      expect(on.includes(ko ? '사용량 기준' : 'Usage left')).toBe(true);
+      expect(on.includes(ko ? '현재 로그인한 계정' : 'Could not match the current login')).toBe(true);
+      expect(on.includes(ko ? '1% 이하에서' : 'At 1% or less')).toBe(true);
+      expect(on.includes(ko ? '다음 메시지' : 'next message')).toBe(true);
+      const zero = settingsHtml({ lang, autoFailover: { ...automatic, threshold_percent: 0 } });
+      expect(zero.includes(ko ? 'CLI가 한도에 도달' : 'the CLI says a limit is reached')).toBe(true);
+      expect(zero.includes(ko ? '마지막 요청' : 'last request')).toBe(true);
+      expect(buttons(zero).filter(pressed).map(buttonText).includes('0%')).toBe(true);
+    }
+  });
+
+  test('an older server shows a fixed 1% while leaving service selection available', () => {
+    const html = settingsHtml({ autoFailover: { enabled: true, codex: true, claude: false, antigravity: false } });
+    const thresholds = buttons(html).filter(b => /^\d+%$/.test(buttonText(b)));
+    expect(thresholds.filter(pressed).map(buttonText)).toEqual(['1%']);
+    expect(thresholds.every(disabled)).toBe(true);
+    expect(html.includes('Update nocap')).toBe(true);
+    expect(buttons(html).some(b => buttonText(b).startsWith('Codex') && pressed(b) && !disabled(b))).toBe(true);
+  });
+
+  test('last automatic result stays useful in manual and private modes without exposing labels or errors', () => {
+    const event = { timestamp: '2026-12-27T12:00:00Z', provider: 'codex' as const, outcome: 'switched',
+      from_label: 'Work Secret', to_label: 'Home Secret', reason: 'auto_failover' };
+    for (const lang of ['ko', 'en'] as const) {
+      const render = (outcome: string, privacy: boolean) => settingsHtml({ lang, privacy, autoFailover: manual,
+        lastAutoSwitch: { ...event, outcome, reason: outcome === 'failed' ? 'auto_failover: Secret' : event.reason } });
+      expect(render('switched', false).includes('Work Secret → Home Secret')).toBe(true);
+      for (const [outcome, ko, en] of [['switched', '계정 전환 완료', 'Switched accounts'], ['skipped', '건너뛰', 'Switch skipped'], ['failed', '전환 실패', 'Switch failed']]) {
+        const html = render(outcome, true);
+        expect(html.includes(event.timestamp) && html.includes(lang === 'ko' ? ko : en)).toBe(true);
+        expect(html.includes('Secret')).toBe(false);
+      }
+      expect(render('failed', false).includes('Secret')).toBe(false);
+      const noSpare = settingsHtml({ lang, autoFailover: manual, lastAutoSwitch: { ...event, outcome: 'skipped', reason: 'auto_failover: no_backup' } });
+      expect(noSpare.includes(lang === 'ko' ? '충분히 남은' : 'No spare account')).toBe(true);
+    }
+  });
+
   test('update notices name the available commit even when the latest release is known', () => {
     const versions = { latest_version: '1.9.32', latest_commit: 'abcdef1' };
     expect(updateVersionLabel({ ...versions, update_kind: 'commit' })).toBe('abcdef1');
@@ -370,9 +455,8 @@ describe('Settings', () => {
     expect(settingsDisabled({ enabled: false })).toBe(false);
     const general = buttons(settingsHtml({ autoStart5h: null }));
     const switches = (list: string[]) => list.filter(b => b.includes('role="switch"'));
-    expect(switches(general).filter(disabled).map(b => b.match(/aria-label="([^"]+)"/)?.[1])).toEqual([
-      'Auto-Start 5h Session Timer', '0% Quota Auto-Failover',
-    ]);
+    expect(switches(general).filter(disabled).map(b => b.match(/aria-label="([^"]+)"/)?.[1])).toEqual(['Auto-Start 5h Session Timer']);
+    expect(general.filter(disabled).map(buttonText).filter(s => s === 'Manual (default)' || s === 'Automatic')).toEqual(['Manual (default)', 'Automatic']);
     const providers = ['Claude', 'Antigravity', 'Codex (5h plans)'];
     expect(general.filter(b => providers.includes(buttonText(b))).map(disabled)).toEqual([true, true, true]);
     const alerts = buttons(settingsHtml({ initialTab: 'notifications' }));

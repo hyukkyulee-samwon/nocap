@@ -860,15 +860,11 @@ pub fn backoff_duration(consecutive_failures: u32) -> chrono::Duration {
 ///    [`MAX_DEFERRED_WAKES_PER_WINDOW`] per rolling [`DEFERRED_WAKE_WINDOW`].
 #[allow(dead_code, reason = "the scheduler loop also needs the throttle delay")]
 pub async fn run_tick(mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>) {
-    let _ = run_tick_at(mgr, now, Instant::now()).await;
+    let _ = run_tick_with_clock(mgr, now, Instant::now).await;
 }
 
-/// [`run_tick`] with an explicit monotonic time for the wake pacer. Returns how long until the next
-/// held run may be woken when some were left waiting.
-pub(crate) async fn run_tick_at(
-    mgr: &Arc<crate::bots::BotManager>,
-    now: DateTime<Utc>,
-    mono_now: Instant,
+pub(crate) async fn run_tick_with_clock(
+    mgr: &Arc<crate::bots::BotManager>, now: DateTime<Utc>, mut clock: impl FnMut() -> Instant,
 ) -> Option<Duration> {
     let in_wake_grace = mgr.note_scheduler_tick(now);
     let _ = mgr.expire_needs_you(now).await;
@@ -920,7 +916,7 @@ pub(crate) async fn run_tick_at(
             mgr.keep_quota_signal();
             return Some(DEFERRED_WAKE_WINDOW);
         }
-        if let Err(wait) = mgr.try_acquire_deferred_wake(mono_now) {
+        if let Err(wait) = mgr.try_acquire_deferred_wake(clock()) {
             mgr.keep_quota_signal();
             return Some(wait);
         }
@@ -1037,7 +1033,7 @@ pub fn spawn_scheduler(mgr: Arc<crate::bots::BotManager>) -> tokio::task::JoinHa
             if *cancel_rx.borrow() {
                 break;
             }
-            next_held_wake = run_tick_at(&mgr, Utc::now(), Instant::now())
+            next_held_wake = run_tick_with_clock(&mgr, Utc::now(), Instant::now)
                 .await
                 .map(|wait| tokio::time::Instant::now() + wait);
         }

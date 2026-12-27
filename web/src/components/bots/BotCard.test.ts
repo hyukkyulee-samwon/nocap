@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { gateResultLabel } from '../../botsI18n';
-import { BotCard, dryRunCandidate } from './BotCard';
+import { BotCard, botMeterRemaining, dryRunCandidate } from './BotCard';
 import { defaultBotSchedule, defaultQuotaGatePolicy, type BotView, type DryRunResponse, type GateCandidateEval } from './botsTypes';
 
 interface BunTestApi {
@@ -29,6 +29,16 @@ test('denied snapshot prefers the selection, then the matching denial, then the 
   expect(dryRunCandidate({ ...denied, admitted: true, candidates: [depleted, pass] })).toEqual(pass);
 });
 
+const meter = (label: string, remaining_percent: number) => ({ label, id: label, remaining_percent,
+  window_seconds: label.includes('5h') ? 18000 : 604800, used_percent: 100 - remaining_percent, resets_at: null, extra_note: null });
+test('the reserve meter follows the pinned model on the new login', () => {
+  const acc = { id: 'id', provider: 'claude' as const, source: 'o_auth' as const, label: 'Active', enabled: true, weeklyOnly: false,
+    windows: [meter('Weekly', 80), meter('Sonnet Weekly', 0)] };
+  expect(botMeterRemaining(acc, 'claude-sonnet-4')).toEqual(0);
+  expect(botMeterRemaining(acc, 'opus')).toEqual(80);
+  expect(botMeterRemaining({ ...acc, provider: 'codex', windows: [meter('Weekly', 80), meter('Spark 5h', 40), meter('Spark Weekly', 60)] }, 'gpt-codex-spark')).toEqual(60);
+});
+
 test('the live gauge stays at 90% while the denied snapshot shows the masked gate account and 0%', () => {
   const bot = {
     spec: { name: 'Bot', cwd: '.', provider: 'claude', model: 'opus', enabled: true, permission_mode: 'read_only',
@@ -38,7 +48,7 @@ test('the live gauge stays at 90% while the denied snapshot shows the masked gat
   const noop = () => {};
   const render = (privacy: boolean, dryRunResult = denied) => renderToStaticMarkup(React.createElement(BotCard, {
     bot, index: 0, lang: 'en', privacy, presentationMode: false, dryRunResult,
-    accounts: [{ id: 'id', label: 'Live account', provider: 'claude', source: 'o_auth', enabled: true, remaining_pct: 90 }],
+    accounts: [{ id: 'id', label: 'Live account', provider: 'claude', source: 'o_auth', enabled: true, weeklyOnly: false, windows: [meter('Weekly', 90)] }],
     onDryRun: noop, onRunNow: noop, onOpenRuns: noop, onEdit: noop, onToggleEnabled: noop, onDelete: noop, onOpenNeedsYou: noop,
   }));
   // Supply the server snapshot for the card's relative-time clock.

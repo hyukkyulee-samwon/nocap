@@ -207,7 +207,7 @@ use bots::{
         RunRequest, RunnerBins, capture_worktree_gitfile, execute_bot_run_with_proxy_token,
         inspect_worktree_changes_with, run_git_with_bin, validate_and_canonicalize_bot_cwd, validate_bot_model,
     },
-    scheduler::{run_tick_at, spawn_scheduler},
+    scheduler::{run_tick_with_clock, spawn_scheduler},
 };
 use chat_protocol::{
     ChatItem, ChatItemKind, ChatRole, HarnessThreadSummary, Provider, ProviderSettings, RemoteRelayExecuteReq,
@@ -943,7 +943,7 @@ async fn held_runs_drain_two_per_ten_seconds_after_the_reset() {
     hold_six_bots(&ws, &mgr).await;
 
     let mono = Instant::now();
-    let early = run_tick_at(&mgr, reset + Duration::seconds(5), mono).await;
+    let early = run_tick_with_clock(&mgr, reset + Duration::seconds(5), || mono).await;
     assert_eq!((early, held_count(&mgr).await), (None, 6), "still inside the settling buffer");
 
     let after = reset + Duration::seconds(20);
@@ -953,7 +953,7 @@ async fn held_runs_drain_two_per_ten_seconds_after_the_reset() {
 
     // (monotonic offset, runs still held afterwards)
     for (offset, still_held) in [(0, 4), (3, 4), (10, 2), (19, 2), (20, 0)] {
-        let wait = run_tick_at(&mgr, after, mono + StdDuration::from_secs(offset)).await;
+        let wait = run_tick_with_clock(&mgr, after, || mono + StdDuration::from_secs(offset)).await;
         wait_idle(&mgr).await;
         assert_eq!(held_count(&mgr).await, still_held, "at +{offset}s");
         assert_eq!(wait.is_some(), still_held > 0, "at +{offset}s");
@@ -981,17 +981,22 @@ async fn a_quota_update_wakes_held_runs_early_but_still_paced() {
     let notifier = mgr.quota_wake_notifier();
     tokio::time::timeout(StdDuration::from_secs(1), notifier.notified()).await.expect("wake signal");
     let mono = Instant::now();
-    run_tick_at(&mgr, now + Duration::seconds(1), mono).await;
+    run_tick_with_clock(&mgr, now + Duration::seconds(1), || mono).await;
     assert_eq!((mgr.active_run_count(), held_count(&mgr).await), (0, 6));
 
     host.set_store(store_of(vec![account("a", ProviderKind::Codex, 90.0, reset)]));
     mgr.notify_quota_updated();
-    let wait = run_tick_at(&mgr, now + Duration::seconds(2), mono).await;
+    let mut samples = 0;
+    let wait = run_tick_with_clock(&mgr, now + Duration::seconds(2), || {
+        samples += 1;
+        mono
+    }).await;
+    assert!(samples >= 2, "each held run must sample its actual launch time");
     wait_idle(&mgr).await;
     assert!(wait.is_some());
     assert_eq!(held_count(&mgr).await, 4);
     // The rest follow without another notification.
-    run_tick_at(&mgr, now + Duration::seconds(12), mono + StdDuration::from_secs(10)).await;
+    run_tick_with_clock(&mgr, now + Duration::seconds(12), || mono + StdDuration::from_secs(10)).await;
     wait_idle(&mgr).await;
     assert_eq!(held_count(&mgr).await, 2);
 }
@@ -1074,7 +1079,7 @@ fn source_snapshot() -> ThreadSnapshot {
         latest_diff: None,
         latest_plan: vec![],
         token_usage: None,
-        rate_limit: None,
+        rate_limit: None, account_switched: false,
         seq: 1,
     }
 }

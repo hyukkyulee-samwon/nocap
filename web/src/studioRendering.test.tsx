@@ -38,6 +38,14 @@ const command: ChatItem = { id: 'cmd', role: 'tool', kind: 'command', status: 'c
 const chat = (items: ChatItem[], ko: boolean, provider: ProviderKind = 'codex') =>
   renderToStaticMarkup(<ChatItemRenderer items={items} provider={provider} ko={ko} streaming={false}/>);
 
+test('textless Codex limit errors show the localized usage message without internal codes', () => {
+  for (const ko of [false, true]) {
+    const html = chat([{ id: 'e', kind: 'error', role: 'system', title: 'codex_error', text: 'subscription_limit', timestamp: '' }], ko);
+    expect(html).toContain(ko ? '사용 한도에 도달했습니다.' : 'Usage limit reached.');
+    expect(/codex_error|subscription_limit/.test(html)).toBe(false);
+  }
+});
+
 test('the Korean execution tape localizes phases, counts and approvals even when details are private', () => {
   const tape = renderToStaticMarkup(<PunchedTapeStrip ko presentationMode items={[{ ...edit, status: 'completed' }]} status="idle"
     approvals={[{ approval_id: 'a', title: 'secret' } as ApprovalRequest]} onSelectItem={() => {}}/>);

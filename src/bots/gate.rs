@@ -91,9 +91,7 @@ fn resolve_local_logins(
     if let Some(auth) = codex {
         // Explicit ChatGPT mode may retain an old key. In API-key mode even
         // leftover ChatGPT tokens do not identify the billed principal.
-        let mode = str_at(Some(auth), "/auth_mode");
-        let api_key = mode.is_some_and(|m| m.eq_ignore_ascii_case("apikey") || m.eq_ignore_ascii_case("api_key"))
-            || (mode.is_none() && str_at(Some(auth), "/OPENAI_API_KEY").is_some());
+        let api_key = providers::codex::api_key_mode(auth);
         let tokens = auth.get("tokens");
         let claims;
         let id = if let Some(account) = str_at(tokens, "/account_id") {
@@ -383,6 +381,13 @@ fn select_pool_windows<'a>(
             }
         }
     }
+}
+
+pub(super) fn above_reserve(store: &PersistedStore, acc: &AccountRecord, bot: &BotSpec, now: DateTime<Utc>) -> bool {
+    let reserve = advisor::active_policy(&store.protected_capacity, acc.provider, now).map_or(0., |p| p.protected_pct);
+    let model = bot.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let quota = resolve_record_model_quota(acc, model);
+    !quota.depleted && extract_pool_gauges(acc, model, &quota).remaining_pct.is_none_or(|p| p > reserve)
 }
 
 /// Pool windows whose resets can actually change this account's admission: the 5h session window is
@@ -1417,6 +1422,22 @@ mod tests {
             zero_surplus.deny_reason,
             Some(GateDenyReason::BelowProtectedCapacity)
         );
+    }
+
+    #[test]
+    fn spark_session_counts_towards_the_reserve_at_launch() {
+        let mut weekly = weekly_window(90., 24);
+        weekly.id = "codex-add-spark-weekly".into();
+        let acc = make_account("a", ProviderKind::Codex, AccountSource::OAuth, None,
+            vec![session_5h_window("codex-add-spark", 25., None), weekly]);
+        let mut store = PersistedStore { accounts: vec![acc], ..Default::default() };
+        let bot = BotSpec { model: Some("spark".into()), ..default_bot() };
+        assert!(above_reserve(&store, &store.accounts[0], &bot, now()));
+        store.protected_capacity.push(ProtectedCapacityPolicy {
+            provider: ProviderKind::Codex, protected_pct: 30., protected_until: None, note: None,
+        });
+        assert!(!above_reserve(&store, &store.accounts[0], &bot, now()));
+        assert_eq!(evaluate_gate(&bot, &default_ctx(&store, &[])).deny_reason, Some(GateDenyReason::BelowProtectedCapacity));
     }
 
     #[test]

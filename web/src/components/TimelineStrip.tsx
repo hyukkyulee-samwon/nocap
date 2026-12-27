@@ -11,6 +11,7 @@ import { SegmentedControl, ToneChip } from './InstrumentPrimitives';
 import { accountQuota, CHANNELS, channelAliases, offsetLabel, percent, projectQuota, setPlayhead, usePlayhead } from './ThreeChannelMixer';
 
 interface Props {
+  poolThreshold?: number;
   previewOffsetMins?: number | null;
   onPreviewOffsetChange?: (mins: number | null) => void;
   presentationMode?: boolean;
@@ -786,7 +787,7 @@ export const AutoRedeemStatusPill = memo(function AutoRedeemStatusPill({ status:
   );
 });
 
-export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lang, privacy, autoRedeem, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount,
+export const TimelineStrip = memo(function TimelineStrip({ events, accounts, poolThreshold, lang, privacy, autoRedeem, onSelectAccount, onToggleAutoRenew, activatingId, onActivateAccount,
   previewOffsetMins, onPreviewOffsetChange, presentationMode = false }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
@@ -844,7 +845,7 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
       </header>
 
       {short ? (
-        <Sequencer key={horizon} accounts={accounts} now={now} lang={lang} horizon={horizon}
+        <Sequencer key={horizon} accounts={accounts} poolThreshold={poolThreshold} now={now} lang={lang} horizon={horizon}
           offset={offset} onPreview={preview} />
       ) : items.length === 0 ? (
         <div className="flex flex-wrap items-center justify-center gap-2 px-4 py-6 text-xs text-(--ink-muted)">
@@ -892,9 +893,9 @@ export const TimelineStrip = memo(function TimelineStrip({ events, accounts, lan
 
 const STEPS = 24;
 
-export function availabilityTape(accounts: PublicAccount[], now: number, step: number) {
+export function availabilityTape(accounts: PublicAccount[], now: number, step: number, threshold?: number) {
   return CHANNELS.map(provider => {
-    const quotas = accounts.filter(a => a.enabled && a.provider === provider).map(a => accountQuota(a, undefined, now));
+    const quotas = accounts.filter(a => a.enabled && a.provider === provider).map(a => accountQuota(a, undefined, now, threshold));
     const sample = (mins: number) => {
       const at = now + mins * 60_000;
       let available: number | null = null;
@@ -916,7 +917,8 @@ export function availabilityTape(accounts: PublicAccount[], now: number, step: n
   });
 }
 
-function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
+function Sequencer({ accounts, poolThreshold, lang, horizon, now, offset, onPreview }: {
+  poolThreshold?: number;
   accounts: PublicAccount[]; lang: Lang; horizon: Horizon; now: number; offset: number;
   onPreview: (mins: number | null) => void;
 }) {
@@ -924,7 +926,7 @@ function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
   const [playing, setPlaying] = useState(false);
   const step = horizon === 0.25 ? 15 : 60;
   const duration = STEPS * step;
-  const lanes = useMemo(() => availabilityTape(accounts, now, step), [accounts, now, step]);
+  const lanes = useMemo(() => availabilityTape(accounts, now, step, poolThreshold), [accounts, now, step, poolThreshold]);
   const cursor = Math.min(STEPS, Math.round(offset / step));
   const clock = useMemo(() => new Intl.DateTimeFormat(lang === 'ko' ? 'ko-KR' : 'en-GB',
     { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }), [lang]);

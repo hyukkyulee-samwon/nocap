@@ -390,7 +390,9 @@ function EditAccountInner({
 
           <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
             <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-            {t('추천 점수 및 월 구독료 집계에 포함', 'Include in Burn Priority & monthly spend totals')}
+            <span>{t('추천 점수 및 월 구독료 집계에 포함', 'Include in Burn Priority & monthly spend totals')}
+              {account.has_credentials && t(' · 계정 자동 전환을 켜면 이 계정도 사용할 수 있습니다.', ' · Automatic switching can use this account when enabled.')}
+            </span>
           </label>
         </div>
 

@@ -64,6 +64,25 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 
+internal fun switchNotice(reply: RemoteActionReply): String {
+    if (!reply.ok) {
+        val uncertain = reply.error in setOf("mac_unreachable", "invalid_response", "response_too_large") || RecoveryRules.isUnconfirmed(reply.error)
+        return if (uncertain) tr("전환 결과를 확인하지 못했어요. Mac에서 사용 중인 계정을 확인해 주세요.",
+            "Switch unconfirmed. Check which account is in use on your Mac.")
+        else tr("계정을 바꾸지 못했어요.", "Couldn’t switch accounts.")
+    }
+    // Older Macs send the localized sentence instead of the status code.
+    val message = if (reply.message == "restart_failed") "restart_needed" else reply.message
+    fun note(code: String, ko: String, en: String) = if (message == code || message == ko || message == en) tr(ko, en) else null
+    val advice = note("restart_pending", "Codex가 백그라운드에서 다시 시작하고 있어요.", "Codex is still restarting in the background.")
+        ?: note("restart_needed", "새 계정을 쓰려면 Codex 앱과 열려 있는 터미널을 다시 시작하세요.", "Restart the Codex app and open terminals to use the new account.")
+        ?: note("reopen_claude", "새 계정을 쓰려면 열려 있는 Claude Code 세션을 다시 시작하세요.", "Restart open Claude Code sessions to use this account.")
+        ?: note("reopen_antigravity", "Antigravity 앱이나 CLI를 다시 열어 주세요.", "Reopen the Antigravity app or CLI.")
+        ?: note("backup_failed", "이전 계정을 저장하지 못했어요. 다시 로그인해야 할 수 있어요.", "Couldn’t save the previous login. You may need to sign in again.")
+        ?: ""
+    return (tr("계정을 바꿨어요.", "Account switched.") + " " + advice).trimEnd()
+}
+
 data class MacSessionWatch(
     val provider: Provider,
     val sessionId: String,
@@ -694,7 +713,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val latestQuotaAlert = next.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val priorQuotaAlert = prior.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val quotaAlertArrived = latestQuotaAlert != null && latestQuotaAlert != priorQuotaAlert
-                if (connected && (hello || next.cookOrder != prior.cookOrder || quotaAlertArrived)) {
+                val switched = next.activeSnapshot?.accountSwitched == true && prior.activeSnapshot?.accountSwitched != true
+                if (connected && (hello || next.cookOrder != prior.cookOrder || quotaAlertArrived || switched)) {
                     scheduleQuotasAutoRefresh(followUpAfterResetSync = quotaAlertArrived)
                 }
                 if (followThreadLink(next)) return@collect
@@ -956,6 +976,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 refreshingAccountIds = emptySet(),
                 starting5hKey = null,
                 activatingAccountId = null,
+                switchNotice = null,
                 togglingNotifications = false,
                 range = confirmedQuotasRange,
                 quotas = null,
@@ -2513,6 +2534,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val paired = restPairing() ?: return
         val gen = quotaGeneration
         val revision = notificationsRevision
+        val startedWith = quotasState.value.quotas?.generatedAt
         val targetRange = rangeOverride ?: quotasState.value.range
         if (!force && quotasFetchJob?.isActive == true) return
         quotasFetchJob?.cancel()
@@ -2536,6 +2558,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
             if (!isActive || gen != quotaGeneration || targetRange != quotasState.value.range) return@launch
             if (reply.ok && reply.quotas != null) {
+                if (!QuotasFormatting.acceptsSnapshot(quotasState.value.quotas, reply.quotas, startedWith)) {
+                    quotasState.update { it.copy(loading = false, range = it.quotas?.range ?: confirmedQuotasRange) }
+                    return@launch
+                }
                 confirmedQuotasRange = targetRange
                 if (foreground) lastQuotasFetchedAtMs = System.currentTimeMillis()
                 val nextReminderAt = syncBankedResetReminders(reply.quotas)
@@ -2548,6 +2574,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     )
                 }
             } else {
+                lastQuotasFetchedAtMs = 0L
                 val error = reply.error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable)
                 quotasState.update { it.copy(loading = false, range = it.quotas?.range ?: confirmedQuotasRange, error = error) }
             }
@@ -2563,12 +2590,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun runQuotaMutation(
+        switching: Boolean = false,
         setBusy: QuotasUiState.(Boolean) -> QuotasUiState,
         action: (PairingRecord, String, String) -> String,
     ) {
         val paired = restPairing() ?: return
         val generation = quotaGeneration
         val revision = notificationsRevision
+        val startedWith = quotasState.value.quotas?.generatedAt
         val range = quotasState.value.range
         val lang = currentLang()
         quotasState.update { it.setBusy(true).copy(error = null) }
@@ -2587,8 +2616,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
             if (generation != quotaGeneration) return@launch
 
-            val updated = reply.quotas?.takeIf { reply.ok && range == quotasState.value.range }
-            val error = if (reply.ok) null else reply.error ?: reply.message ?: text(R.string.command_declined)
+            val updated = reply.quotas?.takeIf {
+                reply.ok && range == quotasState.value.range && QuotasFormatting.acceptsSnapshot(quotasState.value.quotas, it, startedWith)
+            }
+            val notice = if (switching) switchNotice(reply) else null
+            val error = if (reply.ok || notice != null) null else reply.error ?: reply.message ?: text(R.string.command_declined)
             if (foreground && updated != null) lastQuotasFetchedAtMs = System.currentTimeMillis()
             val nextReminderAt = updated?.let(::syncBankedResetReminders)
             quotasState.update { cur ->
@@ -2596,9 +2628,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     quotas = updated?.let { cur.mergeQuotas(it, revision) } ?: cur.quotas,
                     nextBankedResetReminderAtMs = if (updated != null) nextReminderAt else cur.nextBankedResetReminderAtMs,
                     error = error,
+                    switchNotice = notice ?: cur.switchNotice,
                 )
             }
-            if (reply.ok && updated == null) loadQuotas(force = true)
+            if (updated == null && (switching || reply.ok)) loadQuotas(force = true)
+            if (notice != null) {
+                delay(8_000)
+                if (generation == quotaGeneration) quotasState.update { if (it.switchNotice == notice) it.copy(switchNotice = null) else it }
+            }
         }
     }
 
@@ -2637,7 +2674,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun activateRemoteAccount(provider: Provider, accountId: String) {
         if (quotasState.value.activatingAccountId != null) return
-        runQuotaMutation(setBusy = { busy ->
+        runQuotaMutation(switching = true, setBusy = { busy ->
             copy(activatingAccountId = if (busy) accountId else null)
         }) { paired, _, _ ->
             NativeCore.nativeActivateAccount(paired.endpoint, paired.bearerToken, provider.wireName, accountId)
@@ -2662,12 +2699,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         if (ui.togglingNotifications) return
         val paired = restPairing() ?: return
         val generation = quotaGeneration
-        val previous = ui.quotas?.notificationsEnabled ?: return
+        val previous = ui.quotas ?: return
         fun rollback(error: String?) {
             if (generation != quotaGeneration) return
             quotasState.update { cur ->
                 cur.copy(
-                    quotas = cur.quotas?.copy(notificationsEnabled = previous),
+                    quotas = cur.quotas?.copy(notificationsEnabled = previous.notificationsEnabled),
                     togglingNotifications = false,
                     error = error ?: cur.error,
                 )
@@ -2687,7 +2724,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (reply.ok) {
                     notificationsRevision++
                     quotasState.update { cur ->
-                        val quotas = reply.quotas?.takeIf { it.range == cur.range } ?: cur.quotas
+                        val quotas = reply.quotas?.takeIf {
+                            it.range == cur.range && QuotasFormatting.acceptsSnapshot(cur.quotas, it, previous.generatedAt)
+                        } ?: cur.quotas
                         cur.copy(quotas = quotas?.copy(notificationsEnabled = enabled), togglingNotifications = false)
                     }
                     quotasState.value.quotas?.let { merged ->

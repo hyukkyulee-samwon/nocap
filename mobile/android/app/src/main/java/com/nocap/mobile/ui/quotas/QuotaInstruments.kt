@@ -48,8 +48,12 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
-internal fun RemoteQuotaWindow.remaining() =
-    (remainingPercent ?: usedPercent?.let { 100 - it })?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
+internal fun RemoteQuotaWindow.remaining(now: Instant = Instant.now()) =
+    (remainingPercent ?: usedPercent?.let { 100.0 - it })?.takeIf {
+        it in 0.0..100.0 && (it >= 99 || QuotasFormatting.instant(resetsAt)?.isAfter(now) != false)
+    }
+
+internal fun Double?.isExhausted() = this == 0.0
 
 internal fun RemoteQuotaWindow.pin(now: Instant): Int? {
     val end = QuotasFormatting.instant(resetsAt) ?: return null
@@ -62,84 +66,65 @@ internal fun RemoteQuotaWindow.pin(now: Instant): Int? {
 }
 
 internal fun RemoteQuotaWindow.isIdle5h(now: Instant): Boolean {
-    val rem = remaining() ?: return false
+    val rem = remaining(now) ?: return false
     return rem >= 99.0 && QuotasFormatting.instant(resetsAt)?.isAfter(now) != true
 }
 
-private fun antigravityPoolPair(
+internal fun primaryWindows(
     account: RemoteAccountCard?,
     recommendation: RemoteBurnRecommendation?,
-): Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>? {
-    if (account == null || account.provider != Provider.Antigravity) return null
-    val sessions = account.windows.filter(::isPrimary5hWindow)
-    val weeks = account.windows.filter(::isAggregateWeeklyWindow)
-    if (sessions.size <= 1 && weeks.size <= 1) return null
-    fun matches(w: RemoteQuotaWindow, tags: List<String>) =
-        tags.any { w.id.contains(it, ignoreCase = true) || w.label.contains(it, ignoreCase = true) }
-    val pools = listOf(listOf("gemini"), listOf("claude", "3p"))
-        .map { tags -> sessions.firstOrNull { matches(it, tags) } to weeks.firstOrNull { matches(it, tags) } }
-        .filter { it.first != null || it.second != null }
-    if (pools.isEmpty()) return null
-    val recWk = recommendation?.weeklyRemaining
+    now: Instant = Instant.now(),
+): Pair<RemoteQuotaWindow?, RemoteQuotaWindow?> {
+    if (account == null) return null to null
     val rec5h = recommendation?.sessionRemaining
-    if (recWk != null || rec5h != null) {
-        val matched = pools.filter { (s, wk) ->
-            val wkOk = recWk == null || (wk?.remaining() != null && abs(wk.remaining()!! - recWk) <= 1.5)
-            val sOk = rec5h == null || (s?.remaining() != null && abs(s.remaining()!! - rec5h) <= 1.5)
-            wkOk && sOk
-        }.minByOrNull { (s, wk) ->
-            (if (recWk != null && wk?.remaining() != null) abs(wk.remaining()!! - recWk) else 0.0) +
-                (if (rec5h != null && s?.remaining() != null) abs(s.remaining()!! - rec5h) else 0.0)
+    val recWk = recommendation?.weeklyRemaining
+    fun distance(w: RemoteQuotaWindow?, value: Double?): Double {
+        if (value == null) return 0.0
+        val left = w?.remaining(now) ?: return Double.POSITIVE_INFINITY
+        return abs(left - value).takeIf { it <= 1.5 } ?: Double.POSITIVE_INFINITY
+    }
+    fun pick(windows: List<RemoteQuotaWindow>, value: Double?): RemoteQuotaWindow? {
+        if (windows.size <= 1) return windows.firstOrNull()
+        if (value != null) {
+            windows.minByOrNull { distance(it, value) }?.takeIf { distance(it, value).isFinite() }?.let { return it }
         }
-        if (matched != null) return matched
+        return windows.maxByOrNull { it.remaining(now) ?: -1.0 }
     }
-    fun depleted(p: Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>) =
-        listOfNotNull(p.first?.remaining(), p.second?.remaining()).any { it <= 1.0 }
-    fun usable(p: Pair<RemoteQuotaWindow?, RemoteQuotaWindow?>) =
-        !depleted(p) && listOfNotNull(p.first?.remaining(), p.second?.remaining()).any { it > 1.0 }
-    return pools.firstOrNull(::usable)
-        ?: pools.firstOrNull { !depleted(it) }
-        ?: pools.maxByOrNull { (s, wk) -> minOf(s?.remaining() ?: 100.0, wk?.remaining() ?: 100.0) }
-}
+    fun primary() = pick(account.windows.filter(::isPrimary5hWindow), rec5h) to
+        pick(account.windows.filter(::isAggregateWeeklyWindow), recWk)
+    if (account.provider != Provider.Antigravity) return primary()
 
-/**
- * Picks the primary weekly window, reconciling multi-pool providers (e.g. Antigravity Gemini vs Claude pools)
- * by preferring the pool matching the server recommendation or the highest remaining usable pool.
- */
-internal fun primaryWeeklyWindow(
-    account: RemoteAccountCard?,
-    recommendation: RemoteBurnRecommendation?,
-): RemoteQuotaWindow? {
-    antigravityPoolPair(account, recommendation)?.let { return it.second }
-    val candidates = account?.windows?.filter(::isAggregateWeeklyWindow).orEmpty()
-    if (candidates.size <= 1) return candidates.firstOrNull()
-    val recVal = recommendation?.weeklyRemaining
-    if (recVal != null) {
-        candidates.minByOrNull { w -> abs((w.remaining() ?: -1000.0) - recVal) }
-            ?.takeIf { it.remaining() != null && abs(it.remaining()!! - recVal) <= 1.5 }
-            ?.let { return it }
+    val families = account.windows.groupBy { w ->
+        val key = "${w.id} ${w.label}".lowercase(Locale.ROOT)
+        when {
+            "extra usage" in key -> null
+            "gemini" in key -> "gemini"
+            listOf("claude", "3p", "opus", "sonnet", "haiku", "fable").any { it in key } -> "claude"
+            else -> null
+        }
     }
-    return candidates.maxByOrNull { it.remaining() ?: -1.0 }
-}
-
-/**
- * Picks the primary 5h session window, matching the server recommendation or highest usable pool
- * so dual-pool Antigravity accounts never display 0% when another pool has usable quota.
- */
-internal fun primarySessionWindow(
-    account: RemoteAccountCard?,
-    recommendation: RemoteBurnRecommendation?,
-): RemoteQuotaWindow? {
-    antigravityPoolPair(account, recommendation)?.let { return it.first }
-    val candidates = account?.windows?.filter(::isPrimary5hWindow).orEmpty()
-    if (candidates.size <= 1) return candidates.firstOrNull()
-    val recVal = recommendation?.sessionRemaining
-    if (recVal != null) {
-        candidates.minByOrNull { w -> abs((w.remaining() ?: -1000.0) - recVal) }
-            ?.takeIf { it.remaining() != null && abs(it.remaining()!! - recVal) <= 1.5 }
-            ?.let { return it }
+    fun List<RemoteQuotaWindow>.tightest() = minByOrNull { it.remaining(now) ?: 101.0 }
+    val pools = listOf("gemini", "claude").mapNotNull { family ->
+        val windows = families[family] ?: return@mapNotNull null
+        val session = if (account.isWeeklyOnly()) null else windows.filter(::has5hShape).tightest()
+            ?: windows.filter { it.windowSeconds == null && !hasWeeklyShape(it) }.tightest()
+        val weekly = windows.filter { !has5hShape(it) && hasWeeklyShape(it) }.tightest()
+        if (session == null && weekly == null) null else session to weekly
     }
-    return candidates.maxByOrNull { it.remaining() ?: -1.0 }
+    // The Mac's recommendation identifies the selected pool when available.
+    return pools.minWithOrNull(compareBy(
+        { (s, wk) -> s?.remaining(now).isExhausted() || wk?.remaining(now).isExhausted() },
+        { (s, wk) -> distance(s, rec5h) + distance(wk, recWk) },
+        { (s, wk) ->
+            val windows = listOfNotNull(s, wk)
+            val known = windows.mapNotNull { it.remaining(now) }
+            when {
+                known.any { it.roundToInt() <= 1 } -> 2
+                known.size < windows.size -> 1
+                else -> 0
+            }
+        },
+    )) ?: primary()
 }
 
 /** Shared nearest upcoming reset selector so Overview and Accounts countdowns always agree. */
@@ -153,7 +138,7 @@ internal fun nearestResetIso(
     val sessionInstant = if (!weeklyOnly && !sessionIdle) QuotasFormatting.instant(session?.resetsAt) else null
     val weeklyInstant = QuotasFormatting.instant(weekly?.resetsAt)
     return when {
-        !weeklyOnly && sessionLeft != null && sessionLeft <= 0.5 && session?.resetsAt != null -> session.resetsAt
+        !weeklyOnly && sessionLeft.isExhausted() && session?.resetsAt != null -> session.resetsAt
         sessionInstant != null && weeklyInstant != null ->
             if (sessionInstant.isBefore(weeklyInstant)) session?.resetsAt else weekly?.resetsAt
         sessionInstant != null -> session?.resetsAt
@@ -421,7 +406,7 @@ internal fun VerticalLedMeter(
     val reserve = protectedPct.fraction()
     val target = pin?.coerceIn(0, 100)?.div(100f)
     val gutter = if (showPinGutter) 7.dp else 0.dp
-    val exhausted = remaining != null && remaining <= 0.5 && !idle
+    val exhausted = remaining.isExhausted() && !idle
     val deficitHatchColor = StatusColors.ink(AgentInboxStatus.NeedsYou, tokens.dark)
     val activeFill = if (stale) color.copy(alpha = 0.42f) else color
 
@@ -762,7 +747,7 @@ internal fun VerticalAccountWindowRack(
         }
         buildList {
             if (!weeklyOnly && session != null) {
-                val rem = session.remaining()
+                val rem = session.remaining(now)
                 val idle = session.isIdle5h(now)
                 add(
                     AccountWindowSlot(
@@ -774,13 +759,13 @@ internal fun VerticalAccountWindowRack(
                         pin = if (idle) null else session.pin(now),
                         protectedPct = 0.0,
                         idle = idle,
-                        exhausted = !idle && rem != null && rem <= 0.5,
+                        exhausted = !idle && rem.isExhausted(),
                         isPrimarySession = true,
                     )
                 )
             }
             weekly?.let { w ->
-                val rem = w.remaining()
+                val rem = w.remaining(now)
                 add(
                     AccountWindowSlot(
                         key = uniqueKey(w.id, "weekly"),
@@ -791,12 +776,12 @@ internal fun VerticalAccountWindowRack(
                         pin = w.pin(now),
                         protectedPct = protectedPct,
                         idle = false,
-                        exhausted = rem != null && rem <= 0.5,
+                        exhausted = rem.isExhausted(),
                     )
                 )
             }
             orderQuotaWindows(extra).forEachIndexed { idx, w ->
-                val rem = w.remaining()
+                val rem = w.remaining(now)
                 val idle = isPrimary5hWindow(w) && w.isIdle5h(now)
                 add(
                     AccountWindowSlot(
@@ -808,7 +793,7 @@ internal fun VerticalAccountWindowRack(
                         pin = if (idle) null else w.pin(now),
                         protectedPct = 0.0,
                         idle = idle,
-                        exhausted = !idle && rem != null && rem <= 0.5,
+                        exhausted = !idle && rem.isExhausted(),
                     )
                 )
             }
@@ -1221,12 +1206,12 @@ internal fun AccountActions(
     onStart5h: (String, String) -> Unit,
     onRefresh: ((String) -> Unit)? = null,
 ) {
-    val canSwitch = !account.isActiveLocal && account.hasCredentials
+    val canSwitch = account.enabled && !account.isActiveLocal && account.hasCredentials
     val windowId = account.startableWindowIds.firstOrNull()?.takeUnless { account.isWeeklyOnly() }
     if (!canSwitch && windowId == null && onRefresh == null) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (canSwitch) {
-            ActionKey(tr("Mac 전환", "Switch on Mac"), write && ui.activatingAccountId == null,
+            ActionKey(tr("Mac 계정 전환", "Switch account on Mac"), write && ui.activatingAccountId == null,
                 ui.activatingAccountId == account.id) { onActivate(account.provider, account.id) }
         }
         if (windowId != null) {

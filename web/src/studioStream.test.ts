@@ -227,6 +227,13 @@ test('random batches end where one event at a time ends, provider switches inclu
 describe('openThread: when a frame is committed', () => {
   test('a fresh turn clears the old recovery reason even before the next poll', () => {
     const old = { ...snapshot(), thread: thread({ status: 'idle', interrupted_reason: 'interrupted_by_restart' }) };
+    const cleared = applyHarnessEvent({ ...old, rate_limit: { status: 'rejected' } }, event(1, { kind: 'rate_limit_updated', rate_limit: { status: 'account_switched' } }));
+    expect(cleared.rate_limit).toBe(undefined);
+    expect(cleared.account_switched).toBe(true);
+    const late = applyHarnessEvent(cleared, event(2, { kind: 'rate_limit_updated', rate_limit: { status: 'rejected' } }));
+    expect(late.rate_limit).toBe(undefined);
+    expect(applyHarnessEvent(late, event(3, { kind: 'turn_started', turn_id: 'new' })).account_switched).toBe(undefined);
+    expect(cleared.items).toEqual(old.items);
     const sent = applyHarnessEvent(old, event(1, { kind: 'turn_started', turn_id: 'new' }));
     expect(sent.thread.interrupted_reason).toBe(undefined);
     expect(old.thread.interrupted_reason).toBe('interrupted_by_restart');

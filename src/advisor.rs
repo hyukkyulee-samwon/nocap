@@ -134,6 +134,12 @@ fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> Timel
     }
 }
 
+fn dashboard_windows<'a>(provider: ProviderKind, windows: &'a [QuotaWindow], store: &PersistedStore, now: DateTime<Utc>) -> (Option<&'a QuotaWindow>, Option<&'a QuotaWindow>) {
+    if provider == ProviderKind::Antigravity && store.auto_failover_enabled(provider) {
+        crate::routing::antigravity_windows(windows, store.auto_failover.threshold_percent, now)
+    } else { find_primary_windows_at(provider, windows, now) }
+}
+
 /// Picks (session, weekly) from one pool. Antigravity's Gemini and Claude pools are independent, so the first
 /// one with quota left wins. Per-model buckets have no window length and stand in for a missing session limit.
 #[optimize(speed)]
@@ -217,20 +223,14 @@ pub(crate) fn claude_weekly_only_reason(ko: bool) -> &'static str {
     loc(ko, "5h 제한 없음 · 주간 한도만 적용", "No 5h limit · weekly cap only")
 }
 
-pub(crate) fn switch_weekly_percent(provider: ProviderKind, windows: &[QuotaWindow]) -> String {
-    let now = Utc::now();
-    find_primary_windows_at(provider, windows, now).1.and_then(|w| w.effective_remaining_pct_at(now))
-        .map(|p| format!("{p:.0}%")).unwrap_or_else(|| "—".into())
-}
-
 fn infer_tier_baseline(provider: ProviderKind, raw_plan: Option<&str>, monthly_usd: Option<f64>) -> (&'static str, f64, u64) {
     let low = raw_plan.unwrap_or("").trim().to_ascii_lowercase();
     let p = if low.contains('×') { low.replace('×', "x") } else { low };
     match provider {
         ProviderKind::Codex => {
             if p.contains("promax") || p.contains("pro_max") || p.contains("pro max") || p.contains("500") || p.contains("20x") { ("Pro Max", 500.0, 18_000_000_000) }
-            else if (p.contains("pro") && p.contains("100")) || matches!(p.as_str(), "100" | "$100") { ("Pro 100", 100.0, 3_500_000_000) }
-            else if p.contains("pro") || p.contains("200") { ("Pro", 200.0, 7_000_000_000) }
+            else if codex_plan_is_pro_100(&p) || (p.contains("pro") && p.contains("100")) || matches!(p.as_str(), "100" | "$100") { ("Pro 100", 100.0, 3_500_000_000) }
+            else if (p.contains("pro") && !p.contains("business")) || p.contains("200") { ("Pro", 200.0, 7_000_000_000) }
             else if p.contains("team") || p.contains("business") { ("Business", 30.0, 1_200_000_000) }
             else if p.contains("plus") || p.contains("20") { ("Plus", 20.0, 700_000_000) }
             else if p.contains("free") { ("Free", 0.0, 100_000_000) }
@@ -485,6 +485,20 @@ fn build_token_estimate(
 fn enabled_or_all(mut matches: Vec<&AccountRecord>) -> Vec<&AccountRecord> {
     if matches.iter().any(|a| a.enabled) { matches.retain(|a| a.enabled); }
     matches
+}
+
+pub(crate) fn resolve_active_codex_account_id(accounts: &[AccountRecord], workspace: &str, email: Option<&str>) -> Option<String> {
+    let mut matches = enabled_or_all(accounts.iter().filter(|a| a.provider == ProviderKind::Codex
+        && a.credentials.as_ref().and_then(|c| c.external_account_id.as_deref()) == Some(workspace)
+        && a.email.as_deref().zip(email).is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))).collect()).into_iter();
+    let mut owner = matches.next()?;
+    for other in matches {
+        // A local card can survive OAuth connection when it also owns an API key.
+        let (Some(a), Some(b)) = (owner.email.as_deref(), other.email.as_deref()) else { return None };
+        if a.trim().is_empty() || !a.eq_ignore_ascii_case(b) { return None; }
+        if other.last_synced_at > owner.last_synced_at { owner = other; }
+    }
+    Some(owner.id.clone())
 }
 
 pub(crate) fn resolve_active_claude_account_id(accounts: &[AccountRecord], active: &ActiveLocalIdentity) -> Option<String> {
@@ -991,14 +1005,15 @@ fn push_global_and_promo_timeline(news: &NewsSnapshot, promos: &[PromoEvent], no
 pub fn build_dashboard(store: &PersistedStore, news: NewsSnapshot, lang: &str) -> DashboardResponse {
     let mut dashboard = build_dashboard_at(store, news, lang, Utc::now());
     #[cfg(not(test))]
-    let (active_codex_id, active_claude_identity) = (crate::providers::codex::read_active_local_account_id(), crate::providers::claude::read_active_local_full_identity());
+    let (active_codex_id, active_claude_identity) = (crate::providers::codex::read_local_auth_credentials().and_then(|c|
+        resolve_active_codex_account_id(&store.accounts, c.external_account_id.as_deref()?, crate::providers::codex::id_token_email(c.id_token.as_deref()).as_deref())), crate::providers::claude::read_active_local_full_identity());
     #[cfg(test)]
     let (active_codex_id, active_claude_identity) = (None::<String>, ActiveLocalIdentity::default());
     let active_claude_id = resolve_active_claude_account_id(&store.accounts, &active_claude_identity);
     let active_ag_id = resolve_active_antigravity_account_id(&store.accounts, crate::providers::antigravity::cached_active_local_email().as_deref());
     for acc in &mut dashboard.accounts {
         acc.is_active_local = match acc.provider {
-            ProviderKind::Codex => active_codex_id.as_ref().is_some_and(|id| acc.external_account_id.as_ref() == Some(id)),
+            ProviderKind::Codex => active_codex_id.as_ref() == Some(&acc.id),
             ProviderKind::Claude => active_claude_id.as_ref() == Some(&acc.id),
             ProviderKind::Antigravity => active_ag_id.as_ref() == Some(&acc.id),
         };
@@ -1102,14 +1117,14 @@ pub(crate) fn build_dashboard_at(store: &PersistedStore, news: NewsSnapshot, lan
         let mut windows = acc.windows.clone();
         if session_mode == Session5hMode::WeeklyOnly { windows.retain(|w| !is_primary_5h_window(w)); }
         let (session_elapsed, weekly_elapsed) = {
-            let (sw, ww) = find_primary_windows_at(acc.provider, &windows, now);
+            let (sw, ww) = dashboard_windows(acc.provider, &windows, store, now);
             (sw.is_some_and(|w| w.is_elapsed_at(now)), ww.is_some_and(|w| w.is_elapsed_at(now)))
         };
         // No sync can confirm a refill for a login that stopped working, so its last known numbers stand.
         if acc.last_error.as_deref().is_some_and(is_auth_error) {
             for w in windows.iter_mut().filter(|w| w.is_elapsed_at(now)) { w.resets_at = None; }
         }
-        let (session_win, weekly_win) = find_primary_windows_at(acc.provider, &windows, now);
+        let (session_win, weekly_win) = dashboard_windows(acc.provider, &windows, store, now);
         let session_rem = session_win.and_then(|w| w.effective_remaining_pct_at(now));
         let weekly_rem = weekly_win.and_then(|w| w.effective_remaining_pct_at(now));
 
@@ -1780,9 +1795,10 @@ mod tests {
     #[test]
     fn codex_and_google_plan_aliases_match_peer_and_token_baselines() {
         for (provider, aliases, tier, usd, weekly) in [
-            (Codex, &["Pro 100", "100", "$100"][..], "Pro 100", 100, 3_500_000_000),
-            (Codex, &["Pro", "Pro 200"], "Pro", 200, 7_000_000_000),
-            (Codex, &["Pro Max", "Pro 20×"], "Pro Max", 500, 18_000_000_000),
+            (Codex, &["Pro 100", "100", "$100", "prolite", "Pro Lite", "pro_lite"][..], "Pro 100", 100, 3_500_000_000),
+            (Codex, &["Pro", "Pro 200", "pro"], "Pro", 200, 7_000_000_000),
+            (Codex, &["Pro Max", "Pro 20×", "promax"], "Pro Max", 500, 18_000_000_000),
+            (Codex, &["Business", "team", "self_serve_business_prolite"], "Business", 30, 1_200_000_000),
             (Codex, &["Go", "ChatGPT Go"], "Go", 8, 300_000_000),
             (Codex, &["ongoing"], "Plus/Pro", 20, 700_000_000),
             (Antigravity, &["20 TB", "20tb", "Ultra 5×", "Max", "100"], "AI Ultra 5x", 100, 3_200_000_000),

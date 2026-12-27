@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   ArrowUpCircle, Bell, CheckCircle2, Copy, ExternalLink, Eye, EyeOff, Globe, Keyboard,
   Moon, Play, Power, RefreshCw, Send, Settings, ShieldCheck, SlidersHorizontal, Sun,
@@ -8,10 +8,10 @@ import { api } from '../api';
 import { TEXT, type Lang } from '../i18n';
 import { COUNTRY_OPTIONS, countryLabel } from '../perksMeta';
 import type {
-  AutoFailoverSettings, AutoRedeemBankedSettings, AutoRedeemStatusSummary, AutoStart5hSettings, MenuBarMode, NotificationSettings,
-  ServiceStatusItem, SetupStatus, TelegramStatus, UpdateStatus,
+  AccountSwitchAuditRecord, AutoFailoverResponse, AutoFailoverSettings, AutoRedeemBankedSettings, AutoRedeemStatusSummary,
+  AutoStart5hSettings, MenuBarMode, NotificationSettings, ProviderKind, PublicAccount, ServiceStatusItem, SetupStatus, TelegramStatus, UpdateStatus,
 } from '../types';
-import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
+import { formatUserFriendlyError, getLocalTimeZoneShort, providerMeta } from '../utils';
 import { AutoRedeemStatusPill } from './TimelineStrip';
 import { LogoMark } from './Logo';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
@@ -34,7 +34,11 @@ interface Props {
   autoStart5h: AutoStart5hSettings | null;
   autoRedeemBanked: AutoRedeemBankedSettings | null;
   autoRedeemStatus?: AutoRedeemStatusSummary | null;
-  autoFailover: AutoFailoverSettings | null;
+  autoFailover: AutoFailoverResponse | null;
+  accounts?: readonly (Pick<PublicAccount, 'provider' | 'enabled'> & Partial<Pick<PublicAccount, 'is_active_local' | 'has_credentials'>>)[];
+  lastAutoSwitch?: AccountSwitchAuditRecord;
+  focusAutoFailover?: boolean;
+  switchFeedback?: string;
   updateStatus: UpdateStatus | null;
   onUpdateStatusChange: (u: UpdateStatus) => void;
   onChangeLang: (lang: Lang) => void;
@@ -45,7 +49,7 @@ interface Props {
   onUpdateNotifications: (next: NotificationSettings) => Promise<void>;
   onUpdateAutoStart5h: (next: AutoStart5hSettings) => Promise<void>;
   onUpdateAutoRedeemBanked: (next: AutoRedeemBankedSettings) => Promise<void>;
-  onUpdateAutoFailover: (next: AutoFailoverSettings) => Promise<void>;
+  onUpdateAutoFailover: (next: Partial<AutoFailoverSettings>) => Promise<void>;
   defaultCountry?: string | null;
   resolvedDefaultCountry?: string;
   onChangeDefaultCountry?: (country: string | null) => Promise<void>;
@@ -68,6 +72,7 @@ type RuleTuple<K extends string> = readonly [K, string, string, string, string];
 
 const DEFAULT_COUNTDOWN_MINUTES = [60, 30, 15, 5, 1, 0];
 const SYNC_INTERVALS = [5, 10, 15, 30] as const;
+const SWITCH_THRESHOLDS = [0, 1, 3, 5, 10] as const;
 const REDEEM_LEAD_MINS = [3, 5, 10, 15] as const;
 const RELEASES_URL = 'https://github.com/hyukkyulee-samwon/nocap/releases';
 const BOTFATHER_URL = 'https://t.me/BotFather?start=newbot';
@@ -80,7 +85,7 @@ const DEFAULT_NOTIF: NotificationSettings = {
 };
 const DEFAULT_AUTO5H: AutoStart5hSettings = { enabled: true, active_start_hour: 7, active_end_hour: 22, claude: true, antigravity: true, codex: true };
 const DEFAULT_REDEEM: AutoRedeemBankedSettings = { enabled: true, lead_minutes: 3, claude: true, codex: true };
-const DEFAULT_FAILOVER: AutoFailoverSettings = { enabled: false, codex: false, claude: false, antigravity: false };
+const DEFAULT_FAILOVER = { enabled: false, codex: false, claude: false, antigravity: false };
 
 const CARD_CLS = 'rounded-[9px] border border-(--border) bg-(--surface-subtle) p-4';
 const SURFACE_CLS = 'border border-(--border) bg-(--surface)';
@@ -132,7 +137,7 @@ const NOTIF_RULES: readonly [BoolNotifKey, string, string, string, string, boole
   ['session_recovery', '5시간 세션 한도 복구 알림', '5-hour session window recovery', '소진됐던 5시간 세션 쿼터가 다시 열리면 바로 알려드립니다.', 'Notifies you as soon as a depleted 5h rolling session recovers.'],
 ];
 const TG_TOGGLES: readonly RuleTuple<TgToggleKey>[] = [
-  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', `글로벌 리셋 예고(${getLocalTimeZoneShort()}), 1순위 변경, 5h 타이머, 한도 소진 페일오버(자동/수동 전환 제안), 서비스 장애 알림 전송`, 'Global reset alerts, #1 priority shifts, 5h timers, failover alerts (auto or manual switch suggestion), and service outages.'],
+  ['notify_alerts', '중요 알림 모바일 미러링', 'Mirror important alerts to phone', `글로벌 리셋 예고(${getLocalTimeZoneShort()}), 1순위 변경, 5h 타이머, 계정 자동 전환과 수동 전환 제안, 서비스 장애 알림 전송`, 'Global reset alerts, #1 priority shifts, 5h timers, automatic account switches, switch suggestions and service outages.'],
   ['notify_sessions', '에이전트 작업 완료 알림', 'Agent session finished alerts', 'Claude · Codex · Antigravity 세션이 응답을 마치면 휴대폰으로 즉시 푸시', 'Push to Telegram whenever a coding agent session completes.'],
   ['allow_remote_commands', '원격 명령어 허용 (/cook · /start5h · /switch)', 'Allow remote commands', '내 페어링된 chat_id에서 보낸 명령어만 허용하며 타인 메시지는 모두 무시합니다.', 'Only accepts commands from your paired chat_id; strangers are ignored.'],
 ];
@@ -166,6 +171,15 @@ export async function handleSettingsTestAlert({ lang, onDemoBlocked, onToast }: 
 
 export function settingsDisabled(saved: object | null, busy = false) {
   return saved === null || busy;
+}
+
+export function switchMode(settings: AutoFailoverSettings, enabled: boolean, counts: Record<ProviderKind, number>) {
+  const patch: Partial<AutoFailoverSettings> = { enabled };
+  if (enabled && !settings.codex && !settings.claude && !settings.antigravity) {
+    const all = !Object.values(counts).some(n => n >= 2);
+    for (const [key] of FAILOVER_PROVIDERS) if (all || counts[key] >= 2) patch[key] = true;
+  }
+  return patch;
 }
 
 export function notificationSettings(saved: NotificationSettings | null, enabled?: boolean): NotificationSettings {
@@ -223,7 +237,7 @@ function usePoll(active: boolean, ms: number, tick: (cancelled: () => boolean) =
 export default function SetupGuideModal({
   open, initialTab = 'general', autoCheckUpdateSeq = 0, lang, dark, privacy, onDemoBlocked,
   menuBarMode, syncIntervalMins, serviceStatus, notifications, autoStart5h,
-  autoRedeemBanked, autoRedeemStatus, autoFailover, updateStatus, onUpdateStatusChange,
+  autoRedeemBanked, autoRedeemStatus, autoFailover, accounts = [], lastAutoSwitch, focusAutoFailover, switchFeedback, updateStatus, onUpdateStatusChange,
   onChangeLang, onToggleDark, onTogglePrivacy, onChangeMenuBarMode, onChangeSyncInterval,
   onUpdateNotifications, onUpdateAutoStart5h, onUpdateAutoRedeemBanked, onUpdateAutoFailover,
   defaultCountry, resolvedDefaultCountry, onChangeDefaultCountry,
@@ -233,6 +247,7 @@ export default function SetupGuideModal({
   const t = tr(ko);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+  const switchCard = useRef<HTMLElement>(null);
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [waitingForRestart, setWaitingForRestart] = useState(false);
@@ -297,7 +312,29 @@ export default function SetupGuideModal({
   const privacyRef = useLatest(privacy);
 
   useEffect(() => { if (serviceStatus.length > 0) setLiveServiceStatus(serviceStatus); }, [serviceStatus]);
-  useEffect(() => { if (open) setActiveTab(initialTab); }, [open, initialTab]);
+  useLayoutEffect(() => {
+    if (!open) return;
+    setActiveTab(initialTab);
+    if (!focusAutoFailover) return;
+    let observer: ResizeObserver | undefined;
+    const frame = requestAnimationFrame(() => {
+      const card = switchCard.current;
+      const scroller = card?.parentElement;
+      if (!card || !scroller) return;
+      card.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'start' });
+      let top = scroller.scrollTop;
+      // Update notes and login settings can arrive after the first layout.
+      if (typeof ResizeObserver === 'undefined') return;
+      observer = new ResizeObserver(() => {
+        if (document.activeElement !== card || scroller.scrollTop !== top) return observer?.disconnect();
+        card.scrollIntoView({ block: 'start' });
+        top = scroller.scrollTop;
+      });
+      for (let node = card.previousElementSibling; node; node = node.previousElementSibling) observer.observe(node);
+    });
+    return () => { cancelAnimationFrame(frame); observer?.disconnect(); };
+  }, [open, initialTab, focusAutoFailover]);
   useEffect(() => {
     if (!open || update.locked || autoCheckUpdateSeq === lastAutoCheckSeq.current) return;
     lastAutoCheckSeq.current = autoCheckUpdateSeq;
@@ -362,20 +399,37 @@ export default function SetupGuideModal({
     } catch { meta.sawDisconnect = true; }
   });
 
+  const failoverState: AutoFailoverSettings = { ...DEFAULT_FAILOVER, ...autoFailover, threshold_percent: autoFailover?.threshold_percent ?? 1 };
+  const picked = FAILOVER_PROVIDERS.filter(([key]) => failoverState[key]);
+  const switching = failoverState.enabled && picked.length > 0;
+  const mode = !autoFailover ? '' : switching ? 'automatic' : 'manual';
+  const hadSwitchFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!open || activeTab !== 'general') hadSwitchFocus.current = false;
+    if (switching || !hadSwitchFocus.current) return;
+    hadSwitchFocus.current = false;
+    if (document.activeElement === document.body)
+      switchCard.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
+  }, [switching, open, activeTab]);
   if (!open) return null;
 
   const presenting = Boolean(onDemoBlocked);
   const notifState = notificationSettings(notifications, status?.notifications_enabled);
   const auto5hState: AutoStart5hSettings = { ...DEFAULT_AUTO5H, ...autoStart5h };
   const autoRedeemState: AutoRedeemBankedSettings = { ...DEFAULT_REDEEM, ...autoRedeemBanked };
-  const failoverState: AutoFailoverSettings = { ...DEFAULT_FAILOVER, ...autoFailover };
   const notifDisabled = settingsDisabled(notifications, busy.notif);
   const auto5hDisabled = settingsDisabled(autoStart5h, busy.auto5h);
   const redeemDisabled = settingsDisabled(autoRedeemBanked, busy.redeem);
   const failoverDisabled = settingsDisabled(autoFailover, busy.failover);
-  const activeFailoverProviders = failoverState.enabled
-    ? FAILOVER_PROVIDERS.filter(([k]) => failoverState[k]).map(([, kLbl, eLbl]) => t(kLbl, eLbl))
-    : [];
+  const counts = { codex: 0, claude: 0, antigravity: 0 };
+  for (const a of accounts) {
+    if (a.enabled && (a.has_credentials || (a.provider === 'antigravity' && a.is_active_local))) counts[a.provider]++;
+  }
+  const hasSecondAccount = picked.some(([key]) => counts[key] >= 2);
+  const disabledLogin = picked.filter(([key]) => accounts.some(a => a.provider === key && a.is_active_local && !a.enabled));
+  const unmatched = picked.filter(([key]) => counts[key] > 0 && !accounts.some(a => a.provider === key && a.is_active_local));
+  const switchTitle = t('계정 자동 전환', 'Automatic account switching');
+  const thresholdLabel = t('전환 시점', 'Switch at');
 
   const openMacPane = (pane: 'accessibility' | 'notifications') =>
     api.openMacSettings(pane).catch(() => onToast(t('시스템 설정을 열지 못했습니다.', 'Failed to open System Settings')));
@@ -429,7 +483,7 @@ export default function SetupGuideModal({
     !redeemDisabled && withBusy('redeem', () => onUpdateAutoRedeemBanked({ ...autoRedeemState, ...patch }), t('리셋권 자동 사용 설정 저장 실패', 'Failed to save auto-redeem settings'));
 
   const saveFailover = (patch: Partial<AutoFailoverSettings>) =>
-    !failoverDisabled && withBusy('failover', () => onUpdateAutoFailover({ ...failoverState, ...patch }), t('자동 페일오버 설정 저장 실패', 'Failed to save auto-failover settings'));
+    !failoverDisabled && withBusy('failover', () => onUpdateAutoFailover(patch));
 
   const handlePairTelegram = (renew = false) => {
     if (!renew && !tgTokenInput.trim()) return;
@@ -600,6 +654,62 @@ export default function SetupGuideModal({
               </div>
             </div>
 
+            <section ref={switchCard} tabIndex={-1} aria-label={switchTitle}
+              onFocusCapture={() => { hadSwitchFocus.current = switching; }}
+              onBlurCapture={e => { if (e.relatedTarget) hadSwitchFocus.current = false; }}
+              className="account-switching scroll-mt-3 rounded-[9px] focus:outline-2 focus:outline-offset-2 focus:outline-(--signal)">
+              <SectionCard icon={Zap} title={switchTitle} highlight={switching} alignCenter
+                headerControl={
+                  <OptionGroup ariaLabel={switchTitle} wrap disabled={!autoFailover} busy={busy.failover}
+                    value={mode}
+                    options={[{ id: 'manual', label: t('수동 (기본값)', 'Manual (default)') }, { id: 'automatic', label: t('자동', 'Automatic') }]}
+                    onChange={next => next !== mode && saveFailover(switchMode(failoverState, next === 'automatic', counts))} />
+                }
+              >
+                <div className="mt-3 space-y-2 text-[11px] leading-relaxed text-(--ink-secondary)">
+                  <div role="status" className={autoFailover ? 'sr-only' : 'text-(--warn-ink)'}>{switchFeedback}</div>
+                  {!autoFailover ? null : switching ? (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-(--ink)">{thresholdLabel}</div>
+                          {t('남은 사용량 기준 · 5시간과 주간 한도 중 먼저 닿는 쪽', 'Usage left · whichever of the 5-hour and weekly limits gets there first')}
+                        </div>
+                        <OptionGroup ariaLabel={thresholdLabel} mono wrap value={failoverState.threshold_percent}
+                          disabled={autoFailover.threshold_percent == null} busy={busy.failover}
+                          options={SWITCH_THRESHOLDS.map(id => ({ id, label: `${id}%` }))}
+                          onChange={threshold_percent => threshold_percent !== failoverState.threshold_percent && saveFailover({ threshold_percent })} />
+                      </div>
+                      <p>{autoFailover.threshold_percent == null
+                        ? t('이 버전은 1%에서 전환합니다. 비율을 바꾸려면 nocap을 업데이트하세요.', 'This server switches at 1%. Update nocap to choose another percentage.')
+                        : failoverState.threshold_percent === 0
+                          ? t('남은 사용량이 0%이거나 CLI가 한도에 도달했다고 알리면 전환을 시도합니다. 마지막 요청은 실패할 수 있습니다.', 'nocap tries to switch at 0%, or when the CLI says a limit is reached. The last request may fail.')
+                          : t(`${failoverState.threshold_percent}% 이하에서 여유가 있는 계정으로 미리 전환을 시도합니다.`,
+                            `At ${failoverState.threshold_percent}% or less, nocap tries to switch if a spare has enough left.`)}</p>
+                      <ProviderPills label={t('서비스 · 활성화한 계정', 'Services · enabled accounts')} busy={busy.failover}
+                        items={FAILOVER_PROVIDERS.map(([key, k, e, dot]) => ({
+                          key, dot, active: failoverState[key],
+                          title: key === 'antigravity' ? t('Gemini와 Claude 중 한쪽이라도 남은 사용량이 전환 기준보다 많으면 계정을 유지합니다.', 'Keep this account while either Gemini or Claude is above the threshold.') : undefined,
+                          label: t(k, e) + t(` (계정 ${counts[key]}개)`, ` (${counts[key]} ${counts[key] === 1 ? 'account' : 'accounts'})`),
+                        }))}
+                        onToggle={(key, next) => saveFailover(!next && picked.length === 1 ? { [key]: false, enabled: false } : { [key]: next })} />
+                      {!hasSecondAccount && <p className="text-(--warn-ink)">{t('같은 서비스에 로그인한 계정이 2개 이상 활성화되어야 합니다.', 'Switching needs two enabled accounts signed in to the same service.')}</p>}
+                      {!!disabledLogin.length && <p className="text-(--warn-ink)">{disabledLogin.map(([, k, e]) => t(k, e)).join(' · ')} · {t('현재 로그인한 계정을 활성화하세요.', 'Enable the current login to switch accounts.')}</p>}
+                      {!!unmatched.length && <p className="text-(--warn-ink)">{unmatched.map(([, k, e]) => t(k, e)).join(' · ')} · {t('현재 로그인한 계정을 확인할 수 없습니다. 계정 목록을 새로고침하세요.', 'Could not match the current login. Refresh your accounts.')}</p>}
+                      <p>{t('진행 중인 답변은 끝까지 마치고, 다음 메시지부터 새 계정을 씁니다. 열려 있는 터미널과 Codex·Antigravity 앱은 다시 시작하세요. nocap이 켜져 있어야 동작합니다.',
+                        'The current reply finishes on the old account. Your next message uses the new one. Restart open terminals and the Codex or Antigravity app. Keep nocap running.')}</p>
+                    </>
+                  ) : (
+                    <>
+                      <p>{t('알림이 켜져 있고 여유가 있는 다른 계정이 있으면 한도가 거의 다 됐을 때 전환을 제안합니다.', 'With notifications on, nocap suggests a switch when quota is low and another account has enough left.')}</p>
+                      <p>{t('계정 카드, 알림 또는 텔레그램 /switch로 언제든 직접 전환할 수 있습니다.', 'Switch anytime from an account card, a notification or Telegram /switch.')}</p>
+                    </>
+                  )}
+                  {lastAutoSwitch && <SwitchResult event={lastAutoSwitch} ko={ko} privacy={privacy} />}
+                </div>
+              </SectionCard>
+            </section>
+
             <SectionCard
               icon={Play} iconClassName="h-3.5 w-3.5 fill-current"
               title={t('5시간 세션 타이머 자동 시동', 'Auto-Start 5h Session Timer')}
@@ -634,35 +744,6 @@ export default function SetupGuideModal({
                   </div>
                   <ProviderPills label={t('대상 서비스', 'Providers')} disabled={redeemDisabled} items={REDEEM_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: autoRedeemState[key] }))} onToggle={(key, next) => saveAutoRedeem({ [key]: next })} />
                   <AutoRedeemStatusPill status={autoRedeemStatus} lang={lang} privacy={privacy} />
-                </div>
-              )}
-            </SectionCard>
-
-            <SectionCard
-              icon={Zap} iconClassName="h-3.5 w-3.5"
-              title={t('한도 0% 도달 시 자동 페일오버', '0% Quota Auto-Failover')}
-              pill={[
-                activeFailoverProviders.length > 0,
-                t(`자동 전환 (${activeFailoverProviders.join(' · ')})`, `Auto (${activeFailoverProviders.join(' · ')})`),
-                failoverState.enabled ? t('수동 · 서비스 선택 필요', 'Manual · Select providers') : t('수동만', 'Manual only'),
-              ]}
-              description={t('켜고 선택한 서비스만 활성 계정이 0%에 도달했을 때 여분이 남은 예비 계정으로 자동 전환합니다. 끄거나 선택하지 않은 서비스는 절대 자동 전환하지 않으며, 0% 도달 시 1클릭 수동 전환 제안 알림만 보냅니다.', 'Automatically switches to a spare account when an active account hits 0% — only for the providers you enable below. Disabled providers stay strictly manual and only send a one-click switch suggestion alert.')}
-              subtext={t('수동 모드에서도 대시보드 카드의 전환 버튼, 알림 클릭, 텔레그램 /switch로 언제든 직접 전환할 수 있습니다.', 'Even in manual mode, you can switch anytime via account cards, notification actions, or Telegram /switch.')}
-              toggle={{ checked: failoverState.enabled, disabled: failoverDisabled, onChange: () => saveFailover({ enabled: !failoverState.enabled }) }}
-            >
-              {failoverState.enabled && (
-                <div className="mt-3.5 space-y-2 border-t border-(--border) pt-3">
-                  <ProviderPills
-                    label={t('자동 전환 대상 서비스', 'Auto-failover providers')}
-                    disabled={failoverDisabled}
-                    items={FAILOVER_PROVIDERS.map(([key, k, e, dot]) => ({ key, label: t(k, e), dot, active: failoverState[key] }))}
-                    onToggle={(key, next) => saveFailover({ [key]: next })}
-                  />
-                  {activeFailoverProviders.length === 0 && (
-                    <p className="text-[11px] text-(--ink-muted)">
-                      {t('자동 전환할 서비스를 선택하세요. 선택하지 않은 서비스는 0% 도달 시 알림만 받고 수동으로 전환합니다.', 'Select at least one provider to enable auto-switching. Unselected providers stay manual (alert-only).')}
-                    </p>
-                  )}
                 </div>
               )}
             </SectionCard>
@@ -956,15 +1037,29 @@ export default function SetupGuideModal({
   );
 }
 
+function SwitchResult({ event, ko, privacy }: { event: AccountSwitchAuditRecord; ko: boolean; privacy: boolean }) {
+  const t = tr(ko);
+  const result = event.outcome === 'skipped' && event.reason !== 'auto_failover: no_backup' ? t('전환을 건너뛰었습니다.', 'Switch skipped.')
+    : event.outcome === 'skipped' ? t('사용량이 충분히 남은 다른 계정이 없습니다.', 'No spare account with enough quota left.')
+    : event.outcome === 'failed' ? t('계정 전환 실패', 'Switch failed')
+    : !privacy && event.from_label && event.to_label ? `${event.from_label} → ${event.to_label}` : t('계정 전환 완료', 'Switched accounts');
+  return (
+    <p role="status" className="border-t border-(--border) pt-2 [overflow-wrap:anywhere]">
+      {t('최근 자동 전환', 'Last automatic switch')} · <time dateTime={event.timestamp}>{formatCheckedAt(event.timestamp, ko)}</time>
+      {' · '}{providerMeta(event.provider).name}{' · '}<strong className={event.outcome === 'failed' ? 'text-(--danger-ink)' : 'text-(--ink)'}>{result}</strong>
+    </p>
+  );
+}
+
 function IconBox({ icon: Icon, className = 'h-4 w-4', offset }: { icon: IconCmp; className?: string; offset?: boolean }) {
   return <div className={`${offset ? 'mt-0.5 ' : ''}flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] ${SURFACE_CLS}`}><Icon className={className} /></div>;
 }
 
 function SectionCard({
-  icon, iconClassName, title, pill, description, subtext, toggle, toggleAriaLabel, highlight, alignCenter, indentBody, children,
+  icon, iconClassName, title, pill, description, subtext, toggle, toggleAriaLabel, headerControl, highlight, alignCenter, indentBody, children,
 }: {
   icon: IconCmp; iconClassName?: string; title: string; pill?: PillSpec; description?: ReactNode;
-  subtext?: string; toggle?: ToggleSpec; toggleAriaLabel?: string; highlight?: boolean;
+  subtext?: string; toggle?: ToggleSpec; toggleAriaLabel?: string; headerControl?: ReactNode; highlight?: boolean;
   alignCenter?: boolean; indentBody?: boolean; children?: ReactNode;
 }) {
   const isActive = Boolean(highlight || toggle?.checked);
@@ -976,7 +1071,7 @@ function SectionCard({
         ? { borderColor: 'color-mix(in srgb, var(--ok-ink) 55%, var(--border))', backgroundColor: 'color-mix(in srgb, var(--ok-ink) 5.5%, var(--surface-subtle))' }
         : { borderColor: 'var(--border)', backgroundColor: 'var(--surface-subtle)' }}
     >
-      <div className={`flex ${alignCenter ? 'items-center' : 'items-start'} justify-between gap-3`}>
+      <div className={`flex ${headerControl ? 'flex-wrap' : ''} ${alignCenter ? 'items-center' : 'items-start'} justify-between gap-3`}>
         <div className={`flex ${alignCenter ? 'items-center' : 'items-start'} gap-3 ${indentBody ? 'flex-1' : ''}`}>
           <IconBox icon={icon} className={iconClassName} offset={!alignCenter} />
           <div className={indentBody ? 'flex-1' : undefined}>
@@ -989,6 +1084,7 @@ function SectionCard({
             {indentBody && children}
           </div>
         </div>
+        {headerControl}
         {toggle && <ToggleSwitch {...toggle} ariaLabel={toggleAriaLabel ?? title} />}
       </div>
       {!indentBody && children}
@@ -1006,15 +1102,15 @@ function ActionBtn({ variant, compact, disabled, onClick, href, className = '', 
   return <button type="button" disabled={disabled} onClick={onClick} className={`${cls} cursor-pointer disabled:opacity-50`} style={BTN_VARS[variant]}>{children}</button>;
 }
 
-function OptionGroup<T extends string | number>({ value, options, onChange, disabled, mono, wrap, wide }: {
+function OptionGroup<T extends string | number>({ value, options, onChange, disabled, busy, mono, wrap, wide, ariaLabel }: {
   value: T; options: readonly { id: T; label: ReactNode }[]; onChange: (v: T) => void;
-  disabled?: boolean; mono?: boolean; wrap?: boolean; wide?: boolean;
+  disabled?: boolean; busy?: boolean; mono?: boolean; wrap?: boolean; wide?: boolean; ariaLabel?: string;
 }) {
   return (
-    <div className={`te-well ${wrap ? 'flex flex-wrap' : 'inline-flex shrink-0'} items-center gap-0.5 rounded-[7px] p-0.5 text-[11px]`}>
+    <div role={ariaLabel ? 'group' : undefined} aria-label={ariaLabel} className={`te-well ${wrap ? 'flex flex-wrap' : 'inline-flex shrink-0'} items-center gap-0.5 rounded-[7px] p-0.5 text-[11px]`}>
       {options.map((opt) => (
         <button
-          key={String(opt.id)} type="button" disabled={disabled} onClick={() => onChange(opt.id)}
+          key={String(opt.id)} type="button" aria-pressed={value === opt.id} disabled={disabled} aria-disabled={busy || undefined} onClick={() => !busy && onChange(opt.id)}
           className={value === opt.id
             ? `te-key-primary rounded-[5px] ${wide ? 'px-2.5' : 'px-2'} py-1 ${mono ? 'font-mono-num ' : ''}font-semibold cursor-pointer disabled:opacity-50`
             : `rounded-[5px] ${wide ? 'px-2.5' : 'px-2'} py-1 ${mono ? 'font-mono-num ' : ''}font-medium text-(--ink-secondary) transition-colors hover:text-(--ink) cursor-pointer disabled:opacity-50`}
@@ -1026,17 +1122,17 @@ function OptionGroup<T extends string | number>({ value, options, onChange, disa
   );
 }
 
-function ProviderPills<K extends string>({ label, items, disabled, onToggle }: {
-  label: string; items: readonly { key: K; label: string; dot: string; active: boolean }[];
-  disabled?: boolean; onToggle: (key: K, next: boolean) => void;
+function ProviderPills<K extends string>({ label, items, disabled, busy, onToggle }: {
+  label: string; items: readonly { key: K; label: string; dot: string; active: boolean; title?: string }[];
+  disabled?: boolean; busy?: boolean; onToggle: (key: K, next: boolean) => void;
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
       <span className="text-xs font-semibold">{label}</span>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div role="group" aria-label={label} className="flex flex-wrap items-center gap-1.5">
         {items.map((p) => (
           <button
-            key={p.key} type="button" disabled={disabled} onClick={() => onToggle(p.key, !p.active)}
+            key={p.key} type="button" title={p.title} aria-pressed={p.active} disabled={disabled} aria-disabled={busy || undefined} onClick={() => !busy && onToggle(p.key, !p.active)}
             className={p.active
               ? 'te-key-primary inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50'
               : 'te-key inline-flex items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[11px] font-medium cursor-pointer disabled:opacity-50'}

@@ -63,6 +63,7 @@
     <string name="error_mac_restarting">Mac의 nocap이 다시 시작되는 중입니다. 잠시 후 다시 시도해 주세요.</string>
     <string name="error_session_unavailable">이 대화는 Mac에서 더 이상 이어갈 수 없습니다.</string>
     <string name="error_steer_unsupported">이 제공자는 턴 도중에 새 지시를 받을 수 없습니다.</string>
+    <string name="error_subscription_limit">사용 한도에 도달했습니다. 다음 메시지를 보내기 전에 계정을 확인하세요.</string>
     <string name="error_thread_already_open">이 대화는 이미 Mac에서 열려 있습니다.</string>
     <string name="error_thread_initializing">대화를 준비하는 중입니다. 잠시 후 다시 시도해 주세요.</string>
     <string name="error_thread_not_found">이 대화는 더 이상 Mac에서 공유되지 않습니다.</string>

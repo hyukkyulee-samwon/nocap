@@ -428,8 +428,8 @@ mod keychain {
             return Ok(());
         }
         let (svc, acct, payload) = (service.to_owned(), account.to_owned(), data.to_vec());
-        tokio::time::timeout(KEYCHAIN_TIMEOUT, tokio::task::spawn_blocking(move || write_ffi(&svc, &acct, &payload))).await
-            .map_err(|_| format!("{what} Keychain 쓰기 실패 (시간 초과)"))?
+        // A blocking Keychain write cannot be cancelled. Keep the writer lock until it returns.
+        tokio::task::spawn_blocking(move || write_ffi(&svc, &acct, &payload)).await
             .map_err(|e| format!("{what} Keychain 쓰기 실패 ({e})"))?
             .map_err(|e| format!("{what} Keychain 쓰기 실패 ({e})"))
     }
@@ -541,6 +541,37 @@ impl<K: PartialEq, V: Clone> TtlCache<K, V> {
     }
 }
 
+type SaveLogin = Box<dyn Fn(String, Option<AccountCredentials>, AccountCredentials) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+static SAVE_LOGIN: std::sync::OnceLock<SaveLogin> = std::sync::OnceLock::new();
+
+/// The server saves renewed logins with this.
+pub fn on_renewed_login(save: SaveLogin) { let _ = SAVE_LOGIN.set(save); }
+
+/// Renewing spends the old refresh token. Save the new pair before the request it was renewed for,
+/// which can hang until the app quits.
+async fn save_renewed_login(account: &AccountRecord, before: Option<AccountCredentials>) {
+    if let (Some(save), Some(renewed)) = (SAVE_LOGIN.get(), &account.credentials) && before.as_ref() != Some(renewed) {
+        save(account.id.clone(), before, renewed.clone()).await;
+    }
+}
+
+static THROTTLED: TtlCache<String, DateTime<Utc>> = TtlCache::new(Duration::from_secs(86400));
+
+fn clear_throttle(id: &str) {
+    THROTTLED.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|(key, _, _)| key != id);
+}
+
+fn throttle(key: &str, resp: &reqwest::Response) {
+    let now = Utc::now();
+    let secs = parse_retry_after_secs(retry_after_header(resp).as_deref(), now).unwrap_or(120).min(86400);
+    THROTTLED.put(key.to_owned(), now + chrono::Duration::seconds(secs));
+}
+
+pub fn auto_backoff(provider: ProviderKind, id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if provider == ProviderKind::Claude { return claude::auto_backoff_deadline(id, now); }
+    THROTTLED.get(&id.to_owned()).filter(|t| *t > now)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode { Auto, Reset, Manual }
 
@@ -549,16 +580,31 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 }
 
 pub async fn sync_account_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> bool {
+    sync_usage(client, account, mode, true).await
+}
+
+pub(crate) fn remember_usage_error(account: &mut AccountRecord, error: String) {
+    if !account.last_error.as_deref().is_some_and(crate::models::is_auth_error) { account.last_error = Some(error); }
+}
+
+pub async fn sync_usage(client: &Client, account: &mut AccountRecord, mode: SyncMode, allow_rotation: bool) -> bool {
     if account.source == AccountSource::Manual && account.credentials.is_none() { return false; }
+    let started = Utc::now();
+    if mode != SyncMode::Manual && auto_backoff(account.provider, &account.id, started).is_some() { return false; }
     let res = match account.provider {
-        ProviderKind::Codex => codex::sync(client, account, mode).await.map(|()| true),
-        ProviderKind::Claude => claude::sync_with_mode(client, account, mode).await,
-        ProviderKind::Antigravity => antigravity::sync(client, account).await.map(|()| true),
+        ProviderKind::Codex => codex::sync_usage(client, account, mode, allow_rotation).await.map(|()| true),
+        ProviderKind::Claude => claude::sync_usage(client, account, mode, allow_rotation).await,
+        ProviderKind::Antigravity => antigravity::sync(client, account, allow_rotation).await.map(|()| true),
     };
     match res {
-        Ok(true) => { account.last_synced_at = Some(Utc::now()); account.last_error = None; true }
+        Ok(true) => { account.last_synced_at = Some(started); account.last_error = None; true }
         Ok(false) => false,
-        Err(err) => { account.last_error = Some(err); true }
+        Err(err) if mode != SyncMode::Manual && !allow_rotation && crate::models::is_auth_error(&err)
+            && account.credentials.as_ref().is_some_and(|c| c.refresh_token.is_some()) => false,
+        Err(err) => {
+            remember_usage_error(account, err);
+            true
+        }
     }
 }
 
@@ -622,11 +668,14 @@ pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<
 
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord, window_id: Option<&str>) -> Result<String, String> {
     if account.is_weekly_only() { return Err(WEEKLY_ONLY_START_ERROR.into()); }
-    match account.provider {
+    let started = match account.provider {
         ProviderKind::Claude => claude::start_5h_window(client, account).await,
         ProviderKind::Antigravity => antigravity::start_5h_window(client, account, window_id).await,
         ProviderKind::Codex => codex::start_5h_window(client, account).await,
-    }
+    };
+    // The account answers again, so the reading that confirms the start must not wait.
+    if started.is_ok() { clear_throttle(&account.id); }
+    started
 }
 
 #[cfg(test)]

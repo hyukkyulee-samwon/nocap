@@ -20,7 +20,7 @@ import { CloseButton, isModalOpen, ModalShell, useEscape, useSearchEscape } from
 import PunchedTapeStrip, { TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, subscriptionLimitMessage, type HistoryBoundary } from './studio/ChatItemRenderer';
 import { followsLatest, LATEST_THRESHOLD, scrollsUp } from './studio/paneScroll';
 import {
   ComposerToolbar, ControlsPopover, composerAttachments, composeTurn, flattenTurn, inferAttachmentKind, isComposerSendKey, SendKeyToggle, sendKeyLabel, sideCommandFor, sidePromotion,
@@ -63,7 +63,10 @@ type LocalCommand = 'side' | 'diff' | 'fork' | 'clear' | 'new' | 'copy' | 'expor
 type CreditControls = { apiCreditChoices: { id: string; label: string }[]; apiModelChoices: string[]; apiModelsForAccount: (selector: string) => string[]; apiDefaultModels?: string[]; };
 interface NewChatSeed { provider?: ProviderKind; settings?: ProviderSettings; cwd?: string; prompt?: string; error?: string; fromHandoff?: boolean; }
 export const newChatPrompt = (seed: string | undefined, saved: string, privacy: boolean) => privacy ? '' : seed ?? saved;
+
 interface SessionsViewProps {
+  onAccountSwitch?: () => void;
+  poolThreshold?: number;
   presentationMode: boolean;
   onOpenRelay: (source: RelayPreviewRequest) => void;
   apiCreditSummaries?: ApiCreditAccountSummary[]; apiCreditPins?: Partial<Record<ProviderKind, string>>;
@@ -118,6 +121,7 @@ const harnessErrors: Record<string, [string, string]> = {
   worktree_create_failed: ['Could not create worktree.', 'Worktree를 만들 수 없습니다.'], worktree_not_found: ['Worktree not found.', 'Worktree를 찾을 수 없습니다.'],
   not_a_nocap_worktree: ['Only nocap-created worktrees can be removed.', 'nocap에서 만든 Worktree만 삭제할 수 있습니다.'],
   worktree_remove_failed: ['Could not remove worktree.', 'Worktree를 삭제할 수 없습니다.'], git_unavailable: ['Git is unavailable.', 'Git을 사용할 수 없습니다.'],
+  switched_session_unavailable: ['Cannot resume this chat after switching accounts. Open a new chat.', '계정 전환 후 이 채팅을 이어갈 수 없습니다. 새 채팅을 열어 주세요.'],
   remote_cwd_not_allowed: ['Folder is not an allowed workspace.', '허용되지 않은 작업 폴더입니다.'], session_unavailable: ['Conversation cannot be loaded.', '이 대화를 불러올 수 없습니다.'],
   approval_scope_required: ['This device cannot answer approvals.', '이 기기에는 승인 권한이 없습니다.'], approval_expired: ['Approval expired.', '승인 요청이 만료되었습니다.'],
   approval_not_pending: ['Approval no longer pending.', '이미 처리되었거나 종료된 승인 요청입니다.'], agy_login_required: ['Sign in to Antigravity first.', 'Antigravity 로그인이 필요합니다.'],
@@ -168,7 +172,7 @@ const harnessErrors: Record<string, [string, string]> = {
   gif_unsupported_for_gemini: ['Gemini does not support GIFs. Attach PNG/JPEG.', 'Gemini는 GIF를 지원하지 않습니다. PNG/JPEG를 첨부해 주세요.'],
   cli_missing: ['CLI is not installed.', 'CLI가 설치되어 있지 않습니다.'], permission_denied: ['Permission denied.', '권한이 없습니다.'],
   local_only: ['Available only on the host Mac.', 'Mac 본체에서만 사용할 수 있습니다.'], restart_required: ['Restart nocap to apply changes.', 'nocap을 다시 시작해 주세요.'],
-  subscription_limit: ['Plan limit reached. Switch accounts or wait.', '요금제 한도에 도달했습니다. 계정을 전환하거나 리셋을 기다려 주세요.'],
+  subscription_limit: subscriptionLimitMessage,
   monthly_limit: ['Monthly limit reached.', '월간 한도에 도달했습니다.'], rate_limit: ['Rate limited. Try again shortly.', '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.'],
   request_timeout: ['nocap timed out.', '응답이 지연되고 있습니다.'], rpc_timeout: ['CLI timed out.', 'CLI 응답이 지연되고 있습니다.'], write_timeout: ['CLI write timed out.', 'CLI가 메시지를 제때 받지 못했습니다.'],
   interrupted_by_restart: ['Previous turn stopped when nocap restarted.', 'nocap이 재시작되면서 이전 턴이 중단되었습니다.'],
@@ -621,7 +625,28 @@ interface PaneChrome {
   find: FindState; openFind: () => void; closeFind: () => void;
 }
 
-const quotaError = (message?: string | null) => !!message && /rate[ _-]?limit|quota|(?:usage|subscription|monthly|weekly|credit|plan)[ _-]?limit|429\b|too many requests|한도|사용량 제한/i.test(message);
+const quotaError = (message?: string | null) => !!message && /rate[ _-]?limit|quota|hit your limit|(?:usage|session|subscription|monthly|weekly|credit|plan)[ _-]?limit|429\b|too many requests|한도|사용량 제한/i.test(message);
+
+// A rejected turn/start has no transcript entry and may leave the previous turn’s switch marker in place.
+const rejectedSends = new Map<string, { scope: string; marked: boolean }>();
+
+function useSendLimit(paneKey: string, settings?: ProviderSettings, thread?: HarnessThreadSummary, marked = false) {
+  const [, redraw] = useState(0);
+  const key = thread ? 'live:' + thread.thread_id : paneKey;
+  const scope = JSON.stringify([settings?.provider, settings?.api_credit_account_id, thread?.active_turn_id, thread?.last_completed_seq]);
+  const rejection = rejectedSends.get(key);
+  useEffect(() => {
+    if (settings && rejection && rejection.scope !== scope && rejectedSends.get(key) === rejection) rejectedSends.delete(key);
+  }, [key, settings, rejection, scope]);
+  const limited = rejection?.scope === scope;
+  const switched = marked && !settings?.api_credit_account_id && !(limited && rejection.marked);
+  return [limited, (value: boolean) => {
+    if (!rejectedSends.delete(key) && !value) return;
+    if (value) rejectedSends.set(key, { scope, marked });
+    if (rejectedSends.size > 128) rejectedSends.delete(rejectedSends.keys().next().value!);
+    redraw(n => n + 1);
+  }, switched] as const;
+}
 
 function latestQuotaError(items: ChatItem[]) {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -630,6 +655,12 @@ function latestQuotaError(items: ChatItem[]) {
     if (it.kind === 'error') return quotaError(it.title) || quotaError(it.text);
   }
   return false;
+}
+
+function SwitchedNotice({ ko }: { ko: boolean }) {
+  return <div role="status" className={warnBox + ' mt-2'}>
+    {L(ko, 'Account switched. Your next message uses the new account.', '계정을 바꿨습니다. 다음 메시지부터 새 계정을 씁니다.')}
+  </div>;
 }
 
 function RelayButton({ onClick, ko }: { onClick: () => void; ko: boolean }) {
@@ -641,8 +672,7 @@ function RelayButton({ onClick, ko }: { onClick: () => void; ko: boolean }) {
 
 function RelayNotice({ onClick, ko, others = [], onSwitch, disabled, stops }: { onClick: () => void; ko: boolean; others?: ProviderKind[]; onSwitch?: (next: ProviderKind) => void; disabled?: boolean; stops?: boolean }) {
   return <div className={warnBox + ' mt-2 flex flex-wrap items-center justify-between gap-2'}>
-    {onSwitch && others.length ? L(ko, 'Usage limit reached. Carry this chat on with another CLI.', '사용 한도에 도달했습니다. 이 대화를 다른 CLI로 이어가세요.')
-      : L(ko, 'Usage limit reached. Continue with another provider.', '사용 한도에 도달했습니다. 다른 제공자로 이어가세요.')}
+    {L(ko, 'Usage limit reached. You can also continue with another service.', '사용 한도에 도달했습니다. 다른 서비스로도 대화를 이어갈 수 있습니다.')}
     <span className="flex flex-wrap items-center gap-1.5">
       {onSwitch && others.map(id => <button key={id} type="button" disabled={disabled} onClick={() => onSwitch(id)} className="te-key inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-semibold disabled:cursor-default disabled:opacity-45">
         <ProviderMark provider={id} size={13}/>{stops ? L(ko, `Stop and continue with ${providerStyle[id].short}`, `중단하고 ${providerStyle[id].short}로 계속`) : L(ko, `Continue with ${providerStyle[id].short}`, `${providerStyle[id].short}로 계속`)}
@@ -783,20 +813,21 @@ const PaneViewport = ({ scroll, chrome, ko, className = '', children }: {
 };
 
 /** What an account has left: `head` is the window that limits it now, `all` is every known window. */
-export function quotaOf(a: PublicAccount, ko: boolean, nowMs: number) {
-  const windows = a.windows.filter(w => !isWindowResetElapsed(w, nowMs));
-  const { five, week } = accountQuota({ ...a, windows }), wk = L(ko, 'Wk', '주간');
-  const useWeek = five.pct == null || (week.pct != null && week.pct <= 1), m = useWeek ? week : five;
+export function quotaOf(a: PublicAccount, ko: boolean, nowMs: number, threshold?: number, model?: string) {
+  const windows = a.windows.map(w => isWindowResetElapsed(w, nowMs) && (w.remaining_percent ?? 0) < 99
+    ? { ...w, remaining_percent: null } : w);
+  const { five, week, pool } = accountQuota({ ...a, windows }, undefined, undefined, threshold, model), wk = L(ko, 'Wk', '주간');
+  const useWeek = five.pct == null || (week.pct != null && week.pct < five.pct), m = useWeek ? week : five;
   return {
-    head: m.pct == null ? '' : `${useWeek ? wk : '5h'} ${pctText(m.pct)}`,
-    all: [...(five.pct == null ? [] : [`5h ${pctText(five.pct)}`]), ...(week.pct == null ? [] : [`${wk} ${pctText(week.pct)}`])].join(' · '),
-    reset: m.reset == null ? undefined : new Date(m.reset).toISOString(),
+    head: m.pct == null ? '' : `${pool ? pool + ' · ' : ''}${useWeek ? wk : '5h'} ${pctText(m.pct)}`,
+    all: [...(pool ? [pool] : []), ...(five.pct == null ? [] : [`5h ${pctText(five.pct)}`]), ...(week.pct == null ? [] : [`${wk} ${pctText(week.pct)}`])].join(' · '),
+    reset: m.pct == null || m.reset == null ? undefined : new Date(m.reset).toISOString(),
   };
 }
 
-const ProviderPills = ({ provider, accounts, privacy, ko, onActivate, rate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void; rate?: LiveRateLimit }) => (
+const ProviderPills = ({ provider, accounts, privacy, ko, onActivate, rate, threshold, model }: { threshold?: number; model?: string; provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void; rate?: LiveRateLimit }) => (
   <span className="flex flex-wrap items-center gap-1.5 empty:hidden">
-    <AccountSwitchPill provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivate}/>
+    <AccountSwitchPill threshold={threshold} model={model} provider={provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={onActivate}/>
     {rate && <span title={rate.resets_at} className={headerPill + ' max-w-full ' + providerStyle[provider].pill}>{L(ko, 'Rate limit', '사용 제한')} · {[rate.status, rate.window_label, rate.utilization == null ? null : L(ko, `${Math.round(Math.min(1, rate.utilization) * 100)}% used`, `${Math.round(Math.min(1, rate.utilization) * 100)}% 사용`)].filter(v => v != null && v !== '').join(' · ')}</span>}
   </span>
 );
@@ -824,6 +855,7 @@ interface QueueApi {
   maskDraft: (key: string) => void;
 }
 interface Workspace {
+  poolThreshold?: number;
   presentationMode: boolean;
   agentLabels: Map<string, string>;
   onOpenRelay: SessionsViewProps['onOpenRelay'];
@@ -868,7 +900,7 @@ function usePaneChrome(
 }
 
 export default function SessionsView({
-  lang, privacy: privacyMask, privacyRef, accounts, recommendations, presentationMode, onOpenRelay, onActivateCodex, onActivateClaude, onActivateAntigravity,
+  lang, privacy: privacyMask, privacyRef, poolThreshold, onAccountSwitch, accounts, recommendations, presentationMode, onOpenRelay, onActivateCodex, onActivateClaude, onActivateAntigravity,
   onOpenPairing, onToast, navigation, onNavigated, apiCreditSummaries = [], apiCreditPins = {},
   pendingApiSessionLaunch, onApiSessionLaunchConsumed,
 }: SessionsViewProps) {
@@ -1011,7 +1043,7 @@ export default function SessionsView({
     const s = k ? sessionByKey.get(k) : undefined;
     return s ? { provider: s.provider, sessionId: s.id } : null;
   }, [focusKey, primaryKey, sessionByKey]);
-  const stream = useHarnessStream(liveA, extraThreads, clearMissingThread, isVisible, watchedArchive, activeLocalIds(accounts));
+  const stream = useHarnessStream(liveA, extraThreads, clearMissingThread, isVisible, watchedArchive, activeLocalIds(accounts), onAccountSwitch);
   const watchedRef = useRef(stream.watchedTranscript);
   useLayoutEffect(() => {
     const watched = stream.watchedTranscript;
@@ -1360,12 +1392,12 @@ export default function SessionsView({
     add: (key, turn, plan) => queueOps.current.add(key, turn, plan), sendNow: id => queueOps.current.sendNow(id), maskDraft: key => setChatDrafts(p => ({ ...p, privateDrafts: { ...p.privateDrafts, [key]: true } })),
   }), []);
   const workspace = useMemo<Workspace>(() => ({
-    presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
+    poolThreshold, presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
     voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, migrateKey, queue: queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
-  }), [presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+  }), [poolThreshold, presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const [archiveDiff, setArchiveDiff] = useState<{ key: string; diff: string } | null>(null);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusDiff = useMemo(() => {
@@ -1617,7 +1649,9 @@ export default function SessionsView({
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
-      return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linkedThreads.get(key)} workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} navigate={navigateArchive} onDiff={setArchiveDiff}/>;
+      const linked = linkedThreads.get(key);
+      return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linked} accountSwitched={linked && stream.snapshotsById[linked.thread_id]?.account_switched}
+        workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} navigate={navigateArchive} onDiff={setArchiveDiff}/>;
     }
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts} cookProvider={cookProvider} onNewChat={pane === 'a' ? newChatInA : newChatInB}/>;
   }
@@ -1863,8 +1897,8 @@ const EmptyPane = memo(function EmptyPane({ chrome, ko, loading, counts, cookPro
   </section>;
 });
 
-const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, draft, queued, navigate, onDiff }: {
-  workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary; linkedThread?: HarnessThreadSummary; draft: string; queued?: QueuedTurn[];
+const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, accountSwitched, draft, queued, navigate, onDiff }: {
+  workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary; linkedThread?: HarnessThreadSummary; accountSwitched?: boolean; draft: string; queued?: QueuedTurn[];
   navigate: (fromKey: string, lk: string, steered?: HarnessThreadSummary) => void;
   onDiff: (value: { key: string; diff: string } | null) => void;
 }) {
@@ -1872,7 +1906,6 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
   const { provider, id: sessionId } = summary;
   const [detail, setDetail] = useState<SessionDetail | null>(null), [loadingDetail, setLoadingDetail] = useState(true), [loadError, setLoadError] = useState(false), [launching, setLaunching] = useState(false), [stopping, setStopping] = useState(false);
-  const [sendLimited, setSendLimited] = useState(false);
   const scroll = usePaneScroll(false), mounted = useRef(true), requested = useRef(0), applied = useRef(0), opened = useRef(false), painted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   // One send, CLI switch or handoff at a time. The ref also stops a second click that lands before `launching` renders.
@@ -1884,6 +1917,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   // `provider` is the CLI this session belongs to; `cli` is the one that answers next.
   const cli = settings.provider, baseCap = capabilities.find(c => c.provider === provider), agyChat = provider === 'antigravity' && cli === 'antigravity';
   const cap = capForSettings(capabilities.find(c => c.provider === cli), settings), linkedActive = !!linkedThread && isActiveThread(linkedThread), archiveCanSteer = !!steerTurnId(linkedThread, cap);
+  const [sendLimited, setSendLimited, switched] = useSendLimit(paneKey, settings, linkedThread, accountSwitched);
   const agyDesktopOnly = !usesNativeApi(settings) && agyChat && summary.cli_resumable === false, safeCopy = agyChat && !cap?.available, canContinueInCli = !archiveCanSteer && agyDesktopOnly && !!cap?.available;
   const loadDetail = useCallback(async (fg: boolean) => {
     if (fg) setLoadingDetail(true);
@@ -1984,7 +2018,6 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     const trimmed = turn?.prompt.trim() ?? '', hasAtt = !!turn?.attachments?.length, hasTurn = !!trimmed || hasAtt;
     const direct = usesNativeApi(s) || s.provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
     if (!begin()) return false;
-    setSendLimited(false);
     try {
       if (turn && hasTurn && !linkedThread && s.provider !== provider) return await sendToPickedCli(turn, s);
       if (turn && hasTurn && canContinueInCli) { await continueInCli(flattenTurn(turn), s); return true; }
@@ -2016,7 +2049,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       if (copied && prompt) setDraft(p => (p === draft ? '' : p)); return copied;
     } catch (e) {
       const raw = errorMessage(e);
-      setSendLimited(quotaError(raw) || (e instanceof HttpError && e.status === 429));
+      if (quotaError(raw) || (e instanceof HttpError && e.status === 429)) setSendLimited(true);
       onToast(raw.startsWith('CODEX_ACTIVE_WRITER:') || raw.includes('already has an active writer') ? L(ko, 'Thread is active in Codex Desktop. Click "Open Thread in Codex".', 'Codex 앱에서 이미 열려 있습니다. [Codex 해당 스레드 열기]를 눌러 주세요.') : failText(e, ko, privacyRef.current));
       return false;
     } finally { end(); }
@@ -2076,7 +2109,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
   const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_provider: provider, source_session_id: sessionId });
-  const limited = sendLimited || quotaError(detail?.last_run_error) || latestQuotaError(tapeItems);
+  const limited = sendLimited || (cli === provider && (quotaError(detail?.last_run_error) || latestQuotaError(tapeItems)));
   const exportMarkdown = (action: 'copy' | 'download') => {
     const session = preferLive ? { ...summary, title: liveTranscript.title, updated_at: liveTranscript.updated_at || summary.updated_at } : summary;
     void exportSavedChat(action, session, messages, ko, () => privacy || privacyRef.current).then(onToast, e => onToast(failText(e, ko, privacyRef.current)));
@@ -2086,7 +2119,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       title={workspace.agentLabels.get(paneKey) ?? (privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title))} cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at} diff={diff || undefined}
       status={<><ClaudeProfilePill session={summary} privacy={privacy} ko={ko} variant="row"/>
         {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detailMessages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
-      {!settings.api_credit_account_id && <ProviderPills provider={cli} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, cli)} rate={archiveRate}/>}
+      {!settings.api_credit_account_id && <ProviderPills threshold={workspace.poolThreshold} model={settings.model} provider={cli} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, cli)} rate={archiveRate}/>}
       <TranscriptTools chrome={chrome} ko={ko}/>
       {messages.length > 0 && <>
         <ToolBtn label={L(ko, 'Copy as Markdown', 'Markdown 복사')} onClick={() => exportMarkdown('copy')}><FileText size={14}/></ToolBtn>
@@ -2115,7 +2148,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
             {!settings.api_credit_account_id && !privacy && provider === 'codex' && activeWriter && <button type="button" onClick={() => void openNativeWithToast({ provider: 'codex', prompt: draft, resumeId: summary.resume_id, cwd: summary.cwd, ko, privacyRef, onToast }).catch(() => onToast(L(ko, 'Failed to open Codex', 'Codex 열기 실패')))} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold"><ArrowUpRight className="h-3 w-3"/>{L(ko, 'Open Thread in Codex', 'Codex 해당 스레드 열기')}</button>}
           </div>}
         </div>}
-      {(cli === provider ? limited : sendLimited) && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={cliLocked}/>}
+      {limited && !detailIsLive && !linkedActive && (switched ? <SwitchedNotice ko={ko}/> : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={cliLocked}/>)}
     </PaneViewport>
     {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
       <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
@@ -2127,7 +2160,11 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       onContinueInCli={canContinueInCli ? () => { if (begin()) void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(end); } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       onSettingsChange={async next => { if (linkedThread) rememberThread(await api.updateHarnessSettings(linkedThread.thread_id, next)); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: next })); }}
-      canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={handleOpenApp}
+      canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={async (turn, settings) => {
+        const sent = await handleOpenApp(turn, settings);
+        if (sent) setSendLimited(false);
+        return sent;
+      }}
       onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && canInterrupt(cap)) ? handleStopRun : undefined} stopDisabled={stopping || linkedThread?.status === 'stopping'}/>
   </section>;
 });
@@ -2166,7 +2203,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
   const thread = freshThread(listedThread, snapshot);
   const cap = capForSettings(capabilities.find(c => c.provider === thread?.provider), thread?.settings), apiMode = !!thread?.settings.api_credit_account_id;
-  const [sendLimited, setSendLimited] = useState(false);
+  const [sendLimited, setSendLimited, switched] = useSendLimit(paneKey, thread?.settings, thread, snapshot?.account_switched);
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), pending = useRef(false);
   const recoveryWrapRef = useRef<HTMLDivElement>(null), [runDeepLink] = useState(createDeepLinkJump);
   const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
@@ -2226,8 +2263,8 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
   const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_thread_id: threadId, source_provider: thread?.provider });
-  const limited = sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
-    /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? '');
+  const limited = !active && (sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
+    /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? ''));
   const needsYou = !!thread && (pendingApprovals.length > 0 || thread.status === 'needs_approval');
   const stopsTurn = active && !!thread?.active_turn_id && !workspace.presentationMode && (thread.status === 'stopping' || canInterrupt(cap));
   const switchLocked = workspace.presentationMode || busy || needsYou || !connected || !synchronized || (active && !stopsTurn);
@@ -2246,7 +2283,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         <span className="hidden @[480px]:inline">{!connected ? L(ko, 'Reconnecting', '재연결 중') : isInterrupted ? L(ko, 'Interrupted', '중단됨') : statusLabel(thread.status, ko)}</span>
       </span>}>
       {thread && <>
-        {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, thread.provider)} rate={privacy ? undefined : snapshot?.rate_limit}/>}
+        {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills threshold={workspace.poolThreshold} model={thread.settings.model ?? thread.model} provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, thread.provider)} rate={privacy || switched ? undefined : snapshot?.rate_limit}/>}
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected} title={shareLbl} aria-label={shareLbl} onClick={() => void perform(async () => { rememberThread(await api.setThreadRemoteShared(threadId, !thread.remote_shared)); })} className={paneTool + ' aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]'}>
           <Smartphone size={13} aria-hidden="true"/><span className="font-mono-num text-[10.5px]">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
@@ -2282,7 +2319,8 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
           )}
           {!privacy && thread?.last_error && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
-      {limited && <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked} stops={stopsTurn}/>}
+      {limited && (switched ? <SwitchedNotice ko={ko}/>
+        : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked} stops={stopsTurn}/>)}
     </PaneViewport>
     {/* A single card shrinks with this box, so its buttons stay in view on a short window. */}
     {pendingApprovals.length > 0 && <div className={'max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1 ' + (oneApproval ? 'flex flex-col' : '')}><div className={`mx-auto w-full space-y-2 ${oneApproval} ${readingWidth(chrome.wide)}`}>
@@ -2298,14 +2336,14 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
     {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
       cliPicker={<span className="inline-flex flex-wrap items-center gap-1.5"><CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} ko={ko} onSwitch={switchCli}/>
-        {stopsTurn && !needsYou && <span className="text-[11px] text-[var(--ink-muted)]">{L(ko, 'Switching stops this turn', '바꾸면 이 턴이 중단됩니다')}</span>}</span>}
+        {stopsTurn && !needsYou && <span className="text-[11px] text-[var(--ink-muted)]">{L(ko, 'Changing the CLI stops the current reply.', 'CLI를 바꾸면 지금 답변이 중단됩니다.')}</span>}</span>}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)} onSettingsChange={async next => { rememberThread(await api.updateHarnessSettings(threadId, next)); }}
       tokenUsage={snapshot?.token_usage} canSend={ready && !busy} active={active} steering={canSteer}
       onSend={async turn => !canSend ? false : perform(async () => {
-        refuseWhileMoving(threadId, ko); setSendLimited(false);
-        try { await sendToThread(command, paneKey, thread, cap, turn, ko); scroll.jumpBottom(false); }
+        refuseWhileMoving(threadId, ko);
+        try { await sendToThread(command, paneKey, thread, cap, turn, ko); setSendLimited(false); scroll.jumpBottom(false); }
         catch (e) {
-          setSendLimited(quotaError(errorMessage(e)) || (e instanceof HttpError && e.status === 429));
+          if (quotaError(errorMessage(e)) || (e instanceof HttpError && e.status === 429)) setSendLimited(true);
           throw e;
         }
         setDraft(p => p === draft ? '' : p);
@@ -2314,13 +2352,13 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   </section>;
 });
 
-function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate }: { provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void }) {
+function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate, threshold, model }: { threshold?: number; model?: string; provider: ProviderKind; accounts: PublicAccount[]; privacy: boolean; ko: boolean; onActivate: (a: PublicAccount) => void }) {
   const now = useNow(30_000);
   const own = accounts.filter(a => a.provider === provider && a.enabled), cur = own.find(a => a.is_active_local), others = own.filter(a => a !== cur && a.has_credentials);
   if (!cur && !others.length) return null;
   const name = L(ko, `Switch ${providerStyle[provider].short} account`, `${providerStyle[provider].short} 계정 전환`);
-  const line = (a: PublicAccount) => [maskIdentity(a.label, privacy), quotaOf(a, ko, now).all].filter(Boolean).join(' · ');
-  const head = cur ? quotaOf(cur, ko, now).head : '';
+  const line = (a: PublicAccount) => [maskIdentity(a.label, privacy), quotaOf(a, ko, now, threshold, model).all].filter(Boolean).join(' · ');
+  const head = cur ? quotaOf(cur, ko, now, threshold, model).head : '';
   const tip = [name, ...(cur ? ['✓ ' + line(cur)] : []), ...others.map(line)].join('\n');
   return <label title={tip} className={headerPill + ' relative inline-flex focus-within:ring-2 focus-within:ring-current ' + (others.length ? 'hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]' : '')}>
     <ArrowLeftRight size={12} aria-hidden="true" className="shrink-0 opacity-80"/><span className="max-w-24 truncate">{cur ? maskIdentity(cur.label, privacy) : L(ko, 'Choose account', '계정 선택')}</span>{head && <span className="shrink-0 font-mono-num">{head}</span>}

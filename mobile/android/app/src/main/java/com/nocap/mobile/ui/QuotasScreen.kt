@@ -121,6 +121,7 @@ data class QuotasUiState(
     val quotas: RemoteQuotas? = null,
     val fallbackCookOrder: List<CookOrderProjection> = emptyList(),
     val error: String? = null,
+    val switchNotice: String? = null,
     val notifySessionDone: Boolean = true,
     val notifyQuotaReset: Boolean = true,
     val backgroundKeepAlive: Boolean = false,
@@ -166,6 +167,13 @@ internal fun quotaChipIdentity(provider: Provider, rawLabel: String, privacy: Bo
 }
 
 object QuotasFormatting {
+    fun acceptsSnapshot(current: RemoteQuotas?, incoming: RemoteQuotas, startedWith: String?): Boolean {
+        // Only overlapping requests need ordering. The Mac clock may have been corrected.
+        val latest = instant(current?.generatedAt) ?: return true
+        val next = instant(incoming.generatedAt) ?: return false
+        return current?.generatedAt == startedWith || !next.isBefore(latest)
+    }
+
     fun masterAlertText(korean: Boolean = Locale.getDefault().language == "ko"): Pair<String, String> =
         if (korean) "nocap 알림 (Mac · 휴대폰 · 텔레그램)" to
             "끄면 이 휴대폰과 텔레그램의 쿼터·작업 완료 알림도 멈춥니다. 승인 요청과 봇 알림, 휴대폰 자체 리마인드는 계속 옵니다."
@@ -788,6 +796,9 @@ fun QuotasScreen(
         if (ui.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.6f))
 
+        ui.switchNotice?.let {
+            Text(it, Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = type.bodySmall)
+        }
         ui.error?.let {
             Surface(Modifier.fillMaxWidth(), color = colors.errorContainer.copy(alpha = 0.45f)) {
                 Text(
@@ -1360,18 +1371,17 @@ private fun AccountAccordionCard(
         ?.minByOrNull { it.rank }
         ?.accountId
     val weeklyOnly = acc.isWeeklyOnly()
-    val session = primarySessionWindow(acc, recommendation)
-    val weekly = primaryWeeklyWindow(acc, recommendation)
+    val (session, weekly) = primaryWindows(acc, recommendation, now)
     val extra = acc.windows.filter { it !== session && it !== weekly }
     val estimate = acc.tokenEstimate
     val pace = estimate.burnPace
 
     val reserve = ui.quotas.reserveFor(acc.provider)
     val protected = protectedPercent(reserve, recommendation)
-    val weeklyLeft = weekly?.remaining() ?: recommendation?.weeklyRemaining
-    val sessionLeft = if (weeklyOnly) null else (session?.remaining() ?: recommendation?.sessionRemaining)
+    val weeklyLeft = weekly?.remaining(now)
+    val sessionLeft = if (weeklyOnly) null else session?.remaining(now)
     val sessionIdle = !weeklyOnly && (session?.isIdle5h(now) == true)
-    val sessionExhausted = !weeklyOnly && sessionLeft != null && sessionLeft <= 0.5 && !sessionIdle
+    val sessionExhausted = !weeklyOnly && sessionLeft.isExhausted() && !sessionIdle
     val isTopNext = acc.id == nextAccountId
 
     InstrumentModule(
@@ -2788,7 +2798,7 @@ private fun AlertSettingsDialog(
                     tr("원격 스레드 응답 완료 및 도구 승인 요청", "Turn completion and tool approval requests"),
                 ) { prefs(it, ui.notifyQuotaReset, ui.backgroundKeepAlive) }
                 SettingSwitchRow(
-                    tr("쿼터 리셋 · 만료 알림", "Quota reset & expiry alerts"),
+                    tr("한도 및 계정 전환 알림", "Quota and account switching alerts"),
                     ui.notifyQuotaReset,
                     tr("5h/주간 리셋, 카운트다운, 리셋권 만료 (뉴스 제외)", "5h/weekly resets, countdowns, banked resets (no news)"),
                 ) { prefs(ui.notifySessionDone, it, ui.backgroundKeepAlive) }

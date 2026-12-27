@@ -68,19 +68,21 @@ class MobileAlertRulesTest {
     )
 
     @Test fun chatAndInboxAlertsUseThePhoneLanguageAndKeepBotAndQuotaDetails() {
+        val text = MobileAlertRules::alertText
         for (kind in listOf("thread", "inbox")) {
             val done = alert(11).copy(target = MobileAlertTarget(kind))
             val approval = done.copy(category = MobileAlertCategory.ApprovalNeeded)
-            assertEquals("작업 완료" to "응답이 완료되었습니다.", MobileAlertRules.alertText(done, true))
-            assertEquals("Task finished" to "The reply is ready.", MobileAlertRules.alertText(done, false))
-            assertEquals("승인 요청" to "승인할 요청이 있습니다.", MobileAlertRules.alertText(approval, true))
-            assertEquals("Approval needed" to "A request is waiting for your approval.", MobileAlertRules.alertText(approval, false))
+            assertEquals("작업 완료" to "응답이 완료되었습니다.", text(done, true))
+            assertEquals("Task finished" to "The reply is ready.", text(done, false))
+            assertEquals("승인 요청" to "승인할 요청이 있습니다.", text(approval, true))
+            assertEquals("Approval needed" to "A request is waiting for your approval.", text(approval, false))
         }
         val bot = alert(12, MobileAlertCategory.ApprovalNeeded).copy(target = MobileAlertTarget("bots"), body = "Review changes")
-        val quota = alert(13, MobileAlertCategory.QuotaReset).copy(body = "5h reset")
-        for (detail in listOf(bot, quota, quota.copy(target = MobileAlertTarget("inbox")))) {
+        val quota = alert(13, MobileAlertCategory.QuotaReset).copy(body = "Weekly reset · 70% → 100%")
+        val switched = quota.copy(title = "OpenAI Codex · 0%", body = "Account switched\nCodex is still restarting in the background.")
+        for (detail in listOf(bot, quota, switched, quota.copy(target = MobileAlertTarget("inbox")))) {
             for (korean in listOf(true, false)) {
-                assertEquals(detail.title to detail.body, MobileAlertRules.alertText(detail, korean))
+                assertEquals(detail.title to detail.body, text(detail, korean))
             }
         }
     }

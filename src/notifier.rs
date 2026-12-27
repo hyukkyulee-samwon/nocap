@@ -70,7 +70,7 @@ pub fn classify_notification(
     {
         return NotificationCategory::Session;
     }
-    if action == "open_update" || action.starts_with("switch_account:") {
+    if matches!(action, "open_update" | "open_account_switching") || action.starts_with("switch_account:") {
         return NotificationCategory::System;
     }
     if title.contains("작업 완료") || title.contains("승인 필요") || title.contains("에이전트 작업") {
@@ -78,7 +78,9 @@ pub fn classify_notification(
     }
     if title.contains("서비스 장애")
         || title.contains("서비스 정상 복구")
+        || title.contains("계정 자동 전환")
         || title.contains("자동 페일오버")
+        || title.contains("Automatic account switching")
         || title.contains("수동 전환 가능")
         || title.contains("Remote Control")
         || title.contains("알림 테스트")
@@ -654,6 +656,8 @@ pub struct PendingNotification {
     pub session_target: Option<NotificationSessionTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reset: Option<ResetNotice>,
+    #[serde(skip)]
+    priority: bool,
 }
 
 #[derive(Default)]
@@ -673,6 +677,11 @@ fn pending_queue() -> &'static StdMutex<PendingQueue> {
 
 pub fn enqueue_notification(title: &str, body: &str, action: &str) {
     enqueue_notification_with_target(title, body, action, None, None, true);
+}
+
+pub fn enqueue_switch(title: &str, body: &str, action: &str) {
+    // The caller deduplicates by account and window. Different accounts may have identical labels.
+    enqueue_notification_with_target(title, body, action, None, None, false);
 }
 
 pub fn enqueue_session_notification(title: &str, body: &str, target: NotificationSessionTarget) {
@@ -709,7 +718,7 @@ fn enqueue_notification_with_target(
                 q.items.retain(|item| item.reset.as_ref().is_none_or(|r| r.outcome || r.id != outcome.id));
             }
             if q.items.len() >= QUEUE_LIMIT {
-                let evict_idx = q.items.iter().position(|n| n.reset.as_ref().is_none_or(|r| !r.outcome)).unwrap_or(0);
+                let evict_idx = q.items.iter().position(|n| !n.priority && n.reset.as_ref().is_none_or(|r| !r.outcome)).unwrap_or(0);
                 q.items.remove(evict_idx);
             }
             q.items.push_back(PendingNotification {
@@ -718,6 +727,7 @@ fn enqueue_notification_with_target(
                 body: body.to_owned(),
                 action: action.to_owned(),
                 session_target: session_target.clone(),
+                priority: !dedup,
                 reset,
             });
             Some((id, session_target))
@@ -764,6 +774,11 @@ fn coalesce_alerts(alerts: Vec<(String, String)>) -> Vec<(String, String)> {
 /// Drops notifications for `action` that no client has fetched yet. The history entry stays.
 pub fn retract_pending_notifications(action: &str) {
     pending_queue().lock().unwrap_or_else(|e| e.into_inner()).items.retain(|n| n.action != action);
+}
+
+pub fn retract_suggestions(provider: ProviderKind) {
+    let prefix = format!("switch_account:{}:", provider.as_str());
+    pending_queue().lock().unwrap_or_else(|e| e.into_inner()).items.retain(|n| !n.action.starts_with(&prefix));
 }
 
 pub fn drain_pending_notifications() -> Vec<PendingNotification> {
@@ -854,16 +869,17 @@ impl NotifierState {
 }
 
 pub struct Notifier {
+    pub(crate) ko: AtomicBool,
     mobile: Arc<MobileAlertBus>,
     state: StdMutex<NotifierState>,
 }
 
 impl Notifier {
     #[cfg(test)]
-    pub fn new() -> Self { Self::with_mobile_alerts(Arc::default()) }
+    pub fn new() -> Self { Self::with_mobile_alerts(Arc::default(), true) }
 
-    pub fn with_mobile_alerts(mobile: Arc<MobileAlertBus>) -> Self {
-        Self { mobile, state: StdMutex::default() }
+    pub fn with_mobile_alerts(mobile: Arc<MobileAlertBus>, ko: bool) -> Self {
+        Self { ko: ko.into(), mobile, state: StdMutex::default() }
     }
 
     // Both timer ticks and dashboard refreshes prune removed ids. Move cooldowns before either runs.
@@ -1027,10 +1043,15 @@ impl Notifier {
             let is_claude = acc.provider == ProviderKind::Claude;
             let (thresh, cd, burned) = (if is_claude { 0.50 } else { 10.0 }, if is_claude { 1 } else { 2 }, prev - curr_cr);
             if at_zero && burned >= thresh && st.should_fire(&format!("extra-credits-burn-{}", acc.id), now, cd) {
-                let (title, body) = if is_claude {
-                    (format!("💳 Extra Usage 과금 경고 · {}", acc.label), format!("한도 0% 상태로 추가 과금 -${burned:.2} 차감 중 (잔여 ${curr_cr:.2}) — 무료 리셋 전이라면 작업을 잠시 멈추세요!"))
+                let (kind, cost, balance) = if is_claude {
+                    ("Extra Usage", format!("-${burned:.2}"), format!("${curr_cr:.2}"))
                 } else {
-                    (format!("💳 Extra Credits 차감 경고 · {}", acc.label), format!("한도 0% 상태로 추가 크레딧 -{burned:.0} cr 차감 중 (잔여 {curr_cr:.0} cr) — 무료 리셋 전이라면 작업을 잠시 멈추세요!"))
+                    ("Extra Credits", format!("-{burned:.0} cr"), format!("{curr_cr:.0} cr"))
+                };
+                let (title, body) = if self.ko.load(Ordering::Relaxed) {
+                    (format!("💳 {kind} 차감 경고 · {}", acc.label), format!("한도가 낮아 추가 요금이 발생했습니다. {cost} 차감 · 잔여 {balance}"))
+                } else {
+                    (format!("💳 {kind} charge · {}", acc.label), format!("Quota is low. {cost} charged · {balance} left"))
                 };
                 fired.push(self.quota_alert(acc.provider, title, body));
             }
@@ -1245,8 +1266,14 @@ impl Notifier {
                             continue;
                         }
                         if m == 0 {
-                            st.sent.insert(format!("recovery-{}::{}", acc.id, win.id), now);
-                            fired.push(self.quota_alert(acc.provider, format!("✅ {provider} · {win_short} 리셋 완료!"), format!("{} ({}) 한도가 초기화되었습니다. 지금 바로 작업을 재개하세요.", acc.label, win.label)));
+                            let (title, body) = if self.ko.load(Ordering::Relaxed) {
+                                (format!("⏱ {provider} · {win_short} 리셋 시간"), format!("{} ({}) 한도를 다시 확인합니다.", acc.label, win.label))
+                            } else {
+                                let win_short = if is_sess { "5h session" } else { "Weekly limit" };
+                                (format!("⏱ {provider} · {win_short} reset due"), format!("Checking quota for {} ({}).", acc.label, win.label))
+                            };
+                            fired.push(self.quota_alert(acc.provider, title, body));
+                            if is_sess { st.sent.insert(format!("recovery-{}::{}", acc.id, win.id), now); }
                             if refresh_seen.insert(acc.id.clone()) { refresh_ids.push(acc.id.clone()); }
                         } else {
                             let bang = if m <= 5 { "!" } else { "" };
@@ -1581,7 +1608,7 @@ mod tests {
         let mut acc = make_acc(0.0, 18_000, "Session (5h)", 3600);
         acc.windows[0].resets_at = Some(base + Duration::milliseconds(3_600_500));
         for (off, exp, ref_id) in [(2700, Some("15분"), false), (2715, None, false), (3300, Some("5분"), false), (3540, Some("1분"), false),
-            (3600, None, false), (3602, Some("리셋 완료"), true)] {
+            (3600, None, false), (3602, Some("리셋 시간"), true)] {
             let (f, r) = n.evaluate_reset_timers_at(std::slice::from_ref(&acc), &[], &ar, &fin, &s, base + Duration::seconds(off));
             assert_eq!(exp.is_some(), f.len() == 1);
             if let Some(tok) = exp { assert!(f[0].0.contains(tok)); }
@@ -1595,7 +1622,14 @@ mod tests {
         let at = acc.windows[0].resets_at.unwrap();
         assert!(failed.evaluate_reset_timers_at(std::slice::from_ref(&acc), &[], &ar, &fin, &s, at).0.is_empty());
         acc.last_error = Some("HTTP 429".into());
-        assert_eq!(failed.evaluate_reset_timers_at(&[acc], &[], &ar, &fin, &s, at).0.len(), 1);
+        let alerts = failed.evaluate_reset_timers_at(std::slice::from_ref(&acc), &[], &ar, &fin, &s, at).0;
+        assert_eq!(alerts.len(), 1);
+        assert!(!alerts[0].1.contains("작업을 재개"));
+        let en = Notifier::new();
+        en.ko.store(false, Ordering::Relaxed);
+        let alerts = en.evaluate_reset_timers_at(&[acc], &[], &ar, &fin, &s, at).0;
+        assert!(alerts[0].0.contains("5h session reset due"));
+        assert!(alerts[0].1.contains("Checking quota"));
 
         let mut wait = make_acc(0.0, 18_000, "Session (5h)", 10);
         wait.windows[0].resets_at = Some(base + Duration::seconds(10));
@@ -2156,6 +2190,10 @@ mod tests {
             classify_notification("nocap 알림 테스트", "open_dashboard", None),
             NotificationCategory::System
         );
+        assert_eq!(classify_notification("Service", "open_account_switching", None), NotificationCategory::System);
+        for title in ["⚡ Claude · Automatic account switching", "⚡ Claude · 계정 자동 전환", "⚡ Claude · 자동 페일오버"] {
+            assert_eq!(classify_notification(title, "open_dashboard", None), NotificationCategory::System);
+        }
         assert_eq!(
             classify_notification("⚡ Claude 0% 한도 소진 · 수동 전환 가능", "switch_account:claude:acc-2", None),
             NotificationCategory::System

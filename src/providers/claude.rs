@@ -902,7 +902,7 @@ async fn home_lock(home: &Path, exclusive: bool) -> Result<fs::File, String> {
 }
 
 pub async fn activate_local_account_with_previous(
-    account: &AccountRecord, profile: Option<&Value>,
+    account: &AccountRecord, profile: Option<&Value>, expected: ActiveLocalIdentity,
 ) -> Result<(Option<String>, Option<AccountCredentials>), String> {
     let oauth = build_oauth_credentials(account, profile)?;
     let home = dirs::home_dir().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
@@ -910,16 +910,30 @@ pub async fn activate_local_account_with_previous(
     let prev = tokio::spawn(async move {
         let _guard = LOCAL_AUTH.lock().await;
         let _lock = home_lock(&home, true).await?;
+        if read_active_local_full_identity() != expected { return Err("login_changed".into()); }
         #[cfg(target_os = "macos")]
         let (write, undo) = {
             let (next, undo, p) = prepare_keychain_write(&home, &oauth).await?;
-            (async move { write_keychain(next).await?; Ok(p) }, undo.apply())
+            let installed = (next.0.clone(), serde_json::from_slice::<Value>(&next.1).ok());
+            (async move {
+                let (name, current) = existing_keychain_item().await?;
+                if name != next.0 || current != p || read_active_local_full_identity() != expected
+                    || current.as_ref().is_some_and(|v| oauth_identity_conflicts(v.get("claudeAiOauth").unwrap_or(v),
+                        expected.org_uuid.as_deref(), expected.account_uuid.as_deref())) {
+                    return Err("login_changed".into());
+                }
+                write_keychain(next).await?;
+                Ok(p)
+            }, async move {
+                if existing_keychain_item().await? == installed { undo.apply().await?; }
+                Ok(())
+            })
         };
         #[cfg(not(target_os = "macos"))]
         let (write, undo) = (std::future::ready(Ok(None)), std::future::ready(Ok(())));
         switch_local_files(&home, &account, profile.as_ref(), oauth, !cfg!(target_os = "macos"), write, undo).await
     }).await.map_err(|_| "Claude 계정 전환 작업이 중단되었습니다")??;
-    Ok((Some("새 Claude Code 세션에 즉시 적용 · 실행 중인 세션은 재시작 필요".into()), prev))
+    Ok((Some("reopen_claude".into()), prev))
 }
 
 pub fn format_claude_plan(sub_type: Option<&str>, tier: Option<&str>) -> Option<String> {
@@ -1129,7 +1143,7 @@ async fn refresh_and_track_429(client: &Client, account: &mut AccountRecord) -> 
     refresh_oauth_token_with_local_sync(client, account).await.inspect_err(|e| { if e.contains("429") { record_429(&account.id, None, Moment::now()); } })
 }
 
-pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<bool, String> {
+pub async fn sync_usage(client: &Client, account: &mut AccountRecord, mode: SyncMode, allow_rotation: bool) -> Result<bool, String> {
     if let Some(wait) = check_rate_limit(&account.id, mode, Moment::now()) {
         return match mode {
             SyncMode::Auto | SyncMode::Reset => {
@@ -1145,24 +1159,26 @@ pub async fn sync_with_mode(client: &Client, account: &mut AccountRecord, mode: 
         tracing::debug!("Skipping Claude {mode:?} sync for {} (login rejected)", account.id);
         return Ok(false);
     }
-    let res = sync_usage_and_profile(client, account, mode).await;
+    let res = sync_usage_and_profile(client, account, mode, allow_rotation).await;
     match &res {
         Ok(()) => clear_auth_backoff(&account.id),
+        Err(e) if mode != SyncMode::Manual && !allow_rotation && can_refresh_account(account) && is_auth_rejection(e) => return Ok(false),
         Err(e) if is_auth_rejection(e) => record_auth_rejection(account, Moment::now()),
         Err(_) => {}
     }
     res.map(|()| true)
 }
 
-async fn sync_usage_and_profile(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<(), String> {
-    if refresh_due(account, Utc::now().timestamp()) { refresh_and_track_429(client, account).await?; }
+async fn sync_usage_and_profile(client: &Client, account: &mut AccountRecord, mode: SyncMode, allow_rotation: bool) -> Result<(), String> {
+    if allow_rotation && refresh_due(account, Utc::now().timestamp()) { refresh_and_track_429(client, account).await?; }
 
     let (account_id, token) = (account.id.clone(), access_token(account)?.to_owned());
     let mut usage = fetch_usage_checked(client, &account_id, &token).await?;
-    if usage.is_none() && let Some(fresh) = pull_active_local_credentials(account).await.filter(|t| t != &token) {
+    if usage.is_none() && (allow_rotation || mode != SyncMode::Manual) && let Some(fresh) = pull_active_local_credentials(account).await.filter(|t| t != &token) {
         usage = fetch_usage_checked(client, &account_id, &fresh).await?;
     }
-    if usage.is_none() && can_refresh_account(account) {
+    if usage.is_none() && allow_rotation && can_refresh_account(account) {
+        super::remember_usage_error(account, "Claude API HTTP 401 Unauthorized".into());
         refresh_and_track_429(client, account).await?;
         usage = fetch_usage_checked(client, &account_id, access_token(account)?).await?;
     }
@@ -1184,6 +1200,7 @@ async fn sync_usage_and_profile(client: &Client, account: &mut AccountRecord, mo
         });
     }
 
+    if !allow_rotation && mode == SyncMode::Manual { return Ok(()); }
     let (pnow, pttl) = (Moment::now(), profile_ttl_for_sync_mode(mode));
     if should_fetch_profile_during_sync(account, has_cached_profile_within(account, pttl, pnow.wall), is_profile_backed_off(&account.id, pnow))
         && let Some(prof) = fetch_profile_for_account_with_ttl(client, account, pttl).await
@@ -1248,6 +1265,11 @@ fn apply_profile_billing(profile: &Value, account: &mut AccountRecord) {
         !billing_fields(&secs, &["subscription_status", "status"]).any(|v| nonempty(v.as_str()).is_some()) && account.billing.auto_renew
     });
     if let Some(d) = exact_billing_date(&secs, auto_renew) {
+        account.billing.subscription_ends_at = if auto_renew { None } else {
+            billing_fields(&secs, END_KEYS).chain(billing_fields(&secs, RENEWAL_KEYS)).find(|v| billing_date(v).is_some())
+                .and_then(|v| v.as_str().and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok()).map(|d| d.to_utc())
+                    .or_else(|| DateTime::from_timestamp(v.as_f64()?.floor() as i64, 0)))
+        };
         account.billing.sync_auto_renew(auto_renew, false);
         (account.billing.renewal_day, account.billing.next_renewal_date, account.billing.renewal_source) = (Some(d.day() as u8), Some(d.to_string()), Some("api".into()));
         return;
@@ -1461,7 +1483,10 @@ async fn refresh_oauth_token_with_local_sync(client: &Client, account: &mut Acco
     let (read, write) = (|| async { existing_keychain_item().await.map(Some) }, write_keychain);
     #[cfg(not(target_os = "macos"))]
     let (read, write) = (|| std::future::ready(Ok(None)), |_: KeychainWrite| std::future::ready(Err("Keychain을 사용할 수 없습니다".into())));
-    refresh_oauth_token_in(dirs::home_dir().as_deref(), account, read, write, |rt| refresh_oauth_token(client, rt)).await
+    let before = account.credentials.clone();
+    let renewed = refresh_oauth_token_in(dirs::home_dir().as_deref(), account, read, write, |rt| refresh_oauth_token(client, rt)).await;
+    super::save_renewed_login(account, before).await;
+    renewed
 }
 
 async fn refresh_oauth_token_in<R: Future<Output = Result<KeychainItem, String>>, W: Future<Output = Result<(), String>>, F: Future<Output = Result<RefreshResp, RefreshError>>>(
@@ -2499,6 +2524,7 @@ mod tests {
         let (epoch, mut acc) = (1_797_552_000, fixture_account());
         let local = DateTime::from_timestamp(epoch, 0).unwrap().with_timezone(&Local);
         apply_profile_billing(&json!({"organization":{"current_period_end":"2027-01-05","subscription_status":"active","subscription":{"cancel_at": epoch as f64 + 0.75}}}), &mut acc);
+        assert_eq!(acc.billing.subscription_ends_at, Some(local.to_utc()));
         assert_eq!((acc.billing.next_renewal_date, acc.billing.renewal_day, acc.billing.renewal_source.as_deref(), acc.billing.auto_renew), (Some(local.date_naive().to_string()), Some(local.day() as u8), Some("api"), false));
     }
 

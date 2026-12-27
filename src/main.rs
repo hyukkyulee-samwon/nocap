@@ -152,10 +152,11 @@ struct AppState {
     notification_settings_lock: Mutex<()>,
     account_locks: AccountLocks,
     sync_inflight: Arc<InflightSyncs>,
-    codex_switch_lock: Mutex<()>,
-    claude_switch_lock: Arc<Mutex<()>>,
-    antigravity_switch_lock: Arc<Mutex<()>>,
-    auto_failover_pass_lock: Mutex<()>,
+    sync_attempts: Arc<StdMutex<HashMap<String, SyncTime>>>,
+    limit_tx: [tokio::sync::watch::Sender<Option<LimitSignal>>; 3],
+    switch_locks: [Arc<Mutex<()>>; 3],
+    switch_checks: Arc<[tokio::sync::Notify; 3]>,
+    limit_marks: StdMutex<Vec<LimitMark>>,
     auto_start_pass_lock: Mutex<()>,
     auto_start_last: Mutex<HashMap<String, (DateTime<Utc>, u32)>>,
     auto_redeem_pass_lock: Mutex<()>,
@@ -163,8 +164,9 @@ struct AppState {
     auto_redeem_gen: AtomicU64,
     auto_redeem_last: StdMutex<Option<RedeemAttemptRecord>>,
     last_full_refresh: Mutex<(tokio::time::Instant, DateTime<Utc>)>,
-    failover_not_before: Mutex<HashMap<ProviderKind, DateTime<Utc>>>,
-    failover_suggested: Mutex<HashMap<ProviderKind, (String, DateTime<Utc>)>>,
+    stopping: std::sync::atomic::AtomicBool,
+    login_writes: RwLock<()>,
+    failover_suggested: Mutex<HashMap<ProviderKind, Suggestion>>,
     active_proxy_requests: Arc<AtomicUsize>,
     telegram_last_error: RwLock<Option<String>>,
     // Serialize pairing, preference changes and disconnect from reading the settings through saving them.
@@ -233,6 +235,8 @@ async fn with_api_status(state: &AppState, lang: &str, mut body: serde_json::Val
 }
 
 impl AppState {
+    fn language(&self) -> &'static str { if self.notifier.ko.load(Ordering::Relaxed) { "ko" } else { "en" } }
+
     async fn current_pairing_nonce(&self) -> Option<String> {
         let now = Utc::now();
         self.telegram_pairing_nonce.read().await.as_ref().filter(|(_, exp)| *exp > now).map(|(n, _)| n.clone())
@@ -263,6 +267,12 @@ struct AppBotHost {
 }
 
 impl bots::BotHost for AppBotHost {
+    fn report_login_limit(&self, provider: ProviderKind, id: &str, model: Option<&str>) {
+        if let Some(state) = self.state.get().and_then(std::sync::Weak::upgrade) {
+            report_login_meter(&state, provider, id, None, model, None);
+        }
+    }
+
     fn store_snapshot(&self) -> bots::BoxFuture<'_, Arc<PersistedStore>> {
         Box::pin(async move { self.store.snapshot_arc().await })
     }
@@ -761,6 +771,180 @@ fn wire_harness_api_hooks(harness_mgr: &harness::HarnessManager, api_credits: &A
     }));
 }
 
+fn login_account_id(provider: ProviderKind, accounts: &[AccountRecord]) -> Option<String> {
+    match provider {
+        ProviderKind::Codex => {
+            let c = providers::codex::read_local_auth_credentials()?;
+            advisor::resolve_active_codex_account_id(accounts, c.external_account_id.as_deref()?, providers::codex::id_token_email(c.id_token.as_deref()).as_deref())
+        }
+        ProviderKind::Claude => advisor::resolve_active_claude_account_id(accounts, &providers::claude::read_active_local_full_identity()),
+        ProviderKind::Antigravity => advisor::resolve_active_antigravity_account_id(accounts, providers::antigravity::cached_active_local_email().as_deref()),
+    }
+}
+
+type SyncTime = (tokio::time::Instant, DateTime<Utc>);
+
+#[derive(Clone)]
+struct LimitSignal {
+    id: String,
+    model: Option<&'static str>,
+    remaining: Option<u8>,
+}
+
+/// A limit the CLI itself called used up. The login counts as empty in this scope until `until`,
+/// or until a later reading shows that something is left.
+#[derive(Clone)]
+struct LimitMark {
+    provider: ProviderKind,
+    id: String,
+    model: Option<&'static str>,
+    seen: DateTime<Utc>,
+    until: DateTime<Utc>,
+}
+
+impl LimitMark {
+    /// A reading taken after the stop shows that something is left again.
+    fn cleared_by(&self, a: &AccountRecord, now: DateTime<Utc>) -> bool {
+        a.last_synced_at.is_some_and(|t| t >= self.seen) && routing::scope_remaining(a, self.model, now).is_some_and(|left| left > 0.)
+    }
+}
+
+fn mark_limit(marks: &mut Vec<LimitMark>, provider: ProviderKind, id: &str, model: Option<&'static str>, reset: Option<DateTime<Utc>>, seen: DateTime<Utc>) {
+    let reset = reset.filter(|t| *t > seen);
+    // One stopped turn reports several times. With Claude only one report says which limit it was and until when.
+    if reset.is_none() && marks.iter().any(|m| m.provider == provider && m.id == id && seen - m.seen < chrono::Duration::seconds(30)
+        && (provider == ProviderKind::Claude || m.model == model)) { return; }
+    marks.retain(|m| m.until > seen && (m.provider, m.id.as_str(), m.model) != (provider, id, model));
+    marks.push(LimitMark { provider, id: id.into(), model, seen, until: reset.unwrap_or(seen + chrono::Duration::minutes(30)) });
+}
+
+fn marked_windows(s: &PersistedStore, a: &AccountRecord, marks: &[LimitMark], now: DateTime<Utc>) -> Vec<QuotaWindow> {
+    marks.iter().filter(|m| m.provider == a.provider && m.until > now && s.auto_failover_enabled(a.provider) && same_login(&s.accounts, a, Some(&m.id))
+        && routing::scope_remaining(a, m.model, now).is_none_or(|left| left > 0.) && !m.cleared_by(a, now))
+        .map(|m| QuotaWindow { id: format!("cli-{}", m.model.unwrap_or("main")), label: String::new(), remaining_percent: Some(0.),
+            used_percent: None, window_seconds: None, resets_at: Some(m.until), extra_note: None }).collect()
+}
+
+/// The saved readings as a switch must see them.
+fn with_marks(mut s: Arc<PersistedStore>, marks: &[LimitMark], now: DateTime<Utc>) -> Arc<PersistedStore> {
+    for i in 0..s.accounts.len() {
+        let windows = marked_windows(&s, &s.accounts[i], marks, now);
+        if !windows.is_empty() { Arc::make_mut(&mut s).accounts[i].windows.extend(windows); }
+    }
+    s
+}
+
+fn switch_scope(provider: ProviderKind, model: &str) -> Option<&'static str> {
+    let model = model.to_ascii_lowercase();
+    match provider {
+        ProviderKind::Codex if model.contains("spark") => Some("spark"),
+        ProviderKind::Claude => ["sonnet", "opus", "haiku", "fable"].into_iter().find(|tag| model.contains(tag)),
+        _ => None,
+    }
+}
+
+fn signal_enabled(s: &PersistedStore, provider: ProviderKind, signal: &LimitSignal) -> bool {
+    let auto = s.auto_failover_enabled(provider);
+    (auto || s.notifications.enabled && s.accounts.iter().any(|a| a.provider == provider && a.enabled && a.credentials.is_some() && a.id != signal.id))
+        && s.accounts.iter().any(|a| a.id == signal.id && a.enabled && a.provider == provider)
+        && signal.remaining.is_none_or(|p| auto && p <= s.auto_failover.threshold_percent + 10)
+}
+
+fn wire_login_limit_refresh(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    for provider in SWITCH_PROVIDERS {
+        let rx = state.limit_tx[provider as usize].subscribe();
+        tokio::spawn(refresh_live_limits(Arc::clone(state), provider, rx));
+    }
+    state.harness.set_login_limit_hook(move |provider| {
+        let provider = chat_api::provider_kind(provider);
+        let state = weak.upgrade()?;
+        let id = std::sync::OnceLock::new();
+        if let Some(login) = login_account_id(provider, &state.store.read_arc().accounts) { let _ = id.set(login); }
+        else if provider != ProviderKind::Antigravity { return None; }
+        let weak = weak.clone();
+        Some(Box::new(move |meter, model, reset| {
+            let Some(state) = weak.upgrade() else { return };
+            // Antigravity may have started before its identity cache finished warming.
+            if id.get().is_none() && let Some(login) = login_account_id(provider, &state.store.read_arc().accounts) { let _ = id.set(login); }
+            if let Some(id) = id.get() { report_login_meter(&state, provider, id, meter, model, reset); }
+        }))
+    });
+}
+
+/// What a CLI running on the login `id` says is left. `None` means the limit stopped it.
+fn report_login_meter(state: &AppState, provider: ProviderKind, id: &str, meter: Option<f64>, model: Option<&str>, reset: Option<DateTime<Utc>>) {
+    let s = state.store.read_arc();
+    let model = switch_scope(provider, model.unwrap_or(""));
+    // Antigravity's limits are independent, and the chat does not say which one it was.
+    if meter.is_none() && provider != ProviderKind::Antigravity {
+        mark_limit(&mut state.limit_marks.lock().unwrap_or_else(|e| e.into_inner()), provider, id, model, reset, Utc::now());
+    }
+    let Some(login) = login_account_id(provider, &s.accounts) else { return };
+    if !s.accounts.iter().any(|a| a.id == login && same_login(&s.accounts, a, Some(id))) { return; }
+    let signal = LimitSignal { id: login, model, remaining: meter.map(routing::displayed_percent) };
+    if signal_enabled(&s, provider, &signal) { state.limit_tx[provider as usize].send_replace(Some(signal)); }
+}
+
+fn remaining_delay(start: SyncTime, duration: Duration, now: SyncTime) -> Duration {
+    duration.saturating_sub(now.0.saturating_duration_since(start.0).max((now.1 - start.1).to_std().unwrap_or_default()))
+}
+
+async fn refresh_live_limits(state: Arc<AppState>, provider: ProviderKind, mut rx: tokio::sync::watch::Receiver<Option<LimitSignal>>) {
+    let mut last = HashMap::<String, SyncTime>::new();
+    while rx.changed().await.is_ok() {
+        let Some(mut signal) = rx.borrow_and_update().clone() else { continue };
+        loop {
+            let id = &signal.id;
+            let lock = state.account_locks.lock_for_account(id).await;
+            let guard = lock.lock().await;
+            let s = state.store.read_arc();
+            if !signal_enabled(&s, provider, &signal) || login_account_id(provider, &s.accounts).as_ref() != Some(id) { break; }
+            let now = (tokio::time::Instant::now(), Utc::now());
+            let mut wait = last.get(id).map_or(Duration::ZERO, |t| remaining_delay(*t, Duration::from_secs(60), now));
+            let auto = s.auto_failover_enabled(provider);
+            if let Some(until) = providers::auto_backoff(provider, id, now.1) {
+                wait = wait.max((until - now.1).to_std().unwrap_or_default());
+            }
+            if !wait.is_zero() {
+                if !auto { break; }
+                if signal.remaining.is_none() {
+                    state.switch_checks[provider as usize].notify_one();
+                    if providers::auto_backoff(provider, id, now.1).is_some() { break; }
+                }
+            }
+            if signal.remaining.is_some_and(|p| p > s.auto_failover.threshold_percent) {
+                let dash = advisor::build_dashboard_at(&s, NewsSnapshot::default(), "en", now.1);
+                let mut rule = BackupRule::new(s.auto_failover.threshold_percent, 0);
+                rule.model = signal.model;
+                let Some(cur) = dash.accounts.iter().find(|a| a.id == *id) else { break };
+                if select_failover_backup(rule, &dash.accounts, cur, &dash.protected_capacity, now.1).is_none() { break; }
+                if let Some(stamp) = cur.last_synced_at {
+                    wait = wait.max(overage_poll_interval(provider).saturating_sub((now.1 - stamp).to_std().unwrap_or_default()));
+                }
+            }
+            if !wait.is_zero() {
+                drop(guard);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait.min(Duration::from_secs(15))) => {},
+                    _ = rx.changed() => {
+                        let Some(next) = rx.borrow_and_update().clone() else { return };
+                        if signal.id != next.id || next.remaining <= signal.remaining { signal = next; }
+                    }
+                }
+                continue;
+            }
+            last.insert(id.clone(), now);
+            let Some(a) = state.store.account_by_id(id).await else { break };
+            let (_, result) = sync_locked(&state.store, &state.http, &state.sync_attempts, a, providers::SyncMode::Auto, true, false).await;
+            drop(guard);
+            if result.is_some_and(|a| a.last_error.is_none()) { state.bots.notify_quota_updated(); }
+            state.switch_checks[provider as usize].notify_one();
+            break;
+        }
+    }
+}
+
 async fn run_server() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "nocap=info,tower_http=warn".into()))
@@ -795,6 +979,11 @@ async fn run_server() {
     let alerts = harness_mgr.mobile_alerts().clone();
     store.bind_session_done(move |enabled| alerts.set_session_done_enabled(enabled));
     let store = Arc::new(store);
+    let saved = Arc::clone(&store);
+    providers::on_renewed_login(Box::new(move |id, before, renewed| {
+        let store = Arc::clone(&saved);
+        Box::pin(async move { store.persist_rotated_credentials(&id, before.as_ref(), Some(&renewed)).await; })
+    }));
     let api_credits = Arc::new(api_credits::ApiCreditsManager::new());
     wire_harness_api_hooks(&harness_mgr, &api_credits, &store);
     let remote_gw = Arc::new(remote::RemoteGateway::new(remote_auth));
@@ -845,24 +1034,26 @@ async fn run_server() {
         service_status: RwLock::new(Vec::new()), status_gen: AtomicU64::new(0),
         status_updated_at: StdMutex::new(None), status_fetch_lock: Mutex::new(()),
         oauth: Arc::new(OAuthManager::with_bots(Arc::clone(&bots_mgr))), recent_oauth: RecentOAuthSessions::default(),
-        notifier: Arc::new(Notifier::with_mobile_alerts(harness_mgr.mobile_alerts().clone())),
+        notifier: Arc::new(Notifier::with_mobile_alerts(harness_mgr.mobile_alerts().clone(), command_language("server", &[]) == "ko")),
         notification_history,
         updater: Arc::new(updater::UpdateManager::new()),
         harness: harness_mgr, bots: Arc::clone(&bots_mgr), remote: remote_gw,
         notification_settings_lock: Mutex::default(), account_locks: AccountLocks::default(),
         sync_inflight: Arc::new(InflightSyncs::default()),
-        codex_switch_lock: Mutex::new(()), claude_switch_lock: Arc::new(Mutex::new(())),
-        antigravity_switch_lock: Arc::new(Mutex::new(())), auto_start_pass_lock: Mutex::new(()),
-        auto_failover_pass_lock: Mutex::new(()),
+        sync_attempts: Default::default(), limit_tx: std::array::from_fn(|_| tokio::sync::watch::channel(None).0),
+        switch_locks: Default::default(), auto_start_pass_lock: Mutex::new(()),
+        switch_checks: Default::default(), limit_marks: Default::default(),
         auto_start_last: Mutex::new(HashMap::new()), auto_redeem_pass_lock: Mutex::new(()),
         auto_redeem_state: Mutex::new(HashMap::new()), auto_redeem_gen: AtomicU64::new(0), auto_redeem_last: StdMutex::new(None),
         last_full_refresh: Mutex::new((tokio::time::Instant::now(), Utc::now())),
-        failover_not_before: Mutex::default(), failover_suggested: Mutex::default(), active_proxy_requests: Arc::default(), telegram_last_error: RwLock::new(None),
+        stopping: Default::default(), login_writes: RwLock::new(()), failover_suggested: Mutex::default(), active_proxy_requests: Arc::default(), telegram_last_error: RwLock::new(None),
         telegram_pairing: Mutex::new(false), telegram_pairing_nonce: RwLock::new(None),
         telegram_wake: tokio::sync::Notify::new(),
         web_dist: web_dist.clone(), read_cache: ReadCache::default(),
     });
     let _ = bot_host.state.set(Arc::downgrade(&state));
+    wire_login_limit_refresh(&state);
+    start_switch_workers(&state);
     {
         let st = Arc::clone(&state);
         state.updater.set_busy_check(Arc::new(move || has_active_work(&st)));
@@ -911,6 +1102,7 @@ async fn run_server() {
             #[cfg(not(unix))]
             { let _ = tokio::signal::ctrl_c().await; }
             if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
+            shutdown_state.stopping.store(true, Ordering::Release);
             shutdown_state.bots.shutdown();
             bots_scheduler.abort();
             let _ = bots_scheduler.await;
@@ -921,9 +1113,11 @@ async fn run_server() {
             }).await.is_err() {
                 tracing::warn!("Timed out waiting for bot runs to finish during shutdown");
             }
-            shutdown_state.harness.shutdown().await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), shutdown_state.login_writes.write()).await;
             shutdown_state.remote.shutdown_for_process_exit().await;
             shutdown_state.harness.shutdown().await;
+            // A request that still waits for a provider must not keep the old process alive.
+            tokio::spawn(async { tokio::time::sleep(Duration::from_secs(2)).await; std::process::exit(0); });
         })
         .await
         .expect("server error");
@@ -931,7 +1125,7 @@ async fn run_server() {
 
 async fn run_post_sync_passes(state: &Arc<AppState>, auto_start: bool) {
     evaluate_notifications_now(state).await;
-    run_auto_failover(state).await;
+    run_auto_failover(&state.switch_checks);
     if auto_start { run_auto_start_5h_pass(state).await; }
 }
 
@@ -962,6 +1156,14 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
         while let Some(ev) = rx.recv().await {
             let cfg = st.store.telegram_settings().await;
             let (Some(token), Some(chat_id)) = (cfg.enabled.then_some(cfg.bot_token.as_deref()).flatten().filter(|s| !s.is_empty()), cfg.chat_id) else { continue };
+            if !ev.current() { continue; }
+            if ev.action == "open_account_switching" && !st.store.notifications_enabled().await { continue; }
+            if let Some((Some(provider), target)) = parse_switch_account_action(&ev.action) {
+                let snapshot = st.store.read_arc();
+                let Some(id) = login_account_id(provider, &snapshot.accounts) else { continue };
+                if !st.failover_suggested.lock().await.get(&provider).is_some_and(|s|
+                    s.target == target && suggestion_current(&snapshot, provider, &id, switch_model(&st, provider))) { continue; }
+            }
             if telegram_notice_enabled(&ev.action, &ev.title, cfg.notify_sessions, cfg.notify_alerts) {
                 let html = format!("<b>{}</b>\n{}", telegram::escape_html(&ev.title), telegram::escape_html(&ev.body));
                 let kb = telegram_notification_keyboard(&st, &ev.action, cfg.allow_remote_commands).await;
@@ -1063,14 +1265,14 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
                 })
             };
             let has_due_redeem = has_any_due_auto_redeem(&persisted, &*st.auto_redeem_state.lock().await, now);
-            let failover_due = Instant::now() >= next_failover_check && has_failover_candidate(&persisted, now);
+            let failover_due = Instant::now() >= next_failover_check && (persisted.auto_failover.any_provider_enabled() || has_failover_candidate(&persisted, now));
             if failover_due { next_failover_check = Instant::now() + Duration::from_secs(60); }
             if !to_refresh.is_empty() || has_idle_5h || has_due_redeem || failover_due {
                 let st_ref = Arc::clone(&st);
                 tokio::spawn(async move {
+                    let mut any_synced = false;
                     if !to_refresh.is_empty() {
                         tokio::time::sleep(Duration::from_secs(3)).await;
-                        let mut any_synced = false;
                         for acc_id in to_refresh {
                             if st_ref.store.account_by_id(&acc_id).await.is_some_and(|c| !should_run_reset_sync_after_grace(&c, now, Utc::now())) {
                                 continue;
@@ -1081,8 +1283,8 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
                         if any_synced { evaluate_notifications_now(&st_ref).await; }
                     }
                     if has_due_redeem { run_auto_redeem_banked_pass(&st_ref).await; }
-                    if failover_due { run_auto_failover(&st_ref).await; }
-                    run_auto_start_5h_pass(&st_ref).await;
+                    if failover_due || any_synced { run_auto_failover(&st_ref.switch_checks); }
+                    if has_idle_5h { run_auto_start_5h_pass(&st_ref).await; }
                 });
             }
         }
@@ -1091,12 +1293,12 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
     // 4. Startup warmups: status, local identity caches, news, discovery & initial sync
     let st = Arc::clone(state);
     tokio::spawn(async move { st.set_service_status(status::fetch_service_statuses(&st.http).await).await; });
-    let lock = Arc::clone(&state.antigravity_switch_lock);
+    let lock = Arc::clone(&state.switch_locks[ProviderKind::Antigravity as usize]);
     tokio::spawn(async move { let _g = lock.lock().await; providers::antigravity::refresh_active_local_email_cache().await; });
     let st = Arc::clone(state);
     tokio::spawn(async move {
         if st.store.snapshot_arc().await.accounts.iter().any(|a| a.provider == ProviderKind::Claude && a.enabled) {
-            let _g = st.claude_switch_lock.lock().await;
+            let _g = st.switch_locks[ProviderKind::Claude as usize].lock().await;
             providers::claude::refresh_active_local_identity_cache().await;
         }
     });
@@ -1121,7 +1323,7 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
     // 5. Periodic background refresh + accelerated overage polling
     let st = Arc::clone(state);
     tokio::spawn(async move {
-        let mut last_overage: HashMap<String, (tokio::time::Instant, DateTime<Utc>)> = HashMap::new();
+        let mut last_overage = HashMap::new();
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
@@ -1141,18 +1343,28 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
                         "open_dashboard",
                     );
                 }
-                run_full_refresh_cycle(&st, providers::SyncMode::Auto, true, true).await;
-                let st_hist = Arc::clone(&st);
-                tokio::spawn(async move { let _ = compute_analytics_for_state(&st_hist, analytics::AnalyticsRange::Days30).await; });
                 last_overage.clear();
+                let full = Arc::clone(&st);
+                tokio::spawn(async move {
+                    run_full_refresh_cycle(&full, providers::SyncMode::Auto, true, true).await;
+                    let _ = compute_analytics_for_state(&full, analytics::AnalyticsRange::Days30).await;
+                });
                 continue;
             }
-            let due = select_due_overage_account_ids(&snap.accounts, &last_overage, (last_inst, last_wall), (now_inst, now_wall));
+            let dash = snap.auto_failover.any_provider_enabled().then(|| advisor::build_dashboard(&snap, NewsSnapshot::default(), "en"));
+            let due = select_due_overage_account_ids(&snap.accounts, dash.as_ref(), Some(&st),
+                &last_overage, (last_inst, last_wall), (now_inst, now_wall));
             if !due.is_empty() {
                 for id in &due { last_overage.insert(id.clone(), (now_inst, now_wall)); }
-                if last_overage.len() > 64 { last_overage.retain(|id, _| snap.accounts.iter().any(|a| a.id == *id)); }
-                for id in due { let _ = sync_account_serialized_with_mode(&st, &id, providers::SyncMode::Auto).await; }
-                run_post_sync_passes(&st, true).await;
+                let fast = Arc::clone(&st);
+                tokio::spawn(async move {
+                    tokio::join!(
+                        refresh_provider_accounts(&fast, &due, ProviderKind::Codex, providers::SyncMode::Auto, true),
+                        refresh_provider_accounts(&fast, &due, ProviderKind::Claude, providers::SyncMode::Auto, true),
+                        refresh_provider_accounts(&fast, &due, ProviderKind::Antigravity, providers::SyncMode::Auto, true),
+                    );
+                    evaluate_notifications_now(&fast).await;
+                });
             }
         }
     });
@@ -1186,9 +1398,9 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/accounts/{id}", patch(patch_account).delete(delete_account))
         .route("/accounts/{id}/refresh", post(post_refresh_one))
         .route("/accounts/{id}/activate-api-credits", post(post_activate_api_credits).delete(delete_activate_api_credits))
-        .route("/accounts/{id}/activate-codex", post(post_activate_codex))
-        .route("/accounts/{id}/activate-claude", post(post_activate_claude))
-        .route("/accounts/{id}/activate-antigravity", post(post_activate_antigravity))
+        .route("/accounts/{id}/activate-codex", post(|State(s), Path(id), Query(q)| activate_provider(s, id, q, ProviderKind::Codex)))
+        .route("/accounts/{id}/activate-claude", post(|State(s), Path(id), Query(q)| activate_provider(s, id, q, ProviderKind::Claude)))
+        .route("/accounts/{id}/activate-antigravity", post(|State(s), Path(id), Query(q)| activate_provider(s, id, q, ProviderKind::Antigravity)))
         .route("/accounts/{id}/start-5h", post(post_start_5h_window))
         .route("/accounts/{id}/probe-reset", post(post_probe_account_reset))
         .route("/accounts/{id}/open-usage", post(post_open_account_usage))
@@ -1438,14 +1650,28 @@ fn is_near_overage_account(acc: &AccountRecord) -> bool {
 fn is_interval_elapsed(si: tokio::time::Instant, sw: DateTime<Utc>, interval: Duration, ni: tokio::time::Instant, nw: DateTime<Utc>) -> bool {
     ni.saturating_duration_since(si) >= interval || nw - sw >= chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX)
 }
+fn near_switch_limit(dash: &DashboardResponse, cur: &PublicAccount, now: DateTime<Utc>, model: Option<&'static str>) -> bool {
+    let settings = &dash.auto_failover;
+    let mut rule = BackupRule::new(settings.threshold_percent, 0);
+    rule.model = model;
+    cur.is_active_local && (cur.has_credentials || cur.provider == ProviderKind::Antigravity && cur.source == AccountSource::LocalAuto) && cur.enabled && settings.provider_enabled(cur.provider)
+        && routing::public_switch_quota_at(cur, settings.threshold_percent, now, model).lowest.is_some_and(|m| m.percent <= settings.threshold_percent + 10)
+        && select_failover_backup(rule, &dash.accounts, cur, &dash.protected_capacity, now).is_some()
+}
+
 fn select_due_overage_account_ids(
-    accounts: &[AccountRecord],
-    last_attempt: &HashMap<String, (tokio::time::Instant, DateTime<Utc>)>,
+    accounts: &[AccountRecord], dash: Option<&DashboardResponse>, state: Option<&AppState>,
+    last_overage: &HashMap<String, SyncTime>,
     last_full: (tokio::time::Instant, DateTime<Utc>),
     now: (tokio::time::Instant, DateTime<Utc>),
 ) -> Vec<String> {
-    accounts.iter().filter(|a| is_near_overage_account(a)).filter(|a| {
-        let (si, sw) = last_attempt.get(&a.id).copied().unwrap_or(last_full);
+    let near: HashSet<_> = dash.into_iter().flat_map(|d| d.accounts.iter()
+        .filter(move |a| near_switch_limit(d, a, now.1, state.and_then(|s| switch_model(s, a.provider)))).map(|a| a.id.as_str())).collect();
+    accounts.iter().filter(|a| is_near_overage_account(a) || near.contains(a.id.as_str())).filter(|a| {
+        if providers::auto_backoff(a.provider, &a.id, now.1).is_some() { return false; }
+        let (si, sw) = if is_near_overage_account(a) { last_overage.get(&a.id).copied() }
+            else { state.and_then(|s| s.sync_attempts.lock().unwrap_or_else(|e| e.into_inner()).get(&a.id).copied()) }
+            .unwrap_or(last_full);
         is_interval_elapsed(si, sw, overage_poll_interval(a.provider), now.0, now.1)
     }).map(|a| a.id.clone()).collect()
 }
@@ -1470,12 +1696,20 @@ async fn sync_account_serialized(state: &AppState, account_id: &str) -> Option<A
 }
 
 async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, mode: providers::SyncMode) -> Option<AccountRecord> {
+    let result = sync_account_request(state, account_id, mode, false, false).await;
+    if let Some(a) = &result && a.last_error.is_none() && (state.store.read_arc().auto_failover_enabled(a.provider) || state.store.read_arc().notifications.enabled) {
+        state.switch_checks[a.provider as usize].notify_one();
+    }
+    result
+}
+
+async fn sync_account_request(state: &AppState, account_id: &str, mode: providers::SyncMode, force: bool, extra: bool) -> Option<AccountRecord> {
     for attempt in 0..2 {
         let acc_lock = state.account_locks.lock_for_account(account_id).await;
         let (tx, inflight_guard) = match state.sync_inflight.acquire_or_join(account_id) {
             InflightSlot::Joined(mut rx) => {
                 if let Ok(done) = rx.wait_for(|v| v.is_some()).await && let Some((lm, attempted, res)) = done.clone() {
-                    if !attempted && attempt == 0 && sync_mode_rank(mode) > sync_mode_rank(lm) { continue; }
+                    if attempt == 0 && (force || !attempted && sync_mode_rank(mode) > sync_mode_rank(lm)) { continue; }
                     return res;
                 }
                 return state.store.account_by_id(account_id).await;
@@ -1483,25 +1717,13 @@ async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, m
             InflightSlot::Leader(tx, guard) => (tx, guard),
         };
         let (store, http, bots, id) = (Arc::clone(&state.store), state.http.clone(), Arc::clone(&state.bots), account_id.to_owned());
+        let attempts = Arc::clone(&state.sync_attempts);
         return tokio::spawn(async move {
             let _ig = inflight_guard;
             let _g = acc_lock.lock().await;
             let (attempted, result) = match store.account_by_id(&id).await {
                 None => (false, None),
-                Some(mut acc) => {
-                    let now = Utc::now();
-                    let skip = match mode {
-                        providers::SyncMode::Auto => is_fresh_for_auto_sync(&acc, now),
-                        providers::SyncMode::Reset => is_just_synced_cleanly(&acc, now) && !has_expired_window(&acc, now),
-                        providers::SyncMode::Manual => is_just_synced_cleanly(&acc, now),
-                    };
-                    if skip { (false, Some(acc)) } else {
-                        let pre = acc.credentials.clone();
-                        if providers::sync_account_with_mode(&http, &mut acc, mode).await {
-                            (true, store.merge_sync_result_guarded(&acc, pre.as_ref(), true).await.ok().flatten())
-                        } else { (false, Some(acc)) }
-                    }
-                }
+                Some(acc) => sync_locked(&store, &http, &attempts, acc, mode, force, extra).await,
             };
             drop(_ig);
             // Runs held for a quota reset re-check the fresh numbers now instead of at their planned wake time.
@@ -1513,23 +1735,69 @@ async fn sync_account_serialized_with_mode(state: &AppState, account_id: &str, m
     state.store.account_by_id(account_id).await
 }
 
+async fn sync_locked(store: &Store, http: &Client, attempts: &StdMutex<HashMap<String, SyncTime>>,
+    mut acc: AccountRecord, mode: providers::SyncMode, force: bool, extra: bool) -> (bool, Option<AccountRecord>) {
+    let now = Utc::now();
+    let provider = acc.provider;
+    if mode != providers::SyncMode::Manual && (!acc.enabled || providers::auto_backoff(provider, &acc.id, now).is_some()) {
+        return (false, Some(acc));
+    }
+    let skip = match mode {
+        providers::SyncMode::Auto => is_fresh_for_auto_sync(&acc, now),
+        providers::SyncMode::Reset => is_just_synced_cleanly(&acc, now) && !has_expired_window(&acc, now),
+        providers::SyncMode::Manual => is_just_synced_cleanly(&acc, now),
+    };
+    if skip && !force { return (false, Some(acc)); }
+    let start = (tokio::time::Instant::now(), now);
+    {
+        let mut attempts = attempts.lock().unwrap_or_else(|e| e.into_inner());
+        if extra && attempts.get(&acc.id)
+            .is_some_and(|t| !remaining_delay(*t, overage_poll_interval(provider), start).is_zero()) {
+            return (false, Some(acc));
+        }
+        attempts.insert(acc.id.clone(), start);
+    }
+    let pre = acc.credentials.clone();
+    let rotate = !force || !store.read_arc().auto_failover_enabled(provider);
+    if !providers::sync_usage(http, &mut acc, mode, rotate).await { return (false, Some(acc)); }
+    let result = match store.merge_sync_result_guarded(&acc, pre.as_ref(), true).await {
+        Ok(a) => a,
+        Err(_) => store.merge_sync_result_guarded(&acc, pre.as_ref(), true).await.unwrap_or_else(|_| {
+            tracing::warn!("Could not save {} usage", provider.display_name());
+            None
+        }),
+    };
+    if acc.last_error.is_none() { release_recovered_switch_holds(store, provider).await; }
+    (true, result)
+}
+
 async fn refresh_all_accounts(state: &AppState) { refresh_all_accounts_with_mode(state, providers::SyncMode::Manual).await; }
 async fn refresh_all_accounts_with_mode(state: &AppState, mode: providers::SyncMode) {
-    if let Ok(_g) = state.antigravity_switch_lock.try_lock() { providers::antigravity::refresh_active_local_email_cache().await; }
+    if let Ok(_g) = state.switch_locks[ProviderKind::Antigravity as usize].try_lock() { providers::antigravity::refresh_active_local_email_cache().await; }
     let ids = state.store.enabled_account_ids().await;
     tokio::join!(
-        refresh_provider_accounts(state, &ids, ProviderKind::Codex, mode),
-        refresh_provider_accounts(state, &ids, ProviderKind::Claude, mode),
-        refresh_provider_accounts(state, &ids, ProviderKind::Antigravity, mode),
+        refresh_provider_accounts(state, &ids, ProviderKind::Codex, mode, false),
+        refresh_provider_accounts(state, &ids, ProviderKind::Claude, mode, false),
+        refresh_provider_accounts(state, &ids, ProviderKind::Antigravity, mode, false),
     );
 }
 /// Accounts of one provider stay strictly sequential; only distinct providers sync concurrently.
-async fn refresh_provider_accounts(state: &AppState, ids: &[String], provider: ProviderKind, mode: providers::SyncMode) {
+async fn refresh_provider_accounts(state: &AppState, ids: &[String], provider: ProviderKind, mode: providers::SyncMode, fast_only: bool) {
     for id in ids {
-        if state.store.account_by_id(id).await.is_some_and(|a| a.provider == provider) {
-            let _ = sync_account_serialized_with_mode(state, id, mode).await;
+        let s = state.store.read_arc();
+        let Some(acc) = s.accounts.iter().find(|a| &a.id == id && a.provider == provider && a.enabled) else { continue };
+        let extra = fast_only && !is_near_overage_account(acc);
+        if extra {
+            if !s.auto_failover_enabled(provider) { continue; }
+            let dash = advisor::build_dashboard(&s, NewsSnapshot::default(), "en");
+            if !dash.accounts.iter().any(|a| &a.id == id && near_switch_limit(&dash, a, Utc::now(), switch_model(state, provider))) { continue; }
+        }
+        let result = sync_account_request(state, id, mode, false, extra).await;
+        if s.auto_failover_enabled(provider) && result.is_some_and(|a| a.last_error.is_none()) {
+            state.switch_checks[provider as usize].notify_one();
         }
     }
+    if state.store.read_arc().notifications.enabled { state.switch_checks[provider as usize].notify_one(); }
 }
 fn provider_auto_start_enabled(cfg: &AutoStart5hSettings, p: ProviderKind) -> bool {
     match p { ProviderKind::Claude => cfg.claude, ProviderKind::Antigravity => cfg.antigravity, ProviderKind::Codex => cfg.codex }
@@ -1546,7 +1814,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 async fn get_local_isolation() -> impl IntoResponse { Json(local_isolation::inspect_local_isolation().await) }
 async fn post_local_isolation_action(Json(req): Json<IsolationActionReq>) -> Resp { ok_or_err(local_isolation::stop_provider_remote(req.provider.trim()).await, StatusCode::BAD_REQUEST) }
 
-#[derive(Deserialize, Default)] struct LangQuery { lang: Option<String> }
+#[derive(Deserialize, Default)] struct LangQuery { lang: Option<String>, suggestion: Option<bool> }
 impl LangQuery { fn lang(&self) -> &str { self.lang.as_deref().unwrap_or("en") } }
 
 #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct PerksQuery { country: Option<String>, lang: Option<String> }
@@ -1913,6 +2181,10 @@ async fn evaluate_notifications_now(state: &AppState) {
 
 async fn get_dashboard(State(state): State<Arc<AppState>>, Query(q): Query<LangQuery>, headers: HeaderMap) -> Resp {
     let lang = q.lang();
+    // The local CLI also reads the dashboard, without a browser or URLSession user agent.
+    if q.lang.is_some() && headers.contains_key(header::USER_AGENT) {
+        state.notifier.ko.store(lang == "ko", Ordering::Relaxed);
+    }
     cached_get(&state, &headers, format!("dash:{lang}"), AppState::dashboard_gen, Duration::from_secs(3), || async {
         ("application/json", Bytes::from(serde_json::to_vec(&build_dashboard_full(&state, lang).await).unwrap_or_default()))
     }).await
@@ -2044,8 +2316,8 @@ fn prepare_codex_rediscovery(acc: &mut AccountRecord, prev: &AccountRecord) {
 
 async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startup: bool) -> Result<(usize, usize), String> {
     if startup && state.store.load_failed() { return Ok((0, 0)); }
-    let _cg = state.claude_switch_lock.lock().await;
-    let _ag = state.antigravity_switch_lock.lock().await;
+    let _cg = state.switch_locks[ProviderKind::Claude as usize].lock().await;
+    let _ag = state.switch_locks[ProviderKind::Antigravity as usize].lock().await;
     let existing = state.store.snapshot_arc().await;
     let initial_import = existing.accounts.is_empty();
     let (mut added, mut updated) = (0, 0);
@@ -2365,6 +2637,8 @@ async fn post_claude_billing_parse(State(state): State<Arc<AppState>>, Path(id):
 }
 
 async fn delete_account(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Resp {
+    let lock = state.account_locks.lock_for_account(&id).await;
+    let _guard = lock.lock().await;
     match state.store.delete_account(&id).await {
         Ok(true) => {
             state.bots.notify_quota_updated();
@@ -2383,6 +2657,7 @@ async fn post_refresh_one(State(state): State<Arc<AppState>>, Path(id): Path<Str
     let worker = Arc::clone(&state);
     let found = tokio::spawn(async move {
         if sync_account_serialized(&worker, &id).await.is_none() { return false; }
+        run_auto_failover(&worker.switch_checks);
         run_auto_start_5h_pass(&worker).await;
         true
     }).await.unwrap_or(false);
@@ -2405,7 +2680,9 @@ async fn post_promo(State(state): State<Arc<AppState>>, Json(r): Json<CreateProm
 async fn delete_promo(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Resp { bool_status_resp(state.store.delete_promo_event(&id).await) }
 async fn patch_notifications(State(state): State<Arc<AppState>>, Json(req): Json<NotificationSettings>) -> Resp {
     let _g = state.notification_settings_lock.lock().await;
-    ok_or_err(state.store.update_notifications(req).await, StatusCode::INTERNAL_SERVER_ERROR)
+    let res = state.store.update_notifications(req).await;
+    if res.is_ok() { run_auto_failover(&state.switch_checks); }
+    ok_or_err(res, StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn post_test_notification(State(state): State<Arc<AppState>>) -> Resp { ok_or_err(state.notifier.send_test().await.map(|()| serde_json::json!({ "ok": true })), StatusCode::INTERNAL_SERVER_ERROR) }
 async fn get_drain_notifications() -> impl IntoResponse { Json(notifier::drain_pending_notifications()) }
@@ -2642,7 +2919,7 @@ async fn get_google_callback(State(state): State<Arc<AppState>>, Query(params): 
     #[serde(default)] include_agents: Option<bool>,
 }
 #[derive(Deserialize, Default)] struct UpdateCheckQuery { force: Option<String> }
-#[derive(Deserialize)] struct PrefsPatchReq { menu_bar_mode: Option<String>, sync_interval_mins: Option<u32>, auto_failover_codex: Option<bool>, auto_failover: Option<AutoFailoverSettings> }
+#[derive(Deserialize)] struct PrefsPatchReq { menu_bar_mode: Option<String>, sync_interval_mins: Option<u32>, auto_failover_codex: Option<bool>, auto_failover: Option<AutoFailoverPatch> }
 #[derive(Deserialize, Default)] struct AnalyticsQuery { range: Option<String>, format: Option<String> }
 
 async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
@@ -2735,19 +3012,22 @@ async fn patch_update_prefs(State(state): State<Arc<AppState>>, Query(q): Query<
     update_prefs_response(state.updater.set_prefs(req).await, q.lang())
 }
 
-async fn patch_prefs(State(state): State<Arc<AppState>>, Json(req): Json<PrefsPatchReq>) -> Resp {
-    if let Some(m) = req.menu_bar_mode && let Err(e) = state.store.set_menu_bar_mode(m).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
-    if let Some(mins) = req.sync_interval_mins && let Err(e) = state.store.set_sync_interval_mins(mins).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
-    if let Some(cfg) = req.auto_failover {
-        match state.store.update_auto_failover(cfg).await {
-            Ok(saved) if saved.any_provider_enabled() => { let st = Arc::clone(&state); tokio::spawn(async move { run_auto_failover(&st).await; }); }
-            Ok(_) => {}
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
-    } else if let Some(fo) = req.auto_failover_codex {
-        if let Err(e) = state.store.set_auto_failover_codex(fo).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
-        if fo { let st = Arc::clone(&state); tokio::spawn(async move { run_auto_failover(&st).await; }); }
+fn invalid_switch_settings(lang: &str) -> Resp {
+    err(StatusCode::BAD_REQUEST, tr(lang,
+        "Choose 0%, 1%, 3%, 5% or 10%.", "0%, 1%, 3%, 5%, 10% 중에서 선택하세요."))
+}
+
+async fn patch_prefs(State(state): State<Arc<AppState>>, req: Result<Json<PrefsPatchReq>, axum::extract::rejection::JsonRejection>) -> Resp {
+    let req = match req {
+        Ok(Json(req)) => req,
+        Err(e) if e.body_text().contains("threshold_percent") => return invalid_switch_settings(state.language()),
+        Err(e) => return e.into_response(),
+    };
+    let switching = req.auto_failover.is_some() || req.auto_failover_codex.is_some();
+    if let Err(e) = state.store.update_preferences(req.menu_bar_mode, req.sync_interval_mins, req.auto_failover, req.auto_failover_codex).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
+    if switching { run_auto_failover(&state.switch_checks); }
     let s = state.store.snapshot_arc().await;
     Json(serde_json::json!({
         "ok": true,
@@ -2758,13 +3038,24 @@ async fn patch_prefs(State(state): State<Arc<AppState>>, Json(req): Json<PrefsPa
     })).into_response()
 }
 
-async fn patch_auto_failover(State(state): State<Arc<AppState>>, Json(req): Json<AutoFailoverSettings>) -> Resp {
-    match state.store.update_auto_failover(req).await {
+#[derive(Clone)]
+struct SwitchSettings {
+    store: Arc<Store>,
+    lang: &'static str,
+    checks: Arc<[tokio::sync::Notify; 3]>,
+}
+
+impl axum::extract::FromRef<Arc<AppState>> for SwitchSettings {
+    fn from_ref(s: &Arc<AppState>) -> Self {
+        Self { store: s.store.clone(), lang: s.language(), checks: s.switch_checks.clone() }
+    }
+}
+
+async fn patch_auto_failover(State(s): State<SwitchSettings>, req: Result<Json<AutoFailoverPatch>, axum::extract::rejection::JsonRejection>) -> Resp {
+    let Ok(Json(req)) = req else { return invalid_switch_settings(s.lang); };
+    match s.store.update_auto_failover(req).await {
         Ok(saved) => {
-            if saved.any_provider_enabled() {
-                let st = Arc::clone(&state);
-                tokio::spawn(async move { run_auto_failover(&st).await; });
-            }
+            run_auto_failover(&s.checks);
             Json(saved).into_response()
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -3142,31 +3433,39 @@ fn api_credit_pin_error(error: store::ActivateApiCreditError, lang: &str) -> Res
     use store::ActivateApiCreditError::*;
     err(match error { NotFound => StatusCode::NOT_FOUND, Ineligible(_) => StatusCode::CONFLICT, Persist(_) => StatusCode::INTERNAL_SERVER_ERROR }, error.message(lang))
 }
-async fn activation_response(state: &Arc<AppState>, lang: &str, res: Result<(String, bool, Option<String>), String>, is_nf: impl FnOnce(&str) -> bool) -> Resp {
-    match res {
-        Ok((l, dr, dn)) => with_dashboard(state, lang, serde_json::json!({ "ok": true, "activated_label": l, "daemon_restarted": dr, "daemon_note": dn })).await,
-        Err(e) if e == CODEX_LOGIN_CONFLICT => err(StatusCode::CONFLICT, tr(lang,
-            "Switch cancelled. The local Codex login belongs to a different user than the saved login for this workspace.", CODEX_LOGIN_CONFLICT)),
-        Err(e) => err(if is_nf(&e) { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST }, e),
+fn switch_note<'a>(note: &'a str, lang: &str) -> &'a str {
+    match note {
+        "restart_pending" => tr(lang, "Codex is still restarting in the background.", "Codex가 백그라운드에서 다시 시작하고 있어요."),
+        "restart_needed" | "restart_failed" => tr(lang, "Restart the Codex app and open terminals to use the new account.", "새 계정을 쓰려면 Codex 앱과 열려 있는 터미널을 다시 시작하세요."),
+        "reopen_claude" => tr(lang, "Restart open Claude Code sessions to use this account.", "새 계정을 쓰려면 열려 있는 Claude Code 세션을 다시 시작하세요."),
+        "backup_failed" => tr(lang, "Couldn’t save the previous login. You may need to sign in again.", "이전 계정을 저장하지 못했어요. 다시 로그인해야 할 수 있어요."),
+        "reopen_antigravity" => tr(lang, "Reopen the Antigravity app or CLI.", "Antigravity 앱이나 CLI를 다시 열어 주세요."),
+        FAILOVER_CANCELLED | "login_changed" => tr(lang, "The account in use has already changed.", "사용 중인 계정이 이미 바뀌었어요."),
+        "login_unverified" => tr(lang, "Couldn’t confirm the new account.", "새 계정을 확인하지 못했어요."),
+        "login_rejected" => tr(lang, "Sign in to this account again.", "이 계정에 다시 로그인해 주세요."),
+        "suggestion_unavailable" => tr(lang, "The suggested account is no longer available.", "제안한 계정으로는 지금 바꿀 수 없어요."),
+        _ => note,
     }
 }
-async fn post_activate_codex(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
-    let w = Arc::clone(&state);
-    match tokio::spawn(async move { switch_active_account(&w, ProviderKind::Codex, &id, "manual").await }).await {
-        Ok(r) => activation_response(&state, q.lang(), r, |e| e.contains("찾을 수 없습니다")).await,
+
+async fn activate_provider(state: Arc<AppState>, id: String, q: LangQuery, provider: ProviderKind) -> Resp {
+    let trigger = if q.suggestion == Some(true) { "suggestion" } else { "manual" };
+    let worker = state.clone();
+    let lang = q.lang();
+    match tokio::spawn(async move { switch_active_account(&worker, provider, &id, trigger).await }).await {
         Err(e) => account_worker_error(e),
+        Ok(Ok((label, restarted, note))) => with_dashboard(&state, lang, serde_json::json!({
+            "ok": true, "activated_label": label, "daemon_restarted": restarted,
+            "daemon_note": note.as_deref().map(|n| switch_note(n, lang))
+        })).await,
+        Ok(Err(e)) if e == CODEX_LOGIN_CONFLICT => err(StatusCode::CONFLICT, tr(lang,
+            "Switch cancelled. The local Codex login belongs to a different user than the saved login for this workspace.", CODEX_LOGIN_CONFLICT)),
+        Ok(Err(e)) if matches!(e.as_str(), CODEX_ACCOUNT_NOT_FOUND | CLAUDE_ACCOUNT_NOT_FOUND | ANTIGRAVITY_ACCOUNT_NOT_FOUND) =>
+            err(StatusCode::NOT_FOUND, tr(lang, "Account not found.", "계정을 찾을 수 없습니다.")),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, switch_note(&e, lang)),
     }
 }
-async fn post_activate_claude(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
-    let w = Arc::clone(&state);
-    let r = tokio::spawn(async move { switch_active_account(&w, ProviderKind::Claude, &id, "manual").await }).await.unwrap_or_else(|_| Err("Claude 계정 전환 작업이 중단되었습니다".into()));
-    activation_response(&state, q.lang(), r, |e| e == CLAUDE_ACCOUNT_NOT_FOUND).await
-}
-async fn post_activate_antigravity(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
-    let w = Arc::clone(&state);
-    let r = tokio::spawn(async move { switch_active_account(&w, ProviderKind::Antigravity, &id, "manual").await }).await.unwrap_or_else(|_| Err("Antigravity 계정 전환 작업이 중단되었습니다".into()));
-    activation_response(&state, q.lang(), r, |e| e == ANTIGRAVITY_ACCOUNT_NOT_FOUND).await
-}
+
 async fn post_use_banked_reset(State(state): State<Arc<AppState>>, Path((id, credit_id)): Path<(String, String)>, Query(q): Query<LangQuery>) -> Resp {
     tokio::spawn(async move { use_banked_reset(state, id, credit_id, q).await }).await.unwrap_or_else(account_worker_error)
 }
@@ -3420,7 +3719,7 @@ pub(crate) fn auto_redeem_credit_key(account: &AccountRecord, credit: &BankedRes
 }
 pub(crate) fn credit_requires_limit_unmet(p: ProviderKind, c: &BankedResetCredit) -> bool { p == ProviderKind::Claude && c.usable_now == Some(false) && c.use_requires_limit != Some(false) }
 pub(crate) use advisor::credit_redeemable_usage_windows;
-use advisor::{AUTO_REDEEM_MIN_USED_PERCENT, is_non_resettable_overage_window};
+use advisor::AUTO_REDEEM_MIN_USED_PERCENT;
 
 pub(crate) fn format_usage_summary(used_windows: &[(String, f64)]) -> String {
     used_windows.iter().map(|(l, u)| format!("{l} {:.0}% 사용", u.round())).collect::<Vec<_>>().join(" · ")
@@ -3840,76 +4139,125 @@ async fn patch_auto_redeem_banked(State(state): State<Arc<AppState>>, Json(req):
     }
 }
 
-// ---- Account Switching & Codex Auto-Failover ----
+// ---- Account switching ----
 
 const CODEX_LOGIN_CONFLICT: &str = "로컬 Codex 로그인과 이 워크스페이스에 저장된 로그인의 사용자가 달라 전환을 취소했습니다.";
+const CODEX_ACCOUNT_NOT_FOUND: &str = "Codex 계정을 찾을 수 없습니다";
 const CLAUDE_ACCOUNT_NOT_FOUND: &str = "Claude 계정을 찾을 수 없습니다";
 const ANTIGRAVITY_ACCOUNT_NOT_FOUND: &str = "Antigravity 계정을 찾을 수 없습니다";
 const FAILOVER_CANCELLED: &str = "failover_policy_changed";
 
-/// Saved accounts that match the provider's current local login, as `(id, label)`.
-async fn active_local_accounts(state: &AppState, provider: ProviderKind) -> Vec<(String, String)> {
-    let persisted = state.store.snapshot_arc().await;
-    advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en").accounts.into_iter()
-        .filter(|a| a.provider == provider && a.is_active_local).map(|a| (a.id, a.label)).collect()
+
+struct Suggestion {
+    key: String,
+    reset: i64,
+    target: String,
+}
+
+struct VerifiedSwitch<'a> {
+    wait_for_idle: bool,
+    from: &'a str,
+    target: &'a AccountRecord,
+    policy: Option<&'a PersistedStore>,
+    marks: &'a [LimitMark],
+    model: Option<&'static str>,
+}
+
+async fn refresh_login_identity(provider: ProviderKind) -> bool {
+    match provider {
+        ProviderKind::Claude => providers::claude::read_local_auth_snapshot_checked().await.is_ok_and(|(_, login)| login.is_some()),
+        ProviderKind::Antigravity => providers::antigravity::read_local_auth_credentials_checked().await.is_ok_and(|v| v.is_some_and(|(_, email)| email.is_some())),
+        ProviderKind::Codex => providers::codex::read_local_auth_credentials().is_some(),
+    }
 }
 
 /// Every account switch goes through here: it is recorded for the dashboard, and held bots re-check
 /// their quota at once.
 async fn switch_active_account(state: &Arc<AppState>, provider: ProviderKind, target_id: &str, trigger: &str) -> Result<(String, bool, Option<String>), String> {
-    switch_active_account_from(state, provider, target_id, trigger, None).await
+    switch_active_account_from(state, provider, target_id, trigger, None, None).await
 }
 
 fn check_switch_source(expected_from_id: Option<&str>, active_id: Option<&str>) -> Result<(), String> {
     if expected_from_id.is_some() && expected_from_id != active_id {
-        return Err("Active local account changed before failover".into());
+        return Err(FAILOVER_CANCELLED.into());
     }
     Ok(())
 }
 
 async fn switch_active_account_from(
-    state: &Arc<AppState>, provider: ProviderKind, target_id: &str, trigger: &str, expected_from_id: Option<&str>,
+    state: &Arc<AppState>, provider: ProviderKind, target_id: &str, trigger: &str, check: Option<VerifiedSwitch<'_>>, device: Option<&str>,
 ) -> Result<(String, bool, Option<String>), String> {
-    let _switch_guard = match provider {
-        ProviderKind::Codex => &state.codex_switch_lock,
-        ProviderKind::Claude => &state.claude_switch_lock,
-        ProviderKind::Antigravity => &state.antigravity_switch_lock,
-    }.lock().await;
-    if expected_from_id.is_some() && !state.store.snapshot_arc().await.auto_failover_enabled(provider) {
-        return Err(FAILOVER_CANCELLED.into());
+    let model = check.as_ref().map_or_else(|| switch_model(state, provider), |c| c.model);
+    if check.is_none() {
+        let _switch = state.switch_locks[provider as usize].lock().await;
+        save_current_login(&state.store, &state.account_locks, provider).await?;
     }
-    let from = active_local_accounts(state, provider).await.into_iter().next();
-    let to_label = state.store.account_by_id(target_id).await.map(|a| a.label);
-    if let Err(e) = check_switch_source(expected_from_id, from.as_ref().map(|(id, _)| id.as_str())) {
-        record_switch_audit(state, provider, from, Some((target_id.to_owned(), to_label)), false, ("skipped", format!("{trigger}: {e}"))).await;
-        return Err(e);
-    }
-    let res = match provider {
-        ProviderKind::Codex => activate_codex_internal(state, target_id, expected_from_id).await,
-        ProviderKind::Claude => activate_claude_internal(state, target_id, expected_from_id).await,
-        ProviderKind::Antigravity => activate_antigravity_internal(state, target_id, expected_from_id).await,
-    };
+    let (target, profile) = sync_switch_target(&state.store, &state.http, &state.account_locks, target_id, provider, check.is_none()).await?;
+    if trigger == "suggestion" { validate_suggestion(&target, model)?; }
+    let _switch_guard = state.switch_locks[provider as usize].lock().await;
+    let expected_from_id = check.as_ref().map(|c| c.from);
+    let before = with_marks(state.store.snapshot_arc().await, check.as_ref().map_or(&[], |c| c.marks), Utc::now());
+    let from = login_account_id(provider, &before.accounts)
+        .and_then(|id| before.accounts.iter().find(|a| a.id == id));
+    check_switch_source(expected_from_id, from.map(|a| a.id.as_str()))?;
+    let automatic = if let Some(id) = expected_from_id {
+        if !before.auto_failover_enabled(provider) || model != switch_model(state, provider) { return Err(FAILOVER_CANCELLED.into()); }
+        Some(model_limit(&before, id, Utc::now(), model).ok_or(FAILOVER_CANCELLED)?)
+    } else { None };
+    if let Some(limit) = automatic && let Some(expected) = &check
+        && expected.wait_for_idle && wait_for_turn(from.ok_or(FAILOVER_CANCELLED)?, limit.percent, Utc::now(),
+            (provider == ProviderKind::Codex).then(providers::codex::read_local_auth_credentials).flatten().as_ref())
+        && state.harness.running_login_turn(chat_api::map_provider(provider)) { return Err(FAILOVER_CANCELLED.into()); }
+    if device.is_some_and(|id| state.remote.auth.device(id).is_none_or(|d| !d.allow_write)) { return Err(FAILOVER_CANCELLED.into()); }
+    let mut res = install_login(&state.store, &state.account_locks, &target, profile.as_ref(), check.as_ref(), Some(state)).await
+        .map(|note| (target.label.clone(), false, note));
     if res.as_ref().is_err_and(|e| e == FAILOVER_CANCELLED) { return res; }
-    let verified = res.is_ok() && active_local_accounts(state, provider).await.iter().any(|(id, _)| id == target_id);
-    record_switch_audit(state, provider, from, Some((target_id.to_owned(), to_label)), verified, match &res {
+    if automatic.is_some() && res.as_ref().is_err_and(|e| e == "login_changed") { return Err(FAILOVER_CANCELLED.into()); }
+    let _policy = state.store.lock_failover_policy().await;
+    let current = state.store.snapshot_arc().await;
+    let now = Utc::now();
+    let hold = res.is_ok() && automatic.is_none() && current.accounts.iter().find(|a| a.id == target_id)
+        .is_some_and(|a| routing::switch_for_model(a, current.auto_failover.threshold_percent, now, model).limit.is_some_and(|m| m.percent > 0));
+    let (outcome, reason) = match &res {
         Ok(_) => ("switched", trigger.to_owned()),
-        Err(e) => ("failed", format!("{trigger}: {e}")),
-    }).await;
-    if res.is_ok() { state.bots.notify_quota_updated(); }
+        Err(e) if e == "login_unverified" => ("failed", format!("{trigger}: login_unverified")),
+        Err(_) => ("failed", format!("{trigger}: activation_failed")),
+    };
+    let record = AccountSwitchAuditRecord {
+        timestamp: now, provider, from_account_id: from.map(|a| a.id.clone()), from_label: from.map(|a| a.label.clone()),
+        to_account_id: Some(target_id.to_owned()), to_label: current.accounts.iter().find(|a| a.id == target_id).map(|a| a.label.clone()),
+        outcome: outcome.into(), reason: Some(reason), verified: res.is_ok(),
+    };
+    let first = save_switch(state, &record, hold, automatic, model).await;
+    drop(_policy);
+    if res.is_ok() {
+        state.failover_suggested.lock().await.remove(&provider);
+        state.bots.notify_quota_updated();
+        state.switch_checks[provider as usize].notify_one();
+        notifier::retract_suggestions(provider);
+    }
+    drop(_switch_guard);
+    if res.is_ok() && provider == ProviderKind::Codex && providers::codex::daemon_present() {
+        let (restarted, note) = if automatic.is_some_and(|l| l.percent > 0) {
+            (false, Some("restart_needed".to_owned()))
+        } else {
+            match providers::codex::restart_local_daemon().await { Ok(r) => (r, None), Err(e) => (false, Some(e)) }
+        };
+        if let Ok(r) = &mut res { r.1 = restarted; r.2 = note; }
+    }
+    if first && let Some(limit) = automatic {
+        notify_automatic_switch(state, &record, limit, model, res.as_ref().ok().and_then(|r| r.2.as_deref())).await;
+    }
     res
 }
 
-async fn record_switch_audit(
-    state: &AppState, provider: ProviderKind, from: Option<(String, String)>, to: Option<(String, Option<String>)>,
-    verified: bool, (outcome, reason): (&str, String),
-) {
-    let (from_account_id, from_label) = from.unzip();
-    let (to_account_id, to_label) = to.unzip();
-    let record = AccountSwitchAuditRecord {
-        timestamp: Utc::now(), provider, from_account_id, from_label, to_account_id, to_label: to_label.flatten(),
-        outcome: outcome.into(), reason: Some(reason), verified,
-    };
-    if let Err(e) = state.store.record_switch_audit(record).await { tracing::warn!("Account switch was not recorded: {e}"); }
+async fn save_switch(state: &AppState, record: &AccountSwitchAuditRecord, hold: bool, limit: Option<routing::SwitchLimit<'_>>, model: Option<&str>) -> bool {
+    let key = limit.filter(|_| !record.verified).map(switch_report_key);
+    let save = || state.store.record_login_switch(record.clone(), hold, key.clone(), model);
+    match save().await {
+        Ok(first) => first,
+        Err(_) => save().await.unwrap_or_else(|_| { tracing::warn!("Could not save account switch"); false }),
+    }
 }
 
 async fn reset_harness_provider_runtime(harness: &harness::HarnessManager, provider: ProviderKind) {
@@ -3921,15 +4269,17 @@ async fn reset_harness_provider_runtime(harness: &harness::HarnessManager, provi
     }
 }
 
-async fn activate_claude_internal(state: &Arc<AppState>, target_id: &str, expected_from_id: Option<&str>) -> Result<(String, bool, Option<String>), String> {
-    let res = switch_claude_account(&state.store, &state.http, &state.account_locks, target_id, expected_from_id).await?;
-    state.failover_suggested.lock().await.remove(&ProviderKind::Claude);
-    reset_harness_provider_runtime(&state.harness, ProviderKind::Claude).await;
-    Ok(res)
-}
-
 // A newer saved pair is safe to keep. A different login is not a backup of the outgoing one.
 fn merge_live_credentials(account: &mut AccountRecord, live: AccountCredentials) -> bool {
+    let previous = account.credentials.clone();
+    let accepted = merge_tokens(account, live);
+    if accepted && account.credentials != previous {
+        account.last_error = None;
+    }
+    accepted
+}
+
+fn merge_tokens(account: &mut AccountRecord, live: AccountCredentials) -> bool {
     let Some(saved) = account.credentials.as_mut() else { account.credentials = Some(live); return true; };
     if account.provider == ProviderKind::Codex {
         return providers::codex::pull_active_local_creds(saved, live);
@@ -3983,7 +4333,7 @@ fn outgoing_local_account(accounts: &[AccountRecord], provider: ProviderKind, em
 
 async fn preserve_outgoing_login(store: &Store, locks: &AccountLocks, provider: ProviderKind, email: Option<&str>, live: AccountCredentials, resolve_owner: impl Fn(&[AccountRecord]) -> Result<Option<String>, String>) -> Result<Option<String>, String> {
     let snap = store.snapshot_arc().await;
-    let changed = format!("기존 {} 계정이 변경되었습니다. 다시 시도하세요", provider.display_name());
+    let changed = String::from("login_changed");
     if let Some(id) = resolve_owner(&snap.accounts)? {
         let lock = locks.lock_for_account(&id).await;
         let _g = lock.lock().await;
@@ -4005,75 +4355,102 @@ async fn preserve_outgoing_login(store: &Store, locks: &AccountLocks, provider: 
     Ok(Some(store.upsert_account(account).await?.id))
 }
 
-async fn switch_claude_account(store: &Store, http: &Client, locks: &AccountLocks, target_id: &str, expected_from_id: Option<&str>) -> Result<(String, bool, Option<String>), String> {
+/// The login the CLI uses now.
+struct CurrentLogin {
+    owner: Option<String>,
+    creds: Option<(AccountCredentials, Option<String>)>,
+    claude: providers::claude::ActiveLocalIdentity,
+}
+
+/// Saves the login in use to its own account. It may be newer than the saved copy, so this comes before
+/// anything that renews or replaces it. Call it with the provider's switch lock held.
+async fn save_current_login(store: &Store, locks: &AccountLocks, provider: ProviderKind) -> Result<CurrentLogin, String> {
     let snapshot = store.snapshot_arc().await;
-    validate_switch_target(snapshot.accounts.iter().find(|a| a.id == target_id).ok_or(CLAUDE_ACCOUNT_NOT_FOUND)?, ProviderKind::Claude)?;
-    let (active, live_local) = providers::claude::read_local_auth_snapshot_checked().await?;
-    let mut outgoing_id = advisor::resolve_active_claude_account_id(&snapshot.accounts, &active);
-    check_switch_source(expected_from_id, outgoing_id.as_deref())?;
-    if active != providers::claude::read_active_local_full_identity() { return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into()); }
-    let had_local_login = live_local.is_some();
-    if let Some((live, email)) = live_local {
-        let observed = providers::claude::ActiveLocalIdentity {
-            org_uuid: live.external_account_id.clone().or_else(|| active.org_uuid.clone()),
-            email: email.or_else(|| active.email.clone()), account_uuid: active.account_uuid.clone(),
-        };
-        outgoing_id = preserve_outgoing_login(store, locks, ProviderKind::Claude, observed.email.as_deref(), live, |accounts| {
-            let owner = advisor::resolve_active_claude_account_id(accounts, &observed);
-            if outgoing_id.is_some() && owner != outgoing_id { return Err("로컬 Claude 자격 증명의 소유자를 확인할 수 없습니다".into()); }
-            Ok(owner)
-        }).await?;
+    let mut login = CurrentLogin { owner: None, creds: None, claude: Default::default() };
+    match provider {
+        ProviderKind::Claude => {
+            (login.claude, login.creds) = providers::claude::read_local_auth_snapshot_checked().await?;
+            let active = &login.claude;
+            login.owner = advisor::resolve_active_claude_account_id(&snapshot.accounts, active);
+            if *active != providers::claude::read_active_local_full_identity() { return Err("login_changed".into()); }
+            if let Some((live, email)) = login.creds.clone() {
+                let observed = providers::claude::ActiveLocalIdentity {
+                    org_uuid: live.external_account_id.clone().or_else(|| active.org_uuid.clone()),
+                    email: email.or_else(|| active.email.clone()), account_uuid: active.account_uuid.clone(),
+                };
+                login.owner = preserve_outgoing_login(store, locks, provider, observed.email.as_deref(), live, |accounts| {
+                    let owner = advisor::resolve_active_claude_account_id(accounts, &observed);
+                    if login.owner.is_some() && owner != login.owner { return Err("로컬 Claude 자격 증명의 소유자를 확인할 수 없습니다".into()); }
+                    Ok(owner)
+                }).await?;
+            }
+        }
+        ProviderKind::Antigravity => {
+            login.creds = providers::antigravity::read_local_auth_credentials_checked().await?;
+            let email = login.creds.as_ref().and_then(|(_, email)| email.as_deref());
+            login.owner = advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email);
+            if let Some((live, email)) = login.creds.clone() {
+                preserve_outgoing_login(store, locks, provider, email.as_deref(), live, |accounts| outgoing_antigravity_owner(accounts, email.as_deref())).await?;
+            }
+        }
+        ProviderKind::Codex => {
+            login.creds = providers::codex::read_local_auth_credentials().map(|c| (c, None));
+            login.owner = login_account_id(provider, &snapshot.accounts);
+            preserve_outgoing_codex_login(store, locks, login.creds.clone().map(|c| c.0)).await?;
+        }
     }
+    Ok(login)
+}
+
+async fn install_login(store: &Store, locks: &AccountLocks, target: &AccountRecord, profile: Option<&serde_json::Value>, check: Option<&VerifiedSwitch<'_>>, state: Option<&AppState>) -> Result<Option<String>, String> {
+    let target_id = target.id.as_str();
+    let login = save_current_login(store, locks, target.provider).await?;
+    check_switch_source(check.map(|c| c.from), login.owner.as_deref())?;
     let lock = locks.lock_for_account(target_id).await;
     let target_guard = lock.lock().await;
-    let merged = sync_switch_target(store, http, target_id, ProviderKind::Claude, CLAUDE_ACCOUNT_NOT_FOUND, expected_from_id.is_some()).await?;
-    let profile = if merged.last_error.as_deref().is_some_and(is_rate_limit_error) { None } else { providers::claude::fetch_profile_for_account(http, &merged).await };
-    let policy = guard_failover_activation(store, &merged, expected_from_id).await?;
-    if active != providers::claude::read_active_local_full_identity() { return Err("로컬 Claude 계정이 변경되었습니다. 다시 시도하세요".into()); }
-    let (note, previous_creds) = providers::claude::activate_local_account_with_previous(&merged, profile.as_ref()).await?;
+    let source = lock_switch_source(locks, check).await;
+    let current = store.account_by_id(target_id).await.ok_or(FAILOVER_CANCELLED)?;
+    validate_switch_target(&current, target.provider)?;
+    let policy = guard_failover_activation(store, &current, check).await?;
+    let provider = target.provider;
+    let (change, writing) = if let Some(state) = state {
+        let gate = state.harness.begin_login_change(chat_api::map_provider(provider)).await;
+        let lock = state.login_writes.read().await;
+        if state.stopping.load(Ordering::Acquire) { return Err(FAILOVER_CANCELLED.into()); }
+        (Some(gate), Some(lock))
+    } else { (None, None) };
+    let (note, previous_creds) = match provider {
+        ProviderKind::Codex => { providers::codex::activate_checked(&current, login.creds.as_ref().map(|c| &c.0))?; (None, None) }
+        ProviderKind::Antigravity => (providers::antigravity::activate_local_account(&current, login.creds.as_ref()).await?, None),
+        ProviderKind::Claude => providers::claude::activate_local_account_with_previous(&current, profile, login.claude.clone()).await?,
+    };
+    drop(writing);
     drop(policy);
+    drop(source);
     drop(target_guard);
-    // Local activation has committed. A late save failure must not prevent runtime retirement.
-    let save = match (outgoing_id, previous_creds) {
+    if let Some(state) = state { reset_harness_provider_runtime(&state.harness, provider).await; }
+    if let Some(change) = change { change.done(); }
+    // The write has committed. Keep the pair it replaced before anything else can fail.
+    let save = match (login.owner.as_deref(), previous_creds) {
         (Some(id), Some(prev)) if id != target_id => {
-            let lock = locks.lock_for_account(&id).await;
+            let lock = locks.lock_for_account(id).await;
             let _g = lock.lock().await;
-            store.update_account(&id, |acc| { merge_live_credentials(acc, prev); }).await
+            store.update_account(id, |acc| { merge_live_credentials(acc, prev); }).await
                 .and_then(|saved| saved.map(|_| ()).ok_or_else(|| "Outgoing account no longer exists".into()))
         }
-        (None, Some(prev)) if !had_local_login => {
-            preserve_outgoing_login(store, locks, ProviderKind::Claude, active.email.as_deref(), prev, |_| Ok(None)).await.map(|_| ())
+        (None, Some(prev)) if login.creds.is_none() => {
+            preserve_outgoing_login(store, locks, provider, login.claude.email.as_deref(), prev, |_| Ok(None)).await.map(|_| ())
         }
         _ => Ok(()),
     };
-    if let Err(e) = save { tracing::warn!("Claude switched but saving the outgoing login failed: {e}"); }
-    Ok((merged.label, false, note))
-}
-
-async fn activate_antigravity_internal(state: &Arc<AppState>, target_id: &str, expected_from_id: Option<&str>) -> Result<(String, bool, Option<String>), String> {
-    let res = switch_antigravity_account(&state.store, &state.http, &state.account_locks, target_id, expected_from_id).await?;
-    state.failover_suggested.lock().await.remove(&ProviderKind::Antigravity);
-    reset_harness_provider_runtime(&state.harness, ProviderKind::Antigravity).await;
-    Ok(res)
-}
-
-async fn switch_antigravity_account(store: &Store, http: &Client, locks: &AccountLocks, target_id: &str, expected_from_id: Option<&str>) -> Result<(String, bool, Option<String>), String> {
-    validate_switch_target(&store.account_by_id(target_id).await.ok_or(ANTIGRAVITY_ACCOUNT_NOT_FOUND)?, ProviderKind::Antigravity)?;
-    let login = providers::antigravity::read_local_auth_credentials_checked().await?;
-    if expected_from_id.is_some() {
-        // The dashboard uses a cached email. Confirm the owner against the live login too.
-        let email = login.as_ref().and_then(|(_, email)| email.as_deref());
-        let active_id = advisor::resolve_active_antigravity_account_id(&store.snapshot_arc().await.accounts, email);
-        check_switch_source(expected_from_id, active_id.as_deref())?;
+    if let Some(state) = state {
+        let saved = store.read_arc();
+        if !refresh_login_identity(provider).await || !same_login(&saved.accounts, target, login_account_id(provider, &saved.accounts).as_deref()) {
+            return Err("login_unverified".into());
+        }
+        if !same_login(&saved.accounts, target, login.owner.as_deref()) { state.harness.login_verified(chat_api::map_provider(provider)); }
     }
-    if let Some((live, email)) = login {
-        preserve_outgoing_login(store, locks, ProviderKind::Antigravity, email.as_deref(), live, |accounts| outgoing_antigravity_owner(accounts, email.as_deref())).await?;
-    }
-    let lock = locks.lock_for_account(target_id).await;
-    let _g = lock.lock().await;
-    let merged = sync_switch_target(store, http, target_id, ProviderKind::Antigravity, ANTIGRAVITY_ACCOUNT_NOT_FOUND, expected_from_id.is_some()).await?;
-    let _policy = guard_failover_activation(store, &merged, expected_from_id).await?;
-    Ok((merged.label.clone(), false, providers::antigravity::activate_local_account(&merged).await?))
+    Ok(if save.is_err() { Some("backup_failed".into()) } else { note })
 }
 
 fn outgoing_antigravity_owner(accounts: &[AccountRecord], email: Option<&str>) -> Result<Option<String>, String> {
@@ -4086,29 +4463,84 @@ fn outgoing_antigravity_owner(accounts: &[AccountRecord], email: Option<&str>) -
     Ok(advisor::resolve_active_antigravity_account_id(accounts, email))
 }
 
+fn validate_suggestion(a: &AccountRecord, model: Option<&str>) -> Result<(), String> {
+    if a.last_error.as_deref().is_some_and(is_auth_error) || a.last_error.is_none()
+        && [None, model].into_iter().any(|scope| routing::switch_for_model(a, 0, Utc::now(), scope).limit.is_some()) {
+        return Err("suggestion_unavailable".into());
+    }
+    Ok(())
+}
+
+fn cached_spare(a: &AccountRecord, now: DateTime<Utc>) -> bool {
+    let Some(error) = a.last_error.as_deref() else { return false };
+    let transient = is_rate_limit_error(error) || ["timeout", "timed out", "network", "connect", "시간이 초과", "연결할 수 없"]
+        .iter().any(|s| error.to_ascii_lowercase().contains(s));
+    transient && !is_auth_error(error) && !has_expired_window(a, now)
+        && a.last_synced_at.is_some_and(|t| (chrono::Duration::zero()..=chrono::Duration::minutes(30)).contains(&(now - t)))
+}
+
+fn spare_subscription_ended(billing: &BillingInfo, now: DateTime<Utc>) -> bool {
+    let exact = if !billing.auto_renew && billing.renewal_source.as_deref() == Some("api") { billing.subscription_ends_at } else { None };
+    exact.or_else(|| advisor::subscription_end_at(billing, now)).is_some_and(|end| end <= now)
+}
+
 fn validate_failover_target(target: &AccountRecord, provider: ProviderKind) -> Result<(), String> {
     validate_switch_target(target, provider)?;
-    if target.last_error.as_deref().is_some_and(is_auth_error) || routing::is_account_depleted_for_failover_at(target, None, Utc::now()) {
+    let Some(c) = &target.credentials else { return Err("no_backup".into()); };
+    let now = Utc::now();
+    if !(synced_within(target, now, overage_poll_interval(provider).as_secs() as i64) || cached_spare(target, now)) || providers::nonempty(c.access_token.as_deref()).is_none()
+        || providers::codex::access_expiry(c).is_some_and(|t| t <= now.timestamp())
+        || provider == ProviderKind::Codex && codex_ext_id(target).is_none()
+        || provider == ProviderKind::Antigravity && providers::nonempty(target.email.as_deref()).is_none() {
         return Err("no_backup".into());
     }
     Ok(())
 }
 
-async fn sync_switch_target(store: &Store, http: &Client, target_id: &str, provider: ProviderKind, not_found: &str, prechecked: bool) -> Result<AccountRecord, String> {
-    let mut target = store.account_by_id(target_id).await.ok_or(not_found)?;
-    if prechecked {
-        validate_failover_target(&target, provider)?;
-        return Ok(target);
+fn can_skip_slow_refresh(target: &AccountRecord, now: DateTime<Utc>) -> bool {
+    target.credentials.as_ref().is_some_and(|c| providers::nonempty(c.access_token.as_deref()).is_some()
+        && providers::codex::access_expiry(c).is_some_and(|t| t > now.timestamp() + 600))
+}
+
+async fn refresh_switch_target(target: &mut AccountRecord, deadline: tokio::time::Instant, mut sync: impl for<'a> FnMut(&'a mut AccountRecord, bool) -> bots::BoxFuture<'a, ()>) {
+    if can_skip_slow_refresh(target, Utc::now()) {
+        if tokio::time::timeout_at(deadline, sync(target, false)).await.is_err() {
+            providers::remember_usage_error(target, "timeout".into());
+            return;
+        }
+        if !target.last_error.as_deref().is_some_and(|e| e.contains("401")) { return; }
     }
+    sync(target, true).await;
+}
+
+async fn sync_switch_target(store: &Store, http: &Client, locks: &AccountLocks, id: &str, provider: ProviderKind, manual: bool) -> Result<(AccountRecord, Option<serde_json::Value>), String> {
+    let lock = locks.lock_for_account(id).await;
+    let _target = lock.lock().await;
+    let missing = match provider {
+        ProviderKind::Claude => CLAUDE_ACCOUNT_NOT_FOUND,
+        ProviderKind::Antigravity => ANTIGRAVITY_ACCOUNT_NOT_FOUND,
+        ProviderKind::Codex => CODEX_ACCOUNT_NOT_FOUND,
+    };
+    let mut target = store.account_by_id(id).await.ok_or(missing)?;
     validate_switch_target(&target, provider)?;
-    let previous = target.credentials.clone();
-    providers::sync_account(http, &mut target).await;
-    let merged = store.merge_sync_result_guarded(&target, previous.as_ref(), true).await?.ok_or(not_found)?;
-    validate_switch_target(&merged, provider)?;
-    let name = provider.display_name();
-    if merged.credentials != target.credentials { return Err(format!("{name} 계정이 변경되었습니다. 다시 시도하세요")); }
-    if let Some(error) = merged.last_error.as_deref().filter(|e| is_auth_error(e)) { return Err(format!("대상 {name} 계정 인증에 실패했습니다 ({error})")); }
-    Ok(merged)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    if manual {
+        let previous = target.credentials.clone();
+        let client = http.clone();
+        refresh_switch_target(&mut target, deadline, move |account, rotate| {
+            let client = client.clone();
+            Box::pin(async move { providers::sync_usage(&client, account, providers::SyncMode::Manual, rotate).await; })
+        }).await;
+        let merged = store.merge_sync_result_guarded(&target, previous.as_ref(), true).await?.ok_or(missing)?;
+        validate_switch_target(&merged, provider)?;
+        if merged.credentials != target.credentials { return Err("login_changed".into()); }
+        if merged.last_error.as_deref().is_some_and(is_auth_error) { return Err("login_rejected".into()); }
+        target = merged;
+    }
+    let profile = if provider == ProviderKind::Claude && target.last_error.is_none() {
+        tokio::time::timeout_at(deadline, providers::claude::fetch_profile_for_account(http, &target)).await.ok().flatten()
+    } else { None };
+    Ok((target, profile))
 }
 
 async fn preserve_outgoing_codex_login(store: &Store, locks: &AccountLocks, live: Option<AccountCredentials>) -> Result<(), String> {
@@ -4116,65 +4548,87 @@ async fn preserve_outgoing_codex_login(store: &Store, locks: &AccountLocks, live
     let Some(aid) = providers::nonempty(live.external_account_id.as_deref()).map(str::to_owned) else { return Ok(()) };
     let email = providers::codex::id_token_email(live.id_token.as_deref());
     preserve_outgoing_login(store, locks, ProviderKind::Codex, email.as_deref(), live, |accounts| {
-        Ok(accounts.iter().find(|a| a.provider == ProviderKind::Codex && codex_ext_id(a) == Some(aid.as_str())).map(|a| a.id.clone()))
+        let owner = advisor::resolve_active_codex_account_id(accounts, &aid, email.as_deref());
+        if owner.is_none() && accounts.iter().any(|a| a.provider == ProviderKind::Codex && codex_ext_id(a) == Some(&aid)) {
+            return Err(CODEX_LOGIN_CONFLICT.into());
+        }
+        Ok(owner)
     }).await?;
     Ok(())
 }
 
-fn codex_switch_target(row: Option<AccountRecord>) -> Result<AccountRecord, String> {
-    let target = row.filter(|a| a.provider == ProviderKind::Codex).ok_or("Codex 계정을 찾을 수 없습니다")?;
-    validate_switch_target(&target, ProviderKind::Codex)?;
-    Ok(target)
-}
-
-async fn activate_codex_internal(state: &Arc<AppState>, target_id: &str, expected_from_id: Option<&str>) -> Result<(String, bool, Option<String>), String> {
-    preserve_outgoing_codex_login(&state.store, &state.account_locks, providers::codex::read_local_auth_credentials()).await?;
-    let mut target = codex_switch_target(state.store.account_by_id(target_id).await)?;
-    let has_refresh = target.credentials.as_ref().and_then(|c| c.refresh_token.as_deref()).is_some_and(|s| !s.is_empty());
-    if expected_from_id.is_some() {
-        validate_failover_target(&target, ProviderKind::Codex)?;
-    } else if target.source == AccountSource::OAuth || has_refresh {
-        target = codex_switch_target(sync_account_serialized(state, target_id).await)?;
-        if let Some(ref e) = target.last_error && is_auth_error(e) { return Err(format!("대상 Codex 계정 인증이 만료되어 전환을 중단했습니다 ({e})")); }
+fn same_login(accounts: &[AccountRecord], a: &AccountRecord, id: Option<&str>) -> bool {
+    let Some(id) = id else { return false };
+    if a.id == id { return true; }
+    let Some(b) = accounts.iter().find(|b| b.id == id && b.provider == a.provider) else { return false };
+    let same_email = a.email.as_deref().zip(b.email.as_deref()).is_some_and(|(x, y)| !x.is_empty() && x.eq_ignore_ascii_case(y));
+    match a.provider {
+        ProviderKind::Codex => codex_ext_id(a).is_some() && codex_ext_id(a) == codex_ext_id(b)
+            && (same_email || a.email.is_none() || b.email.is_none()),
+        ProviderKind::Claude => same_email && !(a.id.starts_with("claude-oauth-") && b.id.starts_with("claude-oauth-"))
+            && codex_ext_id(a) == codex_ext_id(b),
+        ProviderKind::Antigravity => same_email,
     }
-    let policy = guard_failover_activation(&state.store, &target, expected_from_id).await?;
-    providers::codex::activate_local_account(&target)?;
-    drop(policy);
-    state.failover_suggested.lock().await.remove(&ProviderKind::Codex);
-    reset_harness_provider_runtime(&state.harness, ProviderKind::Codex).await;
-    let (restarted, note) = match providers::codex::restart_local_daemon().await { Ok(r) => (r, None), Err(e) => (false, Some(e)) };
-    Ok((target.label, restarted, note))
 }
 
-fn failover_primary_windows(provider: ProviderKind, windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
-    let primary: Vec<_> = windows.iter()
-        .filter(|w| !is_non_resettable_overage_window(w) && (is_primary_5h_window(w) || is_aggregate_weekly_window(w)))
-        .collect();
-    if !primary.is_empty() || provider != ProviderKind::Antigravity { return primary; }
-    windows.iter().filter(|w| w.remaining_percent.is_some()).collect()
+fn should_hold_manual_switch(a: &AccountRecord, threshold: u8, now: DateTime<Utc>) -> bool {
+    routing::switch_for_model(a, threshold, now, None).limit.is_some_and(|m| m.percent > 0)
+}
+
+fn switch_model(state: &AppState, provider: ProviderKind) -> Option<&'static str> {
+    switch_scope(provider, &state.harness.login_model(chat_api::map_provider(provider))?)
+}
+
+fn model_limit<'a>(store: &'a PersistedStore, id: &str, now: DateTime<Utc>, model: Option<&str>) -> Option<routing::SwitchLimit<'a>> {
+    account_switch_limit(store, store.accounts.iter().find(|a| a.id == id)?, now, model)
+}
+
+fn account_switch_limit<'a>(store: &PersistedStore, a: &'a AccountRecord, now: DateTime<Utc>, model: Option<&str>) -> Option<routing::SwitchLimit<'a>> {
+    if !a.enabled || a.credentials.is_none() && !(a.provider == ProviderKind::Antigravity && a.source == AccountSource::LocalAuto) { return None; }
+    let threshold = if !store.auto_failover_enabled(a.provider) {
+        DEFAULT_SWITCH_THRESHOLD
+    } else if same_login(&store.accounts, a, store.manual_switch_holds.get(&a.provider).map(String::as_str)) {
+        0
+    } else {
+        store.auto_failover.threshold_percent
+    };
+    routing::switch_for_model(a, threshold, now, model).limit
 }
 
 fn has_failover_candidate(store: &PersistedStore, now: DateTime<Utc>) -> bool {
-    [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity].into_iter().any(|p| {
-        if !store.auto_failover_enabled(p) && !store.notifications.enabled { return false; }
-        let mut eligible = 0usize;
-        let mut any_depleted = false;
-        for a in store.accounts.iter().filter(|a| a.enabled && a.provider == p && a.credentials.is_some()) {
-            eligible += 1;
-            if routing::is_account_depleted_for_failover_at(a, None, now) { any_depleted = true; }
-        }
-        eligible >= 2 && any_depleted
-    })
+    store.notifications.enabled && store.accounts.iter().any(|a| account_switch_limit(store, a, now, None).is_some()
+        && store.accounts.iter().any(|b| b.id != a.id && b.provider == a.provider && b.enabled && b.credentials.is_some()))
 }
 
-fn failover_suggestion_key(provider: ProviderKind, cur: &PublicAccount, now: DateTime<Utc>) -> String {
-    let mut parts: Vec<String> = failover_primary_windows(provider, &cur.windows)
-        .into_iter()
-        .filter(|w| w.effective_remaining_pct_at(now).is_some_and(|r| r <= 1.0))
-        .map(|w| format!("{}:{}", w.id, w.resets_at.map_or(0, |t| t.timestamp())))
-        .collect();
-    parts.sort();
-    format!("{}|{}", cur.id, parts.join(","))
+fn switch_window_key(w: &QuotaWindow) -> &str {
+    if w.id.starts_with("agy-m-") { &w.label }
+    else if w.id.starts_with("agy-") { w.id.splitn(4, '-').nth(3).unwrap_or(&w.id) }
+    else { &w.id }
+}
+
+fn switch_report_key(limit: routing::SwitchLimit<'_>) -> (String, i64) {
+    (switch_window_key(limit.window).to_owned(), limit.window.resets_at.map_or(0, |t| t.timestamp()))
+}
+
+async fn release_recovered_switch_holds(store: &Store, provider: ProviderKind) {
+    let initial = store.read_arc();
+    if !initial.manual_switch_holds.contains_key(&provider) && initial.switch_reports.is_empty() { return; }
+    let _policy = store.lock_failover_policy().await;
+    let s = store.snapshot_arc().await;
+    let now = Utc::now();
+    let recovered: Vec<_> = s.accounts.iter().filter(|a| a.provider == provider && a.last_error.is_none()
+        && s.switch_reports.get(&a.id).is_some_and(|keys| keys.iter().all(|(key, &reset)| reset == 0 &&
+            a.windows.iter().any(|w| key.trim_start_matches("sent:").split_once(':').is_some_and(|(_, id)| id == switch_window_key(w))
+                && w.remaining_percent.is_some_and(|r| routing::displayed_percent(r) > 10)))))
+        .map(|a| a.id.clone()).collect();
+    if !recovered.is_empty() { let _ = store.clear_switch_reports(&recovered).await; }
+    let Some(id) = s.manual_switch_holds.get(&provider) else { return };
+    let Some(a) = s.accounts.iter().filter(|a| same_login(&s.accounts, a, Some(id)) && a.last_error.is_none()).max_by_key(|a| a.last_synced_at) else { return };
+    let q = routing::switch_for_model(a, s.auto_failover.threshold_percent, now, s.held_models.get(&provider).map(String::as_str));
+    if (q.remaining.is_some() && q.limit.is_none() || q.lowest.is_some_and(|m| m.percent == 0))
+        && let Err(e) = store.clear_switch_hold(provider, id).await {
+        tracing::warn!("Could not clear manual account choice: {e}");
+    }
 }
 
 fn parse_switch_account_action(action: &str) -> Option<(Option<ProviderKind>, &str)> {
@@ -4205,202 +4659,391 @@ async fn telegram_notification_keyboard(state: &AppState, action: &str, allow_re
     if !target.enabled || target.credentials.is_none() || prov_opt.is_some_and(|p| target.provider != p) {
         return None;
     }
-    let cb = telegram_switch_callback(&target.id);
+    let cb = if target.id.len() <= 57 { format!("cb:sug:{}", target.id) }
+        else { format!("cb:sugp:{}", &target.id[..target.id.floor_char_boundary(56)]) };
+    let lang = state.language();
+    let label = switch_label(&target.label, state.store.read_arc().accounts.iter().filter(|a| a.id != target.id && a.provider == target.provider).map(|a| a.label.as_str()));
+    let switch = if lang == "ko" { format!("⚡ {label} 계정으로 바로 전환") } else { format!("⚡ Switch to {label} now") };
     Some(serde_json::json!({
         "inline_keyboard": [
-            [{ "text": format!("⚡ {}로 지금 전환", target.label), "callback_data": cb }],
-            [{ "text": "📋 다른 계정 선택 (/switch)", "callback_data": "cb:switch_menu" }]
+            [{ "text": switch, "callback_data": cb }],
+            [{ "text": tr(lang, "📋 Choose another account (/switch)", "📋 다른 계정 선택 (/switch)"), "callback_data": "cb:switch_menu" }]
         ]
     }))
 }
 
-fn failover_quota_eligible(
-    provider: ProviderKind, windows: &[QuotaWindow], quota: routing::AccountModelQuota,
-    protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>,
-) -> bool {
-    let reserve = advisor::active_policy(protected, provider, now).map_or(0.0, |p| p.protected_pct);
-    if quota.depleted || quota.remaining_pct.is_none_or(|r| r - reserve <= 5.0) { return false; }
-    if provider == ProviderKind::Antigravity { return true; }
-    let prim = failover_primary_windows(provider, windows);
-    prim.iter().all(|w| w.effective_remaining_pct_at(now).is_none_or(|r| r > 5.0)) &&
-        prim.iter().any(|w| w.effective_remaining_pct_at(now).is_some_and(|r| r - reserve > 5.0))
+#[derive(Clone, Copy)]
+struct BackupRule {
+    model: Option<&'static str>,
+    pool_threshold: u8,
+    minimum: u8,
+}
+
+impl BackupRule {
+    fn new(pool_threshold: u8, active_percent: u8) -> Self {
+        let minimum = if active_percent == 0 { 0 } else { 2 * pool_threshold };
+        Self { pool_threshold, minimum, model: None }
+    }
+
+    fn eligible(self, provider: ProviderKind, remaining: Option<f64>, protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>) -> bool {
+        let reserve = advisor::active_policy(protected, provider, now).map_or(0.0, |p| p.protected_pct);
+        remaining.is_some_and(|r| r - reserve > 5.0 && r - reserve >= f64::from(self.minimum))
+    }
+}
+
+// The provider switch lock already excludes a simultaneous reverse switch.
+async fn lock_switch_source(locks: &AccountLocks, check: Option<&VerifiedSwitch<'_>>) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let check = check?;
+    Some(locks.lock_for_account(check.from).await.lock_owned().await)
+}
+
+fn unchanged_limit<'a>(current: &'a PersistedStore, prior: Option<&PersistedStore>, id: &str, model: Option<&str>, now: DateTime<Utc>) -> Option<routing::SwitchLimit<'a>> {
+    let limit = model_limit(current, id, now, model)?;
+    if let Some(prior) = prior {
+        let old = model_limit(prior, id, now, model)?;
+        if prior.auto_failover != current.auto_failover || prior.protected_capacity != current.protected_capacity ||
+            old.percent != limit.percent || old.window.id != limit.window.id { return None; }
+    }
+    Some(limit)
 }
 
 async fn guard_failover_activation<'a>(
-    store: &'a Store, target: &AccountRecord, expected_from_id: Option<&str>,
+    store: &'a Store, target: &AccountRecord, check: Option<&VerifiedSwitch<'_>>,
 ) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, String> {
-    let Some(from_id) = expected_from_id else { return Ok(None); };
+    let Some(check) = check else { return Ok(None); };
+    let from_id = check.from;
+    if check.target.id != target.id || check.target.credentials != target.credentials || check.target.email != target.email {
+        return Err(FAILOVER_CANCELLED.into());
+    }
     let guard = store.lock_failover_policy().await;
-    let current = store.snapshot_arc().await;
     let now = Utc::now();
-    if !current.auto_failover_enabled(target.provider) { return Err(FAILOVER_CANCELLED.into()); }
-    // A reset can refill the active account while we check the backups.
+    let current = with_marks(store.snapshot_arc().await, check.marks, now);
+    if !current.auto_failover_enabled(target.provider)
+        || target.provider == ProviderKind::Antigravity && advisor::resolve_active_antigravity_account_id(&current.accounts, target.email.as_deref()).as_deref() != Some(&target.id)
+    { return Err(FAILOVER_CANCELLED.into()); }
+    let limit = unchanged_limit(&current, check.policy, from_id, check.model, now).ok_or(FAILOVER_CANCELLED)?;
+    let rule = BackupRule::new(current.auto_failover.threshold_percent, limit.percent);
     if !current.accounts.iter().any(|a| {
-        a.id == from_id && a.provider == target.provider && a.enabled && routing::is_account_depleted_for_failover_at(a, None, now)
-    }) { return Err(FAILOVER_CANCELLED.into()); }
-    if !current.accounts.iter().any(|a| {
-        a.id == target.id && a.provider == target.provider && a.enabled && a.credentials.is_some() &&
-            advisor::subscription_end_at(&a.billing, now).is_none_or(|end| end > now) &&
-            !a.last_error.as_deref().is_some_and(is_auth_error) &&
-            failover_quota_eligible(a.provider, &a.windows, routing::resolve_record_model_quota_at(a, None, now), &current.protected_capacity, now)
+        a.id == target.id && a.provider == target.provider && a.enabled && a.email == target.email && a.credentials == target.credentials &&
+            !spare_subscription_ended(&a.billing, now) &&
+            validate_failover_target(a, target.provider).is_ok() &&
+            rule.eligible(a.provider, routing::spare_remaining(a.provider, &a.windows, Some(a.session_5h_mode()), check.model, now), &current.protected_capacity, now)
     }) { return Err(FAILOVER_CANCELLED.into()); }
     Ok(Some(guard))
 }
 
 fn select_failover_backup<'a>(
-    provider: ProviderKind, accounts: &'a [PublicAccount], cur: &PublicAccount,
-    active_codex_aid: Option<&str>, protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>,
+    rule: BackupRule, accounts: &'a [PublicAccount], cur: &PublicAccount,
+    protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>,
 ) -> Option<&'a PublicAccount> {
-    let cur_email = cur.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let remaining = |a: &PublicAccount| routing::spare_remaining(a.provider, &a.windows, a.session_5h_mode, rule.model, now);
     accounts.iter().filter(|a| {
-        if !(a.enabled && a.provider == provider && a.id != cur.id && a.has_credentials && !a.is_active_local) { return false; }
-        if advisor::subscription_end_at(&a.billing, now).is_some_and(|end| end <= now) { return false; }
-        if a.last_error.as_deref().is_some_and(is_auth_error) { return false; }
-        if provider == ProviderKind::Codex && active_codex_aid.is_some_and(|aid| a.external_account_id.as_deref() == Some(aid)) { return false; }
-        if a.external_account_id.is_some() && a.external_account_id == cur.external_account_id { return false; }
-        if provider == ProviderKind::Antigravity && let (Some(ce), Some(ae)) = (cur_email, a.email.as_deref().map(str::trim).filter(|s| !s.is_empty())) && ce.eq_ignore_ascii_case(ae) {
-            return false;
+        distinct_spare(a, cur, now) && rule.eligible(a.provider, remaining(a), protected, now)
+    }).min_by(|a, b| b.burn_score.total_cmp(&a.burn_score))
+}
+
+fn distinct_spare(a: &PublicAccount, cur: &PublicAccount, now: DateTime<Utc>) -> bool {
+    if !a.enabled || a.provider != cur.provider || a.id == cur.id || !a.has_credentials || a.is_active_local
+        || spare_subscription_ended(&a.billing, now)
+        || a.last_error.as_deref().is_some_and(is_auth_error) { return false; }
+    let same_email = a.email.as_deref().zip(cur.email.as_deref())
+        .is_some_and(|(x,y)| !x.trim().is_empty() && x.trim().eq_ignore_ascii_case(y.trim()));
+    match a.provider {
+        ProviderKind::Codex => a.external_account_id.as_deref().is_some_and(|id| Some(id) != cur.external_account_id.as_deref()),
+        ProviderKind::Antigravity => !same_email,
+        ProviderKind::Claude => {
+            let uuid = a.id.strip_prefix("claude-oauth-").zip(cur.id.strip_prefix("claude-oauth-"));
+            uuid.map_or_else(|| a.external_account_id != cur.external_account_id || !same_email, |(x,y)| !x.eq_ignore_ascii_case(y))
         }
-        failover_quota_eligible(provider, &a.windows, routing::resolve_model_quota_at(a, None, now), protected, now)
-    }).max_by(|a, b| a.burn_score.partial_cmp(&b.burn_score).unwrap_or(std::cmp::Ordering::Equal))
+    }
 }
 
 async fn checked_failover_backup<F: Future<Output = Option<AccountRecord>> + Send>(
-    dash: &DashboardResponse, cur: &PublicAccount, active_codex_aid: Option<&str>, now: DateTime<Utc>,
-    auto: bool, mut sync: impl FnMut(String) -> F,
-) -> Option<PublicAccount> {
-    let mut candidates = dash.accounts.clone();
+    store: &PersistedStore, cur: &PublicAccount, now: DateTime<Utc>, rule: BackupRule, news: &NewsSnapshot, mut sync: impl FnMut(String) -> F,
+) -> Option<AccountRecord> {
+    let mut snapshot = store.clone();
     let mut checked = HashSet::new();
+    let mut fallback = None;
+    if cur.provider == ProviderKind::Antigravity {
+        for a in snapshot.accounts.iter_mut().filter(|a| a.provider == cur.provider && a.enabled) {
+            if outgoing_antigravity_owner(&store.accounts, a.email.as_deref()).is_err() { a.enabled = false; }
+        }
+    }
+    // Do not go back to the login we just left until its limiting window recovers.
+    if let Some(last) = store.switch_audit.iter().rev().find(|r| r.provider == cur.provider && r.outcome == "switched")
+        && last.reason.as_deref() == Some("auto_failover") && last.to_account_id.as_ref() == Some(&cur.id)
+        && let Some(a) = snapshot.accounts.iter_mut().find(|a| Some(&a.id) == last.from_account_id.as_ref())
+        && routing::switch_for_model(a, rule.pool_threshold, now, rule.model).limit.is_some() {
+        a.enabled = false;
+    }
     loop {
-        let b = select_failover_backup(cur.provider, &candidates, cur, active_codex_aid, &dash.protected_capacity, now)?;
-        if !auto || !checked.insert(b.id.clone()) { return Some(b.clone()); }
-        let id = b.id.clone();
-        let elapsed = b.windows.iter().any(|w| w.is_elapsed_at(now));
-        // A failed usage request can leave usable cached quota, but cannot confirm a refill.
-        let Some(s) = sync(id.clone()).await.filter(|s| {
-            s.provider == cur.provider && s.enabled && s.credentials.is_some() &&
-                (!elapsed || (s.last_error.is_none() && s.last_synced_at.is_some_and(|t| t >= now)))
-        }) else {
-            candidates.retain(|a| a.id != id);
+        let dash = advisor::build_dashboard_at(&snapshot, news.clone(), "en", now);
+        let Some(b) = select_failover_backup(rule, &dash.accounts, cur, &dash.protected_capacity, now).or_else(|| {
+            dash.accounts.iter().find(|a| !checked.contains(&a.id) && distinct_spare(a, cur, now)
+                && a.last_synced_at.is_none_or(|t| (now - t).to_std().is_ok_and(|d| d >= overage_poll_interval(a.provider))))
+        }) else { return fallback };
+        let row = snapshot.accounts.iter_mut().find(|a| a.id == b.id)?;
+        if !checked.insert(b.id.clone()) { return Some(row.clone()); }
+        let Some(fresh) = sync(b.id.clone()).await.filter(|s| s.id == b.id && validate_failover_target(s, cur.provider).is_ok()) else {
+            row.enabled = false;
             continue;
         };
-        let a = candidates.iter_mut().find(|a| a.id == id)?;
-        a.session_5h_mode = Some(s.session_5h_mode());
-        a.billing = s.billing;
-        a.windows = s.windows;
-        a.last_error = s.last_error;
-        a.external_account_id = s.credentials.and_then(|c| c.external_account_id);
-        a.email = s.email;
+        if fresh.last_error.is_some() {
+            if rule.eligible(fresh.provider, routing::spare_remaining(fresh.provider, &fresh.windows, Some(fresh.session_5h_mode()), rule.model, now), &snapshot.protected_capacity, now) {
+                fallback.get_or_insert(fresh);
+            }
+            row.enabled = false;
+        } else { *row = fresh; }
     }
 }
 
-/// Whether this depletion has not been reported in the last 6 hours. The failover pass runs every tick.
-async fn first_failover_report(state: &AppState, provider: ProviderKind, key: String, now: DateTime<Utc>) -> bool {
-    let mut reported = state.failover_suggested.lock().await;
-    let dup = reported.get(&provider).is_some_and(|(k, at)| *k == key && (now - *at) < chrono::Duration::hours(6));
-    if !dup { reported.insert(provider, (key, now)); }
-    !dup
+fn suggestion_current(s: &PersistedStore, provider: ProviderKind, id: &str, model: Option<&str>) -> bool {
+    s.notifications.enabled && !s.auto_failover_enabled(provider)
+        && model_limit(s, id, Utc::now(), model).is_some()
+        && login_account_id(provider, &s.accounts).as_deref() == Some(id)
 }
 
-async fn run_auto_failover(state: &Arc<AppState>) {
-    let _pass = state.auto_failover_pass_lock.lock().await;
-    let persisted = state.store.snapshot_arc().await;
-    let now = Utc::now();
-    if !has_failover_candidate(&persisted, now) {
-        state.failover_suggested.lock().await.clear();
-        return;
+fn short_label(label: &str) -> &str {
+    if label.contains('/') { label } else { label.split_once('@').map_or(label, |(name, _)| name) }
+}
+
+fn switch_label<'a>(label: &str, mut others: impl Iterator<Item = &'a str>) -> String {
+    let name = short_label(label);
+    let text = if others.any(|s| short_label(s).eq_ignore_ascii_case(name)) { label } else { name };
+    text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect()
+}
+
+fn switch_body(from: &str, pct: &str, to: Option<&str>, left: Option<f64>, advice: Option<&str>) -> String {
+    let mut body = format!("{} ({pct})", switch_label(from, to.into_iter()));
+    if let Some(to) = to {
+        body.push_str(&format!(" → {}", switch_label(to, std::iter::once(from))));
+        if let Some(r) = left { body.push_str(&format!(" ({}%)", routing::displayed_percent(r))); }
     }
-    let ready: Vec<(ProviderKind, bool)> = {
-        let nb = state.failover_not_before.lock().await;
-        [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity].into_iter()
-            .filter_map(|p| {
-                if persisted.auto_failover_enabled(p) {
-                    nb.get(&p).is_none_or(|&t| now >= t).then_some((p, true))
-                } else if persisted.notifications.enabled {
-                    Some((p, false))
-                } else {
-                    None
-                }
-            })
-            .collect()
+    if let Some(note) = advice { body.push('\n'); body.push_str(note); }
+    body
+}
+
+async fn notify_automatic_switch(state: &AppState, record: &AccountSwitchAuditRecord, limit: routing::SwitchLimit<'_>, model: Option<&str>, note: Option<&str>) {
+    let _notifications = state.notification_settings_lock.lock().await;
+    let current = state.store.read_arc();
+    if !current.notifications.enabled { return; }
+    let provider = record.provider;
+    let lang = state.language();
+    let percent = limit.display();
+    let outcome = match record.outcome.as_str() {
+        "switched" => tr(lang, "Account switched", "계정 전환 완료"),
+        "failed" => tr(lang, "Couldn’t switch accounts", "계정 전환 실패"),
+        _ => tr(lang, "No other account has enough quota left", "한도가 충분히 남은 다른 계정이 없어요"),
     };
-    if ready.is_empty() { return; }
-    let dash = build_dashboard_full(state, "ko").await;
-    for (provider, auto) in ready {
-        let active_codex_aid = if provider == ProviderKind::Codex {
-            let Some(aid) = providers::codex::read_active_local_account_id() else { continue };
-            Some(aid)
-        } else { None };
-        let Some(cur) = dash.accounts.iter().find(|a| a.provider == provider && a.is_active_local) else {
-            state.failover_suggested.lock().await.remove(&provider);
-            continue;
-        };
-        if !routing::resolve_model_quota_at(cur, None, now).depleted {
-            state.failover_suggested.lock().await.remove(&provider);
-            continue;
-        }
-        let backup = checked_failover_backup(&dash, cur, active_codex_aid.as_deref(), now, auto, |id| async move {
-            if !state.store.snapshot_arc().await.auto_failover_enabled(provider) { return None; }
-            sync_account_serialized(state, &id).await
-        }).await;
-        let Some(backup) = backup else {
-            if !auto { continue; }
-            let _policy = state.store.lock_failover_policy().await;
-            if !state.store.snapshot_arc().await.auto_failover_enabled(provider) { continue; }
-            if first_failover_report(state, provider, format!("no_backup:{}", failover_suggestion_key(provider, cur, now)), now).await {
-                let from = Some((cur.id.clone(), cur.label.clone()));
-                record_switch_audit(state, provider, from, None, false, ("skipped", "auto_failover: no_backup".into())).await;
-                if persisted.notifications.enabled &&
-                    select_failover_backup(provider, &dash.accounts, cur, active_codex_aid.as_deref(), &dash.protected_capacity, now).is_some()
-                {
-                    let lang = std::env::var("NOCAP_LANG").unwrap_or_else(|_| "ko".into());
-                    notifier::enqueue_notification(
-                        &format!("{} · {}", provider.display_name(), cur.label),
-                        tr(&lang, "No backup account is available after checking quota.", "쿼터를 확인한 결과 전환할 수 있는 예비 계정이 없습니다."),
-                        "open_dashboard",
-                    );
+    let title = format!("{} · {} · {percent} · {outcome}", provider.display_name(), tr(lang, "Automatic account switching", "계정 자동 전환"));
+    let left = record.to_account_id.as_ref().filter(|_| record.verified)
+        .and_then(|id| current.accounts.iter().find(|a| &a.id == id))
+        .and_then(|a| routing::spare_remaining(provider, &a.windows, Some(a.session_5h_mode()), model, Utc::now()));
+    let advice = note.map(|s| switch_note(s, lang));
+    let body = switch_body(record.from_label.as_deref().unwrap_or_default(), &percent, record.to_label.as_deref(), left, advice);
+    let phone = advice.map_or_else(|| outcome.to_owned(), |s| format!("{outcome}\n{s}"));
+    notifier::enqueue_switch(&title, &body, "open_account_switching");
+    state.harness.mobile_alerts().publish(chat_protocol::MobileAlertCategory::QuotaReset, Some(chat_api::map_provider(provider)),
+        &format!("{} · {percent}", provider.display_name()), &phone, chat_protocol::MobileAlertTarget::Quotas);
+}
+
+async fn report_no_backup(state: &AppState, prior: &PersistedStore, cur: &PublicAccount, model: Option<&str>, marks: &[LimitMark], failed: bool) {
+    let provider = cur.provider;
+    let _switch = state.switch_locks[provider as usize].lock().await;
+    if !refresh_login_identity(provider).await && !failed { return; }
+    let _policy = state.store.lock_failover_policy().await;
+    let now = Utc::now();
+    let current = with_marks(state.store.snapshot_arc().await, marks, now);
+    if !current.auto_failover_enabled(provider) || model != switch_model(state, provider)
+        || login_account_id(provider, &current.accounts).as_deref() != Some(&cur.id) { return; }
+    let Some(limit) = unchanged_limit(&current, Some(prior), &cur.id, model, now) else { return };
+    let record = AccountSwitchAuditRecord {
+        timestamp: now, provider, from_account_id: Some(cur.id.clone()), from_label: Some(cur.label.clone()),
+        to_account_id: None, to_label: None, outcome: if failed { "failed" } else { "skipped" }.into(),
+        reason: Some(if failed { "auto_failover: verification_failed" } else { "auto_failover: no_backup" }.into()), verified: false,
+    };
+    if save_switch(state, &record, false, Some(limit), model).await {
+        notify_automatic_switch(state, &record, limit, model, None).await;
+    }
+}
+
+const TURN_CHECK: Duration = Duration::from_secs(10);
+const SWITCH_PAUSE: Duration = Duration::from_secs(300);
+const SWITCH_PROVIDERS: [ProviderKind; 3] = [ProviderKind::Codex, ProviderKind::Claude, ProviderKind::Antigravity];
+
+fn remaining_pause(store: &PersistedStore, provider: ProviderKind, now: DateTime<Utc>, pct: Option<u8>) -> Duration {
+    if pct == Some(0) { return Duration::ZERO; }
+    store.switch_audit.iter().rev().find(|r| r.provider == provider && r.verified && r.outcome == "switched"
+        && r.reason.as_deref() == Some("auto_failover"))
+        .map_or(Duration::ZERO, |r| SWITCH_PAUSE.saturating_sub((now - r.timestamp).to_std().unwrap_or_default()))
+}
+
+fn wait_for_turn(source: &AccountRecord, pct: u8, now: DateTime<Utc>, live: Option<&AccountCredentials>) -> bool {
+    pct != 0 && (source.provider != ProviderKind::Codex || live.or(source.credentials.as_ref())
+        .and_then(providers::codex::access_expiry).is_some_and(|expiry| expiry <= now.timestamp() + 3600))
+}
+
+#[derive(Default)]
+struct SwitchWorker {
+    enabled: bool,
+    waiting: Option<(String, Instant, DateTime<Utc>)>,
+    pause: Option<Instant>,
+}
+
+fn start_switch_workers(state: &Arc<AppState>) {
+    for provider in SWITCH_PROVIDERS {
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            let notify = &state.switch_checks[provider as usize];
+            let mut worker = SwitchWorker::default();
+            let pause = remaining_pause(&state.store.read_arc(), provider, Utc::now(), None);
+            if !pause.is_zero() { worker.pause = Some(Instant::now() + pause); }
+            notify.notified().await;
+            loop {
+                if let Some(wait) = check_provider_switch(&state, provider, &mut worker).await {
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait.min(Duration::from_secs(30))) => {},
+                        _ = state.harness.login_turn_ended(chat_api::map_provider(provider)), if wait == TURN_CHECK && worker.pause.is_none() && worker.waiting.is_some() => {},
+                        _ = notify.notified() => {},
+                    }
+                } else {
+                    notify.notified().await;
                 }
             }
-            continue;
-        };
-        let backup_rem = failover_primary_windows(provider, &backup.windows).into_iter()
-            .find(|w| is_aggregate_weekly_window(w))
-            .or_else(|| failover_primary_windows(provider, &backup.windows).into_iter().next())
-            .and_then(|w| w.effective_remaining_pct_at(now)).map(|r| format!("{r:.0}% 남음")).unwrap_or_else(|| "여유 있음".into());
+        });
+    }
+}
 
-        if !auto {
-            let key = failover_suggestion_key(provider, cur, now);
-            if first_failover_report(state, provider, key, now).await {
-                tracing::info!("{} manual failover suggested: {} (0%) -> {} ({backup_rem})", provider.display_name(), cur.label, backup.label);
-                notifier::enqueue_notification(
-                    &format!("⚡ {} 0% 한도 소진 · 수동 전환 가능", provider.display_name()),
-                    &format!("{} 한도 소진 — 예비 계정 {} ({backup_rem})로 전환할까요? (자동 전환 꺼짐)", cur.label, backup.label),
-                    &format!("switch_account:{}:{}", provider.as_str(), backup.id),
-                );
-            }
-            continue;
+fn run_auto_failover(checks: &[tokio::sync::Notify; 3]) {
+    for check in checks { check.notify_one(); }
+}
+
+impl SwitchWorker {
+    fn observe(&mut self, id: &str, percent: Option<u8>, now: DateTime<Utc>) {
+        if percent.is_none() { self.waiting = None; }
+        else if self.waiting.as_ref().is_none_or(|w| w.0 != id) { self.waiting = Some((id.into(), Instant::now(), now)); }
+    }
+
+    fn can_wait(&self, id: &str, now: DateTime<Utc>) -> bool {
+        self.waiting.as_ref().is_none_or(|(account, start, wall)|
+            account != id || start.elapsed() < Duration::from_secs(600) && now - *wall < chrono::Duration::minutes(10))
+    }
+}
+
+async fn check_provider_switch(state: &Arc<AppState>, provider: ProviderKind, worker: &mut SwitchWorker) -> Option<Duration> {
+    let (saved, now) = (state.store.read_arc(), Utc::now());
+    let marks = {
+        let mut marks = state.limit_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.retain(|m| m.until > now && !saved.accounts.iter()
+            .any(|a| a.provider == m.provider && same_login(&saved.accounts, a, Some(&m.id)) && m.cleared_by(a, now)));
+        marks.clone()
+    };
+    let mut s = with_marks(saved, &marks, now);
+    let auto = s.auto_failover_enabled(provider);
+    let enabled_now = auto && !worker.enabled;
+    worker.enabled = auto;
+    if enabled_now || !s.notifications.enabled {
+        state.failover_suggested.lock().await.remove(&provider);
+        notifier::retract_suggestions(provider);
+        if !s.notifications.enabled { notifier::retract_pending_notifications("open_account_switching"); }
+    }
+    if !auto { worker.waiting = None; }
+    if !auto && !s.notifications.enabled || state.stopping.load(Ordering::Acquire) { return None; }
+    let model = switch_model(state, provider);
+    let id = login_account_id(provider, &s.accounts)?;
+    let now = Utc::now();
+    let source = s.accounts.iter().find(|a| a.id == id && a.enabled)?;
+    let limit = model_limit(&s, &id, now, model);
+    let pct = limit.map(|l| l.percent);
+    let told = limit.is_some_and(|l| l.window.id.starts_with("cli-"));
+    if auto { worker.observe(&id, pct, now); }
+    let expired = auto && worker.pause.is_some();
+    if auto && let Some(deadline) = worker.pause {
+        let wait = remaining_pause(&s, provider, now, pct).min(deadline.saturating_duration_since(Instant::now()));
+        if !wait.is_zero() { return Some(wait); }
+        if pct != Some(0) { worker.pause = None; }
+    }
+    if !enabled_now && !expired && pct.is_none() {
+        state.failover_suggested.lock().await.remove(&provider);
+        return None;
+    }
+    if auto && let Some(pct) = pct && pct > 0 && worker.can_wait(&id, now)
+        && state.harness.running_login_turn(chat_api::map_provider(provider))
+        && wait_for_turn(source, pct, now, (provider == ProviderKind::Codex).then(providers::codex::read_local_auth_credentials).flatten().as_ref()) {
+        return Some(TURN_CHECK);
+    }
+    let spare = s.accounts.iter().any(|a| a.id != id && a.provider == provider && a.enabled && a.credentials.is_some()
+        && !a.last_error.as_deref().is_some_and(is_auth_error)
+        && (routing::spare_remaining(provider, &a.windows, Some(a.session_5h_mode()), model, now).is_some_and(|r| r > 5.)
+            || a.last_synced_at.is_none() || has_expired_window(a, now)));
+    if auto && spare && !told && !is_fresh_for_auto_sync(source, now) {
+        let _ = sync_account_request(state, &id, providers::SyncMode::Auto, true, true).await;
+        s = with_marks(state.store.read_arc(), &marks, Utc::now());
+    }
+    let now = Utc::now();
+    let Some(limit) = model_limit(&s, &id, now, model) else { worker.waiting = None; return None };
+    if auto { worker.observe(&id, Some(limit.percent), now); }
+    let news = state.news.read().await.clone();
+    let dash = advisor::build_dashboard_at(&s, news.clone(), "en", now);
+    let cur = dash.accounts.iter().find(|a| a.id == id)?;
+    let mut rule = BackupRule::new(if auto { s.auto_failover.threshold_percent } else { DEFAULT_SWITCH_THRESHOLD }, limit.percent);
+    rule.model = model;
+    if !auto {
+        let backup = select_failover_backup(rule, &dash.accounts, cur, &dash.protected_capacity, now)?;
+        let (window, reset) = switch_report_key(limit);
+        let key = format!("{}|{window}", cur.id);
+        let _switch = state.switch_locks[provider as usize].lock().await;
+        let _notifications = state.notification_settings_lock.lock().await;
+        let mut reported = state.failover_suggested.lock().await;
+        if let Some(Suggestion {key: old, reset: deadline, ..}) = reported.get_mut(&provider) && *old == key
+            && (*deadline == 0 || *deadline == reset || *deadline > now.timestamp()) {
+            if *deadline == 0 { *deadline = reset; }
+            return None;
         }
-
-        tracing::info!("{} auto-failover triggered: {} (0%) -> {} ({backup_rem})", provider.display_name(), cur.label, backup.label);
-        match switch_active_account_from(state, provider, &backup.id, "auto_failover", Some(&cur.id)).await {
-            Ok((lbl, restarted, _)) => {
-                state.failover_not_before.lock().await.insert(provider, now + chrono::Duration::minutes(30));
-                state.failover_suggested.lock().await.remove(&provider);
-                if persisted.notifications.enabled {
-                    let d = if restarted { " · 로컬 Codex 서버 재시작 완료" } else { "" };
-                    notifier::enqueue_notification(
-                        &format!("⚡ {} 0% 자동 페일오버 완료", provider.display_name()),
-                        &format!("{} 한도 소진 → {lbl} ({backup_rem})로 자동 전환했습니다{d}", cur.label),
-                        "open_dashboard",
-                    );
-                }
-            }
-            Err(e) => {
-                // No back-off after an opt-out: failover must work at once when it is turned on again.
-                if e == FAILOVER_CANCELLED || !state.store.snapshot_arc().await.auto_failover_enabled(provider) { continue; }
-                state.failover_not_before.lock().await.insert(provider, now + chrono::Duration::minutes(5));
-                tracing::warn!("{} auto-failover failed ({} -> {}): {e}", provider.display_name(), cur.label, backup.label);
-            }
+        let current = state.store.read_arc();
+        if !suggestion_current(&current, provider, &id, model) { return None; }
+        reported.insert(provider, Suggestion { key, reset, target: backup.id.clone() });
+        let title = tr(state.language(), "Suggested account switch", "계정 전환 제안");
+        let rem = routing::spare_remaining(provider, &backup.windows, backup.session_5h_mode, model, now)?;
+        notifier::enqueue_switch(&format!("⚡ {} · {title}", provider.display_name()),
+            &switch_body(&cur.label, &limit.display(), Some(&backup.label), Some(rem), None),
+            &format!("switch_account:{}:{}", provider.as_str(), backup.id));
+        return None;
+    }
+    let failed: Vec<_> = s.switch_audit.iter().filter(|e| e.provider == provider && e.outcome == "failed"
+        && e.from_account_id.as_ref() == Some(&id) && e.reason.as_deref().is_some_and(|r| r.starts_with("auto_failover:"))
+        && (chrono::Duration::zero()..chrono::Duration::minutes(2)).contains(&(now - e.timestamp)))
+        .map(|e| e.to_account_id.as_deref()).collect();
+    let verification_failed = std::sync::atomic::AtomicBool::new(false);
+    let backup = checked_failover_backup(&s, cur, now, rule, &news, |id| {
+        let (failure, marks) = (&verification_failed, &marks);
+        let skip = failed.contains(&Some(id.as_str()));
+        async move {
+            if skip || !state.store.read_arc().auto_failover_enabled(provider) { return None; }
+            let result = sync_account_request(state, &id, providers::SyncMode::Reset, false, true).await;
+            if result.as_ref().is_none_or(|r| r.last_error.is_some()) { failure.store(true, Ordering::Relaxed); }
+            let mut spare = result?;
+            spare.windows.extend(marked_windows(&state.store.read_arc(), &spare, marks, Utc::now()));
+            Some(spare)
+        }
+    }).await;
+    let Some(backup) = backup else {
+        if !failed.is_empty() { return Some(Duration::from_secs(60)); }
+        report_no_backup(state, &s, cur, model, &marks, verification_failed.into_inner()).await;
+        return None;
+    };
+    let wait_for_idle = worker.can_wait(&id, Utc::now());
+    let check = VerifiedSwitch { from: &cur.id, target: &backup, model, policy: Some(&s), marks: &marks, wait_for_idle };
+    match switch_active_account_from(state, provider, &backup.id, "auto_failover", Some(check), None).await {
+        Err(e) if e == FAILOVER_CANCELLED => Some(Duration::from_secs(5)),
+        Err(_) => {
+            tracing::warn!("{} automatic account switching failed", provider.display_name());
+            Some(Duration::from_secs(120))
+        }
+        Ok(_) => {
+            worker.waiting = None;
+            worker.pause = Some(Instant::now() + SWITCH_PAUSE);
+            Some(SWITCH_PAUSE)
         }
     }
 }
@@ -4520,6 +5163,7 @@ async fn save_telegram_pairing(
     store: &Store, cfg: TelegramSettings, pairing: &mut bool, nonce: &RwLock<Option<(String, DateTime<Utc>)>>,
 ) -> Result<TelegramSettings, String> {
     let saved = store.update_telegram(cfg).await?;
+    telegram::pairing_changed();
     *pairing = false;
     *nonce.write().await = None;
     Ok(saved)
@@ -4568,10 +5212,12 @@ fn telegram_switch_callback(id: &str) -> String {
     if "cb:sw:".len() + id.len() <= 64 { format!("cb:sw:{id}") } else { format!("cb:swp:{}", &id[..id.floor_char_boundary(64 - "cb:swp:".len())]) }
 }
 fn resolve_telegram_switch<'a>(accounts: &'a [AccountRecord], key: &str, prefix_only: bool) -> Result<&'a AccountRecord, &'static str> {
-    if !prefix_only && let Some(exact) = accounts.iter().find(|a| a.id == key) {
+    if !prefix_only {
+        let exact = accounts.iter().find(|a| a.id == key).ok_or("전환할 수 없는 계정입니다")?;
         return (exact.enabled && exact.credentials.is_some()).then_some(exact).ok_or("전환할 수 없는 계정입니다");
     }
-    unique_switch_match(accounts.iter().filter(|a| a.enabled && a.credentials.is_some() && !key.is_empty() && a.id.starts_with(key)), "ko")
+    let account = unique_switch_match(accounts.iter().filter(|a| !key.is_empty() && a.id.starts_with(key)), "ko")?;
+    (account.enabled && account.credentials.is_some()).then_some(account).ok_or("전환할 수 없는 계정입니다")
 }
 
 async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_json::Value) {
@@ -4584,25 +5230,27 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         let (cb_id, data) = (cb.get("id").and_then(serde_json::Value::as_str).unwrap_or(""), cb.get("data").and_then(serde_json::Value::as_str).unwrap_or(""));
         let Some(chat_id) = cb.pointer("/message/chat/id").and_then(serde_json::Value::as_i64) else { return };
         if !telegram::is_authorized_remote_command(&cfg, chat_id) { return; }
-        telegram::answer_callback_query(&state.http, token, cb_id, "실행 중...").await;
+        let lang = state.language();
+        telegram::answer_callback_query(&state.http, token, cb_id, tr(lang, "Working…", "실행 중…")).await;
         if let Some((html, kb)) = bots_client::try_handle_telegram_bot_callback(&state.http, &cfg, chat_id, data).await {
             tg_send(state, token, chat_id, &html, kb).await;
             return;
         }
-        if let Some((target_key, prefix_only)) = data.strip_prefix("cb:sw:").or_else(|| data.strip_prefix("cb:switch:")).map(|k| (k, false)).or_else(|| data.strip_prefix("cb:swp:").map(|k| (k, true))) {
+        if let Some((target_key, prefix_only)) = data.strip_prefix("cb:sw:").or_else(|| data.strip_prefix("cb:sug:")).or_else(|| data.strip_prefix("cb:switch:")).map(|k| (k, false)).or_else(|| data.strip_prefix("cb:swp:").or_else(|| data.strip_prefix("cb:sugp:")).map(|k| (k, true))) {
             let snap = state.store.snapshot_arc().await;
             let result = match resolve_telegram_switch(&snap.accounts, target_key, prefix_only) {
-                Ok(acc) => switch_active_account(state, acc.provider, &acc.id, "telegram").await.map(|sw| (acc.provider.display_name(), sw)),
+                Ok(acc) => switch_active_account(state, acc.provider, &acc.id, if data.starts_with("cb:sug") { "suggestion" } else { "telegram" }).await.map(|sw| (acc.provider.display_name(), sw)),
                 Err(e) => Err(e.into()),
             };
             match result {
-                Ok((provider, (label, restarted, note))) => {
-                    let d = if restarted { " · 백그라운드 서버 재시작 완료" } else { "" };
-                    let mut msg = format!("⚡ <b>{provider} 계정 전환 완료</b>\n대상: <code>{}</code>{d}", telegram::escape_html(&label));
-                    if let Some(n) = note { msg.push('\n'); msg.push_str(&telegram::escape_html(&n)); }
+                Ok((provider, (label, _, note))) => {
+                    let target = telegram::escape_html(&switch_label(&label, snap.accounts.iter().filter(|a| a.label != label && a.provider.display_name() == provider).map(|a| a.label.as_str())));
+                    let mut msg = if lang == "ko" { format!("{provider} · {target} 계정으로 바꿨어요.") }
+                        else { format!("{provider} · Switched to {target}.") };
+                    if let Some(n) = note { msg.push('\n'); msg.push_str(switch_note(&n, lang)); }
                     tg_send(state, token, chat_id, &msg, Some(telegram::quick_actions_keyboard())).await;
                 }
-                Err(e) => { let _ = telegram::send_message(&state.http, token, chat_id, &format!("❌ 전환 실패: {}", telegram::escape_html(&e)), None).await; }
+                Err(_) => { tg_send(state, token, chat_id, tr(lang, "Couldn’t switch accounts.", "계정을 바꾸지 못했어요."), None).await; }
             }
             return;
         }
@@ -4745,18 +5393,20 @@ async fn handle_telegram_command(state: &Arc<AppState>, token: &str, chat_id: i6
             tg_send(state, token, chat_id, &reply, kb).await;
         }
         "/switch" => {
-            let dash = build_dashboard_full(state, "ko").await;
+            let lang = state.language();
+            let dash = build_dashboard_full(state, lang).await;
             let accounts: Vec<_> = dash.accounts.iter().filter(|a| a.enabled && a.has_credentials).collect();
             if accounts.is_empty() {
-                let _ = telegram::send_message(&state.http, token, chat_id, "전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.", None).await;
+                let _ = telegram::send_message(&state.http, token, chat_id, tr(lang, "No accounts available.", "전환 가능한 계정이 없어요."), None).await;
                 return;
             }
-            let rows: Vec<_> = accounts.into_iter().map(|acc| {
+            let rows: Vec<_> = accounts.iter().map(|acc| {
                 let badge = match acc.provider { ProviderKind::Codex => "CDX", ProviderKind::Claude => "CLD", ProviderKind::Antigravity => "AGY" };
                 let mark = if acc.is_active_local { "✅ " } else { "⚡ " };
-                serde_json::json!([{ "text": format!("{mark}{badge} · {} ({})", acc.label, advisor::switch_weekly_percent(acc.provider, &acc.windows)), "callback_data": telegram_switch_callback(&acc.id) }])
+                let left = routing::switch_display(acc.provider, &acc.windows, acc.session_5h_mode, &dash.auto_failover, switch_model(state, acc.provider));
+                serde_json::json!([{ "text": format!("{mark}{badge} · {} ({left})", switch_label(&acc.label, accounts.iter().filter(|a| a.id != acc.id && a.provider == acc.provider).map(|a| a.label.as_str()))), "callback_data": telegram_switch_callback(&acc.id) }])
             }).collect();
-            tg_send(state, token, chat_id, "⚡ <b>전환할 Codex · Claude · Antigravity 계정을 선택하세요</b>", Some(serde_json::json!({ "inline_keyboard": rows }))).await;
+            tg_send(state, token, chat_id, tr(lang, "Choose an account", "전환할 계정을 선택하세요"), Some(serde_json::json!({ "inline_keyboard": rows }))).await;
         }
         "/credits" => {
             let dash = build_dashboard_full(state, "ko").await;
@@ -4818,6 +5468,7 @@ async fn post_telegram_pair(State(state): State<Arc<AppState>>, Json(req): Json<
     if let Some(cid) = req.chat_id.filter(|_| !renew) { cfg.chat_id = Some(cid); cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid))); }
     else if !same_bot { cfg.chat_id = None; cfg.chat_label = None; }
     if let Err(e) = state.store.update_telegram(cfg.clone()).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
+    telegram::pairing_changed();
     let need_pairing = cfg.chat_id.is_none();
     let nonce = if need_pairing {
         let n = telegram::generate_pairing_nonce();
@@ -4861,7 +5512,12 @@ async fn post_telegram_test(State(state): State<Arc<AppState>>) -> Resp {
     let (Some(token), Some(chat_id)) = (cfg.bot_token.as_deref().filter(|s| !s.is_empty()), cfg.chat_id) else {
         return err(StatusCode::BAD_REQUEST, "먼저 텔레그램 봇 연결(Start)을 완료해 주세요.");
     };
-    let html = format!("✅ <b>nocap 텔레그램 테스트 성공!</b>\n글로벌 리셋 예고({}), 소진 1순위 변경, 한도 소진 페일오버, 에이전트 작업 완료 알림이 여기로 바로 도착합니다.", advisor::local_tz_short());
+    let tz = advisor::local_tz_short();
+    let html = if state.language() == "ko" {
+        format!("✅ <b>nocap 텔레그램 테스트 성공!</b>\n글로벌 리셋 예고({tz}), 소진 1순위 변경, 계정 자동 전환, 작업 완료 알림을 여기에서 받습니다.")
+    } else {
+        format!("✅ <b>nocap Telegram test succeeded!</b>\nYou’ll get alerts here for global resets ({tz}), priority changes, automatic account switching and completed tasks.")
+    };
     match telegram::send_message(&state.http, token, chat_id, &html, Some(telegram::quick_actions_keyboard())).await {
         Ok(()) => { *state.telegram_last_error.write().await = None; Json(serde_json::json!({ "ok": true })).into_response() }
         Err(e) => { *state.telegram_last_error.write().await = Some(e.clone()); err(StatusCode::BAD_REQUEST, e) }
@@ -4874,6 +5530,7 @@ async fn delete_telegram(State(state): State<Arc<AppState>>) -> Resp {
     *pairing = false;
     *state.telegram_pairing_nonce.write().await = None;
     *state.telegram_last_error.write().await = None;
+    telegram::pairing_changed();
     match state.store.update_telegram(TelegramSettings::default()).await {
         Ok(saved) => Json(telegram::build_public_status(&saved, None, None)).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -5492,9 +6149,14 @@ mod account_switch_tests {
         assert_eq!(resolve_telegram_switch(&accounts, "key", false).unwrap().id, "key");
         assert_eq!(resolve_telegram_switch(&accounts, "key-long", false).unwrap().id, "key-long");
         for k in ["key-longe", "key-longer"] {
-            assert_eq!(resolve_telegram_switch(&accounts, k, false).unwrap().id, "key-longer");
+            assert_eq!(resolve_telegram_switch(&accounts, k, true).unwrap().id, "key-longer");
         }
-        assert!(resolve_telegram_switch(&accounts, "ke", false).unwrap_err().contains("여러"));
+        assert!(resolve_telegram_switch(&accounts, "key-longe", false).is_err());
+        assert!(resolve_telegram_switch(&accounts, "ke", true).unwrap_err().contains("여러"));
+        let mut twins = [account("one-long-id-B", ProviderKind::Codex), account("one-long-id-C", ProviderKind::Codex)];
+        twins[0].enabled = false;
+        assert!(resolve_telegram_switch(&twins, "one-long-id", true).unwrap_err().contains("여러"), "the button may have meant the disabled one");
+        assert!(resolve_telegram_switch(&twins[..1], "one-long-id", true).is_err());
         for k in ["key-l", "key-d", "key-local", ""] {
             assert!(resolve_telegram_switch(&accounts, k, false).is_err());
         }
@@ -5683,6 +6345,9 @@ mod account_switch_tests {
         assert_eq!(acc.windows[1].resets_at, Some(future));
         edit(Some(now)).apply(&mut acc);
         assert_eq!(acc.windows[1].resets_at, Some(now));
+        acc.source = AccountSource::OAuth;
+        edit(None).apply(&mut acc);
+        assert!(acc.last_synced_at.is_some_and(|t| t >= now));
     }
 
     #[tokio::test]
@@ -5878,7 +6543,9 @@ mod account_switch_tests {
         live.refresh_token = Some(" ".into());
         live.external_account_id = None;
         live.expires_at = Some(300);
+        acc.last_error = Some("HTTP 401".into());
         merge_live_credentials(&mut acc, live);
+        assert!(acc.last_error.is_none());
         let merged = acc.credentials.clone().unwrap();
         assert_eq!(merged.access_token.as_deref(), Some("rotated-access"));
         assert_eq!(merged.refresh_token, saved.refresh_token);
@@ -5931,17 +6598,18 @@ mod account_switch_tests {
     async fn codex_switch_stops_if_the_target_is_disabled_or_gone_after_refresh() {
         let acc = account("target", ProviderKind::Codex);
         let store = Store::test_fixture(PersistedStore { accounts: vec![acc.clone()], ..Default::default() });
-        let refresh = || store.merge_sync_result_guarded(&acc, acc.credentials.as_ref(), true);
-        assert!(codex_switch_target(refresh().await.unwrap()).is_ok());
+        let refresh = async || store.merge_sync_result_guarded(&acc, acc.credentials.as_ref(), true).await.unwrap()
+            .is_some_and(|a| validate_switch_target(&a, ProviderKind::Codex).is_ok());
+        assert!(refresh().await);
         store.update_account(&acc.id, |a| a.enabled = false).await.unwrap();
-        assert!(codex_switch_target(refresh().await.unwrap()).is_err());
+        assert!(!refresh().await);
         store.delete_account(&acc.id).await.unwrap();
-        assert!(codex_switch_target(refresh().await.unwrap()).is_err());
+        assert!(!refresh().await);
         std::fs::remove_file(store.store_path()).unwrap();
     }
 
-    #[test]
-    fn antigravity_target_requires_an_enabled_antigravity_account_with_credentials() {
+    #[tokio::test]
+    async fn antigravity_target_requires_an_enabled_antigravity_account_with_credentials() {
         let p = ProviderKind::Antigravity;
         let mut acc = account("target", p);
         assert!(validate_switch_target(&acc, p).is_ok());
@@ -5951,6 +6619,48 @@ mod account_switch_tests {
         acc.enabled = true;
         acc.credentials = None;
         assert!(validate_switch_target(&acc, p).is_err());
+        acc.credentials = Some(AccountCredentials::default());
+        let store = Store::test_fixture(PersistedStore { accounts: vec![acc], ..Default::default() });
+        let (client, locks) = (Client::new(), AccountLocks::default());
+        let manual = || sync_switch_target(&store, &client, &locks, "target", p, true);
+        std::fs::create_dir(store.store_path()).unwrap();
+        assert_ne!(manual().await.unwrap_err(), "login_rejected", "the failed save must stop activation");
+        std::fs::remove_dir(store.store_path()).unwrap();
+        assert_eq!(manual().await.unwrap_err(), "login_rejected");
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_deadline_only_limits_the_usage_probe() {
+        let mut a = account("target", ProviderKind::Codex);
+        a.credentials.as_mut().unwrap().expires_at = Some(Utc::now().timestamp() + 3600);
+        for rejected in [false, true] {
+            let mut calls = Vec::new();
+            refresh_switch_target(&mut a, tokio::time::Instant::now() + Duration::from_millis(10), |a, rotate| {
+                calls.push(rotate);
+                Box::pin(async move {
+                    if !rejected || rotate { tokio::time::sleep(Duration::from_millis(30)).await; }
+                    a.last_error = (!rotate).then(|| "HTTP 401".into());
+                })
+            }).await;
+            assert_eq!(calls, if rejected { vec![false, true] } else { vec![false] });
+            assert_eq!(a.last_error.as_deref(), (!rejected).then_some("timeout"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_spare_checks_are_spaced_but_regular_refreshes_are_not() {
+        let mut a = account("failed", ProviderKind::Claude);
+        a.source = AccountSource::Manual;
+        a.credentials = None;
+        a.last_error = Some("timeout".into());
+        let start = (tokio::time::Instant::now(), Utc::now() - chrono::Duration::minutes(2));
+        let attempts = StdMutex::new(HashMap::from([(a.id.clone(), start)]));
+        let store = Store::test_fixture(PersistedStore::default());
+        for (mode, extra) in [(providers::SyncMode::Reset, true), (providers::SyncMode::Auto, true), (providers::SyncMode::Auto, false)] {
+            sync_locked(&store, &Client::new(), &attempts, a.clone(), mode, false, extra).await;
+            assert_eq!(attempts.lock().unwrap()[&a.id] == start, extra);
+        }
     }
 
     #[test]
@@ -5968,12 +6678,12 @@ mod account_switch_tests {
 
         let accounts = vec![codex_ov, claude_norm, claude_ov];
         let mut attempts = HashMap::new();
-        assert!(select_due_overage_account_ids(&accounts, &attempts, (t0, w0), (t0 + Duration::from_secs(60), w0 + chrono::Duration::seconds(60))).is_empty());
+        assert!(select_due_overage_account_ids(&accounts, None, None, &attempts, (t0, w0), (t0 + Duration::from_secs(60), w0 + chrono::Duration::seconds(60))).is_empty());
         let at_2m = (t0 + Duration::from_secs(120), w0 + chrono::Duration::seconds(120));
-        assert_eq!(select_due_overage_account_ids(&accounts, &attempts, (t0, w0), at_2m), vec!["codex-overage"]);
+        assert_eq!(select_due_overage_account_ids(&accounts, None, None, &attempts, (t0, w0), at_2m), vec!["codex-overage"]);
         attempts.insert("codex-overage".into(), at_2m);
         let at_5m = (t0 + Duration::from_secs(300), w0 + chrono::Duration::seconds(300));
-        assert_eq!(select_due_overage_account_ids(&accounts, &attempts, (t0, w0), at_5m), vec!["codex-overage", "claude-overage"]);
+        assert_eq!(select_due_overage_account_ids(&accounts, None, None, &attempts, (t0, w0), at_5m), vec!["codex-overage", "claude-overage"]);
         assert!(is_interval_elapsed(t0, w0, Duration::from_secs(1800), t0 + Duration::from_secs(10), w0 + chrono::Duration::hours(3)));
         assert!(is_interval_elapsed(t0, w0, Duration::from_secs(1800), t0 + Duration::from_secs(1800), w0 - chrono::Duration::hours(1)));
     }
@@ -6108,6 +6818,10 @@ mod account_switch_tests {
         acc.billing.next_renewal_date = Some("2026-12-31".into());
         let end = advisor::subscription_end_at(&acc.billing, Utc::now()).unwrap();
         let now = end - chrono::Duration::minutes(1);
+        acc.billing.renewal_source = Some("api".into());
+        acc.billing.subscription_ends_at = Some(now);
+        assert!(spare_subscription_ended(&acc.billing, now));
+        assert_eq!(advisor::subscription_end_at(&acc.billing, now), Some(end));
         acc.windows = vec![qwin("seven_day", "Weekly (7d)", Some(604_800), 65.0, Some(end + chrono::Duration::days(5)))];
         acc.api_banked_resets = vec![credit("later", "Reset", end + chrono::Duration::minutes(3), "claude_api", Some("grant"), &["seven_day"])];
         let mut store = PersistedStore { accounts: vec![acc], ..Default::default() };
@@ -6308,6 +7022,511 @@ mod account_switch_tests {
         assert_eq!(uuid::Uuid::parse_str(&rid1).unwrap().get_version_num(), 4);
     }
 
+    fn switching_store(provider: ProviderKind, threshold_percent: u8, pct: f64) -> PersistedStore {
+        let mut accounts = vec![];
+        for (id, rem) in [("active", pct), ("spare", 80.0)] {
+            let mut a = account(id, provider);
+            a.last_synced_at = Some(Utc::now());
+            a.credentials.as_mut().unwrap().expires_at = None;
+            a.credentials.as_mut().unwrap().external_account_id = Some(id.into());
+            a.email = Some(format!("{id}@example.test"));
+            a.windows = vec![qwin("weekly", "Weekly", Some(604_800), rem, None)];
+            accounts.push(a);
+        }
+        PersistedStore {
+            accounts, auto_failover: AutoFailoverSettings { enabled: true, codex: true, claude: true, antigravity: true, threshold_percent },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_threshold_is_strict_on_patch_and_compatible_on_disk() {
+        let old: AutoFailoverSettings = serde_json::from_value(json!({"enabled":true,"claude":true})).unwrap();
+        assert!(old.provider_enabled(ProviderKind::Claude) && !old.codex && !old.antigravity);
+        assert_eq!(old.threshold_percent, 1);
+        assert!(!AutoFailoverSettings::default().any_provider_enabled());
+        let store = Store::test_fixture(PersistedStore::default());
+        for pct in SWITCH_THRESHOLDS {
+            let body = json!({"enabled":true,"codex":true,"claude":false,"antigravity":true,"threshold_percent":pct});
+            let saved = store.update_auto_failover(serde_json::from_value(body.clone()).unwrap()).await.unwrap();
+            assert_eq!(serde_json::to_value(saved).unwrap(), body);
+            let old_body = json!({"enabled":true,"claude":true});
+            assert_eq!(store.update_auto_failover(serde_json::from_value(old_body).unwrap()).await.unwrap().threshold_percent, pct);
+            store.set_auto_failover_codex(true).await.unwrap();
+            let s = store.snapshot().await;
+            assert!(s.auto_failover_codex && s.auto_failover.claude && s.auto_failover.antigravity);
+            assert_eq!(advisor::build_dashboard(&s, NewsSnapshot::default(), "en").auto_failover.threshold_percent, pct);
+        }
+        for (bad, expected) in [(-1, 0), (2, 1), (4, 3), (9, 5), (999, 10)] {
+            let cfg: AutoFailoverSettings = serde_json::from_value(json!({"threshold_percent":bad})).unwrap();
+            assert_eq!(cfg.threshold_percent, expected);
+        }
+        for bad in [json!(null), json!(false), json!("5"), json!(4.9), json!(-1), json!(2), json!(15)] {
+            let body = json!({"enabled":false,"threshold_percent":bad});
+            assert!(serde_json::from_value::<AutoFailoverPatch>(body.clone()).is_err());
+            assert!(serde_json::from_value::<PrefsPatchReq>(json!({"auto_failover":body})).is_err());
+        }
+        let store = Arc::new(store);
+        let route = SwitchSettings { store: store.clone(), lang: "en", checks: Default::default() };
+        let patch = async |body: serde_json::Value| {
+            use axum::handler::Handler;
+            let request = axum::http::Request::patch("/api/auto-failover")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string())).unwrap();
+            patch_auto_failover.call(request, route.clone()).await
+        };
+        assert_eq!(patch(json!({"enabled":false})).await.status(), StatusCode::OK);
+        let response = patch(json!({"threshold_percent":0})).await;
+        let saved: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 512).await.unwrap()).unwrap();
+        assert_eq!(saved, json!({"enabled":false,"codex":true,"antigravity":true,"claude":true,"threshold_percent":0}));
+        assert_eq!(patch(json!({"threshold_percent":7,"enabled":true})).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::to_value(store.snapshot().await.auto_failover).unwrap(), saved);
+        let mut malformed = serde_json::to_value(switching_store(ProviderKind::Codex, 5, 1.)).unwrap();
+        malformed["auto_failover"]["enabled"] = json!("oops");
+        malformed["switch_audit"] = json!([null, {"broken":true}]);
+        let recovered: PersistedStore = serde_json::from_value(malformed).unwrap();
+        assert!(!recovered.auto_failover.enabled && recovered.accounts.len() == 2 && recovered.switch_audit.is_empty());
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn switch_wait_and_confirmation_depend_on_displayed_zero_and_login() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Codex, 5, 0.4);
+        let a = &mut s.accounts[0];
+        assert!(validate_suggestion(a, None).is_ok());
+        let mut worker = SwitchWorker::default();
+        worker.observe(&a.id, Some(1), now);
+        worker.observe(&a.id, Some(1), now + chrono::Duration::minutes(5));
+        assert!(worker.can_wait(&a.id, now + chrono::Duration::minutes(9)));
+        assert!(!worker.can_wait(&a.id, now + chrono::Duration::minutes(10)));
+        assert!(worker.can_wait("different", now + chrono::Duration::minutes(10)));
+        assert!(!wait_for_turn(a, 1, now, None));
+        for secs in [600, 601] {
+            a.credentials.as_mut().unwrap().expires_at = Some(now.timestamp() + secs);
+            assert_eq!(can_skip_slow_refresh(a, now), secs > 600);
+        }
+        let mut live = a.credentials.clone().unwrap();
+        live.expires_at = Some(now.timestamp() + 3600);
+        assert!(wait_for_turn(a, 1, now, Some(&live)));
+        a.credentials.as_mut().unwrap().expires_at = Some(now.timestamp() + 3600);
+        assert!(wait_for_turn(a, 1, now, None));
+        for provider in SWITCH_PROVIDERS {
+            a.provider = provider;
+            assert!(!wait_for_turn(a, 0, now, None));
+            assert!(wait_for_turn(a, 1, now, None));
+        }
+        a.windows[0].remaining_percent = Some(0.);
+        assert!(validate_suggestion(a, None).is_err());
+        a.last_error = Some("timeout".into());
+        assert!(validate_suggestion(a, None).is_ok());
+        a.last_error = Some("HTTP 401".into());
+        assert!(validate_suggestion(a, None).is_err());
+        assert_eq!(switch_body("pro-02@x", "0%", Some("pro@y"), Some(87.9), Some("Restart")), "pro-02 (0%) → pro (88%)\nRestart");
+        assert_eq!(switch_body("pro@x", "4%", Some("pro@y"), None, None), "pro@x (4%) → pro@y");
+        assert_eq!(switch_label("team/1\nname", std::iter::empty()), "team/1 name");
+        for lang in ["ko", "en"] { assert_ne!(switch_note(FAILOVER_CANCELLED, lang), FAILOVER_CANCELLED); }
+        assert!(switch_note("restart_pending", "en").contains("background"));
+        assert!(switch_note("reopen_claude", "ko").contains("다시"));
+    }
+
+    #[test]
+    fn live_switch_signals_obey_consent_and_both_clocks() {
+        let mut s = switching_store(ProviderKind::Codex, 1, 60.);
+        let p = ProviderKind::Codex;
+        let mut signal = LimitSignal { id: "active".into(), model: Some("spark"), remaining: Some(11) };
+        assert!(signal_enabled(&s, p, &signal));
+        signal.remaining = Some(12);
+        assert!(!signal_enabled(&s, p, &signal));
+        signal.remaining = None;
+        s.auto_failover.enabled = false;
+        s.notifications.enabled = true;
+        assert!(signal_enabled(&s, p, &signal));
+        s.accounts[1].enabled = false;
+        assert!(!signal_enabled(&s, p, &signal));
+        s.accounts[1].enabled = true;
+        s.notifications.enabled = false;
+        assert!(!signal_enabled(&s, p, &signal));
+        s.auto_failover.enabled = true;
+        s.accounts[0].enabled = false;
+        assert!(!signal_enabled(&s, p, &signal));
+        let now = (tokio::time::Instant::now(), Utc::now());
+        let minute = Duration::from_secs(60);
+        assert_eq!(remaining_delay(now, minute, (now.0, now.1 + chrono::Duration::hours(1))), Duration::ZERO);
+        assert_eq!(remaining_delay(now, minute, (now.0 + minute, now.1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn switch_limit_uses_the_displayed_meter_and_ignores_unrelated_or_unknown_windows() {
+        let now = Utc::now();
+        for threshold in SWITCH_THRESHOLDS {
+            for (extra, trips) in [(0.0, true), (0.49, threshold > 0), (0.5, false)] {
+                let mut s = switching_store(ProviderKind::Codex, threshold, f64::from(threshold) + extra);
+                let mut unknown = qwin("five_hour", "Session", Some(18_000), 0.0, None);
+                (unknown.remaining_percent, unknown.used_percent) = (None, None);
+                s.accounts[0].windows.extend([unknown, qwin("spark", "Spark weekly", Some(604_800), 0.0, None)]);
+                assert_eq!(model_limit(&s, "active", now, None).map(|m| m.percent), trips.then_some(threshold));
+                s.accounts[0].windows[0].resets_at = Some(now);
+                s.accounts[0].windows[1].used_percent = Some(100.0);
+                assert!(model_limit(&s, "active", now, None).is_none());
+                s.accounts[0].windows[1].remaining_percent = Some(0.0);
+                assert_eq!(model_limit(&s, "active", now, None).unwrap().percent, 0);
+            }
+        }
+        let mut s = switching_store(ProviderKind::Claude, 10, 6.0);
+        s.auto_failover.claude = false;
+        assert!(!has_failover_candidate(&s, now));
+        s.accounts[0].windows[0].remaining_percent = Some(1.49);
+        assert!(has_failover_candidate(&s, now));
+        s.accounts.truncate(1);
+        assert!(!has_failover_candidate(&s, now));
+
+    }
+
+    #[test]
+    fn switch_limit_selects_a_usable_antigravity_pool_before_applying_the_threshold() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Antigravity, 5, 4.0);
+        s.accounts[0].windows = vec![
+            qwin("gemini", "Gemini 5h", Some(18_000), 4.0, None),
+            qwin("claude", "Claude weekly", Some(604_800), 5.5, None),
+        ];
+        assert!(model_limit(&s, "active", now, None).is_none());
+        s.accounts[0].windows[1].remaining_percent = Some(5.49);
+        let low = model_limit(&s, "active", now, None).unwrap();
+        assert_eq!(low.percent, 5);
+        assert_eq!(switch_report_key(low), ("claude".into(), 0));
+        assert_eq!(routing::antigravity_windows(&s.accounts[0].windows, 5, now).1.unwrap().id, "claude");
+        s.accounts[0].windows[1].resets_at = Some(now);
+        assert!(model_limit(&s, "active", now, None).is_none());
+        s.accounts[0].windows = vec![qwin("agy-m-0", "Gemini Pro", None, 3., None)];
+        assert_eq!(switch_report_key(model_limit(&s, "active", now, None).unwrap()).0, "Gemini Pro");
+        s.accounts[0].windows.push(qwin("agy-0-1-gemini-session", "Gemini Session", Some(18000), 60., None));
+        assert!(model_limit(&s, "active", now, None).is_none());
+    }
+
+    #[test]
+    fn switch_backup_respects_the_selected_pool_and_cannot_bounce_between_low_accounts() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Antigravity, 10, 0.0);
+        s.accounts[1].windows = vec![
+            qwin("gemini", "Gemini 5h", Some(18_000), 3.0, None),
+            qwin("claude", "Claude weekly", Some(604_800), 8.0, None),
+        ];
+        let dash = advisor::build_dashboard_at(&s, NewsSnapshot::default(), "en", now);
+        let active = dash.accounts.iter().find(|a| a.id == "active").unwrap();
+        let pick = |pct| select_failover_backup(BackupRule::new(10, pct), &dash.accounts, active, &[], now);
+        assert_eq!(pick(0).unwrap().id, "spare");
+        assert!(pick(1).is_none());
+        assert!(pick(7).is_none());
+    }
+
+    #[test]
+    fn switch_checks_specific_models_and_every_usable_pool() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Codex, 5, 80.0);
+        s.accounts[0].windows.push(qwin("codex-add-spark", "Spark weekly", Some(604800), 0.4, None));
+        assert!(model_limit(&s, "active", now, None).is_none());
+        let spark = model_limit(&s, "active", now, Some("spark")).unwrap();
+        assert_eq!(spark.display(), "<1%");
+        let mut dash = advisor::build_dashboard_at(&s, NewsSnapshot::default(), "en", now);
+        dash.auto_failover.threshold_percent = 0;
+        let active = dash.accounts.iter().find(|a| a.id == "active").unwrap();
+        assert_eq!(routing::switch_display(active.provider, &active.windows, active.session_5h_mode, &dash.auto_failover, Some("spark")), "<1%");
+        assert_eq!(switch_report_key(spark).0, "codex-add-spark");
+        let claude = switching_store(ProviderKind::Claude, 10, 5.0);
+        let shared = model_limit(&claude, "active", now, Some("sonnet")).unwrap();
+        assert_ne!(switch_report_key(shared), switch_report_key(spark));
+        let spare = |provider, windows: &[QuotaWindow], model| routing::spare_remaining(provider, windows, Some(Session5hMode::Capped), model, now);
+        assert_eq!(spare(ProviderKind::Codex, &s.accounts[0].windows, Some("spark")), Some(0.4));
+        assert_eq!(spare(ProviderKind::Claude, &s.accounts[1].windows, None), None);
+        let a = &mut s.accounts[0];
+        a.windows[0].remaining_percent = Some(0.);
+        assert_eq!(spare(a.provider, &a.windows, Some("spark")), Some(0.));
+        assert!(validate_suggestion(a, Some("spark")).is_err());
+        assert!(validate_suggestion(a, None).is_err());
+        a.windows[0].remaining_percent = Some(80.);
+        a.windows[1].remaining_percent = Some(0.);
+        assert!(validate_suggestion(a, Some("spark")).is_err());
+        let mut meters = vec![
+            qwin("gemini-session", "Gemini session", Some(18000), 7.0, None),
+            qwin("3p-weekly", "Claude weekly", Some(604800), 40.0, None),
+            qwin("agy-m-1", "Claude model", None, 0.0, None),
+        ];
+        // A model bucket stands in for a missing session, never for a reported session.
+        assert_eq!(spare(ProviderKind::Antigravity, &meters, None), Some(7.0));
+        meters.push(qwin("3p-session", "Claude session", Some(18000), 100., None));
+        assert_eq!(spare(ProviderKind::Antigravity, &meters, None), Some(40.0));
+        meters[1].resets_at = Some(now);
+        assert_eq!(spare(ProviderKind::Antigravity, &meters, None), Some(7.0));
+        meters[1].remaining_percent = Some(100.0);
+        assert_eq!(spare(ProviderKind::Antigravity, &meters, None), Some(100.0));
+        assert!(!BackupRule::new(10, 1).eligible(ProviderKind::Codex, Some(8.0), &[], now));
+        assert!(BackupRule::new(10, 0).eligible(ProviderKind::Codex, Some(8.0), &[], now));
+    }
+
+    #[test]
+    fn switch_identity_and_emergency_order_are_independent_of_burn_ties() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Codex, 10, 0.0);
+        let mut other = s.accounts[1].clone();
+        other.id = "other".into();
+        other.email = Some("other@example.test".into());
+        s.accounts.push(other);
+        assert_eq!(advisor::resolve_active_codex_account_id(&s.accounts, "spare", None), None);
+        assert_eq!(advisor::resolve_active_codex_account_id(&s.accounts, "spare", Some("other@example.test")).as_deref(), Some("other"));
+        let mut duplicates = s.accounts.clone();
+        duplicates[2].email = Some("SPARE@example.test".into());
+        duplicates[1].last_synced_at = Some(now - chrono::Duration::hours(1));
+        assert_eq!(advisor::resolve_active_codex_account_id(&duplicates, "spare", None).as_deref(), Some("other"));
+        assert!(same_login(&duplicates, &duplicates[1], Some("other")));
+        assert!(!same_login(&s.accounts, &s.accounts[1], Some("other")));
+        for provider in [ProviderKind::Codex, ProviderKind::Claude] {
+            let mut cards = switching_store(provider, 5, 4.);
+            cards.accounts[1] = cards.accounts[0].clone();
+            cards.accounts[1].id = "alias".into();
+            cards.manual_switch_holds.insert(provider, "alias".into());
+            assert!(same_login(&cards.accounts, &cards.accounts[1], Some("active")));
+            assert!(model_limit(&cards, "active", now, None).is_none());
+        }
+        let mut d = advisor::build_dashboard_at(&s, NewsSnapshot::default(), "en", now);
+        let cur = d.accounts.iter().find(|a| a.id == "active").unwrap().clone();
+        d.accounts.retain(|a| a.id != "active");
+        d.accounts[0].windows[0].remaining_percent = Some(9.0);
+        d.accounts[0].burn_score = 100.0;
+        d.accounts[1].burn_score = 1.0;
+        let pick = |a: &[PublicAccount]| select_failover_backup(BackupRule::new(10, 0), a, &cur, &[], now).unwrap().id.clone();
+        assert_eq!(pick(&d.accounts), d.accounts[0].id);
+        d.accounts[0].windows[0].remaining_percent = Some(80.0);
+        d.accounts[0].burn_score = 1.0;
+        assert_eq!(pick(&d.accounts), d.accounts[0].id);
+        let mut a = d.accounts[0].clone();
+        a.provider = ProviderKind::Claude;
+        a.id = "claude-oauth-1".into();
+        let mut b = a.clone();
+        b.id = "claude-oauth-2".into();
+        assert!(distinct_spare(&b, &a, now));
+        b.billing.auto_renew = false;
+        b.billing.renewal_source = Some("api".into());
+        b.billing.subscription_ends_at = Some(now);
+        assert!(!distinct_spare(&b, &a, now));
+    }
+
+    #[tokio::test]
+    async fn switch_cooldown_and_report_delivery_survive_restart_and_clock_changes() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Codex, 5, 3.0);
+        let provider = ProviderKind::Codex;
+        let mut event = AccountSwitchAuditRecord { provider, timestamp: now, outcome: "switched".into(), verified: true,
+            from_account_id: Some("active".into()), to_account_id: Some("spare".into()), from_label: None, to_label: None,
+            reason: Some("auto_failover".into()) };
+        s.push_switch_audit(event.clone());
+        assert_eq!(remaining_pause(&s, provider, now - chrono::Duration::days(1), None), SWITCH_PAUSE);
+        assert_eq!(remaining_pause(&s, provider, now + chrono::Duration::seconds(299), Some(1)), Duration::from_secs(1));
+        assert_eq!(remaining_pause(&s, provider, now + chrono::Duration::seconds(300), None), Duration::ZERO);
+        s.notifications.enabled = false;
+        s.auto_failover.enabled = false;
+        let store = Store::test_fixture(s);
+        store.set_auto_failover_codex(true).await.unwrap();
+        assert!(!store.read_arc().auto_failover_enabled(ProviderKind::Claude));
+        event.outcome = "skipped".into();
+        event.reason = Some("auto_failover: no_backup".into());
+        event.verified = false;
+        let key = |delta| Some(("main".to_owned(), now.timestamp() + delta));
+        assert!(!store.record_switch(event.clone(), false, key(7200)).await.unwrap());
+        store.update_notifications(NotificationSettings::default()).await.unwrap();
+        assert!(store.record_switch(event.clone(), false, key(7250)).await.unwrap());
+        assert!(!store.record_switch(event.clone(), false, key(7300)).await.unwrap());
+        assert_eq!(store.read_arc().switch_audit.len(), 2);
+        store.update_account("active", |a| a.windows[0].remaining_percent = Some(50.0)).await.unwrap();
+        release_recovered_switch_holds(&store, ProviderKind::Codex).await;
+        assert!(!store.record_switch(event, false, key(7300)).await.unwrap());
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn switch_poll_requires_an_active_login_near_the_threshold_and_a_spare() {
+        let start = (tokio::time::Instant::now(), Utc::now());
+        let next = |secs| remaining_delay(start, Duration::from_secs(60), (start.0 + Duration::from_secs(secs), start.1));
+        assert_eq!(next(59), Duration::from_secs(1));
+        assert_eq!(next(60), Duration::ZERO);
+        for (provider, secs) in [(ProviderKind::Codex, 120), (ProviderKind::Claude, 300), (ProviderKind::Antigravity, 120)] {
+            let s = switching_store(provider, 10, 20.49);
+            let mut d = advisor::build_dashboard_at(&s, NewsSnapshot::default(), "en", start.1);
+            let due = |d: &DashboardResponse, elapsed: u64| {
+                let now = (start.0 + Duration::from_secs(elapsed), start.1 + chrono::Duration::seconds(elapsed as i64));
+                select_due_overage_account_ids(&s.accounts, Some(d), None, &HashMap::new(), start, now)
+            };
+            assert!(due(&d, secs).is_empty());
+            let idx = d.accounts.iter().position(|a| a.id == "active").unwrap();
+            d.accounts[idx].is_active_local = true;
+            assert!(due(&d, secs - 1).is_empty());
+            assert_eq!(due(&d, secs), ["active"]);
+            d.auto_failover.enabled = false;
+            assert!(due(&d, secs).is_empty());
+            d.auto_failover.enabled = true;
+            d.accounts[idx].windows[0].remaining_percent = Some(20.5);
+            assert!(due(&d, secs).is_empty());
+            d.accounts[idx].windows[0].remaining_percent = Some(5.0);
+            d.accounts[1 - idx].last_error = Some("HTTP 401".into());
+            assert!(due(&d, secs).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_rejection_survives_429_until_usage_recovers_or_signal_expires() {
+        let p = ProviderKind::Claude;
+        let mut s = switching_store(p, 5, 80.);
+        let at = Utc::now();
+        s.accounts[0].last_error = Some("HTTP 429".into());
+        s.accounts[0].last_synced_at = Some(at - chrono::Duration::hours(2));
+        let marks = [LimitMark { provider: p, id: "active".into(), model: None, seen: at, until: at + chrono::Duration::minutes(30) }];
+        let limit = |t| model_limit(&with_marks(Arc::new(s.clone()), &marks, t), "active", t, None).map(|m| m.percent);
+        assert_eq!(limit(at), Some(0));
+        assert!(limit(at + chrono::Duration::minutes(30)).is_none());
+        let seen = with_marks(Arc::new(s.clone()), &marks, at);
+        let check = VerifiedSwitch { wait_for_idle: false, policy: Some(&seen), marks: &marks, from: "active", target: &s.accounts[1], model: None };
+        let store = Store::test_fixture(s.clone());
+        let allowed = || guard_failover_activation(&store, &s.accounts[1], Some(&check));
+        assert!(allowed().await.is_ok());
+        store.update_account("active", |a| { a.last_error = None; a.last_synced_at = Some(Utc::now()); }).await.unwrap();
+        assert!(allowed().await.is_err());
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[test]
+    fn a_used_up_limit_stays_with_its_login_until_it_resets_or_a_reading_shows_more() {
+        let (p, at) = (ProviderKind::Claude, Utc::now());
+        let second = chrono::Duration::seconds(1);
+        let mut s = switching_store(p, 1, 80.);
+        let mut marks = vec![];
+        mark_limit(&mut marks, p, "spare", Some("fable"), Some(at + second * 90), at);
+        mark_limit(&mut marks, p, "spare", None, None, at + second);
+        assert_eq!(marks.len(), 1, "the later reports of the same stop say less");
+        let mut codex = vec![];
+        for model in [Some("spark"), Some("spark"), None] { mark_limit(&mut codex, ProviderKind::Codex, "spare", model, None, at); }
+        assert_eq!(codex.iter().map(|m| m.model).collect::<Vec<_>>(), [Some("spark"), None], "Spark has its own limit");
+        let left = |s: &PersistedStore, model, t| {
+            let s = with_marks(Arc::new(s.clone()), &marks, t);
+            routing::spare_remaining(p, &s.accounts[1].windows, Some(s.accounts[1].session_5h_mode()), model, t)
+        };
+        s.accounts[1].last_synced_at = Some(at - second);
+        assert_eq!([left(&s, None, at), left(&s, Some("fable"), at), left(&s, Some("fable"), at + second * 90)], [Some(80.), Some(0.), Some(80.)]);
+        s.accounts[1].last_synced_at = Some(at + second);
+        assert_eq!(left(&s, Some("fable"), at), Some(0.), "this reading does not show the limit");
+        s.accounts[1].windows.push(qwin("seven_day_fable", "Fable Weekly", Some(604_800), 40., None));
+        assert_eq!(left(&s, Some("fable"), at), Some(40.));
+        s.auto_failover.enabled = false;
+        s.accounts[1].last_synced_at = None;
+        assert_eq!(left(&s, Some("fable"), at), Some(40.), "manual mode only knows readings");
+    }
+
+    #[tokio::test]
+    async fn switch_guard_honours_reserve_early_minimum_and_manual_choices() {
+        let now = Utc::now();
+        let p = ProviderKind::Codex;
+        let mut s = switching_store(p, 10, 9.0);
+        s.protected_capacity.push(ProtectedCapacityPolicy { provider: p, protected_pct: 7.0, protected_until: None, note: None });
+        s.accounts[1].windows[0].remaining_percent = Some(26.99);
+        let target = s.accounts[1].clone();
+        let store = Store::test_fixture(s);
+        let check = VerifiedSwitch { wait_for_idle: false, policy: None, marks: &[], from: "active", target: &target, model: None };
+        let mut changed = target.clone();
+        changed.credentials.as_mut().unwrap().access_token = Some("new".into());
+        assert!(guard_failover_activation(&store, &changed, Some(&check)).await.is_err());
+        let allowed = || guard_failover_activation(&store, &target, Some(&check));
+        assert!(allowed().await.is_err());
+        store.update_account("spare", |a| a.windows[0].remaining_percent = Some(27.0)).await.unwrap();
+        assert!(allowed().await.is_ok());
+        store.update_account("spare", |a| a.email = Some("replaced@example.test".into())).await.unwrap();
+        assert!(allowed().await.is_err());
+        store.update_account("spare", |a| a.email.clone_from(&target.email)).await.unwrap();
+        let mut record = AccountSwitchAuditRecord { timestamp: now, provider: p, from_account_id: None, from_label: None,
+            to_account_id: Some("active".into()), to_label: None, outcome: "switched".into(), reason: Some("remote".into()), verified: true };
+        let hold = should_hold_manual_switch(&store.account_by_id("active").await.unwrap(), 10, now);
+        assert!(hold);
+        store.record_switch(record.clone(), hold, None).await.unwrap();
+        assert!(allowed().await.is_err());
+        for rem in [1.0, 10.49, 11.0, 9.0] {
+            store.update_account("active", |a| a.windows[0].remaining_percent = Some(rem)).await.unwrap();
+            release_recovered_switch_holds(&store, ProviderKind::Codex).await;
+            assert_eq!(allowed().await.is_ok(), rem == 9.0);
+        }
+        record.reason = Some("telegram".into());
+        store.record_switch(record, true, None).await.unwrap();
+        store.update_account("active", |a| a.windows[0].remaining_percent = Some(0.49)).await.unwrap();
+        assert!(allowed().await.is_err(), "<1% is not zero");
+        store.update_account("active", |a| a.windows[0].remaining_percent = Some(0.0)).await.unwrap();
+        for (rem, expected) in [(12.0, false), (12.1, true)] {
+            store.update_account("spare", |a| a.windows[0].remaining_percent = Some(rem)).await.unwrap();
+            assert_eq!(allowed().await.is_ok(), expected);
+        }
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn switched_spark_hold_tracks_its_own_recovery_across_restart() {
+        let p = ProviderKind::Codex;
+        let mut s = switching_store(p, 5, 80.);
+        s.accounts[0].windows.push(qwin("codex-add-spark", "Spark weekly", Some(604800), 4., None));
+        s.manual_switch_holds.insert(p, "active".into());
+        s.held_models.insert(p, "spark".into());
+        let store = Store::test_fixture(s);
+        store.update_account("active", |a| a.label = "held".into()).await.unwrap();
+        let restored = Store::test_fixture(serde_json::from_slice(&std::fs::read(store.store_path()).unwrap()).unwrap());
+        release_recovered_switch_holds(&restored, p).await;
+        assert!(model_limit(&restored.read_arc(), "active", Utc::now(), Some("spark")).is_none());
+        let alert = AccountSwitchAuditRecord { provider: p, timestamp: Utc::now(), outcome: "skipped".into(), verified: false,
+            from_account_id: Some("active".into()), to_account_id: None, from_label: None, to_label: None,
+            reason: Some("auto_failover: no_backup".into()) };
+        let key = Some(("codex-add-spark".into(), 0));
+        assert!(restored.record_switch(alert.clone(), false, key.clone()).await.unwrap());
+        release_recovered_switch_holds(&restored, p).await;
+        assert!(!restored.record_switch(alert, false, key).await.unwrap());
+        restored.update_account("active", |a| a.windows[1].remaining_percent = Some(80.)).await.unwrap();
+        release_recovered_switch_holds(&restored, p).await;
+        assert!(restored.read_arc().manual_switch_holds.is_empty());
+        for st in [store, restored] { std::fs::remove_file(st.store_path()).unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn switch_reports_are_once_per_account_outcome_and_window_even_across_restart() {
+        let now = Utc::now();
+        let mut s = switching_store(ProviderKind::Codex, 5, 5.0);
+        let store = Store::test_fixture(s.clone());
+        let record = |at| AccountSwitchAuditRecord { timestamp: at, provider: ProviderKind::Codex,
+            from_account_id: Some("active".into()), from_label: Some("Work".into()), to_account_id: None, to_label: None,
+            outcome: "skipped".into(), reason: Some("auto_failover: no_backup".into()), verified: false };
+        let key = |s: &PersistedStore| Some(switch_report_key(model_limit(s, "active", now, None).unwrap()));
+        assert!(store.record_switch(record(now), false, key(&s)).await.unwrap());
+        s.accounts[0].windows[0].remaining_percent = Some(0.0);
+        s.accounts[0].windows[0].resets_at = Some(now + chrono::Duration::hours(5));
+        assert!(!store.record_switch(record(now), false, key(&s)).await.unwrap());
+        let restored = Store::test_fixture(serde_json::from_slice(&std::fs::read(store.store_path()).unwrap()).unwrap());
+        let later = now + chrono::Duration::hours(7);
+        assert!(!restored.record_switch(record(later), false, key(&s)).await.unwrap());
+        s.accounts[0].windows[0].resets_at = Some(later + chrono::Duration::days(7));
+        assert!(restored.record_switch(record(later), false, key(&s)).await.unwrap());
+        let status = restored.snapshot().await.auto_failover_status_summary();
+        assert_eq!(status.recent_events, [record(later), record(now)]);
+        let mut failed = record(later);
+        failed.outcome = "failed".into();
+        failed.reason = Some("auto_failover: login".into());
+        assert!(restored.record_switch(failed.clone(), false, key(&s)).await.unwrap());
+        assert!(!restored.record_switch(failed.clone(), false, key(&s)).await.unwrap());
+        assert_eq!(restored.snapshot().await.auto_failover_status_summary().recent_events[0], failed);
+        assert!(!restored.record_switch(record(later), false, key(&s)).await.unwrap());
+        assert_eq!(restored.snapshot().await.auto_failover_status_summary().recent_events[0].outcome, "skipped");
+        let mut retry = failed;
+        retry.to_account_id = Some("spare".into());
+        for i in 1..=2 {
+            retry.timestamp = later + chrono::Duration::minutes(2 * i);
+            assert!(!restored.record_switch(retry.clone(), false, key(&s)).await.unwrap());
+        }
+        assert_eq!(restored.read_arc().switch_audit.back().unwrap().timestamp, retry.timestamp);
+        for st in [store, restored] { std::fs::remove_file(st.store_path()).unwrap(); }
+    }
+
     #[tokio::test]
     async fn failover_rechecks_the_saved_policy_and_current_backup_before_activation() {
         let provider = ProviderKind::Codex;
@@ -6315,9 +7534,14 @@ mod account_switch_tests {
         backup.windows = vec![qwin("weekly", "Weekly (7d)", Some(604_800), 50.0, None)];
         let mut active = account("active", provider);
         active.windows = vec![qwin("weekly", "Weekly (7d)", Some(604_800), 0.0, None)];
-        let settings = AutoFailoverSettings { enabled: true, codex: true, claude: true, antigravity: false };
+        let settings = AutoFailoverSettings { enabled: true, codex: true, claude: true, antigravity: false, ..Default::default() };
+        active.last_synced_at = Some(Utc::now() - chrono::Duration::days(1));
+        active.last_error = Some("HTTP 429".into());
+        backup.last_synced_at = Some(Utc::now());
+        backup.credentials.as_mut().unwrap().expires_at = None;
         let store = Store::test_fixture(PersistedStore { accounts: vec![active, backup.clone()], auto_failover: settings.clone(), ..Default::default() });
-        let check = || guard_failover_activation(&store, &backup, Some("active"));
+        let verified = VerifiedSwitch { wait_for_idle: false, policy: None, marks: &[], from: "active", target: &backup, model: None };
+        let check = || guard_failover_activation(&store, &backup, Some(&verified));
         let activation = check().await.unwrap().unwrap();
         let mut disable = std::pin::pin!(store.set_auto_failover_codex(false));
         assert!(tokio::time::timeout(Duration::from_millis(20), &mut disable).await.is_err());
@@ -6326,7 +7550,7 @@ mod account_switch_tests {
         assert_eq!(check().await.unwrap_err(), FAILOVER_CANCELLED);
         assert!(guard_failover_activation(&store, &backup, None).await.unwrap().is_none());
 
-        store.update_auto_failover(settings).await.unwrap();
+        store.update_auto_failover(serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap()).await.unwrap();
         let mut policy = ProtectedCapacityPolicy { provider, protected_pct: 45.0, protected_until: None, note: None };
         store.update_protected_capacity(vec![policy.clone()]).await.unwrap();
         assert_eq!(check().await.unwrap_err(), FAILOVER_CANCELLED);
@@ -6349,7 +7573,7 @@ mod account_switch_tests {
     }
 
     #[tokio::test]
-    async fn failover_checks_each_backup_once_before_switching_and_keeps_unexpired_quota_on_429() {
+    async fn failover_checks_each_backup_once_and_bounds_cached_quota_on_429() {
         use std::future::ready;
         let now = Utc::now();
         let backup = |id: &str, rem| {
@@ -6357,66 +7581,99 @@ mod account_switch_tests {
             acc.credentials.as_mut().unwrap().external_account_id = Some(id.to_owned());
             acc.windows = vec![qwin("weekly", "Weekly (7d)", Some(604_800), rem, Some(now + chrono::Duration::days(1)))];
             acc.last_synced_at = Some(now);
+            acc.credentials.as_mut().unwrap().expires_at = None;
             acc
         };
-        let store = PersistedStore { accounts: vec![backup("a", 0.0), backup("b", 90.0), backup("c", 50.0)], ..Default::default() };
+        let mut store = PersistedStore { accounts: vec![backup("a", 0.0), backup("b", 90.0), backup("c", 50.0)], ..Default::default() };
         let mut dash = advisor::build_dashboard_at(&store, NewsSnapshot::default(), "en", now);
         for a in &mut dash.accounts { a.burn_score = if a.id == "b" { 90.0 } else { 50.0 }; }
         let cur = dash.accounts.iter().find(|a| a.id == "a").unwrap().clone();
         let mut checked = Vec::new();
-        let chosen = checked_failover_backup(&dash, &cur, Some("a"), now, true, |id| {
+        let chosen = checked_failover_backup(&store, &cur, Utc::now(), BackupRule::new(1, 0), &NewsSnapshot::default(), |id| {
             checked.push(id.clone());
             ready(Some(backup(&id, if id == "b" { 0.0 } else { 33.0 })))
         }).await.unwrap();
         assert_eq!(checked, ["b", "c"]);
         assert_eq!((chosen.id.as_str(), chosen.windows[0].remaining_percent), ("c", Some(33.0)));
-        // A fresh poll can reveal a cancellation or a missing primary reading even with 90% weekly.
-        for ended in [true, false] {
-            let chosen = checked_failover_backup(&dash, &cur, Some("a"), now, true, |id| {
-                let mut result = backup(&id, 90.0);
-                if id == "b" {
-                    if ended {
-                        result.billing.auto_renew = false;
-                        result.billing.next_renewal_date = Some("2020-01-01".into());
-                    } else {
-                        let mut unknown = qwin("five_hour", "Session (5h)", Some(18_000), 50.0, None);
-                        unknown.remaining_percent = None;
-                        unknown.used_percent = None;
-                        result.windows.push(unknown);
-                    }
+        for case in ["ended", "unknown", "throttled", "no token"] {
+            let mut b = backup("b", 90.);
+            match case {
+                "ended" => { b.billing.auto_renew = false; b.billing.next_renewal_date = Some("2020-01-01".into()); }
+                "unknown" => {
+                    let mut w = qwin("five_hour", "Session (5h)", Some(18_000), 50., None);
+                    (w.remaining_percent, w.used_percent) = (None, None);
+                    b.windows.push(w);
                 }
-                ready(Some(result))
+                "throttled" => b.last_error = Some("HTTP 429".into()),
+                _ => b.credentials.as_mut().unwrap().access_token = None,
+            }
+            let chosen = checked_failover_backup(&store, &cur, now, BackupRule::new(1, 0), &NewsSnapshot::default(), |id| {
+                ready(Some(if id == "b" { b.clone() } else { backup("c", 50.) }))
             }).await.unwrap();
-            assert_eq!(chosen.id, "c");
+            assert_eq!(chosen.id, "c", "{case}");
         }
-        assert!(validate_failover_target(&backup("b", 0.0), ProviderKind::Codex).is_err());
+        for failed_renewal in ["HTTP 429", "timeout"] {
+            let mut rejected = backup("b", 90.);
+            providers::remember_usage_error(&mut rejected, "HTTP 401".into());
+            providers::remember_usage_error(&mut rejected, failed_renewal.into());
+            assert!(!cached_spare(&rejected, now));
+        }
+        store.accounts[2].windows[0].remaining_percent = None;
+        store.accounts[2].last_synced_at = None;
+        let recovered = checked_failover_backup(&store, &cur, now, BackupRule::new(1, 0), &NewsSnapshot::default(), |id| {
+            ready((id == "c").then(|| backup("c", 40.0)))
+        }).await.unwrap();
+        assert_eq!(recovered.id, "c");
 
         dash.accounts.retain(|a| a.id != "c");
-        let manual = checked_failover_backup(&dash, &cur, Some("a"), now, false, |_| async { panic!("manual suggestion synced") }).await;
+        store.accounts.retain(|a| a.id != "c");
+        let manual = select_failover_backup(BackupRule::new(1, 0), &dash.accounts, &cur, &[], now);
         assert_eq!(manual.unwrap().id, "b");
-        dash.protected_capacity.push(ProtectedCapacityPolicy {
+        store.protected_capacity.push(ProtectedCapacityPolicy {
             provider: ProviderKind::Codex, protected_pct: 40.0, protected_until: None, note: None,
         });
-        assert!(checked_failover_backup(&dash, &cur, Some("a"), now, true, |id| ready(Some(backup(&id, 44.0)))).await.is_none());
-        for (error, keep) in [(None, false), (Some("HTTP 401"), false), (Some("HTTP 429"), true), (Some("timeout"), true)] {
+        assert!(checked_failover_backup(&store, &cur, Utc::now(), BackupRule::new(1, 0), &NewsSnapshot::default(), |id| ready(Some(backup(&id, 44.0)))).await.is_none());
+        for (error, keep) in [(None, false), (Some("HTTP 401"), false), (Some("HTTP 429"), true), (Some("timeout"), true), (Some("Antigravity 서버에 연결할 수 없습니다"), true)] {
             let mut result = backup("b", if error.is_some() { 90.0 } else { 0.0 });
             if error.is_some() { result.last_synced_at = Some(now - chrono::Duration::minutes(10)); }
             result.last_error = error.map(str::to_owned);
-            let chosen = checked_failover_backup(&dash, &cur, Some("a"), now, true, |_| ready(Some(result.clone()))).await;
+            let chosen = checked_failover_backup(&store, &cur, Utc::now(), BackupRule::new(1, 0), &NewsSnapshot::default(), |_| ready(Some(result.clone()))).await;
             assert_eq!(chosen.is_some(), keep, "{error:?}");
-            assert_eq!(validate_failover_target(&result, ProviderKind::Codex).is_ok(), keep);
+            if keep {
+                result.windows[0].resets_at = Some(now);
+                assert!(!cached_spare(&result, now));
+                result.windows[0].resets_at = None;
+                result.last_synced_at = Some(now - chrono::Duration::minutes(31));
+                assert!(validate_failover_target(&result, ProviderKind::Codex).is_err());
+            }
         }
-        let mut limited = backup("b", 0.0);
-        limited.last_error = Some("HTTP 429".into());
-        limited.windows[0].resets_at = Some(now);
-        dash.accounts.iter_mut().find(|a| a.id == "b").unwrap().windows = limited.windows.clone();
-        assert!(checked_failover_backup(&dash, &cur, Some("a"), now, true, |_| ready(Some(limited.clone()))).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_antigravity_credentials_do_not_block_a_unique_spare() {
+        let now = Utc::now();
+        let mut store = PersistedStore::default();
+        for (id, email) in [("a", "a"), ("b", "b"), ("duplicate", "B"), ("c", "c")] {
+            let mut a = account(id, ProviderKind::Antigravity);
+            a.email = Some(email.into());
+            a.credentials.as_mut().unwrap().expires_at = None;
+            a.windows = vec![qwin("gemini-weekly", "Gemini weekly", Some(604_800), 90., None)];
+            a.last_synced_at = Some(now);
+            store.accounts.push(a);
+        }
+        let dash = advisor::build_dashboard_at(&store, NewsSnapshot::default(), "en", now);
+        let cur = dash.accounts.iter().find(|a| a.id == "a").unwrap();
+        let chosen = checked_failover_backup(&store, cur, now, BackupRule::new(1, 0), &NewsSnapshot::default(), |id| {
+            assert_eq!(id, "c");
+            std::future::ready(store.accounts.last().cloned())
+        }).await.unwrap();
+        assert_eq!(chosen.id, "c");
     }
 
     #[test]
     fn three_provider_failover_and_primary_window_eligibility() {
         let now = Utc::now();
-        let all_on = AutoFailoverSettings { enabled: true, codex: true, claude: true, antigravity: true };
+        let all_on = AutoFailoverSettings { enabled: true, codex: true, claude: true, antigravity: true, ..Default::default() };
         let mk_store = |accounts: Vec<AccountRecord>| PersistedStore { accounts, auto_failover: all_on.clone(), ..Default::default() };
 
         // Claude: active depleted (5h 0%), healthy backup has sonnet=0% & extra_usage=0% (non-primary!) -> MUST still qualify
@@ -6444,18 +7701,18 @@ mod account_switch_tests {
         mark_active(&mut dash_c, "claude-cur");
         let cur_c = dash_c.accounts.iter().find(|a| a.id == "claude-cur").unwrap();
         assert!(routing::resolve_model_quota(cur_c, None).depleted);
-        let picked = select_failover_backup(ProviderKind::Claude, &dash_c.accounts, cur_c, None, &dash_c.protected_capacity, now);
+        let picked = select_failover_backup(BackupRule::new(1, 0), &dash_c.accounts, cur_c, &dash_c.protected_capacity, now);
         assert_eq!(picked.map(|a| a.id.as_str()), Some("claude-bak"));
 
-        // A backup last seen at 0% counts as full once its window's reset time has passed, and only then
+        // An elapsed reset timestamp alone cannot confirm a refill.
         let mut dash_refilled = dash_c.clone();
         let refilled = dash_refilled.accounts.iter_mut().find(|a| a.id == "claude-bak").unwrap();
         refilled.windows[0].remaining_percent = Some(0.0);
         refilled.windows[0].used_percent = Some(100.0);
         refilled.windows[0].resets_at = Some(now + chrono::Duration::minutes(5));
-        let pick_at = |at| select_failover_backup(ProviderKind::Claude, &dash_refilled.accounts, cur_c, None, &dash_refilled.protected_capacity, at).map(|a| a.id.as_str());
+        let pick_at = |at| select_failover_backup(BackupRule::new(1, 0), &dash_refilled.accounts, cur_c, &dash_refilled.protected_capacity, at).map(|a| a.id.as_str());
         assert_eq!(pick_at(now), None);
-        assert_eq!(pick_at(now + chrono::Duration::minutes(6)), Some("claude-bak"));
+        assert_eq!(pick_at(now + chrono::Duration::minutes(6)), None, "reset must be confirmed");
 
         // Manual mode (default): auto_failover_enabled is false, yet suggestion candidate is detected when notifications are enabled
         let mut store_manual = PersistedStore { accounts: vec![c_cur, c_bak], ..Default::default() };
@@ -6463,13 +7720,6 @@ mod account_switch_tests {
         assert!(has_failover_candidate(&store_manual, now));
         store_manual.notifications.enabled = false;
         assert!(!has_failover_candidate(&store_manual, now));
-
-        // Suggestion dedup key stays stable for same reset window and changes on new reset cycle
-        let k1 = failover_suggestion_key(ProviderKind::Claude, cur_c, now);
-        let mut cur_c_next = cur_c.clone();
-        cur_c_next.windows[0].resets_at = Some(now + chrono::Duration::hours(7));
-        let k2 = failover_suggestion_key(ProviderKind::Claude, &cur_c_next, now);
-        assert_ne!(k1, k2);
 
         // Action parsing for one-click switch suggestions
         assert_eq!(parse_switch_account_action("switch_account:claude:claude-bak"), Some((Some(ProviderKind::Claude), "claude-bak")));
@@ -6479,22 +7729,6 @@ mod account_switch_tests {
         assert_eq!(parse_switch_account_action("open_dashboard"), None);
         assert!(telegram_notice_enabled("switch_account:claude:claude-bak", "⚡ Claude 0% 한도 소진 · 수동 전환 가능", false, true));
         assert!(!telegram_notice_enabled("switch_account:claude:claude-bak", "⚡ Claude 0% 한도 소진 · 수동 전환 가능", true, false));
-
-        // Antigravity: active depleted (model bucket 0%), healthy backup with distinct email qualifies
-        let mut a_cur = account("agy-cur", ProviderKind::Antigravity);
-        a_cur.email = Some("one@example.com".into());
-        a_cur.credentials = Some(AccountCredentials::default());
-        a_cur.windows = vec![qwin("agy-0-0-gemini-session", "Gemini Session (5h)", Some(18_000), 0.0, Some(now + chrono::Duration::hours(3)))];
-        let mut a_bak = account("agy-bak", ProviderKind::Antigravity);
-        a_bak.email = Some("two@example.com".into());
-        a_bak.credentials = Some(AccountCredentials::default());
-        a_bak.windows = vec![qwin("agy-0-0-gemini-session", "Gemini Session (5h)", Some(18_000), 90.0, Some(now + chrono::Duration::hours(4)))];
-        let store_a = mk_store(vec![a_cur, a_bak]);
-        assert!(has_failover_candidate(&store_a, now));
-        let mut dash_a = advisor::build_dashboard(&store_a, NewsSnapshot::default(), "en");
-        mark_active(&mut dash_a, "agy-cur");
-        let cur_a = dash_a.accounts.iter().find(|a| a.id == "agy-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Antigravity, &dash_a.accounts, cur_a, None, &dash_a.protected_capacity, now).map(|a| a.id.as_str()), Some("agy-bak"));
 
         // Codex: duplicate external_account_id must be skipped; spark 0% does not disqualify healthy backup
         let mut x_cur = account("codex-cur", ProviderKind::Codex);
@@ -6513,7 +7747,7 @@ mod account_switch_tests {
         let mut dash_x = advisor::build_dashboard(&store_x, NewsSnapshot::default(), "en");
         mark_active(&mut dash_x, "codex-cur");
         let cur_x = dash_x.accounts.iter().find(|a| a.id == "codex-cur").unwrap();
-        assert_eq!(select_failover_backup(ProviderKind::Codex, &dash_x.accounts, cur_x, Some("acct-1"), &dash_x.protected_capacity, now).map(|a| a.id.as_str()), Some("codex-bak"));
+        assert_eq!(select_failover_backup(BackupRule::new(1, 0), &dash_x.accounts, cur_x, &dash_x.protected_capacity, now).map(|a| a.id.as_str()), Some("codex-bak"));
 
         // ActiveRequestGuard RAII counter test
         let counter = Arc::new(AtomicUsize::new(0));
@@ -6695,4 +7929,6 @@ done
         harness.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    mod switch_simulation;
 }

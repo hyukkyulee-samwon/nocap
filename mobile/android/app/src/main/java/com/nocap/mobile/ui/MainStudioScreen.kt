@@ -101,7 +101,6 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.bots.*
 import java.time.OffsetDateTime
-import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -350,6 +349,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         RateLimitRules.failedTurn(items, turnError) ||
             (thread?.status == "error" && snapshot?.rateLimit?.status in setOf("rejected", "blocked"))
     }
+    val switched = quotaFailure && snapshot?.accountSwitched == true
     val changes = remember(items) { items.filter(ChangeRules::isChange) }
     val diffs = remember(snapshot?.latestDiff, changes) {
         val turnDiff = snapshot?.latestDiff?.takeIf { it.isNotBlank() }
@@ -548,7 +548,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     ) {
                                         // Same place as in a live chat: right above the input.
                                         AnimatedVisibility(!imeVisible || quotaFailure) {
-                                            SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }
+                                            SessionBar(state, session, quotaFailure, switched, canWrite, openRelay) { switcher = true }
                                         }
                                     }
                                 }
@@ -572,7 +572,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             }
                             // Approvals stay reachable from the top bar while the keyboard hides this row.
                             AnimatedVisibility(!imeVisible || quotaFailure) {
-                                SessionBar(state, session, quotaFailure, canWrite, openRelay) { switcher = true }
+                                SessionBar(state, session, quotaFailure, switched, canWrite, openRelay) { switcher = true }
                             }
                             val liveSettings = capability?.supportsLiveSettings == true
                             chatStates.SaveableStateProvider(thread.threadId) {
@@ -809,7 +809,7 @@ internal class SessionGroups(
 
 @Composable
 private fun SessionBar(
-    state: MobileUiState, session: SessionUi, quotaFailure: Boolean, canWrite: Boolean,
+    state: MobileUiState, session: SessionUi, quotaFailure: Boolean, switched: Boolean, canWrite: Boolean,
     onRelay: () -> Unit, onSwitch: () -> Unit,
 ) {
     val groups = remember(state.threads, state.recentSessions, session.unreadDoneIds) {
@@ -817,7 +817,7 @@ private fun SessionBar(
     }
     val pending = groups.live.needsYou.size
     val working = groups.live.working.size + groups.active.size
-    val offerRelay = quotaFailure && session.effectiveAllowWrite(state)
+    val offerRelay = quotaFailure && !switched && session.effectiveAllowWrite(state)
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Surface(onClick = onSwitch, shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
@@ -832,7 +832,10 @@ private fun SessionBar(
                 Icon(Icons.Default.ExpandMore, null, Modifier.size(16.dp))
             }
         }
-        if (offerRelay) {
+        if (switched) {
+            Text(tr("계정을 바꿨습니다. 다음 메시지부터 새 계정을 씁니다.", "Account switched. Your next message uses the new account."),
+                style = MaterialTheme.typography.labelMedium)
+        } else if (offerRelay) {
             FilledTonalButton(onClick = onRelay, enabled = canWrite, shape = CircleShape,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
                 Text(stringResource(R.string.relay_title), style = MaterialTheme.typography.labelMedium)
@@ -1242,7 +1245,7 @@ private fun CookChip(first: CookOrderProjection, open: Boolean, privacy: Boolean
     val dark = isSystemInDarkTheme()
     val brand = quotaBrandColor(first.provider)
     val ink = quotaBrandInk(first.provider, dark)
-    val pctText = first.weeklyRemaining?.takeIf { it.isFinite() }?.let { " · ${it.roundToInt()}%" }.orEmpty()
+    val pctText = first.weeklyRemaining?.takeIf { it.isFinite() }?.let { " · ${pct(it)}" }.orEmpty()
     val shortIdentity = remember(first.label, first.provider, privacy) {
         quotaChipIdentity(first.provider, first.label, privacy = privacy)
     }

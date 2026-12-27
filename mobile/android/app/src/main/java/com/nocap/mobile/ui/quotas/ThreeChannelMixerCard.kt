@@ -102,11 +102,10 @@ internal fun buildStableQuotaChannels(
     return stablePairs.map { (id, provider) ->
         val acc = byId[id]
         val rec = recById[id]
-        val weekly = primaryWeeklyWindow(acc, rec)
-        val session = primarySessionWindow(acc, rec)
+        val (session, weekly) = primaryWindows(acc, rec, now)
         val weeklyOnly = acc?.isWeeklyOnly() ?: (rec?.isWeeklyOnly() == true)
-        val weeklyLeft = weekly?.remaining() ?: rec?.weeklyRemaining
-        val sessionLeft = if (weeklyOnly) null else (session?.remaining() ?: rec?.sessionRemaining)
+        val weeklyLeft = if (acc == null) rec?.weeklyRemaining else weekly?.remaining(now)
+        val sessionLeft = if (weeklyOnly) null else if (acc == null) rec?.sessionRemaining else session?.remaining(now)
         val sessionIdle = !weeklyOnly && (session?.isIdle5h(now) == true)
         val reserve = ui.quotas.reserveFor(provider)
         val prot = protectedPercent(reserve, rec)
@@ -265,8 +264,8 @@ private fun VerticalChannelColumn(
     val tokens = LocalInstrumentTokens.current
     val meterColor = providerMeterColor(channel.provider, tokens.dark)
     val dangerInk = MaterialTheme.colorScheme.error
-    val sessionExhausted = !channel.weeklyOnly && channel.sessionLeft != null && channel.sessionLeft <= 0.5 && !channel.sessionIdle
-    val weeklyExhausted = channel.weeklyLeft != null && channel.weeklyLeft <= 0.5
+    val sessionExhausted = !channel.weeklyOnly && channel.sessionLeft.isExhausted() && !channel.sessionIdle
+    val weeklyExhausted = channel.weeklyLeft.isExhausted()
     val rawName = channel.account?.label ?: channel.recommendation?.label.orEmpty()
     val spokenName = if (privacy) {
         "${quotaServiceName(channel.provider)} ${channel.slotLetter}"
@@ -402,7 +401,7 @@ private fun VerticalChannelColumn(
                 sessionExhausted -> "5h 0%"
                 channel.sessionIdle -> if (dense) tr("대기", "RDY") else tr("5h 대기", "5h RDY")
                 channel.sessionLeft == null -> "5h —"
-                else -> "5h ${channel.sessionLeft.roundToInt()}%"
+                else -> "5h ${pct(channel.sessionLeft)}"
             }
             Text(
                 sessionLabel,
@@ -551,7 +550,7 @@ internal fun SelectedChannelInspector(
             val ch = channels.firstOrNull { it.id == targetId } ?: channel
             InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 4.dp) {
                 if (!ch.weeklyOnly) {
-                    val sessionExhausted = ch.sessionLeft != null && ch.sessionLeft <= 0.5 && !ch.sessionIdle
+                    val sessionExhausted = ch.sessionLeft.isExhausted() && !ch.sessionIdle
                     val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true)
                     val sessionVal = when {
                         ch.sessionIdle -> tr("100% 대기", "100% RDY")
@@ -579,7 +578,7 @@ internal fun SelectedChannelInspector(
                 InspectorMetricRow(
                     tag = "7D",
                     value = pct(ch.weeklyLeft),
-                    valueColor = if (ch.weeklyLeft != null && ch.weeklyLeft <= 0.5) dangerInk else tokens.ink,
+                    valueColor = if (ch.weeklyLeft.isExhausted()) dangerInk else tokens.ink,
                     detail = listOfNotNull(
                         if (ch.syncFailed) tr("이전 캐시", "Cached") else null,
                         ch.weekly?.resetsAt?.let { humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")" },

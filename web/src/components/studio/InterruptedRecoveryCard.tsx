@@ -50,7 +50,7 @@ const RECOVERY_ERRORS: Record<string, [string, string]> = {
   permission_denied: ['Write permission required to recover this session.', '이 기기에는 세션 복구 쓰기 권한이 없습니다.'],
   thread_not_found: ['Live session is no longer open.', '라이브 세션이 종료되었습니다.'],
   cli_missing: ['Provider CLI is not installed.', '제공자 CLI가 설치되어 있지 않습니다.'],
-  subscription_limit: ['Plan limit reached. Switch accounts or use Relay.', '요금제 한도에 도달했습니다. 계정을 전환하거나 Relay를 사용해 주세요.'],
+  subscription_limit: ['Limit reached. Check your account or continue with another service.', '한도에 도달했습니다. 계정을 확인하거나 다른 서비스로 이어가세요.'],
   monthly_limit: ['Monthly limit reached.', '월간 한도에 도달했습니다.'],
   rate_limit: ['Rate limited. Try again shortly.', '요청 한도에 걸렸습니다. 잠시 후 다시 시도해 주세요.'],
   request_timeout: ['Recovery request timed out.', '복구 요청 시간이 초과되었습니다.'],

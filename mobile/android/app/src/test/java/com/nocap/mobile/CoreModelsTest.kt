@@ -188,6 +188,17 @@ class CoreModelsTest {
         assertEquals(listOf(TapeStep.Plan, TapeStep.Read, TapeStep.Edit, TapeStep.Test), TapeRules.steps(items))
         assertFalse(RateLimitRules.failedTurn(items, null))
         assertTrue(RateLimitRules.failedTurn(items, "rate_limit_exceeded"))
+        val limit = ChatItem("f", "new", "system", "error", "subscription_limit", title = "codex_error", timestamp = time)
+        assertTrue(RateLimitRules.failedTurn(items + limit, null))
+        for (error in listOf(limit.text, "${limit.title}: ${limit.text}")) {
+            assertTrue(RateLimitRules.failedTurn(items, error))
+            assertEquals(R.string.error_subscription_limit, ErrorRules.resId(error))
+        }
+        for (message in listOf("You've hit your limit", "You've hit your session limit", "You've hit your weekly limit")) {
+            assertTrue(RateLimitRules.failedTurn(items, message))
+            assertTrue(RateLimitRules.failedTurn(items + ChatItem("f", "new", "system", "error", message, timestamp = time), null))
+        }
+        assertFalse(RateLimitRules.failedTurn(items, "You've hit your weekly milestone"))
     }
 
     @Test fun networkChangeRestartsStoppedConnectionsAndWakesRunningOnes() {
@@ -713,6 +724,9 @@ class CoreModelsTest {
         assertEquals("priority", state.capabilities.single().models.single().serviceTiers.single().id)
         assertEquals(51.5, state.cookOrder.single().sessionRemaining!!, 0.0)
         val snapshot = state.activeSnapshot!!
+        assertFalse(snapshot.accountSwitched)
+        val switched = json.replace("\"active_snapshot\":{", "\"active_snapshot\":{\"account_switched\":true,")
+        assertTrue(WireJson.decodeFromString<MobileUiState>(switched).activeSnapshot!!.accountSwitched)
         assertEquals("안녕하세요 🚀", snapshot.items.single().text)
         assertEquals(ULong.MAX_VALUE, snapshot.pendingApprovals.single().revision)
         val (single, multi) = snapshot.pendingApprovals.single().questions
@@ -1342,6 +1356,7 @@ class CoreModelsTest {
 
     @Test fun everyWireErrorCodeHasASentence() {
         val expected = mapOf(
+            "switched_session_unavailable" to R.string.error_session_unavailable,
             "antigravity_desktop_only" to R.string.error_antigravity_desktop_only,
             "api_credit_mode_desktop_only" to R.string.error_api_credit_mode_desktop_only,
             "attachment_not_found" to R.string.error_attachment_not_found,

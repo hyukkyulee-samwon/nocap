@@ -216,25 +216,17 @@ data class RemotePerk(
     @SerialName("estimated_monthly_usd") val estimatedMonthlyUsd: Double? = null,
 )
 
-private val scopedWindowNames = listOf("spark", "fable", "sonnet", "opus", "oauth", "cowork", "overage_included")
+private val scopedWindowNames = listOf("spark", "fable", "sonnet", "opus", "haiku", "oauth", "cowork", "overage_included")
 
-fun isScopedSecondaryWindow(w: RemoteQuotaWindow): Boolean = scopedWindowNames.any {
+fun isScopedSecondaryWindow(w: RemoteQuotaWindow): Boolean = w.id.startsWith("codex-add-", ignoreCase = true) || scopedWindowNames.any {
     w.id.contains(it, ignoreCase = true) || w.label.contains(it, ignoreCase = true)
 }
 
-fun isPrimary5hWindow(w: RemoteQuotaWindow): Boolean {
-    if (isScopedSecondaryWindow(w)) return false
-    return w.id.equals("five_hour", ignoreCase = true) || (w.windowSeconds ?: 0uL) in 1uL..21600uL ||
-        w.label.contains("5h", ignoreCase = true) || w.label.contains("session", ignoreCase = true)
-}
+fun isPrimary5hWindow(w: RemoteQuotaWindow) = !isScopedSecondaryWindow(w) && has5hShape(w)
 
-fun isAggregateWeeklyWindow(w: RemoteQuotaWindow): Boolean {
-    if (isScopedSecondaryWindow(w) || isPrimary5hWindow(w)) return false
-    return w.id.equals("seven_day", ignoreCase = true) || (w.windowSeconds ?: 0uL) >= 86400uL ||
-        w.label.contains("weekly", ignoreCase = true) || w.label.contains("7d", ignoreCase = true)
-}
+fun isAggregateWeeklyWindow(w: RemoteQuotaWindow) = !isScopedSecondaryWindow(w) && !has5hShape(w) && hasWeeklyShape(w)
 
-private val displaySecondaryTags = scopedWindowNames + listOf("haiku", "claude", "3p", "gpt-oss")
+private val displaySecondaryTags = scopedWindowNames + listOf("claude", "3p", "gpt-oss")
 private val agyGroupRegex = Regex("^agy-(\\d+)-\\d+-", RegexOption.IGNORE_CASE)
 private val codexAddRegex = Regex("^codex-add-(\\d+)-", RegexOption.IGNORE_CASE)
 private val parenCadenceSuffixRegex = Regex("[\\s\\-_:/·]*\\((?:5h|7d|5[- ]hour|7[- ]day|session|weekly)\\)[\\s\\-_:/·]*$", RegexOption.IGNORE_CASE)
@@ -242,11 +234,11 @@ private val wordCadenceSuffixRegex = Regex("(^|[\\s\\-_:/·)])(?:five_hour|seven
 private val leadingIdCadenceRegex = Regex("^(?:five[_-]hour|seven[_-]day|session|weekly)[_-]+", RegexOption.IGNORE_CASE)
 private val trimCadenceSeparators = charArrayOf(' ', '\t', '\n', '\r', '-', '_', ':', '/', '·')
 
-private fun has5hShape(w: RemoteQuotaWindow): Boolean =
+internal fun has5hShape(w: RemoteQuotaWindow): Boolean =
     w.id.equals("five_hour", ignoreCase = true) || (w.windowSeconds != null && w.windowSeconds <= 21600uL) ||
         w.label.contains("5h", ignoreCase = true) || w.label.contains("session", ignoreCase = true)
 
-private fun hasWeeklyShape(w: RemoteQuotaWindow): Boolean =
+internal fun hasWeeklyShape(w: RemoteQuotaWindow): Boolean =
     w.id.equals("seven_day", ignoreCase = true) || (w.windowSeconds != null && w.windowSeconds >= 86400uL) ||
         w.label.contains("weekly", ignoreCase = true) || w.label.contains("7d", ignoreCase = true)
 
@@ -322,7 +314,9 @@ fun RemoteBurnRecommendation.isWeeklyOnly(): Boolean {
     return sessionRemaining == null && tierLabel.contains("ultra", ignoreCase = true)
 }
 
-internal fun pct(value: Double?) = value?.takeIf { it.isFinite() }?.let { "${it.roundToInt()}%" } ?: "—"
+internal fun pct(value: Double?) = value?.takeIf { it.isFinite() }?.let {
+    if (it > 0 && it < 1) "<1%" else "${it.roundToInt()}%"
+} ?: "—"
 
 fun formatRecommendationFallbackQuota(rec: RemoteBurnRecommendation, weeklyOnlyLabel: String): String {
     val weekly = "7d ${pct(rec.weeklyRemaining)}"

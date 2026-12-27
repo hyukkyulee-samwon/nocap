@@ -17,7 +17,7 @@ import type { Lang } from '../../i18n';
 import { HttpError } from '../../api';
 import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
 import { shortcutOf } from '../../shortcuts';
-import { isAggregateWeeklyWindow, providerAccent } from '../../utils';
+import { resolveSession5hMode, providerAccent } from '../../utils';
 import { botOutcomeLabel, botPauseWarnings, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
 import { isModalOpen, ModalShell, Notice, useEscape, useLatest, useSearchEscape } from '../modalShared';
@@ -247,7 +247,7 @@ export function BotsView({
   const cardAccountsRef = useRef<BotCardAccount[]>([]);
   const cardAccounts = useMemo(() => (cardAccountsRef.current = reuseUnchanged<BotCardAccount>(cardAccountsRef.current, accounts.map(a => ({
     id: a.id, label: a.label, provider: a.provider, source: a.source, enabled: a.enabled, is_active_local: a.is_active_local,
-    remaining_pct: (a.windows.find(isAggregateWeeklyWindow) ?? a.windows[0])?.remaining_percent ?? null,
+    windows: a.windows, weeklyOnly: resolveSession5hMode(a) === 'weekly_only',
   })), a => a.id)), [accounts]);
 
   const safeErr = useCallback(

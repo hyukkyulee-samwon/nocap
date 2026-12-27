@@ -408,7 +408,7 @@ pub(crate) fn message_items(items: &[ChatItem]) -> impl DoubleEndedIterator<Item
     items.iter()
         .filter(|i| i.kind == ChatItemKind::Message && i.parent_tool_use_id.is_none())
         .filter(|i| !i.id.starts_with("local:") && !i.text.trim().is_empty())
-        .filter(|i| i.role == ChatRole::User || (i.role == ChatRole::Assistant && i.metadata["agent_id"].is_null()))
+        .filter(|i| i.role == ChatRole::User || (i.role == ChatRole::Assistant && i.metadata["agent_id"].is_null() && i.metadata["message"]["model"] != "<synthetic>"))
 }
 
 fn messages_in(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = (bool, &str)> {
@@ -904,6 +904,7 @@ fn usage(v: &Value) -> TurnTokenUsage {
 struct Reply {
     sender: oneshot::Sender<Result<Value>>,
     starting_thread: Option<String>,
+    side_question: bool,
 }
 type WriteFrame = (Value, oneshot::Sender<Result<()>>);
 
@@ -935,15 +936,76 @@ impl Drop for ClaudeProcessGroup {
     }
 }
 
-/// Whether a Claude frame reports a tool that goes on running after its result.
-fn launched_background(frame: &Value) -> bool {
+fn track_background(work: &mut HashSet<String>, frame: &Value) {
     let result = &frame["tool_use_result"];
-    frame["type"] == "user"
+    if frame["type"] == "user"
         && (result["isAsync"] == true || result["status"] == "async_launched"
             || result["backgroundTaskId"].is_string() || result["backgroundOutputPath"].is_string())
+    {
+        let id = result["backgroundTaskId"].as_str().or_else(|| result["agentId"].as_str())
+            .or_else(|| frame["tool_use_id"].as_str())
+            .or_else(|| array(&frame["message"]["content"]).find_map(|b| b["tool_use_id"].as_str()));
+        work.insert(id.unwrap_or("unknown").to_owned());
+    } else if frame["type"] == "system" && frame["subtype"] == "task_notification"
+        && !frame["task_id"].as_str().is_some_and(|id| work.remove(id))
+        && !frame["tool_use_id"].as_str().is_some_and(|id| work.remove(id)) {
+        work.remove("unknown");
+    }
+}
+
+/// Percent left (`None`: used up), model, and when the CLI says the limit resets.
+type LoginLimitHook = Box<dyn Fn(Option<f64>, Option<&str>, Option<chrono::DateTime<Utc>>) + Send + Sync>;
+type BindLogin = Box<dyn Fn(Provider) -> Option<LoginLimitHook> + Send + Sync>;
+
+fn limit_reset(window: &Value) -> Option<chrono::DateTime<Utc>> {
+    let at = &window["resetsAt"];
+    at.as_i64().and_then(|s| chrono::DateTime::from_timestamp(s, 0)).or_else(|| at.as_str()?.parse().ok())
+}
+
+#[cfg(test)]
+fn watch_login_limits(m: &HarnessManager) -> mpsc::UnboundedReceiver<(Provider, Option<f64>, Option<i64>)> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    m.set_login_limit_hook(move |provider| {
+        let tx = tx.clone();
+        Some(Box::new(move |meter, _, reset| { let _ = tx.send((provider, meter, reset.map(|t| t.timestamp()))); }))
+    });
+    rx
+}
+
+// Call only for provider errors, never for transcript, tool or assistant output.
+fn usage_limit_error(error: &Value) -> bool {
+    let code = |v: &Value| matches!(v.as_str(), Some("usageLimitExceeded" | "usage_limit_exceeded" | "usage_limit_reached"
+        | "quota_exceeded" | "QUOTA_EXCEEDED"));
+    if code(error) || code(&error["code"]) || code(&error["type"]) || code(&error["status"]) { return true; }
+    let Some(message) = error.as_str().or_else(|| error["message"].as_str()) else { return false; };
+    usage_limit_message(message)
+}
+
+fn usage_limit_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.trim() == "usage limit" || ["usage limit reached", "usage limit exceeded", "hit your usage limit", "quota exceeded", "quota exhausted", "quota reached",
+        "exhausted your quota", "hit your limit", "hit your session limit", "hit your weekly limit"]
+        .iter().any(|s| message.contains(s))
+}
+
+/// Dropped without [`Self::done`], the login stayed as it was and its processes keep working.
+pub struct LoginChange<'a>(&'a AtomicU64);
+impl LoginChange<'_> {
+    #[allow(dead_code)] // Standalone test crates include `harness` without `main.rs`.
+    pub fn done(self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        std::mem::forget(self);
+    }
+}
+impl Drop for LoginChange<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
 }
 
 struct Pipe {
+    login: Option<(Arc<AtomicU64>, u64)>,
+    login_limit: Option<LoginLimitHook>,
+    login_disabled: AtomicBool,
+    native_work: Mutex<HashSet<String>>,
     codex_aliases: Mutex<HashMap<String, String>>,
     has_codex_aliases: AtomicBool,
     generation: String,
@@ -961,6 +1023,20 @@ struct Pipe {
     patience: Arc<AtomicU64>,
 }
 impl Pipe {
+    fn old_login(&self) -> bool {
+        self.login.as_ref().is_some_and(|(counter, start)| counter.load(Ordering::Acquire) != *start)
+            && !self.login_disabled.load(Ordering::Acquire)
+    }
+
+    fn report_login_limit(&self) {
+        self.report_login_meter(None, None, None);
+    }
+
+    fn report_login_meter(&self, remaining: Option<f64>, model: Option<&str>, reset: Option<chrono::DateTime<Utc>>) {
+        if !self.old_login() && !self.retired.load(Ordering::Acquire) && !self.login_disabled.load(Ordering::Acquire)
+            && let Some(hook) = &self.login_limit { hook(remaining, model, reset); }
+    }
+
     fn patience(&self) -> Duration { Duration::from_millis(self.patience.load(Ordering::Relaxed)) }
     fn alive(&self) -> bool { !*self.stop.borrow() }
     /// Whether anyone still waits for a reply. Never blocks, as [`Self::reply`] can take `threads` while it holds `pending`.
@@ -993,14 +1069,19 @@ impl Pipe {
     ) -> Result<Arc<Self>> {
         if owner.inner.closed.load(Ordering::Acquire) { return Err("shutdown".into()); }
         let is_claude = matches!(binding, PipeOwner::Claude(..));
-        let (thread, claude_api_token) = match binding {
-            PipeOwner::Codex => (None, None),
-            PipeOwner::Antigravity(id) => (Some(id), None),
-            PipeOwner::Claude(id, token) => (Some(id), token),
+        let (thread, claude_api_token, provider) = match binding {
+            PipeOwner::Codex => (None, None, Provider::Codex),
+            PipeOwner::Antigravity(id) => (Some(id), None, Provider::Antigravity),
+            PipeOwner::Claude(id, token) => (Some(id), token, Provider::Claude),
         };
         let previous = thread.map(|id| owner.generation(id)).transpose()?;
         if is_claude { cmd.process_group(0); }
         let binary = binary_fingerprint(Path::new(cmd.as_std().get_program()));
+        let login = claude_api_token.is_none().then(|| {
+            let counter = &owner.inner.logins[provider as usize];
+            (counter.clone(), counter.load(Ordering::Acquire))
+        });
+        let login_limit = login.as_ref().and_then(|_| owner.inner.bind_login.get()?(provider));
         let mut child = cmd
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .kill_on_drop(true).spawn().map_err(|e| e.to_string())?;
@@ -1015,6 +1096,9 @@ impl Pipe {
         let mut stop_child = stop.subscribe();
         let (done, reaped) = watch::channel(false);
         let pipe = Arc::new(Self {
+            login, login_limit,
+            login_disabled: AtomicBool::new(false),
+            native_work: Mutex::default(),
             codex_aliases: Mutex::default(),
             has_codex_aliases: AtomicBool::new(false),
             generation: uid(),
@@ -1106,7 +1190,11 @@ impl Pipe {
                         }
                     }
                 }
-                if is_claude && launched_background(&msg) { p.background.store(true, Ordering::Relaxed); }
+                if is_claude {
+                    let mut work = lock(&p.native_work);
+                    track_background(&mut work, &msg);
+                    p.background.store(!work.is_empty(), Ordering::Release);
+                }
                 frame(&HarnessManager::local(owner), &p, msg);
             };
             p.stop.send_replace(true);
@@ -1164,7 +1252,8 @@ impl Pipe {
         {
             *val = json!(native);
         }
-        lock(&self.pending).insert(key.clone(), Reply { sender: tx, starting_thread });
+        let side_question = msg["request"]["subtype"] == "side_question";
+        lock(&self.pending).insert(key.clone(), Reply { sender: tx, starting_thread, side_question });
         let result = timeout(patience, async {
             self.write_frame(msg).await?;
             rx.await.map_err(|_| "transport_closed")?
@@ -1266,6 +1355,7 @@ async fn receipt(mut rx: ReceiptRx) -> Result<Receipt> {
 }
 
 struct PendingCodexAttachments {
+    prompt: String,
     turn_id: Option<String>,
     item_id: Option<String>,
     metadata: Value,
@@ -1288,6 +1378,8 @@ struct ThreadRuntime {
     commands: Commands,
     jobs: OnceLock<mpsc::Sender<Job>>,
     generation: String,
+    /// When it began, the login of its process, and the model if a limit refused it.
+    login_turn: Option<(Instant, u64, Option<String>)>,
     last_started: Option<String>,
     codex_applied: Option<CodexSettings>,
     pending_codex_attachments: Option<PendingCodexAttachments>,
@@ -1383,6 +1475,7 @@ fn snapshot_for_disk(live: &ThreadSnapshot) -> ThreadSnapshot {
         latest_plan: live.latest_plan.clone(),
         token_usage: live.token_usage.clone(),
         rate_limit: live.rate_limit.clone(),
+        account_switched: live.account_switched,
         epoch: live.epoch.clone(),
         seq: live.seq,
     };
@@ -1673,6 +1766,8 @@ struct Inner {
     closed: AtomicBool,
     reaping: AtomicBool,
     patience: Arc<AtomicU64>,
+    logins: [Arc<AtomicU64>; 3],
+    bind_login: OnceLock<BindLogin>,
     native_api_runner: RwLock<Option<NativeApiRunner>>,
     native_file_edits: Mutex<()>,
     claude_api_key_resolver: Mutex<Option<ClaudeApiKeyResolver>>,
@@ -1741,6 +1836,8 @@ impl HarnessManager {
             closed: AtomicBool::new(false),
             reaping: AtomicBool::new(false),
             patience: Arc::new(AtomicU64::new(RPC_TIMEOUT.as_millis() as u64)),
+            logins: Default::default(),
+            bind_login: OnceLock::new(),
             native_api_runner: RwLock::default(),
             native_file_edits: Mutex::default(),
             claude_api_key_resolver: Mutex::default(),
@@ -1815,7 +1912,7 @@ impl HarnessManager {
                 commands: Commands::default(),
                 jobs: OnceLock::new(),
                 generation: uid(),
-                last_started: None,
+                login_turn: None, last_started: None,
                 codex_applied,
                 pending_codex_attachments: None,
                 codex_settling: None,
@@ -2008,17 +2105,27 @@ impl HarnessManager {
     }
 
     #[allow(dead_code)]
+    pub fn set_login_limit_hook(&self, bind: impl Fn(Provider) -> Option<LoginLimitHook> + Send + Sync + 'static) {
+        let _ = self.inner.bind_login.set(Box::new(bind));
+    }
+
+    #[allow(dead_code)]
     pub fn set_claude_token_revoke_hook(&self, hook: Arc<dyn Fn(String) + Send + Sync>) {
         *lock(&self.inner.claude_token_revoke) = Some(hook);
     }
 
     #[allow(dead_code)]
     pub fn record_claude_api_route(&self, thread_id: &str, account_id: String, account_label: String, failovers: usize) {
-        self.modify_summary(thread_id, |t| {
+        self.publish(thread_id, None, |r| {
+            let mut t = r.state.snapshot.thread.clone();
+            if t.provider != Provider::Claude { return None; }
+            if let Some(p) = lock(&self.inner.children).get(&r.generation) { p.login_disabled.store(true, Ordering::Release); }
             t.api_credit_route = Some(ApiCreditRouteInfo {
                 turn_id: t.active_turn_id.clone().unwrap_or_default(),
                 account_id, account_label, failovers,
             });
+            t.updated_at = now();
+            Some(Payload::ThreadUpdated { thread: t })
         });
     }
 
@@ -2380,6 +2487,19 @@ impl HarnessManager {
         self.publish(id, turn, |_| Some(payload))
     }
 
+    fn recover_codex_prompt(&self, id: &str, turn: Option<&str>) {
+        self.publish(id, turn, |r| {
+            let pending = r.pending_codex_attachments.as_mut()?;
+            if pending.item_id.is_some() || turn.zip(pending.turn_id.as_deref()).is_some_and(|(t, expected)| t != expected) { return None; }
+            if pending.turn_id.is_none() { pending.turn_id = turn.map(str::to_owned); }
+            let turn_id = pending.turn_id.as_deref()?;
+            let mut user = item(uid(), Some(turn_id), ChatItemKind::Message, json!({"unconfirmed_echo":true}));
+            user.role = ChatRole::User;
+            user.text = std::mem::take(&mut pending.prompt);
+            Some(Payload::ItemUpserted { item: user })
+        });
+    }
+
     #[optimize(speed)]
     fn publish(&self, id: &str, turn: Option<&str>, make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>) {
         let _order = lock(&self.inner.publication);
@@ -2395,21 +2515,24 @@ impl HarnessManager {
             }.cloned();
             if let Payload::ItemUpserted { item } = &mut payload && item.role == ChatRole::User {
                 let mut text = item.text.as_str();
-                // A steer has its own user item in the same turn.
                 if let Some(pending) = &mut r.pending_codex_attachments
                     && let Some(att_turn) = &pending.turn_id
                     && (turn == Some(att_turn.as_str()) || item.turn_id.as_deref() == Some(att_turn.as_str()))
                     && pending.item_id.get_or_insert_with(|| item.id.clone()).as_str() == item.id.as_str()
                 {
-                    if let Some(obj) = item.metadata.as_object_mut() {
+                    if pending.metadata["attachments"].is_array() && let Some(obj) = item.metadata.as_object_mut() {
                         obj.insert("attachments".into(), pending.metadata["attachments"].clone());
-                    } else {
+                    } else if pending.metadata["attachments"].is_array() {
                         item.metadata = pending.metadata.clone();
                     }
                     // Codex echoes non-image notes before the handover and the user's text.
                     text = text.strip_prefix(pending.notes.as_str()).unwrap_or(text);
                 }
                 if let Some(sent) = &r.sent_preamble { text = text.strip_prefix(sent.as_str()).unwrap_or(text); }
+                // A steer has its own user item in the same turn.
+                if r.state.snapshot.items.iter().rev().any(|i| i.role == ChatRole::User && i.turn_id == item.turn_id
+                    && i.metadata["unconfirmed_echo"] == true && (i.text == text
+                        || text.starts_with(ATTACHED) && text.ends_with(&i.text))) { return; }
                 if text.len() != item.text.len() { item.text = text.to_owned(); }
             }
             match &payload {
@@ -2422,6 +2545,7 @@ impl HarnessManager {
                     r.agy_stream = Default::default();
                     if let Some(pending) = &mut r.pending_codex_attachments { pending.turn_id.get_or_insert_with(|| turn_id.clone()); }
                     r.last_started = Some(turn_id.clone());
+                    self.note_login_turn(r, None);
                     r.turn_clock = Some((turn_id.clone(), Instant::now()));
                 }
                 Payload::TurnCompleted { turn_id, status, .. } => {
@@ -2437,7 +2561,7 @@ impl HarnessManager {
                     let current = thread.active_turn_id.as_ref().is_none_or(|a| a == turn_id);
                     if current {
                         retired = thread.provider != Provider::Codex
-                            && lock(&self.inner.children).get(&r.generation).is_some_and(|p| p.retired.load(Ordering::Acquire));
+                            && lock(&self.inner.children).get(&r.generation).is_some_and(|p| p.old_login());
                         r.last_started = Some(turn_id.clone());
                     }
                     for a in &r.state.snapshot.pending_approvals {
@@ -2460,7 +2584,10 @@ impl HarnessManager {
                 provider: r.state.snapshot.thread.provider,
                 turn_id: turn.map(str::to_owned),
                 item_id,
-                timestamp: now(),
+                // A provider-wide change must not move every idle chat to the top of the list.
+                timestamp: if matches!(&payload, Payload::RateLimitUpdated { rate_limit } if rate_limit.status == "account_switched") {
+                    r.state.snapshot.thread.updated_at.clone()
+                } else { now() },
                 payload,
             });
             if !r.closing {
@@ -2559,7 +2686,7 @@ impl HarnessManager {
             closing: false,
             state: OrderedThreadState::from_snapshot(ThreadSnapshot {
                 epoch: thread.epoch.clone(), thread: thread.clone(), seq: 0, items: vec![], pending_approvals: vec![],
-                latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
+                latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None, account_switched: false,
             }),
             history: VecDeque::new(),
             events: OnceLock::new(),
@@ -2571,7 +2698,7 @@ impl HarnessManager {
             commands: Commands::default(),
             jobs: OnceLock::new(),
             generation,
-            last_started: None,
+            login_turn: None, last_started: None,
             codex_applied,
             pending_codex_attachments: None,
             codex_settling: None,
@@ -3039,12 +3166,13 @@ impl HarnessManager {
                 Provider::Codex => return None,
             };
             let resumable = t.native_resume_id.is_some() || r.last_started.is_none();
-            if !resumable || t.active_turn_id.is_some() { return None; }
+            if !resumable || t.active_turn_id.is_some() || !r.state.snapshot.pending_approvals.is_empty() { return None; }
             let pipe = lock(&self.inner.children).get(&r.generation).filter(|p| p.alive()).cloned()?;
+            if pipe.in_flight() || t.provider == Provider::Claude && pipe.background.load(Ordering::Acquire) { return None; }
             Some((pipe, bin, r.last_activity + TRANSCRIPT_GRACE))
         };
         let Some((pipe, bin, settled)) = idle() else { return };
-        if !pipe.retired.load(Ordering::Acquire) && !pipe.outdated(bin) { return; }
+        if !pipe.old_login() && !pipe.outdated(bin) { return; }
         // The CLI may still be writing the turn that just ended to the transcript it will be resumed from.
         tokio::time::sleep_until(settled).await;
         if idle().is_some_and(|(p, ..)| Arc::ptr_eq(&p, &pipe)) {
@@ -3061,25 +3189,87 @@ impl HarnessManager {
         }
     }
 
+    #[allow(dead_code)]
+    fn thread_model(&self, id: &str) -> Option<String> {
+        let threads = self.threads();
+        let t = &threads.get(id)?.state.snapshot.thread;
+        t.settings.model().map(str::to_owned).or_else(|| t.model.clone())
+    }
+
+    fn uses_login(&self, t: &HarnessThreadSummary, provider: Provider) -> bool {
+        t.provider == provider && t.api_credit_route.is_none() && t.settings.api_credit_account_id().is_none()
+            && (provider != Provider::Codex || !lock(&self.inner.codex.ephemeral).contains(&t.thread_id))
+    }
+
+    /// The process may be gone when the login changes, so the turn itself remembers which login it used.
+    fn note_login_turn(&self, r: &mut ThreadRuntime, refused: Option<String>) {
+        let login = lock(&self.inner.children).get(&r.generation).and_then(|p| p.login.as_ref().map(|(_, start)| *start))
+            .unwrap_or_else(|| self.inner.logins[r.state.snapshot.thread.provider as usize].load(Ordering::Acquire));
+        r.login_turn = Some((Instant::now(), login, refused));
+    }
+
+    #[allow(dead_code)]
+    pub fn login_model(&self, provider: Provider) -> Option<String> {
+        self.threads().values().filter_map(|r| {
+            let (at, login, refused) = r.login_turn.as_ref()?;
+            let t = &r.state.snapshot.thread;
+            (!r.closing && at.elapsed() < Duration::from_secs(1800) && self.uses_login(t, provider)
+                && *login == self.inner.logins[provider as usize].load(Ordering::Acquire))
+                .then_some((*at, refused, t))
+        }).max_by_key(|(at, ..)| *at).and_then(|(_, refused, t)| {
+            refused.clone().or_else(|| t.model.clone()).or_else(|| t.settings.model().map(str::to_owned))
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn running_login_turn(&self, provider: Provider) -> bool {
+        self.threads().values().any(|r| {
+            let t = &r.state.snapshot.thread;
+            t.active_turn_id.is_some() && r.state.snapshot.pending_approvals.is_empty() && self.uses_login(t, provider)
+                && lock(&self.inner.children).get(&r.generation).is_none_or(|p| {
+                    // The outgoing login still counts during the switch's final idle check.
+                    p.login.as_ref().is_some_and(|(counter, start)| counter.load(Ordering::Acquire) / 2 == start / 2)
+                })
+        })
+    }
+
+    /// Returns as soon as no turn of `provider`'s subscription login is running.
+    #[allow(dead_code)]
+    pub async fn login_turn_ended(&self, provider: Provider) {
+        while self.running_login_turn(provider) { tokio::time::sleep(Duration::from_millis(250)).await; }
+    }
+
+    #[allow(dead_code)]
+    pub async fn begin_login_change(&self, provider: Provider) -> LoginChange<'_> {
+        let counter = &self.inner.logins[provider as usize];
+        counter.fetch_add(1, Ordering::AcqRel);
+        LoginChange(counter)
+    }
+
     /// Makes later `provider` turns run in fresh CLI processes, e.g. after its login changed. No thread is closed and
     /// no resume id is lost: idle processes stop now and are relaunched on demand, running turns finish first.
     /// Threads billed to an API credit account do not use the login and keep their process.
     #[allow(dead_code)] // Standalone test crates include `harness` without `main.rs`.
     pub async fn retire_provider_pipes(&self, provider: Provider) {
-        if provider == Provider::Codex { return self.reset_codex_runtime().await; }
+        let counter = &self.inner.logins[provider as usize];
+        if counter.load(Ordering::Acquire).is_multiple_of(2) { counter.fetch_add(2, Ordering::AcqRel); }
         *lock(&self.inner.capability_cache) = None;
-        let retired: Vec<_> = {
-            let (threads, children) = (self.threads(), lock(&self.inner.children));
-            threads.iter()
-                .filter(|(_, r)| {
-                    r.state.snapshot.thread.provider == provider
-                        && r.state.snapshot.thread.api_credit_route.is_none()
-                        && r.state.snapshot.thread.settings.api_credit_account_id().is_none()
-                })
-                .filter_map(|(id, r)| children.get(&r.generation).map(|p| { p.retired.store(true, Ordering::Release); id.clone() }))
-                .collect()
-        };
-        for id in retired { self.queue_stale_close(&id); }
+        if provider == Provider::Codex { return self.inner.codex.retire_old_login(self); }
+        for id in self.login_threads(provider) { self.queue_stale_close(&id); }
+    }
+
+    fn login_threads(&self, provider: Provider) -> Vec<String> {
+        self.threads().iter().filter(|(_, r)| self.uses_login(&r.state.snapshot.thread, provider))
+            .map(|(id, _)| id.clone()).collect()
+    }
+
+    #[allow(dead_code)] // Some test crates build the harness without the server.
+    pub fn login_verified(&self, provider: Provider) {
+        for id in self.login_threads(provider) {
+            self.publish_event(&id, None, Payload::RateLimitUpdated { rate_limit: LiveRateLimit {
+                status: "account_switched".into(), window_label: None, utilization: None, resets_at: None,
+            }});
+        }
     }
 
     pub async fn send_turn(&self, id: &str, prompt: &str, settings: Option<ProviderSettings>, cmd: &str) -> Result<TurnDispatchReceipt> {
@@ -3152,7 +3342,8 @@ impl HarnessManager {
                 let skills = codex::mentioned_skills(&pipe, cwd, prompt).await;
                 let (said, used_preamble) = self.outgoing(&thread, prompt).await;
                 let (input, notes) = codex::input(&said, &images, &skills);
-                let pending = (!images.is_empty()).then(|| PendingCodexAttachments {
+                let pending = Some(PendingCodexAttachments {
+                    prompt: prompt.into(),
                     turn_id: None, item_id: None, metadata: attachment_metadata_json(&images, false), notes,
                 });
                 // Before the request: Codex can echo the user message ahead of our handling of the reply.
@@ -3179,24 +3370,8 @@ impl HarnessManager {
             };
         }
         self.close_stale_pipe(id).await;
-        let pipe = match self.pipe(id) {
-            Ok(p) => p,
-            Err(_) => {
-                let resume = self.native_id(id);
-                if resume.is_none() && self.threads().get(id).is_some_and(|r| !r.waiting_for_prompt && r.last_started.is_some()) {
-                    return Err("session_unavailable".into());
-                }
-                if let Err(e) = self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await {
-                    let Some(kept) = self.forget_session(id) else { return Err(e) };
-                    if self.launch_cli(id, cwd, None, &thread.settings).await.is_err() {
-                        self.recall_session(id, kept);
-                        return Err(e);
-                    }
-                }
-                thread = self.summary(id)?;
-                self.pipe(id)?
-            }
-        };
+        let mut pipe = self.turn_pipe(&thread).await?;
+        thread = self.summary(id)?;
         let (said, used_preamble) = self.outgoing(&thread, prompt).await;
         self.ensure_visible(id)?;
         enum OutgoingTurn { Json(Value), AcpBlocks(Vec<Value>) }
@@ -3226,6 +3401,10 @@ impl HarnessManager {
             }
             _ => OutgoingTurn::Json(json!({"event":"user","message":{"content":said}})),
         };
+        if pipe.old_login() {
+            pipe = self.turn_pipe(&thread).await?;
+            if pipe.old_login() { return Err("turn_in_progress".into()); }
+        }
         let turn = uid();
         let mut first = false;
         self.publish(id, Some(&turn), |r| {
@@ -3254,6 +3433,38 @@ impl HarnessManager {
         if used_preamble { self.handed_over(id); }
         else if let Some(r) = self.threads_mut().get_mut(id) { r.native_unstarted = false; }
         Ok(turn)
+    }
+
+    async fn turn_pipe(&self, thread: &HarnessThreadSummary) -> Result<Arc<Pipe>> {
+        let id = &thread.thread_id;
+        let resume = self.native_id(id);
+        if let Ok(pipe) = self.pipe(id) {
+            if !pipe.old_login() { return Ok(pipe); }
+            if resume.is_none() && self.threads().get(id).is_some_and(|r| {
+                let recent = r.state.snapshot.items.rsplit(|i| i.title.as_deref() == Some(CLI_SWITCH)).next().unwrap_or_default();
+                r.preamble.is_none() && !r.waiting_for_prompt && message_items(recent).any(|i| i.role == ChatRole::Assistant)
+            }) {
+                return Err("switched_session_unavailable".into());
+            }
+            if thread.pending_approval_count > 0 { return Err("turn_in_progress".into()); }
+            let _ = timeout(Duration::from_secs(60), async {
+                while lock(&pipe.pending).values().any(|r| r.side_question && !r.sender.is_closed()) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await;
+            pipe.close().await;
+        } else if resume.is_none() && self.threads().get(id).is_some_and(|r| !r.waiting_for_prompt && r.preamble.is_none() && r.last_started.is_some()) {
+            return Err("session_unavailable".into());
+        }
+        let cwd = thread.cwd.as_deref();
+        if let Err(e) = self.launch_cli(id, cwd, resume.as_deref(), &thread.settings).await {
+            let Some(kept) = self.forget_session(id) else { return Err(e) };
+            if self.launch_cli(id, cwd, None, &thread.settings).await.is_err() {
+                self.recall_session(id, kept);
+                return Err(e);
+            }
+        }
+        self.pipe(id)
     }
 
     fn publish_local_slash_turn(&self, id: &str, prompt: &str, reply: String) -> String {
@@ -3429,7 +3640,7 @@ impl HarnessManager {
     }
 
     async fn codex_pipe(&self, id: &str, cwd: Option<&str>, settings: &CodexSettings) -> Result<Arc<Pipe>> {
-        if self.summary(id)?.active_turn_id.is_some() && let Ok(pipe) = self.pipe(id) {
+        if (self.summary(id)?.active_turn_id.is_some() || lock(&self.inner.codex.ephemeral).contains(id)) && let Ok(pipe) = self.pipe(id) {
             return Ok(pipe);
         }
         let pipe = self.inner.codex.connection(self).await?;
@@ -3570,7 +3781,7 @@ impl HarnessManager {
         self.inner.codex.retire_if_updated(self).await;
         let _guard = self.inner.codex.lifecycle.read().await;
         let pipe = self.codex_pipe(id, parent.cwd.as_deref(), settings).await?;
-        if ephemeral && pipe.retired.load(Ordering::Acquire) { return Err("turn_in_progress".into()); }
+        if ephemeral && (pipe.old_login() || pipe.retired.load(Ordering::Acquire)) { return Err("turn_in_progress".into()); }
         let params = codex::fork_params(id, ephemeral, parent.cwd.as_deref(), settings)?;
         let forked = match codex::call(&pipe, "thread/fork", params).await {
             Ok(f) => f,
@@ -3636,7 +3847,7 @@ impl HarnessManager {
             r.last_activity = Instant::now();
         }
         let pipe = match self.pipe(id) {
-            Ok(p) if thread.provider == Provider::Claude => p,
+            Ok(p) if thread.provider == Provider::Claude && !p.old_login() => p,
             _ => return Err(claude::SIDE_QUESTION_UNSUPPORTED.into()),
         };
         claude::side_question(&pipe, question, history).await
@@ -3969,6 +4180,7 @@ impl HarnessManager {
             left = Some(std::mem::replace(&mut r.generation, uid()));
             r.waiting_for_prompt = false;
             r.native_unstarted = false;
+            r.login_turn = None;
             r.preamble = untold;
             r.native_history = Default::default();
             (r.sent_preamble, r.last_started, r.codex_applied, r.pending_codex_attachments) = (None, None, None, None);
@@ -4182,9 +4394,11 @@ impl HarnessManager {
                     tracing::warn!("Codex turn interrupt failed after cancelling an approval");
                 }
             }
+            if let Some(inner) = owner.upgrade() { codex::stop_if_retired(&HarnessManager::local(inner), &p); }
         });
     }
 
+    #[cfg(test)]
     pub async fn reset_codex_runtime(&self) {
         let _guard = self.inner.codex.lifecycle.write().await;
         *lock(&self.inner.capability_cache) = None;
@@ -4898,7 +5112,7 @@ mod tests {
         let id = claude_chat(&m, ProviderSettings::default_for(Provider::Claude), None);
         let p = Pipe::spawn(sh("cat >/dev/null"), &m, PipeOwner::Claude(&id, None), |_, _, _| {}).unwrap();
         let (sender, waiter) = oneshot::channel();
-        lock(&p.pending).insert("c1".into(), Reply { sender, starting_thread: None });
+        lock(&p.pending).insert("c1".into(), Reply { sender, starting_thread: None, side_question: false });
         assert_eq!(m.reap_idle(Duration::ZERO), 0, "someone waits for a reply");
         drop(waiter);
 
@@ -4918,14 +5132,25 @@ mod tests {
 
     #[test]
     fn background_work_is_recognised_by_its_tool_result() {
-        let user = |result: &Value| launched_background(&json!({"type":"user","tool_use_result":result}));
+        let mut work = HashSet::new();
+        for id in ["one", "two"] {
+            track_background(&mut work, &json!({"type":"user","tool_use_result":{"isAsync":true},"message":{"content":[{"tool_use_id":id}]}}));
+        }
+        track_background(&mut work, &json!({"type":"system","subtype":"task_notification","task_id":"task","tool_use_id":"one"}));
+        assert_eq!(work, HashSet::from(["two".to_owned()]));
+        let user = |result: &Value| {
+            let mut tasks = HashSet::new();
+            track_background(&mut tasks, &json!({"type":"user","tool_use_result":result}));
+            !tasks.is_empty()
+        };
         for r in [json!({"isAsync":true}), json!({"status":"async_launched"}), json!({"backgroundTaskId":"b1"}), json!({"backgroundOutputPath":"/tmp/b1"})] {
             assert!(user(&r), "{r}");
         }
         for r in [json!({"stdout":"ok","isAsync":false,"status":"completed","backgroundTaskId":null}), json!("async_launched"), json!([]), Value::Null] {
             assert!(!user(&r), "{r}");
         }
-        assert!(!launched_background(&json!({"type":"assistant","tool_use_result":{"isAsync":true}})));
+        track_background(&mut work, &json!({"type":"assistant","tool_use_result":{"isAsync":true}}));
+        assert_eq!(work.len(), 1);
     }
 
     #[test]
@@ -4939,7 +5164,7 @@ mod tests {
         let live = ThreadSnapshot {
             epoch: thread.epoch.clone(), thread, seq: 0, pending_approvals: vec![],
             items: vec![item("tool".into(), None, ChatItemKind::ToolCall, meta(&big))],
-            latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None,
+            latest_plan: vec![], latest_diff: None, token_usage: None, rate_limit: None, account_switched: false,
         };
         assert!(snapshot_for_disk(&live).items[0].metadata == meta(capped), "strings are cut and the shape is kept");
         assert!(live.items[0].metadata == meta(&big), "the open chat keeps everything");

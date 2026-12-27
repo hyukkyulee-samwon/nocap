@@ -60,10 +60,10 @@ function notificationTextMasker(privacy: boolean, labels: string[]): (text: stri
   return text => text.replace(pattern, m => (/^\/(?:Users|home)\//.test(m) ? '~/•••' : maskIdentity(m, true)));
 }
 
-export function notificationDisplayText(privacy: boolean, labels: string[]) {
+export function notificationDisplayText(privacy: boolean, labels: string[], ko = false) {
   const mask = notificationTextMasker(privacy, labels);
   return (item: Pick<NotificationHistoryItem, 'action' | 'title' | 'body'>) => {
-    const { title, body } = notificationPreview(item, privacy);
+    const { title, body } = notificationPreview(item, privacy, ko);
     return { title: mask(title), body: mask(body) };
   };
 }
@@ -114,7 +114,8 @@ function formatDayGroupLabel(iso: string, lang: Lang): string {
 }
 
 function actionHint(item: NotificationHistoryItem, ko: boolean): string | null {
-  if (item.action.startsWith('switch_account:')) return ko ? '예비 계정으로 전환' : 'Switch to backup';
+  if (item.action === 'open_account_switching') return ko ? '계정 자동 전환' : 'Automatic account switching';
+  if (item.action.startsWith('switch_account:')) return ko ? '제안한 계정 확인' : 'Review suggested switch';
   if (item.action.startsWith('open_thread:')) return ko ? '스레드 열기' : 'Open thread';
   if (item.action === 'open_session_chat' && item.session_target) {
     return ko ? '앱에서 열기' : 'Open in app';
@@ -452,9 +453,9 @@ export default function NotificationHistoryPanel({
   })) : items), [items, presentationMode]);
 
   const maskedText = useMemo(() => {
-    const display = notificationDisplayText(privacy, accountLabels);
+    const display = notificationDisplayText(privacy, accountLabels, ko);
     return new Map(visibleItems.map(item => [item, display(item)] as const));
-  }, [visibleItems, privacy, accountLabels]);
+  }, [visibleItems, privacy, accountLabels, ko]);
 
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();

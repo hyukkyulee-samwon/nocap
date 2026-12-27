@@ -99,7 +99,7 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
    # Step 3: Verify pairing completed (never prints raw bot_token)
    curl -s http://127.0.0.1:4747/api/telegram/status
    ```
-   Once paired, the user gets mobile pushes for global resets, #1 priority changes, 5h auto-starts, Codex 0% auto-failover, and agent session completions, and can run `/cook`, `/start5h`, `/switch`, `/sessions`, `/refresh` from Telegram.
+   Once paired, the user gets mobile pushes for global resets, #1 priority changes, 5h auto-starts, automatic account switching, and agent session completions, and can run `/cook`, `/start5h`, `/switch`, `/sessions`, `/refresh` from Telegram.
 
 5. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
    ```bash

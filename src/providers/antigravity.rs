@@ -248,25 +248,32 @@ fn build_keychain_payload(existing: Option<&Value>, account: &AccountRecord, now
 
 #[cfg(target_os = "macos")]
 #[allow(dead_code, reason = "public API for account switching")]
-pub async fn activate_local_account(account: &AccountRecord) -> Result<Option<String>, String> {
+pub async fn activate_local_account(account: &AccountRecord, expected: Option<&(AccountCredentials, Option<String>)>) -> Result<Option<String>, String> {
     switch_target(account)?;
     let _guard = KEYCHAIN_IO.lock().await;
-    let existing = match read_keychain_raw_checked().await? { Some(raw) => Some(decode_keychain_payload(&raw)?.2), None => None };
+    let existing = read_keychain_raw_checked().await?.as_deref().map(decode_keychain_payload).transpose()?;
+    check_login(existing.as_ref(), expected)?;
+    let existing = existing.map(|v| v.2);
     let payload = build_keychain_payload(existing.as_ref(), account, Utc::now())?.into_bytes();
     let res = super::keychain_write_generic("Antigravity", KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &payload).await;
     finish_keychain_write(res, account)
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn check_login(current: Option<&(AccountCredentials, Option<String>, Value)>, expected: Option<&(AccountCredentials, Option<String>)>) -> Result<(), String> {
+    if current.map(|v| (&v.0, &v.1)) == expected.map(|v| (&v.0, &v.1)) { Ok(()) } else { Err("login_changed".into()) }
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn finish_keychain_write(res: Result<(), String>, account: &AccountRecord) -> Result<Option<String>, String> {
     res.map_err(|e| if e.contains("시간 초과") { e } else { "Antigravity Keychain 쓰기 실패".into() })?;
     set_cached_active_local_email(account.email.clone());
-    Ok(Some("macOS Keychain 전환 완료 · Antigravity 앱/CLI 재시작 시 반영".into()))
+    Ok(Some("reopen_antigravity".into()))
 }
 
 #[cfg(not(target_os = "macos"))]
 #[allow(dead_code, reason = "public API for account switching")]
-pub async fn activate_local_account(_account: &AccountRecord) -> Result<Option<String>, String> {
+pub async fn activate_local_account(_account: &AccountRecord, _expected: Option<&(AccountCredentials, Option<String>)>) -> Result<Option<String>, String> {
     Err("Antigravity 자동 전환은 현재 macOS Keychain에서만 지원됩니다".into())
 }
 
@@ -276,7 +283,7 @@ fn needs_token_refresh(account: &AccountRecord) -> bool {
     })
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub async fn sync(client: &Client, account: &mut AccountRecord, allow_rotation: bool) -> Result<(), String> {
     if account.source == AccountSource::LocalAuto && account.credentials.is_none() {
         let probed = discover_local_rpc(client).await.ok_or("실행 중인 Antigravity 앱을 찾을 수 없습니다")?;
         if let (Some(exp), Some(act)) = (&account.email, &probed.email) && !exp.eq_ignore_ascii_case(act) {
@@ -286,14 +293,15 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         if probed.plan.is_some() { account.plan = probed.plan; }
         return Ok(());
     }
-    if needs_token_refresh(account) { refresh_google_token(client, account).await?; }
+    if allow_rotation && needs_token_refresh(account) { refresh_google_token(client, account).await?; }
     let token = account.credentials.as_ref().and_then(|c| c.access_token.clone()).ok_or("Antigravity OAuth 토큰이 없습니다")?;
-    match fetch_via_google_api(client, &token, account).await {
+    match fetch_via_google_api(client, &token, account, allow_rotation).await {
         Ok(()) => Ok(()),
-        Err(e) if e.contains("401") => {
+        Err(e) if allow_rotation && e.contains("401") => {
+            super::remember_usage_error(account, e);
             refresh_google_token(client, account).await?;
             let fresh = account.credentials.as_ref().and_then(|c| c.access_token.clone()).ok_or("토큰 갱신 실패")?;
-            fetch_via_google_api(client, &fresh, account).await
+            fetch_via_google_api(client, &fresh, account, true).await
         }
         Err(e) => Err(e),
     }
@@ -335,8 +343,8 @@ async fn load_code_assist(client: &Client, base: &str, token: &str) -> Option<(O
     Some((extract_plan_from_json(&v), proj))
 }
 
-async fn fetch_via_google_api(client: &Client, token: &str, account: &mut AccountRecord) -> Result<(), String> {
-    if nonempty(account.email.as_deref()).is_none() || matches!(account.label.as_str(), "" | "Antigravity 로컬 계정") || USERINFO_CACHE.get(&account.id).is_none() {
+async fn fetch_via_google_api(client: &Client, token: &str, account: &mut AccountRecord, profile: bool) -> Result<(), String> {
+    if profile && (nonempty(account.email.as_deref()).is_none() || matches!(account.label.as_str(), "" | "Antigravity 로컬 계정") || USERINFO_CACHE.get(&account.id).is_none()) {
         let u_resp = client.get(USERINFO_URL).bearer_auth(token).send().await.map_err(|e| super::format_network_error("Antigravity(Google)", &e))?;
         if !u_resp.status().is_success() { return Err(format!("Google userinfo HTTP {}", u_resp.status())); }
         let u_val: Value = u_resp.json().await.map_err(|e| e.to_string())?;
@@ -350,7 +358,7 @@ async fn fetch_via_google_api(client: &Client, token: &str, account: &mut Accoun
     let mut last_err = "Antigravity 쿼터 조회 실패".to_owned();
     let mut project_id = account.credentials.as_ref().and_then(|c| c.project_id.clone());
     for base in CLOUDCODE_BASES {
-        if (project_id.is_none() || account.plan.is_none() || LOAD_ASSIST_CACHE.get(&account.id).is_none())
+        if profile && (project_id.is_none() || account.plan.is_none() || LOAD_ASSIST_CACHE.get(&account.id).is_none())
             && let Some((plan, proj)) = load_code_assist(client, base, token).await
         {
             if plan.is_some() { account.plan = plan.clone(); }
@@ -361,13 +369,15 @@ async fn fetch_via_google_api(client: &Client, token: &str, account: &mut Accoun
             LOAD_ASSIST_CACHE.put(account.id.clone(), (plan, proj));
         }
         let payload = project_id.as_ref().map_or_else(|| json!({}), |p| json!({ "project": p }));
-        if let Ok(resp) = cloudcode_post(client, &format!("{base}retrieveUserQuotaSummary"), token, CLOUDCODE_UA, &payload, None).await {
+        if let Ok(resp) = cloudcode_post(client, &format!("{base}retrieveUserQuotaSummary"), token, CLOUDCODE_UA, &payload, None).await
+            .inspect_err(|e| last_err = super::format_network_error("Antigravity", e))
+        {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
                     if account.plan.is_none() { account.plan = extract_plan_from_json(&v); }
                     if let Ok(windows) = parse_summary_windows(&v) {
                         account.windows = windows;
-                        if account.plan.is_none() && let Some(probed) = discover_local_rpc(client).await {
+                        if profile && account.plan.is_none() && let Some(probed) = discover_local_rpc(client).await {
                             let same = match (&account.email, &probed.email) { (Some(a), Some(b)) => a.eq_ignore_ascii_case(b), _ => true };
                             if same && probed.plan.is_some() { account.plan = probed.plan; }
                         }
@@ -376,10 +386,16 @@ async fn fetch_via_google_api(client: &Client, token: &str, account: &mut Accoun
                 }
             } else {
                 last_err = format!("Antigravity summary HTTP {}", resp.status());
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    super::throttle(&account.id, &resp);
+                    return Err(last_err);
+                }
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED { return Err(last_err); }
             }
         }
-        if let Ok(resp) = cloudcode_post(client, &format!("{base}retrieveUserQuota"), token, "agy", &payload, None).await {
+        if let Ok(resp) = cloudcode_post(client, &format!("{base}retrieveUserQuota"), token, "agy", &payload, None).await
+            .inspect_err(|e| last_err = super::format_network_error("Antigravity", e))
+        {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await && let Ok(w) = parse_bucket_windows(&v) {
                     account.windows = w;
@@ -387,6 +403,10 @@ async fn fetch_via_google_api(client: &Client, token: &str, account: &mut Accoun
                 }
             } else {
                 last_err = format!("Antigravity quota HTTP {}", resp.status());
+                if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    super::throttle(&account.id, &resp);
+                    return Err(last_err);
+                }
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED { return Err(last_err); }
             }
         }
@@ -656,7 +676,12 @@ mod tests {
         let wrapped = format!("go-keyring-base64:{}\n", STANDARD.encode(raw));
         let exp: DateTime<Utc> = "2026-12-05T02:27:06Z".parse().unwrap();
         for bytes in [raw.as_slice(), wrapped.as_bytes()] {
-            let (c, e, v) = decode_keychain_payload(bytes).unwrap();
+            let decoded = decode_keychain_payload(bytes).unwrap();
+            let mut expected = (decoded.0.clone(), decoded.1.clone());
+            assert!(check_login(Some(&decoded), Some(&expected)).is_ok());
+            expected.0.refresh_token = Some("rotated".into());
+            assert!(check_login(Some(&decoded), Some(&expected)).is_err());
+            let (c, e, v) = decoded;
             assert_eq!((c.access_token.as_deref(), c.refresh_token.as_deref(), c.expires_at, e.as_deref(), v), (Some("test-access"), Some("test-refresh"), Some(exp.timestamp()), Some("Test+2@example.test"), serde_json::from_slice::<Value>(raw).unwrap()));
             let r = keychain_account(c.clone(), e);
             assert_eq!((r.id.as_str(), r.label.as_str(), r.email.as_deref(), r.credentials), ("antigravity-local-test-2-example-test", "Test+2@example.test", Some("Test+2@example.test"), Some(c)));
@@ -782,7 +807,7 @@ mod tests {
         assert_eq!((finish_keychain_write(Err("OSStatus -25293 test-access".into()), &acc).unwrap_err(), cached_active_local_email().as_deref()), ("Antigravity Keychain 쓰기 실패".into(), Some("keychain@example.test")));
         let timeout = "Antigravity Keychain 쓰기 실패 (시간 초과)";
         assert_eq!((finish_keychain_write(Err(timeout.into()), &acc).unwrap_err().as_str(), cached_active_local_email().as_deref()), (timeout, Some("keychain@example.test")));
-        assert_eq!((finish_keychain_write(Ok(()), &acc).unwrap().as_deref(), cached_active_local_email().as_deref()), (Some("macOS Keychain 전환 완료 · Antigravity 앱/CLI 재시작 시 반영"), Some("target@example.test")));
+        assert_eq!((finish_keychain_write(Ok(()), &acc).unwrap().as_deref(), cached_active_local_email().as_deref()), (Some("reopen_antigravity"), Some("target@example.test")));
         set_cached_active_local_email(None);
         assert_eq!(cached_active_local_email(), None);
     }

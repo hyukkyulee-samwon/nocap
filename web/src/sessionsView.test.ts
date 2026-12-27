@@ -227,8 +227,18 @@ describe('chat header', () => {
     const week = { ...five, id: 'seven_day', label: 'Weekly', window_seconds: 604800, remaining_percent: 40, used_percent: 60, resets_at: later };
     const account = { provider: 'claude', enabled: true, session_5h_mode: 'capped', billing: { auto_renew: true }, windows: [five, week] } as PublicAccount;
     expect(quotaOf(account, false, now - 1)).toEqual({ head: '5h 8%', all: '5h 8% · Wk 40%', reset });
+    const low = { ...week, remaining_percent: 5 };
+    expect(quotaOf({ ...account, windows: [five, low] }, false, now - 1).head).toBe('Wk 5%');
+    const sonnet = { ...low, id: 'seven_day_sonnet', label: 'Sonnet Weekly', remaining_percent: 0.4 };
+    expect(quotaOf({ ...account, windows: [five, week, sonnet] }, false, now - 1, 1, 'sonnet').head).toBe('Wk <1%');
+    expect(quotaOf({ ...account, windows: [five, week, sonnet] }, false, now - 1, 1, 'opus').head).toBe('5h 8%');
     expect(quotaOf(account, true, now)).toEqual({ head: '주간 40%', all: '주간 40%', reset: later });
     expect(quotaOf(account, false, now + 1000)).toEqual({ head: '', all: '', reset: undefined });
+    const ag = { ...account, provider: 'antigravity' as const, windows: [
+      { ...five, label: 'Gemini 5h', remaining_percent: 60 }, { ...week, label: 'Claude Weekly', remaining_percent: 0 },
+    ] };
+    expect(quotaOf(ag, false, now - 1, 5, 'claude-sonnet').head).toBe('Claude · Wk 0%');
+    expect(quotaOf(ag, false, now - 1, 5).head).toBe('Gemini · 5h 60%');
     expect(account.windows.length).toBe(2);
   });
 

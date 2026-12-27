@@ -16,6 +16,7 @@ const SUBSCRIPTIONS_URL: &str = "https://chatgpt.com/backend-api/subscriptions";
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const AUTH_CLAIM_PTR: &str = "/https:~1~1api.openai.com~1auth/chatgpt_account_id";
 
+static AUTH_WRITER: Mutex<()> = Mutex::new(());
 static AUTH_JSON_CACHE: FileStatCache<Option<Value>> = FileStatCache::new();
 static CODEX_BIN_CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Accounts whose Banked Resets were read recently. Auto syncs still re-read them after this long, so a newly
@@ -29,7 +30,7 @@ fn resolve_codex_home(env: Option<OsString>, home: Option<PathBuf>) -> Option<Pa
 }
 fn local_auth_path() -> Option<PathBuf> { Some(codex_home()?.join("auth.json")) }
 
-fn with_local_auth_json<R>(project: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
+fn with_raw_auth<R>(project: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
     AUTH_JSON_CACHE.with(&local_auth_path()?, |p| serde_json::from_slice(&std::fs::read(p).ok()?).ok(), |v| project(v.as_ref()?))
 }
 
@@ -39,6 +40,20 @@ fn account_id_from_tokens(tokens: &Value, claims: Option<&Value>) -> Option<Stri
         let c = match claims { Some(c) => c, None => { decoded = str_at(Some(tokens), "/id_token").and_then(decode_jwt_claims)?; &decoded } };
         str_at(Some(c), AUTH_CLAIM_PTR).map(str::to_owned)
     })
+}
+
+pub fn api_key_mode(auth: &Value) -> bool {
+    let mode = str_at(Some(auth), "/auth_mode");
+    mode.is_some_and(|m| m.eq_ignore_ascii_case("apikey") || m.eq_ignore_ascii_case("api_key"))
+        || (mode.is_none() && str_at(Some(auth), "/OPENAI_API_KEY").is_some())
+}
+
+pub fn local_api_key_mode() -> bool {
+    with_raw_auth(|v| Some(api_key_mode(v))).unwrap_or_default()
+}
+
+fn with_local_auth_json<R>(project: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
+    with_raw_auth(|v| if api_key_mode(v) { None } else { project(v) })
 }
 
 pub fn read_active_local_account_id() -> Option<String> {
@@ -59,8 +74,15 @@ pub fn read_local_auth_credentials() -> Option<AccountCredentials> {
     })
 }
 
-#[optimize(size)]
-pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
+fn matches_login(value: &Value, expected: &AccountCredentials) -> bool {
+    let tokens = &value["tokens"];
+    !api_key_mode(value) && account_id_from_tokens(tokens, None) == expected.external_account_id
+        && str_at(Some(tokens), "/access_token") == expected.access_token.as_deref()
+        && str_at(Some(tokens), "/refresh_token") == expected.refresh_token.as_deref()
+}
+
+pub fn activate_checked(account: &AccountRecord, expected: Option<&AccountCredentials>) -> Result<(), String> {
+    let _writer = AUTH_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let creds = account.credentials.as_ref().ok_or("Codex 계정에 저장된 인증 정보가 없습니다")?;
     let access_token = nonempty(creds.access_token.as_deref()).ok_or("Access token이 없어 전환할 수 없습니다")?;
     let account_id = nonempty(creds.external_account_id.as_deref()).ok_or("ChatGPT Account ID가 없어 전환할 수 없습니다")?;
@@ -68,12 +90,10 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     let codex_dir = codex_home().ok_or("홈 디렉터리를 찾을 수 없습니다")?;
     std::fs::create_dir_all(&codex_dir).map_err(|e| format!("{} 생성 실패: {e}", codex_dir.display()))?;
     let auth_path = codex_dir.join("auth.json");
-    let prev = std::fs::read(&auth_path).ok();
-    let mut root = prev
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let prev = super::read_optional_file(&auth_path)?;
+    let value = prev.as_deref().and_then(|v| serde_json::from_slice::<Value>(v).ok()).unwrap_or_default();
+    if expected.is_some_and(|e| !matches_login(&value, e)) { return Err("login_changed".into()); }
+    let mut root = value.as_object().cloned().unwrap_or_default();
     root.insert("auth_mode".into(), json!("chatgpt"));
     root.entry("OPENAI_API_KEY".to_owned()).or_insert(Value::Null);
     let mut tokens = root.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -85,6 +105,7 @@ pub fn activate_local_account(account: &AccountRecord) -> Result<(), String> {
     root.insert("last_refresh".into(), json!(Utc::now().to_rfc3339()));
 
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    if super::read_optional_file(&auth_path)? != prev { return Err("login_changed".into()); }
     write_with_backup(&auth_path, prev.as_deref(), &bytes)?;
     AUTH_JSON_CACHE.invalidate(&auth_path);
     Ok(())
@@ -108,21 +129,23 @@ fn codex_path(home: &std::path::Path) -> String {
     format!("{}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin", home.display(), home.display())
 }
 
-#[optimize(size)]
+pub fn daemon_present() -> bool {
+    codex_home().is_some_and(|dir| dir.join("app-server-daemon/daemon.pid").exists()
+        || dir.join("app-server-control/app-server-control.sock").exists())
+}
+
 pub async fn restart_local_daemon() -> Result<bool, String> {
-    let (Some(home), Some(codex_dir)) = (dirs::home_dir(), codex_home()) else { return Ok(false) };
-    if !codex_dir.join("app-server-daemon/daemon.pid").exists() && !codex_dir.join("app-server-control/app-server-control.sock").exists() {
-        return Ok(false);
-    }
-    let bin = find_codex_binary().ok_or("codex CLI 바이너리를 찾을 수 없어 백그라운드 서버를 자동 재시작하지 못했습니다")?;
-    let mut cmd = tokio::process::Command::new(&bin);
+    if !daemon_present() { return Ok(false); }
+    let home = dirs::home_dir().ok_or("restart_failed")?;
+    let mut cmd = tokio::process::Command::new(find_codex_binary().ok_or("restart_failed")?);
     cmd.args(["app-server", "daemon", "restart"]).env("PATH", codex_path(&home))
-        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
-        .await.map_err(|_| "Codex 백그라운드 서버 재시작 시간 초과 (12s)")?
-        .map_err(|e| format!("Codex 백그라운드 서버 재시작 실행 실패: {e}"))?;
-    if out.status.success() { Ok(true) }
-    else { Err(format!("Codex daemon restart 실패: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("unknown error").trim())) }
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // A restart can still be draining a running daemon. Leave the command alive to finish it.
+    match tokio::time::timeout(Duration::from_secs(12), tokio::spawn(async move { cmd.status().await })).await {
+        Ok(Ok(Ok(status))) if status.success() => Ok(true),
+        Err(_) => Err("restart_pending".into()),
+        _ => Err("restart_failed".into()),
+    }
 }
 
 pub fn decode_jwt_claims(jwt: &str) -> Option<Value> { jwt_claims(jwt) }
@@ -137,7 +160,7 @@ fn different_users(a: Option<&str>, b: Option<&str>) -> bool {
     a != b && id_token_email(a).zip(id_token_email(b)).is_some_and(|(x, y)| !x.eq_ignore_ascii_case(&y))
 }
 
-fn access_expiry(c: &AccountCredentials) -> Option<i64> {
+pub fn access_expiry(c: &AccountCredentials) -> Option<i64> {
     c.access_token.as_deref().and_then(jwt_exp).or(c.expires_at)
 }
 
@@ -165,9 +188,9 @@ fn extract_creds(account: &AccountRecord) -> Result<(String, String), String> {
     ))
 }
 
-async fn prepare_creds(client: &Client, account: &mut AccountRecord, fail_on_refresh: bool) -> Result<(String, String, bool), String> {
+async fn prepare_creds(client: &Client, account: &mut AccountRecord, fail_on_refresh: bool, allow_rotation: bool) -> Result<(String, String, bool), String> {
     let active_local = account.credentials.as_mut().zip(read_local_auth_credentials()).is_some_and(|(saved, live)| pull_active_local_creds(saved, live));
-    let self_refresh = (account.source == AccountSource::OAuth || !active_local)
+    let self_refresh = allow_rotation && (account.source == AccountSource::OAuth || !active_local)
         && account.credentials.as_ref().and_then(|c| nonempty(c.refresh_token.as_deref())).is_some();
     if self_refresh {
         let exp = account.credentials.as_ref().and_then(access_expiry);
@@ -184,15 +207,20 @@ fn codex_req(client: &Client, method: reqwest::Method, url: &str, token: &str, a
     client.request(method, url).bearer_auth(token).header("ChatGPT-Account-Id", aid).header("Accept", "application/json").header("Originator", "Codex Desktop")
 }
 
-async fn codex_get_json(client: &Client, url: &str, token: &str, aid: &str, beta: bool, timeout: Option<Duration>, svc: Option<&str>) -> Result<Value, String> {
+async fn codex_get_json(client: &Client, url: &str, token: &str, aid: &str, beta: bool, timeout: Option<Duration>, usage_id: Option<&str>) -> Result<Value, String> {
     let mut req = codex_req(client, reqwest::Method::GET, url, token, aid);
     if beta { req = req.header("OpenAI-Beta", "codex-1"); }
     if let Some(t) = timeout { req = req.timeout(t); }
+    let svc = usage_id.map(|_| "Codex");
     let resp = req.send().await.map_err(|e| svc.map_or_else(|| e.to_string(), |s| super::format_network_error(s, &e)))?;
-    if !resp.status().is_success() {
-        return Err(svc.map_or_else(|| format!("HTTP {}", resp.status()), |s| format!("{s} API HTTP {}", resp.status())));
-    }
+    if !resp.status().is_success() { return Err(codex_http_error(&resp, usage_id)); }
     resp.json::<Value>().await.map_err(|e| svc.map_or_else(|| e.to_string(), |s| format!("{s} 응답 파싱 실패: {e}")))
+}
+
+fn codex_http_error(resp: &reqwest::Response, usage_id: Option<&str>) -> String {
+    let Some(id) = usage_id else { return format!("HTTP {}", resp.status()) };
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS { super::throttle(id, resp); }
+    format!("Codex API HTTP {}", resp.status())
 }
 
 async fn send_responses_ping(client: &Client, token: &str, aid: &str, timeout_secs: u64, svc: &str) -> Result<reqwest::Response, String> {
@@ -214,7 +242,7 @@ pub async fn consume_reset_credit_with_request_id(
     credit_id: &str,
     redeem_request_id: &str,
 ) -> Result<String, String> {
-    let (token, aid, self_refresh) = prepare_creds(client, account, true).await?;
+    let (token, aid, self_refresh) = prepare_creds(client, account, true, true).await?;
     let body = json!({ "redeem_request_id": redeem_request_id, "credit_id": credit_id });
     let send = async |t: &str, a: &str| {
         codex_req(client, reqwest::Method::POST, RESET_CREDITS_CONSUME_URL, t, a)
@@ -269,26 +297,31 @@ fn apply_reset_credits(credits: Option<&Value>, account: &mut AccountRecord) {
     RESET_CREDITS_FRESH.put(account.id.clone(), ());
 }
 
-async fn fetch_sync_bundle(client: &Client, t: &str, a: &str, with_credits: bool) -> (Result<Value, String>, Option<Value>, Result<Value, String>, Result<Value, String>) {
+async fn fetch_sync_bundle(client: &Client, id: &str, t: &str, a: &str, with_credits: bool) -> (Result<Value, String>, Option<Value>, Result<Value, String>, Result<Value, String>) {
     let sub_url = format!("{SUBSCRIPTIONS_URL}?account_id={a}");
     tokio::join!(
-        codex_get_json(client, USAGE_URL, t, a, false, None, Some("Codex")),
+        codex_get_json(client, USAGE_URL, t, a, false, None, Some(id)),
         async { if with_credits { fetch_reset_credits(client, t, a).await } else { None } },
         codex_get_json(client, PROFILE_URL, t, a, false, Some(Duration::from_secs(6)), None),
         codex_get_json(client, &sub_url, t, a, false, Some(Duration::from_secs(6)), None),
     )
 }
 
-pub async fn sync(client: &Client, account: &mut AccountRecord, mode: SyncMode) -> Result<(), String> {
-    let (token, aid, self_refresh) = prepare_creds(client, account, false).await?;
+pub async fn sync_usage(client: &Client, account: &mut AccountRecord, mode: SyncMode, allow_rotation: bool) -> Result<(), String> {
+    let (token, aid, self_refresh) = prepare_creds(client, account, false, allow_rotation).await?;
+    if !allow_rotation && mode == SyncMode::Manual {
+        let usage = codex_get_json(client, USAGE_URL, &token, &aid, false, None, Some(&account.id)).await?;
+        return parse_usage(&usage, account);
+    }
     let with_credits = mode != SyncMode::Auto || RESET_CREDITS_FRESH.get(&account.id).is_none() || reset_credits_needed(account, Utc::now());
-    let (u, mut c, mut p, mut s) = fetch_sync_bundle(client, &token, &aid, with_credits).await;
+    let (u, mut c, mut p, mut s) = fetch_sync_bundle(client, &account.id, &token, &aid, with_credits).await;
     let usage_val = match u {
         Ok(v) => v,
         Err(e) if e.contains("401") && self_refresh => {
+            super::remember_usage_error(account, e);
             refresh_oauth_token(client, account).await?;
             let (t2, a2) = extract_creds(account)?;
-            let (u2, c2, p2, s2) = fetch_sync_bundle(client, &t2, &a2, with_credits).await;
+            let (u2, c2, p2, s2) = fetch_sync_bundle(client, &account.id, &t2, &a2, with_credits).await;
             (c, p, s) = (c2, p2, s2);
             u2?
         }
@@ -315,6 +348,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         .send().await.map_err(|e| super::format_network_error("Codex 토큰 갱신", &e))?;
     if !resp.status().is_success() { return Err(format!("Codex 토큰 갱신 거부 (HTTP {})", resp.status())); }
     let body: RefreshResponse = resp.json().await.map_err(|e| format!("토큰 응답 파싱 오류: {e}"))?;
+    let before = account.credentials.clone();
     let Some(c) = account.credentials.as_mut() else { return Ok(()) };
     c.access_token = Some(body.access_token);
     if body.refresh_token.is_some() { c.refresh_token = body.refresh_token; }
@@ -322,6 +356,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
     c.expires_at = Some(Utc::now().timestamp() + body.expires_in);
     // The old refresh token is now spent: keep ~/.codex/auth.json in lockstep when it holds this same account.
     if account.source == AccountSource::OAuth { mirror_oauth_tokens(c); }
+    super::save_renewed_login(account, before).await;
     Ok(())
 }
 
@@ -333,6 +368,7 @@ pub fn mirror_oauth_tokens(creds: &AccountCredentials) {
 
 /// Writes rotated tokens into `auth.json` iff it belongs to the same ChatGPT account (other fields preserved).
 fn mirror_refreshed_tokens_to_auth_json(path: &Path, creds: &AccountCredentials) -> Result<bool, String> {
+    let _writer = AUTH_WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(aid) = nonempty(creds.external_account_id.as_deref()) else { return Ok(false) };
     let Some(prev) = super::read_optional_file(path)? else { return Ok(false) };
     let Ok(Value::Object(mut root)) = serde_json::from_slice::<Value>(&prev) else { return Ok(false) };
@@ -344,6 +380,7 @@ fn mirror_refreshed_tokens_to_auth_json(path: &Path, creds: &AccountCredentials)
     }
     root.insert("last_refresh".into(), json!(Utc::now().to_rfc3339()));
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
+    if super::read_optional_file(path)?.as_deref() != Some(&prev) { return Ok(false); }
     let res = atomic_write_private(path, &bytes).map_err(|e| format!("{} 교체 실패: {e}", path.display()));
     AUTH_JSON_CACHE.invalidate(path);
     res.map(|()| true)
@@ -365,6 +402,7 @@ fn apply_subscription_billing(sub_val: Option<&Value>, account: &mut AccountReco
         if let Some(dt) = ptrs.into_iter().find_map(|p| str_at(Some(sub), p))
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Local))
         {
+            account.billing.subscription_ends_at = (!auto_renew).then(|| dt.with_timezone(&Utc));
             account.billing.next_renewal_date = Some(dt.format("%Y-%m-%d").to_string());
             account.billing.renewal_day = Some(dt.day() as u8);
             account.billing.sync_auto_renew(auto_renew, false);
@@ -406,6 +444,7 @@ fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
 
 #[optimize(speed)]
 fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
+    super::clear_throttle(&account.id);
     if let Some(plan) = value.get("plan_type").and_then(Value::as_str) { account.plan = Some(plan.to_owned()); }
     let mut windows = Vec::new();
     if let Some(rate) = value.get("rate_limit") {
@@ -491,7 +530,7 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
 }
 
 async fn send_responses_with_retry(client: &Client, account: &mut AccountRecord, timeout_secs: u64, svc: &str) -> Result<reqwest::Response, String> {
-    let (token, aid, self_refresh) = prepare_creds(client, account, false).await?;
+    let (token, aid, self_refresh) = prepare_creds(client, account, false, true).await?;
     let mut resp = send_responses_ping(client, &token, &aid, timeout_secs, svc).await?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self_refresh {
         refresh_oauth_token(client, account).await?;
@@ -650,6 +689,34 @@ mod tests {
     }
 
     #[test]
+    fn quota_backoff_uses_the_saved_login_id() {
+        let response = reqwest::Response::from(axum::http::Response::builder().status(429)
+            .header("retry-after", "360").body("").unwrap());
+        let now = Utc::now();
+        assert!(codex_http_error(&response, Some("codex-test-login")).contains("Codex API HTTP 429"));
+        let until = super::super::auto_backoff(ProviderKind::Codex, "codex-test-login", now).unwrap();
+        assert!((until - now).num_seconds() >= 360);
+        assert!(super::super::auto_backoff(ProviderKind::Codex, "codex-test-login", until).is_none());
+        let mut a = new_account("codex-test-login".into(), ProviderKind::Codex, AccountSource::OAuth, "test".into(), None, None);
+        parse_usage(&json!({}), &mut a).unwrap();
+        assert!(super::super::auto_backoff(a.provider, &a.id, now).is_none());
+    }
+
+    #[test]
+    fn optional_refresh_token_and_auth_mode_match_the_reader() {
+        let expected = AccountCredentials { external_account_id: Some("a".into()), access_token: Some("access".into()), ..Default::default() };
+        let mut value = json!({"auth_mode":"chatgpt","tokens":{"account_id":"a","access_token":"access","refresh_token":""}});
+        assert!(matches_login(&value, &expected));
+        assert!(!api_key_mode(&value));
+        value["auth_mode"] = json!("apikey");
+        assert!(api_key_mode(&value));
+        assert!(!matches_login(&value, &expected));
+        value["auth_mode"] = json!("chatgpt");
+        value["tokens"]["refresh_token"] = json!("new");
+        assert!(!matches_login(&value, &expected));
+    }
+
+    #[test]
     fn refresh_mirrors_rotated_tokens_only_into_matching_auth_json() {
         let dir = std::env::temp_dir().join(format!("nocap-codex-mirror-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -695,6 +762,7 @@ mod tests {
         acc.billing.reset_renewal();
         apply_subscription_billing(Some(&cancelled), &mut acc);
         assert!(!acc.billing.auto_renew && !acc.billing.manual_auto_renew);
+        assert_eq!(acc.billing.subscription_ends_at, parse_rfc3339_utc("2027-01-14T12:00:00Z"));
         assert_eq!(acc.billing.renewal_source.as_deref(), Some("api"));
 
         (acc.billing.renewal_day, acc.billing.next_renewal_date, acc.billing.renewal_source) = (Some(5), Some("2026-12-05".into()), Some("manual".into()));

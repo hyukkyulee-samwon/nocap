@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import type { BurnRecommendation, ProtectedCapacityPolicy, PublicAccount } from '../types';
+import type { AutoFailoverResponse, BurnRecommendation, ProtectedCapacityPolicy, PublicAccount } from '../types';
 import type { Lang } from '../i18n';
 import { ThreeChannelMixer } from './ThreeChannelMixer';
 
@@ -18,6 +18,8 @@ export interface AdvisorHeroProps {
   onActivateAntigravity?: (acc: PublicAccount) => void;
   onOpenUsage?: (acc: PublicAccount) => void;
   onJumpToValue?: () => void;
+  autoFailover?: AutoFailoverResponse | null;
+  onOpenAutoFailover?: () => void;
   previewOffsetMins?: number | null;
   onClearPreview?: () => void;
   protectedCapacity?: ProtectedCapacityPolicy[];

@@ -25,9 +25,45 @@ struct TRPendingNotification: Decodable {
 
     var isChatAction: Bool { action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") }
 
+    private var legacyNoSpare: Bool {
+        action == "open_dashboard" && (body == "No backup account is available after checking quota." || body == "쿼터를 확인한 결과 전환할 수 있는 예비 계정이 없습니다.")
+    }
+    var isAutomaticSwitch: Bool {
+        action == "open_account_switching" || legacyNoSpare || (action == "open_dashboard" &&
+            (title.contains("계정 자동 전환") || title.contains("Automatic account switching") || title.contains("자동 페일오버")))
+    }
+    var switchProvider: String? {
+        guard isAutomaticSwitch || action.hasPrefix("switch_account:") else { return nil }
+        if let provider = MixerChannel.allCases.first(where: { action.hasPrefix("switch_account:\($0.rawValue):") }) {
+            return provider.rawValue
+        }
+        let service = title.lowercased().prefix { $0 != "·" }
+        return MixerChannel.allCases.first { service.contains($0.rawValue) }?.rawValue
+    }
+    static func currentNotices(_ items: [Self]) -> [Self] {
+        var automatic = Set<String>()
+        return items.reversed().filter { item in
+            guard let provider = item.switchProvider else { return true }
+            if item.isAutomaticSwitch { automatic.insert(provider); return true }
+            return !automatic.contains(provider)
+        }.reversed()
+    }
+
     /// The popover hides chat, bot and account names in privacy mode, so a notification must not spell them out either.
     func displayText(privacyMode: Bool, accounts: [TRAccount]?) -> (title: String, body: String) {
+        if legacyNoSpare || (isAutomaticSwitch && title.contains("자동 페일오버")) {
+            return (t("계정 자동 전환", "Automatic account switching"), legacyNoSpare
+                ? t("한도가 충분히 남은 다른 계정이 없어요.", "No other account has enough quota left.")
+                : t("계정을 바꿨어요.", "Account switched."))
+        }
+        if action.hasPrefix("switch_account:") && title.contains("수동 전환 가능") {
+            return (t("계정 전환 제안", "Suggested account switch"), t("클릭해서 확인하세요.", "Click to open."))
+        }
         guard privacyMode else { return (title, body) }
+        if isAutomaticSwitch || action.hasPrefix("switch_account:") {
+            let note = body.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: \.isNewline).dropFirst().first
+            return (title, note.map(String.init) ?? t("클릭해서 확인하세요.", "Click to open."))
+        }
         if isBotAction || isChatAction {
             // The title reads "<event> · <project or bot>"; the body is the opening prompt, a command or a run summary.
             return (title.components(separatedBy: " · ")[0], body.isEmpty ? "" : t("클릭해서 확인하세요.", "Click to open."))
@@ -47,10 +83,10 @@ struct TRPendingNotification: Decodable {
     }
 
     var threadIdentifier: String {
+        if action == "open_update" || isAutomaticSwitch || action.hasPrefix("switch_account:") { return "nocap.system" }
         if isBotAction { return "nocap.bots" }
         if title.contains("리셋권") { return "nocap.auto_redeem" }
         if isChatAction { return "nocap.session" }
-        if action == "open_update" || action.hasPrefix("switch_account:") || title.contains("자동 페일오버") { return "nocap.system" }
         return "nocap.quota"
     }
 }
@@ -62,8 +98,17 @@ struct TRAutoRedeemStatus: Decodable {
     let last_attempt_at, last_attempt_outcome, last_attempt_error: String?
     let last_attempt_provider, last_attempt_account_label, last_attempt_credit_label, last_attempt_detail: String?
 }
+struct TRSwitchSettings: Decodable {
+    let enabled, antigravity: Bool
+    let threshold_percent: Int?
+}
 struct TRDashboard: Decodable {
     let recommendations: [TRRec]; let accounts: [TRAccount]
+    let auto_failover: TRSwitchSettings?
+    var poolThreshold: Int {
+        guard let settings = auto_failover, settings.enabled && settings.antigravity else { return 1 }
+        return settings.threshold_percent ?? 1
+    }
     let account_store_unavailable: Bool?
     let menu_bar_mode: String?; let service_status: [TRServiceStatus]?
     let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
@@ -206,8 +251,9 @@ struct InterruptedThread: Identifiable, Equatable {
 struct TRWindow: Decodable {
     let id: String?; let label: String; let remaining_percent: Double?; let window_seconds: UInt64?; let resets_at: String?
     // Classified once while decoding off the main thread; status item and popover renders read these repeatedly.
-    let isSevenDayWindow, isScopedSecondaryWindow, isPrimary5hWindow, hasWeeklyCadence: Bool
-    private static let scoped = ["spark", "fable", "overage_included", "sonnet", "opus", "oauth apps", "oauth_apps", "cowork"]
+    let isSevenDayWindow, isScopedSecondaryWindow, has5hShape, hasWeeklyCadence: Bool
+    let pool: String?
+    private static let scoped = ["spark", "fable", "overage_included", "sonnet", "opus", "haiku", "oauth apps", "oauth_apps", "cowork"]
     private enum CodingKeys: String, CodingKey { case id, label, remaining_percent, window_seconds, resets_at }
 
     init(from decoder: Decoder) throws {
@@ -223,14 +269,17 @@ struct TRWindow: Decodable {
 
         let k = rawID?.lowercased() ?? "", n = rawLabel.lowercased()
         let sevenDay = k == "seven_day"
-        let scopedSecondary = k.hasPrefix("claude-limit-") || Self.scoped.contains { k.contains($0) || n.contains($0) }
+        let text = k + " " + n
+        pool = text.contains("gemini") ? "Gemini" :
+            (["claude", "3p", "opus", "sonnet", "haiku", "fable"].contains(where: text.contains) ? "Claude" : nil)
+        let scopedSecondary = k.hasPrefix("claude-limit-") || k.hasPrefix("codex-add-") || Self.scoped.contains(where: text.contains)
         isSevenDayWindow = sevenDay
         isScopedSecondaryWindow = scopedSecondary
-        isPrimary5hWindow = !scopedSecondary
-            && (k == "five_hour" || (seconds.map { $0 <= 21_600 } ?? false) || n.contains("5h") || n.contains("session"))
+        has5hShape = k == "five_hour" || (seconds.map { $0 <= 21_600 } ?? false) || n.contains("5h") || n.contains("session")
         hasWeeklyCadence = sevenDay || (seconds.map { $0 >= 86_400 } ?? false) || n.contains("weekly") || n.contains("7d")
     }
 
+    var isPrimary5hWindow: Bool { !isScopedSecondaryWindow && has5hShape }
     var isProvider5hWindow: Bool { isPrimary5hWindow && id != "manual-session" }
     var isAggregateWeeklyWindow: Bool { !isScopedSecondaryWindow && !isPrimary5hWindow && hasWeeklyCadence }
     func isResetElapsed(at now: Date) -> Bool {
@@ -240,6 +289,14 @@ struct TRWindow: Decodable {
     func effectiveRemainingPercent(at now: Date) -> Double? {
         isResetElapsed(at: now) ? 100.0 : remaining_percent
     }
+    func displayedRemaining(at now: Date) -> Double? {
+        guard let p = remaining_percent, (0...100).contains(p), p >= 99 || !isResetElapsed(at: now) else { return nil }
+        return p
+    }
+}
+
+private func quotaNumber(_ raw: Double) -> String {
+    raw > 0 && raw < 1 ? "<1" : String(Int(raw.clamped(to: 0...100).rounded()))
 }
 
 struct TRAccount: Decodable, Identifiable {
@@ -247,49 +304,41 @@ struct TRAccount: Decodable, Identifiable {
     let enabled: Bool; let is_active_local, has_credentials: Bool?; let earliest_banked_expiry_hours: Double?
     let billing: TRBillingInfo?; let token_estimate: TRTokenEstimate; let windows: [TRWindow]; let banked_resets: [TRBanked]
 
-    private var antigravityPoolWindows: (session: TRWindow?, weekly: TRWindow?)? {
-        guard provider == "antigravity" else { return nil }
-        let sessions = windows.filter(\.isProvider5hWindow)
-        let weeks = windows.filter(\.isAggregateWeeklyWindow)
-        guard sessions.count > 1 || weeks.count > 1 else { return nil }
-        let matches: (TRWindow, [String]) -> Bool = { w, tags in
-            let text = "\((w.id ?? "").lowercased()) \(w.label.lowercased())"
-            return tags.contains { text.contains($0) }
+    func primaryWindows(at now: Date, threshold: Int) -> (session: TRWindow?, weekly: TRWindow?) {
+        if provider == "antigravity" {
+            func tightest(_ candidates: [TRWindow]) -> TRWindow? {
+                candidates.min { ($0.displayedRemaining(at: now) ?? 101) < ($1.displayedRemaining(at: now) ?? 101) }
+            }
+            var best: (session: TRWindow?, weekly: TRWindow?)?
+            var bestRank = Int.max
+            for name in ["Gemini", "Claude"] {
+                let family = windows.filter { $0.pool == name && !$0.label.lowercased().contains("extra usage") }
+                let session = isWeeklyOnly ? nil : tightest(family.filter(\.has5hShape))
+                    ?? tightest(family.filter { !$0.hasWeeklyCadence && $0.window_seconds == nil })
+                let weekly = tightest(family.filter { !$0.has5hShape && $0.hasWeeklyCadence })
+                let pair = [session, weekly].compactMap { $0 }
+                guard !pair.isEmpty else { continue }
+                let known = pair.compactMap { $0.displayedRemaining(at: now) }
+                let low = known.min().map { $0 > 0 ? max(1, Int($0.rounded())) : 0 }
+                // Prefer known room, then unknown. If both pools are low, use the less depleted one.
+                let rank = low.flatMap { $0 <= threshold ? 2 + threshold - $0 : nil } ?? (known.count == pair.count ? 0 : 1)
+                if rank < bestRank { bestRank = rank; best = (session, weekly) }
+            }
+            if let best { return best }
         }
-        let pools = [["gemini"], ["claude", "3p"]].map { tags in
-            (session: sessions.first { matches($0, tags) }, weekly: weeks.first { matches($0, tags) })
-        }.filter { $0.session != nil || $0.weekly != nil }
-        guard !pools.isEmpty else { return nil }
-        let now = Date()
-        let isDepleted: ((session: TRWindow?, weekly: TRWindow?)) -> Bool = { p in
-            [p.session, p.weekly].compactMap { $0?.effectiveRemainingPercent(at: now) }.contains { $0 <= 1.0 }
-        }
-        let hasKnownRoom: ((session: TRWindow?, weekly: TRWindow?)) -> Bool = { p in
-            !isDepleted(p) && [p.session, p.weekly].compactMap { $0?.effectiveRemainingPercent(at: now) }.contains { $0 > 1.0 }
-        }
-        return pools.first(where: hasKnownRoom) ?? pools.first { !isDepleted($0) } ?? pools.first
-    }
-
-    var aggregateWeeklyWindow: TRWindow? {
-        if let pool = antigravityPoolWindows { return pool.weekly }
-        return windows.first { $0.isSevenDayWindow && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow)
+        let weekly = windows.first { $0.isSevenDayWindow && $0.isAggregateWeeklyWindow } ?? windows.first(where: \.isAggregateWeeklyWindow)
+        let session = windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)
+        return (isWeeklyOnly ? nil : session, weekly)
     }
     var isWeeklyOnly: Bool {
         if let mode = session_5h_mode { return mode == "weekly_only" }
         if windows.contains(where: \.isProvider5hWindow) { return false }
         if provider == "claude" { return [plan, billing?.plan_name, token_estimate.tier_label].contains { $0?.lowercased().contains("ultra") == true } }
-        return provider == "codex" && aggregateWeeklyWindow != nil
-    }
-    var sessionWindow: TRWindow? {
-        if isWeeklyOnly { return nil }
-        if let pool = antigravityPoolWindows { return pool.session }
-        return windows.first(where: \.isProvider5hWindow) ?? windows.first(where: \.isPrimary5hWindow)
+        return provider == "codex" && windows.contains(where: \.isAggregateWeeklyWindow)
     }
 
     var canSwitch: Bool {
-        guard let channel = MixerChannel(rawValue: provider), has_credentials == true, is_active_local != true else { return false }
-        // Claude and Antigravity also require an enabled target. Codex permits manual CLI switches.
-        return enabled || channel == .codex
+        enabled && MixerChannel(rawValue: provider) != nil && has_credentials == true && is_active_local != true
     }
 }
 
@@ -438,10 +487,11 @@ func formatShortDurationHours(_ hrs: Double, omitZeroHours: Bool = true) -> Stri
     return (omitZeroHours && h == 0) ? "\(max(1, m))m" : "\(h)h\(m)m"
 }
 
-func primaryWindowPercent(_ acc: TRAccount, now: Date = Date()) -> Double? {
-    if let weekly = acc.aggregateWeeklyWindow { return weekly.effectiveRemainingPercent(at: now) }
+func primaryWindowPercent(_ acc: TRAccount, now: Date, threshold: Int) -> Double? {
+    let pair = acc.primaryWindows(at: now, threshold: threshold)
+    if let weekly = pair.weekly { return weekly.effectiveRemainingPercent(at: now) }
     guard !acc.isWeeklyOnly else { return nil }
-    return (acc.sessionWindow ?? acc.windows.first { !$0.isScopedSecondaryWindow })?.effectiveRemainingPercent(at: now)
+    return (pair.session ?? acc.windows.first { !$0.isScopedSecondaryWindow })?.effectiveRemainingPercent(at: now)
 }
 
 // Declaration order is the physical channel order in both the status item and the mixer.
@@ -467,7 +517,7 @@ private enum MixerChannel: String, CaseIterable {
     }
 
     func remaining(in dash: TRDashboard, now: Date = Date()) -> Double? {
-        meanPercent(accounts(in: dash).filter(\.enabled).compactMap { primaryWindowPercent($0, now: now) })
+        meanPercent(accounts(in: dash).filter(\.enabled).compactMap { primaryWindowPercent($0, now: now, threshold: dash.poolThreshold) })
     }
 }
 
@@ -485,10 +535,11 @@ private struct Recovery {
     let weekly: Bool
     var label: String { "\(weekly ? "7D" : "5H") \(formatShortDurationHours(hours))" }
 
-    static func upcoming(_ accounts: [TRAccount], now: Date) -> [Recovery] {
+    static func upcoming(_ accounts: [TRAccount], now: Date, threshold: Int = 1) -> [Recovery] {
         var events: [Recovery] = []
         for account in accounts where account.enabled {
-            for (window, weekly) in [(account.sessionWindow, false), (account.aggregateWeeklyWindow, true)] {
+            let pair = account.primaryWindows(at: now, threshold: threshold)
+            for (window, weekly) in [(pair.session, false), (pair.weekly, true)] {
                 guard let date = parseISO8601Date(window?.resets_at) else { continue }
                 let hours = date.timeIntervalSince(now) / 3600
                 if hours > 0 && hours <= 6 { events.append(Recovery(hours: hours, weekly: weekly)) }
@@ -503,12 +554,13 @@ func computeOverallRemainingPercent(_ dash: TRDashboard, now: Date = Date()) -> 
     for acc in dash.accounts where acc.enabled {
         if let rem = acc.token_estimate.remaining_weekly_tokens, acc.token_estimate.weekly_capacity_tokens > 0 {
             let cap = Double(acc.token_estimate.weekly_capacity_tokens)
-            let effectiveRem = (acc.aggregateWeeklyWindow?.isResetElapsed(at: now) == true) ? cap : Double(rem)
+            let weekly = acc.primaryWindows(at: now, threshold: dash.poolThreshold).weekly
+            let effectiveRem = (weekly?.isResetElapsed(at: now) == true) ? cap : Double(rem)
             totalRem += effectiveRem; totalCap += cap
         }
     }
     if totalCap > 0 { return Int(((totalRem / totalCap) * 100.0).rounded().clamped(to: 0...100)) }
-    let pcts = dash.accounts.filter(\.enabled).compactMap { primaryWindowPercent($0, now: now) }
+    let pcts = dash.accounts.filter(\.enabled).compactMap { primaryWindowPercent($0, now: now, threshold: dash.poolThreshold) }
     return pcts.isEmpty ? nil : Int((pcts.reduce(0, +) / Double(pcts.count)).rounded().clamped(to: 0...100))
 }
 
@@ -518,16 +570,17 @@ func formatMenuBarTitle(_ dash: TRDashboard, now: Date = Date()) -> String {
     case "icon": return ""
     case "providers":
         let parts: [String] = MixerChannel.allCases.compactMap { channel in
-            channel.remaining(in: dash, now: now).map { "\(providerShortCode(channel.rawValue))\(Int($0.rounded()))" }
+            channel.remaining(in: dash, now: now).map { "\(providerShortCode(channel.rawValue))\(quotaNumber($0))" }
         }
         if !parts.isEmpty { return prefix + parts.joined(separator: " ") }
     case "top", "cook_first":
         if let top = dash.recommendations.first(where: \.isEligible) {
             let acct = dash.accounts.first(where: { $0.id == top.account_id })
-            let resetElapsed = acct?.aggregateWeeklyWindow?.isResetElapsed(at: now) == true
-                || (acct?.aggregateWeeklyWindow == nil && acct?.sessionWindow?.isResetElapsed(at: now) == true)
-            if let pct = (resetElapsed ? nil : top.weekly_remaining) ?? acct.flatMap({ primaryWindowPercent($0, now: now) }) {
-                return "\(prefix)#1 \(Int(pct.rounded()))%"
+            let pair = acct?.primaryWindows(at: now, threshold: dash.poolThreshold)
+            let resetElapsed = (pair?.weekly ?? pair?.session)?.isResetElapsed(at: now) == true
+            let recommended = resetElapsed || acct?.provider == "antigravity" ? nil : top.weekly_remaining
+            if let pct = recommended ?? acct.flatMap({ primaryWindowPercent($0, now: now, threshold: dash.poolThreshold) }) {
+                return "\(prefix)#1 \(quotaNumber(pct))%"
             }
         }
     case "urgent_reset":
@@ -1411,7 +1464,7 @@ private struct MenuBarGauge: Equatable {
 
     var summary: String {
         zip(MixerChannel.allCases, percentages).map { channel, percent in
-            "\(channel.code) \(percent.map { "\(Int($0.rounded()))%" } ?? "—")"
+            "\(channel.code) \(percent.map { "\(quotaNumber($0))%" } ?? "—")"
         }.joined(separator: "  ")
     }
 
@@ -1466,10 +1519,9 @@ private struct SegmentedMeter: View {
     var now: Date?
 
     var body: some View {
-        let isResetting = if let reset, let now { reset <= now } else { false }
+        let isResetting = if let reset, let now { reset <= now && (percent ?? 0) < 99 } else { false }
         let effective = isResetting ? 100.0 : percent
-        let pct = effective.map { Int($0.clamped(to: 0...100).rounded()) }
-        let value = isResetting ? t("리셋", "RST") : (pct.map { "\($0)%" } ?? "—")
+        let value = isResetting ? t("리셋", "RST") : (effective.map { "\(quotaNumber($0))%" } ?? "—")
         let lit = litSegments(effective, count: 16)
         let barColor = isResetting ? NocapPalette.green.opacity(0.65) : quotaBarColor(effective)
         HStack(spacing: 6) {
@@ -1494,6 +1546,7 @@ private struct SegmentedMeter: View {
 
 private struct AccountPopoverRow: View {
     let acc: TRAccount
+    let threshold: Int
     let recommended: Bool
     let now: Date
     let activation: AccountSwitch?
@@ -1508,7 +1561,7 @@ private struct AccountPopoverRow: View {
         } else if case .succeeded = feedback {
             Label(t("전환됨", "Switched"), systemImage: "checkmark").foregroundStyle(NocapPalette.green)
         } else if acc.is_active_local == true {
-            Text(t("사용 중", "ACTIVE")).foregroundStyle(NocapPalette.green)
+            Text(t("사용 중", "In use")).foregroundStyle(NocapPalette.green)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(NocapPalette.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
         } else if acc.canSwitch {
@@ -1535,11 +1588,12 @@ private struct AccountPopoverRow: View {
                 }.buttonStyle(.plain).help(t("스튜디오 열기", "Open Studio"))
                 action.fixedSize()
             }
-            SegmentedMeter(label: "5H", percent: acc.sessionWindow?.remaining_percent,
-                           reset: parseISO8601Date(acc.sessionWindow?.resets_at), now: now)
+            let pair = acc.primaryWindows(at: now, threshold: threshold)
+            SegmentedMeter(label: "5H", percent: pair.session?.remaining_percent,
+                           reset: parseISO8601Date(pair.session?.resets_at), now: now)
                 .help(acc.isWeeklyOnly ? t("주간 한도만 적용", "Weekly limit only") : t("세션 잔여량", "Session remaining"))
-            SegmentedMeter(label: "7D", percent: acc.aggregateWeeklyWindow?.remaining_percent,
-                           reset: parseISO8601Date(acc.aggregateWeeklyWindow?.resets_at), now: now)
+            SegmentedMeter(label: "7D", percent: pair.weekly?.remaining_percent,
+                           reset: parseISO8601Date(pair.weekly?.resets_at), now: now)
                 .help(t("주간 잔여량", "Weekly remaining"))
             if case .failed(_, let message) = feedback {
                 Text(nativeDisplayText(message)).foregroundStyle(NocapPalette.red).fixedSize(horizontal: false, vertical: true)
@@ -1556,12 +1610,13 @@ private struct AccountPopoverRow: View {
 private struct ChannelHeader: View {
     let channel: MixerChannel
     let accounts: [TRAccount]
+    let threshold: Int
     let now: Date
     let isNext, expanded: Bool
     let toggle: () -> Void
 
     var body: some View {
-        let enabled = accounts.filter(\.enabled)
+        let enabled = accounts.filter(\.enabled).map { $0.primaryWindows(at: now, threshold: threshold) }
         Button(action: toggle) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1579,8 +1634,8 @@ private struct ChannelHeader: View {
                     }
                 }.frame(width: 62, alignment: .leading)
                 VStack(spacing: 6) {
-                    SegmentedMeter(label: "5H", percent: meanPercent(enabled.compactMap { $0.sessionWindow?.effectiveRemainingPercent(at: now) }))
-                    SegmentedMeter(label: "7D", percent: meanPercent(enabled.compactMap { $0.aggregateWeeklyWindow?.effectiveRemainingPercent(at: now) }))
+                    SegmentedMeter(label: "5H", percent: meanPercent(enabled.compactMap { $0.session?.displayedRemaining(at: now) }))
+                    SegmentedMeter(label: "7D", percent: meanPercent(enabled.compactMap { $0.weekly?.displayedRemaining(at: now) }))
                 }
                 Image(systemName: expanded ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).frame(width: 10)
@@ -1626,7 +1681,7 @@ private struct RecoveryStrip: View {
                 Text("7D")
             }.padding(.bottom, 3)
             ForEach(MixerChannel.allCases, id: \.self) { channel in
-                let events = Recovery.upcoming(channel.accounts(in: dashboard), now: now)
+                let events = Recovery.upcoming(channel.accounts(in: dashboard), now: now, threshold: dashboard.poolThreshold)
                 let detail = events.isEmpty ? t("향후 6시간 내 리셋 없음", "No resets in the next 6 hours") : events.map(\.label).joined(separator: " · ")
                 HStack(spacing: 8) {
                     Text(channel.code).foregroundStyle(.secondary)
@@ -2012,7 +2067,7 @@ struct MenuBarPopoverView: View {
             ForEach(MixerChannel.allCases, id: \.self) { channel in
                 let accounts = channel.accounts(in: dash)
                 let isNext = best?.provider == channel.rawValue
-                ChannelHeader(channel: channel, accounts: accounts, now: now, isNext: isNext, expanded: expanded == channel) {
+                ChannelHeader(channel: channel, accounts: accounts, threshold: dash.poolThreshold, now: now, isNext: isNext, expanded: expanded == channel) {
                     expanded = expanded == channel ? nil : channel
                 }
                 if expanded == channel {
@@ -2022,7 +2077,7 @@ struct MenuBarPopoverView: View {
                     } else {
                         ForEach(accounts) { account in
                             Divider()
-                            AccountPopoverRow(acc: account, recommended: isNext && best?.id == account.id, now: now,
+                            AccountPopoverRow(acc: account, threshold: dash.poolThreshold, recommended: isNext && best?.id == account.id, now: now,
                                               activation: store.accountSwitch, onSwitch: {
                                 store.activateAccount(provider: channel.rawValue, accountId: account.id)
                             }, onTap: onOpenWindow)
@@ -3013,7 +3068,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue()
     private var pendingReopenWorkItem: DispatchWorkItem?, pendingFocusWorkItems: [DispatchWorkItem] = [], sleepAssertion: NSObjectProtocol?
     private lazy var cachedBundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-    private static let apiCreditPairedKey = "nocap.apiCreditWebSyncPairedAccounts", pageZoomKey = "nocap.pageZoom", windowAutosave = "nocap.main", emptyJSONArray = Data("[]".utf8)
+    private static let apiCreditPairedKey = "nocap.apiCreditWebSyncPairedAccounts", pageZoomKey = "nocap.pageZoom", windowAutosave = "nocap.main"
 
     private var canUseUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     private var isUIVisible: Bool {
@@ -3255,7 +3310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         UNUserNotificationCenter.current().setNotificationCategories([
             UNNotificationCategory(identifier: "NOCAP_UPDATE", actions: [UNNotificationAction(identifier: "OPEN_UPDATE", title: t("업데이트 설정 열기", "Open Update Settings"), options: [.foreground])], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: t("nocap에서 보기", "View in nocap"), options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: t("전환 확인", "Confirm switch"), options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: t("전환할 계정 확인", "Review switch"), options: [.foreground])], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "NOCAP_BOTS", actions: [UNNotificationAction(identifier: "OPEN_BOTS", title: t("봇 열기", "Open Bots"), options: [.foreground])], intentIdentifiers: [], options: [])
         ])
     }
@@ -3274,23 +3329,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func drainPendingNotifications() {
         guard canUseUserNotifications, !isSystemAsleep, !isSessionLocked, !isDrainingNotifications else { return }
-        if !isSuspended && !deferredNotifications.isEmpty {
-            let pendingLive = deferredNotifications
-            deferredNotifications.removeAll()
-            forwardLiveNotificationsToWebView(pendingLive)
-        }
         isDrainingNotifications = true
         let req = URLRequest(url: NocapEndpoint.api("notifications/drain"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2.0)
         NocapEndpoint.session.dataTask(with: req) { [weak self] data, resp, _ in
-            guard (resp as? HTTPURLResponse)?.statusCode == 200, let data, data.count > 2, data != Self.emptyJSONArray,
-                  let items = try? JSONDecoder().decode([TRPendingNotification].self, from: data), !items.isEmpty else {
+            guard (resp as? HTTPURLResponse)?.statusCode == 200, let data else {
                 DispatchQueue.main.async { self?.isDrainingNotifications = false }
                 return
             }
+            let items = data.count <= 2 ? [] : (try? JSONDecoder().decode([TRPendingNotification].self, from: data)) ?? []
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isDrainingNotifications = false
-                self.deliverNotifications(items)
+                if !items.isEmpty { self.deliverNotifications(TRPendingNotification.currentNotices(items)) }
+                if !self.isSuspended && !self.deferredNotifications.isEmpty {
+                    self.forwardLiveNotificationsToWebView(self.deferredNotifications)
+                    self.deferredNotifications.removeAll()
+                }
             }
         }.resume()
     }
@@ -3301,13 +3355,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let latestOpenSessions = items.last(where: { $0.action == "open_sessions" })?.id
         for item in items {
             let (title, body) = item.displayText(privacyMode: privacyMode, accounts: accounts)
-            live.append(["id": item.id, "title": title, "body": body, "action": item.action])
+            let action = item.isAutomaticSwitch ? "open_account_switching" : item.action
+            // The page strips the account line again in privacy mode.
+            let liveBody = privacyMode && item.isAutomaticSwitch ? "\n" + body : body
+            live.append(["id": item.id, "title": title, "body": liveBody, "action": action])
             guard item.action != "open_sessions" || item.id == latestOpenSessions else { continue }
 
             let c = UNMutableNotificationContent()
             c.title = title; c.body = body; c.sound = .default
             c.threadIdentifier = item.threadIdentifier
-            var info: [AnyHashable: Any] = ["action": item.action]
+            var info: [AnyHashable: Any] = ["action": action]
             if item.action == "open_session_chat", let t = item.session_target {
                 info["provider"] = t.provider; info["session_id"] = t.session_id
                 for (k, v) in [("resume_id", t.resume_id), ("cwd", t.cwd), ("bundle_id", t.bundle_id), ("deep_link_url", t.deep_link_url), ("claude_profile_dir", t.claude_profile_dir)] {
@@ -3332,17 +3389,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func deliverNotifications(_ items: [TRPendingNotification]) {
         let batch = notificationBatch(items)
         let center = UNUserNotificationCenter.current()
-        for request in batch.requests { center.add(request, withCompletionHandler: nil) }
-        if isSuspended {
-            // Persist OS Notification Center delivery immediately while asleep, but hold the
-            // WebView live banner until screen wake so its auto-dismiss timer never ticks in the dark.
-            deferredNotifications.removeAll { reminder in items.contains { $0.supersedesResetReminder(reminder) } }
-            deferredNotifications.append(contentsOf: items)
-            if deferredNotifications.count > 12 { deferredNotifications.removeFirst(deferredNotifications.count - 12) }
-        } else {
-            forwardLiveNotificationsToWebView(items)
+        let replaced = Set(items.filter(\.isAutomaticSwitch).compactMap(\.switchProvider))
+        if !replaced.isEmpty {
+            let obsolete: (UNNotificationRequest) -> Bool = { request in
+                guard let action = request.content.userInfo["action"] as? String else { return false }
+                return replaced.contains { action.hasPrefix("switch_account:\($0):") }
+            }
+            center.getPendingNotificationRequests { center.removePendingNotificationRequests(withIdentifiers: $0.filter(obsolete).map(\.identifier)) }
+            center.getDeliveredNotifications { center.removeDeliveredNotifications(withIdentifiers: $0.map(\.request).filter(obsolete).map(\.identifier)) }
         }
-        store.refresh(forceBackend: false)
+        for request in batch.requests { center.add(request, withCompletionHandler: nil) }
+        deferredNotifications.removeAll { reminder in items.contains { $0.supersedesResetReminder(reminder) } }
+        deferredNotifications = TRPendingNotification.currentNotices(deferredNotifications + items)
+        if isSuspended && deferredNotifications.count > 12 { deferredNotifications.removeFirst(deferredNotifications.count - 12) }
+        if items.contains(where: \.isAutomaticSwitch) { store.refreshAfterStudioChange() }
+        else { store.refresh(forceBackend: false) }
         if items.contains(where: \.isBotAction) { store.fetchBotActivity() }
     }
 
@@ -3381,6 +3442,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 if self.mainWindow?.isVisible == true { self.mainWindow?.orderBack(nil) }
                 self.openSessionChatInNativeApp(userInfo: info, completion: done)
             } else if aid == "OPEN_UPDATE" || action == "open_update" { self.enqueueWebAction(.settings("general", checkUpdate: true)); done() }
+            else if action == "open_account_switching" { self.enqueueWebAction(.settings("autoFailover", checkUpdate: false)); done() }
             else if let accId = Self.switchAccountID(fromAction: action) { self.enqueueWebAction(.switchAccount(accId)); done() }
             else if let tid = Self.threadID(fromAction: action) { self.enqueueWebAction(.openThread(tid)); done() }
             else if let botAction = Self.botWebAction(fromAction: action) { self.enqueueWebAction(botAction); done() }
@@ -3816,6 +3878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         // A standalone CLI override must not send the bundled child to a different port from WebKit.
         env["NOCAP_PORT"] = String(NocapEndpoint.port)
         env["NOCAP_PARENT_PID"] = String(parentPID)
+        if env["NOCAP_LANG"] == nil { env["NOCAP_LANG"] = t("ko", "en") }
         if axTrusted { env["NOCAP_PARENT_AX"] = "1" }
         return env
     }
@@ -4016,7 +4079,31 @@ private func testMixer() throws {
     precondition(!activeDash.accounts.contains(where: \.canSwitch))
     let disabled = fixture.replacingOccurrences(of: #""enabled":true"#, with: #""enabled":false"#)
     let disabledDash = try decoder.decode(TRDashboard.self, from: Data(disabled.utf8))
-    precondition(disabledDash.accounts.filter(\.canSwitch).map(\.provider) == ["codex"])
+    precondition(!disabledDash.accounts.contains(where: \.canSwitch))
+    precondition([0.0, 0.4, 0.5, 1.0, 1.49, 1.5].map(quotaNumber) == ["0", "<1", "<1", "1", "1", "2"])
+    let pools = #"""
+    {"recommendations":[],"auto_failover":{"enabled":true,"codex":false,"claude":false,"antigravity":true,"threshold_percent":5},
+     "accounts":[{"id":"a","provider":"antigravity","label":"G","enabled":true,"banked_resets":[],
+     "token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":1},
+     "windows":[{"label":"Gemini Session","remaining_percent":5.49},{"label":"Claude Weekly","remaining_percent":80}]}]}
+    """#
+    let poolDash = try decoder.decode(TRDashboard.self, from: Data(pools.utf8))
+    let poolAccount = poolDash.accounts[0]
+    let oldServer = pools.replacingOccurrences(of: #","threshold_percent":5"#, with: "")
+    let legacy = try decoder.decode(TRDashboard.self, from: Data(oldServer.utf8))
+    precondition(legacy.poolThreshold == 1 && legacy.accounts[0].id == "a")
+    let pair = poolAccount.primaryWindows(at: Date(), threshold: poolDash.poolThreshold)
+    precondition(pair.session == nil && pair.weekly?.remaining_percent == 80)
+    precondition(poolAccount.primaryWindows(at: Date(), threshold: dash.poolThreshold).session?.remaining_percent == 5.49)
+    for (raw, threshold) in [("5.5", 5), ("0.4", 0)] {
+        let changed = try decoder.decode(TRDashboard.self, from: Data(pools.replacingOccurrences(of: "5.49", with: raw).utf8))
+        precondition(changed.accounts[0].primaryWindows(at: Date(), threshold: threshold).session?.label == "Gemini Session")
+    }
+    let buckets = pools.replacingOccurrences(of: #""Gemini Session""#, with: #""Gemini Flash""#)
+        .replacingOccurrences(of: #""Claude Weekly""#, with: #""Gemini Pro""#)
+        .replacingOccurrences(of: "5.49", with: "90")
+    let models = try decoder.decode(TRDashboard.self, from: Data(buckets.utf8))
+    precondition(models.accounts[0].primaryWindows(at: Date(), threshold: 5).session?.label == "Gemini Pro")
     let now = parseISO8601Date("2026-01-01T00:00:00Z")!
     let recommended = #"[{"provider":"claude","account_id":"l","label":"L","tier_label":"Pro","headline":"Next"}]"#
     for (mode, title) in [("icon", ""), ("top", "#1 60%"), ("cook_first", "#1 60%"), ("providers", "C100 L60 A20"), ("overall", "60%")] {
@@ -4371,9 +4458,31 @@ private func testNativeShell() throws {
         try JSONDecoder().decode(TRAccount.self, from: Data(#"{"id":"\#(label)","provider":"codex","label":"\#(label)","enabled":true,"token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":1},"windows":[],"banked_resets":[]}"#.utf8))
     }
     let shown = AppDelegate.notificationBatch(privateNotices, privacyMode: true, accounts: atlas).requests.map(\.content)
-    precondition(shown.map(\.title) == ["✅ Claude 응답 완료", "✅ Claude Code 작업 완료", "⚡ Codex 0% 한도 소진 · 수동 전환 가능", "Codex · C Account", "Codex · o***@example.org"])
+    precondition(shown.map(\.title) == ["✅ Claude 응답 완료", "✅ Claude Code 작업 완료", "Suggested account switch", "Codex · C Account", "Codex · o***@example.org"])
     precondition(!shown.contains { ($0.title + $0.body).localizedCaseInsensitiveContains("orion") } && !shown[0].body.isEmpty)
-    precondition(shown[2].body == "C Account 한도 소진 — 예비 계정 C Account로 전환할까요?" && shown[3].body == "Codex Atlases")
+    precondition(shown[2].body == "Click to open." && shown[3].body == "Codex Atlases")
+    let switches = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"s","title":"Claude · Suggested account switch","body":"pro@one.test (0%) → pro@two.test (88%)","action":"switch_account:claude:c"},
+        {"id":"a","title":"OpenAI Codex · Automatic account switching · 0% · Account switched","body":"pro-02 (0%) → pro (88%)","action":"open_account_switching"},
+        {"id":"l","title":"⚡ Codex 0% 자동 페일오버 완료","body":"Deleted","action":"open_dashboard"}
+    ]
+    """#.utf8))
+    let current = TRPendingNotification.currentNotices([privateNotices[2]] + switches)
+    precondition(switches[1].switchProvider == "codex")
+    precondition(current.map(\.id) == ["s", "a", "l"] && current.allSatisfy { $0.threadIdentifier == "nocap.system" })
+    let hidden = AppDelegate.notificationBatch(current, privacyMode: true, accounts: []).live
+    precondition(hidden[0]["body"] == "Click to open." && hidden[1]["title"] == switches[1].title && hidden[1]["body"] == "\nClick to open.")
+    precondition(hidden[2]["action"] == "open_account_switching" && hidden[2]["title"] == "Automatic account switching")
+    for note in ["Restart the Codex app and open terminals to use the new account.", "Codex가 백그라운드에서 다시 시작하고 있어요."] {
+        let body = switches[1].body + "\n" + note
+        let notice = TRPendingNotification(id: "private", title: switches[1].title, body: body,
+                                           action: "open_account_switching", session_target: nil, reset: nil)
+        let batch = AppDelegate.notificationBatch([notice], privacyMode: true)
+        precondition(batch.requests[0].content.body == note && batch.live[0]["body"] == "\n" + note)
+        precondition(AppDelegate.notificationBatch([notice], privacyMode: false).live[0]["body"] == body)
+    }
+    precondition(PendingWebAction.settings("autoFailover", checkUpdate: false).script.contains("autoFailover"))
     let early = AppDelegate.notificationBatch(privateNotices, privacyMode: true)
     precondition(!early.requests.contains { ($0.content.title + $0.content.body).contains("Atlas") })
     precondition(!early.live.contains { ($0["title"]! + $0["body"]!).contains("Atlas") })
@@ -4381,7 +4490,9 @@ private func testNativeShell() throws {
     for label in ["Atlas @ Work", "Atlas (alice@example.org)"] {
         precondition(maskedAccountText([(label, "codex")], "Reset · \(label)") == "Reset · C Account")
     }
-    precondition(AppDelegate.notificationBatch(privateNotices, privacyMode: false, accounts: atlas).live.map { $0["body"] } == privateNotices.map(\.body))
+    let visible = AppDelegate.notificationBatch(privateNotices, privacyMode: false, accounts: atlas).live
+    for (item, notice) in zip(visible, privateNotices) where notice.id != "p3" { precondition(item["body"] == notice.body) }
+    precondition(visible[2]["body"] == "Click to open.")
     precondition(nativeDisplayText("Update target is not writable: /Users/alex/Private Project/nocap.app", maskEmails: true) == "Update target is not writable: ~/•••")
 
     let resetBatch = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
@@ -4400,7 +4511,7 @@ private func testNativeShell() throws {
         {"id":"1","title":"리셋권 · alice@example.org","body":"Reset bob@example.org","action":"open_dashboard"},
         {"id":"2","title":"Priority","body":"","action":"open_dashboard"},
         {"id":"3","title":"Update","body":"","action":"open_update"},
-        {"id":"4","title":"Failover","body":"","action":"switch_account:codex:backup"},
+        {"id":"4","title":"Automatic account switching","body":"","action":"switch_account:codex:backup"},
         {"id":"5","title":"Sessions","body":"","action":"open_sessions"},
         {"id":"6","title":"Sessions","body":"","action":"open_sessions"},
         {"id":"7","title":"Thread","body":"","action":"open_thread:abc"},

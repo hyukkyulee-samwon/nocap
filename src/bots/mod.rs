@@ -211,6 +211,7 @@ impl BotManagerInner {
                 && Some(&acc.id) == req.account_id.as_ref()
                 && gate::matches_candidate_filter(acc, &req.bot, Utc::now())
                 && !gate::is_inactive_principal(&req.bot, acc, &logins)
+                && gate::above_reserve(&store, acc, &req.bot, Utc::now())
         })
     }
 
@@ -3660,7 +3661,7 @@ mod tests {
         mgr.dispatch_run(&id, BotRunTrigger::Manual, true, false).await.unwrap();
         wait_for_idle().await;
         let failed = mgr.list_runs(&id, 1).await.unwrap().runs.remove(0);
-        assert!(failed.summary.contains("login changed"));
+        assert!(failed.summary.contains("quota or login changed before launch"));
         assert!(mgr.in_use_worktree_paths().is_empty());
         assert!(git(&["branch", "--list", "nocap/*"]).trim().is_empty());
 
@@ -4931,6 +4932,7 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
             let reset = now + chrono::Duration::minutes(5);
             let next = now + chrono::Duration::minutes(30);
             let reason = if depleted {
+                mgr.inner.state.lock().await.bots_file.bots[0].account_id = Some(fresh.id.clone());
                 fresh.windows[0].remaining_percent = Some(0.0);
                 fresh.windows[0].used_percent = Some(100.0);
                 fresh.windows[0].resets_at = Some(reset);
@@ -4946,6 +4948,11 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
             let bot = mgr.get_bot(&id).await.unwrap();
             assert_eq!(bot.next_run_at, Some(next));
             assert_eq!(bot.deferred_until, depleted.then_some(reset + chrono::Duration::seconds(scheduler::DEFERRED_WAKE_BUFFER_SECS)));
+            if let Some(wake) = bot.deferred_until {
+                host.logins.lock().unwrap().push_back(HashMap::from([(ProviderKind::Codex, gate::LocalLogin::Account("other".into()))]));
+                mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::CatchUp, Some(next), false, wake).await.unwrap();
+                assert_eq!(mgr.get_bot(&id).await.unwrap().deferred_until, None);
+            }
         }
     }
 
@@ -5026,12 +5033,12 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
             });
         }
         let mono = Instant::now();
-        scheduler::run_tick_at(&mgr, now, mono).await;
+        scheduler::run_tick_with_clock(&mgr, now, || mono).await;
         assert!(mgr.get_bot(&ready).await.unwrap().deferred_until.is_some());
         // No notification or last_synced_at change.
         Arc::make_mut(&mut *host.store.write().unwrap()).accounts[0].windows[0].remaining_percent = Some(85.0);
-        scheduler::run_tick_at(&mgr, now + chrono::Duration::seconds(15),
-            mono + std::time::Duration::from_secs(15)).await;
+        scheduler::run_tick_with_clock(&mgr, now + chrono::Duration::seconds(15),
+            || mono + std::time::Duration::from_secs(15)).await;
         assert!(mgr.get_bot(&ready).await.unwrap().deferred_until.is_none());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while mgr.active_run_count() > 0 {

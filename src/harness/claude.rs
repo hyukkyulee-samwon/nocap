@@ -301,6 +301,11 @@ impl ClaudeManager {
         for (flag, val) in [("--model", s.model.as_deref()), ("--effort", effort.as_deref()), ("--permission-mode", mode), ("--resume", resume)] {
             if let Some(val) = val { cmd.arg(format!("{flag}={val}")); }
         }
+        if resume.is_some() && s.api_credit_account_id.is_none()
+            && supports_version(self.cli_version(false, Duration::from_millis(m.inner.patience.load(Ordering::Relaxed))).await.ok().as_deref(), (2, 1, 341))
+        {
+            cmd.arg("--allow-account-switch");
+        }
         if !s.allowed_tools.is_empty() { cmd.arg(format!("--allowedTools={}", s.allowed_tools.join(","))); }
         for var in SCRUB_ENV { cmd.env_remove(var); }
         let token = if let Some(selector) = s.api_credit_account_id.as_deref() {
@@ -322,6 +327,9 @@ impl ClaudeManager {
                 Ok(r) => r,
                 Err(e) => { pipe.close().await; return Err(launch_error(e, pipe.stderr_tail())); }
             };
+            if key_billed(&response["account"]) || m.threads().get(id).is_some_and(|r| r.state.snapshot.thread.api_credit_route.is_some()) {
+                pipe.login_disabled.store(true, Ordering::Release);
+            }
             self.learn(m, &response);
             let reported = response["current_permission_mode"].as_str();
             if s.permission_mode.as_deref() == Some("default") && reported != Some("default")
@@ -382,8 +390,11 @@ fn parse_models(models: &Value) -> Vec<ModelOption> {
     out.into_iter().map(|(_, o)| o).collect()
 }
 fn manual_supported(cli_version: Option<&str>) -> bool {
+    supports_version(cli_version, MANUAL_MODE_SINCE)
+}
+fn supports_version(cli_version: Option<&str>, minimum: (u64, u64, u64)) -> bool {
     let mut p = cli_version.and_then(|v| v.split_whitespace().next()).unwrap_or_default().split('.').map(|s| s.parse::<u64>().ok());
-    matches!((p.next(), p.next(), p.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= MANUAL_MODE_SINCE)
+    matches!((p.next(), p.next(), p.next()), (Some(Some(a)), Some(Some(b)), Some(Some(c))) if (a, b, c) >= minimum)
 }
 fn launch_error(error: String, stderr: Option<String>) -> String {
     if stderr.as_deref().is_some_and(|s| s.contains("No conversation found")) { "session_unavailable".into() } else { error }
@@ -480,14 +491,37 @@ impl Blocks {
         self.ids.entry(index).or_insert_with(|| string(block, "id").unwrap_or_else(|| format!("{}:{index}", self.message))).clone()
     }
 }
+fn key_billed(info: &Value) -> bool {
+    info["apiKeySource"].as_str().is_some_and(|source| !matches!(source, "none" | "claude.ai" | "oauth"))
+}
+
+fn remaining_login_quota(info: &Value) -> Option<f64> {
+    let aggregate = matches!(info["rateLimitType"].as_str(), Some("five_hour" | "seven_day"));
+    [aggregate.then_some(info), info["unifiedWindows"].get("five_hour"), info["unifiedWindows"].get("seven_day")]
+        .into_iter().flatten().filter_map(|v| v["utilization"].as_f64().filter(|u| (0.0..=1.0).contains(u)))
+        .max_by(f64::total_cmp).map(|u| 100.0 - 100.0 * u)
+}
+
+fn login_limit_reached(kind: &str, v: &Value) -> bool {
+    match kind {
+        "rate_limit_event" => {
+            let info = &v["rate_limit_info"];
+            let aggregate = matches!(info["rateLimitType"].as_str(), None | Some("five_hour" | "seven_day" | "seven_day_sonnet" | "seven_day_opus" | "seven_day_haiku" | "seven_day_fable"));
+            aggregate && info["status"] == "rejected" || remaining_login_quota(info) == Some(0.0)
+        }
+        "assistant" => matches!(v["error"].as_str(), Some("rate_limit" | "rate_limit_error" | "usage_limit_exceeded")),
+        "result" if v["is_error"] == true || v["subtype"].as_str().is_some_and(|s| s.starts_with("error")) =>
+            usage_limit_error(&v["error"]) || array(&v["errors"]).any(usage_limit_error) || usage_limit_error(&v["result"]),
+        _ => false,
+    }
+}
+
 fn parse_rate_limit(info: &Value, previous: Option<&LiveRateLimit>) -> Option<LiveRateLimit> {
     let window_label = string(info, "rateLimitType").filter(|l| !l.trim().is_empty());
     if window_label.is_none() && previous.and_then(|r| r.window_label.as_deref()) == Some("seven_day") { return None; }
     Some(LiveRateLimit {
         status: string(info, "status")?, window_label, utilization: info["utilization"].as_f64(),
-        resets_at: string(info, "resetsAt").or_else(|| {
-            chrono::DateTime::from_timestamp(info["resetsAt"].as_i64()?, 0).map(|d| d.to_rfc3339())
-        }),
+        resets_at: string(info, "resetsAt").or_else(|| limit_reset(info).map(|d| d.to_rfc3339())),
     })
 }
 
@@ -584,6 +618,21 @@ impl Stream {
             && !(kind == "stream_event" && v["event"]["type"] == "message_start");
         let Some((turn, res_meta)) = self.resolve_context(m, id, parent, need_turn, kind == "result") else { return };
         let turn = turn.as_deref();
+        if kind == "system" && v["subtype"] == "init" && key_billed(v) { p.login_disabled.store(true, Ordering::Release); }
+        if login_limit_reached(kind, v) {
+            let model = m.thread_model(id);
+            let info = &v["rate_limit_info"];
+            let scope = info["rateLimitType"].as_str().and_then(|t| t.strip_prefix("seven_day_"));
+            if scope.is_none_or(|s| model.as_ref().is_some_and(|name| name.to_ascii_lowercase().contains(s))) {
+                let reset = [info, &info["unifiedWindows"]["five_hour"], &info["unifiedWindows"]["seven_day"]].into_iter()
+                    .filter(|w| w["status"] == "rejected" || w["utilization"].as_f64() == Some(1.0)).filter_map(limit_reset).max();
+                // Without a model in its name, the limit holds for all of them.
+                p.report_login_meter(None, scope.and(model.as_deref()), reset);
+            }
+        }
+        else if kind == "rate_limit_event" && let Some(rem) = remaining_login_quota(&v["rate_limit_info"]) {
+            p.report_login_meter(Some(rem), m.thread_model(id).as_deref(), None);
+        }
         match kind {
             "control_response" => {
                 let r = &v["response"];
@@ -653,7 +702,7 @@ impl Stream {
             }
             "control_request" => tool_request(m, p, id, turn, v),
             "control_cancel_request" => m.cancel_native(p, &v["request_id"], Some(id)),
-            "rate_limit_event" => m.publish(id, turn, |r| {
+            "rate_limit_event" if !p.old_login() => m.publish(id, turn, |r| {
                 Some(Payload::RateLimitUpdated {
                     rate_limit: parse_rate_limit(&v["rate_limit_info"], r.state.snapshot.rate_limit.as_ref())?,
                 })
@@ -756,7 +805,10 @@ impl Stream {
             };
             let mut i = self.make_block(bid, turn, lane.parent(), b);
             if empty_artifact(&i) { continue; }
-            i.status = Some("completed".into());
+            if msg["model"] == "<synthetic>" && !v["error"].is_null() {
+                i.kind = ChatItemKind::Error;
+                i.status = Some("failed".into());
+            } else { i.status = Some("completed".into()); }
             let mut meta = if single { header.take().unwrap() } else { header.as_ref().unwrap().clone() };
             meta["block"] = std::mem::take(&mut i.metadata);
             i.metadata = meta;
@@ -1086,7 +1138,7 @@ while read -r frame; do
     *'"control_request"'*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id" ;;
     *'"type":"user"'*)
       {init}
-      case "$frame" in *hold*) while [ ! -f "$root/go" ]; do sleep 0.02; done ;; esac
+      case "$frame" in *'"hold"'*) while [ ! -f "$root/go" ]; do sleep 0.02; done ;; esac
       {result} ;;
   esac
 done
@@ -1106,6 +1158,72 @@ done
     }
 
     #[tokio::test]
+    async fn login_limit_observes_rejections_only_on_subscription_pipes() {
+        let cli = chatty();
+        let m = cli.manager();
+        let mut signals = watch_login_limits(&m);
+        let _revoked = fixture_tokens(&m);
+        for api in [false, true] {
+            let settings = ClaudeSettings { api_credit_account_id: api.then(|| "auto".into()), ..Default::default() };
+            let id = cli.create_with(&m, settings, Some("hold"), if api { "api" } else { "login" }).await.unwrap().thread_id;
+            let p = m.pipe(&id).unwrap();
+            let mut stream = Stream::default();
+            stream.frame(&m, &p, &id, &json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","utilization":0.99}}));
+            assert!(signals.try_recv().is_err());
+            stream.frame(&m, &p, &id, &json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1800000000}}));
+            assert_eq!(signals.try_recv().ok(), (!api).then_some((Provider::Claude, None, Some(1800000000))));
+            stream.frame(&m, &p, &id, &json!({"type":"system","subtype":"init","apiKeySource":"user"}));
+            stream.frame(&m, &p, &id, &json!({"type":"assistant","error":"rate_limit"}));
+            assert!(signals.try_recv().is_err());
+        }
+        assert_eq!(remaining_login_quota(&json!({"unifiedWindows":{"five_hour":{"utilization":0.92},"seven_day":{"utilization":0.98}}})), Some(2.0));
+        assert_eq!(remaining_login_quota(&json!({"rateLimitType":"overage","utilization":1.0})), None);
+        assert!(login_limit_reached("rate_limit_event", &json!({"rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":1.0}}}})));
+        assert!(login_limit_reached("rate_limit_event", &json!({"rate_limit_info":{"status":"rejected","rateLimitType":"seven_day_sonnet"}})));
+        assert!(!login_limit_reached("result", &json!({"is_error":true,"api_error_status":429})));
+        assert!(login_limit_reached("assistant", &json!({"error":"rate_limit"})));
+        assert!(!login_limit_reached("assistant", &json!({"message":{"content":"quota exceeded"}})));
+        assert!(login_limit_reached("result", &json!({"is_error":true,"result":"You’ve hit your session limit"})));
+        assert!(login_limit_reached("result", &json!({"is_error":true,"errors":["usage limit exceeded"]})));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn switched_login_never_sends_to_an_unresumable_retired_pipe() {
+        let cli = chatty();
+        let m = cli.manager();
+        let id = cli.create(&m, Some("hi")).await.unwrap();
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        let mut answer = item(uid(), Some("first"), ChatItemKind::Message, Value::Null);
+        answer.text = "a real answer".into();
+        m.publish_event(&id, Some("first"), Payload::ItemUpserted { item: answer });
+        m.modify_summary(&id, |t| t.native_resume_id = None);
+        m.retire_provider_pipes(Provider::Claude).await;
+        assert_eq!(m.send_turn(&id, "never send", None, "next").await.unwrap_err(), "switched_session_unavailable");
+        assert_eq!(m.ask_side_question(&id, "never send", &[]).await.err().unwrap(), SIDE_QUESTION_UNSUPPORTED);
+        assert!(!lines(&cli, "wire").iter().any(|line| line.contains("never send")));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_handover_survives_a_login_change_during_launch() {
+        let cli = chatty();
+        let m = cli.manager();
+        let id = cli.create(&m, None).await.unwrap();
+        m.switch_cli(&id, Provider::Codex, None, "away").await.unwrap();
+        m.publish_event(&id, None, HarnessManager::steer_item("t", "earlier question"));
+        m.switch_cli(&id, Provider::Claude, None, "back").await.unwrap();
+        m.retire_provider_pipes(Provider::Claude).await;
+        let counter = m.inner.logins[Provider::Claude as usize].clone();
+        m.set_login_limit_hook(move |_| { let _ = counter.compare_exchange(2, 4, Ordering::AcqRel, Ordering::Acquire); None });
+        m.send_turn(&id, "next", None, "send").await.unwrap();
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert_eq!(lines(&cli, "argv").len(), 3);
+        assert_eq!(lines(&cli, "wire").iter().filter(|l| l.contains("earlier question") && l.contains("next")).count(), 1);
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn retired_or_updated_clis_are_relaunched_with_the_same_conversation() {
         let cli = chatty();
         let m = cli.manager();
@@ -1114,17 +1232,32 @@ done
         until(&m, &id, idle).await;
         let first = m.pipe(&id).unwrap();
         m.retire_provider_pipes(Provider::Antigravity).await;
-        assert!(first.alive() && !first.retired.load(Ordering::Acquire), "another provider's login");
+        assert!(first.alive() && !first.old_login(), "another provider's login");
+        lock(&first.native_work).insert("task".into());
+        first.background.store(true, Ordering::Release);
+        drop(m.begin_login_change(Provider::Claude).await);
+        m.send_turn(&id, "still here", None, "after-failure").await.unwrap();
+        until(&m, &id, idle).await;
+        assert!(Arc::ptr_eq(&first, &m.pipe(&id).unwrap()) && first.alive());
         m.retire_provider_pipes(Provider::Claude).await;
-        gone(&first).await;
+        tokio::time::sleep(TRANSCRIPT_GRACE * 2).await;
+        assert!(first.alive() && !m.running_login_turn(Provider::Claude));
         let kept = m.get_snapshot(&id).unwrap();
         assert_eq!((kept.thread.native_resume_id.as_deref(), kept.thread.status, kept.thread.last_error.as_deref()), (Some("native-1"), ThreadRunStatus::Idle, None));
         assert!(!kept.items.is_empty() && m.list_threads().len() == 1);
 
-        // A running turn finishes first.
-        m.send_turn(&id, "hold", None, "hold").await.unwrap();
+        let (sender, _waiter) = oneshot::channel();
+        lock(&first.pending).insert("btw".into(), Reply { sender, starting_thread: None, side_question: true });
+        let mut send = Box::pin(m.send_turn(&id, "hold", None, "hold"));
+        assert!(timeout(TRANSCRIPT_GRACE * 2, &mut send).await.is_err() && first.alive());
+        first.reply("btw", Ok(Value::Null), &m);
+        send.await.unwrap();
         let second = m.pipe(&id).unwrap();
+        let change = m.begin_login_change(Provider::Claude).await;
+        assert!(!first.alive() && m.running_login_turn(Provider::Claude));
         m.retire_provider_pipes(Provider::Claude).await;
+        change.done();
+        assert!(!m.running_login_turn(Provider::Claude));
         tokio::time::sleep(TRANSCRIPT_GRACE * 2).await;
         assert!(second.alive() && m.get_snapshot(&id).unwrap().thread.active_turn_id.is_some());
         fs::write(cli.0.join("go"), "").unwrap();
@@ -1145,6 +1278,9 @@ done
         m.send_turn(&id, "new CLI", None, "new").await.unwrap();
         until(&m, &id, idle).await;
         assert!(!third.alive() && m.pipe(&id).is_ok());
+        assert!(!supports_version(Some("2.1.340"), (2, 1, 341)));
+        assert!(supports_version(Some("2.1.341"), (2, 1, 341)));
+        assert!(lines(&cli, "argv").iter().all(|a| a.contains("--allow-account-switch") == a.contains("--resume=")));
         assert_eq!(lines(&cli, "argv").iter().map(|a| a.contains("--resume=native-1")).collect::<Vec<_>>(), [false, true, true, true]);
         m.shutdown().await;
     }

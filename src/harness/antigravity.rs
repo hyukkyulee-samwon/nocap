@@ -574,6 +574,9 @@ fn acp_frame(m: &HarnessManager, p: &Arc<Pipe>, id: &str, frame: Value, stream: 
             Some((turn, next))
         });
         let Some((turn, next)) = response else { return p.reply(&rpc_id.to_string(), result.cloned(), m); };
+        if result.is_err() && (usage_limit_error(&frame["error"]) || usage_limit_error(&frame["error"]["data"])) {
+            p.report_login_limit();
+        }
         stream.close_segment(&mut |ev| m.publish_event(id, Some(&turn), ev));
         if let Ok(value) = result && value["usage"].is_object() {
             let mut c = usage(&value["usage"]);
@@ -667,6 +670,14 @@ fn frame(m: &HarnessManager, p: &Pipe, id: &str, v: &Value, stream: &mut StreamS
     };
     let run: Cow<'_, str> = if salt == 0 { Cow::Borrowed(&turn) } else { Cow::Owned(format!("{turn}:run{salt}")) };
     stream.payloads(&turn, &run, v, &mut |payload| {
+        let reached = match &payload {
+            Payload::TurnCompleted { status, .. } if status == "failed" =>
+                usage_limit_error(&v["result"]["error"]) || usage_limit_error(&v["result"]["finished_reason"]),
+            Payload::ItemUpserted { item } if item.kind == ChatItemKind::Error && v["step_update"]["step_type"] == "error_message" =>
+                usage_limit_error(&v["step_update"]["error"]) || usage_limit_message(&item.text),
+            _ => false,
+        };
+        if reached { p.report_login_limit(); }
         m.publish(id, Some(&turn), |r| {
             if r.generation != p.generation || r.state.snapshot.thread.active_turn_id.as_deref() != Some(&turn) { return None; }
             if matches!(payload, Payload::TurnCompleted { .. }) && r.agy_stream.queued.pop_front().is_some() {
@@ -1425,7 +1436,10 @@ mod tests {
         };
         let first = send("one").await;
         assert!(Arc::ptr_eq(&first, &send("two").await));
+        let change = f.m.begin_login_change(Provider::Antigravity).await;
+        assert!(first.old_login());
         f.m.retire_provider_pipes(Provider::Antigravity).await;
+        change.done();
         timeout(Duration::from_secs(3), async { while first.alive() { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
         assert_eq!(f.m.get_snapshot(&id).unwrap().thread.native_resume_id.as_deref(), Some("native"));
         let second = send("three").await;
@@ -1761,6 +1775,45 @@ mod tests {
         let turn = f.m.send_turn(&id, "go", None, "send").await.unwrap().turn_id;
         let snap = f.wait_idle(&id).await;
         assert_eq!((f.terminal(&id, &turn).as_str(), snap.thread.last_error.as_deref()), ("failed", Some("agy_login_required")));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn steering_a_stream_counts_the_replacement_login() {
+        let f = FakeAgy::new(emit(json!({"event":"init","conversation_id":"native"})));
+        f.db("antigravity-cli");
+        let id = f.dormant(Default::default(), None);
+        let turn = f.m.send_turn(&id, "go", None, "send").await.unwrap().turn_id;
+        f.m.retire_provider_pipes(Provider::Antigravity).await;
+        assert!(!f.m.running_login_turn(Provider::Antigravity));
+        f.m.steer_turn(&id, &turn, "change", "steer").await.unwrap();
+        assert!(f.m.running_login_turn(Provider::Antigravity));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn login_limit_handles_acp_and_stream_errors_but_ignores_response_text() {
+        assert!(!usage_limit_error(&json!({"status":"RESOURCE_EXHAUSTED","message":"429 Too many requests"})));
+        assert!(!usage_limit_error(&json!({"code":429,"message":"Model overloaded"})));
+        let (f, id) = FakeAgy::acp(handshake() + "recv\n" + &rpc_err(3, -32001, "quota exceeded"));
+        let mut signals = watch_login_limits(&f.m);
+        f.m.send_turn(&id, "go", None, "send").await.unwrap();
+        f.wait_idle(&id).await;
+        assert_eq!(signals.try_recv().unwrap(), (Provider::Antigravity, None, None));
+        f.m.shutdown().await;
+        let f = FakeAgy::new(emit(json!({"event":"init","conversation_id":"native"}))
+            + "recv\n" + &emit(result(json!({"status":"success","response":"quota exceeded"})))
+            + "recv\n" + &emit(result(json!({"status":"error","error":{"status":"RESOURCE_EXHAUSTED","message":"Individual quota reached"}}))));
+        f.db("antigravity-cli");
+        let mut signals = watch_login_limits(&f.m);
+        let id = f.dormant(Default::default(), None);
+        f.m.send_turn(&id, "quota exceeded", None, "send").await.unwrap();
+        f.wait_idle(&id).await;
+        assert!(signals.try_recv().is_err());
+        f.m.send_turn(&id, "go", None, "next").await.unwrap();
+        f.wait_idle(&id).await;
+        assert_eq!(signals.try_recv().unwrap(), (Provider::Antigravity, None, None));
+        assert_eq!(f.wire().len(), 2);
         f.m.shutdown().await;
     }
 

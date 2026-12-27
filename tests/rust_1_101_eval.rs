@@ -78,6 +78,7 @@ mod toolchain {
             .args(["macos/build-app.sh", "--self-test"])
             .env_clear()
             .env("HOME", "/var/empty")
+            .env("TMPDIR", env::temp_dir())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("CARGO_TARGET_DIR", "/var/empty/nonexistent-cargo-cache")
             .env("CARGO_BUILD_TARGET", "x86_64-unknown-none")
@@ -978,7 +979,7 @@ mod wire {
             latest_diff: None,
             latest_plan: vec![],
             token_usage: None,
-            rate_limit: None,
+            rate_limit: None, account_switched: false,
             epoch: epoch.into(),
             seq,
         }

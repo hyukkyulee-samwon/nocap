@@ -226,8 +226,10 @@ impl RemoteBridge for Fixture {
     }
     fn activate_account(
         &self,
+        dev: AuthenticatedDevice,
         req: RemoteActivateAccountReq,
     ) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        assert!(dev.allow_write && !dev.device_id.is_empty());
         assert_eq!(req.provider, Provider::Antigravity);
         assert_eq!(req.account_id, "work");
         self.action("activate", None)

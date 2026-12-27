@@ -636,10 +636,10 @@ impl GateDenyReason {
     pub fn describe(&self, ko: bool) -> String {
         match (self, ko) {
             (Self::QuotaDepletedOrBankedTrap, true) => {
-                "잔여 쿼터 소진 (0% — 리셋권 착시 실행 차단됨)".into()
+                "남은 한도 1% 이하".into()
             }
             (Self::QuotaDepletedOrBankedTrap, false) => {
-                "Quota depleted (0% remaining — Banked Reset trap blocked)".into()
+                "1% quota or less remaining".into()
             }
             (Self::BelowProtectedCapacity, true) => {
                 "보호 용량(Protected Capacity) + 안전 마진 이상의 잉여 쿼터 부족".into()
@@ -3136,8 +3136,8 @@ mod tests {
         assert_eq!(a, GateDenyReason::Session5hHeadroomLow);
         assert_eq!(b, GateDenyReason::Session5hHeadroomLow);
         assert_eq!(serde_json::to_value(&a).unwrap(), json!("session_5h_headroom_low"));
-        assert!(trap.describe(false).contains("Banked Reset trap"));
-        assert!(trap.describe(true).contains("리셋권 착시"));
+        assert!(trap.describe(false).contains("1% quota or less"));
+        assert!(trap.describe(true).contains("남은 한도 1% 이하"));
         assert!(GateDenyReason::StaleQuota.describe(false).contains("real run refreshes quota first"));
         assert!(GateDenyReason::StaleQuota.describe(true).contains("실제 실행 시 먼저"));
 
@@ -3233,7 +3233,7 @@ mod tests {
         assert!(bots_html.contains("Audit &lt;Script&gt;&amp;Co"));
         assert!(!bots_html.contains("fixture_user"), "Telegram must not leak home username");
         assert!(bots_html.contains("secret-project"));
-        assert!(bots_html.contains("리셋권 착시"));
+        assert!(bots_html.contains("남은 한도 1% 이하"));
         assert!(bots_html.chars().count() <= 4000);
 
         let kb = bots_kb.unwrap();
@@ -3536,7 +3536,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(dry_en.contains("DENIED") && dry_en.contains("Banked Reset trap"));
+        assert!(dry_en.contains("DENIED") && dry_en.contains("1% quota or less"));
 
         for (args, expected, status) in [
             ("run bot-health --json", true, "started"),

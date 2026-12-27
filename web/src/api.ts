@@ -1,6 +1,6 @@
 import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
-  AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
+  AutoFailoverResponse, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
   DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
   NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
   ProtectedCapacityPolicy, ProviderCapabilities, ProviderKind, ProviderSettings, RelayExecuteReply, RelayExecuteRequest, RelayPreview, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
@@ -14,7 +14,7 @@ import type { Lang } from './i18n';
 
 type ActivateResp = { ok: boolean; activated_label: string; daemon_restarted: boolean; daemon_note?: string | null; dashboard: DashboardResponse };
 type CreditResp = { ok: boolean; status: ApiCreditsStatusResponse; dashboard: DashboardResponse };
-type PrefsResp = { ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover?: AutoFailoverSettings; auto_failover_codex: boolean };
+type PrefsResp = { ok: boolean; menu_bar_mode: MenuBarMode; sync_interval_mins: number; auto_failover?: AutoFailoverResponse; auto_failover_codex: boolean };
 type CommandBody<Op extends WsClientMsg['op']> = Omit<Extract<WsClientMsg, { op: Op }>, 'op' | 'thread_id' | 'command_id'> & { command_id?: string };
 
 export class HttpError extends Error {
@@ -213,7 +213,7 @@ export const api = {
   updateNotifications: (settings: NotificationSettings) => request<NotificationSettings>('/api/notifications', patch(settings)),
   updateAutoStart5h: (settings: AutoStart5hSettings) => request<AutoStart5hSettings>('/api/auto-start-5h', patch(settings)),
   updateAutoRedeemBanked: (settings: AutoRedeemBankedSettings) => request<AutoRedeemBankedSettings>('/api/auto-redeem-banked', patch(settings)),
-  updateAutoFailover: (settings: AutoFailoverSettings) => request<AutoFailoverSettings>('/api/auto-failover', patch(settings)),
+  updateAutoFailover: (settings: Partial<AutoFailoverSettings>) => request<AutoFailoverResponse>('/api/auto-failover', patch(settings)),
   start5hWindow: (accountId: string, windowId: string | undefined, lang: Lang = 'en') => request<{ ok: boolean; via: string; window_label: string; dashboard: DashboardResponse }>(ap(accountId, `/start-5h?lang=${lang}`), post({ window_id: windowId ?? null }), SLOW),
   testNotification: () => request<{ ok: boolean }>('/api/notifications/test', post()),
   getNotificationHistory: (category?: NotificationCategory | 'all', limit = 500, signal?: AbortSignal) => {
@@ -271,10 +271,10 @@ export const api = {
   applyUpdate: () => request<UpdateStatus>('/api/update/apply', post(), SLOW),
   setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) => request<UpdateStatus>(`/api/update/prefs?lang=${globalThis.document?.documentElement.lang === 'ko' ? 'ko' : 'en'}`, patch(prefs)),
 
-  activateCodexAccount: (id: string, lang: Lang = 'en') => request<ActivateResp>(ap(id, `/activate-codex?lang=${lang}`), post(), SLOW),
-  activateClaudeAccount: (id: string, lang: Lang = 'en') => request<ActivateResp>(ap(id, `/activate-claude?lang=${lang}`), post(), SLOW),
+  activateCodexAccount: (id: string, lang: Lang = 'en', suggestion = false) => request<ActivateResp>(ap(id, `/activate-codex?lang=${lang}${suggestion ? '&suggestion=true' : ''}`), post(), SLOW),
+  activateClaudeAccount: (id: string, lang: Lang = 'en', suggestion = false) => request<ActivateResp>(ap(id, `/activate-claude?lang=${lang}${suggestion ? '&suggestion=true' : ''}`), post(), SLOW),
   openClaudeApp: (id: string) => request<{ ok: boolean; label: string; already_running: boolean; first_launch: boolean; profile_dir: string }>(ap(id, '/open-claude-app'), post(), SLOW),
-  activateAntigravityAccount: (id: string, lang: Lang = 'en') => request<ActivateResp>(ap(id, `/activate-antigravity?lang=${lang}`), post(), SLOW),
+  activateAntigravityAccount: (id: string, lang: Lang = 'en', suggestion = false) => request<ActivateResp>(ap(id, `/activate-antigravity?lang=${lang}${suggestion ? '&suggestion=true' : ''}`), post(), SLOW),
   useBankedReset: (accountId: string, creditId: string, lang: Lang = 'en') => request<{ ok: boolean; outcome: string; dashboard: DashboardResponse }>(ap(accountId, `/banked-resets/${enc(creditId)}/use?lang=${lang}`), post(), SLOW),
 
   updateRegion: (default_country: string | null, lang: Lang = 'en') => request<{ ok: boolean; default_country: string | null; resolved_default_country: string; dashboard: DashboardResponse }>(`/api/settings/region?lang=${lang}`, patch({ default_country })),

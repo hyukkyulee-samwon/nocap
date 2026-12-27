@@ -387,7 +387,7 @@ fn base_snapshot(id: &str, provider: Provider, shared: bool, cwd: Option<String>
         latest_diff: None,
         latest_plan: vec![],
         token_usage: None,
-        rate_limit: None,
+        rate_limit: None, account_switched: false,
         seq: 4,
     }
 }

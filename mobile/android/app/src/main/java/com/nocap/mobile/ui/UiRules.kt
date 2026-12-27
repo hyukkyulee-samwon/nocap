@@ -216,17 +216,21 @@ internal fun outputPreview(output: String): OutputPreview {
 
 internal object RateLimitRules {
     private val exhausted = Regex(
-        """rate[ _-]?limit|quota|usage[ _-]?limit|limit (reached|exceeded)|too many requests|\b429\b|out of credits|insufficient credits|사용량.*한도|한도.*(초과|도달)|할당량""",
+        """rate[ _-]?limit|quota|usage[ _-]?limit|hit your (?:session |weekly )?limit\b|limit (reached|exceeded)|too many requests|\b429\b|out of credits|insufficient credits|사용량.*한도|한도.*(초과|도달)|할당량""",
         RegexOption.IGNORE_CASE,
     )
 
+    fun isSubscriptionLimit(text: String) = text == "subscription_limit" || text == "codex_error: subscription_limit"
+
+    private fun isExhausted(text: String) = isSubscriptionLimit(text) || exhausted.containsMatchIn(text)
+
     fun failedTurn(items: List<ChatItem>, lastError: String?): Boolean {
-        if (lastError != null && exhausted.containsMatchIn(lastError)) return true
+        if (lastError != null && isExhausted(lastError)) return true
         val latest = items.lastOrNull { it.turnId != null }?.turnId
         return items.asReversed().asSequence().takeWhile { it.role != "user" }.any {
             (it.turnId == null || it.turnId == latest) &&
                 (it.kind == "error" || it.status in setOf("failed", "error")) &&
-                (exhausted.containsMatchIn(it.text) || exhausted.containsMatchIn(it.title.orEmpty()))
+                (isExhausted(it.text) || isExhausted(it.title.orEmpty()))
         }
     }
 
@@ -326,6 +330,7 @@ internal object ErrorRules {
         "thread_initializing" to R.string.error_thread_initializing,
         "thread_already_open" to R.string.error_thread_already_open,
         "session_unavailable" to R.string.error_session_unavailable,
+        "switched_session_unavailable" to R.string.error_session_unavailable,
         "resume_id_mismatch" to R.string.error_session_unavailable,
         "unsupported_provider" to R.string.error_unsupported_provider,
         "settings_provider_mismatch" to R.string.error_unsupported_provider,
@@ -382,7 +387,8 @@ internal object ErrorRules {
     fun head(raw: String) = raw.substringBefore(": ").trim()
 
     /** The sentence for a wire error, matched whole or by the code before ": ". Null for anything else. */
-    fun resId(raw: String): Int? = codes[raw.trim()] ?: codes[head(raw)]
+    fun resId(raw: String): Int? = if (RateLimitRules.isSubscriptionLimit(raw.trim())) R.string.error_subscription_limit
+        else codes[raw.trim()] ?: codes[head(raw)]
 
     /**
      * The code to name in the generic sentence when [raw] is a wire code this

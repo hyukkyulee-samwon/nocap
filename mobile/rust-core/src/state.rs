@@ -213,6 +213,8 @@ impl MobileUiState {
 #[derive(Default)]
 struct Inner {
     ui: MobileUiState,
+    has_bootstrap_order: bool,
+    awaiting_initial_order: bool,
     ordered: HashMap<String, OrderedThreadState>,
     awaiting_snapshot: HashSet<String>,
     // Threads missing an event, with copies of the later events their reducer is holding. Replacing the
@@ -592,6 +594,10 @@ impl MobileStateStore {
         let mut inner = self.lock();
         match msg {
             WsServerMsg::Hello { epoch, capabilities, cook_order, threads, .. } => {
+                if inner.ui.connection != ConnectionStatus::Connected || inner.ui.epoch.as_ref() != Some(&epoch) {
+                    inner.has_bootstrap_order = false;
+                    inner.awaiting_initial_order = cook_order.is_empty();
+                }
                 if inner.ui.epoch.as_ref().is_some_and(|old| *old != epoch) {
                     inner.ui.watched_session = None;
                     inner.ui.watched_session_ended = false;
@@ -615,7 +621,9 @@ impl MobileStateStore {
                 }
                 inner.grace_evict_on_next_poll.clear();
                 inner.ui.selected_thread_id = inner.ui.selected_thread_id.take().filter(|id| threads.iter().any(|t| &t.thread_id == id));
-                (inner.ui.epoch, inner.ui.capabilities, inner.ui.cook_order, inner.ui.threads) = (Some(epoch), capabilities, cook_order, threads);
+                // The capability probe repeats the order captured at connection time.
+                if !inner.has_bootstrap_order { inner.ui.cook_order = cook_order; }
+                (inner.ui.epoch, inner.ui.capabilities, inner.ui.threads) = (Some(epoch), capabilities, threads);
                 (inner.ui.connection, inner.ui.last_error) = (ConnectionStatus::Connected, None);
                 (inner.threads_dirty, inner.cwds_dirty) = (true, true);
             }
@@ -706,7 +714,10 @@ impl MobileStateStore {
                 inner.ui.last_error = if ok { None } else { error.clone() };
                 inner.ui.last_command_ack = Some(CommandAckState { command_id, ok, error, thread_id, turn_id });
             }
-            WsServerMsg::CookOrderUpdated { cook_order } => inner.ui.cook_order = cook_order,
+            WsServerMsg::CookOrderUpdated { cook_order } => {
+                if std::mem::take(&mut inner.awaiting_initial_order) && inner.has_bootstrap_order { return Vec::new(); }
+                inner.ui.cook_order = cook_order;
+            }
             WsServerMsg::MobileAlert { alert } => if !inner.ui.merge_alert(alert) { return Vec::new(); },
             WsServerMsg::Error { code, .. } if code == "session_not_found" => {
                 inner.ui.watched_session_ended = true;
@@ -728,6 +739,7 @@ impl MobileStateStore {
     pub(crate) fn apply_bootstrap_with_endpoints(&self, bootstrap: RemoteBootstrap) -> (bool, Vec<NormalizedEndpoints>) {
         let endpoints = normalize_endpoints(bootstrap.endpoints.iter().map(String::as_str)).unwrap_or_default();
         let mut inner = self.lock();
+        inner.has_bootstrap_order = true;
         let endpoints_changed = !bootstrap.endpoints.is_empty()
             && !inner.ui.advertised_endpoints.iter().eq(endpoints.iter().map(|e| &e.http_base));
         if endpoints_changed {
@@ -952,6 +964,34 @@ mod tests {
     fn bootstrap(threads: &[&str]) -> RemoteBootstrap {
         let t: Vec<_> = threads.iter().map(|id| snapshot(id).thread).collect();
         serde_json::from_value(json!({"capabilities": [], "cook_order": [], "threads": t})).unwrap()
+    }
+
+    #[test]
+    fn delayed_greeting_cannot_undo_a_bootstrapped_account_change() {
+        let store = MobileStateStore::default();
+        let order = |id: &str| vec![serde_json::from_value(json!({
+            "rank": 1, "account_id": id, "provider": "codex", "label": id, "tier_label": "Pro",
+            "urgency": "normal", "headline": "Cook", "is_active_local": true,
+        })).unwrap()];
+        let mut greeting = hello(vec![]);
+        if let WsServerMsg::Hello { cook_order, .. } = &mut greeting { *cook_order = order("A"); }
+        store.apply_server_msg(greeting.clone());
+        let mut poll = bootstrap(&[]);
+        poll.cook_order = order("B");
+        store.apply_bootstrap(poll.clone());
+        store.apply_server_msg(greeting.clone());
+        store.note_bootstrap_unchanged();
+        assert_eq!(view(&store)["cook_order"][0]["account_id"], "B");
+        store.set_connection(ConnectionStatus::Disconnected);
+        store.apply_server_msg(greeting);
+        assert_eq!(view(&store)["cook_order"][0]["account_id"], "A");
+        store.set_connection(ConnectionStatus::Disconnected);
+        store.apply_server_msg(hello(vec![]));
+        store.apply_bootstrap(poll);
+        store.apply_server_msg(WsServerMsg::CookOrderUpdated { cook_order: order("A") });
+        assert_eq!(view(&store)["cook_order"][0]["account_id"], "B");
+        store.apply_server_msg(WsServerMsg::CookOrderUpdated { cook_order: order("C") });
+        assert_eq!(view(&store)["cook_order"][0]["account_id"], "C");
     }
 
     #[test]

@@ -973,6 +973,7 @@ pub async fn run_cli_sessions(opts: SessionsToolArgs) {
 
 #[derive(serde::Deserialize)]
 struct SwitchDashboard {
+    #[serde(default)] auto_failover: AutoFailoverSettings,
     accounts: Vec<SwitchAccount>,
     #[serde(default)] recommendations: Vec<Value>,
     #[serde(default)] account_store_unavailable: bool,
@@ -1113,6 +1114,7 @@ async fn mcp_sessions(args: SessionsToolArgs) -> Result<String, String> {
 
 #[derive(serde::Deserialize)]
 struct SwitchAccount {
+    session_5h_mode: Option<Session5hMode>,
     id: String, provider: ProviderKind, label: String, email: Option<String>,
     enabled: bool, has_credentials: bool, is_active_local: bool, windows: Vec<QuotaWindow>,
 }
@@ -1208,8 +1210,8 @@ async fn switch_cli(query: Option<&str>, lang: &str) -> Result<(), String> {
         if accounts.peek().is_none() { cli_println!("{}", pick(ko, "전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.", "No switchable Codex · Claude · Antigravity accounts.")); }
         for acc in accounts {
             let mark = if acc.is_active_local { "✅" } else { "⚡" };
-            let weekly = advisor::switch_weekly_percent(acc.provider, &acc.windows);
-            cli_println!("{mark} {} · {} · {} · {} {weekly} · {}", acc.provider.display_name(), acc.label, acc.email.as_deref().unwrap_or("—"), pick(ko, "주간", "weekly"), acc.id);
+            let left = crate::routing::switch_display(acc.provider, &acc.windows, acc.session_5h_mode, &dash.auto_failover, None);
+            cli_println!("{mark} {} · {} · {} · {left} · {}", acc.provider.display_name(), acc.label, acc.email.as_deref().unwrap_or("—"), acc.id);
         }
         cli_println!("nocap switch [claude:|codex:|antigravity:|agy:]<email|label|id>");
     }
@@ -1220,7 +1222,7 @@ async fn switch_cli(query: Option<&str>, lang: &str) -> Result<(), String> {
 fn lock_data_dir(dir: &std::path::Path, ko: bool) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = std::fs::File::open(dir).map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("{} ({e})", pick(ko, "오프라인 전환 잠금 실패", "Could not lock the data directory for offline switching")))?;
+    lock.try_lock().map_err(|e| format!("{} ({e})", pick(ko, "데이터 폴더를 잠글 수 없습니다", "Could not lock the data directory")))?;
     Ok(lock)
 }
 
@@ -1243,39 +1245,22 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
     let store = offline_store(lang).await?;
     let snapshot = store.snapshot().await;
     let locks = Default::default();
-    let note = match provider {
-        ProviderKind::Codex => {
-            let live = tokio::task::spawn_blocking(providers::codex::read_local_auth_credentials).await.map_err(|e| e.to_string())?;
-            crate::preserve_outgoing_codex_login(&store, &locks, live).await?;
-            let mut acc = store.snapshot().await.accounts.into_iter()
-                .find(|a| a.id == id && a.provider == ProviderKind::Codex)
-                .ok_or_else(|| if ko { format!("Codex 계정 '{id}'를 로컬 저장소에서 찾지 못했습니다.") }
-                    else { format!("Codex account '{id}' was not found in the local store.") })?;
-            let has_rt = acc.credentials.as_ref().and_then(|c| c.refresh_token.as_deref()).is_some_and(|s| !s.is_empty());
-            if acc.source == AccountSource::OAuth || has_rt {
-                providers::sync_account(client, &mut acc).await;
-                store.merge_sync_result(&acc).await?;
-                if let Some(ref err) = acc.last_error && crate::is_auth_error(err) {
-                    return Err(format!("{} ({err})", pick(ko, "대상 Codex 계정 인증이 만료되어 전환을 중단했습니다", "Switch cancelled because the target Codex login expired")));
-                }
-            }
-            tokio::task::spawn_blocking(move || providers::codex::activate_local_account(&acc))
-                .await.map_err(|e| e.to_string())??;
-            let _ = providers::codex::restart_local_daemon().await;
-            None
-        }
-        ProviderKind::Claude => {
-            let active = tokio::task::spawn_blocking(providers::claude::read_active_local_full_identity).await.map_err(|e| e.to_string())?;
-            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) { None }
-            else { crate::switch_claude_account(&store, client, &locks, id, None).await?.2 }
-        }
-        ProviderKind::Antigravity => {
-            let email = providers::antigravity::refresh_active_local_email_cache().await;
-            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) { None }
-            else { crate::switch_antigravity_account(&store, client, &locks, id, None).await?.2 }
-        }
-    };
-    if let Some(note) = note { cli_println!("{note}"); }
+    let note = |e: String| crate::switch_note(&e, lang).to_owned();
+    crate::save_current_login(&store, &locks, provider).await.map_err(note)?;
+    let (target, profile) = crate::sync_switch_target(&store, client, &locks, id, provider, true).await.map_err(note)?;
+    let mut note = crate::install_login(&store, &locks, &target, profile.as_ref(), None, None).await.map_err(note)?;
+    if let Some(target) = store.account_by_id(id).await {
+        let now = chrono::Utc::now();
+        let hold = crate::should_hold_manual_switch(&target, snapshot.auto_failover.threshold_percent, now);
+        let _ = store.record_switch(crate::models::AccountSwitchAuditRecord {
+            timestamp: now, provider, from_account_id: None, from_label: None, to_account_id: Some(id.to_owned()),
+            to_label: Some(target.label), outcome: "switched".into(), reason: Some("manual".into()), verified: false,
+        }, hold, None).await;
+    }
+    #[cfg(unix)]
+    drop(_offline_lock);
+    if provider == ProviderKind::Codex { note = providers::codex::restart_local_daemon().await.err(); }
+    if let Some(note) = note { cli_println!("{}", crate::switch_note(&note, lang)); }
     Ok(advisor::build_dashboard(store.snapshot_arc().await.as_ref(), NewsSnapshot::default(), lang))
 }
 
@@ -1295,9 +1280,12 @@ fn run_needs_switch(dash: &DashboardResponse, rec: &BurnRecommendation, ko: bool
     }
 }
 
-fn run_launch_check(dash: &DashboardResponse, plan: &ExecutionPlan, ko: bool) -> Result<bool, &'static str> {
+fn run_launch_check(dash: &DashboardResponse, plan: &ExecutionPlan, ko: bool, api_key: bool) -> Result<bool, &'static str> {
     let top = plan.selected.as_ref().filter(|_| plan.ready_to_launch)
         .ok_or(pick(ko, "nocap: 실행 조건을 충족하지 못했습니다.", "nocap: Launch requirements were not met."))?;
+    if top.provider == ProviderKind::Codex && api_key {
+        return Err(pick(ko, "Codex가 API 키를 사용 중입니다. 계정을 직접 선택하세요.", "Codex is using an API key. Select a login manually."));
+    }
     run_needs_switch(dash, top, ko)
 }
 
@@ -1347,19 +1335,19 @@ pub async fn run_cli_smart_run(query: RoutingQuery, dry_run: bool, prompt: Optio
     if let Some(line) = dash.accounts.iter().find(|a| a.id == top.account_id).and_then(|a| sign_in_warning(a, ko)) { cli_println!("   {line}"); }
     cli_println!("   {}: {}", pick(ko, "이유", "Reason"), top.headline);
     crate::cli_output(format_args!("{}", format_preflight(&plan, ko)));
-    let switch = run_launch_check(&dash, &plan, ko);
+    let switch = run_launch_check(&dash, &plan, ko, kind == ProviderKind::Codex && providers::codex::local_api_key_mode());
     if dry_run {
         if plan.ready_to_launch && let Err(reason) = switch { cli_println!("   {reason}"); }
         cli_println!("   (dry-run) {}: {} · ready_to_launch={}", pick(ko, "실행 대상", "Launch target"), kind.as_str(), switch.is_ok());
         return;
     }
     if switch.unwrap_or_else(|e| die(e)) {
-        if ko { cli_println!("⚡ {} 계정 자동 전환 중 → {} ...", kind.display_name(), top.label); }
-        else { cli_println!("⚡ Switching {} account → {} ...", kind.display_name(), top.label); }
-        let switched = switch_for_run(http(), kind, &top.account_id, lang).await.unwrap_or_else(|err|
+        if ko { cli_println!("⚡ 이번 실행에 사용할 계정으로 전환 중 → {}", top.label); }
+        else { cli_println!("⚡ Switching to {} for this run", top.label); }
+        let current = switch_for_run(http(), kind, &top.account_id, lang).await.unwrap_or_else(|err|
             die(format!("❌ {} {}: {err}", kind.display_name(), pick(ko, "계정 전환 실패", "account switch failed"))));
-        if !ready_after_switch(switched, &query, top) {
-            die(pick(ko, "전환 후 계정 또는 한도가 변경되어 실행하지 않았습니다.", "Launch stopped because the account or quota changed during switching."));
+        if !ready_after_switch(current, &query, top) {
+            die(pick(ko, "계정 또는 한도가 변경되어 실행하지 않았습니다.", "Launch stopped because the account or quota changed."));
         }
     }
     match kind {
@@ -1555,7 +1543,7 @@ mod switch_tests {
     fn account(id: &str, label: &str, email: &str) -> SwitchAccount {
         SwitchAccount {
             id: id.into(), provider: ProviderKind::Claude, label: label.into(), email: Some(email.into()),
-            enabled: true, has_credentials: true, is_active_local: false, windows: Vec::new(),
+            enabled: true, has_credentials: true, is_active_local: false, windows: Vec::new(), session_5h_mode: None,
         }
     }
 
@@ -2062,18 +2050,19 @@ mod tests {
         dash.recommendations[0].weekly_remaining = Some(100.0);
         let plan = routing::plan_execution(&dash, &RoutingQuery::default());
         assert!(plan.ready_to_launch);
-        assert!(run_launch_check(&dash, &plan, false).is_err());
+        assert!(run_launch_check(&dash, &plan, false, false).is_err());
         dash.accounts[0].source = AccountSource::OAuth;
         dash.accounts[0].is_active_local = true;
-        assert_eq!(run_launch_check(&dash, &plan, false), Ok(false));
+        assert!(run_launch_check(&dash, &plan, false, true).unwrap_err().contains("API key"));
+        assert_eq!(run_launch_check(&dash, &plan, false, false), Ok(false));
         dash.accounts[0].has_credentials = true;
         dash.accounts[0].last_error = Some("HTTP 401 Unauthorized".into());
-        assert!(run_launch_check(&dash, &plan, true).is_err());
+        assert!(run_launch_check(&dash, &plan, true, false).is_err());
         dash.accounts[0].last_error = Some("HTTP 429 Too Many Requests".into());
-        assert_eq!(run_launch_check(&dash, &plan, false), Ok(false));
+        assert_eq!(run_launch_check(&dash, &plan, false, false), Ok(false));
         dash.recommendations[0].weekly_remaining = Some(0.0);
         let plan = routing::plan_execution(&dash, &RoutingQuery::default());
-        assert!(run_launch_check(&dash, &plan, true).is_err());
+        assert!(run_launch_check(&dash, &plan, true, false).is_err());
     }
 
     #[test]

@@ -25,7 +25,18 @@ export function notificationMasker(labels: (string | null | undefined)[], aliase
 }
 
 /** Chat and bot notifications read "<event> · <project or bot>" over a prompt, command or run summary. The Mac app hides the same parts. */
-export function notificationPreview({ action, title, body }: { action?: string; title: string; body: string }, privacy: boolean) {
+export function notificationPreview({ action, title, body }: { action?: string; title: string; body: string }, privacy: boolean, ko = false) {
+  // Old alerts hard-coded 0% and may include names no longer in the account list.
+  const service = title.match(/^(?:⚡ )?(?:OpenAI )?(Codex|Claude|Antigravity)\b/)?.[1];
+  const prefix = service ? service + ' · ' : '';
+  if (action === 'open_dashboard' && title.endsWith('0% 자동 페일오버 완료'))
+    return { title: prefix + (ko ? '계정 자동 전환 완료' : 'Account switched automatically'), body: '' };
+  if (action === 'open_dashboard' && /^(No backup account is available after checking quota\.|쿼터를 확인한 결과 전환할 수 있는 예비 계정이 없습니다\.)$/.test(body))
+    return { title: prefix + (ko ? '전환할 다른 계정이 없습니다.' : 'No other account available.'), body: '' };
+  if (action?.startsWith('switch_account:') && (privacy || title.endsWith('0% 한도 소진 · 수동 전환 가능')))
+    return { title: prefix + (ko ? '계정 전환 제안' : 'Suggested account switch'), body: '' };
+  if (privacy && action === 'open_account_switching')
+    return { title, body: body.split('\n').slice(1).join('\n') };
   const hide = privacy && (action === 'open_session_chat' || action === 'open_sessions' || action?.startsWith('open_thread:')
     || action === 'open_bots' || action?.startsWith('bot_'));
   return hide ? { title: title.split(' · ', 1)[0], body: '' } : { title, body };

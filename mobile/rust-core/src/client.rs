@@ -1807,6 +1807,10 @@ impl RemoteRequest<'_> {
 
     #[optimize(size)]
     fn parse_reply(&self, status: reqwest::StatusCode, body: Value) -> Result<Value, String> {
+        // A gateway error can race an activation already running on the Mac.
+        if status.is_server_error() && matches!(self, Self::Action { route: "accounts/activate", .. }) {
+            return Err(format!("http_{}", status.as_u16()));
+        }
         if !status.is_success() || body["ok"] == false {
             if let Some(err) = body["error"].as_str().or_else(|| body["message"].as_str()) { return Err(err.into()); }
             let forbidden = if matches!(self, Self::Action { .. }) { "write access required" } else { "access denied" };
@@ -2442,6 +2446,11 @@ mod tests {
         let fetch = RemoteRequest::Quotas { lang: "ko", range: "30d" };
         let search_req = RemoteRequest::SearchSessions { query: "세로바", provider: "", limit: "50" };
         let action = RemoteRequest::Action { route: "quotas/refresh", body: json!({}) };
+        let activate = RemoteRequest::Action { route: "accounts/activate", body: json!({}) };
+        let unavailable = json!({"error": "gateway unavailable"});
+        assert_eq!(activate.parse_reply(StatusCode::SERVICE_UNAVAILABLE, unavailable.clone()), Err("http_503".into()));
+        assert_eq!(action.parse_reply(StatusCode::SERVICE_UNAVAILABLE, unavailable), Err("gateway unavailable".into()));
+        assert_eq!(activate.parse_reply(StatusCode::FORBIDDEN, json!({"error":"auth_revoked"})), Err("auth_revoked".into()));
         assert_eq!(search_req.parse_reply(StatusCode::FORBIDDEN, Value::Null), Err("access denied".into()));
         assert_eq!(fetch.parse_reply(StatusCode::FORBIDDEN, Value::Null), Err("access denied".into()));
         let quotas = json!({"generated_at": "now", "future_field": 123});

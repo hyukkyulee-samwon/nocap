@@ -64,6 +64,7 @@
     <string name="error_mac_restarting">nocap on your Mac is restarting. Try again in a moment.</string>
     <string name="error_session_unavailable">That chat can no longer be resumed on your Mac.</string>
     <string name="error_steer_unsupported">This provider cannot take new instructions mid-turn.</string>
+    <string name="error_subscription_limit">Usage limit reached. Check your account before sending another message.</string>
     <string name="error_thread_already_open">That chat is already open on your Mac.</string>
     <string name="error_thread_initializing">The chat is still starting. Try again in a moment.</string>
     <string name="error_thread_not_found">That chat is no longer shared from your Mac.</string>

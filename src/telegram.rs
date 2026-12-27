@@ -7,9 +7,16 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub struct TelegramPushEvent {
+    generation: usize,
     pub title: String,
     pub body: String,
     pub action: String,
+}
+
+static PAIRING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn pairing_changed() { PAIRING.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }
+impl TelegramPushEvent {
+    pub fn current(&self) -> bool { self.generation == PAIRING.load(std::sync::atomic::Ordering::Acquire) }
 }
 
 fn push_sender() -> &'static StdMutex<Option<mpsc::UnboundedSender<TelegramPushEvent>>> {
@@ -27,7 +34,7 @@ pub fn init_push_channel() -> mpsc::UnboundedReceiver<TelegramPushEvent> {
 
 pub fn forward_notification(title: &str, body: &str, action: &str) {
     if let Ok(g) = push_sender().lock() && let Some(tx) = g.as_ref() {
-        let _ = tx.send(TelegramPushEvent { title: title.to_owned(), body: body.to_owned(), action: action.to_owned() });
+        let _ = tx.send(TelegramPushEvent { generation: PAIRING.load(std::sync::atomic::Ordering::Acquire), title: title.to_owned(), body: body.to_owned(), action: action.to_owned() });
     }
 }
 

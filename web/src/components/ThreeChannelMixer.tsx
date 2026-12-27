@@ -3,7 +3,7 @@ import { Activity, ArrowLeftRight, ChevronDown, Clock3, ExternalLink, Layers3, P
 import type { BurnRecommendation, ProtectedCapacityPolicy, ProviderKind, PublicAccount, QuotaWindow } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import {
-  formatCountdown, formatTokens, is5hSessionWindow, isAggregateWeeklyWindow, isAuthError, isWindowResetElapsed,
+  formatCountdown, formatTokens, has5hShape, hasWeeklyShape, quotaPool, isAuthError, isWindowResetElapsed,
   maskIdentity, providerMeta, resolveSession5hMode, useNow,
 } from '../utils';
 import type { AdvisorHeroProps } from './AdvisorHero';
@@ -55,40 +55,21 @@ function quotaWindow(window: QuotaWindow | undefined, fallback: number | null | 
   };
 }
 
-export function accountQuota(account: PublicAccount, rec?: BurnRecommendation, now?: number) {
+export function accountQuota(account: PublicAccount, rec?: BurnRecommendation, now?: number, threshold?: number, model?: string) {
   const weeklyOnly = (rec?.session_5h_mode ?? resolveSession5hMode(account)) === 'weekly_only';
-  const sessions = weeklyOnly ? [] : account.windows.filter(is5hSessionWindow);
-  const weeks = account.windows.filter(isAggregateWeeklyWindow);
-  // Keep the two windows in the same Antigravity pool, matching the advisor's order.
-  if (account.provider === 'antigravity' && (sessions.length > 1 || weeks.length > 1)) {
-    const pools = [/gemini/i, /claude|3p/i].map(pattern => ({
-      session: sessions.find(w => pattern.test(`${w.id} ${w.label}`)),
-      week: weeks.find(w => pattern.test(`${w.id} ${w.label}`)),
-    })).filter(pool => pool.session || pool.week);
-    const refills = !isAuthError(account.last_error);
-    const remaining = (w: QuotaWindow) => refills && now != null && isWindowResetElapsed(w, now) ? 100 : w.remaining_percent;
-    const isDepleted = (p: typeof pools[number]) =>
-      [p.session, p.week].some(w => w != null && (remaining(w) ?? Infinity) <= 1);
-    const hasKnownRoom = (p: typeof pools[number]) =>
-      !isDepleted(p) && [p.session, p.week].some(w => w != null && (remaining(w) ?? 0) > 1);
-    const pool = pools.find(hasKnownRoom) ?? pools.find(p => !isDepleted(p)) ?? pools[0];
-    if (pool) {
-      return makeQuota(account, rec, weeklyOnly, pool.session, pool.week);
-    }
-  }
-  return makeQuota(account, rec, weeklyOnly, sessions[0], weeks[0]);
-}
-
-function makeQuota(account: PublicAccount, rec: BurnRecommendation | undefined, weeklyOnly: boolean, session?: QuotaWindow, week?: QuotaWindow) {
+  const refills = !isAuthError(account.last_error);
+  const { pool, windows } = quotaPool(account, weeklyOnly, threshold, refills ? now : undefined, model);
+  const remaining = (w: QuotaWindow) => refills && now != null && isWindowResetElapsed(w, now) ? 100 : w.remaining_percent ?? Infinity;
+  const isSession = (w: QuotaWindow) => has5hShape(w) || (!!pool && w.window_seconds == null && !hasWeeklyShape(w));
+  const tightest = (session: boolean) => windows.filter(w => isSession(w) === session).sort((a, b) => remaining(a) - remaining(b))[0];
+  const session = tightest(true), week = tightest(false);
   const end = account.next_renewal_iso ?? account.billing.next_renewal_date;
   const cutoff = !account.billing.auto_renew && end
     ? Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(end) ? end + 'T23:59:59.999' : end) : Infinity;
-  // No sync can confirm a refill for a login that stopped working, so its last known numbers stand (as in the advisor).
-  const refills = !isAuthError(account.last_error);
   return {
-    weeklyOnly, cutoff, enabled: account.enabled,
-    five: quotaWindow(session, weeklyOnly ? null : rec?.session_remaining, 5 * 3600, refills),
-    week: quotaWindow(week, rec?.weekly_remaining, 7 * 86400, refills),
+    weeklyOnly, cutoff, enabled: account.enabled, pool,
+    five: quotaWindow(session, weeklyOnly || pool ? null : rec?.session_remaining, 5 * 3600, refills),
+    week: quotaWindow(week, pool ? null : rec?.weekly_remaining, 7 * 86400, refills),
   };
 }
 
@@ -138,13 +119,13 @@ function WindowMeter({ label, meter, value, provider, now, at, reserved, lang }:
   );
 }
 
-function mixerBase(accounts: PublicAccount[], recommendations: BurnRecommendation[], now: number, privacy: boolean, presentationMode?: boolean) {
+function mixerBase(accounts: PublicAccount[], recommendations: BurnRecommendation[], now: number, privacy: boolean, presentationMode?: boolean, threshold?: number) {
   const aliases = presentationMode ? channelAliases(accounts) : undefined;
   const ranked = new Map(recommendations.map((rec, index) => [rec.account_id, { rec, index }]));
   return accounts.map(account => {
     const { rec, index = Infinity } = ranked.get(account.id) ?? {};
     const name = aliases ? aliases.get(account.id)! : maskIdentity(account.label, privacy);
-    return { account, rec, index, quota: accountQuota(account, rec, now), name };
+    return { account, rec, index, quota: accountQuota(account, rec, now, threshold), name };
   });
 }
 
@@ -167,7 +148,7 @@ type Row = ReturnType<typeof mixerRows>[number];
 
 // Two unranked rows give Infinity - Infinity = NaN, which is falsy and falls through to burn score.
 const byAdvisor = (a: Row, b: Row) => a.index - b.index || b.account.burn_score - a.account.burn_score;
-const windowsText = (row: Row) => `${row.quota.weeklyOnly ? '' : `5H ${percent(row.five)} · `}7D ${percent(row.week)}`;
+const windowsText = (row: Row) => `${row.quota.pool ? row.quota.pool + ' · ' : ''}${row.quota.weeklyOnly ? '' : `5H ${percent(row.five)} · `}7D ${percent(row.week)}`;
 
 // Display only: the account in use leads, then the advisor's picks, then the rest.
 function channelView(rows: Row[], ranked: Row[]): { focus?: Row; top?: Row; order: Row[] } {
@@ -242,7 +223,7 @@ function Channel({ provider, rows, focus, top, next, expanded, onExpand, panelId
     : focus.available != null && focus.available <= 1
       ? (focus.week ?? 0) > 1 ? t('5H 소진', '5H depleted') : t('소진', 'Depleted')
     : focus.eligible == null ? t('측정 중', 'Measuring') : '';
-  const status = [state, focus?.name].filter(Boolean).join(' · ');
+  const status = [focus?.quota.pool, state, focus?.name].filter(Boolean).join(' · ');
   const hide5h = Boolean(focus?.quota.weeklyOnly);
   return (
     <article className="te-mixer-channel flex flex-col" data-provider={provider} data-next={next} data-expanded={expanded}>
@@ -301,7 +282,7 @@ function Channel({ provider, rows, focus, top, next, expanded, onExpand, panelId
 }
 
 export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorHeroProps) {
-  const { lang, accounts, recommendations, onDiscover, onAddAccount, onJumpToValue, onOpenRelay,
+  const { lang, accounts, recommendations, onDiscover, onAddAccount, onJumpToValue, onOpenRelay, autoFailover, onOpenAutoFailover,
     activeRunningCount, pendingApprovalsCount, protectedCapacity, onUpdateProtectedCapacity } = props;
   const t = tr(lang);
   const txt = TEXT[lang];
@@ -342,8 +323,9 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   };
 
   // Live routing keeps advisor order. Re-rank future capacity only after a window changes.
-  const base = useMemo(() => mixerBase(accounts, recommendations, now, props.privacy, props.presentationMode),
-    [accounts, recommendations, now, props.privacy, props.presentationMode]);
+  const threshold = autoFailover?.enabled && autoFailover.antigravity ? autoFailover.threshold_percent : undefined;
+  const base = useMemo(() => mixerBase(accounts, recommendations, now, props.privacy, props.presentationMode, threshold),
+    [accounts, recommendations, now, props.privacy, props.presentationMode, threshold]);
   const rows = useMemo(() => mixerRows(base, policies, now, at), [base, policies, now, at]);
   const changed = offset > 0 && rows.some(({ quota }) => [quota.week, quota.five].some(m => recovered(m, at) && !recovered(m, now)));
   const candidates = rows.filter(row => row.candidate).sort((a, b) =>
@@ -356,6 +338,8 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
   const tokens = enabled.reduce((sum, row) => sum + (row.account.token_estimate.total_available_tokens ?? 0), 0);
   const value = enabled.reduce((sum, row) => sum + (row.account.token_estimate.total_available_value_usd ?? 0), 0);
   const resets = enabled.reduce((sum, row) => sum + row.account.banked_resets.length, 0);
+  const switchMode = autoFailover === null ? t('확인 필요', 'Unconfirmed') : autoFailover?.enabled && CHANNELS.some(provider => autoFailover[provider])
+    ? `${autoFailover.threshold_percent ?? 1}%` : t('수동', 'Manual');
   const relay = <>
     <Activity className="size-3.5" />
     {activeRunningCount ?? 0} {t('실행 중', 'running')}
@@ -368,8 +352,15 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
         <h2 className="inline-flex items-center gap-2 font-mono-num text-xs font-bold tracking-wider">
           <SlidersHorizontal className="size-4" />{t('AI 믹서', 'AI MIXER')} <span className="te-label">{t('/ 3채널', '/ 03 CH')}</span>
         </h2>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {!onUpdateProtectedCapacity && <span className="te-label" title={t('보호 비율은 현재 화면에만 적용됩니다.', 'Protected percentages apply to this view only.')}>{t('로컬 미리보기', 'Local limits')}</span>}
+          {onOpenAutoFailover && (
+            <button type="button" className={key} aria-haspopup="dialog" onClick={onOpenAutoFailover}
+              title={t('계정 자동 전환 설정 열기', 'Open automatic account switching settings')}>
+              <ArrowLeftRight aria-hidden="true" className="size-3" />
+              {t(`자동 전환: ${switchMode}`, `Auto switch: ${switchMode}`)}
+            </button>
+          )}
           {onOpenRelay ? <button type="button" onClick={onOpenRelay} className={key}>{relay}<span>↗</span></button>
             : (activeRunningCount != null || pendingApprovalsCount != null) && <span className="inline-flex items-center gap-1 text-[11px]">{relay}</span>}
         </div>

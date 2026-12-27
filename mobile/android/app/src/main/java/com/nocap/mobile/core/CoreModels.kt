@@ -484,6 +484,7 @@ data class ThreadSnapshot(
     @SerialName("rate_limit") val rateLimit: LiveRateLimit? = null,
     val epoch: String,
     val seq: ULong,
+    @SerialName("account_switched") val accountSwitched: Boolean = false,
 )
 
 @Serializable

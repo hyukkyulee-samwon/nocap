@@ -31,7 +31,13 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn quotas(&self, _: RemoteQuotasQuery) -> BridgeFuture<'_, Result<RemoteQuotas, String>> { ready!(Err("unavailable".into())) }
     fn refresh_quotas(&self, _: RemoteRefreshQuotasReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
     fn start_5h(&self, _: RemoteStart5hReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
-    fn activate_account(&self, _: RemoteActivateAccountReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
+    fn activate_account(&self, _: AuthenticatedDevice, req: RemoteActivateAccountReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> {
+        Box::pin(async move {
+            if req.provider != Provider::Codex { return Err("unavailable".into()); }
+            self.activate_codex_account(req.account_id).await?;
+            Ok(RemoteActionReply { ok: true, message: None, quotas: None })
+        })
+    }
     fn toggle_notifications(&self, _: RemoteToggleNotificationsReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
@@ -88,7 +94,7 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn remote_bot_respond_needs_you(&self, _device: AuthenticatedDevice, _item_id: String, _action_id: String, _note: Option<String>) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
         ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
     }
-    fn activate_codex_account(&self, account_id: String) -> BridgeFuture<'_, Result<String, String>>;
+    fn activate_codex_account(&self, _: String) -> BridgeFuture<'_, Result<String, String>> { ready!(Err("unavailable".into())) }
     fn handle_ws(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>) -> BridgeFuture<'_, ()>;
     fn handle_ws_with_shutdown(&self, socket: WebSocket, device: AuthenticatedDevice, revoke_rx: broadcast::Receiver<String>, _shutdown: Option<watch::Receiver<bool>>) -> BridgeFuture<'_, ()> {
         self.handle_ws(socket, device, revoke_rx)
@@ -461,7 +467,7 @@ macro_rules! quota_actions {
 }
 quota_actions! {
     refresh_quotas: RemoteRefreshQuotasReq, start_5h: RemoteStart5hReq,
-    activate_account: RemoteActivateAccountReq, toggle_notifications: RemoteToggleNotificationsReq,
+    toggle_notifications: RemoteToggleNotificationsReq,
 }
 
 async fn recent_sessions(State(s): S) -> Response { json(s.bridge.recent_sessions().await) }
@@ -820,7 +826,12 @@ async fn close_thread(State(s): S, Extension(d): Device, Path(id): Path<String>)
 async fn resolve_approval(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<ApprovalResolution>) -> Response {
     ack(s.bridge.resolve_approval(d, id, p).await)
 }
-async fn activate(State(s): S, Payload(p): Payload<Activate>) -> Response { ack(s.bridge.activate_codex_account(p.account_id).await.map(drop)) }
+async fn activate_account(State(s): S, Extension(dev): Device, Payload(req): Payload<RemoteActivateAccountReq>) -> Response {
+    quota_response(s.bridge.activate_account(dev, req).await)
+}
+async fn activate(State(s): S, Extension(dev): Device, Payload(p): Payload<Activate>) -> Response {
+    ack(s.bridge.activate_account(dev, RemoteActivateAccountReq { provider: Provider::Codex, account_id: p.account_id }).await.map(drop))
+}
 
 async fn revoked(auth: &RemoteAuthStore, device_id: &str, mut rx: broadcast::Receiver<String>) {
     loop {

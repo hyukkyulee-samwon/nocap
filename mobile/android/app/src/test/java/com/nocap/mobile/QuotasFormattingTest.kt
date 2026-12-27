@@ -2,12 +2,16 @@ package com.nocap.mobile
 
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.QuotasFormatting
+import com.nocap.mobile.ui.QuotasUiState
 import com.nocap.mobile.ui.analyticsSessionCount
+import com.nocap.mobile.ui.switchNotice
 import com.nocap.mobile.ui.timelineWithWindows
 import com.nocap.mobile.ui.quotas.VerticalQuotaFormatting
+import com.nocap.mobile.ui.quotas.buildStableQuotaChannels
+import com.nocap.mobile.ui.quotas.isExhausted
+import com.nocap.mobile.ui.quotas.remaining
 import com.nocap.mobile.ui.quotas.nearestResetIso
-import com.nocap.mobile.ui.quotas.primarySessionWindow
-import com.nocap.mobile.ui.quotas.primaryWeeklyWindow
+import com.nocap.mobile.ui.quotas.primaryWindows
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -15,6 +19,77 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuotasFormattingTest {
+    @Test fun onlyCurrentQuotaSnapshotsMayUpdateCardsAndReminders() {
+        val old = RemoteQuotas("2026-12-12T11:00:00.050+09:00")
+        val fresh = RemoteQuotas("2026-12-12T02:00:00.100Z")
+        assertTrue(QuotasFormatting.acceptsSnapshot(null, old, null))
+        assertTrue(QuotasFormatting.acceptsSnapshot(old, fresh, null))
+        assertTrue(QuotasFormatting.acceptsSnapshot(fresh, fresh, null))
+        assertFalse(QuotasFormatting.acceptsSnapshot(fresh, old, null))
+        assertFalse(QuotasFormatting.acceptsSnapshot(fresh, RemoteQuotas("invalid"), null))
+        assertFalse(QuotasFormatting.acceptsSnapshot(fresh, RemoteQuotas("invalid"), fresh.generatedAt))
+        val corrected = RemoteQuotas("2026-12-11T02:00:01Z")
+        assertTrue(QuotasFormatting.acceptsSnapshot(fresh, corrected, fresh.generatedAt))
+        assertFalse(QuotasFormatting.acceptsSnapshot(fresh, corrected, old.generatedAt))
+    }
+
+    @Test fun switchTimeoutIsUnconfirmedAndRestartAdviceDoesNotEchoDiagnostics() {
+        fun failed(error: String) = switchNotice(RemoteActionReply(error = error))
+        assertEquals(failed("mac_unreachable"), failed("http_503"))
+        assertNotEquals(failed("mac_unreachable"), failed("activation_failed"))
+        fun switched(note: String?) = switchNotice(RemoteActionReply(ok = true, message = note))
+        assertEquals(switched(null), switched("/private/file"))
+        assertEquals(switched("restart_pending"), switched("Codex가 백그라운드에서 다시 시작하고 있어요."))
+        assertEquals(switched("restart_needed"), switched("Restart the Codex app and open terminals to use the new account."))
+        val notes = listOf(null, "restart_pending", "restart_needed", "reopen_claude", "reopen_antigravity", "backup_failed")
+        assertEquals(notes.size, notes.map(::switched).distinct().size)
+    }
+
+    @Test fun fractionalQuotaIsNeverZeroAndElapsedReadingsWaitForConfirmation() {
+        val values = listOf(null, 0.0, 0.4, 0.5, 0.999, 1.0, 1.49, 1.5)
+        assertEquals(listOf("—", "0%", "<1%", "<1%", "<1%", "1%", "1%", "2%"), values.map(::pct))
+        assertEquals(listOf(0.0), values.filter { it.isExhausted() })
+        val now = Instant.parse("2026-12-12T11:00:00Z")
+        val elapsed = RemoteQuotaWindow("five_hour", "5h", 0.0, resetsAt = now.toString())
+        assertEquals(0.0, elapsed.remaining(now.minusSeconds(1))!!, 0.0)
+        assertNull(elapsed.remaining(now))
+        assertEquals(99.0, elapsed.copy(remainingPercent = 99.0).remaining(now)!!, 0.0)
+        val legacy = elapsed.copy(remainingPercent = null, usedPercent = 85.0)
+        assertEquals(15.0, legacy.remaining(now.minusSeconds(1))!!, 0.0)
+        assertNull(legacy.remaining(now))
+        assertTrue(legacy.copy(usedPercent = 100.0).remaining(now.minusSeconds(1)).isExhausted())
+        assertNull(legacy.copy(usedPercent = 101.0).remaining(now.minusSeconds(1)))
+        assertEquals(3.0, legacy.copy(remainingPercent = 3.0).remaining(now.minusSeconds(1))!!, 0.0)
+    }
+
+    @Test fun missingAndResettingMetersNeverBorrowFromAnotherPoolOrRecommendation() {
+        val now = Instant.parse("2026-12-12T11:00:00Z")
+        val gemini = RemoteQuotaWindow("gemini-session", "Gemini 5h", 0.0)
+        val claude = RemoteQuotaWindow("3p-weekly", "Claude Weekly", 80.0)
+        val card = RemoteAccountCard("a", Provider.Antigravity, "Antigravity", "A", tierLabel = "Pro",
+            windows = listOf(gemini, claude))
+        val rec = RemoteBurnRecommendation(1, "a", card.provider, "Antigravity", "A", "Pro", sessionRemaining = 100.0)
+        fun channel(account: RemoteAccountCard) = buildStableQuotaChannels(
+            QuotasUiState(quotas = RemoteQuotas(now.toString(), accounts = listOf(account))),
+            listOf(rec), emptyList(), mapOf("a" to account), emptySet(), now,
+        ).single()
+        assertNull(channel(card).sessionLeft)
+        assertEquals(80.0, channel(card).weeklyLeft!!, 0.0)
+        val low = gemini.copy(remainingPercent = 0.4)
+        val selected = rec.copy(sessionRemaining = 0.4)
+        val dual = card.copy(windows = listOf(low, claude))
+        assertEquals(low to null, primaryWindows(dual, selected, now))
+        assertEquals(null to claude, primaryWindows(card, selected, now))
+        val bothLow = card.copy(windows = listOf(gemini.copy(remainingPercent = 3.0),
+            RemoteQuotaWindow("3p-session", "Claude 5h", 8.0)))
+        assertEquals("3p-session", primaryWindows(bothLow, rec.copy(sessionRemaining = 8.0), now).first?.id)
+        val reset = gemini.copy(resetsAt = now.toString())
+        assertNull(channel(card.copy(windows = listOf(reset))).sessionLeft)
+        val pro = RemoteQuotaWindow("gemini-pro", "Gemini Pro", 30.0)
+        val flash = RemoteQuotaWindow("gemini-flash", "Gemini Flash", 20.0)
+        assertEquals(flash, channel(card.copy(windows = listOf(pro, flash))).session)
+    }
+
     @Test fun sessionCountUsesTheRangeOfTheReturnedAnalytics() {
         val analytics = RemoteUsageAnalytics(range = "90d", totalSessions30d = 8)
         assertEquals("90일 세션 8개", analyticsSessionCount(analytics, true))
@@ -329,8 +404,8 @@ class QuotasFormattingTest {
             rank = 1, accountId = "ag1", provider = Provider.Antigravity, providerName = "Antigravity",
             label = "ag@example.com", tierLabel = "Ultra", weeklyRemaining = 75.0, sessionRemaining = 100.0,
         )
-        assertEquals("claude_7d", primaryWeeklyWindow(card, rec)?.id)
-        assertEquals("claude_5h", primarySessionWindow(card, rec)?.id)
+        val now = Instant.parse("2026-12-12T10:00:00Z")
+        assertEquals(usableClaude5h to usableClaude7d, primaryWindows(card, rec, now))
         assertEquals(
             "2026-12-12T10:30:00Z",
             nearestResetIso(usableClaude7d, usableClaude5h, weeklyOnly = false, sessionIdle = false, sessionLeft = 100.0),
@@ -345,8 +420,7 @@ class QuotasFormattingTest {
                 RemoteQuotaWindow("agy-1-0-3p-weekly", "Claude (3P) Weekly (7d)", remainingPercent = 90.0, windowSeconds = 604800uL),
             )
         )
-        assertEquals("agy-0-0-gemini-weekly", primaryWeeklyWindow(mixedPoolCard, null)?.id)
-        assertEquals("agy-0-1-gemini-session", primarySessionWindow(mixedPoolCard, null)?.id)
+        assertEquals(mixedPoolCard.windows[0] to mixedPoolCard.windows[1], primaryWindows(mixedPoolCard, null))
 
         // When Gemini 5H hits 0% (even with Gemini 7D at 54%), switches atomic pair to Claude (3P)
         val gemini5hEmpty = mixedPoolCard.copy(
@@ -355,8 +429,7 @@ class QuotasFormattingTest {
                 RemoteQuotaWindow("agy-0-0-gemini-weekly", "Gemini Weekly (7d)", remainingPercent = 54.0, windowSeconds = 604800uL),
             ) + mixedPoolCard.windows.drop(2)
         )
-        assertEquals("agy-1-0-3p-weekly", primaryWeeklyWindow(gemini5hEmpty, null)?.id)
-        assertEquals("agy-1-1-3p-session", primarySessionWindow(gemini5hEmpty, null)?.id)
+        assertEquals(mixedPoolCard.windows[2] to mixedPoolCard.windows[3], primaryWindows(gemini5hEmpty, null))
     }
 
     @Test fun orderQuotaWindowsPlaces5hBefore7dWithinPrimaryAndScopedFamilies() {

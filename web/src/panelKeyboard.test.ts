@@ -178,6 +178,24 @@ test('private notification text omits chat and bot details but retains masked qu
   const full = notificationDisplayText(false, labels);
   const attempt = { title: 'Auto-redeem · Work', body: 'Reset redeemed' };
   expect(notificationPreview(attempt, true)).toEqual(attempt);
+  const suggestion = { action: 'switch_account:codex:old', title: '⚡ OpenAI Codex · Suggested account switch', body: 'Secret Project (5%) → New (80%)' };
+  for (const ko of [false, true]) {
+    const title = ko ? 'Codex · 계정 자동 전환 · 0% · 계정 전환 완료' : 'Codex · Automatic account switching · 0% · Account switched';
+    const note = ko ? 'Codex 앱을 다시 열어 주세요.' : 'Reopen the Codex app.';
+    const names = ko ? 'pro@old.test (0%) → pro@new.test (88%)' : 'pro-02 (0%) → pro (88%)';
+    const alert = { action: 'open_account_switching', title, body: names + '\n' + note };
+    const privateText = notificationDisplayText(true, [], ko);
+    expect(privateText(alert)).toEqual({ title, body: note });
+    expect(notificationPreview({ ...alert, body: '\n' + note }, true, ko)).toEqual({ title, body: note });
+    expect(privateText({ ...alert, body: names }).body).toBe('');
+    expect(privateText({ ...suggestion, body: names })).toEqual({ title: ko ? 'Codex · 계정 전환 제안' : 'Codex · Suggested account switch', body: '' });
+    expect(full(alert).body).toBe(alert.body);
+  }
+  const legacy = { action: 'open_dashboard', title: '⚡ Claude 0% 자동 페일오버 완료', body: suggestion.body };
+  expect(display({ ...legacy, title: '⚡ OpenAI Codex 0% 자동 페일오버 완료' }).title).toBe('Codex · Account switched automatically');
+  expect(full(legacy)).toEqual({ title: 'Claude · Account switched automatically', body: '' });
+  expect(notificationDisplayText(true, [], true)(legacy).title).toBe('Claude · 계정 자동 전환 완료');
+  expect(display({ ...legacy, title: 'Codex · Secret Project', body: 'No backup account is available after checking quota.' }).title).toBe('Codex · No other account available.');
   for (const action of ['open_session_chat', 'open_sessions', 'open_thread:abc', 'bot_run_done:abc', 'bot_needs_you', 'open_bots']) {
     const text = { title: '완료 · private project · subject', body: 'opening prompt or result' };
     const alert = { action, ...text };
@@ -188,14 +206,13 @@ test('private notification text omits chat and bot details but retains masked qu
     expect(full({ action, ...text })).toEqual(text);
     expect(display({ action, title: 'Done', body: text.body })).toEqual({ title: 'Done', body: '' });
   }
-  for (const action of ['open_dashboard', 'switch_account:abc']) {
-    const text = { title: 'Quota · Work', body: 'private@company.test · 50% left' };
-    expect(notificationPreview({ action, ...text }, true)).toEqual(text);
-    expect(display({ action, ...text })).toEqual({
-      title: 'Quota · ' + maskIdentity(labels[0], true), body: maskIdentity(labels[1], true) + ' · 50% left',
-    });
-    expect(full({ action, ...text })).toEqual(text);
-  }
+  const text = { title: 'Quota · Work', body: 'private@company.test · 50% left' };
+  const quota = { action: 'open_dashboard', ...text };
+  expect(notificationPreview(quota, true)).toEqual(text);
+  expect(display(quota)).toEqual({
+    title: 'Quota · ' + maskIdentity(labels[0], true), body: maskIdentity(labels[1], true) + ' · 50% left',
+  });
+  expect(full(quota)).toEqual(text);
 });
 
 test('privacy masks punctuation inside a home path and keeps the following quota detail', () => {

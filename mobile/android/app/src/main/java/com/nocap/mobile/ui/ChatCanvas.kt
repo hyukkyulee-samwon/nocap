@@ -702,6 +702,10 @@ private fun ChatItemBody(
         }
         else -> ChatCard(skin) {
             val error = item.kind == "error"
+            if (error && RateLimitRules.isSubscriptionLimit(item.text)) {
+                Text(errorText(item.text), color = MaterialTheme.colorScheme.error)
+                return@ChatCard
+            }
             Text(item.title ?: when (item.kind) {
                 "error" -> stringResource(R.string.error)
                 "artifact" -> stringResource(R.string.artifact)

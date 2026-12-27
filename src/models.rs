@@ -105,7 +105,7 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 
 pub fn is_scoped_secondary_window(w: &QuotaWindow) -> bool {
     let (id, l) = (w.id.as_str(), w.label.as_str());
-    ["spark", "fable", "sonnet", "opus", "cowork"].iter().any(|k| contains_ignore_ascii_case(id, k) || contains_ignore_ascii_case(l, k))
+    ["spark", "fable", "sonnet", "opus", "haiku", "cowork"].iter().any(|k| contains_ignore_ascii_case(id, k) || contains_ignore_ascii_case(l, k))
         || contains_ignore_ascii_case(id, "overage_included") || contains_ignore_ascii_case(id, "oauth_apps") || contains_ignore_ascii_case(l, "oauth apps")
 }
 
@@ -220,12 +220,18 @@ pub fn claude_plan_is_200_tier(plan: Option<&str>, billing_plan: Option<&str>, m
         || [plan, billing_plan].into_iter().flatten().any(|s| { let low = s.to_ascii_lowercase().replace('×', "x"); low.contains("20x") || low.contains("200") })
 }
 
+/// OpenAI's own code for the $100 Pro plan. The Codex CLI names `prolite` "Pro 100", `pro` "Pro 200" and `promax` "Pro 500".
+pub fn codex_plan_is_pro_100(plan: &str) -> bool {
+    let low: String = plan.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    !low.contains("business") && low.contains("prolite")
+}
+
 fn codex_plan_is_weekly_only_tier(plan: Option<&str>, billing_plan: Option<&str>) -> bool {
     [plan, billing_plan].into_iter().flatten().any(|s| {
         let low = s.trim().to_ascii_lowercase();
         !low.is_empty() && !low.contains("plus")
             && (["promax", "pro max", "pro_max", "500", "200", "codex pro"].iter().any(|k| low.contains(k))
-                || low == "pro" || low.starts_with("pro ") || low.ends_with(" pro"))
+                || codex_plan_is_pro_100(&low) || low == "pro" || low.starts_with("pro ") || low.ends_with(" pro"))
     })
 }
 
@@ -292,6 +298,7 @@ pub struct UsageProfileStats {
 pub struct BillingInfo {
     pub renewal_day: Option<u8>, pub next_renewal_date: Option<String>, pub monthly_cost: Option<f64>,
     pub currency: Option<String>, pub plan_name: Option<String>, pub custom_weekly_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub subscription_ends_at: Option<DateTime<Utc>>,
     pub auto_renew: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub manual_auto_renew: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub renewal_source: Option<String>,
@@ -305,7 +312,7 @@ impl Default for BillingInfo {
     fn default() -> Self {
         Self {
             renewal_day: None, next_renewal_date: None, monthly_cost: None, currency: None, plan_name: None,
-            custom_weekly_tokens: None, auto_renew: true, manual_auto_renew: false, renewal_source: None, extra_credits_is_prepaid: false,
+            custom_weekly_tokens: None, subscription_ends_at: None, auto_renew: true, manual_auto_renew: false, renewal_source: None, extra_credits_is_prepaid: false,
             manual_promo_credits_usd: None, manual_promo_credits_expires_at: None, country: None,
         }
     }
@@ -369,6 +376,7 @@ impl BillingInfo {
     }
 
     pub fn reset_renewal(&mut self) {
+        self.subscription_ends_at = None;
         self.renewal_day = None;
         self.next_renewal_date = None;
         self.renewal_source = None;
@@ -412,13 +420,55 @@ impl Default for AutoRedeemBankedSettings {
     fn default() -> Self { Self { enabled: true, lead_minutes: 3, claude: true, codex: true } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub const SWITCH_THRESHOLDS: [u8; 5] = [0, 1, 3, 5, 10];
+pub const DEFAULT_SWITCH_THRESHOLD: u8 = 1;
+
+fn saved_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_f64().map_or(DEFAULT_SWITCH_THRESHOLD, |n| {
+        SWITCH_THRESHOLDS.into_iter().rev().find(|&v| f64::from(v) <= n).unwrap_or(0)
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoFailoverSettings {
     pub enabled: bool,
     pub codex: bool,
     pub claude: bool,
     pub antigravity: bool,
+    #[serde(deserialize_with = "saved_threshold")]
+    pub threshold_percent: u8,
+}
+
+impl Default for AutoFailoverSettings {
+    fn default() -> Self {
+        Self { enabled: false, codex: false, claude: false, antigravity: false, threshold_percent: DEFAULT_SWITCH_THRESHOLD }
+    }
+}
+
+fn saved_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AutoFailoverSettings, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+fn saved_audit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<VecDeque<AccountSwitchAuditRecord>, D::Error> {
+    let rows = serde_json::Value::deserialize(d)?;
+    Ok(rows.as_array().into_iter().flatten().rev().filter_map(|row| serde_json::from_value(row.clone()).ok())
+        .take(MAX_SWITCH_AUDIT_RECORDS).collect::<Vec<_>>().into_iter().rev().collect())
+}
+
+#[derive(Deserialize, Default)]
+pub struct AutoFailoverPatch {
+    pub enabled: Option<bool>,
+    pub codex: Option<bool>,
+    pub claude: Option<bool>,
+    pub antigravity: Option<bool>,
+    #[serde(default, deserialize_with = "requested_threshold")] pub threshold_percent: Option<u8>,
+}
+
+fn requested_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let n = u8::deserialize(d)?;
+    SWITCH_THRESHOLDS.contains(&n).then_some(Some(n)).ok_or_else(|| serde::de::Error::custom("threshold_percent"))
 }
 
 impl AutoFailoverSettings {
@@ -837,12 +887,15 @@ pub struct AutoFailoverStatusSummary {
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>, pub promo_events: Vec<PromoEvent>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")] pub removed_login_grants: VecDeque<RemovedLoginGrant>,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")] pub switch_audit: VecDeque<AccountSwitchAuditRecord>,
+    #[serde(default, deserialize_with = "saved_audit", skip_serializing_if = "VecDeque::is_empty")] pub switch_audit: VecDeque<AccountSwitchAuditRecord>,
     #[serde(default)] pub notifications: NotificationSettings,
     #[serde(default)] pub auto_start_5h: AutoStart5hSettings,
     #[serde(default, skip_serializing_if = "is_default_auto_redeem_banked")] pub auto_redeem_banked: AutoRedeemBankedSettings,
-    #[serde(default, skip_serializing_if = "is_default_auto_failover")] pub auto_failover: AutoFailoverSettings,
+    #[serde(default, deserialize_with = "saved_settings", skip_serializing_if = "is_default_auto_failover")] pub auto_failover: AutoFailoverSettings,
     #[serde(default)] pub auto_failover_codex: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub manual_switch_holds: HashMap<ProviderKind, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub held_models: HashMap<ProviderKind, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub switch_reports: HashMap<String, HashMap<String, i64>>,
     #[serde(default)] pub telegram: TelegramSettings,
     #[serde(default = "default_menu_bar_mode")] pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")] pub sync_interval_mins: u32,
@@ -898,9 +951,13 @@ impl PersistedStore {
                 return false;
             }
         }
+        self.push_switch_audit(record);
+        true
+    }
+
+    pub(crate) fn push_switch_audit(&mut self, record: AccountSwitchAuditRecord) {
         self.switch_audit.push_back(record);
         while self.switch_audit.len() > MAX_SWITCH_AUDIT_RECORDS { self.switch_audit.pop_front(); }
-        true
     }
 
     /// `recent_events` is newest first.
@@ -920,7 +977,7 @@ impl PersistedStore {
         }
     }
 
-    /// Returns whether automatic 0% failover is enabled for the given provider.
+    /// Returns whether automatic account switching is enabled for the provider.
     /// Defaults to manual (false) across all providers unless explicitly opted in.
     pub fn auto_failover_enabled(&self, provider: ProviderKind) -> bool {
         self.auto_failover.provider_enabled(provider)
@@ -990,6 +1047,7 @@ mod session_mode_tests {
             (Claude, OAuth, Some("Max 5x"), Some(149_000.0), false, Capped),
             (Claude, OAuth, None, Some(290_000.0), false, WeeklyOnly),
             (Codex, Manual, Some("Plus"), None, false, Unknown),
+            (Codex, Manual, Some("prolite"), None, false, WeeklyOnly),
             (Codex, Manual, Some("Pro Max"), None, false, WeeklyOnly),
             (Codex, OAuth, Some("promax"), None, false, WeeklyOnly),
         ] {
@@ -1014,7 +1072,7 @@ mod session_mode_tests {
         let wire = serde_json::to_string(&s).unwrap();
         assert!(!wire.contains("\"auto_failover\":") && !wire.contains("auto_failover_claude") && !wire.contains("auto_failover_antigravity"));
         // Master OFF keeps per-provider selections saved without activating any provider
-        s.auto_failover = AutoFailoverSettings { enabled: false, codex: true, claude: true, antigravity: false };
+        s.auto_failover = AutoFailoverSettings { enabled: false, codex: true, claude: true, antigravity: false, ..Default::default() };
         assert!(!s.auto_failover_enabled(ProviderKind::Codex) && !s.auto_failover_enabled(ProviderKind::Claude) && !s.auto_failover_enabled(ProviderKind::Antigravity));
         // Enabling master activates only the selected providers
         s.auto_failover.enabled = true;

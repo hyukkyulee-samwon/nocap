@@ -1231,7 +1231,7 @@ while read -r _; do :; done
             pending_approvals: vec![],
             seq: 0,
             token_usage: None,
-            rate_limit: None,
+            rate_limit: None, account_switched: false,
             latest_plan: vec![
                 PlanStep { step: format!("Design {KEY1}"), status: "completed".into() },
                 PlanStep { step: "Build".into(), status: "in_progress".into() },

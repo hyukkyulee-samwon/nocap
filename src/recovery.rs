@@ -595,7 +595,7 @@ mod tests {
             latest_diff: None,
             latest_plan: vec![],
             token_usage: None,
-            rate_limit: None,
+            rate_limit: None, account_switched: false,
             seq: 4,
         }
     }

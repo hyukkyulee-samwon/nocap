@@ -287,6 +287,7 @@ wire! {
         pub thread: HarnessThreadSummary, pub items: Vec<ChatItem>, pub pending_approvals: Vec<ApprovalRequest>,
         pub latest_diff: Option<String>, #[serde(default)] pub latest_plan: Vec<PlanStep>,
         pub token_usage: Option<TurnTokenUsage>, pub rate_limit: Option<LiveRateLimit>,
+        #[serde(default, skip_serializing_if = "is_false")] pub account_switched: bool,
         pub epoch: String, pub seq: u64,
     }
     pub struct CookOrderProjection {
@@ -892,6 +893,7 @@ impl OrderedThreadState {
     }
 
     pub fn last_seq(&self) -> u64 { self.snapshot.seq }
+    pub fn account_switched(&self) -> bool { self.snapshot.account_switched }
     pub fn epoch(&self) -> &str { &self.snapshot.epoch }
     pub fn buffered_gap_len(&self) -> usize { self.gap_buffer.len() }
 
@@ -973,6 +975,7 @@ impl OrderedThreadState {
             P::ThreadUpdated { thread: next } => {
                 if next.provider != thread.provider {
                     // These describe the CLI that had the chat before.
+                    snap.account_switched = false;
                     snap.token_usage = None;
                     snap.rate_limit = None;
                     snap.latest_plan.clear();
@@ -982,6 +985,7 @@ impl OrderedThreadState {
                 thread.last_seq = seq;
             }
             P::TurnStarted { turn_id, model } => {
+                snap.account_switched = false;
                 snap.latest_diff = None;
                 snap.latest_plan.clear();
                 thread.status = ThreadRunStatus::Running;
@@ -1062,7 +1066,11 @@ impl OrderedThreadState {
             }
             P::DiffUpdated { diff } => snap.latest_diff = Some(diff),
             P::TokenUsageUpdated { usage } => snap.token_usage = Some(usage),
-            P::RateLimitUpdated { rate_limit } => snap.rate_limit = Some(rate_limit),
+            P::RateLimitUpdated { rate_limit } => {
+                // Until the next turn, late readings still belong to the outgoing login.
+                if rate_limit.status == "account_switched" { snap.account_switched = true; }
+                snap.rate_limit = (!snap.account_switched).then_some(rate_limit);
+            }
             P::ApprovalOpened { approval } => {
                 if !snap.pending_approvals.iter().any(|a| a.approval_id == approval.approval_id) {
                     snap.pending_approvals.push(approval);
@@ -1167,7 +1175,7 @@ mod tests {
                 interrupted_reason: None, cli_sessions: vec![],
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
-            latest_plan: Vec::new(), token_usage: None, rate_limit: None,
+            latest_plan: Vec::new(), token_usage: None, rate_limit: None, account_switched: false,
             epoch: epoch.into(), seq: 0,
         }
     }
@@ -1287,6 +1295,31 @@ mod tests {
         let mut ev = delta_event("t", "epoch", state.last_seq() + 1, "");
         (ev.turn_id, ev.payload) = (None, payload);
         assert_eq!(state.apply_event(ev), ApplyOutcome::Applied(1));
+    }
+
+    #[test]
+    fn switching_accounts_drops_late_limits_without_ending_the_turn() {
+        use HarnessEventPayload as P;
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        let limit = |status: &str| P::RateLimitUpdated { rate_limit: LiveRateLimit {
+            status: status.into(), window_label: Some("seven_day".into()), utilization: None, resets_at: None,
+        }};
+        apply_next(&mut state, P::TurnStarted { turn_id: "old".into(), model: None });
+        apply_next(&mut state, limit("rejected"));
+        apply_next(&mut state, limit("account_switched"));
+        let wire = serde_json::to_value(&state.snapshot).unwrap();
+        assert_eq!(wire["account_switched"], true);
+        assert!(wire.get("rate_limit").is_none());
+        state = OrderedThreadState::from_snapshot(serde_json::from_value(wire).unwrap());
+        apply_next(&mut state, limit("rejected"));
+        assert_eq!(state.snapshot.thread.active_turn_id.as_deref(), Some("old"));
+        apply_next(&mut state, P::TurnCompleted { turn_id: "old".into(), status: "failed".into(), error: Some("usage limit".into()) });
+        assert!(state.account_switched() && state.snapshot.rate_limit.is_none());
+        apply_next(&mut state, P::TurnStarted { turn_id: "new".into(), model: None });
+        apply_next(&mut state, limit("allowed"));
+        let wire = serde_json::to_value(&state.snapshot).unwrap();
+        assert!(wire.get("account_switched").is_none());
+        assert_eq!(wire["rate_limit"]["status"], "allowed");
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(super) struct CodexSupervisor {
     /// When the `app-server` was last asked for or heard from.
     last_used: Mutex<Instant>,
     /// Side threads, which Codex keeps in memory only and could not resume.
-    ephemeral: Mutex<HashSet<String>>,
+    pub(super) ephemeral: Mutex<HashSet<String>>,
     pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
@@ -148,7 +148,7 @@ impl CodexSupervisor {
     /// Whether the live `app-server` should be replaced: at once when the login changed, and when idle if only the
     /// on-disk `codex` did.
     fn outdated(&self, m: &HarnessManager) -> bool {
-        let Some(p) = self.live() else { return false };
+        let Some(p) = self.live().filter(|p| !p.old_login()) else { return false };
         let spawned = *lock(&self.spawned_auth);
         spawned.zip(self.login(m)).is_some_and(|(ran, now)| ran != now) || (p.outdated(&self.bin) && idle(m, &p))
     }
@@ -170,6 +170,16 @@ impl CodexSupervisor {
             if idle(m, p) { p.close().await; }
         }
     }
+    pub(super) fn retire_old_login(&self, m: &HarnessManager) {
+        let mut slot = lock(&self.current);
+        let Some(Ok(p)) = slot.get() else { return };
+        if !p.old_login() { return; }
+        let p = p.clone();
+        *slot = Arc::default();
+        drop(slot);
+        p.retired.store(true, Ordering::Release);
+        stop_if_retired(m, &p);
+    }
     /// Marks a side thread, whose `app-server` stays up for as long as the thread is open.
     pub(super) fn note_ephemeral(&self, id: &str) { lock(&self.ephemeral).insert(id.to_owned()); }
     /// Lets Codex unload a thread nocap no longer shows. Does nothing while a chat still uses it, and never fails: at
@@ -190,7 +200,7 @@ impl CodexSupervisor {
     /// Whether nothing would be lost with `p`: no request, approval or turn is open, and Codex can resume every thread
     /// on it. One that never had a turn, or a side thread, it could not.
     fn reapable(&self, m: &HarnessManager, p: &Pipe) -> bool {
-        if lock(&p.pending).values().any(|r| !r.sender.is_closed()) { return false; }
+        if p.in_flight() || !lock(&p.native_work).is_empty() { return false; }
         if lock(&m.inner.approvals.pending).values().any(|a| a.generation == p.generation) { return false; }
         let threads = m.threads();
         let mut ephemeral = lock(&self.ephemeral);
@@ -215,6 +225,7 @@ impl CodexSupervisor {
         !p.alive()
     }
     pub(super) async fn connection(&self, m: &HarnessManager) -> Result<Arc<Pipe>> {
+        self.retire_old_login(m);
         let cell = {
             let mut slot = lock(&self.current);
             if slot.get().is_some_and(|r| r.as_ref().is_err() || r.as_ref().is_ok_and(|p| !p.alive())) {
@@ -642,6 +653,12 @@ pub(super) async fn start(
     if let Some(e) = manager.inner.codex.effort(v["model"].as_str().or(running.as_deref()), s.effort.as_deref()) { v["effort"] = json!(e); }
     let default_model = if r_mod { string(&v, "model") } else { None };
     manager.ensure_visible(id)?;
+    let fresh;
+    let p = if p.old_login() && !lock(&manager.inner.codex.ephemeral).contains(id) {
+        fresh = manager.codex_pipe(id, cwd, s).await?;
+        if fresh.old_login() { return Err("turn_in_progress".into()); }
+        &fresh
+    } else { p };
     let turn = string(&call(p, "turn/start", v).await?["turn"], "id").ok_or("missing turn.id")?;
     if let Some(model) = default_model {
         manager.modify_summary(id, |t| { t.model.get_or_insert(model); });
@@ -751,7 +768,12 @@ fn restore_turns(m: &HarnessManager, id: &str, turns: &Value, forked: bool) {
 pub(super) fn restore(m: &HarnessManager, id: &str, turns: &Value) { restore_turns(m, id, turns, false); }
 pub(super) fn restore_forked(m: &HarnessManager, id: &str, turns: &Value) { restore_turns(m, id, turns, true); }
 fn idle(m: &HarnessManager, p: &Pipe) -> bool {
-    !m.threads().values().any(|t| t.generation == p.generation && t.state.snapshot.thread.active_turn_id.is_some())
+    if p.in_flight() || !lock(&p.native_work).is_empty()
+        || lock(&m.inner.approvals.pending).values().any(|a| a.generation == p.generation) { return false; }
+    let threads = m.threads();
+    let ephemeral = lock(&m.inner.codex.ephemeral);
+    !threads.iter().any(|(id, t)| t.generation == p.generation && !t.closing &&
+        (t.state.snapshot.thread.active_turn_id.is_some() || !t.state.snapshot.pending_approvals.is_empty() || ephemeral.contains(id)))
 }
 #[optimize(speed)]
 fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
@@ -760,12 +782,22 @@ fn frame(m: &HarnessManager, p: &Arc<Pipe>, mut v: Value) {
         if let Some(id) = v.get("id") { approval(m, p, id, method, &v["params"]); }
         else { notify(m, p, method, &v["params"]); }
     } else if let Some(obj) = v.as_object_mut() && let Some(id) = obj.remove("id") {
+        let key = id.to_string();
         let res = if let Some(err) = obj.remove("error") {
-            Err(string(&err, "message").unwrap_or_else(|| "rpc_error".into()))
+            let start = lock(&p.pending).get(&key).and_then(|r| r.starting_thread.clone());
+            if let Some(id) = start && codex_usage_limit(&err) {
+                let model = m.thread_model(&id);
+                if let Some(r) = m.threads_mut().get_mut(&id).filter(|r| r.generation == p.generation) {
+                    m.note_login_turn(r, model.clone());
+                }
+                p.report_login_meter(None, model.as_deref(), None);
+            }
+            Err(error_message(&err).unwrap_or_else(|| "rpc_error".into()))
         } else {
             obj.remove("result").ok_or_else(|| "missing rpc result".into())
         };
-        p.reply(&id.to_string(), res, m);
+        p.reply(&key, res, m);
+        stop_if_retired(m, p);
     }
 }
 
@@ -808,7 +840,7 @@ fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -
         "turn/started" => Payload::TurnStarted { turn_id: turn?.into(), model: string(v, "model") },
         "turn/completed" => Payload::TurnCompleted {
             turn_id: turn?.into(), status: string(&v["turn"], "status")?,
-            error: string(&v["turn"]["error"], "message").or_else(|| string(&v["turn"], "error")),
+            error: error_message(&v["turn"]["error"]),
         },
         "item/started" | "item/completed" => {
             let mut item = native_item(&v["item"], turn)?;
@@ -877,7 +909,7 @@ fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -
         }
         "warning" | "configWarning" => Payload::ItemUpserted { item: notice(turn, "warning", warning_text(v)?, v) },
         "error" => {
-            let msg = string(&v["error"], "message").or_else(|| string(v, "error")).or_else(|| string(v, "message")).filter(|s| !s.trim().is_empty())?;
+            let msg = error_message(&v["error"]).or_else(|| string(v, "message").filter(|s| !s.trim().is_empty()))?;
             if field(v, &["willRetry", "will_retry"]).and_then(Value::as_bool) == Some(true) { return Some(Update::Retrying(msg)); }
             Payload::Error { code: "codex_error".into(), message: msg }
         }
@@ -967,7 +999,54 @@ fn settle_after_grace(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: String,
         }
     });
 }
+fn login_limit_reached(method: &str, v: &Value) -> bool {
+    let error = match method {
+        "error" if v["willRetry"] != true && v["will_retry"] != true => &v["error"],
+        "turn/completed" if v["turn"]["status"] == "failed" => &v["turn"]["error"],
+        _ => return false,
+    };
+    codex_usage_limit(error)
+}
+
+fn error_message(error: &Value) -> Option<String> {
+    let message = error["message"].as_str().or_else(|| error.as_str()).filter(|s| !s.trim().is_empty());
+    if codex_usage_limit(error) && !message.is_some_and(usage_limit_message) {
+        return Some("subscription_limit".into());
+    }
+    message.map(str::to_owned)
+}
+
+fn codex_usage_limit(error: &Value) -> bool {
+    match error["codexErrorInfo"].as_str().or_else(|| error["data"]["codexErrorInfo"].as_str()) {
+        Some("usageLimitExceeded") => true,
+        None => error["code"] == "usage_limit_exceeded" || error["data"]["code"] == "usage_limit_exceeded"
+            || error["codexErrorInfo"].is_null() && error["data"]["codexErrorInfo"].is_null() && usage_limit_error(error),
+        _ => false,
+    }
+}
+
 fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
+    if method == "account/rateLimits/updated" {
+        let limits = &v["rateLimits"];
+        let scope = limits["limitId"].as_str().unwrap_or("codex");
+        if !matches!(scope, "codex" | "codex_spark" | "codex-spark") { return; }
+        let windows = [&limits["primary"], &limits["secondary"]];
+        let used = windows.iter().filter_map(|w| w["usedPercent"].as_f64()).max_by(f64::total_cmp);
+        if used.is_some_and(|n| n >= 100.0) || matches!(limits["rateLimitReachedType"].as_str(), Some("rate_limit_reached"
+            | "workspace_owner_usage_limit_reached" | "workspace_member_usage_limit_reached" | "workspace_owner_credits_depleted" | "workspace_member_credits_depleted")) {
+            let reset = windows.into_iter().filter(|w| w["usedPercent"].as_f64().is_some_and(|n| n >= 100.0)).filter_map(limit_reset).max();
+            p.report_login_meter(None, Some(scope), reset);
+        } else if let Some(used) = used.filter(|n| *n >= 0.0) {
+            p.report_login_meter(Some(100.0 - used), Some(scope), None);
+        }
+        return;
+    }
+    if method == "thread/goal/updated" {
+        if v["goal"]["status"] == "usageLimited" {
+            p.report_login_meter(None, v["threadId"].as_str().and_then(|id| m.thread_model(id)).as_deref(), None);
+        }
+        return;
+    }
     let Some(id) = v["threadId"].as_str() else {
         if matches!(method, "warning" | "configWarning") && let Some(text) = warning_text(v) {
             let served: Vec<String> = m.threads().iter().filter(|(_, r)| r.generation == p.generation).map(|(id, _)| id.clone()).collect();
@@ -976,16 +1055,27 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
         return;
     };
     let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
+    let limited = login_limit_reached(method, v);
+    if limited { p.report_login_meter(None, m.thread_model(id).as_deref(), None); }
     let (was_retrying, settling, settled) = {
         let threads = m.threads();
         let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else {
             drop(threads);
-            if method == "turn/completed" { stop_if_retired(m, p); }
+            if method == "turn/started" { lock(&p.native_work).insert(id.to_owned()); }
+            if matches!(method, "turn/completed" | "thread/closed") || method == "thread/status/changed"
+                && matches!(v["status"]["type"].as_str(), Some("idle" | "notLoaded" | "systemError")) {
+                lock(&p.native_work).remove(id);
+                stop_if_retired(m, p);
+            }
             return;
         };
         (is_retrying(&r.state.snapshot.thread.last_error), r.codex_settling.is_some(), turn.is_some_and(|t| r.codex_settled.iter().any(|s| s == t)))
     };
-    if method == "serverRequest/resolved" { m.cancel_native(p, &v["requestId"], Some(id)); return; }
+    if method == "serverRequest/resolved" {
+        m.cancel_native(p, &v["requestId"], Some(id));
+        stop_if_retired(m, p);
+        return;
+    }
     if method == "turn/started" && let Some(t) = turn && let Some(r) = m.threads_mut().get_mut(id) {
         r.codex_settled.retain(|s| s != t);
     }
@@ -1004,6 +1094,9 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
             s if output || resumed => *s = None,
             _ => {}
         }
+    }
+    if limited || matches!(&upd, Update::Event(Payload::TurnCompleted { status, .. }) if status == "failed") {
+        m.recover_codex_prompt(id, turn);
     }
     apply_inner(m, id, turn, upd, Some(was_retrying));
     if ends {
@@ -1190,7 +1283,7 @@ while IFS= read -r line; do
     *'"thread/fork"'*) r='{{"thread":{{"id":"side"}}}}' ;;
     *'"turn/start"'*)
       cat "$root/echo" 2>/dev/null
-      [ -f "$root/refuse" ] && printf '{{"id":%s,"error":{{"code":-1,"message":"refused"}}}}\n' "$id" && continue
+      [ -f "$root/refuse" ] && printf '{{"id":%s,"error":{{"codexErrorInfo":"usageLimitExceeded"}}}}\n' "$id" && continue
       r='{{"turn":{{"id":"started"}}}}' ;;
     *) r='{{}}' ;;
   esac
@@ -1249,6 +1342,82 @@ done
     }
 
     #[tokio::test]
+    async fn login_change_does_not_wait_for_goals_or_dispatch_work() {
+        let f = FakeCodex::new();
+        let (before, id) = f.thread(Default::default()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+        let dispatch = f.m.inner.codex.lifecycle.read().await;
+        let change = f.m.begin_login_change(Provider::Codex).await;
+        timeout(Duration::from_secs(1), f.m.retire_provider_pipes(Provider::Codex)).await.unwrap();
+        drop(dispatch);
+        let during = timeout(Duration::from_secs(5), f.m.inner.codex.connection(&f.m)).await.unwrap().unwrap();
+        change.done();
+        assert!(during.old_login() && !before.alive());
+        for method in ["thread/goal/get", "thread/queue/list", "turn/start"] {
+            assert!(f.sent(method).is_empty());
+        }
+        f.m.send_turn(&id, "next", None, "send").await.unwrap();
+        assert!(!during.alive() && f.sent("turn/start").len() == 1);
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn login_limit_checks_account_updates_and_final_turn_errors_without_replaying_a_turn() {
+        let f = FakeCodex::new();
+        let mut signals = watch_login_limits(&f.m);
+        let (p, id) = f.thread(CodexSettings { model: Some("main".into()), ..Default::default() }).await;
+        let send = |method: &str, v: Value| notify(&f.m, &p, method, &v);
+        send("turn/started", json!({"threadId":id,"turn":{"id":"t"}}));
+        let (_, side) = f.thread(CodexSettings { model: Some("spark".into()), ..Default::default() }).await;
+        f.m.inner.codex.note_ephemeral(&side);
+        send("turn/started", json!({"threadId":side,"turn":{"id":"s"}}));
+        assert_eq!(f.m.login_model(Provider::Codex).as_deref(), Some("main"));
+        f.m.close_thread(&side).await.unwrap();
+        send("item/agentMessage/delta", json!({"threadId":id,"turnId":"t","itemId":"m","delta":"usage limit reached"}));
+        send("error", json!({"threadId":id,"willRetry":true,"error":{"codexErrorInfo":"usageLimitExceeded"}}));
+        send("account/rateLimits/updated", json!({"rateLimits":{"primary":{"usedPercent":99}}}));
+        assert_eq!(signals.try_recv().unwrap(), (Provider::Codex, Some(1.0), None));
+        for (update, reset) in [
+            (json!({"primary":{"usedPercent":95,"resetsAt":1900000000},"secondary":{"usedPercent":100,"resetsAt":1800000000}}), Some(1800000000)),
+            (json!({"rateLimitReachedType":"rate_limit_reached"}), None),
+        ] {
+            send("account/rateLimits/updated", json!({"rateLimits":update}));
+            assert_eq!(signals.try_recv().unwrap(), (Provider::Codex, None, reset));
+        }
+        send("error", json!({"threadId":id,"turnId":"t","willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded"}}));
+        assert_eq!(signals.try_recv().unwrap(), (Provider::Codex, None, None));
+        send("turn/started", json!({"threadId":"child","turn":{"id":"child-turn"}}));
+        send("account/rateLimits/updated", json!({"rateLimits":{"limitId":"reviews","primary":{"usedPercent":100}}}));
+        assert!(signals.try_recv().is_err());
+        send("thread/goal/updated", json!({"goal":{"status":"usageLimited"}}));
+        assert_eq!(signals.try_recv().unwrap(), (Provider::Codex, None, None));
+        let change = f.m.begin_login_change(Provider::Codex).await;
+        f.m.retire_provider_pipes(Provider::Codex).await;
+        change.done();
+        assert_eq!(f.m.login_model(Provider::Codex), None);
+        let ended = lock(&f.m.inner.children).remove(&p.generation);
+        assert_eq!(f.m.login_model(Provider::Codex), None, "the old process has ended");
+        lock(&f.m.inner.children).extend(ended.map(|p| (p.generation.clone(), p)));
+        assert!(!f.m.threads()[&id].state.account_switched());
+        f.m.login_verified(Provider::Codex);
+        assert!(f.m.threads()[&id].state.account_switched());
+        assert!(p.alive());
+        send("turn/completed", json!({"threadId":id,"turn":{"id":"t","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded","message":"limit"}}}));
+        let snap = f.m.get_snapshot(&id).unwrap();
+        assert_eq!(snap.thread.last_error.as_deref(), Some("subscription_limit"));
+        assert!(snap.rate_limit.is_none() && !f.m.format_status_markdown(&id, &snap.thread, false).contains("account_switched"));
+        assert!(signals.try_recv().is_err(), "retired login");
+        assert!(p.alive());
+        send("thread/status/changed", json!({"threadId":"child","status":{"type":"idle"}}));
+        assert!(signals.try_recv().is_err() && !p.alive());
+        assert!(f.sent("turn/start").is_empty());
+        assert!(codex_usage_limit(&json!({"codexErrorInfo":null,"message":"usage limit reached"})));
+        assert!(login_limit_reached("error", &json!({"error":{"codexErrorInfo":"usageLimitExceeded"}})));
+        assert!(!login_limit_reached("error", &json!({"error":{"codexErrorInfo":"apiKeySpendLimitExceeded","message":"quota exceeded"}})));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn active_turn_stays_on_retired_pipe_until_completion_or_discard() {
         let f = FakeCodex::new();
         for discard in [false, true] {
@@ -1268,6 +1437,27 @@ done
                 assert!(f.m.summary(&id).unwrap().active_turn_id.is_none());
             }
             assert!(!p.alive());
+        }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn last_approval_releases_a_retired_server() {
+        let f = FakeCodex::new();
+        for withdrawn in [false, true] {
+            let (p, id) = f.thread(Default::default()).await;
+            approval(&f.m, &p, &json!(7), "item/commandExecution/requestApproval", &json!({"threadId":id,"command":"ls"}));
+            f.m.retire_provider_pipes(Provider::Codex).await;
+            assert!(p.alive());
+            if withdrawn {
+                notify(&f.m, &p, "serverRequest/resolved", &json!({"threadId":id,"requestId":7}));
+            } else {
+                let a = &f.m.get_snapshot(&id).unwrap().pending_approvals[0];
+                f.m.resolve_approval(&a.approval_id, ApprovalResolution {
+                    decision: "decline".into(), revision: Some(a.revision), answers: None, updated_input: None,
+                }).unwrap();
+            }
+            timeout(Duration::from_secs(2), p.reaped.clone().wait_for(|done| *done)).await.unwrap().unwrap();
         }
         f.m.shutdown().await;
     }
@@ -1384,7 +1574,9 @@ done
         let pending = || f.m.threads()[&id].pending_codex_attachments.is_some();
 
         std::fs::write(f.dir.join("refuse"), "").unwrap();
-        assert!(f.m.send_turn_with_attachments(&id, "look", None, std::slice::from_ref(&image), "refused").await.is_err());
+        let spark = ProviderSettings::Codex(CodexSettings { model: Some("spark".into()), ..Default::default() });
+        assert_eq!(f.m.send_turn_with_attachments(&id, "look", Some(spark), std::slice::from_ref(&image), "refused").await.unwrap_err(), "subscription_limit");
+        assert_eq!(f.m.login_model(Provider::Codex).as_deref(), Some("spark"));
         assert!(!pending(), "a refused turn leaves no attachments for the next one");
         std::fs::remove_file(f.dir.join("refuse")).unwrap();
 
@@ -1393,12 +1585,35 @@ done
             json!({"method":"item/completed","params":{"threadId":id,"turnId":"started","item":{"type":"userMessage","id":"u","content":[{"type":"text","text":"look"}]}}}),
         ];
         std::fs::write(f.dir.join("echo"), echo.map(|e| e.to_string() + "\n").concat()).unwrap();
-        f.m.send_turn_with_attachments(&id, "look", None, &[image], "sent").await.unwrap();
+        f.m.send_turn_with_attachments(&id, "look", None, std::slice::from_ref(&image), "sent").await.unwrap();
         let snap = f.m.get_snapshot(&id).unwrap();
         let user = snap.items.iter().find(|i| i.id == "u").expect("the echo came before the reply");
         assert_eq!(user.metadata["attachments"][0]["mime"], "image/png");
         notify(&f.m, &f.m.pipe(&id).unwrap(), "turn/completed", &json!({"threadId":id,"turn":{"id":"started","status":"completed"}}));
         assert!(!pending());
+        std::fs::remove_file(f.dir.join("echo")).unwrap();
+        let file = uploads.join(format!("{}.txt", uid()));
+        std::fs::write(&file, b"note").unwrap();
+        let attachment = AttachmentRef { path: file.display().to_string(), mime: None };
+        for (method, mut error) in [("error", json!({"turnId":"started","error":{"codexErrorInfo":"usageLimitExceeded"}})),
+            ("turn/completed", json!({"turn":{"id":"started","status":"failed","error":{"codexErrorInfo":"usageLimitExceeded"}}}))] {
+            let (p, id) = f.thread(Default::default()).await;
+            let file = if method == "error" { &attachment } else {
+                f.m.threads_mut().get_mut(&id).unwrap().preamble = Some("prior conversation\n".into());
+                &image
+            };
+            f.m.send_turn_with_attachments(&id, method, None, std::slice::from_ref(file), method).await.unwrap();
+            error["threadId"] = json!(id);
+            notify(&f.m, &p, method, &error);
+            if method == "error" { tokio::time::sleep(SETTLE_GRACE * 2).await; }
+            let snap = f.m.get_snapshot(&id).unwrap();
+            assert!(snap.thread.active_turn_id.is_none() && snap.thread.last_error.unwrap().contains("subscription_limit"));
+            assert!(snap.items.iter().any(|i| i.text == method && i.metadata["attachments"][0]["mime"] == if method == "error" { "text/plain" } else { "image/png" }));
+            let content = f.sent("turn/start").pop().unwrap()["input"].take();
+            notify(&f.m, &p, "item/completed", &json!({"threadId":id,"turnId":"started","item":{"id":"late","type":"userMessage","content":content}}));
+            assert_eq!(f.m.get_snapshot(&id).unwrap().items.len(), snap.items.len());
+        }
+        std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&png).unwrap();
         f.m.shutdown().await;
     }
@@ -1612,17 +1827,19 @@ done
 
         approval(&f.m, &p, &json!(7), "item/commandExecution/requestApproval", &json!({"threadId":id,"command":"ls"}));
         assert!(!reap().await, "an approval outside a turn is open");
+        assert!(!idle(&f.m, &p));
         f.m.cancel_native(&p, &json!(7), None);
         assert!(free());
 
         let (sender, reply) = oneshot::channel();
-        lock(&p.pending).insert("request".into(), Reply { sender, starting_thread: None });
+        lock(&p.pending).insert("request".into(), Reply { sender, starting_thread: None, side_question: false });
         assert!(!reap().await, "a request awaits its reply");
         drop(reply);
         assert!(free(), "nobody awaits it any more");
 
         codex.note_ephemeral(&id);
         assert!(!reap().await, "a side thread lives in memory only");
+        assert!(!idle(&f.m, &p));
         lock(&codex.ephemeral).clear();
         let away = open_thread(&f.m, CodexSettings::default());
         codex.note_ephemeral(&away);

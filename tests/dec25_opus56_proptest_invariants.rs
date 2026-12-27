@@ -2830,7 +2830,7 @@ mod d4_wake_queue {
                 NeedsYouItem, PersistedBotsFile, QuotaGatePolicy, RunNowRequest, UpdateBotRequest,
             },
             runner::RunnerBins,
-            scheduler::{DueAction, WakePacer, plan_due_action, run_tick_at},
+            scheduler::{DueAction, WakePacer, plan_due_action, run_tick_with_clock},
         },
         models::{AccountRecord, ApiCreditAccountSummary, NewsSnapshot, PersistedStore, ProtectedCapacityPolicy, ProviderKind},
         relay::check_target_dispatch_readiness,
@@ -3364,7 +3364,7 @@ mod d4_wake_queue {
             self.world.now += Duration::milliseconds(after_ms as i64);
             let now = self.world.now;
             let before = self.mgr.snapshot_for_scheduler_at(now).await;
-            let wait = run_tick_at(&self.mgr, now, self.base + StdDuration::from_millis(self.ms)).await;
+            let wait = run_tick_with_clock(&self.mgr, now, || self.base + StdDuration::from_millis(self.ms)).await;
             let runs = self.new_runs().await?;
             let after = self.mgr.snapshot_for_scheduler_at(now).await;
 

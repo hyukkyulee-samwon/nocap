@@ -263,6 +263,12 @@
   :is(button, a, input, select, textarea, summary, [role="button"], [role="tab"], [role="option"], [role="switch"], [role="menuitem"], [role="slider"]):focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 }
 
+:root:not(.dark) .account-switching {
+  --warn-ink: #874200;
+  --danger-ink: #a41c1c;
+  --signal: #b43700;
+}
+
 /* Keep selection independent of each tape block's inset highlights. */
 .te-timeline-item[data-selected="true"] {
   outline: 2px solid var(--signal);

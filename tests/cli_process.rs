@@ -35,10 +35,9 @@ fn unreadable_offline_accounts_do_not_look_like_an_empty_installation() {
     let dir = std::env::temp_dir().join(format!("nocap-bad-store-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("store.json"), b"{").unwrap();
-    // Reserve a port without listening so another process cannot take it between calls.
-    let unused = tokio::net::TcpSocket::new_v4().unwrap();
-    unused.bind(([127, 0, 0, 1], 0).into()).unwrap();
-    let port = unused.local_addr().unwrap().port();
+    // macOS can silently drop connections to a bound, non-listening socket.
+    // Close the temporary listener so the CLI gets a connection refusal.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     let output = nocap()
         .env("NOCAP_DATA_DIR", &dir)
         .env("NOCAP_PORT", port.to_string())

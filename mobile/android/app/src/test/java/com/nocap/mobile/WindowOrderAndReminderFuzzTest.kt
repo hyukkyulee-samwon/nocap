@@ -4,8 +4,7 @@ import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.MobileAlertSettings
 import com.nocap.mobile.ui.quotas.VerticalQuotaFormatting
 import com.nocap.mobile.ui.quotas.nearestResetIso
-import com.nocap.mobile.ui.quotas.primarySessionWindow
-import com.nocap.mobile.ui.quotas.primaryWeeklyWindow
+import com.nocap.mobile.ui.quotas.primaryWindows
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
@@ -404,8 +403,7 @@ class WindowOrderAndReminderFuzzTest {
             val card = w1_card(Provider.Claude, arrival, tier = "Ultra")
             assertTrue(card.isWeeklyOnly())
             assertEquals(weekly, orderQuotaWindows(arrival).first())
-            assertEquals(weekly, primaryWeeklyWindow(card, null))
-            assertNull(primarySessionWindow(card, null))
+            assertEquals(null to weekly, primaryWindows(card, null))
         }
         val session = w1_win("five_hour", "Session (5h)", w1_5h)
         assertFalse(w1_card(Provider.Claude, listOf(weekly, session), tier = "Ultra").isWeeklyOnly())
@@ -420,8 +418,7 @@ class WindowOrderAndReminderFuzzTest {
         )
         val card = w1_card(Provider.Codex, spark + weekly)
         assertTrue(card.isWeeklyOnly())
-        assertNull(primarySessionWindow(card, null))
-        assertEquals(weekly, primaryWeeklyWindow(card, null))
+        assertEquals(null to weekly, primaryWindows(card, null))
         assertEquals(listOf(weekly) + spark, orderQuotaWindows(card.windows))
         val session = w1_win("codex-primary", "Session (5h)", w1_5h)
         assertFalse(w1_card(Provider.Codex, card.windows + session).isWeeklyOnly())
@@ -479,7 +476,7 @@ class WindowOrderAndReminderFuzzTest {
             val card = w1_card(Provider.Antigravity, arrival, "Ultra")
             fun picked(session: Double?, weekly: Double?): List<String?> {
                 val rec = w1_rec(Provider.Antigravity, "Ultra", session, weekly)
-                return listOf(primarySessionWindow(card, rec)?.id, primaryWeeklyWindow(card, rec)?.id)
+                return primaryWindows(card, rec).toList().map { it?.id }
             }
             assertEquals(listOf("g5", "g7"), picked(11.0, 19.0))
             assertEquals(listOf("c5", "c7"), picked(90.0, 75.0))
@@ -491,7 +488,7 @@ class WindowOrderAndReminderFuzzTest {
             val depletedCard = w1_card(Provider.Antigravity, depletedGemini, "Ultra")
             assertEquals(
                 listOf("c5", "c7"),
-                listOf(primarySessionWindow(depletedCard, null)?.id, primaryWeeklyWindow(depletedCard, null)?.id),
+                primaryWindows(depletedCard, null).toList().map { it?.id },
             )
         }
     }
@@ -504,8 +501,7 @@ class WindowOrderAndReminderFuzzTest {
         }
         assertTrue(scoped.all(::isScopedSecondaryWindow))
         val card = w1_card(Provider.Claude, scoped + session + weekly, "Max 20x")
-        assertEquals(session, primarySessionWindow(card, null))
-        assertEquals(weekly, primaryWeeklyWindow(card, null))
+        assertEquals(session to weekly, primaryWindows(card, null))
         assertEquals(listOf(session, weekly) + scoped, orderQuotaWindows(card.windows))
     }
 
