@@ -48,6 +48,19 @@ internal object SentTurnRules {
             GroupingText.millis(item.timestamp) >= sentAtMs - CLOCK_SKEW_MS
     }
 
+    /**
+     * Whether what was [sent] into the running turn is still to be read. Codex adds such a message to the chat only when it
+     * reads it, so until then nothing there shows it. A command that nocap answers by itself never gets to Codex.
+     */
+    fun awaitsReading(sent: TrackedCommand?, activeTurnId: String?, items: List<ChatItem>): Boolean {
+        if (sent?.ack?.ok != true) return false
+        val steer = sent.message as? WsClientMsg.SteerTurn
+        if (steer == null || steer.expectedTurnId != activeTurnId) return false
+        val (answered, read) = items.filter(::isUserMessage).partition { it.isLocal }
+        return answered.none { it.id !in sent.knownItemIds && it.text == steer.prompt.trim() } &&
+            read.lastOrNull()?.let { it.id in sent.knownItemIds } == true
+    }
+
     /** Codex prefixes one note per non-image attachment, including on attachment-only turns. */
     private fun matchesPrompt(text: String, prompt: String, attachmentCount: Int): Boolean {
         val expected = prompt.trim()

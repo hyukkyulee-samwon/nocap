@@ -35,7 +35,7 @@ class Dec25OpusClientUxTest {
 
     private fun changed(vararg items: ChatItem) = TurnChangedFilesRules.extractFromItems(items.toList())
     private fun List<TurnChangedFile>.counts() = map { Triple(it.path, it.additions, it.deletions) }
-    private fun Map<Int, List<TurnChangedFile>>.paths() = mapValues { (_, files) -> files.map { it.path } }
+    private fun Map<Int, TurnEnd>.paths() = mapValues { (_, end) -> end.files.map { it.path } }
 
     @Test fun `one file diff gives its path and line counts`() {
         val diff = """
@@ -167,7 +167,7 @@ class Dec25OpusClientUxTest {
         assertEquals(all, TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking = false, activeTurnId = "t3").paths())
         assertEquals(finished, TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking = true, activeTurnId = "t3").paths())
         assertEquals(finished, TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking = true, activeTurnId = null).paths())
-        assertEquals(emptyMap<Int, List<TurnChangedFile>>(), TurnChangedFilesRules.byCompletedTurnEndRow(emptyList(), true, null))
+        assertEquals(emptyMap<Int, TurnEnd>(), TurnChangedFilesRules.byCompletedTurnEndRow(emptyList(), true, null))
     }
 
     @Test fun `a switch to another CLI leaves the files with the turn above it`() {

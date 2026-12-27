@@ -134,6 +134,24 @@ internal fun pairingProblemRes(failure: IllegalArgumentException): Int = when ((
     PairingProblem.MalformedLink, null -> R.string.pairing_error_malformed
 }
 
+/** A length of time as a sentence and its numbers: "42s", "3m 20s" or "1h 2m". */
+internal fun durationParts(seconds: Long): Pair<Int, List<Long>> = when {
+    seconds < 60 -> R.string.duration_seconds to listOf(seconds)
+    seconds < 3_600 -> R.string.duration_minutes to listOf(seconds / 60, seconds % 60)
+    else -> R.string.duration_hours to listOf(seconds / 3_600, seconds / 60 % 60)
+}
+
+@Composable
+internal fun durationLabel(seconds: Long): String {
+    val (id, numbers) = durationParts(seconds)
+    return stringResource(id, *numbers.toTypedArray())
+}
+
+/** A step on one line: what the agent itself calls it, or else the kind of step and what it is about. */
+@Composable
+internal fun stepLabel(step: StepSummary, running: Boolean = false): String =
+    step.say ?: listOfNotNull(step.tool ?: step.word(running)?.let { stringResource(it) }, step.detail).joinToString(" ")
+
 /** "Reasoning" for Codex, "Thinking" for Claude and "Thought" for Antigravity, as each product calls it. */
 @Composable
 internal fun reasoningLabel(provider: Provider): String = stringResource(

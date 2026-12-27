@@ -163,8 +163,7 @@ internal fun PunchedTape(steps: List<TapeStep>, waiting: Boolean, activity: Stri
 @Composable
 internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
-    externalWorking: Boolean = false, externalActivity: String? = null,
-    showWorkingFooter: Boolean = true, live: Boolean = true,
+    externalWorking: Boolean = false, live: Boolean = true,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
     nativePreview: Boolean = false,
 ) {
@@ -173,10 +172,12 @@ internal fun ChatCanvas(
     val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
         val pending = snapshot?.pendingApprovals.orEmpty()
         rowMemory.settle(ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
-            if (item.kind == "command" && pending.any { request ->
-                    request.itemId == item.id || (request.itemId == null && request.command != null &&
-                        request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
-                }) item.copy(status = "pending") else item
+            val waiting = item.kind == "command" && pending.any { request ->
+                request.itemId == item.id || (request.itemId == null && request.command != null &&
+                    request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
+            }
+            val status = if (waiting) "pending" else StepRules.statusOf(item)
+            if (status == item.status) item else item.copy(status = status)
         }))
     }
     val latestTurnId = remember(snapshot?.items) { snapshot?.items?.lastOrNull { it.turnId != null }?.turnId }
@@ -184,7 +185,9 @@ internal fun ChatCanvas(
     val threadStatus = snapshot?.thread?.status?.lowercase().orEmpty()
     val threadWorking = (activeTurnId != null && threadStatus !in setOf("idle", "error")) ||
         threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
-    val isWorking = live && (threadWorking || externalWorking)
+    // Offline the turn goes on, as far as this phone knows. It only stops moving.
+    val turnOpen = threadWorking || externalWorking
+    val isWorking = live && turnOpen
     val planTurnId = if (isWorking) activeTurnId ?: latestTurnId else latestTurnId
     val fallbackPlan = remember(snapshot?.latestPlan, rows, planTurnId, nativePreview) {
         fallbackPlanSteps(snapshot?.latestPlan.orEmpty(), rows, planTurnId, nativePreview)
@@ -193,11 +196,8 @@ internal fun ChatCanvas(
         active = isWorking && (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping")),
         turnId = activeTurnId,
     )
-    val liveSummary = remember(snapshot?.items, activeTurnId, externalActivity, isWorking, showWorkingFooter) {
-        if (isWorking && showWorkingFooter) TranscriptRules.liveWorkSummary(snapshot?.items.orEmpty(), activeTurnId, externalActivity) else null
-    }
-    val changesMemory = remember { TurnChangesMemory() }
-    val changedFilesByEndRow = remember(rows, isWorking, activeTurnId) { changesMemory.settle(rows, isWorking, activeTurnId) }
+    val endMemory = remember { TurnEndMemory() }
+    val turnEnds = remember(rows, turnOpen, activeTurnId) { endMemory.settle(rows, turnOpen, activeTurnId) }
     if (rows.isEmpty() && fallbackPlan.isEmpty() && !isWorking) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
@@ -212,7 +212,7 @@ internal fun ChatCanvas(
     val list = rememberLazyListState()
     var expandedGroups by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 } +
-        changedFilesByEndRow.size + if (fallbackPlan.isNotEmpty()) 1 else 0
+        turnEnds.size + if (fallbackPlan.isNotEmpty()) 1 else 0
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
     var following by rememberSaveable { mutableStateOf(true) }
@@ -236,9 +236,12 @@ internal fun ChatCanvas(
             if (lastSent != null) following = true
         }
     }
+    // What nocap answers by itself does not end the turn it was asked in.
+    val lastPrompt = rows.indexOfLast { it.first().isFromUser && !it.first().isLocal }
+    val newestRow = rows.indexOfLast { !it.first().isLocal }
     // A key of the follow below, so a viewport shrunk by the keyboard (or a collapsing banner) scrolls back to the newest lines.
     val viewport by remember { derivedStateOf { list.layoutInfo.viewportSize.height } }
-    LaunchedEffect(rows.size, rows.lastOrNull(), changedFilesByEndRow.size, liveSummary, isWorking, following, viewport) {
+    LaunchedEffect(rows.size, rows.lastOrNull(), turnEnds.size, isWorking, following, viewport) {
         // Anchor the small footer so even a single, screen-tall streaming
         // message follows to its final line. A forward list leaves history
         // stationary as text is appended below the reader.
@@ -254,13 +257,14 @@ internal fun ChatCanvas(
                     val first = steps.first()
                     val id = first.id
                     // groupSteps only combines items from the same turn.
-                    val stepWorking = isWorking && (activeTurnId == null || first.turnId == null || first.turnId == activeTurnId)
+                    val stepOpen = turnOpen && StepRules.inTurn(first.turnId, activeTurnId, afterPrompt = index > lastPrompt)
+                    val stepWorking = live && stepOpen
                     val expanded = steps.size > 1 && id in expandedGroups
                     val rowType = if (first.isFromUser) "user" else if (steps.size > 1) "steps" else first.kind
                     item(key = "row:$id", contentType = rowType) {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
-                            expanded = expanded, isWorking = stepWorking, streamingReply = streamingReply,
-                            loadAttachment = loadAttachment) {
+                            expanded = expanded, isWorking = stepWorking, turnOpen = stepOpen, newest = index == newestRow,
+                            streamingReply = streamingReply, loadAttachment = loadAttachment) {
                             if (!expanded) following = false
                             expandedGroups = ArrayList(expandedGroups).apply { if (expanded) remove(id) else add(id) }
                         }
@@ -271,9 +275,15 @@ internal fun ChatCanvas(
                         }
                     }
                     // Exactly one list item for each entry, because that is how the footer's index counts them.
-                    changedFilesByEndRow[index]?.let { files ->
-                        item(key = "changes:$id", contentType = "changes") {
-                            TurnChangedFilesCard(files, skin) { following = false }
+                    turnEnds[index]?.let { end ->
+                        item(key = "end:$id", contentType = "end") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                end.seconds?.let {
+                                    Text(stringResource(R.string.chat_worked_for, durationLabel(it)), color = skin.inkMuted,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (end.files.isNotEmpty()) TurnChangedFilesCard(end.files, skin) { following = false }
+                            }
                         }
                     }
                 }
@@ -284,18 +294,7 @@ internal fun ChatCanvas(
                         }
                     }
                 }
-                item(key = 0) {
-                    if (showWorkingFooter && isWorking) {
-                        LiveWorkingFooterCard(
-                            skin = skin,
-                            macLive = externalWorking && !threadWorking,
-                            stopping = threadStatus == "stopping",
-                            summary = liveSummary,
-                        )
-                    } else {
-                        Spacer(Modifier.height(1.dp))
-                    }
-                }
+                item(key = 0) { Spacer(Modifier.height(1.dp)) }
             }
         }
         // Floats over the transcript so it never shifts the composer.
@@ -314,7 +313,10 @@ internal fun ChatCanvas(
     }
 }
 
-private val ChatItem.isFromUser get() = kind == "message" && role == "user"
+internal val ChatItem.isFromUser get() = kind == "message" && role == "user"
+
+/** A command such as `/usage` that nocap answers by itself, or its answer. The agent never sees them. */
+internal val ChatItem.isLocal get() = id.startsWith("local:")
 
 /** Native transcripts keep the last plan even after a later turn has started. */
 internal fun fallbackPlanSteps(plan: List<PlanStep>, rows: List<List<ChatItem>>, turnId: String?, nativePreview: Boolean): List<PlanStep> =
@@ -334,15 +336,16 @@ private class RowMemory {
     }
 }
 
-/** Remembers what each finished turn changed, so a reply streaming below does not read every diff above it again. */
-private class TurnChangesMemory {
-    private var turns: Map<String, Pair<List<ChatItem>, List<TurnChangedFile>>> = emptyMap()
+/** Remembers how each finished turn ended, so a reply streaming below does not read every diff above it again. */
+private class TurnEndMemory {
+    private var turns: Map<String, Pair<List<ChatItem?>, TurnEnd>> = emptyMap()
 
-    fun settle(rows: List<List<ChatItem>>, isWorking: Boolean, activeTurnId: String?): Map<Int, List<TurnChangedFile>> {
-        val next = HashMap<String, Pair<List<ChatItem>, List<TurnChangedFile>>>()
-        val settled = TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking, activeTurnId) { items ->
+    fun settle(rows: List<List<ChatItem>>, isWorking: Boolean, activeTurnId: String?): Map<Int, TurnEnd> {
+        val next = HashMap<String, Pair<List<ChatItem?>, TurnEnd>>()
+        val settled = TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking, activeTurnId) { prompt, items ->
             val id = items.first().id
-            val turn = turns[id]?.takeIf { it.first == items } ?: (items to TurnChangedFilesRules.extractFromItems(items))
+            val read = listOf(prompt) + items
+            val turn = turns[id]?.takeIf { it.first == read } ?: (read to TurnChangedFilesRules.endOf(prompt, items))
             next[id] = turn
             turn.second
         }
@@ -350,6 +353,9 @@ private class TurnChangesMemory {
         return settled
     }
 }
+
+/** What closes a finished turn: how long its steps took, or null if it had none, and the files it changed. */
+internal data class TurnEnd(val seconds: Long?, val files: List<TurnChangedFile>)
 
 /** A file one turn changed, with all of that turn's edits to it added up. */
 internal data class TurnChangedFile(
@@ -379,9 +385,24 @@ internal object TurnChangedFilesRules {
         }
     }
 
-    private class Turn(var id: String?) {
+    /** [prompt] is the message that started it. */
+    private class Turn(var id: String?, val prompt: ChatItem?) {
         val items = ArrayList<ChatItem>()
         var end = 0
+    }
+
+    fun endOf(prompt: ChatItem?, items: List<ChatItem>) = TurnEnd(workedSeconds(prompt, items), extractFromItems(items))
+
+    /**
+     * From the user's message to the agent's last word. Nothing tells when a stopped turn ended, and a restored chat can come
+     * without times of its own.
+     */
+    private fun workedSeconds(prompt: ChatItem?, items: List<ChatItem>): Long? {
+        val end = items.last()
+        if (prompt == null || end.kind != "message" || unsuccessfulStatusRes(end.status) != null || items.none(StepRules::isStep)) return null
+        val began = GroupingText.millis(prompt.timestamp)
+        val took = GroupingText.millis(end.timestamp) - began
+        return if (began > 0 && took >= 2_000) (took + 500) / 1_000 else null
     }
 
     /** The files changed by [items], one turn's worth, in the order the turn first touched them. */
@@ -405,26 +426,27 @@ internal object TurnChangedFilesRules {
     }
 
     /**
-     * What each finished turn changed, by the index of the turn's last row. A turn that changed nothing has no entry,
-     * and neither has the one still running.
+     * How each finished turn ended, by the index of the turn's last row. A turn that ran no step and changed nothing has
+     * no entry, and neither has the one still running.
      */
     fun byCompletedTurnEndRow(
         rows: List<List<ChatItem>>, isWorking: Boolean, activeTurnId: String?,
-        extract: (List<ChatItem>) -> List<TurnChangedFile> = ::extractFromItems,
-    ): Map<Int, List<TurnChangedFile>> {
+        end: (ChatItem?, List<ChatItem>) -> TurnEnd = ::endOf,
+    ): Map<Int, TurnEnd> {
         val turns = ArrayList<Turn>()
         // What the reader has sent since the last row of a reply.
         var sent: ChatItem? = null
         rows.forEachIndexed { index, row ->
             val first = row.firstOrNull() ?: return@forEachIndexed
-            if (first.isCliSwitch) return@forEachIndexed
+            if (first.isCliSwitch || first.isLocal) return@forEachIndexed
             if (first.isFromUser) {
-                sent = first
+                // A second message sent into a turn does not start it again, also when it came before the first step.
+                if (first.turnId == null || sent?.turnId != first.turnId) sent = first
                 return@forEachIndexed
             }
             val id = row.firstNotNullOfOrNull { it.turnId }
             val above = turns.lastOrNull()?.takeIf { if (id != null && it.id != null) id == it.id else sent == null }
-            val turn = above ?: Turn(id).also(turns::add)
+            val turn = above ?: Turn(id, sent).also(turns::add)
             if (turn.id == null) turn.id = id
             turn.items += row
             turn.end = index
@@ -437,8 +459,8 @@ internal object TurnChangedFilesRules {
             // A message without a reply has already opened the next turn, unless it was sent into this one.
             else -> unanswered == null || (unanswered.turnId != null && unanswered.turnId == turn.id)
         }
-        return turns.filterNot(::isRunning)
-            .mapNotNull { turn -> extract(turn.items).takeIf { it.isNotEmpty() }?.let { turn.end to it } }.toMap()
+        return turns.filterNot(::isRunning).associate { it.end to end(it.prompt, it.items) }
+            .filterValues { it.seconds != null || it.files.isNotEmpty() }
     }
 
     /** The inline patch and drawer use the same marked file bodies as the closing card. */
@@ -539,85 +561,6 @@ private data class StreamingReply(val active: Boolean, val turnId: String?) {
 }
 
 @Composable
-private fun LiveWorkingFooterCard(
-    skin: ProviderChatSkin,
-    macLive: Boolean,
-    stopping: Boolean,
-    summary: String?,
-) {
-    val stripeColor = StatusColors.Working
-    val accentInk = if (skin.accentInk == skin.ink) StatusColors.ink(AgentInboxStatus.Working, skin.dark) else skin.accentInk
-    val headline = stringResource(
-        when {
-            stopping -> R.string.chat_banner_stopping
-            macLive -> R.string.chat_banner_working_mac
-            else -> R.string.chat_banner_working
-        }
-    )
-    val detail = summary?.takeIf { it.isNotBlank() }
-        ?: stringResource(if (macLive) R.string.chat_banner_working_mac_sub else R.string.chat_banner_working_sub)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = skin.cardShape,
-        color = skin.card,
-        contentColor = skin.ink,
-        border = BorderStroke(1.dp, stripeColor.copy(alpha = 0.42f)),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .drawBehind {
-                    drawRect(stripeColor, Offset.Zero, Size(3.5.dp.toPx(), size.height))
-                }
-                .padding(start = 14.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = stripeColor,
-            )
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PulseDot(stripeColor, active = true)
-                    Text(
-                        headline,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = skin.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = skin.inkMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (macLive) {
-                Surface(
-                    shape = CircleShape,
-                    color = stripeColor.copy(alpha = 0.14f),
-                    contentColor = accentInk,
-                ) {
-                    Text(
-                        stringResource(R.string.chat_live_sync_badge),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
     @Suppress("DEPRECATION") val clipboard = LocalClipboardManager.current
     var copyAttempt by remember(item.id, item.text) { mutableIntStateOf(0) }
@@ -645,7 +588,7 @@ private fun ReplyActions(item: ChatItem, skin: ProviderChatSkin) {
 @Composable
 private fun ChatRow(
     steps: List<ChatItem>, skin: ProviderChatSkin, opensReply: Boolean, expanded: Boolean,
-    isWorking: Boolean, streamingReply: StreamingReply,
+    isWorking: Boolean, turnOpen: Boolean, newest: Boolean, streamingReply: StreamingReply,
     loadAttachment: AttachmentLoader, onToggle: () -> Unit,
 ) {
     val item = steps.first()
@@ -661,38 +604,59 @@ private fun ChatRow(
                 fontWeight = FontWeight.SemiBold)
         }
         if (steps.size == 1) ChatItemBody(item, skin, isWorking, streamingReply, loadAttachment)
-        else StepGroup(steps, skin, expanded, isWorking, onToggle)
+        else StepGroup(steps, skin, expanded, isWorking, turnOpen, newest, onToggle)
     }
 }
 
+/** [turnOpen]: the turn of these steps is not over. [newest]: nothing has come after them yet. */
 @Composable
-private fun StepGroup(steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, isWorking: Boolean, onToggle: () -> Unit) {
+private fun StepGroup(
+    steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, isWorking: Boolean, turnOpen: Boolean, newest: Boolean,
+    onToggle: () -> Unit,
+) {
     val counts = remember(steps) { ToolCallRules.countSteps(steps) }
-    val active = if (isWorking) steps.lastOrNull { isRunningStatus(it.status) } else null
-    val finished = steps.all { it.status?.lowercase() in completedStatuses }
-    val parts = listOfNotNull(
-        pluralStringResource(if (finished) R.plurals.chat_steps_done else R.plurals.chat_steps, steps.size, steps.size),
-        // Antigravity sums a finished run up by its tool calls.
-        if (finished && skin.provider == Provider.Antigravity && counts.tools > 0)
-            pluralStringResource(R.plurals.chat_tools_called, counts.tools, counts.tools) else null,
-        if (counts.commands > 0) pluralStringResource(R.plurals.chat_commands, counts.commands, counts.commands) else null,
-        if (counts.files > 0) pluralStringResource(R.plurals.chat_files, counts.files, counts.files) else null,
-    )
+    val group = remember(steps, turnOpen, newest) { StepRules.group(steps, turnOpen, newest) }
+    val running = group.running
+    val headline = when {
+        group.only != null -> stepLabel(group.only, running != null)
+        group.count == 0 -> if (group.working) stringResource(R.string.live_thinking) else thoughtLabel(skin.provider)
+        else -> listOfNotNull(
+            pluralStringResource(if (group.done) R.plurals.chat_steps_done else R.plurals.chat_steps, group.count, group.count),
+            if (counts.commands > 0) pluralStringResource(R.plurals.chat_commands, counts.commands, counts.commands) else null,
+            if (counts.files > 0) pluralStringResource(R.plurals.chat_files, counts.files, counts.files) else null,
+        ).joinToString(" · ")
+    }
     val stateLabel = stringResource(if (expanded) R.string.steps_expanded else R.string.steps_collapsed)
     Surface(onClick = onToggle, modifier = Modifier.semantics { stateDescription = stateLabel },
         shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
-        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            PulseDot(if (steps.any { it.status?.lowercase() in failedStatuses }) MaterialTheme.colorScheme.error else skin.pulse,
-                active = isWorking && !expanded && active != null)
-            Column(Modifier.weight(1f)) {
-                Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelLarge)
-                if (active != null) Text(active.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(active)
-                    ?: ToolCallRules.argument(active.command, active.metadata) ?: statusLabel(active.status).orEmpty(),
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (group.done) Icon(Icons.Default.Check, null, Modifier.size(14.dp), tint = skin.success)
+                else PulseDot(if (group.failed) MaterialTheme.colorScheme.error else skin.pulse,
+                    active = isWorking && !expanded && group.working)
+                Text(headline, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Chevron(expanded, skin.inkMuted)
             }
-            Chevron(expanded, skin.inkMuted)
+            if (!expanded) for (ended in group.trail) key(ended.id) {
+                StepLine(stepLabel(ended.step), skin) {
+                    if (ended.failed) Icon(Icons.Default.Close, stringResource(R.string.status_failed), Modifier.size(12.dp),
+                        tint = MaterialTheme.colorScheme.error)
+                    else Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = skin.inkMuted)
+                }
+            }
+            if (group.only == null && running != null) StepLine(stepLabel(running, running = true), skin) {
+                PulseDot(skin.pulse, active = false, Modifier.size(12.dp))
+            }
         }
+    }
+}
+
+/** One of a folded group's steps, under its header. */
+@Composable
+private fun StepLine(text: String, skin: ProviderChatSkin, mark: @Composable () -> Unit) {
+    Row(Modifier.padding(start = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+        mark()
+        Text(text, color = skin.inkMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -745,7 +709,7 @@ private fun ChatItemBody(
 }
 
 /** Marks where another CLI took the chat over. It belongs to no turn. */
-private val ChatItem.isCliSwitch: Boolean get() = kind == "artifact" && title == "cli_switch"
+internal val ChatItem.isCliSwitch: Boolean get() = kind == "artifact" && title == "cli_switch"
 
 /** What the user typed, shown verbatim: a glob or a snake_case name is not emphasis. */
 @Composable
@@ -2075,7 +2039,10 @@ private fun treeResult(status: String?, output: String, isWorking: Boolean): Str
 private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, loadAttachment: AttachmentLoader) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val label = thoughtLabel(skin.provider)
-    val detail = item.title?.takeIf { it !in genericReasoningTitles }
+    // While it is being written, its last sentence is not a whole one.
+    val writing = isWorking && StepRules.isOpen(item, unmarked = true)
+    val detail = remember(item.text, writing) { StepRules.closingSentence(item.text, writing) }
+        ?: item.title?.takeIf { it !in genericReasoningTitles }
     val expanded = open.takeIf { item.text.isNotEmpty() || item.metadata != null }
     val body: @Composable ColumnScope.() -> Unit = { StepBody(item, label, loadAttachment) }
     when (skin.stepStyle) {
@@ -2125,7 +2092,9 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    val argument = remember(item) { ToolCallRules.argument(details.command, item.metadata) }
+    val argument = remember(item) {
+        StepRules.summary(item).say?.takeIf { it != name } ?: ToolCallRules.argument(details.command, item.metadata)
+    }
     val expanded = open.takeIf { item.hasStepBody }
     val body: @Composable ColumnScope.() -> Unit = {
         patch?.let { ChangeBlock(it, name, item.status, skin, isWorking) }
@@ -2171,10 +2140,11 @@ private fun CommandStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boole
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    val line = remember(command) { command.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: command }
+    val say = remember(item) { StepRules.summary(item).say }
+    val line = say ?: remember(command) { command.lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: command }
     if (skin.stepStyle == StepStyle.Tree) {
         TreeStep(skin, "Bash", line, item.status, treeResult(item.status, details.output, isWorking), open, { open = !open }, isWorking, body)
-    } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, isWorking, monoDetail = true, body = body)
+    } else StepCard(skin, stringResource(R.string.command), line, item.status, open, { open = !open }, isWorking, monoDetail = say == null, body = body)
 }
 
 @Composable

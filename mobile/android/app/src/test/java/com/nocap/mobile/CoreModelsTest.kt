@@ -40,6 +40,7 @@ import com.nocap.mobile.ui.DiffRules
 import com.nocap.mobile.ui.ErrorRules
 import com.nocap.mobile.ui.IdentityMask
 import com.nocap.mobile.ui.InboxRules
+import com.nocap.mobile.ui.LiveDirectionRules
 import com.nocap.mobile.ui.Markdown
 import com.nocap.mobile.ui.MdAlign
 import com.nocap.mobile.ui.MdBlock
@@ -55,6 +56,7 @@ import com.nocap.mobile.ui.outputPreview
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
 import com.nocap.mobile.ui.TabWidthRules
+import com.nocap.mobile.ui.StepRules
 import com.nocap.mobile.ui.StepStyle
 import com.nocap.mobile.ui.ToolCallRules
 import com.nocap.mobile.ui.ToolView
@@ -1211,8 +1213,9 @@ class CoreModelsTest {
             chatItem("read", "assistant", "tool_call", metadata = """{"input":{"file_path":"a"}}"""),
             chatItem("thought", "assistant", "reasoning"),
         )
-        // Every step but the thought is a tool call.
-        assertEquals(ToolCallRules.StepCounts(commands = 3, files = 2, tools = 5), ToolCallRules.countSteps(items))
+        assertEquals(ToolCallRules.StepCounts(commands = 3, files = 2), ToolCallRules.countSteps(items))
+        // Every one of them but the thought is a step.
+        assertEquals(5, StepRules.group(items, running = false, newest = true).count)
     }
 
     @Test fun subagentsStayInsideTheStepGroupTheyRunIn() {
@@ -1222,7 +1225,7 @@ class CoreModelsTest {
         // One run of four up to the message, and one of two after it: a subagent neither ends a run nor stands apart from it.
         assertEquals(listOf(4, 1, 2), groups.map { it.size })
         assertEquals(items, groups.flatten())
-        assertEquals(3, ToolCallRules.countSteps(groups.first()).tools)
+        assertEquals(3, StepRules.group(groups.first(), running = false, newest = true).count)
         // A subagent from another turn still starts its own run.
         assertEquals(listOf(1, 1), ToolCallRules.groupSteps(listOf(items[0], items[1].copy(turnId = "b"))).map { it.size })
     }
@@ -1322,15 +1325,14 @@ class CoreModelsTest {
         assertTrue(TranscriptRules.visible(chatItem("r1", "assistant", "reasoning")))
     }
 
-    @Test fun focusBelongsOnlyToTheActiveTurn() {
+    @Test fun focusBelongsToTheLiveBarOfItsTurnAndNotToTheTranscript() {
         val old = chatItem("f1", "assistant", "artifact", "Old focus", "focus").copy(turnId = "one")
         val first = old.copy(id = "f2", turnId = "two", text = "First focus")
         val last = first.copy(id = "f3", text = " Latest focus\nFurther detail ")
         val items = listOf(old, first, last)
         assertFalse(items.any(TranscriptRules::visible))
-        assertEquals("Latest focus", TranscriptRules.activeFocus(items, "two"))
-        assertNull(TranscriptRules.activeFocus(items, null))
-        assertNull(TranscriptRules.activeFocus(items, "three"))
+        assertEquals("Latest focus", LiveDirectionRules.direction(items, Provider.Antigravity, "two").goal)
+        assertNull(LiveDirectionRules.direction(items, Provider.Antigravity, "three").goal)
     }
 
     @Test fun antigravityItemStatusesIgnoreCase() {
@@ -2029,14 +2031,6 @@ class CoreModelsTest {
         }
     }
 
-    @Test fun workingStepSummaryKeepsTheEntireLastCodePoint() {
-        val expected = "a".repeat(95) + "🚀"
-        for (title in listOf(expected, expected + "x")) {
-            val step = chatItem("step", "assistant", "reasoning", title = title, status = "running")
-            assertEquals(expected, TranscriptRules.liveWorkSummary(listOf(step), null))
-        }
-    }
-
     @Test fun previewOwnsTheWatchUntilClosedAndHomeReleasesIt() {
         val linked = MacSessionWatch(Provider.Codex, "native", "thread", "epoch")
         val chat = SessionUi(homeVisible = false, syncedMacKey = linked)
@@ -2065,25 +2059,6 @@ class CoreModelsTest {
             val unmatched = snapshot.copy(items = listOf(local.last().copy(text = "Different reply")))
             assertEquals(macItems, unmatched.withMacHistory(mac).items)
         }
-    }
-
-    @Test fun liveWorkSummaryPrefersFocusThenRunningStepThenExternalActivity() {
-        val focus = chatItem("focus", "assistant", "artifact", text = " Fixing login\nFurther detail", title = "focus")
-            .copy(turnId = "current")
-        val tool = chatItem("read", "assistant", "tool_call", status = "running",
-            metadata = """{"toolSummary":"Reading session logs"}""").copy(turnId = "current")
-        val command = chatItem("check", "assistant", "command", status = "in_progress")
-            .copy(turnId = "current", command = "git status\ngit diff")
-        val completed = command.copy(id = "done", turnId = "previous", status = "completed", command = "git log")
-        val staleFocus = focus.copy(id = "old-focus", turnId = "previous", text = "Old focus")
-        val history = listOf(staleFocus, completed)
-        val external = " Checking on the Mac\nMore detail "
-
-        assertEquals("Fixing login", TranscriptRules.liveWorkSummary(history + focus + tool, "current", external))
-        assertEquals("Reading session logs", TranscriptRules.liveWorkSummary(history + tool, "current", external))
-        assertEquals("git status", TranscriptRules.liveWorkSummary(history + command, null, external))
-        assertEquals("Checking on the Mac", TranscriptRules.liveWorkSummary(history, "current", external))
-        assertNull(TranscriptRules.liveWorkSummary(history, "current"))
     }
 
     @Test fun recognizesCodexActiveWriterConflicts() {

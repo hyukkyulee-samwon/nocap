@@ -78,6 +78,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -105,9 +106,7 @@ import com.nocap.mobile.ui.bots.*
 import java.time.OffsetDateTime
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 
@@ -128,10 +127,7 @@ internal object ChangeRules {
         if (item.kind == "diff" || item.kind == "file_change") return true
         if (item.kind != "tool_call" || (item.toolName !in editTools && item.diff.isNullOrBlank())) return false
         // Claude completes the request block before approval. Only the later result confirms the edit.
-        val root = item.metadata as? JsonObject ?: return true
-        val block = root["block"] as? JsonObject
-        return (block?.get("type") as? JsonPrimitive)?.content != "tool_use" ||
-            root["tool_result"] is JsonObject || (root["tool_use_result"] ?: JsonNull) != JsonNull
+        return !ToolCallRules.awaitsResult(item.metadata)
     }
 
     /** The unified diff [item] contributes, or "" when it carries none. */
@@ -522,12 +518,16 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 val lastUpdated = remember(thread.updatedAt, syncedMac?.updatedAt, matchingMacSession?.updatedAt) {
                                     listOfNotNull(thread.updatedAt, syncedMac?.updatedAt, matchingMacSession?.updatedAt).maxByOrNull(GroupingText::millis)
                                 }
-                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, thread = thread, items = items, pendingApproval = approvals.isNotEmpty(),
+                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, thread = thread, items = items,
+                                    plan = displaySnapshot?.latestPlan.orEmpty(), approvals = approvals,
+                                    unread = thread.provider == Provider.Codex && SentTurnRules.awaitsReading(
+                                        studio.draft(thread.threadId).steered, thread.activeTurnId, snapshot?.items.orEmpty()),
                                     macLive = externalMacWorking, activity = externalMacActivity, usage = snapshot?.tokenUsage,
                                     cwd = thread.cwd, lastUpdated = lastUpdated, imeVisible = imeVisible)
                             } else if (preview != null) {
                                 val transcript = previewTranscript
-                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, items = transcript?.items.orEmpty(), macLive = resolveMacLiveness(preview, transcript),
+                                ChatRuntimeBanner(skin, state.connection, lastSyncedAt, now, items = transcript?.items.orEmpty(),
+                                    plan = transcript?.latestPlan.orEmpty(), macLive = resolveMacLiveness(preview, transcript),
                                     activity = resolveMacActivity(preview, transcript), cwd = transcript?.cwd ?: preview.cwd,
                                     lastUpdated = transcript?.updatedAt ?: preview.updatedAt, imeVisible = imeVisible)
                             }
@@ -595,8 +595,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         } else if (thread != null) {
                             key(thread.threadId) {
                                 ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
-                                    externalActivity = externalMacActivity, showWorkingFooter = false, live = live,
-                                    loadAttachment = studio.attachmentFiles)
+                                    live = live, loadAttachment = studio.attachmentFiles)
                             }
                             UnavailableBanner(capability)
                             if (showRecoveryCard && recoveryState != null) {
@@ -1950,7 +1949,6 @@ private fun ColumnScope.SessionPreview(
 ) {
     val cliResumable = transcript?.cliResumable ?: source.cliResumable
     val previewWorking = resolveMacLiveness(source, transcript)
-    val previewActivity = resolveMacActivity(source, transcript)
     val isCodexActiveWriter = provider == Provider.Codex && activeWriterOnMac
     val queueing = queueDraft.queueing
     // While typing, the transcript gets the room; the notices come back with the keyboard down.
@@ -2003,8 +2001,7 @@ private fun ColumnScope.SessionPreview(
     when {
         snapshot != null || (transcript == null && error == null) -> {
             ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking, nativePreview = true,
-                externalActivity = previewActivity, showWorkingFooter = false, live = live,
-                loadAttachment = loadAttachment)
+                live = live, loadAttachment = loadAttachment)
         }
         else -> Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
@@ -2246,16 +2243,18 @@ private fun runtimeClock(connection: ConnectionStatus, studio: NocapViewModel): 
  * The chat's runtime state. Idle shows one compact row that opens on tap; work and approvals open it
  * on their own unless the reader closed it. While [imeVisible] the banner shrinks to its one row, and
  * an idle banner steps aside entirely so the conversation stays in view above the keyboard.
+ * While a turn runs that row says where the agent is heading, so that the reader can steer it in time.
  */
 @Composable
 internal fun ChatRuntimeBanner(
     skin: ProviderChatSkin, connection: ConnectionStatus, lastSyncedAt: Long?, now: Long,
     cwd: String?, lastUpdated: String?, thread: HarnessThreadSummary? = null,
-    items: List<ChatItem> = emptyList(), pendingApproval: Boolean = false, macLive: Boolean = false,
-    activity: String? = null, usage: TurnTokenUsage? = null, imeVisible: Boolean = false,
+    items: List<ChatItem> = emptyList(), plan: List<PlanStep> = emptyList(), approvals: List<ApprovalRequest> = emptyList(),
+    unread: Boolean = false, macLive: Boolean = false, activity: String? = null, usage: TurnTokenUsage? = null,
+    imeVisible: Boolean = false,
 ) {
     val status = thread?.let { InboxRules.statusOf(it, emptySet()) }
-    val needsApproval = pendingApproval || status == AgentInboxStatus.NeedsYou
+    val needsApproval = approvals.isNotEmpty() || status == AgentInboxStatus.NeedsYou
     val runtime = RuntimeRules.status(connection, lastSyncedAt, now, needsApproval,
         status == AgentInboxStatus.Working || isRunningStatus(thread?.status) || macLive)
     val working = runtime == RuntimeStatus.Working
@@ -2273,17 +2272,23 @@ internal fun ChatRuntimeBanner(
             stringResource(R.string.banner_reconnecting, (remaining + 999) / 1000, (connection.attempt ?: 1u).toInt())
         }
         RuntimeStatus.Stale -> stringResource(R.string.banner_stale, (now - (lastSyncedAt ?: now)) / 60_000)
-        RuntimeStatus.NeedsApproval -> stringResource(R.string.chat_banner_needs_approval)
-        RuntimeStatus.Working -> stringResource(when {
-            macLive -> R.string.chat_banner_working_mac
-            thread?.status == "stopping" -> R.string.chat_banner_stopping
-            else -> R.string.chat_banner_working
-        })
-        RuntimeStatus.Idle -> stringResource(R.string.chat_banner_idle)
+        else -> stringResource(R.string.chat_banner_idle)
     }
     val activeTurnId = if (macLive) items.lastOrNull { it.turnId != null }?.turnId else thread?.activeTurnId
-    val liveStep = remember(working, items, activeTurnId, activity) {
-        if (working) TranscriptRules.liveWorkSummary(items, activeTurnId, activity) else null
+    val still = newestReplyIsStill(items)
+    val direction = remember(runtime, items, skin.provider, activeTurnId, plan, approvals, thread?.status, macLive, activity, unread, still) {
+        if (!working && runtime != RuntimeStatus.NeedsApproval) null
+        else LiveDirectionRules.direction(items, skin.provider, activeTurnId,
+            plan = if (macLive) LiveDirectionRules.planOf(activeTurnId, plan, items) else plan, approvals = approvals,
+            waiting = !working, stopping = thread?.status == "stopping", activity = activity, unread = unread, still = still)
+    }
+    val goal = direction?.let { it.goal ?: it.notice?.let { notice -> stringResource(notice) } }
+    val clock = remember(thread?.threadId, activeTurnId) { StepClock() }
+    val step = remember(clock, direction, approvals) {
+        val at = System.currentTimeMillis()
+        // The thread can say that it waits before the request itself has arrived.
+        val asked = GroupingText.millis(approvals.firstOrNull()?.createdAt).takeIf { it > 0 } ?: at
+        if (direction == null) null else clock.at(direction.step, asked.takeIf { runtime == RuntimeStatus.NeedsApproval }, at)
     }
     // Null follows the runtime: open while working or waiting, closed while idle. A tap pins it either way.
     var userExpanded by rememberSaveable(thread?.threadId) { mutableStateOf<Boolean?>(null) }
@@ -2298,21 +2303,38 @@ internal fun ChatRuntimeBanner(
                 Row(Modifier.fillMaxWidth().clickable(enabled = !imeVisible, onClickLabel = toggleLabel) { userExpanded = !expanded }
                     .heightIn(min = 34.dp).padding(start = 16.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (runtime == RuntimeStatus.Idle || working) PulseDot(if (working) StatusColors.Working else StatusColors.Done, active = working)
+                    if (runtime == RuntimeStatus.Idle || direction != null)
+                        PulseDot(if (direction == null) StatusColors.Done else StatusColors.of(bannerStatus), active = working)
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                        if (direction == null) Text(label, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        // On its own the goal would hide that nothing moves until the reader answers.
+                        else if (goal == null || (!expanded && direction.state in setOf(LiveState.Approval, LiveState.Stopping)))
+                            NowLine(direction, step, skin, heading = goal == null)
+                        if (goal != null) Text(goal, Modifier.weight(1f, fill = false), color = skin.ink, style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold, maxLines = if (expanded) 2 else 1, overflow = TextOverflow.Ellipsis)
                         if (!expanded && lastActive != null) Text("· $lastActive", color = skin.inkMuted,
                             style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                     }
-                    if (!expanded && tokens != null) Pill(tokens, skin.inkMuted)
+                    if (!expanded && tokens != null && direction == null) Pill(tokens, skin.inkMuted)
                     if (!imeVisible) Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                         toggleLabel, Modifier.size(18.dp), tint = skin.inkMuted)
                 }
                 if (expanded) Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    if (!liveStep.isNullOrBlank()) Text(liveStep, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
+                    val below = goal == null || LiveDirectionRules.progressBelow(LocalDensity.current.fontScale)
+                    if (direction != null && goal != null) Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                        Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)) { NowLine(direction, step, skin) }
+                        if (!below) TurnProgress(direction, skin)
+                    }
+                    if (direction != null && below && (direction.since != null || direction.plan != null)) Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TurnProgress(direction, skin)
+                    }
+                    if (macLive && working) Text(stringResource(R.string.chat_banner_working_mac), color = skin.inkMuted,
+                        style = MaterialTheme.typography.labelSmall)
                     lastActive?.let {
                         Text(stringResource(R.string.chat_last_active, it), color = skin.inkMuted, style = MaterialTheme.typography.labelSmall)
                     }
@@ -2323,6 +2345,67 @@ internal fun ChatRuntimeBanner(
             }
         }
     }
+}
+
+/** Longer than the pauses inside a reply: Antigravity's come in pieces, up to three seconds apart. */
+private const val STILL_MS = 6_000L
+
+/** True once nothing was added to the newest reply for a while. */
+@Composable
+private fun newestReplyIsStill(items: List<ChatItem>): Boolean {
+    val reply = remember(items) { LiveDirectionRules.newestReply(items) }
+    val key = reply?.let { it.id to it.text.length }
+    // An old reply is still at once, also when its chat has only just been loaded.
+    var quiet by remember(reply?.id) {
+        mutableStateOf(key.takeIf { System.currentTimeMillis() - GroupingText.millis(reply?.timestamp) > STILL_MS })
+    }
+    LaunchedEffect(key) {
+        delay(STILL_MS)
+        quiet = key
+    }
+    return quiet == key
+}
+
+/** What happens now: the kind of step in the bar's colour, what it is about, and how long it has been running. */
+@Composable
+private fun RowScope.NowLine(direction: LiveDirection, step: RunningStep?, skin: ProviderChatSkin, heading: Boolean = false) {
+    val small = MaterialTheme.typography.bodySmall
+    Text(stringResource(direction.now, direction.agents), style = if (heading) MaterialTheme.typography.labelLarge else small,
+        fontWeight = if (heading) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val about = direction.about ?: direction.did?.let { stringResource(R.string.live_just_did, stepLabel(it)) } ?: direction.code
+    if (about != null) Text(about, Modifier.weight(1f, fill = false), color = skin.inkMuted, style = small,
+        fontFamily = if (direction.code != null) FontFamily.Monospace else null, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (direction.more > 0) Text(stringResource(R.string.live_more, direction.more), color = skin.inkMuted, style = small,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
+    if (step != null) key(step.id) { Elapsed(step.since, skin.inkMuted, from = 10) }
+}
+
+/** How long the turn has been running, and how far its plan is. */
+@Composable
+private fun TurnProgress(direction: LiveDirection, skin: ProviderChatSkin) {
+    direction.since?.let { Elapsed(it, skin.inkMuted) }
+    direction.plan?.let {
+        Text(stringResource(R.string.live_plan, it.done, it.total), color = skin.inkMuted,
+            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The time since [since], from its [from]th second on. It alone is drawn again every second, and only while the screen is visible. */
+@Composable
+private fun Elapsed(since: Long, color: Color, from: Long = 0) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val seconds by produceState(LiveDirectionRules.elapsedSeconds(since, System.currentTimeMillis()), since, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val now = System.currentTimeMillis()
+                value = LiveDirectionRules.elapsedSeconds(since, now)
+                delay(1_000 - (now - since).mod(1_000L))
+            }
+        }
+    }
+    // A screen reader would read a clock out over and over.
+    if (seconds >= from) Text(durationLabel(seconds), Modifier.clearAndSetSemantics {}, color = color,
+        style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 /** The turn's token count in short form, such as "12.3K tokens", or null when none was reported. */

@@ -118,8 +118,8 @@ class ChatViewRulesTest {
         for (status in listOf("interrupted", "stopped", "cancelled", "canceled", "INTERRUPTED")) {
             val proposed = done.copy(id = "proposal", status = status, diff = "--- a/skip.kt\n+++ b/skip.kt\n+proposal")
             val rows = ToolCallRules.groupSteps(listOf(proposed, done))
-            val files = TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking = false, activeTurnId = null)
-            val file = files.getValue(0).single()
+            val ends = TurnChangedFilesRules.byCompletedTurnEndRow(rows, isWorking = false, activeTurnId = null)
+            val file = ends.getValue(0).files.single()
             assertEquals("done.kt", file.path)
             assertEquals(1, file.additions)
             assertEquals(1, file.deletions)

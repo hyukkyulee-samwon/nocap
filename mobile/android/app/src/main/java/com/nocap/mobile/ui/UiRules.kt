@@ -269,7 +269,7 @@ internal object TokenRules {
 }
 
 // Subagents belong to the same contiguous run as the other steps in a turn.
-private val stepKinds = setOf("tool_call", "command", "file_change", "reasoning", "subagent")
+internal val stepKinds = setOf("tool_call", "command", "file_change", "reasoning", "subagent")
 
 internal object TranscriptRules {
     /**
@@ -282,47 +282,8 @@ internal object TranscriptRules {
             !isFocus(item) &&
             !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
 
-    private fun isFocus(item: ChatItem) = item.kind == "artifact" && item.title == "focus"
-
-    fun activeFocus(items: List<ChatItem>, activeTurnId: String?): String? {
-        if (activeTurnId == null) return null
-        return items.lastOrNull { it.turnId == activeTurnId && isFocus(it) && it.text.isNotBlank() }
-            ?.text?.trim()?.lineSequence()?.first()
-    }
-
-    /**
-     * Best 1-line summary of what an active chat is doing right now: explicit focus first,
-     * else the newest active tool/command/reasoning step, else a Mac native session's live activity.
-     */
-    fun liveWorkSummary(
-        items: List<ChatItem>,
-        activeTurnId: String?,
-        externalActivity: String? = null,
-    ): String? {
-        activeFocus(items, activeTurnId)?.let { return it }
-        val runningStates = setOf("in_progress", "inprogress", "running", "active")
-        val candidate = items.lastOrNull { item ->
-            item.kind in stepKinds && (activeTurnId == null || item.turnId == null || item.turnId == activeTurnId) && (
-                item.status?.lowercase() in runningStates ||
-                    (activeTurnId != null && item.turnId == activeTurnId)
-                )
-        }
-        if (candidate != null) {
-            val detail = ToolCallRules.details(candidate)
-            val generic = setOf("Thinking", "Reasoning", "Thought")
-            val text = detail.summary
-                ?: candidate.title?.takeIf { it.isNotBlank() && it !in generic }
-                ?: ToolCallRules.toolName(candidate)?.let { tool ->
-                    ToolCallRules.argument(candidate.command, candidate.metadata)?.let { "$tool · $it" } ?: tool
-                }
-                ?: detail.command?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
-            if (!text.isNullOrBlank()) {
-                val line = text.trim().lineSequence().first()
-                return line.substring(0, line.offsetByCodePoints(0, minOf(96, line.codePointCount(0, line.length))))
-            }
-        }
-        return externalActivity?.trim()?.lineSequence()?.firstOrNull { it.isNotBlank() }
-    }
+    /** Antigravity's own line on what it is about. The bar on top shows it, not the transcript. */
+    fun isFocus(item: ChatItem) = item.kind == "artifact" && item.title == "focus"
 }
 
 internal object ErrorRules {
@@ -481,6 +442,16 @@ internal object ToolCallRules {
             ?: (root["block"] as? JsonObject)?.let { block -> inputKeys.firstNotNullOfOrNull { block[it] as? JsonObject } }
     }
 
+    /**
+     * Whether a Claude call has not returned yet. Claude completes a call as soon as it is sent, and only its result says
+     * that it has run. A search on Claude's own servers never gets one.
+     */
+    fun awaitsResult(metadata: JsonElement?): Boolean {
+        val root = metadata as? JsonObject
+        return (root?.get("block") as? JsonObject).field("type") == "tool_use" &&
+            root?.get("tool_result") !is JsonObject && (root?.get("tool_use_result") ?: JsonNull) == JsonNull
+    }
+
     fun toolName(item: ChatItem): String? {
         val root = item.metadata as? JsonObject
         return item.toolName?.takeIf(String::isNotBlank) ?: (root?.get("tool_info") as? JsonObject).field("name", "tool_name")
@@ -544,16 +515,13 @@ internal object ToolCallRules {
         }
     }
 
-    /** [tools] is every step that did something: all but the reasoning. */
-    data class StepCounts(val commands: Int, val files: Int, val tools: Int)
+    data class StepCounts(val commands: Int, val files: Int)
 
     fun countSteps(steps: List<ChatItem>): StepCounts {
         var commands = 0
         var unnamedFiles = 0
-        var tools = 0
         val paths = mutableSetOf<String>()
         for (item in steps) {
-            if (item.kind != "reasoning") tools++
             val args = input(item.metadata)
             if (item.kind == "command" || !item.command.isNullOrBlank() || args.field("CommandLine", "command", "cmd") != null ||
                 toolName(item)?.lowercase() in shellTools) commands++
@@ -565,7 +533,7 @@ internal object ToolCallRules {
                 item.kind == "file_change" -> unnamedFiles++
             }
         }
-        return StepCounts(commands, paths.size + unnamedFiles, tools)
+        return StepCounts(commands, paths.size + unnamedFiles)
     }
 
     /** The file name and its folder: enough to recognise a path without filling the row. */
