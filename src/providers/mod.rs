@@ -640,11 +640,6 @@ pub fn is_5h_window_idle(account: &AccountRecord, w: &QuotaWindow, now: DateTime
         && remaining_for_start(account, w, now).is_some_and(|r| r >= 99.0)
 }
 
-fn has_tag(w: &QuotaWindow, needles: &[&str]) -> bool {
-    let ci = |h: &str, n: &str| h.as_bytes().windows(n.len()).any(|s| s.eq_ignore_ascii_case(n.as_bytes()));
-    needles.iter().any(|n| ci(&w.id, n) || ci(&w.label, n))
-}
-
 pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<(String, String)> {
     if !account.enabled || account.is_weekly_only() { return Vec::new(); }
     let empty = |w: &QuotaWindow| remaining_for_start(account, w, now).is_some_and(|r| r <= 1.0);
@@ -657,9 +652,9 @@ pub fn find_idle_5h_windows(account: &AccountRecord, now: DateTime<Utc>) -> Vec<
         .filter(|w| !(account.credentials.is_some() && w.id == "manual-session") && is_5h_window_idle(account, w, now))
         .filter(|w| {
             if account.provider == ProviderKind::Antigravity {
-                let tags: &[&str] = if has_tag(w, &["3p", "claude"]) { &["3p", "claude"] } else { &["gemini"] };
-                !account.windows.iter().find(|o| o.window_seconds.is_some_and(|s| s >= 86_400) && has_tag(o, tags))
-                    .is_some_and(empty)
+                let Some(pool) = antigravity::start_pool(account, &w.id) else { return false };
+                !account.windows.iter().any(|o| crate::models::has_weekly_shape(o)
+                    && crate::models::ag_pool(o) == Some(pool) && empty(o))
             } else { true }
         })
         .map(|w| (w.id.clone(), w.label.clone()))

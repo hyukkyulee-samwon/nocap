@@ -46,6 +46,7 @@ pub fn public_text(input: &str) -> String {
 #[derive(Default)]
 struct History {
     seq: u64,
+    bot_decision_revision: u64,
     alerts: VecDeque<(Instant, MobileAlert)>,
 }
 
@@ -87,6 +88,13 @@ impl MobileAlertBus {
         body: &str,
         target: MobileAlertTarget,
     ) -> MobileAlert {
+        self.publish_at(category, provider, title, body, target, None)
+    }
+
+    fn publish_at(
+        &self, category: MobileAlertCategory, provider: Option<Provider>, title: &str, body: &str,
+        target: MobileAlertTarget, approval_opened_seq: Option<u64>,
+    ) -> MobileAlert {
         let mut h = self.lock_pruned();
         h.seq = h.seq.checked_add(1).expect("mobile alert sequence exhausted");
         let alert = MobileAlert {
@@ -99,6 +107,7 @@ impl MobileAlertBus {
             title: public_text(title),
             body: public_text(body),
             target,
+            approval_opened_seq,
         };
         if h.alerts.len() >= HISTORY_LIMIT {
             h.alerts.pop_front();
@@ -128,11 +137,13 @@ impl MobileAlertBus {
             }
             _ => return,
         };
-        self.publish(cat, Some(thread.provider), title, body, MobileAlertTarget::Thread {
+        // The harness publishes the alert just before applying this event to the thread.
+        let opened_seq = approval_id.as_ref().map(|_| thread.last_seq + 1);
+        self.publish_at(cat, Some(thread.provider), title, body, MobileAlertTarget::Thread {
             thread_id: thread.thread_id.clone(),
             thread_epoch: Some(thread.epoch.clone()),
             approval_id,
-        });
+        }, opened_seq);
     }
 
     /// Route the notification back to the blocked thread so visibility and
@@ -158,10 +169,15 @@ impl MobileAlertBus {
 
     /// Stops replaying a bot approval request that can no longer be acted on to phones that reconnect.
     pub fn retract_needs_you(&self, item_id: &str) {
-        self.lock_pruned().alerts.retain(|(_, a)| {
+        let mut h = self.lock_pruned();
+        // A pending decision can outlive the alert history. Wake the list even in that case.
+        h.bot_decision_revision = h.bot_decision_revision.wrapping_add(1);
+        h.alerts.retain(|(_, a)| {
             !matches!(&a.target, MobileAlertTarget::Bots { needs_you_id: Some(id), .. } if id == item_id)
         });
     }
+
+    pub fn bot_decision_revision(&self) -> u64 { self.lock_pruned().bot_decision_revision }
 
     pub fn head_cursor(&self) -> AlertCursor {
         let h = self.lock_pruned();
@@ -187,7 +203,7 @@ mod tests {
         let bus = MobileAlertBus::default();
         let thread = serde_json::from_value(serde_json::json!({
             "thread_id":"chat","provider":"codex","title":"chat","epoch":"epoch","remote_shared":true,
-            "status":"idle","settings":{"provider":"codex"},"last_seq":0,"updated_at":"now"
+            "status":"idle","settings":{"provider":"codex"},"last_seq":10,"updated_at":"now"
         })).unwrap();
         let mut seen = HashSet::new();
         let done = HarnessEventPayload::TurnCompleted { turn_id: "turn".into(), status: "completed".into(), error: None };
@@ -200,6 +216,7 @@ mod tests {
         bus.publish_thread_event(&thread, &mut seen, &open);
         assert_eq!(bus.head_cursor().seq, 1);
         assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::ApprovalNeeded);
+        assert_eq!(bus.recent_alerts(1)[0].approval_opened_seq, Some(11));
         bus.set_session_done_enabled(true);
         bus.publish_thread_event(&thread, &mut seen, &done);
         assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::SessionDone);
@@ -252,8 +269,11 @@ mod tests {
             bot_id: Some("bot".into()), needs_you_id: id.map(str::to_owned),
         });
         let (kept, gone, run_done) = (ask(Some("keep")), ask(Some("gone")), ask(None));
+        assert_eq!(bus.bot_decision_revision(), 0);
         bus.retract_needs_you("gone");
+        assert_eq!(bus.bot_decision_revision(), 1);
         bus.retract_needs_you("unknown");
+        assert_eq!(bus.bot_decision_revision(), 2);
         let left: Vec<_> = bus.recent_alerts(10).into_iter().map(|a| a.id).collect();
         assert_eq!(left, [kept.id, run_done.id]);
         assert!(!left.contains(&gone.id));

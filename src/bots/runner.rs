@@ -436,8 +436,9 @@ pub(super) async fn execute_bot_run_inner(
         None
     };
 
+    let project = canon_cwd.file_name().and_then(|s| s.to_str());
     if let (Some(manager), Some(wt)) = (manager, &worktree_ctx)
-        && let Err(err) = manager.record_active_worktree(&req, &wt.wt_root, &wt.expected_gitfile).await
+        && let Err(err) = manager.record_active_worktree(&req, &wt.wt_root, &wt.expected_gitfile, project).await
     {
         cleanup_worktree_verified_async(wt.wt_root.clone(), Some(wt.expected_gitfile.clone())).await;
         return finish_early(
@@ -785,6 +786,7 @@ pub(super) async fn execute_bot_run_inner(
                 id: item_id,
                 bot_id: req.bot.id.clone(),
                 bot_name: req.bot.name.clone(),
+                project: project.map(str::to_owned),
                 run_id: req.run_id.clone(),
                 provider: req.provider,
                 status: NeedsYouStatus::Pending,
@@ -3402,6 +3404,7 @@ echo "done editing"
         assert!(exec_dirty.record.worktree_path.is_some());
         assert!(exec_dirty.record.worktree_branch.is_some());
         let item = exec_dirty.needs_you.expect("expected NeedsYouItem");
+        assert_eq!(item.project.as_deref(), Some("repo"));
         assert_eq!(exec_dirty.record.needs_you_id.as_deref(), Some(item.id.as_str()));
         assert_eq!(item.status, NeedsYouStatus::Pending);
         let action_ids: Vec<&str> = item.suggested_actions.iter().map(|a| a.id.as_str()).collect();

@@ -497,7 +497,18 @@ async fn resolve_ping_models(client: &Client, base: &str, token: &str, project_i
     out
 }
 
+// Generic bucket IDs carry the model family only in the group's display label.
+pub(crate) fn start_pool(account: &AccountRecord, id: &str) -> Option<&'static str> {
+    let mut matches = account.windows.iter().filter(|w| w.id == id);
+    let w = matches.next()?;
+    if id.trim().is_empty() || matches.next().is_some() || !is_primary_5h_window(w) { return None; }
+    let pool = ag_pool(w)?;
+    if pool == "Gemini" && (is_antigravity_3p(id) || is_antigravity_3p(&w.label)) { return None; }
+    Some(pool)
+}
+
 pub async fn start_5h_window(client: &Client, account: &mut AccountRecord, window_id: Option<&str>) -> Result<String, String> {
+    let is_3p = window_id.and_then(|id| start_pool(account, id)).ok_or("Unknown Antigravity 5h pool")? == "Claude";
     if account.source == AccountSource::LocalAuto && account.credentials.is_none() && let Some(kc) = discover_keychain().await {
         let same = match (account.email.as_deref(), kc.email.as_deref()) { (Some(a), Some(b)) => a.eq_ignore_ascii_case(b), _ => true };
         if same { account.credentials = kc.credentials; }
@@ -505,7 +516,6 @@ pub async fn start_5h_window(client: &Client, account: &mut AccountRecord, windo
     if needs_token_refresh(account) { let _ = refresh_google_token(client, account).await; }
     let mut token = account.credentials.as_ref().and_then(|c| nonempty(c.access_token.as_deref()))
         .ok_or("Antigravity OAuth 토큰이 없어 5h 자동 시동을 실행할 수 없습니다 (Google OAuth로 계정을 연결해 주세요)")?.to_owned();
-    let is_3p = window_id.is_some_and(is_antigravity_3p);
     let mut project_id = account.credentials.as_ref().and_then(|c| nonempty(c.project_id.as_deref()).map(str::to_owned));
     let mut refreshed_on_401 = false;
     let mut last_err = "Antigravity 5h 시동 요청 실패".to_owned();

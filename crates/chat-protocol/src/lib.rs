@@ -445,6 +445,8 @@ pub enum WsClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")] initial_prompt: Option<String>,
     },
     CloseThread { command_id: String, thread_id: String },
+    // A separate operation keeps older servers from silently ignoring the condition.
+    CloseEmptyThread { command_id: String, thread_id: String, epoch: String },
     SendTurn {
         command_id: String, thread_id: String, prompt: String,
         #[serde(default, skip_serializing_if = "Option::is_none")] settings: Option<ProviderSettings>,
@@ -504,6 +506,8 @@ wire! {
         pub stream_id: String, pub seq: u64, pub id: String, pub created_at_ms: i64,
         pub category: MobileAlertCategory, pub provider: Option<Provider>,
         pub title: String, pub body: String, pub target: MobileAlertTarget,
+        /// Thread sequence of ApprovalOpened, independent of the alert stream sequence.
+        pub approval_opened_seq: Option<u64>,
     }
     #[derive(Eq, Default)] pub struct RemoteQuotasQuery { pub lang: Option<String>, pub range: Option<String>, }
     #[derive(Eq, Default)] pub struct RemoteRefreshQuotasReq { pub account_id: Option<String>, pub lang: Option<String>, pub range: Option<String>, }

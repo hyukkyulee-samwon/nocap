@@ -187,6 +187,7 @@ impl BotManagerInner {
         req: &runner::RunRequest,
         path: &str,
         gitfile: &str,
+        project: Option<&str>,
     ) -> Result<(), BotError> {
         let _persist_guard = self.persist_lock.lock().await;
         let mut staged = self.state.lock().await.bots_file.clone();
@@ -194,6 +195,7 @@ impl BotManagerInner {
             .filter(|rt| rt.active_run_id.as_ref() == Some(&req.run_id))
             .ok_or_else(|| BotError::Conflict("bot run is no longer active".to_owned()))?;
         rt.active_worktree_path = Some(path.to_owned());
+        rt.active_worktree_project = project.map(str::to_owned);
         rt.active_worktree_gitfile = Some(gitfile.to_owned());
         rt.active_worktree_provider = Some(req.provider);
         let staged = persist_bots_atomic(&self.bots_path, staged).await?;
@@ -393,6 +395,7 @@ impl BotManager {
         for spec in &bots_file.bots {
             let Some(rt) = bots_file.runtime.get_mut(&spec.id) else { continue };
             let Some(path) = rt.active_worktree_path.take() else { continue };
+            let project = rt.active_worktree_project.take();
             let expected_gitfile = rt.active_worktree_gitfile.take();
             let provider = rt.active_worktree_provider.take().or(spec.provider).unwrap_or(ProviderKind::Codex);
             bots_dirty = true;
@@ -407,6 +410,7 @@ impl BotManager {
                 id: format!("ny-{}", Uuid::new_v4()),
                 bot_id: spec.id.clone(),
                 bot_name: spec.name.clone(),
+                project,
                 run_id: rt.active_run_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
                 provider,
                 title: format!("{} — Review interrupted run", spec.name),
@@ -2455,6 +2459,7 @@ async fn finalize_bot_run(
                 if rt.active_run_id.as_deref() == Some(run_id) {
                     rt.active_run_id = None;
                     rt.active_worktree_path = None;
+                    rt.active_worktree_project = None;
                     rt.active_worktree_gitfile = None;
                     rt.active_worktree_provider = None;
                 }
@@ -2977,6 +2982,7 @@ fn runtime_eq(a: &BotRuntimeState, b: &BotRuntimeState) -> bool {
         && a.last_gate_denial == b.last_gate_denial
         && a.active_run_id == b.active_run_id
         && a.active_worktree_path == b.active_worktree_path
+        && a.active_worktree_project == b.active_worktree_project
         && a.active_worktree_gitfile == b.active_worktree_gitfile
         && a.active_worktree_provider == b.active_worktree_provider
         && a.runs_today == b.runs_today
@@ -3631,6 +3637,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_bots_keep_their_dispatch_subdirectories_after_edits() {
+        let tmp = TempDirGuard::new("subprojects");
+        let mut saved = PersistedBotsFile::default();
+        for (id, project) in [("a", "docs"), ("b", "server")] {
+            let root = tmp.path().join("repo/.nocap-worktrees").join(id);
+            std::fs::create_dir_all(&root).unwrap();
+            saved.bots.push(BotSpec {
+                id: id.into(),
+                name: "Audit".into(),
+                cwd: "/work/repo/edited".into(),
+                permission_mode: BotPermissionMode::WorktreeWrite,
+                ..Default::default()
+            });
+            saved.runtime.insert(id.into(), BotRuntimeState {
+                active_run_id: Some(format!("run-{id}")),
+                active_worktree_path: Some(root.display().to_string()),
+                active_worktree_project: Some(project.into()),
+                ..Default::default()
+            });
+        }
+        std::fs::write(tmp.path().join(BOTS_FILENAME), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let recovered = BotManager::load(tmp.path().to_owned(), TestHost::with_healthy_codex());
+        let items = recovered.list_needs_you(false).await.items;
+        assert_eq!(items.len(), 2);
+        for (id, project) in [("a", "docs"), ("b", "server")] {
+            let item = items.iter().find(|i| i.bot_id == id).unwrap();
+            assert_eq!(item.project.as_deref(), Some(project));
+        }
+    }
+
+    #[tokio::test]
     async fn active_worktree_is_durable_until_review_and_account_switch_blocks_launch() {
         let tmp = TempDirGuard::new("resume");
         let repo = tmp.path().join("repo");
@@ -3685,6 +3722,8 @@ mod tests {
         assert_eq!(recovered.get_bot(&id).await.unwrap().status, BotStatus::NeedsYou);
         let item = recovered.list_needs_you(false).await.items.remove(0);
         assert_eq!(item.run_id, run_id);
+        assert_eq!(item.project.as_deref(), Some("repo"));
+        assert!(recovered.inner.state.lock().await.bots_file.runtime[&id].active_worktree_project.is_none());
         assert_eq!(item.expires_at, Some(item.created_at + chrono::Duration::hours(24)));
         assert!(item.expected_gitfile.is_none());
         assert_eq!(recovered.inner.state.lock().await.bots_file.needs_you[0].expected_gitfile,
@@ -3698,6 +3737,7 @@ mod tests {
         std::fs::write(repo.join("finish"), "").unwrap();
         wait_for_idle().await;
         assert!(mgr.inner.state.lock().await.bots_file.runtime[&id].active_worktree_path.is_none());
+        assert!(mgr.inner.state.lock().await.bots_file.runtime[&id].active_worktree_project.is_none());
         assert!(mgr.in_use_worktree_paths().contains(&root));
     }
 

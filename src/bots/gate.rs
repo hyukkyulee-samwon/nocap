@@ -1562,6 +1562,13 @@ mod tests {
         store_ok.accounts[0].windows[0].remaining_percent = Some(20.0);
         assert!(evaluate_gate(&bot, &default_ctx(&store_ok, &[])).admitted);
 
+        // A depleted session makes remaining_pct the pool minimum despite 85% weekly.
+        store_ok.accounts[0].windows[0] = session_5h_window("five_hour", 0.0, Some(now() + Duration::hours(2)));
+        let depleted = evaluate_gate(&bot, &default_ctx(&store_ok, &[]));
+        assert!(!depleted.admitted);
+        assert_eq!(depleted.candidates[0].remaining_pct, Some(0.0));
+        assert_eq!(depleted.candidates[0].session_5h_remaining_pct, Some(0.0));
+
         // WeeklyOnly Claude Ultra & Codex Pro Max skip 5h headroom even when manual-session is 5%
         let claude_ultra = make_account(
             "claude-ultra",

@@ -2995,7 +2995,7 @@ impl HarnessManager {
         // The source may have been unshared during the provider handshake.
         let launched = launched.and_then(|()| remote_parent.as_deref().map_or(Ok(()), |id| self.ensure_visible(id)));
         if let Err(e) = launched {
-            let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
+            let _ = Self::local(self.inner.clone()).discard(&id, &epoch, false).await;
             return Err(e);
         }
         // Claude and Antigravity do their handshake after insertion, before the history is copied.
@@ -3016,19 +3016,30 @@ impl HarnessManager {
         self.schedule_persist();
         drop(codex_guard);
         if let Some(prompt) = prompt && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await {
-            let _ = Self::local(self.inner.clone()).discard(&id, &epoch).await;
+            let _ = Self::local(self.inner.clone()).discard(&id, &epoch, false).await;
             return Err(e);
         }
         self.summary(&id)
     }
 
-    async fn discard(&self, id: &str, epoch: &str) -> Result<()> {
+    async fn discard(&self, id: &str, epoch: &str, only_empty: bool) -> Result<()> {
         let current = self.summary(id)?;
         if current.epoch != epoch { return Err("thread_not_found".into()); }
-        if api_agent::enabled(&current.settings) { self.stop_native_turn(id).await; }
+        if !only_empty && api_agent::enabled(&current.settings) { self.stop_native_turn(id).await; }
         let pipe = {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r) && r.state.snapshot.epoch == epoch).ok_or("thread_not_found")?;
+            // Check after queued starts and under the same lock that marks the chat closing.
+            if only_empty {
+                let snap = &r.state.snapshot;
+                let t = &snap.thread;
+                if t.status != ThreadRunStatus::Idle || t.active_turn_id.is_some() || t.pending_approval_count != 0
+                    || !snap.pending_approvals.is_empty() || !snap.items.is_empty() || !r.has_no_turn()
+                    || t.interrupted_reason.is_some() || t.last_error.is_some()
+                {
+                    return Err("close_confirmation_required".into());
+                }
+            }
             r.closing = true;
             let pipe = lock(&self.inner.children).get(&r.generation).cloned();
             if let Some(pipe) = &pipe {
@@ -3060,13 +3071,13 @@ impl HarnessManager {
         Ok(())
     }
 
-    pub async fn close_thread(&self, id: &str) -> Result<()> { self.close_command(id, &uid()).await }
+    pub async fn close_thread(&self, id: &str) -> Result<()> { self.close_command(id, &uid(), None).await }
 
-    async fn close_command(&self, id: &str, cmd: &str) -> Result<()> {
+    async fn close_command(&self, id: &str, cmd: &str, empty_epoch: Option<&str>) -> Result<()> {
         self.require_write()?;
         let rx = {
             let mut commands = lock(&self.inner.global_commands);
-            let (rx, tx) = commands.reserve(cmd, json!(["close", self.is_remote(), id]).to_string())?;
+            let (rx, tx) = commands.reserve(cmd, json!(["close", self.is_remote(), id, empty_epoch]).to_string())?;
             if let Some(tx) = tx {
                 let threads = self.threads();
                 let Some(thread) = threads.get(id).filter(|r| self.visible(r)) else {
@@ -3077,9 +3088,11 @@ impl HarnessManager {
                     commands.release(cmd);
                     return Err("thread_initializing".into());
                 }
-                let (m, tid, epoch) = (self.clone(), id.to_owned(), thread.state.snapshot.epoch.clone());
+                let (m, tid) = (self.clone(), id.to_owned());
+                let epoch = empty_epoch.unwrap_or(&thread.state.snapshot.epoch).to_owned();
+                let only_empty = empty_epoch.is_some();
                 if thread.job_tx().try_send(Box::pin(async move {
-                    let res = m.close_runtime(&tid, &epoch).await;
+                    let res = if only_empty { m.discard(&tid, &epoch, true).await } else { m.close_runtime(&tid, &epoch).await };
                     tx.send_replace(Some(res.map(|()| Receipt::Done)));
                 })).is_err() {
                     commands.release(cmd);
@@ -3098,7 +3111,7 @@ impl HarnessManager {
             let pipe = self.pipe(id)?;
             codex::call(&pipe, "turn/interrupt", json!({"threadId":id,"turnId":turn})).await?;
         }
-        self.discard(id, epoch).await
+        self.discard(id, epoch, false).await
     }
 
     fn start_reaper(&self) {
@@ -5087,6 +5100,37 @@ mod tests {
         m.threads_mut().get_mut(&id).unwrap().ready = true;
         id
     }
+
+    #[tokio::test]
+    async fn phone_can_close_only_an_untouched_chat_without_confirmation() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let phone = m.with_remote_scope(true, false);
+        let chat = || claude_chat(&m, ProviderSettings::default_for(Provider::Claude), None);
+        let close = |id: &str| serde_json::from_value::<WsClientMsg>(json!({
+            "op":"close_empty_thread", "command_id":uid(), "thread_id":id, "epoch":m.summary(id).unwrap().epoch
+        })).unwrap();
+        let id = chat();
+        assert_eq!(phone.close_command(&id, &uid(), Some("previous")).await.unwrap_err(), "thread_not_found");
+        assert!(matches!(ws::command(m.remote_only(), close(&id), None).await,
+            WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "permission_denied"));
+        assert!(matches!(ws::command(phone.clone(), close(&id), None).await, WsServerMsg::CommandAck { ok: true, .. }));
+        assert!(m.get_snapshot(&id).is_none());
+
+        let running = chat();
+        let stale = close(&running);
+        m.publish_event(&running, None, Payload::TurnStarted { turn_id: "turn".into(), model: None });
+        let resumed = chat();
+        m.publish_event(&resumed, None, Payload::ItemUpserted { item: item(uid(), None, ChatItemKind::Message, Value::Null) });
+        for (id, request) in [(&running, stale), (&resumed, close(&resumed))] {
+            assert!(matches!(ws::command(phone.clone(), request, None).await,
+                WsServerMsg::CommandAck { ok: false, error: Some(e), thread_id: Some(t), .. }
+                    if e == "close_confirmation_required" && &t == id));
+            assert!(m.get_snapshot(id).is_some());
+        }
+        assert_eq!(m.summary(&running).unwrap().active_turn_id.as_deref(), Some("turn"));
+        m.shutdown().await;
+    }
+
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", script]);

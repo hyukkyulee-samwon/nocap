@@ -596,7 +596,8 @@ fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
         | WsClientMsg::SteerTurn { command_id, thread_id, .. }
         | WsClientMsg::InterruptTurn { command_id, thread_id, .. }
         | WsClientMsg::UpdateSettings { command_id, thread_id, .. }
-        | WsClientMsg::CloseThread { command_id, thread_id } => Some((command_id.clone(), Some(thread_id.clone()))),
+        | WsClientMsg::CloseThread { command_id, thread_id }
+        | WsClientMsg::CloseEmptyThread { command_id, thread_id, .. } => Some((command_id.clone(), Some(thread_id.clone()))),
         _ => None,
     }
 }
@@ -636,7 +637,10 @@ pub(crate) async fn command(m: HarnessManager, cmd: WsClientMsg, resolve_attachm
             m.approval_command(&approval_id, resolution, &command_id).await.map(|()| (None, None))
         }
         WsClientMsg::CloseThread { thread_id, .. } => {
-            m.close_command(&thread_id, &command_id).await.map(|()| (tid.clone(), None))
+            m.close_command(&thread_id, &command_id, None).await.map(|()| (tid.clone(), None))
+        }
+        WsClientMsg::CloseEmptyThread { thread_id, epoch, .. } => {
+            m.close_command(&thread_id, &command_id, Some(&epoch)).await.map(|()| (tid.clone(), None))
         }
         _ => Err("invalid_command".into()),
     };

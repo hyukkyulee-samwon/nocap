@@ -3516,6 +3516,9 @@ fn validate_manual_start_5h_target(account: &AccountRecord, req_window_id: Optio
     if let Some(window) = idle.find(|(wid, _)| wid == id) { return Ok(window); }
     let window = account.windows.iter().find(|w| w.id == id).ok_or(Rejected("The requested window does not exist.", "요청한 창이 존재하지 않습니다."))?;
     if !is_primary_5h_window(window) { return Err(Rejected("The requested window does not support starting a 5h session.", "요청한 창은 시동 가능한 5시간 세션 창이 아닙니다.")); }
+    if account.provider == ProviderKind::Antigravity && providers::antigravity::start_pool(account, id).is_none() {
+        return Err(Rejected("Could not identify the model for this 5h timer.", "이 5시간 타이머에 사용할 모델을 확인할 수 없습니다."));
+    }
     if window.resets_at.is_some_and(|r| r > now) { return Err(Rejected("The requested 5h timer is already running.", "요청한 5h 타이머가 이미 실행 중입니다.")); }
     if providers::is_5h_window_idle(account, window, now) { return Err(Rejected("The weekly limit for this 5h window has been reached.", "해당 5h 창에 대응하는 주간 한도가 소진되었습니다.")); }
     Err(Rejected("The requested 5h window is not idle.", "요청한 5h 창은 현재 유휴 상태가 아닙니다."))
@@ -3632,8 +3635,12 @@ async fn post_start_5h_window(State(state): State<Arc<AppState>>, Path(id): Path
 
 async fn start_manual_window(state: &AppState, id: &str, req_window_id: Option<&str>) -> Result<(String, String), Start5hError> {
     let started = start_verified_5h_window(state, id, req_window_id, Start5hTrigger::Manual).await?;
-    state.notifier.timer_started(&started.account, &started.label);
-    Ok((started.via, started.label))
+    Ok(finish_manual_window(&state.notifier, started, state.store.snapshot_arc().await.notifications.enabled))
+}
+
+fn finish_manual_window(notifier: &Notifier, started: Started5hWindow, notifications_enabled: bool) -> (String, String) {
+    if notifications_enabled { notifier.timer_started(&started.account, &started.label); }
+    (started.via, started.label)
 }
 
 async fn patch_auto_start_5h(State(state): State<Arc<AppState>>, Json(req): Json<AutoStart5hSettings>) -> Resp {
@@ -5707,6 +5714,21 @@ mod manual_start_5h_tests {
     fn weekly(remaining: f64) -> QuotaWindow { window("seven_day", "Weekly (7d)", 604_800, remaining) }
 
     #[test]
+    fn manual_timer_success_respects_master_notifications() {
+        let alerts = Arc::new(harness::mobile_alerts::MobileAlertBus::default());
+        let notifier = Notifier::with_mobile_alerts(alerts.clone(), false);
+        for enabled in [false, true] {
+            let started = Started5hWindow {
+                account: account(ProviderKind::Claude, "Max 5x", vec![session()]),
+                via: "fixture".into(), label: "Session (5h)".into(), resets_at: Utc::now() + chrono::Duration::hours(5),
+            };
+            assert_eq!(finish_manual_window(&notifier, started, enabled), ("fixture".to_owned(), "Session (5h)".to_owned()));
+            assert_eq!(alerts.head_cursor().seq, u64::from(enabled));
+        }
+        assert_eq!(alerts.recent_alerts(1)[0].category, chat_protocol::MobileAlertCategory::QuotaReset);
+    }
+
+    #[test]
     fn start_errors_use_the_requested_language_without_promising_a_retry() {
         let now = Utc::now();
         let mut running = session();
@@ -5763,6 +5785,34 @@ mod manual_start_5h_tests {
         acc.windows[0].resets_at = None;
         acc.windows[0].remaining_percent = Some(40.0);
         assert!(validate_manual_start_5h_target(&acc, Some("five_hour"), now).unwrap_err().message("ko").contains("유휴 상태가 아닙니다"));
+    }
+
+    #[test]
+    fn antigravity_generic_session_ids_start_only_the_validated_pool() {
+        let now = Utc::now();
+        let gemini = "agy-0-0-session";
+        let claude = "agy-1-0-session";
+        let mut acc = account(ProviderKind::Antigravity, "AI Ultra", vec![
+            window(gemini, "Gemini Session (5h)", 18_000, 100.0),
+            window("agy-0-1-weekly", "Gemini Weekly (7d)", 604_800, 0.0),
+            window(claude, "Claude (3P) Session (5h)", 18_000, 100.0),
+            window("agy-1-1-weekly", "Claude (3P) Weekly (7d)", 604_800, 75.0),
+        ]);
+        for _ in 0..2 {
+            let (id, _) = validate_manual_start_5h_target(&acc, Some(claude), now).unwrap();
+            assert_eq!(providers::antigravity::start_pool(&acc, &id), Some("Claude"));
+            assert!(validate_manual_start_5h_target(&acc, Some(gemini), now).is_err());
+            acc.windows.reverse();
+        }
+        acc.windows[1].remaining_percent = Some(50.0);
+        let (id, _) = validate_manual_start_5h_target(&acc, Some(gemini), now).unwrap();
+        assert_eq!(providers::antigravity::start_pool(&acc, &id), Some("Gemini"));
+        for label in ["Session (5h)", "Gemini Claude Session (5h)"] {
+            acc.windows[2].label = label.into();
+            assert!(validate_manual_start_5h_target(&acc, Some(claude), now).is_err());
+        }
+        acc.windows[2].id = gemini.into();
+        assert!(validate_manual_start_5h_target(&acc, Some(gemini), now).is_err());
     }
 
     #[test]

@@ -480,6 +480,8 @@ pub struct BotRuntimeState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_worktree_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_worktree_project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_worktree_gitfile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_worktree_provider: Option<ProviderKind>,
@@ -642,6 +644,9 @@ pub struct NeedsYouItem {
     pub id: String,
     pub bot_id: String,
     pub bot_name: String,
+    /// Folder at dispatch time, since the bot can be edited while review is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub run_id: String,
     pub provider: ProviderKind,
     pub status: NeedsYouStatus,
@@ -673,6 +678,7 @@ impl Default for NeedsYouItem {
             id: String::new(),
             bot_id: String::new(),
             bot_name: String::new(),
+            project: None,
             run_id: String::new(),
             provider: ProviderKind::Codex,
             status: NeedsYouStatus::Pending,
@@ -1632,6 +1638,7 @@ mod tests {
             id: "ny-1".into(),
             bot_id: "bot-1".into(),
             bot_name: "Docs Drift".into(),
+            project: Some("docs".into()),
             run_id: "run-1".into(),
             provider: ProviderKind::Claude,
             status: NeedsYouStatus::Pending,
@@ -1666,6 +1673,7 @@ mod tests {
         assert_eq!(item_val["suggested_actions"][1]["style"], "danger");
         let item_back: NeedsYouItem = serde_json::from_value(item_val).unwrap();
         assert_eq!(item_back.id, "ny-1");
+        assert_eq!(item_back.project.as_deref(), Some("docs"));
         assert_eq!(item_back.suggested_actions.len(), 2);
 
         // UpdateBotRequest double-option semantics: omitted vs null vs value

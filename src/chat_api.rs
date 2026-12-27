@@ -469,12 +469,19 @@ async fn search_with_disk(
 
     // Live matches (including titles) may predate a sharing change during a long disk scan.
     if remote_only { thread_hits.retain(|id, _| harness.ensure_visible(id).is_ok()); }
-    let mut combined: Vec<(u32, RemoteSessionSearchHit)> = thread_hits.into_values().chain(session_hits).collect();
-    combined.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-            .then_with(|| b.1.match_count.cmp(&a.1.match_count))
-    });
+    // Only the current CLI's session is attached above. Compare instants before applying the result limit.
+    let mut combined: Vec<_> = thread_hits.into_values().chain(session_hits).map(|(score, mut hit)| {
+        let parse = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+        let mut date = hit.updated_at.as_deref().and_then(parse);
+        if hit.thread_id.is_some() && let Some(time) = hit.session.as_ref().and_then(|s| s.updated_at.as_deref())
+            && let Some(newer) = parse(time) && date.is_none_or(|old| newer > old)
+        {
+            hit.updated_at = Some(time.to_owned());
+            date = Some(newer);
+        }
+        (std::cmp::Reverse((score, date, hit.match_count)), hit)
+    }).collect();
+    combined.sort_by_key(|(rank, _)| *rank);
     let truncated = combined.len() > limit;
     let hits = combined.into_iter().take(limit).map(|(_, h)| h).collect();
     RemoteSessionSearchReply { query, hits, truncated }
@@ -754,6 +761,7 @@ impl RemoteBridge for AppRemoteBridge {
         Box::pin(async move { match self.state.upgrade() { Some(s) => project_cook_order(&s).await, None => Vec::new() } })
     }
     fn alert_head(&self) -> Bf<'_, AlertCursor> { Box::pin(async { self.harness.mobile_alerts().head_cursor() }) }
+    fn bot_decision_revision(&self) -> u64 { self.harness.mobile_alerts().bot_decision_revision() }
     fn recent_alerts(&self) -> Bf<'_, Vec<MobileAlert>> {
         Box::pin(async {
             let mut alerts = self.harness.mobile_alerts().recent_alerts(harness::mobile_alerts::HISTORY_LIMIT);
@@ -1237,6 +1245,8 @@ fn sanitize_remote_bot_run(mut rec: crate::bots::BotRunRecord) -> Value {
 }
 
 fn sanitize_remote_needs_you_item(mut item: crate::bots::NeedsYouItem) -> Value {
+    // A legacy worktree path identifies the repository, but loses the dispatch subdirectory.
+    item.project = item.project.as_deref().and_then(project_remote_folder_basename);
     let wt_folder = item.worktree_path.take().and_then(|p| project_remote_folder_basename(&p));
     item.bot_name = harness::mobile_alerts::public_text(&item.bot_name);
     item.title = harness::mobile_alerts::public_text(&item.title);
@@ -2882,6 +2892,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_breaks_score_ties_with_the_current_session_before_truncation() {
+        let root = temp_dir();
+        let mut a = search_thread("a", true, "review");
+        let mut b = search_thread("b", true, "review");
+        b.thread.updated_at = "2026-01-02T00:00:00Z".into();
+        b.thread.cli_sessions = vec![cli_session(Provider::Codex, LEFT_CODEX)];
+        let best = search_thread("best", true, "review");
+        for disk_wins in [false, true] {
+            if disk_wins { a.items.clear(); }
+            let manager = manager_with(&root, &[a.clone(), b.clone(), best.clone()]);
+            let query = RemoteSessionSearchQuery { q: "review".into(), provider: None, limit: Some(2) };
+            let reply = search_with_disk(&manager, query, true, false, move |_, _| {
+                let hit = |id: &str, provider, day, score| {
+                    let mut summary = session(id, Some(id), provider);
+                    summary.updated_at = format!("2026-01-{day:02}T00:00:00Z").parse().unwrap();
+                    crate::sessions::SessionSearchHit {
+                        summary, score, match_role: "user".into(), match_snippet: "review".into(), match_count: 1,
+                    }
+                };
+                use models::ProviderKind::{Claude, Codex};
+                vec![hit("best", Claude, 1, 140), hit("a", Claude, 3, if disk_wins { 131 } else { 100 }),
+                    hit("b", Claude, 1, 131), hit(LEFT_CODEX, Codex, 4, 131)]
+            }).await;
+            assert!(reply.truncated);
+            assert_eq!(reply.hits.iter().map(|h| h.thread_id.as_deref()).collect::<Vec<_>>(), [Some("live-best"), Some("live-a")]);
+            assert_eq!(reply.hits[1].updated_at.as_deref(), Some("2026-01-03T00:00:00+00:00"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn remote_search_drops_a_live_hit_unshared_during_the_disk_scan() {
         let root = temp_dir();
         let manager = manager_with(&root, &[search_thread("hidden", true, "private"), search_thread("shown", true, "public")]);
@@ -2989,6 +3030,34 @@ mod tests {
             }
             assert_eq!(remote_start_5h_error(Start5hError::AccountNotFound, lang).unwrap_err(), "account_not_found");
             assert_eq!(remote_start_5h_error(Start5hError::Provider("private fixture".into()), lang).unwrap_err(), "start_failed");
+        }
+    }
+
+    #[test]
+    fn idle_provider_timer_stays_startable_past_the_billing_date() {
+        use crate::{advisor, models::*};
+        use chrono::{Duration, Utc};
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"ending", "provider":"codex", "source":"o_auth", "enabled":true, "label":"Fixture", "credentials":{},
+            "billing":{"auto_renew":false,"next_renewal_date":"2030-01-01"},
+            "windows":[
+                {"id":"session","label":"Session (5h)","window_seconds":18000,"remaining_percent":100.0},
+                {"id":"weekly","label":"Weekly","window_seconds":604800,"remaining_percent":50.0}
+            ],
+            "manual_banked_resets":[{"id":"credit","label":"Weekly","expires_at":"2030-01-03T00:00:00Z","source":"manual"}]
+        })).unwrap();
+        let end = advisor::subscription_end_at(&account.billing, Utc::now()).unwrap();
+        let snap = PersistedStore { accounts: vec![account], ..Default::default() };
+        for seconds in [-1, 0, 60, 3600] {
+            let now = end + Duration::seconds(seconds);
+            let dash = advisor::build_dashboard_at(&snap, NewsSnapshot::default(), "en", now);
+            let days = dash.accounts[0].renewal_days_left;
+            let quotas = quota_projection::project(&snap, dash, Default::default(), None, None);
+            let card = &quotas.accounts[0];
+            assert_eq!(card.renewal_days_left, days);
+            assert_eq!(card.banked_resets.len(), 1);
+            assert_eq!(card.startable_window_ids, ["session"]);
+            assert!(crate::validate_manual_start_5h_target(&snap.accounts[0], Some("session"), now).is_ok());
         }
     }
 
@@ -3576,6 +3645,28 @@ mod tests {
         assert_eq!(recovery_error_status("permission_denied"), StatusCode::FORBIDDEN);
         assert_eq!(recovery_error_status("command_id_required"), StatusCode::BAD_REQUEST);
         assert_eq!(recovery_error_status("prompt_too_long"), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn remote_decisions_keep_the_original_project_without_sending_paths() {
+        for (id, project) in [("a", "docs"), ("b", "server")] {
+            let item = crate::bots::NeedsYouItem {
+                id: id.into(),
+                bot_id: format!("bot-{id}"),
+                bot_name: "Audit".into(),
+                project: Some(format!("/Users/private/repo/{project}")),
+                worktree_path: Some(format!("/Users/private/repo/.nocap-worktrees/{id}")),
+                ..Default::default()
+            };
+            let wire = sanitize_remote_needs_you_item(item);
+            assert_eq!(wire["project"], project);
+            assert_eq!(wire["worktree_folder"], id);
+            assert!(!wire.to_string().contains("/Users/private"));
+        }
+        let legacy = serde_json::from_value(json!({
+            "worktree_path": "/Users/private/repo/.nocap-worktrees/old"
+        })).unwrap();
+        assert!(sanitize_remote_needs_you_item(legacy).get("project").is_none());
     }
 
     #[test]

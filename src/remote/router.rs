@@ -27,6 +27,7 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>>;
     fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>>;
     fn alert_head(&self) -> BridgeFuture<'_, AlertCursor> { ready!(AlertCursor { stream_id: String::new(), seq: 0 }) }
+    fn bot_decision_revision(&self) -> u64 { 0 }
     fn recent_alerts(&self) -> BridgeFuture<'_, Vec<MobileAlert>> { ready!(Vec::new()) }
     fn quotas(&self, _: RemoteQuotasQuery) -> BridgeFuture<'_, Result<RemoteQuotas, String>> { ready!(Err("unavailable".into())) }
     fn refresh_quotas(&self, _: RemoteRefreshQuotasReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
@@ -402,6 +403,8 @@ struct BootstrapDevice { allow_approvals: bool, allow_write: bool, device_id: St
 #[derive(Serialize)]
 struct Bootstrap {
     alert_head: AlertCursor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_decision_revision: Option<u64>,
     capabilities: Vec<ProviderCapabilities>,
     cook_order: Vec<CookOrderProjection>,
     device: BootstrapDevice,
@@ -436,7 +439,9 @@ async fn bootstrap(State(s): S, Extension(device): Device, headers: HeaderMap) -
         _ => true,
     });
     if let Some(last) = recent_alerts.last() { alert_head.seq = alert_head.seq.max(last.seq); }
+    let revision = s.bridge.bot_decision_revision();
     let mut payload = Bootstrap {
+        bot_decision_revision: (revision != 0).then_some(revision),
         alert_head, capabilities, cook_order,
         device: BootstrapDevice { allow_approvals: device.allow_approvals, allow_write: device.allow_write, device_id: device.device_id },
         endpoints, recent_alerts, recent_cwds, recent_sessions, threads,
@@ -883,6 +888,7 @@ mod tests {
     fn payload() -> Bootstrap {
         Bootstrap {
             alert_head: AlertCursor { stream_id: "s1".into(), seq: 1 },
+            bot_decision_revision: None,
             capabilities: vec![parse(json!({
                 "provider": "claude", "available": true, "surface": "claude_stream_json", "supports_streaming": true,
                 "supports_steer": true, "supports_interrupt": true, "supports_approvals": true, "supports_live_settings": true,
@@ -939,6 +945,7 @@ mod tests {
                 "title": "", "body": "", "target": { "kind": "quotas" },
             }))),
             |p| p.alert_head.seq += 1,
+            |p| p.bot_decision_revision = Some(1),
             |p| p.endpoints.push("https://fixture.invalid".into()),
             |p| p.device.allow_write = true,
             |p| p.device.allow_approvals = true,
