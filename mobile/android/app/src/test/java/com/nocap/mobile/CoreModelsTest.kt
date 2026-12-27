@@ -54,6 +54,7 @@ import com.nocap.mobile.ui.TapeStep
 import com.nocap.mobile.ui.outputPreview
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.SettingsRules
+import com.nocap.mobile.ui.TabWidthRules
 import com.nocap.mobile.ui.StepStyle
 import com.nocap.mobile.ui.ToolCallRules
 import com.nocap.mobile.ui.ToolView
@@ -2093,5 +2094,21 @@ class CoreModelsTest {
         assertFalse(isCodexActiveWriterError("thread_already_open"))
         assertFalse(isCodexActiveWriterError("network timeout"))
         assertFalse(isCodexActiveWriterError(null))
+    }
+
+    @Test
+    fun aTabWithACountTakesRoomFromShortTabsInsteadOfCuttingItsLabel() {
+        // Inbox, Projects with a count, Quotas, Bots
+        val needs = listOf(70, 101, 48, 48)
+        assertEquals(listOf(90, 90, 90, 90), TabWidthRules.widths(listOf(48, 58, 48, 48), 360, slack = 8))
+        assertEquals(listOf(84, 109, 84, 83), TabWidthRules.widths(needs, 360, slack = 8))
+        assertEquals("no room for slack", listOf(70, 101, 60, 59), TabWidthRules.widths(needs, 290, slack = 8))
+        assertEquals("too narrow for all", listOf(52, 75, 35, 35), TabWidthRules.widths(needs, 200, slack = 8))
+        for (space in 0..700) {
+            val widths = TabWidthRules.widths(needs, space, slack = 8)
+            if (space < needs.sum()) assertTrue("$space", widths.sum() <= space)
+            else assertTrue("$space", widths.sum() == space && widths.zip(needs).all { (width, need) -> width >= need })
+        }
+        assertEquals(emptyList<Int>(), TabWidthRules.widths(emptyList(), 100, slack = 8))
     }
 }

@@ -1268,3 +1268,31 @@ internal object SearchHighlightRules {
         return merged
     }
 }
+
+internal object TabWidthRules {
+    /**
+     * Equal widths while every tab fits. A tab that needs more, for a count next to its label, takes it from tabs with
+     * room to spare. [slack] is extra room for each tab, dropped when space is short. Only when even the bare [needs]
+     * do not fit does every tab shrink.
+     */
+    fun widths(needs: List<Int>, available: Int, slack: Int = 0): List<Int> {
+        val space = available.coerceAtLeast(0)
+        val total = needs.sum()
+        if (total > space) return needs.map { (it.toLong() * space / total).toInt() }
+        val widths = needs.map { if (total + slack * needs.size <= space) it + slack else it }.toMutableList()
+        var open = needs.indices.toList()
+        var left = space
+        while (open.isNotEmpty()) {
+            val share = left / open.size
+            val (wide, rest) = open.partition { widths[it] > share }
+            if (wide.isEmpty()) {
+                val extra = left % open.size
+                open.forEachIndexed { i, tab -> widths[tab] = share + if (i < extra) 1 else 0 }
+                break
+            }
+            left -= wide.sumOf { widths[it] }
+            open = rest
+        }
+        return widths
+    }
+}

@@ -69,6 +69,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -90,6 +91,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -1299,10 +1301,10 @@ private fun SegmentedTabs(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(modifier.fillMaxWidth(), shape = RoundedCornerShape(11.dp), color = if (dark) colors.surfaceContainerLow else colors.surfaceVariant) {
-        Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Layout(modifier = Modifier.padding(3.dp), content = {
             for ((index, label) in listOf(R.string.tab_inbox, R.string.tab_projects, R.string.tab_quotas, R.string.tab_bots).withIndex()) {
                 val chosen = index == selected
-                Surface(selected = chosen, onClick = { onSelect(index) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                Surface(selected = chosen, onClick = { onSelect(index) }, shape = RoundedCornerShape(8.dp),
                     color = if (!chosen) Color.Transparent else if (dark) colors.surfaceContainerHigh else colors.surface,
                     contentColor = if (chosen) colors.onSurface else colors.onSurfaceVariant,
                     border = if (chosen) BorderStroke(1.dp, colors.outlineVariant) else null) {
@@ -1333,6 +1335,15 @@ private fun SegmentedTabs(
                         }
                     }
                 }
+            }
+        }) { tabs, limits ->
+            val gap = 4.dp.roundToPx()
+            val widths = TabWidthRules.widths(tabs.map { it.maxIntrinsicWidth(Constraints.Infinity) },
+                limits.maxWidth - gap * (tabs.size - 1), slack = 8.dp.roundToPx())
+            val placed = tabs.mapIndexed { i, tab -> tab.measure(Constraints.fixedWidth(widths[i])) }
+            layout(limits.maxWidth, placed.maxOf { it.height }) {
+                var x = 0
+                for (tab in placed) { tab.placeRelative(x, 0); x += tab.width + gap }
             }
         }
     }
