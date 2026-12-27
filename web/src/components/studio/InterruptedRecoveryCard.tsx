@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { api, HttpError } from '../../api';
 import type { HarnessThreadSummary, ThreadRecoveryReply } from '../../types';
+import { useLatest } from '../modalShared';
 import { HardwareLed, ToneChip } from '../InstrumentPrimitives';
 import { ProviderMark } from './ProviderControlsBar';
 
@@ -114,6 +115,7 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
   onDismissed,
   onToast,
 }: InterruptedRecoveryCardProps) {
+  const privacyRef = useLatest(privacy);
   const promptFieldId = useId();
   const gitRegionId = useId();
   const mountedRef = useRef(true);
@@ -129,9 +131,10 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
   const [gitOpen, setGitOpen] = useState(false);
   const [prompt, setPrompt] = useState(DEFAULT_RESUME_PROMPT);
   const [promptEdited, setPromptEdited] = useState(false);
+  const [promptFocused, setPromptFocused] = useState(false);
   const promptEditedRef = useRef(false);
   const [actionBusy, setActionBusy] = useState<'recover' | 'dismiss' | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<unknown>(null);
   const actionLockRef = useRef(false);
 
   // Reset per-thread local edits when switching threads.
@@ -180,6 +183,7 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
   const canResumeNative = context?.can_resume_native ?? Boolean(thread.native_resume_id);
   const apiCreditMode = Boolean(thread.settings.api_credit_account_id);
   const locked = disabled || actionBusy !== null;
+  const hiddenEdit = privacy && promptEdited && !promptFocused;
 
   const workspace = !privacy ? context?.workspace ?? null : null;
   const statusLines = workspace?.git_status_short ?? [];
@@ -204,14 +208,14 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
       onToast(L(ko, 'Resuming interrupted session…', '중단된 세션을 이어서 실행합니다…'));
       onRecovered(reply.turn_id ?? undefined);
     } catch (err) {
-      const msg = formatRecoveryError(err, ko, privacy);
-      if (mountedRef.current) setActionError(msg);
+      const msg = formatRecoveryError(err, ko, privacyRef.current);
+      if (mountedRef.current) setActionError(err);
       onToast(msg);
     } finally {
       actionLockRef.current = false;
       if (mountedRef.current) setActionBusy(null);
     }
-  }, [locked, prompt, suggestedPrompt, thread.thread_id, ko, privacy, onToast, onRecovered]);
+  }, [locked, prompt, suggestedPrompt, thread.thread_id, ko, privacyRef, onToast, onRecovered]);
 
   const handleDismiss = useCallback(async () => {
     if (locked || actionLockRef.current) return;
@@ -223,14 +227,14 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
       onToast(L(ko, 'Dismissed interrupted session notice.', '중단 복구 안내를 닫았습니다.'));
       onDismissed();
     } catch (err) {
-      const msg = formatRecoveryError(err, ko, privacy);
-      if (mountedRef.current) setActionError(msg);
+      const msg = formatRecoveryError(err, ko, privacyRef.current);
+      if (mountedRef.current) setActionError(err);
       onToast(msg);
     } finally {
       actionLockRef.current = false;
       if (mountedRef.current) setActionBusy(null);
     }
-  }, [locked, thread.thread_id, ko, privacy, onToast, onDismissed]);
+  }, [locked, thread.thread_id, ko, privacyRef, onToast, onDismissed]);
 
   return (
     <section
@@ -408,8 +412,11 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
             id={promptFieldId}
             rows={2}
             disabled={locked}
-            value={prompt}
+            value={hiddenEdit ? '••••••' : prompt}
+            onFocus={() => setPromptFocused(true)}
+            onBlur={() => setPromptFocused(false)}
             onChange={e => {
+              if (hiddenEdit) return;
               promptEditedRef.current = true;
               setPrompt(e.target.value);
               setPromptEdited(true);
@@ -419,10 +426,10 @@ export const InterruptedRecoveryCard = memo(function InterruptedRecoveryCard({
           />
         </div>
 
-        {actionError && (
+        {actionError !== null && (
           <p role="alert" className="flex items-center gap-1.5 rounded-[6px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1.5 text-xs text-[var(--danger-ink)]">
             <AlertTriangle size={13} className="shrink-0" aria-hidden="true" />
-            <span>{actionError}</span>
+            <span>{formatRecoveryError(actionError, ko, privacy)}</span>
           </p>
         )}
       </div>

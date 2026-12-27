@@ -106,6 +106,24 @@ fn local_end_of_day_utc(iso: &str) -> Option<DateTime<Utc>> {
     NaiveDate::parse_from_str(iso.trim(), "%Y-%m-%d").ok().and_then(local_end_of_day_utc_date)
 }
 
+pub(crate) fn subscription_end_at(billing: &BillingInfo, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if billing.auto_renew { return None; }
+    compute_next_renewal(billing, now.with_timezone(&Local).date_naive()).0.and_then(local_end_of_day_utc_date)
+}
+
+// Manual credits can have a previous dashboard's cutoff saved with them. Recompute from billing.
+pub(crate) fn banked_deadline(acc: &AccountRecord, credit: &BankedResetCredit, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if acc.provider == ProviderKind::Claude {
+        return credit.expires_at.into_iter().chain(subscription_end_at(&acc.billing, now)).min();
+    }
+    credit.expires_at
+}
+
+// Cancellation can shorten the usable window, but never authorizes spending a credit earlier.
+pub(crate) fn banked_auto_trigger(credit: &BankedResetCredit, lead: u32, deadline: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    credit.expires_at?.checked_sub_signed(chrono::Duration::minutes(i64::from(lead))).filter(|t| *t < deadline)
+}
+
 fn timeline_event(id: String, kind: &str, at: DateTime<Utc>, days: f64) -> TimelineEvent {
     TimelineEvent {
         id, kind: kind.into(), at, days_from_now: round1(days),

@@ -1,7 +1,7 @@
 use crate::advisor::format_local_reset_ko_en;
 use crate::harness::mobile_alerts::MobileAlertBus;
 use crate::models::{
-    AccountRecord, AccountSource, AutoRedeemBankedSettings, DashboardResponse,
+    AccountRecord, AccountSource, AutoRedeemBankedSettings, BankedResetCredit, DashboardResponse,
     NotificationSettings, ProviderKind, PublicAccount, Session5hMode, UpcomingGlobalReset,
     is_aggregate_weekly_window, is_auth_error, is_primary_5h_window,
 };
@@ -627,6 +627,23 @@ pub fn init_history_store(store: Arc<NotificationHistoryStore>) {
     }
 }
 
+// Labels can be identical or change when a grant is used. Only an opaque id goes to the shell.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub(crate) struct ResetNotice {
+    id: String,
+    outcome: bool,
+}
+
+impl ResetNotice {
+    pub(crate) fn new(account: &AccountRecord, credit: &BankedResetCredit, outcome: bool) -> Self {
+        use sha2::{Digest, Sha256};
+        // Claude's per-row id includes a list index that moves when another grant expires.
+        let key = crate::auto_redeem_credit_key(account, credit).unwrap_or_else(||
+            format!("{}\0{}\0{}\0{}", account.provider.as_str(), account.id, credit.source, credit.id));
+        Self { id: format!("{:x}", Sha256::digest(key)), outcome }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingNotification {
     pub id: String,
@@ -635,12 +652,14 @@ pub struct PendingNotification {
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_target: Option<NotificationSessionTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset: Option<ResetNotice>,
 }
 
 #[derive(Default)]
 struct PendingQueue {
     items: VecDeque<PendingNotification>,
-    recent: HashMap<(String, String, String), Instant>,
+    recent: HashMap<(String, String, String, Option<ResetNotice>), Instant>,
 }
 
 const QUEUE_LIMIT: usize = 20;
@@ -653,35 +672,15 @@ fn pending_queue() -> &'static StdMutex<PendingQueue> {
 }
 
 pub fn enqueue_notification(title: &str, body: &str, action: &str) {
-    enqueue_notification_with_target(title, body, action, None, true);
+    enqueue_notification_with_target(title, body, action, None, None, true);
 }
 
 pub fn enqueue_session_notification(title: &str, body: &str, target: NotificationSessionTarget) {
-    enqueue_notification_with_target(title, body, "open_session_chat", Some(target), true);
+    enqueue_notification_with_target(title, body, "open_session_chat", Some(target), None, true);
 }
 
-fn is_auto_redeem_outcome_title(title: &str) -> bool {
-    title.contains("리셋권")
-        && (title.contains("자동 사용 완료")
-            || title.contains("자동 사용 실패")
-            || title.contains("자동 사용 건너뜀")
-            || title.contains("자동 사용 놓침"))
-}
-
-fn is_auto_redeem_pre_alert_title(title: &str) -> bool {
-    title.contains("리셋권")
-        && (title.contains("뒤 자동 사용")
-            || title.contains("자동 사용 1시간 전")
-            || title.contains("자동 사용 15분 전")
-            || title.contains("자동 사용 5분 전")
-            || title.contains("자동 사용 1분 전")
-            || title.contains("뒤 만료"))
-}
-
-fn auto_redeem_account_label(body: &str) -> Option<&str> {
-    body.split_once(" — ")
-        .map(|(label, _)| label.trim())
-        .filter(|label| !label.is_empty())
+fn enqueue_reset_notification(reset: ResetNotice, title: &str, body: &str) {
+    enqueue_notification_with_target(title, body, "open_dashboard", None, Some(reset), true);
 }
 
 fn enqueue_notification_with_target(
@@ -689,6 +688,7 @@ fn enqueue_notification_with_target(
     body: &str,
     action: &str,
     session_target: Option<NotificationSessionTarget>,
+    reset: Option<ResetNotice>,
     dedup: bool,
 ) {
     let emitted = {
@@ -697,7 +697,7 @@ fn enqueue_notification_with_target(
         if q.recent.len() > 64 {
             q.recent.retain(|_, t| now.duration_since(*t) < BURST_DEDUP_WINDOW);
         }
-        let key = (action.to_owned(), title.to_owned(), body.to_owned());
+        let key = (action.to_owned(), title.to_owned(), body.to_owned(), reset.clone());
         if dedup && q.recent.get(&key).is_some_and(|t| now.duration_since(*t) < BURST_DEDUP_WINDOW) {
             None
         } else {
@@ -705,21 +705,11 @@ fn enqueue_notification_with_target(
             if dedup {
                 q.recent.insert(key, now);
             }
-            if is_auto_redeem_outcome_title(title) {
-                let provider_tag = title.rsplit(" · ").next().unwrap_or("").trim();
-                let account_label = auto_redeem_account_label(body);
-                q.items.retain(|item| {
-                    let same_provider = provider_tag.is_empty() || item.title.contains(provider_tag);
-                    let same_account = match (account_label, auto_redeem_account_label(&item.body)) {
-                        (Some(out_acc), Some(item_acc)) => out_acc == item_acc,
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    !(is_auto_redeem_pre_alert_title(&item.title) && same_provider && same_account)
-                });
+            if let Some(outcome) = reset.as_ref().filter(|r| r.outcome) {
+                q.items.retain(|item| item.reset.as_ref().is_none_or(|r| r.outcome || r.id != outcome.id));
             }
             if q.items.len() >= QUEUE_LIMIT {
-                let evict_idx = q.items.iter().position(|n| !is_auto_redeem_outcome_title(&n.title)).unwrap_or(0);
+                let evict_idx = q.items.iter().position(|n| n.reset.as_ref().is_none_or(|r| !r.outcome)).unwrap_or(0);
                 q.items.remove(evict_idx);
             }
             q.items.push_back(PendingNotification {
@@ -728,6 +718,7 @@ fn enqueue_notification_with_target(
                 body: body.to_owned(),
                 action: action.to_owned(),
                 session_target: session_target.clone(),
+                reset,
             });
             Some((id, session_target))
         }
@@ -751,20 +742,23 @@ fn enqueue_notification_with_target(
     }
 }
 
-/// Coalesces large same-tick bursts (e.g. wake-from-sleep) into 2 individual alerts + 1 summary,
-/// keeping banked-reset / auto-redeem alerts prioritized so they are never collapsed.
+/// Preserve every banked-reset body, including its account and credit. Summarize only ordinary alerts.
 fn coalesce_alerts(alerts: Vec<(String, String)>) -> Vec<(String, String)> {
     if alerts.len() <= BATCH_COALESCE_LIMIT {
         return alerts;
     }
     let (mut priority, normal): (Vec<_>, Vec<_>) = alerts.into_iter().partition(|(t, _)| t.contains("리셋권"));
-    priority.extend(normal);
-    let mut iter = priority.into_iter();
-    let mut out: Vec<(String, String)> = iter.by_ref().take(2).collect();
-    let rest: Vec<(String, String)> = iter.collect();
-    let summary = rest.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" · ");
-    out.push((format!("🔔 nocap 추가 알림 {}건", rest.len()), summary));
-    out
+    let keep = (BATCH_COALESCE_LIMIT - 1).saturating_sub(priority.len());
+    if normal.len() <= keep + 1 {
+        priority.extend(normal);
+    } else {
+        let mut rest = normal.into_iter();
+        priority.extend(rest.by_ref().take(keep));
+        let count = rest.len();
+        let summary = rest.map(|(t, _)| t).collect::<Vec<_>>().join(" · ");
+        priority.push((format!("🔔 nocap 추가 알림 {count}건"), summary));
+    }
+    priority
 }
 
 /// Drops notifications for `action` that no client has fetched yet. The history entry stays.
@@ -789,24 +783,24 @@ struct NotifierState {
     prev_extra_credits: HashMap<String, f64>,
 }
 
-fn sent_key_belongs_to_account(key: &str, id: &str) -> bool {
-    let matches_sep = |prefix: &str, sep: &str| {
-        key.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(id)).is_some_and(|tail| tail.starts_with(sep))
-    };
-    key.strip_prefix("extra-credits-burn-") == Some(id)
-        || key.strip_prefix("priority-top-") == Some(id)
-        || matches_sep("recovery-", "::")
-        || matches_sep("banked-grant-", "-")
-        || matches_sep("banked-24h-", "-")
-        || matches_sep("banked-auto-pre-", "-")
-        || matches_sep("banked-auto-missed-", "-")
-        || matches_sep("banked-exp-pre-", "-")
-        || matches_sep("sub-end-", "-")
-        || matches_sep("renewal-", "-")
-        || matches_sep("perk-credit-", "-")
-        || matches_sep("countdown-", "-")
-        || matches_sep("evap-5h-", "-")
-        || matches_sep("evap-7d-", "-")
+// Match the longest known id so that "local-2" never inherits or loses "local" alerts.
+fn sent_account<'a>(key: &str, known: &'a HashSet<String>) -> Option<(&'static str, &'a str)> {
+    for prefix in [
+        "extra-credits-burn-", "priority-top-", "recovery-", "banked-grant-", "banked-24h-",
+        "banked-auto-pre-", "banked-auto-missed-", "banked-exp-pre-", "sub-end-", "renewal-",
+        "perk-credit-", "countdown-", "evap-5h-", "evap-7d-",
+    ] {
+        let Some(rest) = key.strip_prefix(prefix) else { continue };
+        let id = known.iter().map(String::as_str).filter(|id| {
+            rest.strip_prefix(*id).is_some_and(|tail| match prefix {
+                "extra-credits-burn-" | "priority-top-" => tail.is_empty(),
+                "recovery-" => tail.starts_with("::"),
+                _ => tail.starts_with('-'),
+            })
+        }).max_by_key(|id| id.len())?;
+        return Some((prefix, id));
+    }
+    None
 }
 
 impl NotifierState {
@@ -816,6 +810,7 @@ impl NotifierState {
             if !self.known_accounts.contains(id) { self.known_accounts.insert(id.to_owned()); }
         }
         if deleted.is_empty() { return; }
+        self.sent.retain(|k, _| sent_account(k, &self.known_accounts).is_none_or(|(_, id)| live.contains(id)));
         for id in &deleted { self.known_accounts.remove(id); }
         self.prev_session.retain(|(aid, _), _| live.contains(aid.as_str()));
         self.prev_weekly.retain(|k, _| k.split_once("::").is_some_and(|(aid, _)| live.contains(aid)));
@@ -824,7 +819,6 @@ impl NotifierState {
         if self.prev_top_rec.as_ref().is_some_and(|(id, _)| !live.contains(id.as_str())) {
             self.prev_top_rec = None;
         }
-        self.sent.retain(|k, _| !deleted.iter().any(|id| sent_key_belongs_to_account(k, id)));
     }
 
     fn should_fire(&mut self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
@@ -872,6 +866,24 @@ impl Notifier {
         Self { mobile, state: StdMutex::default() }
     }
 
+    // Both timer ticks and dashboard refreshes prune removed ids. Move cooldowns before either runs.
+    pub(crate) fn move_account_cooldowns(&self, moves: &HashMap<String, String>) {
+        if moves.is_empty() { return; }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !moves.keys().any(|old| st.known_accounts.contains(old)) { return; }
+        if let Some((id, _)) = &mut st.prev_top_rec && let Some(new) = moves.get(id) { id.clone_from(new); }
+        for (key, at) in std::mem::take(&mut st.sent) {
+            let key = match sent_account(&key, &st.known_accounts) {
+                Some((prefix, old)) if moves.contains_key(old) => {
+                    format!("{prefix}{}{}", moves[old], &key[prefix.len() + old.len()..])
+                }
+                _ => key,
+            };
+            let last = st.sent.entry(key).or_insert(at);
+            *last = (*last).max(at);
+        }
+    }
+
     fn publish_quota(&self, provider: Option<ProviderKind>, title: &str, body: &str) {
         self.mobile.publish(MobileAlertCategory::QuotaReset, provider.map(crate::chat_api::map_provider), title, body, MobileAlertTarget::Quotas);
     }
@@ -882,9 +894,9 @@ impl Notifier {
 
     /// Emit an auto-redeem lifecycle alert to ALL delivery channels:
     /// MobileAlertBus (Android push), macOS notification queue, Notification History, and Telegram.
-    pub fn auto_redeem_event(&self, provider: ProviderKind, title: &str, body: &str) {
+    pub(crate) fn auto_redeem_event(&self, provider: ProviderKind, title: &str, body: &str, reset: ResetNotice) {
         self.publish_quota(Some(provider), title, body);
-        enqueue_notification(title, body, "open_dashboard");
+        enqueue_reset_notification(reset, title, body);
     }
 
     fn quota_alert(&self, provider: ProviderKind, title: String, body: String) -> (String, String) {
@@ -898,6 +910,7 @@ impl Notifier {
             "nocap 알림 테스트",
             "글로벌 리셋 예고, 소진 1순위 변경, 리셋권 만료, 서비스 장애 알림을 이렇게 바로 받습니다.",
             "open_dashboard",
+            None,
             None,
             false,
         );
@@ -1163,20 +1176,20 @@ impl Notifier {
         finalized_redeem_keys: &HashSet<String>,
         settings: &NotificationSettings,
     ) -> Vec<String> {
-        let (notifications, refresh_ids) = self.evaluate_reset_timers_at(
-            accounts,
-            upcoming_resets,
-            auto_redeem,
-            finalized_redeem_keys,
-            settings,
-            Utc::now(),
+        let mut banked = Vec::new();
+        let (notifications, refresh_ids) = self.collect_reset_timers(
+            accounts, upcoming_resets, auto_redeem, finalized_redeem_keys, settings, Utc::now(), &mut banked,
         );
         for (title, body) in coalesce_alerts(notifications) {
             enqueue_notification(&title, &body, "open_dashboard");
         }
+        for (reset, (title, body)) in banked {
+            enqueue_reset_notification(reset, &title, &body);
+        }
         refresh_ids
     }
 
+    #[cfg(test)]
     pub(crate) fn evaluate_reset_timers_at(
         &self,
         accounts: &[AccountRecord],
@@ -1185,6 +1198,25 @@ impl Notifier {
         finalized_redeem_keys: &HashSet<String>,
         settings: &NotificationSettings,
         now: DateTime<Utc>,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let mut banked = Vec::new();
+        let (mut fired, refresh) = self.collect_reset_timers(
+            accounts, upcoming_resets, auto_redeem, finalized_redeem_keys, settings, now, &mut banked,
+        );
+        fired.extend(banked.into_iter().map(|(_, alert)| alert));
+        (fired, refresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_reset_timers(
+        &self,
+        accounts: &[AccountRecord],
+        upcoming_resets: &[UpcomingGlobalReset],
+        auto_redeem: &AutoRedeemBankedSettings,
+        finalized_redeem_keys: &HashSet<String>,
+        settings: &NotificationSettings,
+        now: DateTime<Utc>,
+        banked: &mut Vec<(ResetNotice, (String, String))>,
     ) -> (Vec<(String, String)>, Vec<String>) {
         self.mobile.set_session_done_enabled(settings.enabled && settings.session_done);
         if !settings.enabled {
@@ -1235,7 +1267,7 @@ impl Notifier {
                 }
             }
 
-            self.eval_banked_reset_countdown(&mut st, acc, auto_redeem, finalized_redeem_keys, settings.banked_expiry_24h, now, &mut fired);
+            self.eval_banked_reset_countdown(&mut st, acc, auto_redeem, finalized_redeem_keys, settings.banked_expiry_24h, now, banked);
         }
         if settings.codex_reset_signal {
             for ur in upcoming_resets.iter().filter(|u| u.confidence >= 70) {
@@ -1259,20 +1291,21 @@ impl Notifier {
         finalized_redeem_keys: &HashSet<String>,
         manual_expiry_enabled: bool,
         now: DateTime<Utc>,
-        fired: &mut Vec<(String, String)>,
+        fired: &mut Vec<(ResetNotice, (String, String))>,
     ) {
         let provider = acc.provider.display_name();
         let lead = auto_redeem.normalized_lead_minutes();
         let auto_enabled_for_acc = acc.source != AccountSource::Manual && auto_redeem.provider_enabled(acc.provider);
 
-        let mut credits: Vec<(&crate::models::BankedResetCredit, bool)> = acc.api_banked_resets.iter().map(|c| (c, true))
+        let mut credits: Vec<_> = acc.api_banked_resets.iter().map(|c| (c, true))
             .chain(acc.manual_banked_resets.iter().map(|c| (c, false)))
+            .filter_map(|(c, api)| Some((crate::advisor::banked_deadline(acc, c, now)?, c, api)))
             .collect();
-        credits.sort_by_key(|(c, _)| c.effective_expires_at.or(c.expires_at));
+        credits.sort_by_key(|(exp, ..)| *exp);
 
-        for (credit, is_api) in credits {
-            let Some(exp) = credit.effective_expires_at.or(credit.expires_at) else { continue };
+        for (exp, credit, is_api) in credits {
             let cid = credit.id.trim();
+            let trigger = crate::advisor::banked_auto_trigger(credit, lead, exp);
             let auto_key = (is_api && auto_enabled_for_acc)
                 .then(|| crate::auto_redeem_credit_key(acc, credit))
                 .flatten();
@@ -1281,22 +1314,22 @@ impl Notifier {
             }
 
             if exp <= now {
-                if auto_key.is_some() && (now - exp) <= Duration::hours(6) {
+                if auto_key.is_some() && trigger.is_some() && (now - exp) <= Duration::hours(6) {
                     let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
                     let bucket = (exp.timestamp() + 300) / 600;
                     if st.should_fire_bucketed(&format!("banked-auto-missed-{}-{cid}", acc.id), bucket, "", now, 24) {
-                        fired.push(self.quota_alert(
+                        fired.push((ResetNotice::new(acc, credit, true), self.quota_alert(
                             acc.provider,
                             format!("❌ 리셋권 자동 사용 놓침 · {provider}"),
                             format!("{} — {} 만료 시각({exp_clock})을 지나 자동 사용을 실행하지 못했습니다. (잠자기·종료·오프라인 상태)", acc.label, credit.label),
-                        ));
+                        )));
                     }
                 }
                 continue;
             }
 
-            if auto_key.is_some() {
-                let trigger_at = exp - Duration::minutes(i64::from(lead));
+            if auto_key.is_some() && let Some(trigger_at) = trigger {
+                let lead = ((exp - trigger_at).num_milliseconds() + 59_999) / 60_000;
                 let secs_to_trigger = (trigger_at - now).num_seconds();
                 let trigger_clock = trigger_at.with_timezone(&Local).format("%H:%M").to_string();
                 let exp_clock = exp.with_timezone(&Local).format("%H:%M").to_string();
@@ -1328,7 +1361,7 @@ impl Notifier {
                             )
                         }
                     };
-                    fired.push(self.quota_alert(acc.provider, title, body));
+                    fired.push((ResetNotice::new(acc, credit, false), self.quota_alert(acc.provider, title, body)));
                 }
             } else if manual_expiry_enabled {
                 let secs_left = (exp - now).num_seconds();
@@ -1342,8 +1375,12 @@ impl Notifier {
                     }
                     let (icon, bang) = if m <= 15 { ("🚨", "!") } else { ("⏰", "") };
                     let title = format!("{icon} {provider} · 리셋권 {label} 뒤 만료{bang}");
-                    let body = format!("{} — {} · {exp_clock}에 소멸됩니다. 자동 사용이 꺼져 있으니 지금 수동으로 발동하세요!", acc.label, credit.label);
-                    fired.push(self.quota_alert(acc.provider, title, body));
+                    let body = if credit.expires_at != Some(exp) {
+                        format!("{} — {} · {exp_clock}", acc.label, credit.label)
+                    } else {
+                        format!("{} — {} · {exp_clock}에 소멸됩니다. 자동 사용이 꺼져 있으니 지금 수동으로 발동하세요!", acc.label, credit.label)
+                    };
+                    fired.push((ResetNotice::new(acc, credit, false), self.quota_alert(acc.provider, title, body)));
                 }
             }
         }
@@ -1422,6 +1459,17 @@ mod tests {
             n.evaluate_reset_timers_at(&[], &[], &Default::default(), &HashSet::new(), &settings, d.generated_at);
             assert_eq!(n.mobile.session_done_enabled(), enabled && session_done);
         }
+    }
+
+    #[test]
+    fn simultaneous_reset_alerts_keep_their_account_details_on_wake() {
+        let resets: Vec<_> = (1..=4).map(|i| ("🚨 Claude · 리셋권 1분 뒤 만료!".to_owned(), format!("A{i} — Reset"))).collect();
+        assert_eq!(coalesce_alerts(resets.clone()), resets);
+        let mut mixed = vec![("T1".into(), "B1".into()), ("T2".into(), "B2".into())];
+        mixed.extend(resets.clone());
+        let alerts = coalesce_alerts(mixed);
+        assert_eq!(&alerts[..4], resets.as_slice());
+        assert_eq!(alerts[4].1, "T1 · T2");
     }
 
     #[test]
@@ -1693,67 +1741,65 @@ mod tests {
         let d2 = build_dashboard(&st, NewsSnapshot::default(), "ko");
         assert!(n24.evaluate_at(&d2, &s, boundary - Duration::hours(9)).is_empty());
 
-        // 6) auto_redeem_event delivers to MobileAlertBus, purges ONLY matching-account/provider pre-alerts, and survives 20-item queue eviction
+        // 6) Identical display text can represent distinct accounts and credits. Only the
+        // redeemed credit loses its reminders, even if the account was renamed.
         let n_ev = Notifier::new();
         let _ = drain_pending_notifications();
-        enqueue_notification(
-            "⏳ OpenAI Codex · 리셋권 5분 뒤 자동 사용!",
-            "owner@example.com — Codex Banked Reset #1 · 자동 적용 준비 완료",
-            "open_dashboard",
+        let mut same_label = codex.clone();
+        let mut other = codex.api_banked_resets[0].clone();
+        other.id = "br-codex-2".into();
+        same_label.api_banked_resets.push(other.clone());
+        let mut second = codex.clone();
+        second.id = "codex-second".into();
+        let mut claude = codex.clone();
+        claude.provider = ProviderKind::Claude;
+        claude.id = "claude-second".into();
+        claude.api_banked_resets[0].source = "claude_api".into();
+        claude.api_banked_resets[0].grant_id = Some("grant".into());
+        let mut timers = Vec::new();
+        Notifier::new().collect_reset_timers(
+            &[same_label, second.clone(), claude.clone()], &[], &ar, &fin, &s,
+            base + Duration::minutes(55), &mut timers,
         );
-        enqueue_notification(
-            "⏳ OpenAI Codex · 리셋권 15분 뒤 자동 사용",
-            "second@example.com — Codex Banked Reset #2 · 자동 적용 준비 완료",
-            "open_dashboard",
-        );
-        enqueue_notification(
+        assert_eq!(timers.len(), 4);
+        for (reset, (title, body)) in timers {
+            enqueue_reset_notification(reset, &title, &body);
+        }
+        let manual = banked("man-1", Some(exp), None, None);
+        enqueue_reset_notification(
+            ResetNotice::new(&codex, &manual, false),
             "🚨 OpenAI Codex · 리셋권 1분 뒤 만료!",
-            "second@example.com — Manual Reset · 15:00에 소멸됩니다.",
-            "open_dashboard",
-        );
-        enqueue_notification(
-            "⏳ Claude · 리셋권 5분 뒤 자동 사용!",
-            "owner@example.com — Claude Reset #1 · 자동 적용 준비 완료",
-            "open_dashboard",
+            "owner@example.com — Manual Reset · 15:00에 소멸됩니다.",
         );
         n_ev.auto_redeem_event(
             ProviderKind::Codex,
             "✅ 리셋권 자동 사용 완료 · OpenAI Codex",
-            "owner@example.com — Codex Banked Reset #1 만료 약 3분 전 자동 적용 완료!",
+            "renamed@example.com — Codex Banked Reset #1 만료 약 3분 전 자동 적용 완료!",
+            ResetNotice::new(&codex, &codex.api_banked_resets[0], true),
         );
         let after_outcome = drain_pending_notifications();
-        assert!(
-            !after_outcome.iter().any(|p| p.title.contains("OpenAI Codex") && p.title.contains("5분 뒤 자동 사용") && p.body.starts_with("owner@example.com — ")),
-            "matching account+provider pre-alert must be purged"
-        );
-        assert!(
-            after_outcome.iter().any(|p| p.title.contains("15분 뒤 자동 사용") && p.body.starts_with("second@example.com — ")),
-            "sibling same-provider account pre-alert must NOT be purged"
-        );
-        assert!(
-            after_outcome.iter().any(|p| p.title.contains("1분 뒤 만료!") && p.body.starts_with("second@example.com — ")),
-            "sibling same-provider account manual expiry pre-alert must NOT be purged"
-        );
-        assert!(
-            after_outcome.iter().any(|p| p.title.contains("Claude · 리셋권 5분 뒤 자동 사용!") && p.body.starts_with("owner@example.com — ")),
-            "different-provider pre-alert with same account label must NOT be purged"
-        );
-        assert!(
-            after_outcome.iter().any(|p| p.title.contains("자동 사용 완료 · OpenAI Codex")),
-            "outcome alert must be enqueued"
-        );
+        let contains = |a: &AccountRecord, c: &BankedResetCredit, outcome| after_outcome.iter().any(|p| p.reset == Some(ResetNotice::new(a, c, outcome)));
+        assert!(!contains(&codex, &codex.api_banked_resets[0], false));
+        assert!(contains(&codex, &codex.api_banked_resets[0], true));
+        assert!(contains(&codex, &other, false));
+        assert!(contains(&codex, &manual, false));
+        assert!(contains(&second, &second.api_banked_resets[0], false));
+        claude.api_banked_resets[0].id = "shifted".into();
+        assert!(contains(&claude, &claude.api_banked_resets[0], false));
+        assert!(!serde_json::to_string(&after_outcome).unwrap().contains("br-codex-1"));
 
         n_ev.auto_redeem_event(
             ProviderKind::Codex,
             "⏭️ 리셋권 자동 사용 건너뜀 · OpenAI Codex",
             "second@example.com — Codex Banked Reset #2 만료 직전 확인 결과 사용량 0%",
+            ResetNotice::new(&second, &second.api_banked_resets[0], true),
         );
         for i in 0..25 {
             enqueue_notification(&format!("세션 완료 {i}"), &format!("body {i}"), "open_sessions");
         }
         let mob_ev = n_ev.mobile.recent_alerts(4);
         assert_eq!(mob_ev.len(), 2);
-        assert!(mob_ev.iter().any(|a| a.title.contains("자동 사용 완료") && !a.body.contains("owner@example.com")));
+        assert!(mob_ev.iter().any(|a| a.title.contains("자동 사용 완료") && !a.body.contains("renamed@example.com")));
         assert!(mob_ev.iter().any(|a| a.title.contains("자동 사용 건너뜀") && !a.body.contains("second@example.com")));
         let queued = drain_pending_notifications();
         assert!(queued.iter().any(|p| p.title.contains("자동 사용 건너뜀")), "outcome must survive queue eviction");
@@ -1995,6 +2041,48 @@ mod tests {
 
         let c = coalesce_alerts((1..=5).map(|i| (format!("T{i}"), format!("B{i}"))).collect());
         assert!(c.len() == 3 && c[2].0.contains("3건") && c[2].1.contains("T5"));
+    }
+
+    #[test]
+    fn sign_in_preserves_renewal_and_countdown_cooldowns_across_timer_ticks() {
+        let n = Notifier::new();
+        let s = NotificationSettings { priority_change: false, perk_credit_expiry: false, reset_countdown_minutes: vec![5], ..Default::default() };
+        let mut dash = sub_dash(ProviderKind::Codex, 3);
+        dash.accounts[0].billing.auto_renew = true;
+        let now = dash.generated_at;
+        assert_eq!(n.evaluate_at(&dash, &s, now).len(), 1);
+        let mut acc = make_acc(0.0, 18_000, "Session (5h)", 300);
+        acc.provider = ProviderKind::Codex;
+        acc.windows[0].resets_at = Some(now + Duration::minutes(5));
+        let tick = |a: &AccountRecord| n.evaluate_reset_timers_at(std::slice::from_ref(a), &[], &Default::default(), &HashSet::new(), &s, now).0;
+        assert_eq!(tick(&acc).len(), 1);
+        n.move_account_cooldowns(&HashMap::from([(acc.id.clone(), "oauth".into())]));
+        acc.id = "oauth".into();
+        dash.accounts[0].id = acc.id.clone();
+        assert!(tick(&acc).is_empty());
+        assert!(n.evaluate_at(&dash, &s, now).is_empty());
+        assert_eq!(n.mobile.recent_alerts(8).len(), 2);
+        assert_eq!(n.evaluate_at(&dash, &s, now + Duration::hours(24)).len(), 1);
+    }
+
+    #[test]
+    fn cooldown_merge_keeps_the_newest_timestamp_and_other_cards_with_a_shared_prefix() {
+        let n = Notifier::new();
+        let now = Utc::now();
+        let earlier = now - Duration::hours(1);
+        {
+            let mut st = n.state.lock().unwrap();
+            st.prune_deleted_accounts(&HashSet::from(["local", "local-2", "oauth"]));
+            st.sent.insert("renewal-local-2027-01-01".into(), now);
+            st.sent.insert("renewal-local-2-2027-01-01".into(), earlier);
+            st.sent.insert("renewal-oauth-2027-01-01".into(), earlier);
+        }
+        n.move_account_cooldowns(&HashMap::from([("local".into(), "oauth".into())]));
+        let mut st = n.state.lock().unwrap();
+        st.prune_deleted_accounts(&HashSet::from(["local-2", "oauth"]));
+        assert_eq!(st.sent.len(), 2);
+        assert_eq!(st.sent["renewal-oauth-2027-01-01"], now);
+        assert_eq!(st.sent["renewal-local-2-2027-01-01"], earlier);
     }
 
     #[test]

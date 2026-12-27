@@ -540,16 +540,8 @@ impl Source {
             "assistant" => Some((ChatRole::Assistant, m.text.as_str())),
             _ => None,
         });
-        let items = self
-            .items
-            .iter()
-            .filter(|i| {
-                self.messages.is_empty()
-                    && i.kind == ChatItemKind::Message
-                    && i.parent_tool_use_id.is_none()
-                    && !i.id.starts_with("local:")
-                    && matches!(i.role, ChatRole::User | ChatRole::Assistant)
-            })
+        let items = harness::message_items(&self.items)
+            .filter(|_| self.messages.is_empty())
             .map(|i| (i.role, i.text.as_str()));
         native.chain(items).filter(|(_, text)| !text.trim().is_empty())
     }
@@ -1047,15 +1039,17 @@ pub async fn execute_relay_handoff(
         }
     };
 
+    let replay = |existing_id: String| {
+        harness.ensure_visible(&existing_id)?;
+        Ok(RemoteRelayExecuteReply {
+            ok: true,
+            thread_id: Some(existing_id),
+            target_provider: req.target_provider,
+            message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
+        })
+    };
     let flight = match slot {
-        LaunchSlot::AlreadyDone(Ok(existing_id)) => {
-            return Ok(RemoteRelayExecuteReply {
-                ok: true,
-                thread_id: Some(existing_id),
-                target_provider: req.target_provider,
-                message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
-            });
-        }
+        LaunchSlot::AlreadyDone(Ok(existing_id)) => return replay(existing_id),
         LaunchSlot::AlreadyDone(Err(err)) => return Err(err),
         LaunchSlot::WaitForInFlight { same_key, mut rx } => {
             let outcome = rx
@@ -1065,12 +1059,7 @@ pub async fn execute_relay_handoff(
                 .and_then(|v| v.clone())
                 .unwrap_or_else(|| Err("relay_dispatch_failed".into()));
             return match (same_key, outcome) {
-                (true, Ok(existing_id)) => Ok(RemoteRelayExecuteReply {
-                    ok: true,
-                    thread_id: Some(existing_id),
-                    target_provider: req.target_provider,
-                    message: Some(format!("Continuing on {}.", req.target_provider.display_name())),
-                }),
+                (true, Ok(existing_id)) => replay(existing_id),
                 (true, Err(err)) => Err(err),
                 (false, _) => Err("preview_expired".into()),
             };
@@ -1299,6 +1288,12 @@ while read -r _; do :; done
             };
             snap.items.push(item);
         }
+        snap.items.push(ChatItem {
+            id: "helper".into(), role: ChatRole::Assistant, kind: ChatItemKind::Message,
+            text: "Helper text without a parent tool".into(),
+            parent_tool_use_id: None, metadata: json!({"agent_id":"a1"}),
+            ..snap.items[0].clone()
+        });
         assert_eq!(sections(snap), sections(snapshot()));
     }
 
@@ -1482,6 +1477,10 @@ while read -r _; do :; done
         let child = remote.list_threads().into_iter().find(|t| t.thread_id == id).unwrap();
         assert!(child.remote_shared);
         assert_eq!(child.parent_thread_id.as_deref(), Some("source"));
+        harness.set_remote_shared(&id, false).unwrap();
+        assert_eq!(execute_relay_handoff(&remote, &dash, &execute, true).await.unwrap_err(), "thread_not_found");
+        harness.set_remote_shared(&id, true).unwrap();
+        assert_eq!(execute_relay_handoff(&remote, &dash, &execute, true).await.unwrap().thread_id, Some(id));
         harness.shutdown().await;
     }
 
@@ -1957,6 +1956,9 @@ while read -r _; do :; done
         let reattached = execute_relay_handoff(&harness, &dash, &exec_req, false).await.unwrap();
         assert_eq!(reattached.thread_id, rep1.thread_id);
         assert_eq!(harness.list_threads().len(), 2);
+        harness.close_thread(rep1.thread_id.as_deref().unwrap()).await.unwrap();
+        assert_eq!(execute_relay_handoff(&harness, &dash, &exec_req, false).await.unwrap_err(), "thread_not_found");
+        assert_eq!(harness.list_threads().len(), 1);
 
         // A launch known to have failed must not replay the harness's remembered failure.
         assert_eq!(relay_command_id(&pid, "key"), "relay:key");

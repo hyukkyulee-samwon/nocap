@@ -1,6 +1,20 @@
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { api, HttpError } from './api';
+import App from './App';
+import AddAccountModal from './components/AddAccountModal';
+import PerksModal from './components/PerksModal';
+import SetupGuideModal from './components/SetupGuideModal';
+import { NewsPanel } from './components/NewsPanel';
+import EditAccountModal from './components/EditAccountModal';
+import { botsApi } from './components/bots/botsApi';
+import { BotsView } from './components/bots/BotsView';
+import { ThreeChannelMixer } from './components/ThreeChannelMixer';
+import { DiffPanel } from './components/studio/DiffDrawer';
+import { BotEditorModal } from './components/bots/BotEditorModal';
+import { defaultBotSchedule, defaultQuotaGatePolicy, type BotView } from './components/bots/botsTypes';
+import { InterruptedRecoveryCard } from './components/studio/InterruptedRecoveryCard';
+import ApiStudioView from './components/ApiStudioView';
 import SessionsView, { sidePanelAfter } from './components/SessionsView';
 import ApprovalCard from './components/studio/ApprovalCard';
 import { MessageAttachments } from './components/studio/ChatItemRenderer';
@@ -8,7 +22,7 @@ import { composerAttachments, type ComposedTurn } from './components/studio/Comp
 import { enqueueTurn, queueBaseline, readQueues, removeQueued, restoreDrafts } from './components/studio/promptQueue';
 import SideChatPanel from './components/studio/SideChatPanel';
 import * as harnessStream from './components/studio/useHarnessStream';
-import type { ChatItem, HarnessThreadSummary, ProviderSettings, SessionSummary } from './types';
+import type { ChatItem, HarnessThreadSummary, ProviderSettings, PublicAccount, SessionSummary } from './types';
 
 interface BunTestApi {
   afterEach(fn: () => void): void;
@@ -27,6 +41,7 @@ const thread = (thread_id: string, settings: ProviderSettings): HarnessThreadSum
   thread_id, settings, provider: settings.provider, title: 'Chat', cwd: '/repo', status: 'idle', epoch: 'e', last_seq: 0, updated_at: '', pending_approval_count: 0, remote_shared: false,
 });
 type Composer = {
+  onStop?: () => void; stopDisabled?: boolean; canSend: boolean;
   paneKey: string; draft: string; settings: ProviderSettings; setDraft(text: string): void; onSettingsChange(next: ProviderSettings): Promise<void>;
   workspace: { privacyRef: { current: boolean } };
   onSend(turn: ComposedTurn, settings?: ProviderSettings): Promise<boolean>;
@@ -34,9 +49,10 @@ type Composer = {
 };
 type Side = React.ComponentProps<typeof SideChatPanel>;
 
-function find(node: React.ReactNode, prop: string, value?: string): React.ReactElement<any> | undefined {
+function find(node: React.ReactNode, prop: string, value?: unknown): React.ReactElement<any> | undefined {
   if (!React.isValidElement<Record<string, unknown> & { children?: React.ReactNode }>(node)) return;
-  if (prop in node.props && (value === undefined || node.props[prop] === value)) return node;
+  const actual = node.props[prop];
+  if (prop in node.props && (value === undefined || actual === value || (prop === 'children' && Array.isArray(actual) && actual.includes(value)))) return node;
   for (const child of React.Children.toArray(node.props.children)) { const hit = find(child, prop, value); if (hit) return hit; }
 }
 
@@ -56,11 +72,12 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     ...(beside && { 'nocap-sessions-split-open': '1', 'nocap-sessions-split-key': beside.provider + ':' + beside.id }) };
   let panel = sidePanelAfter(null, archive);
   const refs: React.RefObject<unknown>[] = [];
-  return (privacy = false, pendingApiSessionLaunch?: React.ComponentProps<typeof SessionsView>['pendingApiSessionLaunch']) => {
+  return (privacy = false, pendingApiSessionLaunch?: React.ComponentProps<typeof SessionsView>['pendingApiSessionLaunch'], presentationMode = false) => {
     let index = 0, side!: Side, main!: Composer, composer: React.ReactNode, other: Composer['chrome'] | undefined, closePane!: () => void, open!: (s: SessionSummary) => void;
     let reloadSessions!: () => void, scroll: any, listen!: () => () => void, restore!: () => void, retry: (() => void) | undefined, refIndex = 0;
     const layouts: (() => void | (() => void))[] = [];
-    let diffButton: { pressed: boolean; onClick(): void } | undefined;
+    let diffButton: { pressed: boolean; onClick(): void } | undefined, diffDrafts: any, search: any, approval: React.ComponentProps<typeof ApprovalCard> | undefined;
+    let badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined;
     const hooks = [
       spyOn(React, 'useState').mockImplementation(initial => {
         const i = index++;
@@ -80,27 +97,35 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     ];
     const globals = ['window', 'localStorage'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
     const getItem = (key: string) => stored[key] ?? null;
-    Object.assign(globalThis, { window: { innerWidth: 1200 }, localStorage: { getItem } });
+    Object.assign(globalThis, { window: { innerWidth: 1200 }, localStorage: { getItem, setItem(k: string, v: string) { stored[k] = v; }, removeItem(k: string) { delete stored[k]; } } });
     function Capture() {
       const noop = () => {};
-      const view = SessionsView({ lang: 'en', privacy, presentationMode: false, privacyRef: { current: privacy }, accounts: [], recommendations: [], navigation: null, pendingApiSessionLaunch,
+      const view = SessionsView({ lang: 'en', privacy, presentationMode, privacyRef: { current: privacy }, accounts: [], recommendations: [], navigation: null, pendingApiSessionLaunch,
         onToast: noop, onActivateClaude: noop, onActivateCodex: noop, onActivateAntigravity: noop, onNavigated: noop, onOpenRelay: noop, onOpenPairing: noop });
       side = find(view, 'mainTitle')?.props;
+      diffDrafts = find(view, 'onCommentLine')?.props.drafts;
+      search = find(view, 'aria-label', 'Search chats and prompts')?.props;
       retry = find(view, 'children', 'Retry')?.props.onClick;
       open = session => find(view, 'onOpenSplit')!.props.onOpen({ key: session.provider + ':' + session.id, session });
-      const pane = find(view, 'paneKey')!, props = pane.props;
+      const pane = find(view, 'paneKey');
+      if (!pane) return null;
+      const props = pane.props;
       if (beside) other = find(view, 'paneKey', stored['nocap-sessions-split-key'])?.props.chrome;
       for (const hook of hooks.splice(0, 2)) hook.mockRestore();
       unmountSessions();
       for (const effect of layouts) { const cleanup = effect(); if (cleanup) disconnects.push(cleanup); }
       reloadSessions = props.workspace.reloadSessions;
       if (props.threadId && !props.listedThread && !props.snapshot) return null;
-      const connected = props.listedThread ? { ...props, workspace: { ...props.workspace, connected: true }, synchronized: true, snapshot: { thread: props.listedThread, items: [], latest_plan: [] } } : props;
+      const connected = props.listedThread ? { ...props, workspace: { ...props.workspace, connected: true }, synchronized: true, snapshot: props.snapshot ?? { thread: props.listedThread, items: [], latest_plan: [] } } : props;
       const withItems = items ? { ...connected, workspace: { ...connected.workspace, watchedTranscript: { ...summary, items } } } : connected;
       const content = (pane.type as React.MemoExoticComponent<any>).type(withItems);
+      approval = find(content, 'approval')?.props;
       if (items) {
         const header = find(content, 'gitKey')!;
-        diffButton = find((header.type as (p: any) => React.ReactNode)(header.props), 'label', 'Turn diff')?.props;
+        const bar = (header.type as (p: any) => React.ReactNode)(header.props);
+        diffButton = find(bar, 'label', 'Turn diff')?.props;
+        badge = find(bar, 'refreshKey');
+        timeline = find(content, 'selected');
       }
       const field = find(content, 'onSend')!;
       scroll = find(content, 'scroll')!.props.scroll;
@@ -108,7 +133,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       if (inside) composer = (field.type as React.MemoExoticComponent<any>).type(field.props);
       return null;
     }
-    try { renderToStaticMarkup(<Capture/>); return { side, main, composer, other, closePane, diffButton, open, scroll, listen, restore, retry, reloadSessions }; }
+    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline }; }
     finally {
       for (const hook of hooks) hook.mockRestore();
       for (const [key, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
@@ -178,6 +203,20 @@ test('restoring a missing live chat from the index brings its draft and files ba
   }
 });
 
+test('a new chat pushing the open archive out of the most recent 120 leaves its draft on screen', async () => {
+  const original = { ...api }, render = savedChat();
+  const newer = Array.from({ length: 120 }, (_, i) => ({ ...summary, id: String(i), resume_id: String(i) }));
+  try {
+    api.getSessions = async () => [...newer.slice(1), summary];
+    render().reloadSessions();
+    await new Promise(resolve => setTimeout(resolve));
+    api.getSessions = async () => newer;
+    render().reloadSessions();
+    await new Promise(resolve => setTimeout(resolve));
+    expect(render().main?.draft).toBe(prompt);
+  } finally { Object.assign(api, original); }
+});
+
 test('a cancelled drag or release outside the pane lets it follow new lines again', async () => {
   const original = { ...api }, render = savedChat(), target = new EventTarget();
   const page = ['window', 'requestAnimationFrame', 'cancelAnimationFrame'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
@@ -213,9 +252,13 @@ test('a Codex edit keeps the staged CLI and recovers drafts from other edited ch
     const resume_id = '0199aaaa-bbbb-7ccc-8ddd-eeeeffff000' + n;
     return { ...summary, provider: 'codex' as const, id: 'rollout-' + part + '-' + resume_id, resume_id };
   };
-  const first = codex(1, 1), second = codex(2, 1), third = codex(3, 1), next = [codex(1, 2), codex(2, 2), codex(3, 2)];
+  const first = codex(1, 1), second = codex(2, 1), third = codex(3, 1), fourth = codex(4, 1), next = [codex(1, 2), codex(2, 2), codex(3, 2), codex(4, 2)];
   const saved = JSON.stringify({ ['codex:' + first.id]: { text: prompt }, ['codex:' + second.id]: { text: 'another' } });
   const render = savedChat(undefined, false, first, saved);
+  await render().main.chrome.runCommand('diff');
+  const { diffDrafts } = render();
+  const comment = { row: { line: '+here', kind: 'add', newLineNumber: 1 }, index: 1, id: 1, text: 'check' };
+  diffDrafts.write('codex:' + fourth.id, 'file', comment);
   const id = composerAttachments.add('codex:' + third.id, image);
   try {
     api.getSessions = async () => next;
@@ -227,7 +270,11 @@ test('a Codex edit keeps the staged CLI and recovers drafts from other edited ch
     expect(render().main.draft).toBe('another');
     expect([main.paneKey, main.draft, main.settings]).toEqual(['codex:' + next[0].id, prompt, { provider: 'claude', model: 'sonnet' }]);
     expect(composerAttachments.read('codex:' + next[2].id).map(c => c.id)).toEqual([id]);
-  } finally { composerAttachments.remove(id); Object.assign(api, original); }
+    expect(diffDrafts.read('codex:' + next[3].id, 'file')).toEqual(comment);
+  } finally {
+    for (const item of [fourth, next[3]]) diffDrafts.write('codex:' + item.id, 'file', null);
+    composerAttachments.remove(id); Object.assign(api, original);
+  }
 });
 
 // Keep local state and refs across interactions without mounting browser effects.
@@ -252,6 +299,521 @@ function capturePanel(render: () => React.ReactElement) {
     return { view, layout: () => effects.forEach(run => run()) };
   };
 }
+
+test('Merge rechecks the checkout after terminal commits and edits even during a slow orphan scan', async () => {
+  const cwd = '/repo/.nocap-worktrees/한글/src', original = { ...api };
+  const badge = savedChat(undefined, false, { ...summary, cwd }, '{}', archive, [])().badge!;
+  const render = capturePanel(() => (badge.type as any).type(badge.props));
+  let dirty = 3, last: unknown[] = [];
+  const effects = spyOn(React, 'useEffect').mockImplementation((effect, deps) => {
+    if (deps?.[0] !== cwd || deps.every((v: unknown, i: number) => v === last[i])) return;
+    last = deps; effect();
+  });
+  const tick = () => new Promise(resolve => setTimeout(resolve));
+  const toggle = () => { find(render().view, 'aria-haspopup', 'menu')!.props.onClick(); render(); };
+  try {
+    api.getGitStatus = async folder => {
+      expect(folder).toBe(cwd);
+      return { is_git_repo: true, is_worktree: true, branch: 'feature', repo_root: '/repo', dirty_files: dirty, worktrees: [] };
+    };
+    api.listManagedWorktrees = () => new Promise(() => {});
+    render(); await tick();
+    expect(find(render().view, 'aria-haspopup')!.props.title.includes('3 uncommitted')).toBe(true);
+    for (dirty of [0, 1]) {
+      toggle(); await tick();
+      expect(find(render().view, 'children', 'Merge worktree into base')!.props.disabled).toBe(dirty > 0);
+      toggle();
+    }
+  } finally { effects.mockRestore(); Object.assign(api, original); }
+});
+
+test('a private transcript windows long histories and includes the selected step with its original number', () => {
+  const items = Array.from({ length: 20_000 }, (_, i): ChatItem => ({ id: String(i), kind: 'command', role: 'tool', text: 'secret', timestamp: '' }));
+  const { timeline } = savedChat(undefined, false, summary, '{}', archive, items)(true);
+  const masked = renderToStaticMarkup(React.cloneElement(timeline!, { ko: true }));
+  expect(masked.includes('이전 메시지 보기') && masked.includes('>20000<')).toBe(true);
+  expect(masked.split('>실행<').length).toBe(81);
+  expect(masked.includes('secret')).toBe(false);
+  const jumped = renderToStaticMarkup(React.cloneElement(timeline!, { selected: { id: '19900' } }));
+  expect(jumped.includes('>19901<')).toBe(true);
+});
+
+test('App starts with blocked storage and keeps view changes when writes fail', () => {
+  const saved = ['document', 'localStorage'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+  const writes: string[] = [];
+  const blocked = () => { throw new Error('blocked'); };
+  const effects = spyOn(React, 'useEffect').mockImplementation((fn, deps) => {
+    if (deps?.[0] === 'nocap-view') fn();
+  });
+  try {
+    Object.assign(globalThis, { document: { body: { nodeType: 1 } } });
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, get: blocked });
+    const render = capturePanel(App);
+    const views = () => find(render().view, 'aria-label', 'Primary views')!.props.children;
+    expect(views()[0].props['aria-pressed']).toBe(true);
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+      getItem: () => null, setItem: (_: string, value: string) => { writes.push(value); blocked(); },
+    } });
+    views()[1].props.onClick();
+    expect(views()[1].props['aria-pressed']).toBe(true);
+    expect(writes.at(-1)).toBe('sessions');
+  } finally {
+    effects.mockRestore();
+    for (const [k, d] of saved) if (d) Object.defineProperty(globalThis, k, d); else Reflect.deleteProperty(globalThis, k);
+  }
+});
+
+async function withApp(check: (render: ReturnType<typeof capturePanel>) => Promise<void> | void) {
+  const saved = ['document', 'localStorage', 'window'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+  try {
+    Object.assign(globalThis, { document: { body: { nodeType: 1 } }, window: { setTimeout() { return 1; }, clearTimeout() {} },
+      localStorage: { getItem: (k: string) => k === 'nocap-view' ? 'api' : null } });
+    await check(capturePanel(App));
+  } finally {
+    for (const [k, d] of saved) if (d) Object.defineProperty(globalThis, k, d); else Reflect.deleteProperty(globalThis, k);
+  }
+}
+
+test('changing language reaches the Mac menu even when storage rejects the preference', () => withApp(render => {
+  const messages: unknown[] = [];
+  window.webkit = { messageHandlers: { nocapSync: { postMessage: message => messages.push(message) } } };
+  Object.assign(document, { documentElement: { lang: '' } });
+  localStorage.setItem = () => { throw Error('full'); };
+  const effects = spyOn(React, 'useEffect').mockImplementation((fn, deps) => {
+    if (deps?.length === 1 && (deps[0] === 'ko' || deps[0] === 'en')) fn();
+  });
+  try {
+    find(render().view, 'title', 'KO / EN')!.props.onClick();
+    render();
+    expect(document.documentElement.lang).toBe('ko');
+    expect(messages).toEqual([{ action: 'setLanguage', lang: 'en' }, { action: 'setLanguage', lang: 'ko' }]);
+  } finally { effects.mockRestore(); }
+}));
+
+test('enabling privacy removes a detailed error still visible in a toast', () => withApp(render => {
+  const detail = 'failed to run private prompt';
+  const visible = () => {
+    const portal = render().view.props.children.find((child: any) => child?.containerInfo);
+    return !!find(portal.children, 'children', detail);
+  };
+  find(render().view, 'onDashboardUpdated')!.props.onToast(detail);
+  expect(visible()).toBe(true);
+  find(render().view, 'title', 'Privacy Mask')!.props.onClick();
+  render().layout();
+  expect(visible()).toBe(false);
+}));
+
+test('News refresh contacts the server only outside demo mode', () => withApp(async render => {
+  const dashboard = { generated_at: '2026-12-31T23:59:00Z', accounts: [], recommendations: [], timeline: [], news: { feed_items: [] }, promo_events: [] };
+  let refreshes = 0, reports = 0;
+  const usage = spyOn(api, 'getAnalytics').mockImplementation(async () => {
+    reports++;
+    return { generated_at: dashboard.generated_at, range: '30d', by_account: [], top_projects: [] };
+  });
+  const refresh = spyOn(api, 'refreshNews').mockImplementation(async () => { refreshes++; });
+  const load = spyOn(api, 'getDashboard').mockImplementation(async () => dashboard);
+  try {
+    find(render().view, 'onDashboardUpdated')!.props.onDashboardUpdated(dashboard);
+    find(render().view, 'aria-label', 'Primary views')!.props.children[0].props.onClick();
+    const news = () => find(render().view, 'onRefreshNews')!.props;
+    const click = () => {
+      const props = news();
+      const panel = capturePanel(() => (NewsPanel as React.MemoExoticComponent<any>).type(props))();
+      return find(panel.view, 'title', 'Refresh')!.props.onClick();
+    };
+    await click();
+    expect(refreshes).toBe(1);
+    expect(reports).toBe(1);
+    await click();
+    expect(reports).toBe(1);
+    dashboard.generated_at = '2027-01-01T00:00:00Z';
+    await click();
+    expect(reports).toBe(2);
+    find(render().view, 'aria-label', 'Demo / Presentation Mode')!.props.onClick();
+    await click();
+    expect(refreshes).toBe(3);
+    expect(reports).toBe(2);
+    expect(news().onAddPromo).toBe(undefined);
+    expect(find(render().view, 'blockedControl')?.props.blockedControl).toBe(true);
+  } finally {
+    refresh.mockRestore(); load.mockRestore(); usage.mockRestore();
+  }
+}));
+
+test('empty quota channels use the selected language', () => {
+  const stores = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read());
+  try {
+    for (const lang of ['ko', 'en'] as const) {
+      const props = { accounts: [], recommendations: [], lang } as unknown as React.ComponentProps<typeof ThreeChannelMixer>;
+      const html = renderToStaticMarkup(<ThreeChannelMixer {...props}/>);
+      expect(html.includes(lang === 'ko' ? 'AI 믹서' : 'AI MIXER')).toBe(true);
+      expect(html.includes(lang === 'ko' ? '비어 있음' : 'EMPTY')).toBe(true);
+    }
+  } finally { stores.mockRestore(); }
+});
+
+test('saved promos mask account labels, emails and home paths, including after changing languages', () => {
+  let privacy = false;
+  const promo = { id: 'p', title: 'Team Alpha bonus', description: 'team@example.test · /Users/me/client' };
+  const render = capturePanel(() => (NewsPanel as React.MemoExoticComponent<any>).type({
+    news: { feed_items: [] }, promos: [promo], lang: privacy ? 'ko' : 'en', privacy, accountLabels: ['Team Alpha'],
+    onAddPromo: async () => true,
+  }));
+  find(render().view, 'ariaLabel', 'News view')!.props.onChange('promos');
+  expect(!!find(render().view, 'children', promo.title)).toBe(true);
+  privacy = true;
+  const masked = render().view;
+  const clock = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read());
+  let html: string;
+  try { html = renderToStaticMarkup(masked); } finally { clock.mockRestore(); }
+  for (const secret of ['Team Alpha', 'team@example.test', '/Users/me']) expect(html.includes(secret)).toBe(false);
+  expect(html.includes('bonus')).toBe(true);
+  const toggle = () => find(render().view, 'disabled', false)!.props.onClick();
+  toggle();
+  try { expect(find(render().view, 'value', 'double_quota')!.props.children).toBe('2배 프로모션'); }
+  finally { toggle(); }
+});
+
+test('Telegram pairing ignores IME and repeat keys and protects the input until the request finishes', async () => {
+  const props = { open: true, initialTab: 'notifications', lang: 'ko', serviceStatus: [], onToast() {}, onClose() {} } as unknown as React.ComponentProps<typeof SetupGuideModal>;
+  const render = capturePanel(() => SetupGuideModal(props)!);
+  const token = () => find(render().view, 'type', 'password')!.props;
+  let calls = 0;
+  const pair = spyOn(api, 'pairTelegram').mockImplementation(async () => { calls++; throw new Error(''); });
+  try {
+    token().onChange({ target: { value: 'test' } });
+    const enter = (extra: object) => token().onKeyDown({ key: 'Enter', nativeEvent: {}, ...extra });
+    enter({ keyCode: 229 });
+    enter({ nativeEvent: { isComposing: true } });
+    enter({ repeat: true });
+    expect(calls).toBe(0);
+    enter({});
+    expect(calls).toBe(1);
+    expect(token().readOnly).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(token().value).toBe('test');
+    expect(token().readOnly).toBe(false);
+  } finally { pair.mockRestore(); }
+});
+
+test('renewing an expired Telegram link leaves an unsubmitted replacement token intact', async () => {
+  const props = { open: true, initialTab: 'notifications', lang: 'en', serviceStatus: [], onToast() {}, onClose() {} } as unknown as React.ComponentProps<typeof SetupGuideModal>;
+  const render = capturePanel(() => SetupGuideModal(props)!);
+  const token = () => find(render().view, 'type', 'password')!.props;
+  const submitted: string[] = [];
+  const pair = spyOn(api, 'pairTelegram').mockImplementation(async value => {
+    submitted.push(value);
+    return { pairing_expired: !!value, pairing: !value };
+  });
+  try {
+    token().onChange({ target: { value: 'old' } });
+    await find(render().view, 'children', 'Connect & Pair')!.props.onClick();
+    expect(token().value).toBe('');
+    token().onChange({ target: { value: 'replacement' } });
+    await find(render().view, 'children', 'Create a new link')!.props.onClick();
+    expect(submitted).toEqual(['old', '']);
+    expect(token().value).toBe('replacement');
+  } finally { pair.mockRestore(); }
+});
+
+for (const [workflow, lang] of [['manual_code', 'en'], ['browser_callback', 'ko']] as const)
+test(workflow + ' sign-in survives disconnects and offers a fresh start after a server restart', async () => {
+  const page = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const panel = AddAccountModal({ open: true, lang, browsers: [], onClose() {}, onSuccess() {} })!;
+  const render = capturePanel(() => (panel.type as any)(panel.props));
+  const session = { id: 'test', provider: 'codex', workflow, status: 'waiting' };
+  const startText = lang === 'ko' ? '기본 브라우저로 열기' : 'Open Default Browser';
+  let poll: (() => Promise<void>) | undefined, offline = true;
+  const start = spyOn(api, 'startOAuth').mockImplementation(async () => session);
+  const open = spyOn(api, 'openOAuthInBrowser').mockImplementation(async () => ({}));
+  const check = spyOn(api, 'pollOAuth').mockImplementation(async () => {
+    if (offline) throw new TypeError('offline');
+    throw new HttpError(404, 'missing');
+  });
+  try {
+    await find(render().view, 'children', startText)!.props.onClick();
+    const paste = () => find(render().view, 'placeholder', lang === 'ko' ? '(자동 완료 안 될 때) 콜백 URL 붙여넣기' : 'Paste the entire callback URL');
+    paste()!.props.onChange('typed');
+    Object.assign(globalThis, { window: { setInterval: (tick: typeof poll) => { poll = tick; }, clearInterval() {} } });
+    const effects = spyOn(React, 'useEffect').mockImplementation(effect => effect());
+    try { render(); } finally { effects.mockRestore(); }
+    expect(typeof poll).toBe('function');
+    await poll!();
+    expect(paste()!.props.value).toBe('typed');
+    offline = false;
+    await poll!();
+    expect(paste()).toBe(undefined);
+    expect(!!find(render().view, 'children', lang === 'ko' ? '로그인 세션이 만료되었습니다. 다시 시도해 주세요.' : 'This sign-in session has expired. Try again.')).toBe(true);
+    find(render().view, 'children', lang === 'ko' ? '다시 시도' : 'Try again')!.props.onClick();
+    expect(!!find(render().view, 'children', startText)).toBe(true);
+  } finally {
+    check.mockRestore(); open.mockRestore(); start.mockRestore();
+    if (page) Object.defineProperty(globalThis, 'window', page); else Reflect.deleteProperty(globalThis, 'window');
+  }
+});
+
+for (const manual of [true, false])
+test((manual ? 'Add' : 'Edit') + ' Account stops accepting changes until the pending save finishes', async () => {
+  const props = { browsers: [], lang: 'en' as const, onClose() {} };
+  const account = { id: 'a', label: 'A', provider: 'codex', source: 'manual', billing: {}, native_app_note: '', task_tags: [], banked_resets: [], windows: [] } as unknown as PublicAccount;
+  const panel = manual ? AddAccountModal({ ...props, open: true, onSuccess() {} })! : EditAccountModal({ ...props, account, privacy: false, onSaved() {} })!;
+  const render = capturePanel(() => (panel.type as any)(panel.props));
+  const save = spyOn(api, manual ? 'createManualAccount' : 'patchAccount').mockImplementation(async () => ({}));
+  try {
+    if (manual) {
+      find(render().view, 'children', 'Manual')!.props.onClick();
+      find(render().view, 'label', 'Account Label *')!.props.onChange('Account');
+    }
+    const form = () => find(render().view, 'onSubmit')!;
+    const pending = form().props.onSubmit({ preventDefault() {} });
+    const fields = find(form(), 'disabled')!;
+    expect([fields.type, fields.props.disabled]).toEqual(['fieldset', true]);
+    expect(render().view.props.canClose()).toBe(false);
+    if (manual) expect(find(render().view, 'children', 'Multi-Account OAuth')!.props.disabled).toBe(true);
+    await pending;
+  } finally { save.mockRestore(); }
+});
+
+test('saving a rename from an older bot editor preserves other edits and still allows explicit clears', async () => {
+  const bot = { spec: { id: 'b', name: 'old', enabled: true, provider: 'codex', account_id: 'gone',
+    cwd: '/repo', prompt: '원본', permission_mode: 'worktree_write', schedule: defaultBotSchedule(), gate: defaultQuotaGatePolicy() } } as BotView;
+  const current: BotView = { ...bot, spec: { ...bot.spec, account_id: 'new', enabled: false, permission_mode: 'read_only',
+    schedule: { ...bot.spec.schedule, catch_up_missed: false }, gate: { ...bot.spec.gate, max_runs_per_day: 1 } } };
+  const seed = { mode: 'edit', bot } as const;
+  for (const clear of [false, true]) {
+    let saved: unknown;
+    const render = capturePanel(() => BotEditorModal({ open: true, seed, liveBot: current, lang: 'en', privacy: false,
+      presentationMode: false, accounts: [], onClose() {}, onSaveCreate: async () => {},
+      onSaveUpdate: async (id, patch) => { saved = [id, patch]; }, onToast() {} })!);
+    const hydrate = spyOn(React, 'useEffect').mockImplementation((effect, deps) => {
+      if (deps?.[1] === seed) effect();
+    });
+    try { render(); } finally { hydrate.mockRestore(); }
+    const form = () => find(render().view, 'onSubmit')!;
+    find(form(), 'data-autofocus')!.props.onChange('새 이름');
+    if (clear) find(form(), 'value', 'gone')!.props.onChange({ target: { value: '' } });
+    form().props.onSubmit({ preventDefault() {} });
+    expect(saved).toEqual(['b', clear ? { name: '새 이름', account_id: null } : { name: '새 이름' }]);
+    await Promise.resolve();
+  }
+});
+
+test('a hidden bot prompt and note are preserved on save and the pending form is locked', async () => {
+  let privacy = false, saved: unknown;
+  const render = capturePanel(() => BotEditorModal({ open: true, seed: { mode: 'create' }, lang: 'en', privacy, presentationMode: false,
+    accounts: [], onClose() {}, onSaveCreate: async req => { saved = [req.prompt, req.description]; }, onSaveUpdate: async () => {}, onToast() {} })!);
+  const form = () => find(render().view, 'onSubmit')!;
+  const input = (placeholder: string) => find(form(), 'placeholder', placeholder)!.props;
+  input('e.g. Build Health Watch').onChange('Health');
+  input('/path/to/repository').onChange('/project');
+  input('Short purpose note').onChange('private note');
+  find(form(), 'rows')!.props.onChange({ target: { value: 'private prompt' } });
+  privacy = true;
+  expect(input('Short purpose note').value).toBe('••••••');
+  expect(find(form(), 'rows')!.props.value).toBe('••••••');
+  find(form(), 'rows')!.props.onFocus();
+  expect(find(form(), 'rows')!.props.value).toBe('private prompt');
+  find(form(), 'rows')!.props.onBlur();
+  form().props.onSubmit({ preventDefault() {} });
+  expect(saved).toEqual(['private prompt', 'private note']);
+  const fields = find(form(), 'disabled')!;
+  expect([fields.type, fields.props.disabled]).toEqual(['fieldset', true]);
+  await Promise.resolve();
+});
+
+test('privacy hides recovery edits on blur and obscures a previous failure without replacing the edit', async () => {
+  let privacy = false, toast = '';
+  const render = capturePanel(() => (InterruptedRecoveryCard as React.MemoExoticComponent<any>).type({
+    thread: thread('recover', { provider: 'codex' }), ko: false, privacy, onToast(msg: string) { toast = msg; },
+  }));
+  const field = () => find(render().view, 'rows')!.props;
+  field().onChange({ target: { value: 'private' } });
+  const recover = spyOn(api, 'recoverThread').mockImplementation(async () => { throw new Error('private error'); });
+  try {
+    find(render().view, 'data-recovery-resume')!.props.onClick();
+    await Promise.resolve();
+    expect(!!find(render().view, 'children', 'private error')).toBe(true);
+    find(render().view, 'data-recovery-resume')!.props.onClick();
+    privacy = true;
+    render();
+    await Promise.resolve();
+    expect(toast).toBe('Recovery request failed.');
+  } finally { recover.mockRestore(); }
+  privacy = true;
+  expect(!!find(render().view, 'children', 'Recovery request failed.')).toBe(true);
+  expect(field().value).toBe('••••••');
+  field().onFocus();
+  field().onChange({ target: { value: 'private edit' } });
+  expect(field().value).toBe('private edit');
+  field().onBlur();
+  expect(field().value).toBe('••••••');
+  privacy = false;
+  expect(field().value).toBe('private edit');
+});
+
+test('the Perks key field stops accepting edits while verification is pending', async () => {
+  let saves = 0;
+  const account = { id: 'a', label: 'A', provider: 'codex', billing: {}, token_estimate: { tier_label: 'Pro' }, perks: { effective_country: 'US',
+    items: [{ id: 'openai_api_credits', claimed: true, availability: 'available' }] } } as unknown as PublicAccount;
+  const modal = PerksModal({ account, privacy: false, lang: 'en', onClose() {}, onToggleClaim: async () => {}, onOpenPerk: async () => {},
+    onChangeAccountCountry: async () => {}, onSaveApiKey: async () => { saves++; } })!;
+  const panel = capturePanel(() => (modal.type as any)(modal.props))();
+  const row = find(panel.view, 'guideOpen')!;
+  const details = capturePanel(() => (row.type as React.MemoExoticComponent<any>).type(row.props))();
+  const guide = find(details.view, 'guide')!;
+  const render = capturePanel(() => (guide.type as any)(guide.props));
+  const key = () => find(render().view, 'aria-label', 'API key input')!.props;
+  key().onChange({ target: { value: 'test' } });
+  key().onKeyDown({ key: 'Enter', repeat: true, nativeEvent: {}, preventDefault() {} });
+  expect(saves).toBe(0);
+  key().onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} });
+  expect(saves).toBe(1);
+  expect(key().readOnly).toBe(true);
+  await new Promise(resolve => setTimeout(resolve));
+  expect(key().value).toBe('');
+});
+
+const longName = 'A'.repeat(500);
+const credit = { provider: 'codex', account_id: 'a', label: longName, monthly_allowance_usd: 10, remaining_usd: 10, spent_usd: 0, request_count: 0 };
+const studioStatus = { proxy_token: 'test-only', accounts: [credit, { ...credit, account_id: 'b', has_key: true, verified_models: [] }],
+  recent_calls: [], ready_key_count: 1, total_monthly_allowance_usd: 20, total_remaining_ready_usd: 10, total_spent_usd: 0 };
+
+async function withStudio(check: (view: (privacy?: boolean, demo?: boolean) => React.ReactElement) => Promise<void>) {
+  let privacy = false, demo = false, clearCache = false;
+  const render = capturePanel(() => ApiStudioView({ lang: 'ko', privacy, presentationMode: demo, onToast() {}, onDashboardUpdated() {} }));
+  const load = spyOn(api, 'getApiCreditsStatus').mockImplementation(async () => clearCache ? null : studioStatus);
+  const refresh = async () => {
+    find(render().view, 'children', '잔액 새로고침')!.props.onClick();
+    await Promise.resolve();
+  };
+  try {
+    await refresh();
+    await check((mask = false, presenting = false) => {
+      privacy = mask; demo = presenting;
+      return render().view;
+    });
+  } finally {
+    clearCache = true;
+    try { await refresh(); } finally { load.mockRestore(); }
+  }
+}
+
+test('Studio privacy hides pending and saved turns and unsent input without discarding them', () => withStudio(async view => {
+  const run = spyOn(api, 'runApiStudio').mockImplementation(async () => ({ status: studioStatus, results: [{ text: 'private reply' }] }));
+  try {
+    let props = find(view(), 'onSubmit')!.props;
+    const type = (find(view(), 'onSubmit')!.type as React.MemoExoticComponent<any>).type;
+    const render = capturePanel(() => type(props));
+    const field = () => find(render().view, 'rows', 2)!.props;
+    expect(field().disabled).toBe(false);
+    field().onChange({ target: { value: 'private draft' } });
+    const submit = props.onSubmit('private prompt');
+    expect(find(view(), 'run')?.props.run.prompt).toBe('private prompt');
+    expect(find(view(true), 'run')).toBe(undefined);
+    expect(await submit).toBe(true);
+    expect(find(view(true), 'turn')).toBe(undefined);
+    props = find(view(true), 'onSubmit')!.props;
+    expect([field().value, field().readOnly]).toEqual(['', true]);
+    const restored = find(view(), 'turn')!.props.turn;
+    expect([restored.userPrompt, restored.results[0].text]).toEqual(['private prompt', 'private reply']);
+    props = find(view(), 'onSubmit')!.props;
+    expect(field().value).toBe('private draft');
+  } finally { run.mockRestore(); }
+}));
+
+test('demo proxy examples never copy the real local token', () => withStudio(async view => {
+  for (const demo of [false, true]) {
+    const snippets = find(view(true, demo), 'proxyToken')!;
+    const card = capturePanel(() => (snippets.type as React.MemoExoticComponent<any>).type(snippets.props))();
+    expect(find(card.view, 'text')!.props.text.includes('test-only')).toBe(!demo);
+  }
+}));
+
+test('a long routing option and unbroken Studio prompts fit their containers', () => withStudio(async view => {
+  const select = find(view(), 'aria-label', '라우팅 계정')!;
+  expect(renderToStaticMarkup(select).includes(longName)).toBe(true);
+  expect(select.props.className.includes('max-w-full')).toBe(true);
+  const result = { account_id: 'b', account_label: longName, provider: 'codex', error: longName };
+  const run = spyOn(api, 'runApiStudio').mockImplementation(async () => ({ status: studioStatus, results: [result] }));
+  try {
+    const pending = find(view(), 'onSubmit')!.props.onSubmit(longName);
+    const rowView = (prop: string) => {
+      const row = find(view(), prop)!;
+      return capturePanel(() => (row.type as React.MemoExoticComponent<any>).type(row.props))().view;
+    };
+    expect(find(rowView('run'), 'children', longName)!.props.className.includes('wrap-anywhere')).toBe(true);
+    await pending;
+    const turn = rowView('turn');
+    expect(find(turn, 'children', longName)!.props.className.includes('wrap-anywhere')).toBe(true);
+    const card = turn.props.children[1].props.children[0];
+    expect(!!find(card, 'children', longName)).toBe(true);
+    expect(card.props.className.includes('wrap-anywhere')).toBe(true);
+  } finally { run.mockRestore(); }
+}));
+
+test('a key save completed after enabling privacy omits the key hint from its toast', () => withStudio(async view => {
+  let modal = find(view(), 'acc', credit)!, toast = '';
+  const card = capturePanel(() => (modal.type as React.MemoExoticComponent<any>).type({
+    ...modal.props, actions: { ...modal.props.actions, onToast: (message: string) => { toast = message; } },
+  }));
+  const key = () => find(card().view, 'aria-label', 'API 키 붙여넣기')!.props;
+  const save = spyOn(api, 'saveAccountApiKey').mockImplementation(async () =>
+    ({ status: studioStatus, dashboard: {}, key_hint: 'sensitive hint', verified_models: [] }));
+  try {
+    key().onChange({ target: { value: 'test' } });
+    key().onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} });
+    modal = find(view(true), 'acc', credit)!;
+    card();
+    await Promise.resolve();
+    expect(toast.includes('Keychain')).toBe(true);
+    expect(toast.includes('sensitive hint')).toBe(false);
+    expect(key().value).toBe('');
+  } finally { save.mockRestore(); }
+}));
+
+test('opening the key page during API and Admin verification keeps each pending field locked', () => withStudio(async view => {
+  let modal = find(view(), 'acc', credit)!;
+  const card = capturePanel(() => (modal.type as React.MemoExoticComponent<any>).type(modal.props));
+  const key = () => find(card().view, 'aria-label', 'API 키 붙여넣기')!.props;
+  const admin = () => find(card().view, 'placeholder', 'sk-admin-...')!.props;
+  let attempts = 0;
+  const fail = async () => { attempts++; throw new Error('offline'); };
+  const save = spyOn(api, 'saveAccountApiKey').mockImplementation(fail);
+  const link = spyOn(api, 'saveAccountAdminApiKey').mockImplementation(fail);
+  const open = spyOn(api, 'openAccountApiKeysPage').mockImplementation(async () => ({ browser: 'test' }));
+  try {
+    find(card().view, 'children', 'Admin 키 자동')!.props.onClick();
+    for (const field of [key, admin]) {
+      const before = attempts;
+      field().onChange({ target: { value: 'test' } });
+      const enter = { key: 'Enter', nativeEvent: {}, preventDefault() {} };
+      field().onKeyDown({ ...enter, repeat: true });
+      expect(attempts).toBe(before);
+      field().onKeyDown(enter);
+      expect(attempts).toBe(before + 1);
+      expect(field().readOnly).toBe(true);
+    }
+    find(card().view, 'children', '발급 열기')!.props.onClick();
+    expect([key().readOnly, admin().readOnly]).toEqual([true, true]);
+    await Promise.resolve();
+    expect([key().value, admin().value, key().readOnly, admin().readOnly]).toEqual(['test', 'test', false, false]);
+    expect(!!find(card().view, 'children', 'offline')).toBe(true);
+    modal = find(view(true), 'acc', credit)!;
+    expect(find(card().view, 'children', 'offline')).toBe(undefined);
+  } finally { save.mockRestore(); link.mockRestore(); open.mockRestore(); }
+}));
+
+test('entering demo before the draft timer fires saves the edit for the next visit', () => {
+  const render = savedChat(undefined, true);
+  const field = find(render().composer, 'data-composer')!.props;
+  field.onChange({ currentTarget: { value: '수정 중', selectionStart: 4 } });
+  expect(render().main.draft).toBe('수정 중');
+  const demo = render(true, undefined, true);
+  expect(find(demo.composer, 'data-composer')!.props.value).toBe('');
+  unmountSessions();
+  expect(savedChat(undefined, false, summary, demo.saved)().main.draft).toBe('수정 중');
+});
 
 test('an earlier failed preview cannot shift the open attachment to a different image', async () => {
   const attachments = ['bad', 'selected', 'other'].map(id => ({ id, name: id, kind: 'image' as const }));
@@ -300,6 +862,90 @@ test('a click that commits IME text cannot submit a partial answer to Codex', ()
   } finally {
     if (saved) Object.defineProperty(globalThis, 'Element', saved); else Reflect.deleteProperty(globalThis, 'Element');
   }
+});
+
+for (const bots of [true, false])
+test((bots ? 'Bots' : 'Sessions') + ' search preserves Hangul composition and ignores repeated Escape', async () => {
+  const page = Object.getOwnPropertyDescriptor(globalThis, 'document'), sessions = savedChat();
+  const fleet = capturePanel(() => BotsView({ lang: 'ko', accounts: [], protectedCapacity: [], privacy: false, presentationMode: false,
+    navigation: null, onNavigated() {}, onCountsChange() {}, onToast() {}, discardedDraft: null, setDiscardedDraft() {} }));
+  const search = () => bots ? find(fleet().view, 'aria-keyshortcuts', 'Meta+F Control+F')!.props : sessions().search;
+  try {
+    Object.assign(globalThis, { document: { querySelector: () => null } });
+    if (bots) {
+      const list = spyOn(botsApi, 'listBots').mockImplementation(async () => ({ bots: [], active_run_count: 0 }));
+      const inbox = spyOn(botsApi, 'listNeedsYou').mockImplementation(async () => ({ items: [], pending_count: 0 }));
+      try {
+        find(fleet().view, 'title', '새로고침')!.props.onClick();
+        await new Promise(resolve => setTimeout(resolve));
+      } finally { list.mockRestore(); inbox.mockRestore(); }
+    }
+    search().onChange({ target: { value: '작업' } });
+    const press = (patch: object) => search().onKeyDown({ key: 'Escape', ...patch, nativeEvent: { key: 'Escape', ...patch }, preventDefault() {}, stopPropagation() {} });
+    for (const patch of [{ keyCode: 229 }, { isComposing: true }, { repeat: true }]) {
+      press(patch);
+      expect(search().value).toBe('작업');
+    }
+    press({});
+    expect(search().value).toBe('');
+    search().onChange({ target: { value: '검색' } });
+    const input = search();
+    input.onCompositionEnd();
+    input.onKeyDown({ key: 'Escape', nativeEvent: { key: 'Escape' }, preventDefault() {}, stopPropagation() {} });
+    expect(search().value).toBe('검색');
+  } finally {
+    if (page) Object.defineProperty(globalThis, 'document', page); else Reflect.deleteProperty(globalThis, 'document');
+  }
+});
+
+test('privacy masks a draft typed in the ordinary composer and returns it intact', () => {
+  const render = savedChat(undefined, true, summary, '{}');
+  render().main.setDraft('private note');
+  const field = (privacy: boolean) => find(render(privacy).composer, 'data-composer')!.props;
+  expect(field(true).value).toBe('');
+  expect(field(true).readOnly).toBe(true);
+  expect(field(false).value).toBe('private note');
+});
+
+test('restoring older drafts masks the original text only while privacy is on', () => {
+  const render = savedChat(undefined, true, summary, JSON.stringify({ [archive]: { text: prompt } }));
+  expect(find(render(true).composer, 'data-composer')!.props.value).toBe('');
+  expect(find(render().composer, 'data-composer')!.props.value).toBe(prompt);
+});
+
+test('an entirely private draft remains editable on return until edited in the open', () => {
+  const render = savedChat(undefined, true, summary, '{}');
+  render(true).main.setDraft(prompt);
+  expect(find(render(true).composer, 'data-composer')!.props.readOnly).toBe(false);
+  const stored = render(true, undefined, true).saved;
+  unmountSessions();
+  const restored = savedChat(undefined, true, summary, stored);
+  expect(find(restored(true).composer, 'data-composer')!.props.value).toBe(prompt);
+  restored().main.setDraft('새 메모');
+  expect(find(restored(true).composer, 'data-composer')!.props.value).toBe('');
+  expect(restored().main.draft).toBe('새 메모');
+});
+
+test('a line comment survives leaving and reopening Sessions in the same window', async () => {
+  const open = async () => {
+    const render = savedChat();
+    await render().main.chrome.runCommand('diff');
+    const drafts = render().diffDrafts;
+    const panel = DiffPanel({ threadKey: archive, drafts, diff: '--- a/a.ts\n+++ b/a.ts\n@@ -0,0 +1 @@\n+value', ko: false, onClose() {}, onCommentLine() {} });
+    const inspector = panel.props.children;
+    const file = find(capturePanel(() => inspector.type(inspector.props))().view, 'section')!;
+    const rows = capturePanel(() => (file.type as React.MemoExoticComponent<any>).type(file.props));
+    return { drafts, rows };
+  };
+  const first = await open();
+  try {
+    find(first.rows().view, 'aria-label', 'Comment on this line')!.props.onClick();
+    find(first.rows().view, 'onEdit')!.props.onEdit('검토 중');
+    unmountSessions();
+    const again = await open();
+    expect(find(again.rows().view, 'onEdit')?.props.initial).toBe('검토 중');
+    expect(again.drafts.read(live, 'a.ts')).toBe(undefined);
+  } finally { first.drafts.write(archive, 'a.ts', null); }
 });
 
 test('turning privacy off again leaves the previous Find closed', () => {
@@ -451,6 +1097,138 @@ const serve = (threads: HarnessThreadSummary[], supports_steer = false, provider
   const real: (...args: any[]) => object = harnessStream.useHarnessStream;
   return spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads, capabilities: [{ provider, available: true, supports_steer }] }));
 };
+
+test('a slow refresh in a split pane does not keep an acknowledged send busy', async () => {
+  const original = { ...api }, open = thread('new', { provider: 'claude' }), render = savedChat(summary, false, summary, '{}', live);
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  let finish!: () => void, sent = false;
+  const refresh = () => new Promise<void>(resolve => { finish = resolve; });
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads: [open], capabilities: [{ provider: 'claude', available: true }], refresh }));
+  try {
+    api.sendHarnessTurn = async thread_id => ({ ok: true, thread_id });
+    const sending = render().main.onSend({ prompt }).then(ok => { sent = ok; });
+    await new Promise(resolve => setTimeout(resolve));
+    expect(typeof finish).toBe('function');
+    expect(sent).toBe(true);
+    finish(); await sending;
+  } finally { finish?.(); hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('an existing process can be stopped or answered while a fresh CLI probe is unavailable', () => {
+  const open = { ...thread('new', { provider: 'claude' }), status: 'needs_approval', active_turn_id: 'turn', pending_approval_count: 1 };
+  const snapshotsById = { new: { thread: open, items: [], latest_plan: [], pending_approvals: [{ approval_id: 'one', revision: 1 }] } };
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads: [open], snapshotsById, capabilities: [{ provider: 'claude', available: false, supports_interrupt: false }] }));
+  try {
+    const { main, approval } = savedChat(undefined, false, summary, '{}', live)();
+    expect([!!main.onStop, main.stopDisabled, approval?.disabled, main.canSend]).toEqual([true, false, false, false]);
+  } finally { hook.mockRestore(); }
+});
+
+test('Send now still stops the running turn when a CLI probe fails', async () => {
+  const open = { ...thread('new', { provider: 'claude' }), status: 'running' as const, active_turn_id: 'turn' };
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads: [open], capabilities: [{ provider: 'claude', available: false, supports_interrupt: false }] }));
+  const stops: unknown[] = [], original = api.interruptHarnessTurn;
+  enqueueTurn(live, { turn: { prompt }, after: queueBaseline(open) });
+  const id = readQueues()[live][0].id;
+  try {
+    api.interruptHarnessTurn = async (thread, body) => { stops.push([thread, body.turn_id]); return { ok: true }; };
+    const { composer } = savedChat(undefined, true, summary, '{}', live)();
+    find(composer, 'onSendNow')!.props.onSendNow(id);
+    await new Promise(resolve => setTimeout(resolve));
+    expect(stops).toEqual([['new', 'turn']]);
+  } finally { removeQueued(id); hook.mockRestore(); api.interruptHarnessTurn = original; }
+});
+
+test('retrying a lost native command reply reuses the receipt only until success', async () => {
+  const original = globalThis.fetch, open = thread('new', { provider: 'codex' }), hook = serve([open], true, 'codex');
+  const render = savedChat(undefined, false, summary, '{}', live);
+  try {
+    for (const command of ['compact', 'review', 'fork']) {
+      const ids: string[] = [];
+      globalThis.fetch = async (url, init) => {
+        expect(url).toBe('/api/harness/threads/new/command');
+        const body = JSON.parse(String(init?.body));
+        expect(body.command).toBe(command);
+        ids.push(body.command_id);
+        return ids.length === 1 ? Response.json({ error: 'lost' }, { status: 504 })
+          : Response.json({ ok: true, thread: command === 'fork' ? thread('copy', open.settings) : undefined });
+      };
+      const run = render().main.chrome.runCommand;
+      await run(command).catch(() => {});
+      await run(command);
+      expect(!!ids[0]).toBe(true);
+      expect(ids[1]).toBe(ids[0]);
+      if (command !== 'fork') { await run(command); expect(ids[2] !== ids[1]).toBe(true); }
+    }
+  } finally { globalThis.fetch = original; hook.mockRestore(); }
+});
+
+test('retyping a native command after a lost reply starts a new attempt', async () => {
+  const original = api.runThreadCommand, hook = serve([thread('new', { provider: 'codex' })], true, 'codex');
+  const render = savedChat(undefined, true, summary, '{}', live), ids: unknown[] = [];
+  const type = (value: string) => find(render().composer, 'data-composer')!.props.onChange({ currentTarget: { value, selectionStart: value.length } });
+  try {
+    api.runThreadCommand = async (_, _name, _arg, id) => { ids.push(id); throw new HttpError(504, 'lost'); };
+    for (const name of ['compact', 'review', 'fork']) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        type(''); type('/' + name);
+        await render().main.chrome.runCommand(name).catch(() => {});
+      }
+    }
+    expect(new Set(ids).size).toBe(6);
+  } finally { type(''); hook.mockRestore(); api.runThreadCommand = original; }
+});
+
+test('a lost Codex side fork retries once for the same question and starts over after an edit', async () => {
+  const original = { ...api }, open = { ...thread('parent', { provider: 'codex' }), native_resume_id: 'native' };
+  const past = { ...summary, provider: 'codex' as const }, render = savedChat(undefined, false, past, '{}');
+  const hook = serve([open], true, 'codex'), ids: unknown[] = [], sends: string[] = [];
+  try {
+    api.closeHarnessThread = async () => ({ ok: true });
+    await render().main.chrome.runCommand('side');
+    api.runThreadCommand = async (id, name, _arg, cmd) => {
+      expect([id, name]).toEqual(['parent', 'side']);
+      ids.push(cmd);
+      if (ids.length < 3) throw new HttpError(504, 'lost');
+      return { ok: true, kind: 'side_forked', thread: thread('child', open.settings) };
+    };
+    api.sendHarnessTurn = async (thread_id, body) => { sends.push(body.prompt); return { ok: true, thread_id }; };
+    for (let n = 0; n < 2; n++) await render().side.onSend('question').catch(() => {});
+    render().side.setDraft('edited');
+    await render().side.onSend('edited');
+    expect(!!ids[0] && ids[0] === ids[1] && ids[1] !== ids[2]).toBe(true);
+    expect(sends).toEqual(['edited']);
+  } finally { render().side.onClear(); hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('a lost direct /btw reply reuses its command id until the answer arrives', async () => {
+  const original = { ...api }, render = savedChat(), parent = thread('new', { provider: 'claude' }), hook = serve([parent]);
+  const originalFetch = globalThis.fetch, ids: string[] = [];
+  try {
+    api.getSessionDetail = async () => ({ summary, messages: [], active_run: false, last_run_error: null });
+    api.createHarnessThread = async () => parent;
+    await render().main.onSend({ prompt });
+    globalThis.fetch = async (url, init) => {
+      expect(url).toBe('/api/harness/threads/new/side-question');
+      const body = JSON.parse(String(init?.body));
+      expect(body.question).toBe('다시?');
+      expect(body.history).toEqual(ids.length < 2 ? [] : [{ question: '다시?', response: 'answer' }]);
+      ids.push(body.command_id);
+      return ids.length === 1 ? Response.json({ error: 'lost' }, { status: 504 }) : Response.json({ response: 'answer' });
+    };
+    await render().side.onSend('다시?').catch(() => {});
+    await render().side.onSend('다시?');
+    expect(render().side.session.exchanges).toEqual([{ question: '다시?', response: 'answer' }]);
+    await render().side.onSend('다시?');
+    expect(ids.length).toBe(3);
+    expect(!!ids[0]).toBe(true);
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2] !== ids[0]).toBe(true);
+    render().side.onClear();
+  } finally { globalThis.fetch = originalFetch; hook.mockRestore(); Object.assign(api, original); }
+});
 
 test('a lost side creation keeps its receipt when Sessions reopens or the parent goes live', async () => {
   const original = { ...api }, parent = thread('new', { provider: 'claude' }), hook = serve([parent]);
@@ -877,6 +1655,43 @@ test('after an API image send fails the live composer retries on the same contin
     expect(sends).toEqual([['new', turn, [id]], ['new', turn, [id]]]);
     expect(creates.length).toBe(1);
   } finally { composerAttachments.remove(id); Object.assign(api, original); }
+});
+
+test('a lost image send on a same-provider API continuation stays with the new thread across reopening', async () => {
+  const original = { ...api }, past = { ...summary, provider: 'codex' as const }, key = 'codex:past';
+  const open = thread('new', credits), hook = serve([open], false, 'codex');
+  const id = composerAttachments.add(key, image), page = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+  const calls: unknown[] = [];
+  const submit = async (render: ReturnType<typeof savedChat>) => {
+    find(render().composer, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+    await new Promise(resolve => setTimeout(resolve));
+  };
+  try {
+    Object.assign(globalThis, { Element: class {} });
+    api.getSessionDetail = async () => ({ summary: past, messages: [], active_run: false, last_run_error: null });
+    api.createHarnessThread = async () => open;
+    api.sendHarnessTurn = async (thread_id, body) => {
+      calls.push([thread_id, body]);
+      if (calls.length === 1) throw new HttpError(504, 'lost');
+      return { ok: true, thread_id };
+    };
+    const render = savedChat(undefined, true, past, JSON.stringify({ [key]: { text: prompt } }));
+    await render().main.onSettingsChange(credits);
+    await submit(render);
+    const { main } = render();
+    expect([main.paneKey, main.draft, composerAttachments.read(live).map(c => c.id)]).toEqual([live, prompt, [id]]);
+    const { saved } = render(true, undefined, true); // Entering Demo flushes the pending draft save.
+    unmountSessions();
+    const reopened = savedChat(undefined, true, past, saved, main.paneKey);
+    expect(reopened().main.draft).toBe(prompt);
+    await submit(reopened);
+    expect(calls.length).toBe(2);
+    expect(calls[1]).toEqual(calls[0]);
+    expect([reopened().main.draft, composerAttachments.read(live)]).toEqual(['', []]);
+  } finally {
+    composerAttachments.remove(id); hook.mockRestore(); Object.assign(api, original);
+    if (page) Object.defineProperty(globalThis, 'Element', page); else Reflect.deleteProperty(globalThis, 'Element');
+  }
 });
 
 test('an API image message ends up whole in its new chat when its pane or all of Sessions is closed meanwhile', async () => {

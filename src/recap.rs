@@ -169,11 +169,13 @@ impl RecapAccountContext {
         ctx
     }
 
-    pub fn from_dashboard(dash: &crate::models::DashboardResponse) -> Self {
-        Self::from_accounts(
+    pub fn from_dashboard(dash: &crate::models::DashboardResponse, account_store_unavailable: bool) -> Self {
+        let mut ctx = Self::from_accounts(
             dash.accounts.iter().map(|a| (a.label.as_str(), a.email.as_deref(), a.enabled)),
             dash.summary.monthly_cost_usd, dash.summary.monthly_cost_krw,
-        )
+        );
+        ctx.omit_chat_text = account_store_unavailable;
+        ctx
     }
 }
 
@@ -3191,7 +3193,9 @@ mod tests {
         let filtered = compute(&RecapAccountContext::from_accounts([("예시투자", None, false)], 0.0, 0.0));
         assert!(!filtered.payload.words.iter().any(|(w, _)| w == "예시투자"));
         assert!(!filtered.payload.shortest.contains("예시투자"));
-        let resp = compute(&RecapAccountContext { omit_chat_text: true, ..Default::default() });
+        let empty = crate::advisor::build_dashboard(&Default::default(), Default::default(), "en");
+        assert!(!RecapAccountContext::from_dashboard(&empty, false).omit_chat_text);
+        let resp = compute(&RecapAccountContext::from_dashboard(&empty, true));
         let bytes = URL_SAFE_NO_PAD.decode(resp.meta.share_url.split_once("#d=").unwrap().1).unwrap();
         let shared: RecapPayload = serde_json::from_slice(&bytes).unwrap();
         for p in [&resp.payload, &shared] {

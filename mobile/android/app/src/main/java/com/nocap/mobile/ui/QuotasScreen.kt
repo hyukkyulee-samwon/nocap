@@ -1102,8 +1102,10 @@ private fun NextDeadlineCard(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 HardwareLed(markerColor(event.kind), size = 7.dp)
                 if (compact) {
+                    val countdown = if (event.at.length == 10) QuotasFormatting.dayBadge(next.day)
+                        else VerticalQuotaFormatting.compactCountdown(event.at, now)
                     Text(
-                        "${eventLabel(event.kind)} · ${VerticalQuotaFormatting.compactCountdown(event.at, now)}",
+                        "${eventLabel(event.kind)} · $countdown",
                         style = type.bodySmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1668,12 +1670,15 @@ private fun deadlines(events: List<RemoteTimelineEvent>, now: Instant, horizon: 
 }
 
 // Older timelines omit session resets. Use only reset times actually reported by the Mac.
-private fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent> {
+internal fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent> {
     val seen = quotas.timeline.filter { it.kind in resetKinds }
         .map { Triple(it.accountId, it.kind in sessionResetKinds, QuotasFormatting.instant(it.at)?.epochSecond) }
         .toMutableSet()
     return buildList {
-        addAll(quotas.timeline)
+        for (event in quotas.timeline) {
+            // The Mac sends the billing date at noon UTC. Date-only events stay visible all day.
+            add(if (event.kind == "renewal") event.copy(at = event.at.substringBefore('T')) else event)
+        }
         for (account in quotas.accounts) {
             if (!account.enabled) continue
             for (window in account.windows) {

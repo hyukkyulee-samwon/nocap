@@ -24,7 +24,7 @@ fn http() -> &'static reqwest::Client {
 }
 
 fn pick<'a>(ko: bool, k: &'a str, e: &'a str) -> &'a str { if ko { k } else { e } }
-fn die(msg: impl std::fmt::Display) -> ! { eprintln!("{msg}"); std::process::exit(1); }
+fn die(msg: impl std::fmt::Display) -> ! { cli_eprintln!("{msg}"); std::process::exit(1); }
 fn task_query(task: Option<&str>) -> RoutingQuery {
     RoutingQuery { task: task.map(str::to_owned), ..Default::default() }
 }
@@ -109,9 +109,8 @@ fn fmt_local_time(dt: DateTime<Utc>, ko: bool) -> String {
     if ko { format!("{}. {}. ({}) {} {tz}", local.month(), local.day(), ko_weekday(local.weekday()), local.format("%H:%M")) }
     else { format!("{} {tz}", local.format("%a, %b %d, %H:%M")) }
 }
-fn fmt_local_date(dt: DateTime<Utc>, ko: bool) -> String {
-    let local: DateTime<Local> = dt.with_timezone(&Local);
-    if ko { format!("{}. {}. ({})", local.month(), local.day(), ko_weekday(local.weekday())) } else { local.format("%a, %b %d").to_string() }
+fn fmt_date(date: chrono::NaiveDate, ko: bool) -> String {
+    if ko { format!("{}. {}. ({})", date.month(), date.day(), ko_weekday(date.weekday())) } else { date.format("%a, %b %d").to_string() }
 }
 fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
     let mins = (dt - Utc::now()).num_minutes();
@@ -310,7 +309,12 @@ pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
         let _ = writeln!(out, "\n--- {} ({tz}) ---", pick(ko, "임박한 30일 마감", "Upcoming 30d Deadlines"));
         for ev in deadlines {
             let d = if ev.days_from_now < 1.0 { "D-0".into() } else { format!("D-{:.0}", ev.days_from_now.ceil()) };
-            let when = if matches!(ev.kind.as_str(), "renewal" | "subscription_end") { fmt_local_date(ev.at, ko) } else { fmt_local_time(ev.at, ko) };
+            let when = match ev.kind.as_str() {
+                // Renewals carry a calendar date at noon UTC, which is already tomorrow in UTC+12.
+                "renewal" => fmt_date(ev.at.date_naive(), ko),
+                "subscription_end" => fmt_date(ev.at.with_timezone(&Local).date_naive(), ko),
+                _ => fmt_local_time(ev.at, ko),
+            };
             let policy = match ev.policy_tag.as_deref() {
                 Some("forfeit_on_cancel") => pick(ko, " [종료 시 소멸]", " [forfeited at sub end]"),
                 Some("survives_on_resubscribe") => pick(ko, " [재구독 시 유지]", " [survives on resubscribe]"),
@@ -325,7 +329,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
 }
 
 pub fn print_skill_guide() {
-    println!(
+    cli_println!(
         r#"# nocap CLI Guide (v{})
 
 Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex, Claude, Antigravity) to burn first — with all Banked Reset & quota expiry times automatically formatted in the user's local timezone.
@@ -351,21 +355,34 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
     );
 }
 
-async fn load_offline_dashboard(lang: &str, with_news: bool, force_refresh: bool) -> DashboardResponse {
-    let store = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load());
+pub(crate) fn saved_accounts_error(lang: &str) -> &'static str {
+    pick(lang.eq_ignore_ascii_case("ko"), "저장된 계정 정보를 읽을 수 없습니다.", "Could not read the saved accounts.")
+}
+
+async fn offline_store(lang: &str) -> Result<Store, String> {
+    let store = tokio::task::spawn_blocking(Store::load).await.map_err(|e| e.to_string())?;
+    if store.load_failed() {
+        return Err(saved_accounts_error(lang).into());
+    }
+    Ok(store)
+}
+
+async fn load_offline_dashboard(lang: &str, with_news: bool, force_refresh: bool) -> Result<DashboardResponse, String> {
+    let store = offline_store(lang).await?;
     if force_refresh {
         let client = http();
         for mut acc in store.snapshot().await.accounts {
             if !acc.enabled || (acc.credentials.is_none() && acc.provider != ProviderKind::Antigravity) { continue; }
             providers::sync_account(client, &mut acc).await;
-            let _ = store.merge_sync_result(&acc).await;
+            // A conflict reloads the store. Stop using the old logins and report the failed refresh.
+            store.merge_sync_result(&acc).await?;
         }
     }
     let persisted = store.snapshot().await;
     let news_snap = if with_news { news::fetch_news(http()).await } else { NewsSnapshot::default() };
     let lang = lang.to_owned();
     tokio::task::spawn_blocking(move || advisor::build_dashboard(&persisted, news_snap, &lang))
-        .await.expect("dashboard build task panicked")
+        .await.map_err(|e| e.to_string())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -402,21 +419,35 @@ async fn fetch_text_for_client(task: Option<&str>, full: bool, force_refresh: bo
     if let Some(t) = task.map(str::trim).filter(|s| !s.is_empty()) { query.push(("task", t)); }
     if full { query.push(("full", "1")); }
     let response = client.get(format!("{base}/api/cook")).query(&query).timeout(Duration::from_secs(6)).send().await;
-    if let Some(text) = decode_cook_response(response).await? { return Ok(text); }
-    let dash = load_offline_dashboard(norm_lang, true, force_refresh).await;
+    if let Some(text) = decode_cook_response(response, norm_lang).await? { return Ok(text); }
+    let dash = load_offline_dashboard(norm_lang, true, force_refresh).await?;
     Ok(if full { format_full_status_text(&dash, norm_lang) } else { format_cook_order_text(&dash, task, norm_lang) })
 }
 
-async fn decode_cook_response(response: reqwest::Result<reqwest::Response>) -> Result<Option<String>, String> {
+async fn decode_cook_response(response: reqwest::Result<reqwest::Response>, lang: &str) -> Result<Option<String>, String> {
+    let ko = lang == "ko";
+    let failed = pick(ko, "쿼터 요청 실패", "Cook request failed");
     match response {
         Ok(resp) if resp.status().is_success() => {
-            let text = resp.text().await.map_err(|_| "Failed to read cook response")?;
-            if text.trim().is_empty() { return Err("Empty cook response".into()); }
+            let mime = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next());
+            if !mime.is_some_and(|s| s.trim().eq_ignore_ascii_case("text/plain")) {
+                return Err(pick(ko, "로컬 서버에서 올바른 쿼터 응답을 받지 못했습니다.", "Invalid quota response from the local server.").into());
+            }
+            let text = resp.text().await.map_err(|_| pick(ko, "쿼터 응답을 읽을 수 없습니다.", "Failed to read cook response"))?;
+            if text.trim().is_empty() { return Err(pick(ko, "쿼터 응답이 비어 있습니다.", "Empty cook response").into()); }
             Ok(Some(text))
         }
-        Ok(resp) => Err(format!("Cook request failed (HTTP {})", resp.status())),
+        Ok(resp) => {
+            let status = resp.status();
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && resp.json::<Value>().await.is_ok_and(|v| v["account_store_unavailable"] == true) {
+                return Err(saved_accounts_error(lang).into());
+            }
+            Err(format!("{failed} (HTTP {status})"))
+        }
         Err(e) if daemon_unreachable(&e) => Ok(None),
-        Err(e) => Err(format!("Cook request failed ({e})")),
+        Err(e) => Err(format!("{failed} ({e})")),
     }
 }
 
@@ -546,8 +577,9 @@ macro_rules! wire {
 struct Snapshot {
     generated_at: DateTime<Utc>, news: NewsSnapshot, summary: DashboardSummary,
     accounts: Vec<PublicAccount>, recommendations: Vec<BurnRecommendation>,
+    account_store_unavailable: Option<bool>,
 }
-wire!(Snapshot {} generated_at, news, summary as row, accounts as rows, recommendations as rows);
+wire!(Snapshot {} generated_at, news, summary as row, accounts as rows, recommendations as rows, account_store_unavailable);
 wire!(DashboardSummary {}
     total_accounts, total_banked_resets, expiring_banked_resets_72h, expiring_banked_resets_7d,
     upcoming_renewals_7d, ending_subscriptions_7d, ending_subscriptions_14d, total_remaining_tokens,
@@ -574,27 +606,35 @@ wire!(BurnRecommendation { email: None }
 // The dashboard models are Serialize-only. Project the daemon's public snapshot
 // into the types used by the planner, preserving its ranking and generation time.
 // Missing required fields fail closed. The CLI never needs vault or perk data.
-fn read_dashboard<'de>(snapshot: impl serde::Deserializer<'de>) -> Option<DashboardResponse> {
-    let Wire(Snapshot { generated_at, news, summary, accounts, recommendations }) = serde::Deserialize::deserialize(snapshot).ok()?;
-    let mut dash = advisor::build_dashboard_at(&PersistedStore::default(), news, "en", generated_at);
-    (dash.summary, dash.accounts, dash.recommendations) = (summary, accounts, recommendations);
-    Some(dash)
+fn read_dashboard<'de>(snapshot: impl serde::Deserializer<'de>, lang: &str) -> Result<DashboardResponse, &'static str> {
+    let Wire(snapshot) =
+        serde::Deserialize::deserialize(snapshot).map_err(|_| pick(lang == "ko", "대시보드 응답이 불완전합니다.", "Incomplete dashboard response"))?;
+    dashboard_from_snapshot(snapshot, lang)
 }
 
-fn decode_dashboard(body: &[u8]) -> Result<DashboardResponse, &'static str> {
+fn dashboard_from_snapshot(snapshot: Snapshot, lang: &str) -> Result<DashboardResponse, &'static str> {
+    let Snapshot { generated_at, news, summary, accounts, recommendations, account_store_unavailable } = snapshot;
+    if account_store_unavailable == Some(true) { return Err(saved_accounts_error(lang)); }
+    let mut dash = advisor::build_dashboard_at(&PersistedStore::default(), news, lang, generated_at);
+    (dash.summary, dash.accounts, dash.recommendations) = (summary, accounts, recommendations);
+    Ok(dash)
+}
+
+fn decode_dashboard(body: &[u8], lang: &str) -> Result<DashboardResponse, &'static str> {
     // Skipped fields are not decoded, so check the encoding of the whole body first.
-    let text = std::str::from_utf8(body).map_err(|_| "Invalid dashboard response")?;
+    let invalid = pick(lang == "ko", "대시보드 응답을 읽을 수 없습니다.", "Invalid dashboard response");
+    let text = std::str::from_utf8(body).map_err(|_| invalid)?;
     let mut de = serde_json::Deserializer::from_str(text);
-    match read_dashboard(&mut de) {
-        Some(dash) if de.end().is_ok() => Ok(dash),
+    match read_dashboard(&mut de, lang) {
+        Ok(dash) if de.end().is_ok() => Ok(dash),
         // Error path only: tell a well-formed snapshot that lacks a field from malformed JSON.
-        _ if serde_json::from_str::<Value>(text).is_ok() => Err("Incomplete dashboard response"),
-        _ => Err("Invalid dashboard response"),
+        Err(e) if serde_json::from_str::<Value>(text).is_ok() => Err(e),
+        _ => Err(invalid),
     }
 }
 
 #[cfg(test)]
-fn routing_dashboard(value: &Value) -> Option<DashboardResponse> { read_dashboard(value) }
+fn routing_dashboard(value: &Value) -> Option<DashboardResponse> { read_dashboard(value, "en").ok() }
 
 #[cfg(test)]
 fn format_online_status_bar(dash: &Value, task: Option<&str>) -> Option<String> {
@@ -612,8 +652,9 @@ fn decode_recap_context(body: &[u8]) -> Option<crate::recap::RecapAccountContext
     #[derive(serde::Deserialize)]
     struct Summary { monthly_cost_usd: f64, monthly_cost_krw: f64 }
     #[derive(serde::Deserialize)]
-    struct Dash { accounts: Vec<Account>, summary: Summary }
+    struct Dash { accounts: Vec<Account>, summary: Summary, #[serde(default)] account_store_unavailable: bool }
     let dash: Dash = serde_json::from_slice(body).ok()?;
+    if dash.account_store_unavailable { return None; }
     Some(crate::recap::RecapAccountContext::from_accounts(
         dash.accounts.iter().map(|a| (a.label.as_str(), a.email.as_deref(), a.enabled)),
         dash.summary.monthly_cost_usd, dash.summary.monthly_cost_krw,
@@ -624,10 +665,9 @@ pub async fn cli_recap_context(lang: &str) -> Option<crate::recap::RecapAccountC
     match loopback_http().get(format!("{}/api/dashboard?lang={lang}", server_url())).timeout(Duration::from_secs(6)).send().await {
         Ok(resp) if resp.status().is_success() => decode_recap_context(&resp.bytes().await.ok()?),
         Err(e) if daemon_unreachable(&e) => {
-            let store = tokio::task::spawn_blocking(Store::load).await.ok()?;
-            if store.load_failed() { return None; }
+            let store = offline_store(lang).await.ok()?;
             let snapshot = store.snapshot_arc().await;
-            Some(crate::recap::RecapAccountContext::from_dashboard(&advisor::build_dashboard(&snapshot, NewsSnapshot::default(), lang)))
+            Some(crate::recap::RecapAccountContext::from_dashboard(&advisor::build_dashboard(&snapshot, NewsSnapshot::default(), lang), false))
         }
         _ => None,
     }
@@ -638,10 +678,10 @@ async fn cli_dashboard(lang: &str, with_news: bool, refresh: bool) -> Result<Das
     let (client, base) = (loopback_http(), server_url());
     match client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await {
         Ok(resp) if resp.status().is_success() => {
-            let body = resp.bytes().await.map_err(|_| "Invalid dashboard response")?;
-            decode_dashboard(&body).map_err(str::to_owned)
+            let body = resp.bytes().await.map_err(|_| pick(lang == "ko", "대시보드 응답을 읽을 수 없습니다.", "Invalid dashboard response"))?;
+            decode_dashboard(&body, lang).map_err(str::to_owned)
         }
-        Err(e) if daemon_unreachable(&e) => Ok(load_offline_dashboard(lang, with_news, refresh).await),
+        Err(e) if daemon_unreachable(&e) => load_offline_dashboard(lang, with_news, refresh).await,
         Ok(resp) => Err(format!("Dashboard request failed (HTTP {})", resp.status())),
         Err(e) => Err(format!("Dashboard request failed ({e})")),
     }
@@ -665,8 +705,9 @@ async fn cook_output(query: Option<&RoutingQuery>, full: bool, bar: bool, force_
     Ok((text, refresh.note(lang)))
 }
 
-fn mcp_cook_text((text, note): (String, Option<String>)) -> String {
-    if let Some(note) = note { format!("{note}\n{text}") } else { text }
+fn mcp_cook_text((text, note): (String, Option<String>)) -> Result<String, String> {
+    // Keep the cached numbers, but signal that the requested live refresh did not finish.
+    if let Some(note) = note { Err(format!("{note}\n{text}")) } else { Ok(text) }
 }
 
 pub async fn run_cli_cook(query: RoutingQuery, full: bool, bar: bool, force_refresh: bool, lang: &str) {
@@ -674,7 +715,7 @@ pub async fn run_cli_cook(query: RoutingQuery, full: bool, bar: bool, force_refr
         if full && !bar { die(format!("nocap error: {e}")); }
         die(e)
     });
-    println!("{text}");
+    cli_println!("{text}");
     if let Some(note) = note { die(note); }
 }
 
@@ -702,7 +743,7 @@ pub async fn get_perks_output(country: Option<&str>, json: bool, lang: &str) -> 
         Ok(resp) if resp.status() != reqwest::StatusCode::NOT_FOUND => return Err(format!("Local perks request failed (HTTP {})", resp.status())),
         Err(err) if !daemon_unreachable(&err) => return Err("Local perks request failed".into()),
         _ => {
-            let store = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load());
+            let store = offline_store(lang).await?;
             let snap = store.snapshot().await;
             let report = PerksReport::resolve(&snap, country, lang);
             if !json { return Ok(report.text(&snap, country, lang)); }
@@ -714,7 +755,7 @@ pub async fn get_perks_output(country: Option<&str>, json: bool, lang: &str) -> 
 }
 
 pub async fn run_cli_perks(country: Option<&str>, json: bool, lang: &str) {
-    match get_perks_output(country, json, lang).await { Ok(out) => println!("{out}"), Err(err) => die(err) }
+    match get_perks_output(country, json, lang).await { Ok(out) => cli_println!("{out}"), Err(err) => die(err) }
 }
 
 async fn fetch_api_credits_status(timeout_secs: u64) -> Option<Value> {
@@ -780,12 +821,12 @@ pub async fn run_cli_api(sub: &str) {
                 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) else {
                 die("nocap daemon has not initialized its local proxy token yet. Start nocap.app first.");
             };
-            println!("{}", format_api_env_exports(&tok));
-            eprintln!("# Run: eval \"$(nocap api env)\"\n# Note: Routes OpenAI, Anthropic (`claude`), and Gemini SDK/CLI calls through nocap's local proxy.");
+            cli_println!("{}", format_api_env_exports(&tok));
+            cli_eprintln!("# Run: eval \"$(nocap api env)\"\n# Note: Routes OpenAI, Anthropic (`claude`), and Gemini SDK/CLI calls through nocap's local proxy.");
         }
         "status" => {
             let Some(v) = fetch_api_credits_status(5).await else { die(format!("nocap daemon is not reachable at {}. Start nocap.app first.", server_url())); };
-            println!("{}", format_api_credits_text(&v, "en"));
+            cli_println!("{}", format_api_credits_text(&v, "en"));
         }
         _ => unreachable!("validated API command"),
     }
@@ -795,13 +836,29 @@ pub async fn run_cli_api(sub: &str) {
 #[serde(deny_unknown_fields)]
 struct PerksToolArgs { country: Option<String>, lang: Option<String>, #[serde(default)] json: bool }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SwitchToolArgs { provider: String, account_id: Option<String>, lang: Option<String> }
+// Only omission opts in to automatic selection or a bulk start.
+fn explicit_account_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let id = <String as serde::Deserialize>::deserialize(input)?;
+    if id.trim().is_empty() { return Err(serde::de::Error::custom("empty account_id")); }
+    Ok(Some(id))
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Start5hToolArgs { account_id: Option<String>, lang: Option<String> }
+struct SwitchToolArgs {
+    provider: String,
+    #[serde(default, deserialize_with = "explicit_account_id")]
+    account_id: Option<String>,
+    lang: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start5hToolArgs {
+    #[serde(default, deserialize_with = "explicit_account_id")]
+    account_id: Option<String>,
+    lang: Option<String>,
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -872,9 +929,11 @@ fn format_sessions(rows: &[SessionRow], args: &SessionsToolArgs) -> Result<Strin
 }
 
 pub fn option_value<'a>(args: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a str, String> {
-    let v = args.next().map(|s| s.trim()).filter(|s| !s.is_empty()).ok_or(flag)?;
+    let raw = args.next().map(String::as_str).filter(|s| !s.trim().is_empty()).ok_or(flag)?;
+    let v = raw.trim();
     if v.starts_with('-') && !v.contains(' ') { return Err(v.to_owned()); }
-    Ok(v)
+    // Indentation and final newlines are part of the prompt.
+    Ok(if flag == "--prompt" { raw } else { v })
 }
 
 pub fn language_value<'a>(args: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<&'a str, String> {
@@ -907,21 +966,32 @@ pub fn parse_sessions_args(args: &[String]) -> Result<SessionsToolArgs, String> 
 #[allow(dead_code, reason = "Host CLI dispatch entry point")]
 pub async fn run_cli_sessions(opts: SessionsToolArgs) {
     match mcp_sessions(opts).await {
-        Ok(out) => println!("{out}"),
+        Ok(out) => cli_println!("{out}"),
         Err(err) => die(err),
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SwitchDashboard {
+    accounts: Vec<SwitchAccount>,
+    #[serde(default)] recommendations: Vec<Value>,
+    #[serde(default)] account_store_unavailable: bool,
+}
+
+impl SwitchDashboard {
+    fn checked(self, lang: &str) -> Result<Self, &'static str> {
+        if self.account_store_unavailable { Err(saved_accounts_error(lang)) } else { Ok(self) }
+    }
+}
+
 async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
-    #[derive(serde::Deserialize)]
-    struct Dash { accounts: Vec<SwitchAccount>, #[serde(default)] recommendations: Vec<Value> }
     let lang = if args.lang.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("ko")) { "ko" } else { "en" };
     let ko = lang == "ko";
     let provider = parse_provider_arg(&args.provider).map_err(|e| if ko { format!("지원하지 않는 서비스입니다: {}", args.provider) } else { e })?;
     let (client, base) = (loopback_http(), server_url());
-    let dash: Dash = client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
+    let dash = client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).message(ko))?
-        .json().await.map_err(|e| e.to_string())?;
+        .json::<SwitchDashboard>().await.map_err(|e| e.to_string())?.checked(lang)?;
     let target = if let Some(q) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         find_switch_account(&dash.accounts, &format!("{}:{q}", provider.as_str()), lang)?
     } else {
@@ -933,11 +1003,23 @@ async fn mcp_switch(args: SwitchToolArgs) -> Result<String, String> {
             .or_else(|| dash.accounts.iter().find(|a| a.provider == provider && a.is_switchable()))
             .ok_or_else(|| pick(ko, "전환 가능한 계정이 없습니다.", "No switchable account found for that provider.").to_owned())?
     };
-    let res = request_switch(client, target.provider, &target.id, lang).await.map_err(|e| e.message(ko))?;
+    let res = request_switch::<serde::de::IgnoredAny>(client, target.provider, &target.id, lang).await.map_err(|e| e.message(ko))?;
     let mut msg = if ko { format!("✅ {} 계정 전환 완료: {}", target.provider.display_name(), res.activated_label) }
         else { format!("Switched {} active account to {}", target.provider.display_name(), res.activated_label) };
     if let Some(note) = res.daemon_note { let _ = write!(msg, "\n{note}"); }
     Ok(msg)
+}
+
+async fn timer_confirmation(resp: reqwest::Response, ko: bool) -> Result<(String, String), String> {
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        return Err(val["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {status}")));
+    }
+    match (val["ok"].as_bool(), val["window_label"].as_str(), val["via"].as_str()) {
+        (Some(true), Some(label), Some(via)) => Ok((label.to_owned(), via.to_owned())),
+        _ => Err(pick(ko, "5h 타이머 시동을 확인하지 못했습니다.", "Could not confirm the 5h timer start.").into()),
+    }
 }
 
 async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
@@ -947,12 +1029,7 @@ async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
     let post_one = |id: String| async move {
         let resp = client.post(start_5h_url(&id, lang)).timeout(Duration::from_secs(20)).send().await
             .map_err(|e| SwitchError::from(e).message(ko))?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            return Err(val["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {status}")));
-        }
-        Ok((val["window_label"].as_str().unwrap_or("5h").to_owned(), val["via"].as_str().unwrap_or("api").to_owned()))
+        timer_confirmation(resp, ko).await
     };
     if let Some(id) = args.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let (wl, via) = post_one(id.to_owned()).await?;
@@ -962,6 +1039,7 @@ async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
     let dash: Value = client.get(format!("{base}/api/dashboard?lang={lang}")).timeout(Duration::from_secs(6)).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).message(ko))?
         .json().await.map_err(|e| e.to_string())?;
+    if dash["account_store_unavailable"] == true { return Err(saved_accounts_error(lang).into()); }
     let targets: Vec<(String, String)> = dash["accounts"].as_array().into_iter().flatten().filter_map(|a| {
         if a["enabled"].as_bool() == Some(false) || a["session_5h_mode"].as_str() == Some("weekly_only") { return None; }
         let idle = a["windows"].as_array()?.iter().any(|w| {
@@ -980,10 +1058,15 @@ async fn mcp_start_5h(args: Start5hToolArgs) -> Result<String, String> {
             Err(e) => err_lines.push(format!("• {label}: {e}")),
         }
     }
+    timer_report(&ok_lines, &err_lines, ko)
+}
+
+fn timer_report(ok_lines: &[String], err_lines: &[String], ko: bool) -> Result<String, String> {
     let mut out = String::new();
     if !ok_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⏱️ 5h 타이머 시동 완료", "Started 5h timers:"), ok_lines.join("\n")); }
     if !err_lines.is_empty() { let _ = writeln!(out, "{}\n{}", pick(ko, "⚠️ 실패", "Failed:"), err_lines.join("\n")); }
-    Ok(out.trim_end().to_owned())
+    let report = out.trim_end().to_owned();
+    if err_lines.is_empty() { Ok(report) } else { Err(report) }
 }
 
 async fn mcp_api_credits(lang: &str) -> Result<String, String> {
@@ -991,23 +1074,30 @@ async fn mcp_api_credits(lang: &str) -> Result<String, String> {
     if let Some(v) = fetch_api_credits_status(5).await {
         return Ok(format_api_credits_text(&v, norm_lang));
     }
-    let snap = tokio::task::spawn_blocking(Store::load).await.unwrap_or_else(|_| Store::load()).snapshot().await;
-    let pool = crate::api_credits::build_credit_pool(&snap, Utc::now());
-    let total_allowance: f64 = pool.iter().map(|a| a.monthly_allowance_usd).sum();
-    let val = json!({
-        "ready_key_count": 0, "total_remaining_ready_usd": 0.0, "total_monthly_allowance_usd": total_allowance,
-        "accounts": pool.iter().map(|a| json!({
-            "cook_rank": a.cook_rank, "provider_name": a.provider_name, "tier_label": a.tier_label,
-            "spent_usd": a.spent_usd, "monthly_allowance_usd": a.monthly_allowance_usd,
-            "days_until_expiry": a.days_until_expiry, "exhausted": a.exhausted, "has_key": a.has_key, "key_hint": a.key_hint,
-        })).collect::<Vec<_>>(),
-    });
-    Ok(format_api_credits_text(&val, norm_lang))
+    let snap = offline_store(norm_lang).await?.snapshot_arc().await;
+    Ok(saved_api_credits_text(&snap, norm_lang))
+}
+
+fn saved_api_credits_text(snap: &PersistedStore, lang: &str) -> String {
+    let saved = crate::api_credits::build_status_response(snap, vec![], "", Utc::now());
+    let note = pick(lang == "ko", "실시간 조회에 실패해 저장된 잔액을 표시합니다.", "Live status unavailable. Showing saved balances.");
+    format!("{note}\n{}", format_api_credits_text(&json!(saved), lang))
+}
+
+fn session_fetch_limit(args: &SessionsToolArgs) -> usize {
+    // Each provider is scanned up to the fetch limit *before* live sessions
+    // are sorted first. Keep the existing 50-row scan even for a short page.
+    let limit = args.limit.unwrap_or(15).clamp(1, 50);
+    if args.provider.is_some() || args.active {
+        // The merged list guarantees one third of its rows to each provider.
+        (3 * limit).max(50)
+    } else {
+        limit
+    }
 }
 
 async fn mcp_sessions(args: SessionsToolArgs) -> Result<String, String> {
-    // Fetch the full recent list before applying a provider/activity filter and the display limit.
-    let limit = if args.provider.is_some() || args.active { 50 } else { args.limit.unwrap_or(15).clamp(1, 50) };
+    let limit = session_fetch_limit(&args);
     if let Ok(resp) = loopback_http().get(format!("{}/api/sessions", server_url())).query(&[("limit", limit)]).timeout(Duration::from_secs(5)).send().await
         && resp.status().is_success()
         && let Ok(rows) = resp.json::<Vec<SessionRow>>().await
@@ -1053,7 +1143,7 @@ fn find_switch_account<'a>(accounts: &'a [SwitchAccount], query: &str, lang: &st
 }
 
 #[derive(serde::Deserialize)]
-struct SwitchResult { ok: bool, activated_label: String, daemon_note: Option<String> }
+struct SwitchResult<D> { ok: bool, activated_label: String, daemon_note: Option<String>, dashboard: Option<D> }
 
 enum SwitchError { Unreachable, Failed(String) }
 
@@ -1080,12 +1170,12 @@ fn switch_url(provider: ProviderKind, id: &str, lang: &str) -> reqwest::Url {
     url
 }
 
-async fn request_switch(client: &reqwest::Client, provider: ProviderKind, id: &str, lang: &str) -> Result<SwitchResult, SwitchError> {
+async fn request_switch<D: serde::de::DeserializeOwned>(client: &reqwest::Client, provider: ProviderKind, id: &str, lang: &str) -> Result<SwitchResult<D>, SwitchError> {
     let resp = client.post(switch_url(provider, id, lang)).timeout(Duration::from_secs(30)).send().await?;
     decode_switch_response(resp, lang).await
 }
 
-async fn decode_switch_response(resp: reqwest::Response, lang: &str) -> Result<SwitchResult, SwitchError> {
+async fn decode_switch_response<D: serde::de::DeserializeOwned>(resp: reqwest::Response, lang: &str) -> Result<SwitchResult<D>, SwitchError> {
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -1093,7 +1183,7 @@ async fn decode_switch_response(resp: reqwest::Response, lang: &str) -> Result<S
         let detail = json.as_ref().and_then(|v| v["error"].as_str()).unwrap_or(body.trim());
         return Err(SwitchError::Failed(format!("HTTP {status} {detail}")));
     }
-    let result: SwitchResult = resp.json().await.map_err(|e| SwitchError::Failed(e.to_string()))?;
+    let result: SwitchResult<D> = resp.json().await.map_err(|e| SwitchError::Failed(e.to_string()))?;
     if !result.ok { return Err(SwitchError::Failed(pick(lang == "ko", "데몬이 계정 전환을 확인하지 못했습니다", "The daemon did not confirm the account switch").into())); }
     Ok(result)
 }
@@ -1103,27 +1193,25 @@ pub async fn run_switch_cli(query: Option<&str>, lang: &str) {
 }
 
 async fn switch_cli(query: Option<&str>, lang: &str) -> Result<(), String> {
-    #[derive(serde::Deserialize)]
-    struct Accounts { accounts: Vec<SwitchAccount> }
     let (client, base) = (loopback_http(), server_url());
     let ko = lang == "ko";
-    let dash: Accounts = client.get(format!("{base}/api/dashboard?lang={lang}")).send().await
+    let dash = client.get(format!("{base}/api/dashboard?lang={lang}")).send().await
         .and_then(|r| r.error_for_status()).map_err(|e| SwitchError::from(e).message(ko))?
-        .json().await.map_err(|e| e.to_string())?;
+        .json::<SwitchDashboard>().await.map_err(|e| e.to_string())?.checked(lang)?;
     if let Some(query) = query {
         let target = find_switch_account(&dash.accounts, query, lang)?;
-        let res = request_switch(client, target.provider, &target.id, lang).await.map_err(|e| e.message(ko))?;
-        println!("✅ {} · {}", target.provider.display_name(), res.activated_label);
-        if let Some(note) = res.daemon_note { println!("{note}"); }
+        let res = request_switch::<serde::de::IgnoredAny>(client, target.provider, &target.id, lang).await.map_err(|e| e.message(ko))?;
+        cli_println!("✅ {} · {}", target.provider.display_name(), res.activated_label);
+        if let Some(note) = res.daemon_note { cli_println!("{note}"); }
     } else {
         let mut accounts = dash.accounts.iter().filter(|a| a.is_switchable()).peekable();
-        if accounts.peek().is_none() { println!("{}", pick(ko, "전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.", "No switchable Codex · Claude · Antigravity accounts.")); }
+        if accounts.peek().is_none() { cli_println!("{}", pick(ko, "전환 가능한 Codex · Claude · Antigravity 계정이 없습니다.", "No switchable Codex · Claude · Antigravity accounts.")); }
         for acc in accounts {
             let mark = if acc.is_active_local { "✅" } else { "⚡" };
             let weekly = advisor::switch_weekly_percent(acc.provider, &acc.windows);
-            println!("{mark} {} · {} · {} · {} {weekly} · {}", acc.provider.display_name(), acc.label, acc.email.as_deref().unwrap_or("—"), pick(ko, "주간", "weekly"), acc.id);
+            cli_println!("{mark} {} · {} · {} · {} {weekly} · {}", acc.provider.display_name(), acc.label, acc.email.as_deref().unwrap_or("—"), pick(ko, "주간", "weekly"), acc.id);
         }
-        println!("nocap switch [claude:|codex:|antigravity:|agy:]<email|label|id>");
+        cli_println!("nocap switch [claude:|codex:|antigravity:|agy:]<email|label|id>");
     }
     Ok(())
 }
@@ -1136,10 +1224,14 @@ fn lock_data_dir(dir: &std::path::Path, ko: bool) -> Result<std::fs::File, Strin
     Ok(lock)
 }
 
-async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &str, lang: &str) -> Result<(), String> {
+async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &str, lang: &str) -> Result<DashboardResponse, String> {
     let ko = lang == "ko";
-    match request_switch(loopback_http(), provider, id, lang).await {
-        Ok(res) => { if let Some(note) = res.daemon_note { println!("{note}"); } return Ok(()); }
+    match request_switch::<Wire<Snapshot>>(loopback_http(), provider, id, lang).await {
+        Ok(res) => {
+            if let Some(note) = res.daemon_note { cli_println!("{note}"); }
+            let Wire(snapshot) = res.dashboard.ok_or(pick(ko, "전환 후 한도를 확인할 수 없습니다.", "Cannot verify quota after switching."))?;
+            return dashboard_from_snapshot(snapshot, lang).map_err(str::to_owned);
+        }
         Err(SwitchError::Unreachable) => {}
         Err(err) => return Err(err.message(ko)),
     }
@@ -1148,7 +1240,7 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
         let history = crate::store::history_archive_path();
         lock_data_dir(history.parent().ok_or(pick(ko, "설정 디렉터리를 찾을 수 없습니다", "Cannot find the configuration directory"))?, ko)
     }).await.map_err(|e| e.to_string())??;
-    let store = tokio::task::spawn_blocking(Store::load).await.map_err(|e| e.to_string())?;
+    let store = offline_store(lang).await?;
     let snapshot = store.snapshot().await;
     let locks = Default::default();
     let note = match provider {
@@ -1162,7 +1254,7 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
             let has_rt = acc.credentials.as_ref().and_then(|c| c.refresh_token.as_deref()).is_some_and(|s| !s.is_empty());
             if acc.source == AccountSource::OAuth || has_rt {
                 providers::sync_account(client, &mut acc).await;
-                let _ = store.merge_sync_result(&acc).await;
+                store.merge_sync_result(&acc).await?;
                 if let Some(ref err) = acc.last_error && crate::is_auth_error(err) {
                     return Err(format!("{} ({err})", pick(ko, "대상 Codex 계정 인증이 만료되어 전환을 중단했습니다", "Switch cancelled because the target Codex login expired")));
                 }
@@ -1174,25 +1266,39 @@ async fn switch_for_run(client: &reqwest::Client, provider: ProviderKind, id: &s
         }
         ProviderKind::Claude => {
             let active = tokio::task::spawn_blocking(providers::claude::read_active_local_full_identity).await.map_err(|e| e.to_string())?;
-            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) { return Ok(()); }
-            crate::switch_claude_account(&store, client, &locks, id, None).await?.2
+            if advisor::resolve_active_claude_account_id(&snapshot.accounts, &active).as_deref() == Some(id) { None }
+            else { crate::switch_claude_account(&store, client, &locks, id, None).await?.2 }
         }
         ProviderKind::Antigravity => {
             let email = providers::antigravity::refresh_active_local_email_cache().await;
-            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) { return Ok(()); }
-            crate::switch_antigravity_account(&store, client, &locks, id, None).await?.2
+            if advisor::resolve_active_antigravity_account_id(&snapshot.accounts, email.as_deref()).as_deref() == Some(id) { None }
+            else { crate::switch_antigravity_account(&store, client, &locks, id, None).await?.2 }
         }
     };
-    if let Some(note) = note { println!("{note}"); }
-    Ok(())
+    if let Some(note) = note { cli_println!("{note}"); }
+    Ok(advisor::build_dashboard(store.snapshot_arc().await.as_ref(), NewsSnapshot::default(), lang))
+}
+
+// Activation can refresh quota, change the Cook Order, or race another window's switch.
+fn ready_after_switch(mut dash: DashboardResponse, query: &RoutingQuery, target: &BurnRecommendation) -> bool {
+    if !matches!(run_needs_switch(&dash, target, false), Ok(false)) { return false; }
+    dash.recommendations.retain(|r| r.account_id == target.account_id && r.provider == target.provider);
+    routing::plan_execution(&dash, query).ready_to_launch
 }
 
 fn run_needs_switch(dash: &DashboardResponse, rec: &BurnRecommendation, ko: bool) -> Result<bool, &'static str> {
     match dash.accounts.iter().find(|a| !a.id.is_empty() && a.id == rec.account_id && a.provider == rec.provider && a.enabled) {
-        Some(a) if a.is_active_local => Ok(false),
-        Some(a) if a.has_credentials => Ok(true),
+        // An inactive login can refresh during activation. An active login would launch as-is.
+        Some(a) if a.is_active_local && !a.last_error.as_deref().is_some_and(login_rejected) => Ok(false),
+        Some(a) if !a.is_active_local && a.has_credentials => Ok(true),
         _ => Err(pick(ko, "선택한 계정을 확인하거나 전환할 수 없습니다. 먼저 로그인하세요.", "Cannot verify or switch to the selected account. Sign in before launching.")),
     }
+}
+
+fn run_launch_check(dash: &DashboardResponse, plan: &ExecutionPlan, ko: bool) -> Result<bool, &'static str> {
+    let top = plan.selected.as_ref().filter(|_| plan.ready_to_launch)
+        .ok_or(pick(ko, "nocap: 실행 조건을 충족하지 못했습니다.", "nocap: Launch requirements were not met."))?;
+    run_needs_switch(dash, top, ko)
 }
 
 /// `--` ends option parsing, so a prompt such as `--dangerously-skip-permissions` stays a prompt.
@@ -1237,20 +1343,23 @@ pub async fn run_cli_smart_run(query: RoutingQuery, dry_run: bool, prompt: Optio
         die(routing_text(plan.blocking_reason.as_deref().unwrap_or(pick(ko, "사용 가능한 계정이 없습니다.", "No eligible account.")), ko));
     };
     let kind = top.provider;
-    println!("🔥 nocap #1 {}: {} [{} · {}] ({} {:.0})", pick(ko, "선택", "pick"), top.provider_name, top.label, top.tier_label, pick(ko, "점수", "score"), top.score);
-    if let Some(line) = dash.accounts.iter().find(|a| a.id == top.account_id).and_then(|a| sign_in_warning(a, ko)) { println!("   {line}"); }
-    println!("   {}: {}", pick(ko, "이유", "Reason"), top.headline);
-    print!("{}", format_preflight(&plan, ko));
+    cli_println!("🔥 nocap #1 {}: {} [{} · {}] ({} {:.0})", pick(ko, "선택", "pick"), top.provider_name, top.label, top.tier_label, pick(ko, "점수", "score"), top.score);
+    if let Some(line) = dash.accounts.iter().find(|a| a.id == top.account_id).and_then(|a| sign_in_warning(a, ko)) { cli_println!("   {line}"); }
+    cli_println!("   {}: {}", pick(ko, "이유", "Reason"), top.headline);
+    crate::cli_output(format_args!("{}", format_preflight(&plan, ko)));
+    let switch = run_launch_check(&dash, &plan, ko);
     if dry_run {
-        println!("   (dry-run) {}: {} · ready_to_launch={}", pick(ko, "실행 대상", "Launch target"), kind.as_str(), plan.ready_to_launch);
+        if plan.ready_to_launch && let Err(reason) = switch { cli_println!("   {reason}"); }
+        cli_println!("   (dry-run) {}: {} · ready_to_launch={}", pick(ko, "실행 대상", "Launch target"), kind.as_str(), switch.is_ok());
         return;
     }
-    if !plan.ready_to_launch { die(pick(ko, "nocap: 실행 조건을 충족하지 못했습니다.", "nocap: Launch requirements were not met.")); }
-    if run_needs_switch(&dash, top, ko).unwrap_or_else(|e| die(e)) {
-        if ko { println!("⚡ {} 계정 자동 전환 중 → {} ...", kind.display_name(), top.label); }
-        else { println!("⚡ Switching {} account → {} ...", kind.display_name(), top.label); }
-        if let Err(err) = switch_for_run(http(), kind, &top.account_id, lang).await {
-            die(format!("❌ {} {}: {err}", kind.display_name(), pick(ko, "계정 전환 실패", "account switch failed")));
+    if switch.unwrap_or_else(|e| die(e)) {
+        if ko { cli_println!("⚡ {} 계정 자동 전환 중 → {} ...", kind.display_name(), top.label); }
+        else { cli_println!("⚡ Switching {} account → {} ...", kind.display_name(), top.label); }
+        let switched = switch_for_run(http(), kind, &top.account_id, lang).await.unwrap_or_else(|err|
+            die(format!("❌ {} {}: {err}", kind.display_name(), pick(ko, "계정 전환 실패", "account switch failed"))));
+        if !ready_after_switch(switched, &query, top) {
+            die(pick(ko, "전환 후 계정 또는 한도가 변경되어 실행하지 않았습니다.", "Launch stopped because the account or quota changed during switching."));
         }
     }
     match kind {
@@ -1258,16 +1367,16 @@ pub async fn run_cli_smart_run(query: RoutingQuery, dry_run: bool, prompt: Optio
         ProviderKind::Claude => launch_cli("claude", query.model.as_deref(), prompt.as_deref(), ko).await,
         ProviderKind::Antigravity => {
             if let Some(model) = &query.model {
-                if ko { println!("Antigravity에서 {model} 모델을 선택하세요."); }
-                else { println!("Select the {model} model in Antigravity."); }
+                if ko { cli_println!("Antigravity에서 {model} 모델을 선택하세요."); }
+                else { cli_println!("Select the {model} model in Antigravity."); }
             }
             let mut failed = false;
             if let Some(p) = prompt.as_deref().filter(|s| !s.trim().is_empty()) {
                 if copy_prompt(&mut tokio::process::Command::new("pbcopy"), p).await {
-                    println!("{}", pick(ko, "📋 프롬프트를 클립보드에 복사했습니다 — Antigravity 앱에 Cmd+V로 붙여넣으세요.",
+                    cli_println!("{}", pick(ko, "📋 프롬프트를 클립보드에 복사했습니다 — Antigravity 앱에 Cmd+V로 붙여넣으세요.",
                         "📋 Prompt copied to the clipboard. Paste it into Antigravity with Cmd+V."));
                 } else {
-                    eprintln!("{}", pick(ko, "프롬프트를 클립보드에 복사하지 못했습니다", "Could not copy the prompt to the clipboard"));
+                    cli_eprintln!("{}", pick(ko, "프롬프트를 클립보드에 복사하지 못했습니다", "Could not copy the prompt to the clipboard"));
                     failed = true;
                 }
             }
@@ -1380,18 +1489,18 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
                     Err(_) => Err("Invalid nocap_perks arguments".into()),
                 },
                 "nocap_cook_order" => match serde_json::from_value::<RoutingQuery>(args_obj()) {
-                    Ok(query) if query.duration_mins != Some(0) => cook_output(Some(&query), false, false, refresh, lang).await.map(mcp_cook_text),
+                    Ok(query) if query.duration_mins != Some(0) => cook_output(Some(&query), false, false, refresh, lang).await.and_then(mcp_cook_text),
                     _ => Err("Invalid nocap_cook_order arguments".into()),
                 },
-                "nocap_status" => cook_output(None, true, false, refresh, lang).await.map(mcp_cook_text),
-                "nocap_refresh" => cook_output(None, false, false, true, lang).await.map(mcp_cook_text),
+                "nocap_status" => cook_output(None, true, false, refresh, lang).await.and_then(mcp_cook_text),
+                "nocap_refresh" => cook_output(None, false, false, true, lang).await.and_then(mcp_cook_text),
                 "nocap_switch" => match serde_json::from_value::<SwitchToolArgs>(args_obj()) {
                     Ok(a) => mcp_switch(a).await,
-                    Err(_) => Err("Invalid nocap_switch arguments".into()),
+                    Err(_) => Err(pick(lang == "ko", "nocap_switch 인자가 올바르지 않습니다.", "Invalid nocap_switch arguments").into()),
                 },
                 "nocap_start_5h" => match serde_json::from_value::<Start5hToolArgs>(args_obj()) {
                     Ok(a) => mcp_start_5h(a).await,
-                    Err(_) => Err("Invalid nocap_start_5h arguments".into()),
+                    Err(_) => Err(pick(lang == "ko", "nocap_start_5h 인자가 올바르지 않습니다.", "Invalid nocap_start_5h arguments").into()),
                 },
                 "nocap_api_credits" => mcp_api_credits(lang).await,
                 "nocap_sessions" => match serde_json::from_value::<SessionsToolArgs>(args_obj()) {
@@ -1414,13 +1523,17 @@ async fn handle_mcp_request(req: Value) -> Option<Value> {
 /// Optional built-in MCP JSON-RPC 2.0 server over stdio (`nocap --mcp`).
 pub async fn run_mcp_stdio() {
     let (mut reader, mut writer) = (tokio::io::BufReader::new(tokio::io::stdin()), tokio::io::BufWriter::new(tokio::io::stdout()));
-    let (mut line, mut out_buf) = (String::with_capacity(1024), Vec::with_capacity(2048));
+    let (mut line, mut out_buf) = (Vec::with_capacity(1024), Vec::with_capacity(2048));
     loop {
         line.clear();
-        if !matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) { break; }
-        let trimmed = line.trim();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => crate::cli_io_error(e),
+        }
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() { continue; }
-        let response = match serde_json::from_str::<Value>(trimmed) {
+        let response = match serde_json::from_slice::<Value>(trimmed) {
             Ok(req) => handle_mcp_request(req).await,
             Err(_) => Some(rpc_err(Value::Null, -32700, "Parse error")),
         };
@@ -1428,7 +1541,8 @@ pub async fn run_mcp_stdio() {
             out_buf.clear();
             if serde_json::to_writer(&mut out_buf, &resp).is_ok() {
                 out_buf.push(b'\n');
-                if writer.write_all(&out_buf).await.is_err() || writer.flush().await.is_err() { break; }
+                if let Err(e) = writer.write_all(&out_buf).await { crate::cli_io_error(e); }
+                if let Err(e) = writer.flush().await { crate::cli_io_error(e); }
             }
         }
     }
@@ -1496,10 +1610,18 @@ mod switch_tests {
     }
 
     #[tokio::test]
+    async fn ordinary_switches_still_accept_responses_without_planner_fields() {
+        let body = r#"{"ok":true,"activated_label":"Work","dashboard":{"accounts":[]}}"#;
+        let response = || axum::http::Response::builder().body(body).unwrap().into();
+        assert!(decode_switch_response::<serde::de::IgnoredAny>(response(), "en").await.is_ok());
+        assert!(matches!(decode_switch_response::<Wire<Snapshot>>(response(), "en").await, Err(SwitchError::Failed(_))));
+    }
+
+    #[tokio::test]
     async fn failed_activation_responses_never_authorize_an_offline_retry() {
         for (status, body) in [(400, r#"{"error":"denied"}"#), (503, "unavailable"), (200, "invalid")] {
             let resp = axum::http::Response::builder().status(status).body(body).unwrap();
-            assert!(matches!(decode_switch_response(resp.into(), "ko").await, Err(SwitchError::Failed(_))));
+            assert!(matches!(decode_switch_response::<serde::de::IgnoredAny>(resp.into(), "ko").await, Err(SwitchError::Failed(_))));
         }
     }
 }
@@ -1507,6 +1629,18 @@ mod switch_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_distinguishes_unreadable_accounts_from_an_empty_installation() {
+        for lang in ["en", "ko"] {
+            let empty: SwitchDashboard = serde_json::from_value(json!({"accounts": []})).unwrap();
+            assert!(empty.checked(lang).unwrap().accounts.is_empty());
+            let unavailable: SwitchDashboard = serde_json::from_value(json!({
+                "accounts": [], "recommendations": [], "account_store_unavailable": true
+            })).unwrap();
+            assert_eq!(unavailable.checked(lang).err(), Some(saved_accounts_error(lang)));
+        }
+    }
 
     #[test]
     fn recap_snapshot_requires_identity_fields_but_allows_null_email() {
@@ -1522,6 +1656,9 @@ mod tests {
         assert_eq!(ctx.connected_accounts, 1);
         assert_eq!(ctx.monthly_subscription_usd, 12.5);
         assert_eq!(ctx.sensitive_terms, ["Work", "a@example.test", "Archive"]);
+        dash["account_store_unavailable"] = json!(true);
+        assert!(decode(&dash).is_none());
+        dash["account_store_unavailable"] = json!(false);
         dash["accounts"][1].as_object_mut().unwrap().remove("email").unwrap();
         assert!(decode(&dash).is_none());
         assert!(decode_recap_context(b"{}").is_none());
@@ -1589,11 +1726,11 @@ mod tests {
             for (lang, expected) in [("ko", ko), ("en", en)] {
                 let note = outcome.note(lang);
                 assert_eq!(note.as_deref(), Some(expected));
-                assert_eq!(mcp_cook_text(("50%\n".into(), note)), format!("{expected}\n50%\n"));
+                assert_eq!(mcp_cook_text(("50%\n".into(), note)).unwrap_err(), format!("{expected}\n50%\n"));
             }
         }
         for outcome in [Refresh::Done, Refresh::Offline] {
-            assert_eq!(mcp_cook_text(("50%\n".into(), outcome.note("en"))), "50%\n");
+            assert_eq!(mcp_cook_text(("50%\n".into(), outcome.note("en"))).unwrap(), "50%\n");
         }
     }
 
@@ -1632,16 +1769,25 @@ mod tests {
 
     #[tokio::test]
     async fn cook_only_allows_an_offline_retry_for_an_unreachable_daemon() {
-        let response = |status, body: &'static str| Ok(axum::http::Response::builder().status(status).body(body).unwrap().into());
-        assert_eq!(decode_cook_response(response(200, "ready")).await.unwrap().as_deref(), Some("ready"));
+        let response = |status, body: &'static str| Ok(axum::http::Response::builder().status(status)
+            .header("content-type", "text/plain; charset=utf-8").body(body).unwrap().into());
+        assert_eq!(decode_cook_response(response(200, "ready"), "en").await.unwrap().as_deref(), Some("ready"));
+        for lang in ["ko", "en"] {
+            let html = axum::http::Response::builder().header("content-type", "text/html").body("<html>Other app</html>").unwrap();
+            let error = decode_cook_response(Ok(html.into()), lang).await.unwrap_err();
+            assert!(error.contains(if lang == "ko" { "쿼터 응답" } else { "Invalid quota response" }));
+            let unavailable = response(503, r#"{"account_store_unavailable":true}"#);
+            assert_eq!(decode_cook_response(unavailable, lang).await.unwrap_err(),
+                if lang == "ko" { "저장된 계정 정보를 읽을 수 없습니다." } else { "Could not read the saved accounts." });
+        }
         for (status, body) in [(403, "forbidden"), (503, "unavailable"), (200, "  ")] {
-            assert!(decode_cook_response(response(status, body)).await.is_err());
+            assert!(decode_cook_response(response(status, body), "en").await.is_err());
         }
         let client = providers::loopback_client();
-        assert!(decode_cook_response(client.get("invalid").send().await).await.is_err());
+        assert!(decode_cook_response(client.get("invalid").send().await, "en").await.is_err());
         // Port zero cannot host the daemon and needs no test listener.
         let unreachable = client.get("http://127.0.0.1:0/api/cook").send().await;
-        assert_eq!(decode_cook_response(unreachable).await.unwrap(), None);
+        assert_eq!(decode_cook_response(unreachable, "en").await.unwrap(), None);
     }
 
     #[test]
@@ -1654,6 +1800,36 @@ mod tests {
         assert!(defaults.country.is_none() && defaults.lang.is_none() && !defaults.json);
         for invalid in [json!({"json": "true"}), json!({"country": 1}), json!({"extra": true})] {
             assert!(serde_json::from_value::<PerksToolArgs>(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn timer_starts_require_confirmation_and_failures_reach_the_agent() {
+        for ko in [false, true] {
+            for body in ["{", r#"{"ok":false,"window_label":"Gemini","via":"api"}"#, r#"{"ok":true}"#] {
+                let error = timer_confirmation(axum::http::Response::new(body).into(), ko).await.unwrap_err();
+                assert!(error.contains(if ko { "확인하지 못했습니다" } else { "Could not confirm" }));
+            }
+            let confirmed = axum::http::Response::new(r#"{"ok":true,"window_label":"Gemini","via":"api"}"#);
+            assert!(timer_confirmation(confirmed.into(), ko).await.is_ok());
+            let partial = timer_report(&["Gemini".into()], &["Claude".into()], ko).unwrap_err();
+            assert!(partial.contains("Gemini") && partial.contains("Claude"));
+            assert!(timer_report(&[], &["Claude".into()], ko).is_err());
+            assert!(timer_report(&["Gemini".into()], &[], ko).is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_empty_account_cannot_select_another_account_or_start_all() {
+        assert!(serde_json::from_value::<Start5hToolArgs>(json!({})).unwrap().account_id.is_none());
+        assert!(serde_json::from_value::<SwitchToolArgs>(json!({"provider":"codex"})).unwrap().account_id.is_none());
+        let single: Start5hToolArgs = serde_json::from_value(json!({"account_id":"one"})).unwrap();
+        let named: SwitchToolArgs = serde_json::from_value(json!({"provider":"codex","account_id":"업무 계정"})).unwrap();
+        assert_eq!(single.account_id.as_deref(), Some("one"));
+        assert_eq!(named.account_id.as_deref(), Some("업무 계정"));
+        for id in [json!(""), json!("  "), Value::Null] {
+            assert!(serde_json::from_value::<Start5hToolArgs>(json!({"account_id":id})).is_err());
+            assert!(serde_json::from_value::<SwitchToolArgs>(json!({"provider":"codex","account_id":id})).is_err());
         }
     }
 
@@ -1693,6 +1869,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_balances_include_ready_keys_without_exposing_account_names() {
+        let mut snap = PersistedStore::default();
+        snap.accounts.push(serde_json::from_value(json!({
+            "id":"test", "label":"private label", "provider":"codex", "source":"manual",
+            "enabled":true, "plan":"Pro 500", "claimed_perks":["openai_api_credits"]
+        })).unwrap());
+        snap.api_credit_vaults.insert("test".into(), ApiCreditVaultMeta { has_key: true, ..Default::default() });
+        let text = saved_api_credits_text(&snap, "en");
+        assert!(text.contains("saved balances") && text.contains("Ready keys: 1") && text.contains("Remaining: $500.00"), "{text}");
+        assert!(!text.contains("private label"));
+        assert!(saved_api_credits_text(&snap, "ko").contains("준비된 키: 1"));
+    }
+
+    #[test]
     fn api_env_exports_include_gemini_and_formatters_work() {
         let tok = "nocap_local_0123456789abcdef0123456789abcdef";
         let (env_out, base) = (format_api_env_exports(tok), server_url());
@@ -1716,6 +1906,19 @@ mod tests {
         }), "en");
         assert!(credits.contains("Ready keys: 2") && credits.contains("$42.50") && credits.contains("Gemini") && credits.contains("[AIza...9]"));
 
+    }
+
+    #[test]
+    fn filtered_sessions_can_fill_a_page_even_when_the_other_providers_are_newer() {
+        for limit in [1, 15, 30, 50] {
+            for filter in ["--provider claude", "--active", "--provider claude --active"] {
+                let words = format!("{filter} --limit {limit}");
+                let args = parse_sessions_args(&words.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).unwrap();
+                let fetched = session_fetch_limit(&args);
+                assert!((50..=200).contains(&fetched) && fetched / 3 >= limit, "{words}");
+            }
+        }
+        assert_eq!(session_fetch_limit(&parse_sessions_args(&[]).unwrap()), 15);
     }
 
     #[test]
@@ -1854,6 +2057,57 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_and_launch_require_a_login_even_when_manual_quota_is_full() {
+        let mut dash = dashboard(ProviderKind::Codex);
+        dash.recommendations[0].weekly_remaining = Some(100.0);
+        let plan = routing::plan_execution(&dash, &RoutingQuery::default());
+        assert!(plan.ready_to_launch);
+        assert!(run_launch_check(&dash, &plan, false).is_err());
+        dash.accounts[0].source = AccountSource::OAuth;
+        dash.accounts[0].is_active_local = true;
+        assert_eq!(run_launch_check(&dash, &plan, false), Ok(false));
+        dash.accounts[0].has_credentials = true;
+        dash.accounts[0].last_error = Some("HTTP 401 Unauthorized".into());
+        assert!(run_launch_check(&dash, &plan, true).is_err());
+        dash.accounts[0].last_error = Some("HTTP 429 Too Many Requests".into());
+        assert_eq!(run_launch_check(&dash, &plan, false), Ok(false));
+        dash.recommendations[0].weekly_remaining = Some(0.0);
+        let plan = routing::plan_execution(&dash, &RoutingQuery::default());
+        assert!(run_launch_check(&dash, &plan, true).is_err());
+    }
+
+    #[test]
+    fn run_rechecks_the_selected_account_in_the_activation_response() {
+        let mut dash = dashboard(ProviderKind::Codex);
+        let target = dash.recommendations[0].clone();
+        let query = RoutingQuery::default();
+        let activation = |d: &DashboardResponse, unavailable: bool| {
+            let mut response = json!({"ok":true,"activated_label":"Fixture","dashboard":d});
+            if unavailable { response["dashboard"]["account_store_unavailable"] = json!(true); }
+            let raw = response.to_string();
+            let result: SwitchResult<Wire<Snapshot>> = serde_json::from_str(&raw).unwrap();
+            dashboard_from_snapshot(result.dashboard.unwrap().0, "ko")
+        };
+        let ready = |d: &DashboardResponse| ready_after_switch(activation(d, false).unwrap(), &query, &target);
+        dash.accounts[0].source = AccountSource::OAuth;
+        dash.accounts[0].has_credentials = true;
+        assert!(!ready(&dash));
+        dash.accounts[0].is_active_local = true;
+        assert!(ready(&dash));
+        assert_eq!(activation(&dash, true).err(), Some(saved_accounts_error("ko")));
+        dash.accounts[0].last_error = Some("HTTP 401".into());
+        assert!(!ready(&dash));
+        dash.accounts[0].last_error = None;
+        let other = dashboard(ProviderKind::Claude);
+        dash.accounts.extend(other.accounts);
+        dash.recommendations.extend(other.recommendations);
+        dash.recommendations[0].weekly_remaining = Some(0.0);
+        assert!(!ready(&dash));
+        dash.recommendations.remove(0);
+        assert!(!ready(&dash));
+    }
+
+    #[test]
     fn run_switches_only_to_an_enabled_credentialed_inactive_row() {
         let mut dash = dashboard(ProviderKind::Claude);
         let rec = &dash.recommendations[0];
@@ -1950,7 +2204,7 @@ mod tests {
             projected_days_to_empty: None, status: "on_track".into(), daily_history: vec![],
         });
         let good = json!(&dash);
-        let decode = |v: &Value| decode_dashboard(v.to_string().as_bytes());
+        let decode = |v: &Value| decode_dashboard(v.to_string().as_bytes(), "en");
         let got = decode(&good).unwrap();
         assert_eq!((got.generated_at, got.accounts[0].email.as_deref()), (dash.generated_at, None));
         assert_eq!(got.accounts[0].token_estimate.burn_pace.as_ref().unwrap().status, "on_track");
@@ -1963,6 +2217,8 @@ mod tests {
             decode(&v).err()
         };
         let incomplete = Some("Incomplete dashboard response");
+        assert_eq!(edited("/account_store_unavailable", Some(json!(true))), Some(saved_accounts_error("en")));
+        assert_eq!(edited("/account_store_unavailable", Some(json!(false))), None);
         for ptr in ["/generated_at", "/summary", "/summary/monthly_cost_usd", "/accounts", "/accounts/0/enabled", "/accounts/0/windows",
             "/accounts/0/token_estimate", "/accounts/0/token_estimate/tier_label", "/accounts/0/token_estimate/burn_pace/status",
             "/recommendations", "/recommendations/0/score"]
@@ -1978,12 +2234,12 @@ mod tests {
         for ptr in ["/timeline", "/promo_events", "/added_later", "/accounts/0/perks", "/accounts/0/email"] {
             for to in [None, Some(json!([1, "x"]))] { assert_eq!(edited(ptr, to), None, "{ptr}"); }
         }
-        for body in ["null", "[]", "{}"] { assert_eq!(decode_dashboard(body.as_bytes()).err(), incomplete, "{body}"); }
+        for body in ["null", "[]", "{}"] { assert_eq!(decode_dashboard(body.as_bytes(), "en").err(), incomplete, "{body}"); }
         let text = good.to_string();
         let mut bad_utf8 = text.replace("private@", "\u{7f}").into_bytes();
         *bad_utf8.iter_mut().find(|b| **b == 0x7f).unwrap() = 0xff;
         for body in [&b""[..], &text.as_bytes()[..text.len() - 1], format!("{text}x").as_bytes(), &bad_utf8] {
-            assert_eq!(decode_dashboard(body).err(), Some("Invalid dashboard response"));
+            assert_eq!(decode_dashboard(body, "en").err(), Some("Invalid dashboard response"));
         }
     }
 
@@ -2002,7 +2258,7 @@ mod tests {
                 "total_available_tokens": 2, "remaining_weekly_value_usd": 3.5, "total_available_value_usd": 4.5,
                 "earliest_banked_expiry_hours": 5.5, "eligible_remaining_pct": 30.5, "policy_note": "p"})),
         ] { want.pointer_mut(ptr).unwrap().as_object_mut().unwrap().extend(fields.as_object().unwrap().clone()); }
-        let got = json!(&decode_dashboard(want.to_string().as_bytes()).unwrap());
+        let got = json!(&decode_dashboard(want.to_string().as_bytes(), "en").unwrap());
         for part in ["accounts", "recommendations"] {
             for (key, value) in want[part][0].as_object().unwrap() {
                 if ["perks", "api_credit_vault", "email", "external_account_id"].contains(&key.as_str()) { continue; }
@@ -2174,6 +2430,15 @@ mod tests {
     }
 
     #[test]
+    fn calendar_renewal_preserves_the_billing_day_even_east_of_utc_plus_eleven() {
+        let mut dash = dashboard(ProviderKind::Codex);
+        dash.timeline[0].kind = "renewal".into();
+        dash.timeline[0].at = timestamp(1);
+        assert!(format_full_status_text(&dash, "en").contains("End (Mon, Jan 01)"));
+        assert!(format_full_status_text(&dash, "ko").contains("End (1. 1. (월))"));
+    }
+
+    #[test]
     fn claude_cutoff_shows_effective_and_nominal_expiry() {
         let mut dash = dashboard(ProviderKind::Claude);
         let mut other = dash.accounts[0].banked_resets[0].clone();
@@ -2188,7 +2453,7 @@ mod tests {
             let (cook, full) = (format_cook_order_text(&dash, None, lang), format_full_status_text(&dash, lang));
             assert!(cook.lines().any(|l| l.contains("#1") && l.contains(end)) && cook.lines().any(|l| l.contains("Banked A") && l.ends_with(&suffix)));
             assert!(full.lines().any(|l| l.starts_with("• Fixture") && l.contains(end)) && full.lines().any(|l| l.contains("- Banked A:") && l.ends_with(&suffix)));
-            assert!(full.contains(credit) && full.contains(&format!("End ({}) · Policy {deadline}", fmt_local_date(timestamp(3), ko))));
+            assert!(full.contains(credit) && full.contains(&format!("End ({}) · Policy {deadline}", fmt_date(timestamp(3).with_timezone(&Local).date_naive(), ko))));
         }
         assert_eq!(format_status_bar_text(&dash, None), "[#1 CLD 50%!]");
     }

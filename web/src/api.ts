@@ -71,6 +71,11 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT)
       const text = await res.text();
       ctrl.signal.throwIfAborted();
       if (!isGet && affectsDashboard(path)) invalidateDashboard();
+      // A poll started before QR creation cannot tell whether the new invite is still valid.
+      if (!isGet && path === '/api/remote/pairings') {
+        inflightGet.delete('/api/remote/status');
+        inflightGet.delete('/api/remote/status?refresh=1');
+      }
       const data = text ? (JSON.parse(text) as T) : (undefined as T);
       const etag = isGet ? res.headers.get('etag') : null;
       if (etag) {
@@ -135,7 +140,7 @@ export const api = {
     const path = '/api/harness/capabilities';
     if (accounts !== capabilityAccounts) inflightGet.delete(path);
     capabilityAccounts = accounts;
-    return request<ProviderCapabilities[]>(path);
+    return request<ProviderCapabilities[]>(path, undefined, SLOW);
   },
   getHarnessCommands: (provider: ProviderKind, cwd?: string) => request<SlashCommandInfo[]>(`/api/harness/commands?${new URLSearchParams(cwd ? { provider, cwd } : { provider })}`),
   getHarnessFiles: (cwd: string, q: string) => request<WorkspaceFileEntry[]>(`/api/harness/files?${new URLSearchParams({ cwd, q })}`),
@@ -144,7 +149,7 @@ export const api = {
   attachmentUrl,
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body)),
-  getHarnessThread: (id: string) => request<ThreadSnapshot>(tp(id)),
+  getHarnessThread: (id: string, signal?: AbortSignal) => request<ThreadSnapshot>(tp(id), signal ? { signal } : undefined),
   closeHarnessThread: (id: string) => request<{ ok: boolean }>(tp(id), del()),
   getThreadRecovery: (id: string, signal?: AbortSignal) =>
     request<ThreadRecoveryReply>(`${tp(id)}/recovery`, signal ? { signal } : undefined),
@@ -157,8 +162,8 @@ export const api = {
     return request<{ ok: boolean; thread: HarnessThreadSummary }>(`${tp(id)}/recovery/dismiss`, post({}));
   },
   sendHarnessTurn: (id: string, body: CommandBody<'send_turn'> & { attachments?: AttachmentRef[] }) => request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${tp(id)}/turns`, post(body)),
-  askSideQuestion: (threadId: string, question: string, history: SideExchange[] = []) => request<SideQuestionResponse>(`${tp(threadId)}/side-question`, post({ question, history }), SLOW),
-  runThreadCommand: (threadId: string, command: string, argument?: string) => request<ThreadCommandResponse>(`${tp(threadId)}/command`, post({ command, argument }), SLOW),
+  askSideQuestion: (threadId: string, question: string, history: SideExchange[] = [], command_id?: string) => request<SideQuestionResponse>(`${tp(threadId)}/side-question`, post({ question, history, command_id }), SLOW),
+  runThreadCommand: (threadId: string, command: string, argument?: string, command_id?: string) => request<ThreadCommandResponse>(`${tp(threadId)}/command`, post({ command, argument, command_id }), SLOW),
   steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'>) => request<{ ok: boolean }>(`${tp(id)}/steer`, post(body)),
   interruptHarnessTurn: (id: string, body: CommandBody<'interrupt_turn'>) => request<{ ok: boolean }>(`${tp(id)}/interrupt`, post(body)),
   updateHarnessSettings: (id: string, settings: ProviderSettings) => request<HarnessThreadSummary>(`${tp(id)}/settings`, patch({ settings })),
@@ -186,7 +191,7 @@ export const api = {
   refreshOne: (id: string, lang: Lang = 'en') => request<DashboardResponse>(ap(id, `/refresh?lang=${lang}`), post(), SLOW),
   discoverLocal: (includeKeychain = true, lang: Lang = 'en') => request<{ added: number; updated: number; dashboard: DashboardResponse }>(`/api/discover?lang=${lang}`, post({ include_keychain: includeKeychain, lang }), SLOW),
   createManualAccount: (payload: { provider: ProviderKind; label: string; email?: string; plan?: string; native_app_note?: string; billing: BillingInfo; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null; manual_banked_resets: BankedResetCredit[] }) => request<{ id: string }>('/api/accounts', post(payload)),
-  patchAccount: (id: string, payload: { label?: string; plan?: string; native_app_note?: string; preferred_browser?: string; task_tags?: string[]; enabled?: boolean; billing?: Omit<BillingInfo, 'auto_renew'>; auto_renew?: boolean; reset_renewal?: boolean; preserve_renewal_dates?: boolean; manual_banked_resets?: BankedResetCredit[]; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null }) => request<void>(ap(id), patch(payload)),
+  patchAccount: (id: string, payload: { label?: string; plan?: string; native_app_note?: string; preferred_browser?: string; task_tags?: string[]; enabled?: boolean; billing?: Partial<Omit<BillingInfo, 'auto_renew' | 'manual_auto_renew' | 'renewal_source'>>; auto_renew?: boolean; reset_renewal?: boolean; manual_banked_resets?: BankedResetCredit[]; session_remaining?: number | null; session_resets_at?: string | null; weekly_remaining?: number | null; weekly_resets_at?: string | null }) => request<void>(ap(id), patch(payload)),
   deleteAccount: (id: string) => request<void>(ap(id), del()),
 
   refreshNews: () => request<NewsSnapshot>('/api/news/refresh', post(), SLOW),
@@ -303,8 +308,8 @@ export const api = {
   updateVaultSettings: async (body: { auto_sync?: boolean; redact_secrets?: boolean; sync_interval_mins?: number }) => {
     const status = await request<VaultStatusResponse>('/api/vault/settings', patch(body));
     if (body.redact_secrets !== undefined) {
-      // An ongoing search uses the redaction setting from when it started.
-      for (const path of inflightGet.keys()) if (path.startsWith('/api/vault/search?')) inflightGet.delete(path);
+      // Search, session and recent-prompt reads all use the setting from when they started.
+      for (const path of inflightGet.keys()) if (path.startsWith('/api/vault/')) inflightGet.delete(path);
     }
     return status;
   },

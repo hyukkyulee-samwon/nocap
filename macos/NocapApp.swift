@@ -12,8 +12,10 @@ import WebKit
 
 struct TRNotificationSessionTarget: Decodable { let provider, session_id: String; let resume_id, cwd, bundle_id, deep_link_url, claude_profile_dir: String? }
 struct TRPendingNotification: Decodable {
+    struct ResetNotice: Decodable { let id: String; let outcome: Bool }
     let id, title, body, action: String
     let session_target: TRNotificationSessionTarget?
+    let reset: ResetNotice?
 
     var isBotAction: Bool {
         action == "open_bots"
@@ -38,6 +40,12 @@ struct TRPendingNotification: Decodable {
         return (maskedAccountText(labels, title), maskedAccountText(labels, body))
     }
 
+    // Match the pending queue's provider, account and credit before dropping a deferred reminder.
+    func supersedesResetReminder(_ reminder: TRPendingNotification) -> Bool {
+        guard let reset, reset.outcome, let pending = reminder.reset else { return false }
+        return !pending.outcome && pending.id == reset.id
+    }
+
     var threadIdentifier: String {
         if isBotAction { return "nocap.bots" }
         if title.contains("리셋권") { return "nocap.auto_redeem" }
@@ -56,6 +64,7 @@ struct TRAutoRedeemStatus: Decodable {
 }
 struct TRDashboard: Decodable {
     let recommendations: [TRRec]; let accounts: [TRAccount]
+    let account_store_unavailable: Bool?
     let menu_bar_mode: String?; let service_status: [TRServiceStatus]?
     let keep_awake_for_banked_redeem: Bool?; let auto_redeem_status: TRAutoRedeemStatus?
     let unread_notifications_count: Int?
@@ -73,7 +82,7 @@ struct TRNeedsYouItem: Decodable, Identifiable, Equatable {
     var providerCode: String { MixerChannel(rawValue: normalizedProvider)?.code ?? "BOT" }
 
     func displayTitle(privacyMode: Bool) -> String {
-        if privacyMode { return "\(providerCode) Needs You" }
+        if privacyMode { return t("\(providerCode) 확인 필요", "\(providerCode) Needs You") }
         let bot = bot_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let combined: String = if !bot.isEmpty && !rawTitle.isEmpty && bot != rawTitle {
@@ -83,7 +92,7 @@ struct TRNeedsYouItem: Decodable, Identifiable, Equatable {
         } else if !bot.isEmpty {
             bot
         } else {
-            "Bot decision needed"
+            t("봇 작업 확인 필요", "Bot decision needed")
         }
         return maskedEmails(combined)
     }
@@ -158,27 +167,30 @@ struct TRThreadActivity: Decodable {
 }
 
 struct PendingApprovalThread: Identifiable, Equatable {
-    let id, provider, title: String
+    let id, provider: String
+    private let name: String
+    var title: String { name.isEmpty ? t("제목 없는 대화", "Untitled thread") : name }
     let count: Int
 
     init?(_ thread: TRThreadActivity) {
         guard thread.approvalCount > 0, !thread.thread_id.isEmpty else { return nil }
         id = thread.thread_id
         provider = thread.provider?.lowercased() ?? ""
-        let name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        title = name.isEmpty ? "Untitled thread" : name
+        name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         count = thread.approvalCount
     }
 }
 
 struct InterruptedThread: Identifiable, Equatable {
-    let id, provider, title, reason: String
+    let id, provider, reason: String
+    private let name: String
+    var title: String { name.isEmpty ? t("제목 없는 대화", "Untitled thread") : name }
 
     var reasonLabel: String {
         switch reason {
-        case "interrupted_by_restart": "Restart"
-        case "transport_closed": "Disconnected"
-        default: "Interrupted"
+        case "interrupted_by_restart": t("재시작", "Restart")
+        case "transport_closed": t("연결 끊김", "Disconnected")
+        default: t("중단됨", "Interrupted")
         }
     }
 
@@ -186,8 +198,7 @@ struct InterruptedThread: Identifiable, Equatable {
         guard let reason = thread.resolvedInterruptedReason, !thread.thread_id.isEmpty else { return nil }
         id = thread.thread_id
         provider = thread.provider?.lowercased() ?? ""
-        let name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        title = name.isEmpty ? "Untitled thread" : name
+        name = thread.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.reason = reason
     }
 }
@@ -374,7 +385,16 @@ func parseISO8601Date(_ raw: String?) -> Date? {
     return date
 }
 
-private let prefersKorean = Locale.preferredLanguages.first?.hasPrefix("ko") == true
+private var prefersKorean: Bool { UserDefaults.standard.string(forKey: "nocap-lang") == "ko" }
+
+@discardableResult
+private func setStudioLanguage(_ value: Any?) -> Bool {
+    guard let lang = value as? String, lang == "ko" || lang == "en",
+          UserDefaults.standard.string(forKey: "nocap-lang") != lang else { return false }
+    UserDefaults.standard.set(lang, forKey: "nocap-lang")
+    return true
+}
+
 private func t(_ ko: String, _ en: String) -> String { prefersKorean ? ko : en }
 
 /// The popover always hides emails, even while privacy mode is off.
@@ -406,7 +426,7 @@ private func maskedAccountText(_ accounts: [(label: String, provider: String)], 
     // Emails first: a label inside an address would split it and leave the rest readable.
     return named.reduce(nativeDisplayText(text, maskEmails: true)) { text, acc in
         let label = "(?<![A-Za-z0-9])\(NSRegularExpression.escapedPattern(for: maskedEmails(acc.label)))(?![A-Za-z0-9])"
-        return text.replacingOccurrences(of: label, with: "\(providerShortCode(acc.provider)) Account", options: .regularExpression)
+        return text.replacingOccurrences(of: label, with: t("\(providerShortCode(acc.provider)) 계정", "\(providerShortCode(acc.provider)) Account"), options: .regularExpression)
     }
 }
 
@@ -521,7 +541,7 @@ func formatMenuBarTitle(_ dash: TRDashboard, now: Date = Date()) -> String {
                 let h = dt.timeIntervalSince(now) / 3600; guard h > 0 else { continue }
                 if win.isAggregateWeeklyWindow { take((win.remaining_percent ?? 100) > 5 ? .usableWeekly : .weeklyRecovery, h, tag) }
                 else if !wkOnly && win.isPrimary5hWindow { take(.session, h, tag) }
-                else if win.isScopedSecondaryWindow && win.hasWeeklyCadence { take(.scopedWeekly, h, "\(tag) scoped · \(win.label)") }
+                else if win.isScopedSecondaryWindow && win.hasWeeklyCadence { take(.scopedWeekly, h, t("\(tag) 개별 한도 · \(win.label)", "\(tag) scoped · \(win.label)")) }
             }
             if let bankedH = acc.earliest_banked_expiry_hours, bankedH > 0 { take(.usableWeekly, bankedH, tag) }
         }
@@ -541,19 +561,19 @@ func providerColor(_ p: String) -> Color {
 }
 
 func remoteStatusSummary(_ status: TRRemoteStatus?, now: Date = Date()) -> String {
-    guard let s = status else { return "Checking…" }
-    if s.desired_enabled == true && !s.listening { return "Reconnecting…" }
-    guard s.enabled else { return "Off" }
+    guard let s = status else { return t("확인 중…", "Checking…") }
+    if s.desired_enabled == true && !s.listening { return t("다시 연결 중…", "Reconnecting…") }
+    guard s.enabled else { return t("꺼짐", "Off") }
     let mode: String = switch s.tunnel_mode ?? "none" {
     case "cloudflare": "Cloudflare"
     case "tailscale_serve": "Tailscale"
-    default: (s.tailscale_ip.map { !$0.isEmpty && s.bind_address == $0 } ?? false) ? "Tailscale" : "Direct"
+    default: (s.tailscale_ip.map { !$0.isEmpty && s.bind_address == $0 } ?? false) ? "Tailscale" : t("직접 연결", "Direct")
     }
-    guard s.listening else { return "\(mode) · starting…" }
+    guard s.listening else { return t("\(mode) · 시작 중…", "\(mode) · starting…") }
     let devs = s.devices ?? []
-    var parts = [mode, devs.count == 1 ? "1 device" : "\(devs.count) devices"]
+    var parts = [mode, t("기기 \(devs.count)대", devs.count == 1 ? "1 device" : "\(devs.count) devices")]
     let active = devs.filter { $0.connected ?? parseISO8601Date($0.last_seen_at).map { now.timeIntervalSince($0) < 120 } ?? false }.count
-    if active > 0 { parts.append("\(active) active") }
+    if active > 0 { parts.append(t("\(active)대 연결됨", "\(active) active")) }
     return parts.joined(separator: " · ")
 }
 
@@ -627,32 +647,34 @@ func autoRedeemPopoverCopy(_ dash: TRDashboard, now: Date = Date(),
         guard let ar, let age, let recentOutcome else { return nil }
         let result: String
         switch recentOutcome {
-        case "redeemed": result = "completed"
-        case "failed": result = "failed"
-        case "missed": result = "missed"
-        case "skipped": result = "skipped"
+        case "redeemed": result = t("완료", "completed")
+        case "failed": result = t("실패", "failed")
+        case "missed": result = t("놓침", "missed")
+        case "skipped": result = t("건너뜀", "skipped")
         default: return nil
         }
-        let title = display(["Auto-redeem \(result)", providerDisplayName(ar.last_attempt_provider), ar.last_attempt_account_label])
-        let elapsed = age < 60 ? "just now" : "\(formatShortDurationHours(age / 3600)) ago"
+        let title = display([t("리셋권 자동 사용 \(result)", "Auto-redeem \(result)"), providerDisplayName(ar.last_attempt_provider), ar.last_attempt_account_label])
+        let duration = formatShortDurationHours(age / 3600)
+        let elapsed = age < 60 ? t("방금", "just now") : t("\(duration) 전", "\(duration) ago")
         let note = ar.last_attempt_detail ?? (recentOutcome == "redeemed" ? nil : ar.last_attempt_error)
         return (title, display([ar.last_attempt_credit_label, note, elapsed]), false, recentOutcome)
     }
-    var parts = [armed > 0 ? "Auto-redeem armed ×\(armed)" : "Auto-redeem active"]
+    var parts = [armed > 0 ? t("리셋권 자동 사용 대기 ×\(armed)", "Auto-redeem armed ×\(armed)") : t("리셋권 자동 사용 중", "Auto-redeem active")]
     if let dt = parseISO8601Date(ar?.next_trigger_at) {
         let hrs = dt.timeIntervalSince(now) / 3600.0
-        parts.append(hrs > 0 ? "in \(formatShortDurationHours(hrs))" : "due now")
+        let duration = formatShortDurationHours(hrs)
+        parts.append(hrs > 0 ? t("\(duration) 후", "in \(duration)") : t("지금", "due now"))
     }
     if let acct = ar?.next_account_label, !acct.isEmpty { parts.append(acct) }
     var detail = keepAwake
-        ? "Keeping Mac awake — lid-close or sleep cancels auto-redeem."
-        : "Keep Mac awake before expiry — lid-close or sleep cancels auto-redeem."
+        ? t("Mac 잠자기를 방지하고 있습니다. 덮개를 닫거나 잠자기 모드로 전환하면 자동 사용이 취소됩니다.", "Keeping Mac awake — lid-close or sleep cancels auto-redeem.")
+        : t("만료 전까지 Mac을 켜 두세요. 덮개를 닫거나 잠자기 모드로 전환하면 자동 사용이 취소됩니다.", "Keep Mac awake before expiry — lid-close or sleep cancels auto-redeem.")
     let error = (recentOutcome == "redeemed" || recentOutcome == "deferred") ? nil : ar?.last_attempt_error
     if let note = [ar?.next_skip_reason, error].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
         detail += " (\(note))"
     }
     if recentOutcome == "redeemed" {
-        detail += "\nLast auto-redeem succeeded"
+        detail += t("\n최근 자동 사용 성공", "\nLast auto-redeem succeeded")
         if let note = ar?.last_attempt_detail ?? ar?.last_attempt_credit_label, !note.isEmpty { detail += " · \(note)" }
     }
     return (display(parts), display([detail]), keepAwake, recentOutcome)
@@ -739,7 +761,8 @@ final class RadarStore: ObservableObject {
     var menuBarMode: String { iconOnly ? "icon" : dashboard?.menu_bar_mode ?? "overall" }
     @Published var loading = false
     @Published var errorText: String?
-    @Published var launchAtLogin = false
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var setupBusy = false
     @Published var updateAvailable = false
     @Published var updateVersionLabel: String?
     @Published private(set) var isUpdating = false {
@@ -897,21 +920,30 @@ final class RadarStore: ObservableObject {
         cachedGet("harness/threads", key: "threads") { [weak self] (out: ConditionalFetchCache.Outcome<[TRThreadActivity]>) in
             guard let self else { return }
             self.fetchingActivity = false
-            switch out {
-            case .unchanged: self.activityFailures = 0
-            case .updated(let threads):
-                self.activityFailures = 0
-                if self.activityUnavailable { self.activityUnavailable = false }
-                self.applyThreadActivity(threads)
-            case .failed:
-                self.activityFailures += 1
-                if self.activityFailures >= self.failureLimit {
-                    self.cache.invalidate("threads")
-                    if !self.activityUnavailable { self.activityUnavailable = true }
-                    self.applyThreadActivity([])
-                }
-            }
+            self.applyThreadOutcome(out)
             if self.pendingActivity { self.pendingActivity = false; self.fetchThreadActivity() }
+        }
+    }
+
+    fileprivate func applyThreadOutcome(_ outcome: ConditionalFetchCache.Outcome<[TRThreadActivity]>) {
+        switch outcome {
+        case .unchanged: activityFailures = 0
+        case .updated(let threads):
+            activityFailures = 0
+            if activityUnavailable { activityUnavailable = false }
+            applyThreadActivity(threads)
+        case .failed(let error):
+            activityFailures += 1
+            let lostConnection = isDaemonDownConnectionError(error)
+            if lostConnection && hasActiveTurn && activityFailures == 1 {
+                // A single dropped connection can leave the turn running. Recheck now, before
+                // releasing the last sleep assertion would also stop polling on a locked Mac.
+                pendingActivity = true
+            } else if lostConnection || activityFailures >= failureLimit {
+                cache.invalidate("threads")
+                if !activityUnavailable { activityUnavailable = true }
+                applyThreadActivity([])
+            }
         }
     }
 
@@ -1065,7 +1097,7 @@ final class RadarStore: ObservableObject {
             self.remoteBusy = false
             self.remoteError = ok ? nil : (
                 data.flatMap { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["error"] as? String }.flatMap { $0.isEmpty ? nil : $0 }
-                ?? err?.localizedDescription ?? "Remote access could not be changed"
+                ?? err?.localizedDescription ?? t("원격 접속 설정을 변경하지 못했습니다.", "Remote access could not be changed")
             )
             self.cache.invalidate("remote")
             if ok, let decoded = data.flatMap({ try? JSONDecoder().decode(TRRemoteStatus.self, from: $0) }) {
@@ -1148,18 +1180,42 @@ final class RadarStore: ObservableObject {
         }
     }
 
+    // A slow read from opening the popover must not overwrite a later login change.
+    fileprivate func beginSetupRequest() -> Bool {
+        guard !setupBusy else { return false }
+        setupBusy = true
+        return true
+    }
+
+    fileprivate func finishSetupRequest(_ enabled: Bool?) {
+        if let enabled { launchAtLogin = enabled }
+        setupBusy = false
+    }
+
     func fetchSetupStatus() {
+        guard beginSetupRequest() else { return }
         cachedGet("setup/status", key: "setup") { [weak self] (out: ConditionalFetchCache.Outcome<TRSetupStatus>) in
-            guard let self, case .updated(let d) = out, self.launchAtLogin != d.launch_at_login else { return }
-            self.launchAtLogin = d.launch_at_login
+            if case .updated(let d) = out { self?.finishSetupRequest(d.launch_at_login) }
+            else { self?.finishSetupRequest(nil) }
         }
     }
 
-    func toggleLaunchAtLogin() {
-        let next = !launchAtLogin
-        sendJSON("setup/autostart", body: ["enabled": next]) { [weak self] _, http, _ in
-            if http.map({ (200...299).contains($0.statusCode) }) == true { self?.cache.invalidate("setup"); self?.launchAtLogin = next }
+    func setLaunchAtLogin(_ next: Bool) {
+        guard beginSetupRequest() else { return }
+        sendJSON("setup/autostart", body: ["enabled": next]) { [weak self] data, http, error in
+            self?.finishLoginChange(data: data, http: http, error: error)
         }
+    }
+
+    fileprivate func finishLoginChange(data: Data?, http: HTTPURLResponse?, error: Error?) {
+        cache.invalidate("setup")
+        guard error == nil, let http, http.statusCode == 200,
+              NocapEndpoint.matches(http.url, requested: NocapEndpoint.api("setup/autostart")),
+              let data, let status = try? JSONDecoder().decode(TRSetupStatus.self, from: data) else {
+            finishSetupRequest(nil)
+            return
+        }
+        finishSetupRequest(status.launch_at_login)
     }
 
     func activateAccount(provider: String, accountId: String) {
@@ -1167,11 +1223,11 @@ final class RadarStore: ObservableObject {
         guard let channel = MixerChannel(rawValue: provider), !accountId.isEmpty,
               let encoded = NocapEndpoint.pathSegment(accountId),
               dashboard?.accounts.contains(where: { $0.id == accountId && $0.provider == provider && $0.canSwitch }) == true else {
-            accountSwitch = .failed(accountId, message: "This account is no longer available for switching.")
+            accountSwitch = .failed(accountId, message: t("더 이상 이 계정으로 전환할 수 없습니다.", "This account is no longer available for switching."))
             return
         }
         accountSwitch = .switching(accountId)
-        let path = "accounts/\(encoded)/\(channel.activationRoute)"
+        let path = "accounts/\(encoded)/\(channel.activationRoute)?lang=\(prefersKorean ? "ko" : "en")"
         sendJSON(path, timeout: 60) { [weak self] data, http, error in
             self?.finishActivation(accountId: accountId, requested: NocapEndpoint.api(path), data: data, http: http, error: error)
         }
@@ -1179,13 +1235,13 @@ final class RadarStore: ObservableObject {
 
     fileprivate func finishActivation(accountId: String, requested: URL, data: Data?, http: HTTPURLResponse?, error: Error?) {
         guard error == nil, let http, NocapEndpoint.matches(http.url, requested: requested) else {
-            accountSwitch = .failed(accountId, message: error?.localizedDescription ?? "Could not verify the switch response.")
+            accountSwitch = .failed(accountId, message: error?.localizedDescription ?? t("계정 전환 응답을 확인하지 못했습니다.", "Could not verify the switch response."))
             return
         }
         let response = data.flatMap { try? JSONDecoder().decode(ActivationResponse.self, from: $0) }
         guard (200...299).contains(http.statusCode), let response, response.ok == true else {
             let message = response?.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let fallback = "Unexpected switch response (HTTP \(http.statusCode))."
+            let fallback = t("예상치 못한 계정 전환 응답입니다(HTTP \(http.statusCode)).", "Unexpected switch response (HTTP \(http.statusCode)).")
             accountSwitch = .failed(accountId, message: message.isEmpty ? fallback : message)
             return
         }
@@ -1207,9 +1263,16 @@ final class RadarStore: ObservableObject {
     }
 
     fileprivate func applyDashboard(_ decoded: TRDashboard) {
-        dashboard = decoded
+        if decoded.account_store_unavailable == true {
+            // An unchanged poll would otherwise clear the error without a usable dashboard.
+            cache.invalidate("dashboard")
+            dashboard = nil
+            errorText = t("저장된 계정 정보를 읽을 수 없습니다.", "Could not read the saved accounts.")
+        } else {
+            dashboard = decoded
+            if errorText != nil { errorText = nil }
+        }
         dashboardFailures = 0
-        if errorText != nil { errorText = nil }
         if case .failed = accountSwitch { accountSwitch = nil }
         if let active = decoded.bots_active_runs {
             let clamped = max(0, active)
@@ -1242,6 +1305,10 @@ final class RadarStore: ObservableObject {
     func studioSavedMenuBarMode() {
         // Studio already saved the text mode. Read it back without issuing a competing PATCH.
         setIconOnly(false)
+        refreshAfterStudioChange()
+    }
+
+    func refreshAfterStudioChange() {
         if inFlightForce { pendingRegular = true } else { refresh(forceBackend: false) }
     }
 
@@ -1263,7 +1330,8 @@ final class RadarStore: ObservableObject {
         let reqID = latestRequestID
         if (forceBackend || dashboard == nil), !loading { loading = true }
 
-        var req = URLRequest(url: NocapEndpoint.api(forceBackend ? "refresh" : "dashboard"),
+        let path = forceBackend ? "refresh" : "dashboard"
+        var req = URLRequest(url: NocapEndpoint.api("\(path)?lang=\(prefersKorean ? "ko" : "en")"),
                              cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: forceBackend ? 60 : 12)
         req.httpMethod = forceBackend ? "POST" : "GET"
         if !forceBackend { cache.applyHeaders(for: "dashboard", to: &req) }
@@ -1298,7 +1366,10 @@ final class RadarStore: ObservableObject {
                             let message = error?.localizedDescription ?? nsErr.localizedDescription
                             if self.errorText != message { self.errorText = message }
                             if !forceBackend || nsErr.code != NSURLErrorTimedOut { self.onConnectionLost?() }
-                        } else if self.errorText != "Parse error" { self.errorText = "Parse error" }
+                        } else {
+                            let message = t("응답을 읽을 수 없습니다.", "Parse error")
+                            if self.errorText != message { self.errorText = message }
+                        }
                         self.onStatusChange?()
                     }
                 } else {
@@ -1315,10 +1386,10 @@ final class RadarStore: ObservableObject {
 func statusBarSummary(channels: String, approvals: Int, interrupted: Int = 0,
                       botsRunning: Int = 0, needsYou: Int = 0) -> String {
     "nocap · \(channels)"
-        + (approvals > 0 ? " · \(approvals) awaiting approval" : "")
-        + (interrupted > 0 ? " · \(interrupted) interrupted" : "")
-        + (botsRunning > 0 ? " · \(botsRunning) bot running" : "")
-        + (needsYou > 0 ? " · \(needsYou) needs you" : "")
+        + (approvals > 0 ? t(" · 승인 대기 \(approvals)건", " · \(approvals) awaiting approval") : "")
+        + (interrupted > 0 ? t(" · 중단 \(interrupted)건", " · \(interrupted) interrupted") : "")
+        + (botsRunning > 0 ? t(" · 봇 \(botsRunning)개 실행 중", " · \(botsRunning) bot running") : "")
+        + (needsYou > 0 ? t(" · 확인 필요 \(needsYou)건", " · \(needsYou) needs you") : "")
 }
 
 private struct MenuBarGauge: Equatable {
@@ -1398,7 +1469,7 @@ private struct SegmentedMeter: View {
         let isResetting = if let reset, let now { reset <= now } else { false }
         let effective = isResetting ? 100.0 : percent
         let pct = effective.map { Int($0.clamped(to: 0...100).rounded()) }
-        let value = isResetting ? "RST" : (pct.map { "\($0)%" } ?? "—")
+        let value = isResetting ? t("리셋", "RST") : (pct.map { "\($0)%" } ?? "—")
         let lit = litSegments(effective, count: 16)
         let barColor = isResetting ? NocapPalette.green.opacity(0.65) : quotaBarColor(effective)
         HStack(spacing: 6) {
@@ -1411,7 +1482,7 @@ private struct SegmentedMeter: View {
             Text(value).foregroundStyle(isResetting ? NocapPalette.green : Color.primary).frame(width: 34, alignment: .trailing)
             if let now {
                 let hours = reset.map { $0.timeIntervalSince(now) / 3600 } ?? 0
-                Text(isResetting ? "reset" : (hours > 0 ? formatShortDurationHours(hours) : "—"))
+                Text(isResetting ? t("리셋", "reset") : (hours > 0 ? formatShortDurationHours(hours) : "—"))
                     .foregroundStyle(isResetting ? NocapPalette.green : .secondary).frame(width: 49, alignment: .trailing)
             }
         }
@@ -1433,17 +1504,17 @@ private struct AccountPopoverRow: View {
 
     @ViewBuilder private var action: some View {
         if case .switching = feedback {
-            ProgressView().controlSize(.small).accessibilityLabel("Switching")
+            ProgressView().controlSize(.small).accessibilityLabel(t("전환 중", "Switching"))
         } else if case .succeeded = feedback {
-            Label("Switched", systemImage: "checkmark").foregroundStyle(NocapPalette.green)
+            Label(t("전환됨", "Switched"), systemImage: "checkmark").foregroundStyle(NocapPalette.green)
         } else if acc.is_active_local == true {
-            Text("ACTIVE").foregroundStyle(NocapPalette.green)
+            Text(t("사용 중", "ACTIVE")).foregroundStyle(NocapPalette.green)
                 .padding(.horizontal, 5).padding(.vertical, 2)
                 .background(NocapPalette.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
         } else if acc.canSwitch {
-            Button("Switch", action: onSwitch).buttonStyle(.bordered).controlSize(.small)
+            Button(t("전환", "Switch"), action: onSwitch).buttonStyle(.bordered).controlSize(.small)
                 .disabled(activation?.inProgress == true)
-                .help("Use this account locally for \(acc.provider.capitalized)")
+                .help(t("이 Mac에서 \(acc.provider.capitalized)에 이 계정 사용", "Use this account locally for \(acc.provider.capitalized)"))
         }
     }
 
@@ -1454,22 +1525,22 @@ private struct AccountPopoverRow: View {
                     HStack(spacing: 5) {
                         if recommended {
                             Image(systemName: "play.fill").font(.system(size: 8)).foregroundStyle(mixerOrange)
-                                .accessibilityLabel("Recommended")
+                                .accessibilityLabel(t("추천", "Recommended"))
                         }
-                        Text(privacyMode ? "\(providerShortCode(acc.provider)) Account" : nativeDisplayText(acc.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                        Text(acc.enabled ? acc.token_estimate.tier_label : "Off").foregroundStyle(.secondary).lineLimit(1)
-                        if !acc.banked_resets.isEmpty { Text("+\(acc.banked_resets.count) BR").fixedSize() }
+                        Text(privacyMode ? t("\(providerShortCode(acc.provider)) 계정", "\(providerShortCode(acc.provider)) Account") : nativeDisplayText(acc.label)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                        Text(acc.enabled ? acc.token_estimate.tier_label : t("꺼짐", "Off")).foregroundStyle(.secondary).lineLimit(1)
+                        if !acc.banked_resets.isEmpty { Text(t("리셋권 +\(acc.banked_resets.count)", "+\(acc.banked_resets.count) BR")).fixedSize() }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Open Studio")
+                }.buttonStyle(.plain).help(t("스튜디오 열기", "Open Studio"))
                 action.fixedSize()
             }
             SegmentedMeter(label: "5H", percent: acc.sessionWindow?.remaining_percent,
                            reset: parseISO8601Date(acc.sessionWindow?.resets_at), now: now)
-                .help(acc.isWeeklyOnly ? "Weekly limit only" : "Session remaining")
+                .help(acc.isWeeklyOnly ? t("주간 한도만 적용", "Weekly limit only") : t("세션 잔여량", "Session remaining"))
             SegmentedMeter(label: "7D", percent: acc.aggregateWeeklyWindow?.remaining_percent,
                            reset: parseISO8601Date(acc.aggregateWeeklyWindow?.resets_at), now: now)
-                .help("Weekly remaining")
+                .help(t("주간 잔여량", "Weekly remaining"))
             if case .failed(_, let message) = feedback {
                 Text(nativeDisplayText(message)).foregroundStyle(NocapPalette.red).fixedSize(horizontal: false, vertical: true)
             } else if case .succeeded(_, let note?) = feedback, !note.isEmpty {
@@ -1499,11 +1570,11 @@ private struct ChannelHeader: View {
                         Text(channel.code).font(.system(size: 15, weight: .bold, design: .monospaced))
                     }
                     if isNext {
-                        Text("▶ NEXT").font(.system(size: 10, weight: .heavy, design: .monospaced))
+                        Text(t("▶ 다음", "▶ NEXT")).font(.system(size: 10, weight: .heavy, design: .monospaced))
                             .foregroundStyle(.black).padding(.horizontal, 4).padding(.vertical, 1)
                             .background(mixerOrange, in: RoundedRectangle(cornerRadius: 2))
                     } else {
-                        Text(accounts.isEmpty ? "EMPTY" : "\(accounts.count) ACCT\(accounts.count == 1 ? "" : "S")")
+                        Text(accounts.isEmpty ? t("없음", "EMPTY") : t("계정 \(accounts.count)개", "\(accounts.count) ACCT\(accounts.count == 1 ? "" : "S")"))
                             .font(.system(size: 10, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
                     }
                 }.frame(width: 62, alignment: .leading)
@@ -1516,8 +1587,8 @@ private struct ChannelHeader: View {
             }.frame(height: 55).padding(.horizontal, 14).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-        .help("\(channel.rawValue.capitalized) · Average remaining across enabled accounts")
+        .accessibilityValue(expanded ? t("펼침", "Expanded") : t("접힘", "Collapsed"))
+        .help(t("\(channel.rawValue.capitalized) · 활성화된 계정의 평균 잔여량", "\(channel.rawValue.capitalized) · Average remaining across enabled accounts"))
     }
 }
 
@@ -1547,7 +1618,7 @@ private struct RecoveryStrip: View {
     var body: some View {
         VStack(spacing: 3) {
             HStack(spacing: 5) {
-                Text("NEXT 6H RECOVERY").fontWeight(.bold)
+                Text(t("향후 6시간 리셋", "NEXT 6H RECOVERY")).fontWeight(.bold)
                 Spacer()
                 Circle().fill(mixerOrange).frame(width: 6, height: 6)
                 Text("5H")
@@ -1556,7 +1627,7 @@ private struct RecoveryStrip: View {
             }.padding(.bottom, 3)
             ForEach(MixerChannel.allCases, id: \.self) { channel in
                 let events = Recovery.upcoming(channel.accounts(in: dashboard), now: now)
-                let detail = events.isEmpty ? "No resets in the next 6 hours" : events.map(\.label).joined(separator: " · ")
+                let detail = events.isEmpty ? t("향후 6시간 내 리셋 없음", "No resets in the next 6 hours") : events.map(\.label).joined(separator: " · ")
                 HStack(spacing: 8) {
                     Text(channel.code).foregroundStyle(.secondary)
                     track(events)
@@ -1588,8 +1659,8 @@ private struct RunningPill: View {
                 }
             }.foregroundStyle(.white.opacity(0.35)).accessibilityHidden(true)
             Circle().fill(count > 0 ? Color.mint : .gray).frame(width: 6, height: 6)
-            Text("\(count) running")
-            if waiting { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel("Approvals waiting") }
+            Text(t("\(count)개 실행 중", "\(count) running"))
+            if waiting { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel(t("승인 대기 중", "Approvals waiting")) }
         }
         .font(.system(size: 10, weight: .semibold, design: .monospaced))
         .foregroundStyle(.white).padding(.horizontal, 8).frame(height: 21)
@@ -1608,7 +1679,7 @@ private struct ApprovalQueue: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 5) {
                 Text("◆").foregroundStyle(mixerOrange)
-                Text(count == 1 ? "1 approval waiting" : "\(count) approvals waiting")
+                Text(t("승인 대기 \(count)건", count == 1 ? "1 approval waiting" : "\(count) approvals waiting"))
             }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14)
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -1618,7 +1689,8 @@ private struct ApprovalQueue: View {
                                 Text(MixerChannel(rawValue: thread.provider)?.code ?? "AI")
                                     .padding(.vertical, 2).frame(width: 32)
                                     .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
-                                Text(privacyMode ? "\(MixerChannel(rawValue: thread.provider)?.code ?? "AI") Approval" : maskedEmails(thread.title))
+                                let code = MixerChannel(rawValue: thread.provider)?.code ?? "AI"
+                                Text(privacyMode ? t("\(code) 승인", "\(code) Approval") : maskedEmails(thread.title))
                                     .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 0)
                                 Text("\(thread.count)").fixedSize()
@@ -1643,8 +1715,8 @@ private struct BotRunningPill: View {
             Circle()
                 .fill(count > 0 ? Color.mint : mixerOrange)
                 .frame(width: 5, height: 5)
-            Text(count > 0 ? "\(count) bot" : "BOT")
-            if needsYou { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel("Needs You waiting") }
+            Text(count > 0 ? t("봇 \(count)개", "\(count) bot") : t("봇", "BOT"))
+            if needsYou { Text("◆").foregroundStyle(mixerOrange).accessibilityLabel(t("확인 대기 중", "Needs You waiting")) }
         }
         .font(.system(size: 10, weight: .semibold, design: .monospaced))
         .lineLimit(1)
@@ -1667,9 +1739,9 @@ private struct NeedsYouQueue: View {
             Button { onOpenBots("needs_you", nil) } label: {
                 HStack(spacing: 5) {
                     Text("◆").foregroundStyle(mixerOrange)
-                    Text(count == 1 ? "1 bot Needs You" : "\(count) bots Need You")
+                    Text(t("확인이 필요한 봇 \(count)개", count == 1 ? "1 bot Needs You" : "\(count) bots Need You"))
                     Spacer(minLength: 0)
-                    Text("INBOX")
+                    Text(t("받은 편지함", "INBOX"))
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .foregroundStyle(.secondary)
                     if visibleItems.isEmpty {
@@ -1683,7 +1755,7 @@ private struct NeedsYouQueue: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Open Bots Needs You inbox in Studio")
+            .help(t("스튜디오에서 확인이 필요한 봇 작업 열기", "Open Bots Needs You inbox in Studio"))
             if !visibleItems.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -1702,7 +1774,7 @@ private struct NeedsYouQueue: View {
                                 .frame(height: 26).padding(.horizontal, 14).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("Review Needs You item in Studio")
+                            .help(t("스튜디오에서 봇 작업 검토", "Review Needs You item in Studio"))
                         }
                     }
                 }.frame(height: CGFloat(min(visibleItems.count, 3)) * 26)
@@ -1723,9 +1795,9 @@ private struct InterruptedQueue: View {
                 Image(systemName: "pause.circle.fill")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(NocapPalette.amber)
-                Text(count == 1 ? "1 interrupted session" : "\(count) interrupted sessions")
+                Text(t("중단된 세션 \(count)개", count == 1 ? "1 interrupted session" : "\(count) interrupted sessions"))
                 Spacer(minLength: 0)
-                Text("REVIEW")
+                Text(t("검토", "REVIEW"))
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(.secondary)
             }.font(.system(size: 12, weight: .semibold)).padding(.horizontal, 14)
@@ -1738,7 +1810,7 @@ private struct InterruptedQueue: View {
                                 Text(code)
                                     .padding(.vertical, 2).frame(width: 32)
                                     .background(providerColor(thread.provider).opacity(0.2), in: RoundedRectangle(cornerRadius: 3))
-                                Text(privacyMode ? "\(code) Session" : maskedEmails(thread.title))
+                                Text(privacyMode ? t("\(code) 세션", "\(code) Session") : maskedEmails(thread.title))
                                     .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 0)
                                 Text(thread.reasonLabel).foregroundStyle(.secondary).fixedSize()
@@ -1748,7 +1820,7 @@ private struct InterruptedQueue: View {
                             .frame(height: 26).padding(.horizontal, 14).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help("Open recovery card in Studio")
+                        .help(t("스튜디오에서 복구 카드 열기", "Open recovery card in Studio"))
                     }
                 }
             }.frame(height: CGFloat(min(threads.count, 3)) * 26)
@@ -1764,54 +1836,55 @@ private struct MixerSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Menu bar")
+                Text(t("메뉴 막대", "Menu bar"))
                 Spacer()
-                Picker("Menu bar", selection: Binding(get: {
+                Picker(t("메뉴 막대", "Menu bar"), selection: Binding(get: {
                     let mode = store.menuBarMode
                     return mode == "top" ? "cook_first" : mode
                 }, set: store.setMenuBarMode)) {
-                    Text("Overall %").tag("overall")
-                    Text("Providers").tag("providers")
-                    Text("Top account").tag("cook_first")
-                    Text("Reset timer").tag("urgent_reset")
-                    Text("Icon only").tag("icon")
+                    Text(t("전체 잔여율", "Overall %")).tag("overall")
+                    Text(t("제공사별", "Providers")).tag("providers")
+                    Text(t("1순위 계정", "Top account")).tag("cook_first")
+                    Text(t("리셋 타이머", "Reset timer")).tag("urgent_reset")
+                    Text(t("아이콘만", "Icon only")).tag("icon")
                 }.labelsHidden().frame(width: 134)
             }
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Mobile Remote")
-                    Text(store.remoteBusy ? "Working…" : remoteStatusSummary(store.remote))
+                    Text(t("모바일 원격 접속", "Mobile Remote"))
+                    Text(store.remoteBusy ? t("처리 중…", "Working…") : remoteStatusSummary(store.remote))
                         .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer()
-                Button("Pair…", action: onOpenPairing)
-                Toggle("Mobile Remote", isOn: Binding(get: { remoteIsOn }, set: store.setRemoteEnabled))
+                Button(t("페어링…", "Pair…"), action: onOpenPairing)
+                Toggle(t("모바일 원격 접속", "Mobile Remote"), isOn: Binding(get: { remoteIsOn }, set: store.setRemoteEnabled))
                     .labelsHidden().disabled(store.remoteBusy || store.remote == nil)
             }
             if remoteIsOn {
-                Text("Remote keeps your Mac awake. Closing the lid on battery still puts it to sleep.")
+                Text(t("원격 접속 중에는 Mac이 잠들지 않습니다. 배터리 사용 중 덮개를 닫으면 잠자기 모드로 전환됩니다.", "Remote keeps your Mac awake. Closing the lid on battery still puts it to sleep."))
                     .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Text("Launch at Login")
+                Text(t("로그인 시 실행", "Launch at Login"))
                 Spacer()
-                Toggle("Launch at Login", isOn: Binding(get: { store.launchAtLogin }, set: { _ in store.toggleLaunchAtLogin() }))
-                    .labelsHidden()
+                Toggle(t("로그인 시 실행", "Launch at Login"), isOn: Binding(get: { store.launchAtLogin }, set: store.setLaunchAtLogin))
+                    .labelsHidden().disabled(store.setupBusy)
             }
             HStack {
                 if store.isUpdating {
                     ProgressView().controlSize(.small)
-                    Text("Updating…")
+                    Text(t("업데이트 중…", "Updating…"))
                 } else if store.updateReady {
-                    Text("Restarting…")
+                    Text(t("재시작 중…", "Restarting…"))
                 } else if store.updateAvailable {
-                    Button("Update\(store.updateVersionLabel.map { " to \($0)" } ?? "")") { store.applyUpdate() }
+                    let version = store.updateVersionLabel
+                    Button(t(version.map { "\($0) 업데이트" } ?? "업데이트", version.map { "Update to \($0)" } ?? "Update")) { store.applyUpdate() }
                 } else {
-                    Button("Check for Updates…", action: onCheckUpdates)
+                    Button(t("업데이트 확인…", "Check for Updates…"), action: onCheckUpdates)
                 }
                 Spacer()
-                Button("Browser", action: onOpenBrowser)
-                Button("Settings…", action: onOpenSettings).help("Studio settings (⌘,)")
+                Button(t("브라우저", "Browser"), action: onOpenBrowser)
+                Button(t("설정…", "Settings…"), action: onOpenSettings).help(t("스튜디오 설정 (⌘,)", "Studio settings (⌘,)"))
             }
             if let error = store.updateError, !error.isEmpty {
                 let message = nativeDisplayText(error)
@@ -1829,6 +1902,7 @@ struct MenuBarPopoverView: View {
     let onOpenThread: (String) -> Void
     var onOpenBots: (String, String?) -> Void = { _, _ in }
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("nocap-lang") private var language = "en"
     @State private var expanded: MixerChannel?
     @State private var showSettings = false
     @State private var mixerHeight: CGFloat = 260
@@ -1854,15 +1928,15 @@ struct MenuBarPopoverView: View {
                 } label: {
                     BotRunningPill(count: store.activeBotRunCount, needsYou: store.needsYouCount > 0)
                 }
-                .help(store.needsYouCount > 0 ? "Open Bots Needs You inbox" : "Open Bots fleet")
+                .help(store.needsYouCount > 0 ? t("확인이 필요한 봇 작업 열기", "Open Bots Needs You inbox") : t("봇 목록 열기", "Open Bots fleet"))
             }
             RunningPill(count: store.runningAgentCount, waiting: store.pendingApprovalCount > 0).fixedSize()
             Button(action: onOpenNotifications) {
                 Image(systemName: unread > 0 ? "bell.badge.fill" : "bell")
                     .foregroundStyle(unread > 0 ? NocapPalette.red : Color.primary).frame(width: 20, height: 24)
             }
-            .help("Notification history (\(unread) unread)")
-            .accessibilityLabel("Notification history, \(unread) unread")
+            .help(t("알림 기록 (읽지 않음 \(unread)개)", "Notification history (\(unread) unread)"))
+            .accessibilityLabel(t("알림 기록, 읽지 않음 \(unread)개", "Notification history, \(unread) unread"))
             Button {
                 store.refresh(forceBackend: true)
                 store.refreshKeepAwakeSignals()
@@ -1871,7 +1945,7 @@ struct MenuBarPopoverView: View {
                     if store.loading { ProgressView().controlSize(.small) }
                     else { Image(systemName: "arrow.clockwise") }
                 }.frame(width: 20, height: 24)
-            }.disabled(store.loading).help("Refresh all").accessibilityLabel("Refresh all")
+            }.disabled(store.loading).help(t("모두 새로고침", "Refresh all")).accessibilityLabel(t("모두 새로고침", "Refresh all"))
         }
         .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
         .padding(.horizontal, 14).frame(height: 45)
@@ -1894,17 +1968,17 @@ struct MenuBarPopoverView: View {
                     NSWorkspace.shared.open(url)
                 }
             } label: {
-                warning("macOS notifications off — Open System Settings", color: NocapPalette.amber)
+                warning(t("macOS 알림 꺼짐 · 시스템 설정 열기", "macOS notifications off — Open System Settings"), color: NocapPalette.amber)
             }.buttonStyle(.plain)
         }
         if let message = store.errorText { warning(message) }
-        if store.activityUnavailable { warning("Agent activity unavailable. Refresh to check approvals.") }
+        if store.activityUnavailable { warning(t("에이전트 활동을 확인할 수 없습니다. 새로고침하여 승인 요청을 확인하세요.", "Agent activity unavailable. Refresh to check approvals.")) }
         if case .failed(let id, let message) = store.accountSwitch,
            let account = store.dashboard?.accounts.first(where: { $0.id == id }), account.provider != expanded?.rawValue {
-            warning("\(account.provider.capitalized) switch failed · \(message)")
+            warning(t("\(account.provider.capitalized) 전환 실패 · \(message)", "\(account.provider.capitalized) switch failed · \(message)"))
         }
         if let message = store.remoteError ?? (store.remote?.enabled == true ? store.remote?.last_error : nil), !message.isEmpty {
-            warning("Mobile Remote · \(message)")
+            warning(t("모바일 원격 접속 · \(message)", "Mobile Remote · \(message)"))
         }
         if let dash = store.dashboard {
             let incidents = (dash.service_status ?? []).filter { $0.indicator != "none" && $0.indicator != "unknown" }
@@ -1943,7 +2017,7 @@ struct MenuBarPopoverView: View {
                 }
                 if expanded == channel {
                     if accounts.isEmpty {
-                        Button("Connect \(channel.rawValue.capitalized) in Studio", action: onOpenWindow)
+                        Button(t("스튜디오에서 \(channel.rawValue.capitalized) 연결", "Connect \(channel.rawValue.capitalized) in Studio"), action: onOpenWindow)
                             .buttonStyle(.link).controlSize(.small).padding(.bottom, 10)
                     } else {
                         ForEach(accounts) { account in
@@ -1966,15 +2040,15 @@ struct MenuBarPopoverView: View {
             Button { showSettings.toggle() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "gearshape")
-                    Text("Settings")
+                    Text(t("설정", "Settings"))
                     Image(systemName: showSettings ? "chevron.down" : "chevron.up").font(.system(size: 9, weight: .bold))
                 }.frame(height: 28).contentShape(Rectangle())
-            }.accessibilityValue(showSettings ? "Expanded" : "Collapsed")
+            }.accessibilityValue(showSettings ? t("펼침", "Expanded") : t("접힘", "Collapsed"))
             Spacer()
-            Button("Quit", action: onQuit).foregroundStyle(.secondary)
+            Button(t("종료", "Quit"), action: onQuit).foregroundStyle(.secondary)
             Button(action: onOpenWindow) {
                 HStack(spacing: 7) {
-                    Text("Open Studio")
+                    Text(t("스튜디오 열기", "Open Studio"))
                     Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .bold))
                 }.foregroundStyle(.black).padding(.horizontal, 13).frame(height: 29)
                     .background(mixerOrange, in: RoundedRectangle(cornerRadius: 5))
@@ -2006,7 +2080,7 @@ struct MenuBarPopoverView: View {
                         if let dash = store.dashboard {
                             mixer(dash, now: context.date)
                         } else if store.errorText == nil {
-                            Text("Connecting…").foregroundStyle(.secondary).padding(24)
+                            Text(t("연결 중…", "Connecting…")).foregroundStyle(.secondary).padding(24)
                         }
                     }
                 }
@@ -2022,6 +2096,7 @@ struct MenuBarPopoverView: View {
             }
             footer
         }
+        .id(language)
         .frame(width: 340).fixedSize(horizontal: false, vertical: true)
         .background(surface)
     }
@@ -2672,7 +2747,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     private var activeDownloads: [WKDownload] = [], exportDestinations: [ObjectIdentifier: ExportDestination] = [:], cancelledDownloads = Set<ObjectIdentifier>()
 
     var checkBackend: ((@escaping (BackendHealth) -> Void) -> Void)?
-    var onDashboardFinished, onSyncRequested, onMenuBarModeSaved, onBackendUnreachable: (() -> Void)?
+    var onDashboardFinished, onSyncRequested, onLanguageChanged, onMenuBarModeSaved, onBackendUnreachable: (() -> Void)?
     var onBillingRequested: ((BillingSyncController.Kind, String, String?, Bool) -> Void)?
     var onBackendBroken: ((@escaping () -> Void) -> Void)?
 
@@ -2698,6 +2773,8 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
             guard let id = body?["accountId"] as? String, !id.isEmpty else { return }
             let org = body?["expectedOrgUuid"] as? String
             DispatchQueue.main.async { [weak self] in self?.onBillingRequested?(.claude(expectedOrgUuid: org), id, email, interactive) }
+        } else if message.name == "nocapSync", body?["action"] as? String == "setLanguage" {
+            if setStudioLanguage(body?["lang"]) { onLanguageChanged?() }
         } else if message.name == "nocapSync", body?["action"] as? String == "setPrivacy" {
             let enabled = body?["enabled"] as? Bool ?? false
             DispatchQueue.main.async { UserDefaults.standard.set(enabled, forKey: "nocap-privacy") }
@@ -2773,8 +2850,11 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
                 guard let self, let webView else { decisionHandler(.cancel); return }
                 if health == .ready { self.backendProblem = nil; decisionHandler(.allow); return }
                 decisionHandler(.cancel)
-                let msg = health == .portConflict ? "Another service is using port 4747. Free the port to open nocap."
-                    : ({ if case .stale = health { return "Could not verify a healthy nocap backend on port 4747." }; return "Waiting for nocap to start on port 4747." })()
+                let msg: String = switch health {
+                case .portConflict: t("다른 서비스가 4747 포트를 사용 중입니다. nocap을 열려면 해당 포트를 비워 주세요.", "Another service is using port 4747. Free the port to open nocap.")
+                case .stale: t("4747 포트에서 nocap 서버가 정상인지 확인하지 못했습니다.", "Could not verify a healthy nocap backend on port 4747.")
+                default: t("4747 포트에서 nocap이 시작되기를 기다리는 중입니다.", "Waiting for nocap to start on port 4747.")
+                }
                 if self.backendProblem != msg { self.backendProblem = msg; webView.loadHTMLString("<h2>nocap</h2><p>\(msg)</p>", baseURL: nil) }
                 else { self.scheduleRetry(webView) }
             }
@@ -2893,10 +2973,18 @@ enum PendingWebAction: Equatable {
 }
 
 private struct WebActionQueue {
-    private var actions: [PendingWebAction] = [], inFlight = false
+    private var actions: [PendingWebAction] = [], inFlight = false, retries = 0
     mutating func append(_ action: PendingWebAction) { actions.append(action) }
     mutating func beginDelivery() -> PendingWebAction? { guard !inFlight, let a = actions.first else { return nil }; inFlight = true; return a }
-    mutating func finishDelivery(handled: Bool) { if handled, !actions.isEmpty { actions.removeFirst() }; inFlight = false }
+    // Keep the queue busy during backoff. Another click must not start a second retry timer.
+    mutating func finishDelivery(handled: Bool) -> Bool {
+        if !handled && retries < 40 { retries += 1; return false }
+        inFlight = false
+        retries = 0
+        actions.removeFirst()
+        return true
+    }
+    mutating func retryReady() { inFlight = false }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
@@ -2922,7 +3010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var deferredNotifications: [TRPendingNotification] = []
     private var activeSyncs: [String: BillingSyncController] = [:], lastSilentSync: [String: Date] = [:]
     private var silentSyncQueue: [SilentSyncJob] = [], activeSilentSyncKey: String?
-    private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue(), webHookRetries = 0
+    private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue()
     private var pendingReopenWorkItem: DispatchWorkItem?, pendingFocusWorkItems: [DispatchWorkItem] = [], sleepAssertion: NSObjectProtocol?
     private lazy var cachedBundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     private static let apiCreditPairedKey = "nocap.apiCreditWebSyncPairedAccounts", pageZoomKey = "nocap.pageZoom", windowAutosave = "nocap.main", emptyJSONArray = Data("[]".utf8)
@@ -3156,15 +3244,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func setupNativeNotifications() {
         guard canUseUserNotifications else { return }
         let center = UNUserNotificationCenter.current(); center.delegate = self
-        center.setNotificationCategories([
-            UNNotificationCategory(identifier: "NOCAP_UPDATE", actions: [UNNotificationAction(identifier: "OPEN_UPDATE", title: "Open Update Settings", options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: "nocap에서 보기", options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: "전환 확인", options: [.foreground])], intentIdentifiers: [], options: []),
-            UNNotificationCategory(identifier: "NOCAP_BOTS", actions: [UNNotificationAction(identifier: "OPEN_BOTS", title: "Open Bots", options: [.foreground])], intentIdentifiers: [], options: [])
-        ])
+        updateNotificationCategories()
         center.requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.refreshNotificationAuthStatus() }
         }
+    }
+
+    private func updateNotificationCategories() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "NOCAP_UPDATE", actions: [UNNotificationAction(identifier: "OPEN_UPDATE", title: t("업데이트 설정 열기", "Open Update Settings"), options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_SESSION", actions: [UNNotificationAction(identifier: "OPEN_IN_NOCAP", title: t("nocap에서 보기", "View in nocap"), options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_FAILOVER", actions: [UNNotificationAction(identifier: "SWITCH_ACCOUNT", title: t("전환 확인", "Confirm switch"), options: [.foreground])], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: "NOCAP_BOTS", actions: [UNNotificationAction(identifier: "OPEN_BOTS", title: t("봇 열기", "Open Bots"), options: [.foreground])], intentIdentifiers: [], options: [])
+        ])
     }
 
     private func refreshNotificationAuthStatus() {
@@ -3243,10 +3336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if isSuspended {
             // Persist OS Notification Center delivery immediately while asleep, but hold the
             // WebView live banner until screen wake so its auto-dismiss timer never ticks in the dark.
-            let hasOutcome = items.contains { $0.title.contains("리셋권") && ($0.title.contains("완료") || $0.title.contains("실패") || $0.title.contains("건너뜀") || $0.title.contains("놓침")) }
-            if hasOutcome {
-                deferredNotifications.removeAll { $0.title.contains("리셋권") && ($0.title.contains("뒤 자동 사용") || $0.title.contains("전 (")) }
-            }
+            deferredNotifications.removeAll { reminder in items.contains { $0.supersedesResetReminder(reminder) } }
             deferredNotifications.append(contentsOf: items)
             if deferredNotifications.count > 12 { deferredNotifications.removeFirst(deferredNotifications.count - 12) }
         } else {
@@ -3343,18 +3433,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func enqueueWebAction(_ action: PendingWebAction) {
-        pendingActions.append(action); webHookRetries = 0; openDashboardWindow(); runWebHook()
+        pendingActions.append(action); openDashboardWindow(); runWebHook()
     }
 
     private func runWebHook() {
         guard let wv = webView, !wv.isLoading, let url = wv.url, NocapEndpoint.isLocalURL(url), let action = pendingActions.beginDelivery() else { return }
         wv.evaluateJavaScript(action.script) { [weak self] res, _ in
             guard let self else { return }
-            if (res as? Bool) == true { self.webHookRetries = 0; self.pendingActions.finishDelivery(handled: true); self.runWebHook() }
-            else if self.webHookRetries < 40 {
-                self.webHookRetries += 1
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.pendingActions.finishDelivery(handled: false); self?.runWebHook() }
-            } else { self.webHookRetries = 0; self.pendingActions.finishDelivery(handled: true) }
+            if self.pendingActions.finishDelivery(handled: (res as? Bool) == true) { self.runWebHook() }
+            else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    self?.pendingActions.retryReady()
+                    self?.runWebHook()
+                }
+            }
         }
     }
 
@@ -3485,21 +3577,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let sep: (String?, Selector?, String, NSEvent.ModifierFlags?, Bool) = (nil, nil, "", nil, false)
         func it(_ n: String, _ a: Selector, _ k: String = "", _ m: NSEvent.ModifierFlags? = nil, hidden: Bool = false) -> (String?, Selector?, String, NSEvent.ModifierFlags?, Bool) { (n, a, k, m, hidden) }
         let m = NSMenu()
-        m.addItem(menu("", [it("About nocap", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), it("Check for Updates…", #selector(checkForUpdatesFromMenu)), sep,
-                        it("Settings…", #selector(openSettingsFromMenu), ","), sep, it("Hide nocap", #selector(NSApplication.hide(_:)), "h"),
-                        it("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
-                        it("Show All", #selector(NSApplication.unhideAllApplications(_:))), sep, it("Quit nocap", #selector(NSApplication.terminate(_:)), "q")]))
-        m.addItem(menu("Edit", [it("Undo", Selector(("undo:")), "z"), it("Redo", Selector(("redo:")), "z", [.command, .shift]), sep,
-                                it("Cut", #selector(NSText.cut(_:)), "x"), it("Copy", #selector(NSText.copy(_:)), "c"),
-                                it("Paste", #selector(NSText.paste(_:)), "v"), it("Select All", #selector(NSText.selectAll(_:)), "a")]))
-        m.addItem(menu("View", [it("Command Palette…", #selector(commandPaletteFromMenu), "k"), sep,
-                                it("New Chat", #selector(newChatFromMenu), "n"),
-                                it("Reopen Closed Session", #selector(reopenClosedSessionFromMenu), "T", [.command, .shift]), sep,
-                                it("Reload", #selector(reloadWebView), "r"), sep,
-                                it("Actual Size", #selector(zoomActualSize), "0"), it("Zoom In", #selector(zoomIn), "+"),
-                                it("Zoom In", #selector(zoomIn), "=", hidden: true), it("Zoom Out", #selector(zoomOut), "-"), sep,
-                                it("Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.control, .command])]))
-        let win = menu("Window", [it("Close Window", #selector(NSWindow.performClose(_:)), "w"), it("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")])
+        m.addItem(menu("", [it(t("nocap 정보", "About nocap"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))), it(t("업데이트 확인…", "Check for Updates…"), #selector(checkForUpdatesFromMenu)), sep,
+                        it(t("설정…", "Settings…"), #selector(openSettingsFromMenu), ","), sep, it(t("nocap 가리기", "Hide nocap"), #selector(NSApplication.hide(_:)), "h"),
+                        it(t("기타 가리기", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
+                        it(t("모두 보기", "Show All"), #selector(NSApplication.unhideAllApplications(_:))), sep, it(t("nocap 종료", "Quit nocap"), #selector(NSApplication.terminate(_:)), "q")]))
+        m.addItem(menu(t("편집", "Edit"), [it(t("실행 취소", "Undo"), Selector(("undo:")), "z"), it(t("실행 복귀", "Redo"), Selector(("redo:")), "z", [.command, .shift]), sep,
+                                it(t("오려두기", "Cut"), #selector(NSText.cut(_:)), "x"), it(t("복사하기", "Copy"), #selector(NSText.copy(_:)), "c"),
+                                it(t("붙여넣기", "Paste"), #selector(NSText.paste(_:)), "v"), it(t("모두 선택", "Select All"), #selector(NSText.selectAll(_:)), "a")]))
+        m.addItem(menu(t("보기", "View"), [it(t("명령 팔레트…", "Command Palette…"), #selector(commandPaletteFromMenu), "k"), sep,
+                                it(t("새 대화", "New Chat"), #selector(newChatFromMenu), "n"),
+                                it(t("닫은 세션 다시 열기", "Reopen Closed Session"), #selector(reopenClosedSessionFromMenu), "T", [.command, .shift]), sep,
+                                it(t("새로고침", "Reload"), #selector(reloadWebView), "r"), sep,
+                                it(t("실제 크기", "Actual Size"), #selector(zoomActualSize), "0"), it(t("확대", "Zoom In"), #selector(zoomIn), "+"),
+                                it(t("확대", "Zoom In"), #selector(zoomIn), "=", hidden: true), it(t("축소", "Zoom Out"), #selector(zoomOut), "-"), sep,
+                                it(t("전체 화면 전환", "Toggle Full Screen"), #selector(NSWindow.toggleFullScreen(_:)), "f", [.control, .command])]))
+        let win = menu(t("윈도우", "Window"), [it(t("윈도우 닫기", "Close Window"), #selector(NSWindow.performClose(_:)), "w"), it(t("최소화", "Minimize"), #selector(NSWindow.performMiniaturize(_:)), "m")])
         m.addItem(win); NSApp.mainMenu = m; NSApp.windowsMenu = win.submenu
     }
 
@@ -3560,7 +3652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if button.title != title { button.title = title }
         let imagePosition: NSControl.ImagePosition = title.isEmpty ? .imageOnly : .imageLeading
         if button.imagePosition != imagePosition { button.imagePosition = imagePosition }
-        let channels = dashboard == nil ? "Waiting for dashboard" : gauge.summary
+        let channels = dashboard == nil ? t("대시보드 대기 중", "Waiting for dashboard") : gauge.summary
         let summary = statusBarSummary(channels: channels, approvals: approvals, interrupted: interrupted,
                                        botsRunning: botsRunning, needsYou: needsYou)
         if summary != lastStatusSummary {
@@ -3621,6 +3713,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         webDelegate.onDashboardFinished = { [weak self] in self?.runWebHook() }
         webDelegate.onSyncRequested = { [weak self] in self?.store.refresh(forceBackend: false); self?.store.refreshKeepAwakeSignals(); self?.drainPendingNotifications() }
+        webDelegate.onLanguageChanged = { [weak self] in
+            self?.setupMainMenu()
+            self?.updateNotificationCategories()
+            self?.updateStatusBar()
+            self?.store.refreshAfterStudioChange()
+        }
         webDelegate.onMenuBarModeSaved = { [weak self] in self?.store.studioSavedMenuBarMode() }
         webDelegate.onBillingRequested = { [weak self] kind, id, em, inter in self?.startBillingSync(kind: kind, accountId: id, email: em, interactive: inter) }
         webDelegate.onBackendBroken = { [weak self] done in guard let self else { done(); return }; self.backendQueue.async { self.ensureBackendRunningLocked(); done() } }
@@ -3713,6 +3811,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return .down
     }
 
+    static func backendEnvironment(_ inherited: [String: String], parentPID: pid_t, axTrusted: Bool) -> [String: String] {
+        var env = inherited
+        // A standalone CLI override must not send the bundled child to a different port from WebKit.
+        env["NOCAP_PORT"] = String(NocapEndpoint.port)
+        env["NOCAP_PARENT_PID"] = String(parentPID)
+        if axTrusted { env["NOCAP_PARENT_AX"] = "1" }
+        return env
+    }
+
     private func ensureBackendRunningLocked() {
         guard !shouldAbortBackendWork() else { return }
         var health = probeBackendHealth(timeout: 0.5)
@@ -3741,10 +3848,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         guard FileManager.default.isExecutableFile(atPath: bin.path) else { return }
 
         let proc = Process(); proc.executableURL = bin; proc.currentDirectoryURL = resDir; proc.standardInput = FileHandle.nullDevice
-        var env = ProcessInfo.processInfo.environment
-        env["NOCAP_PARENT_PID"] = String(ProcessInfo.processInfo.processIdentifier)
-        if AXIsProcessTrusted() { env["NOCAP_PARENT_AX"] = "1" }
-        proc.environment = env
+        proc.environment = Self.backendEnvironment(ProcessInfo.processInfo.environment,
+            parentPID: ProcessInfo.processInfo.processIdentifier, axTrusted: AXIsProcessTrusted())
         proc.terminationHandler = { [weak self] finished in
             guard let self else { return }
             self.backendStateLock.lock(); if self.backendProcess === finished { self.backendProcess = nil }; self.backendStateLock.unlock()
@@ -3786,6 +3891,22 @@ private func testMixer() throws {
     precondition(PendingWebAction.openThread(second.id).script.contains(#"__nocapOpenThread("second")"#))
     store.applyThreadActivity([])
     precondition(store.pendingApprovalCount == 0 && !store.isKeepAwakeNeeded && updates == 2)
+
+    let disconnected = RadarStore()
+    var activitySleepChanges: [Bool] = []
+    disconnected.onKeepAwakeChange = { activitySleepChanges.append($0) }
+    disconnected.applyThreadOutcome(.updated(threads))
+    disconnected.applyThreadOutcome(.failed(URLError(.networkConnectionLost)))
+    disconnected.applyThreadOutcome(.unchanged)
+    precondition(disconnected.pendingApprovalCount == 3 && activitySleepChanges == [true])
+    disconnected.applyThreadOutcome(.failed(URLError(.timedOut)))
+    precondition(disconnected.pendingApprovalCount == 3 && disconnected.isKeepAwakeNeeded)
+    disconnected.applyThreadOutcome(.failed(URLError(.cannotConnectToHost)))
+    precondition(disconnected.activityUnavailable && !disconnected.isKeepAwakeNeeded)
+    precondition(disconnected.pendingApprovalCount == 0 && disconnected.runningAgentCount == 0)
+    disconnected.applyThreadOutcome(.updated(threads))
+    precondition(!disconnected.activityUnavailable && disconnected.pendingApprovalCount == 3 && disconnected.isKeepAwakeNeeded)
+    precondition(activitySleepChanges == [true, false, true])
 
     let interruptedBatch = try decoder.decode([TRThreadActivity].self, from: Data(#"""
     [
@@ -3926,6 +4047,12 @@ private func testMixer() throws {
       "windows":[{"id":"seven_day","label":"7D","remaining_percent":0,"resets_at":"2026-01-01T06:00:00Z"}]}]}
     """#
     let resetDash = try decoder.decode(TRDashboard.self, from: Data(resetExpiryFixture.utf8))
+    let accountStore = RadarStore()
+    let unavailable = #"{"accounts":[],"recommendations":[],"account_store_unavailable":true}"#
+    accountStore.applyDashboard(try decoder.decode(TRDashboard.self, from: Data(unavailable.utf8)))
+    precondition(accountStore.dashboard == nil && accountStore.errorText == "Could not read the saved accounts.")
+    accountStore.applyDashboard(resetDash)
+    precondition(accountStore.dashboard?.accounts.count == 1 && accountStore.errorText == nil)
     let beforeExpiry = parseISO8601Date("2026-01-01T05:59:59Z")!
     let atExpiry = parseISO8601Date("2026-01-01T06:00:00Z")!
     precondition(!resetDash.accounts[0].windows[0].isResetElapsed(at: beforeExpiry))
@@ -4029,6 +4156,26 @@ private func testUpdateResponses() {
 }
 
 private func testNativeShell() throws {
+    let originalLanguage = UserDefaults.standard.object(forKey: "nocap-lang")
+    defer { UserDefaults.standard.set(originalLanguage, forKey: "nocap-lang") }
+    setStudioLanguage("ko")
+    precondition(remoteStatusSummary(nil) == "확인 중…")
+    precondition(statusBarSummary(channels: "CDX", approvals: 2) == "nocap · CDX · 승인 대기 2건")
+    precondition(!setStudioLanguage("fr") && !setStudioLanguage("ko") && prefersKorean)
+    precondition(setStudioLanguage("en") && remoteStatusSummary(nil) == "Checking…")
+    let setup = RadarStore()
+    precondition(setup.beginSetupRequest() && !setup.beginSetupRequest())
+    setup.finishSetupRequest(true)
+    precondition(setup.launchAtLogin && setup.beginSetupRequest() && !setup.beginSetupRequest())
+    let loginResponse = HTTPURLResponse(url: NocapEndpoint.api("setup/autostart"), statusCode: 200, httpVersion: nil, headerFields: nil)
+    setup.finishLoginChange(data: Data("{}".utf8), http: loginResponse, error: nil)
+    precondition(setup.launchAtLogin && !setup.setupBusy)
+    precondition(setup.beginSetupRequest())
+    setup.finishLoginChange(data: Data(#"{"ok":true,"launch_at_login":false}"#.utf8), http: loginResponse, error: nil)
+    precondition(!setup.launchAtLogin && !setup.setupBusy)
+    let env = AppDelegate.backendEnvironment(["NOCAP_PORT": "5555", "PATH": "fixture"], parentPID: 42, axTrusted: true)
+    precondition(env["NOCAP_PORT"] == NocapEndpoint.base.port.map(String.init))
+    precondition(env["NOCAP_PARENT_PID"] == "42" && env["NOCAP_PARENT_AX"] == "1" && env["PATH"] == "fixture")
     try testMixer()
     testLoginAndBilling()
     testUpdateResponses()
@@ -4155,11 +4302,27 @@ private func testNativeShell() throws {
     var actions = WebActionQueue(); actions.append(.openThread("fixture")); actions.append(.newChat)
     for _ in 0..<30 {
         guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }
-        precondition(actions.beginDelivery() == nil); actions.finishDelivery(handled: false)
+        precondition(actions.beginDelivery() == nil)
+        precondition(!actions.finishDelivery(handled: false))
+        actions.retryReady()
     }
-    guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }; actions.finishDelivery(handled: true)
-    guard case .newChat? = actions.beginDelivery() else { preconditionFailure() }; actions.finishDelivery(handled: true)
+    guard case .openThread("fixture")? = actions.beginDelivery() else { preconditionFailure() }
+    precondition(actions.finishDelivery(handled: true))
+    guard case .newChat? = actions.beginDelivery() else { preconditionFailure() }
+    precondition(actions.finishDelivery(handled: true))
     precondition(actions.beginDelivery() == nil)
+    actions.append(.reopenClosedSession)
+    for attempt in 0..<40 {
+        precondition(actions.beginDelivery() == .reopenClosedSession)
+        precondition(!actions.finishDelivery(handled: false))
+        if attempt == 15 { actions.append(.notifications) }
+        precondition(actions.beginDelivery() == nil)
+        actions.retryReady()
+    }
+    precondition(actions.beginDelivery() == .reopenClosedSession)
+    precondition(actions.finishDelivery(handled: false))
+    precondition(actions.beginDelivery() == .notifications)
+    precondition(!actions.finishDelivery(handled: false))
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:claude:claude-bak") == "claude-bak")
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:codex:acc-1") == "acc-1")
     precondition(AppDelegate.switchAccountID(fromAction: "switch_account:") == nil)
@@ -4220,6 +4383,17 @@ private func testNativeShell() throws {
     }
     precondition(AppDelegate.notificationBatch(privateNotices, privacyMode: false, accounts: atlas).live.map { $0["body"] } == privateNotices.map(\.body))
     precondition(nativeDisplayText("Update target is not writable: /Users/alex/Private Project/nocap.app", maskEmails: true) == "Update target is not writable: ~/•••")
+
+    let resetBatch = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"1","title":"Reminder","body":"A — Reset","action":"open_dashboard","reset":{"id":"first","outcome":false}},
+        {"id":"2","title":"Reminder","body":"A — Reset","action":"open_dashboard","reset":{"id":"other","outcome":false}},
+        {"id":"3","title":"완료","body":"새 이름","action":"open_dashboard","reset":{"id":"first","outcome":true}},
+        {"id":"4","title":"Reminder","body":"A — Reset","action":"open_dashboard"}
+    ]
+    """#.utf8))
+    precondition(resetBatch.map { resetBatch[2].supersedesResetReminder($0) } == [true, false, false, false])
+    precondition(!resetBatch[0].supersedesResetReminder(resetBatch[0]))
 
     let notices = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
     [

@@ -636,7 +636,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
                 // Sheets opened from a chat belong to it, so they wear its skin too.
                 if (switcher) SessionSwitcher(state, session, studio, skin) { switcher = false }
-                if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff, studio::continueRelayHandoff)
+                if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff,
+                    studio::continueRelayHandoff, studio::editRelayDraft)
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 if (showApproval) {
                     key(thread?.threadId, review, studio.linkVersion) {

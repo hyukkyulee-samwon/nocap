@@ -467,6 +467,8 @@ async fn search_with_disk(
         }));
     }
 
+    // Live matches (including titles) may predate a sharing change during a long disk scan.
+    if remote_only { thread_hits.retain(|id, _| harness.ensure_visible(id).is_ok()); }
     let mut combined: Vec<(u32, RemoteSessionSearchHit)> = thread_hits.into_values().chain(session_hits).collect();
     combined.sort_by(|a, b| {
         b.0.cmp(&a.0)
@@ -747,7 +749,7 @@ impl RemoteBridge for AppRemoteBridge {
     fn advertised_endpoints(&self) -> Bf<'_, Vec<String>> {
         Box::pin(async move { self.state.upgrade().map(|s| s.remote.advertised_endpoints()).unwrap_or_default() })
     }
-    fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(async move { self.harness.probe_capabilities().await }) }
+    fn capabilities(&self) -> Bf<'_, Vec<ProviderCapabilities>> { Box::pin(self.harness.bootstrap_capabilities()) }
     fn cook_order(&self) -> Bf<'_, Vec<CookOrderProjection>> {
         Box::pin(async move { match self.state.upgrade() { Some(s) => project_cook_order(&s).await, None => Vec::new() } })
     }
@@ -2459,10 +2461,12 @@ pub async fn post_harness_turn(State(state): App, Path(id): Path<String>, Json(r
     harness_json(res, StatusCode::BAD_REQUEST)
 }
 pub async fn post_harness_thread_command(State(state): App, Path(id): Path<String>, Json(r): Json<ThreadCommandRequest>) -> impl IntoResponse {
-    harness_json(state.harness.run_thread_command(&id, &r.command, r.argument.as_deref()).await, StatusCode::BAD_REQUEST)
+    let cmd = cmd_id_or_new(r.command_id);
+    harness_json(state.harness.run_thread_command_once(&id, &r.command, r.argument.as_deref(), &cmd).await, StatusCode::BAD_REQUEST)
 }
 pub async fn post_harness_side_question(State(state): App, Path(id): Path<String>, Json(r): Json<SideQuestionRequest>) -> impl IntoResponse {
-    harness_json(state.harness.ask_side_question(&id, &r.question, &r.history).await, StatusCode::BAD_REQUEST)
+    let cmd = cmd_id_or_new(r.command_id);
+    harness_json(state.harness.side_question_command(&id, &r.question, &r.history, &cmd).await, StatusCode::BAD_REQUEST)
 }
 #[derive(Deserialize)]
 pub struct SteerTurnReq { pub expected_turn_id: String, pub prompt: String, #[serde(default)] pub command_id: Option<String> }
@@ -2548,8 +2552,21 @@ async fn ensure_remote(
 
 pub async fn post_remote_ensure(State(state): App) -> impl IntoResponse {
     let path = remote_config_path(&state);
-    harness_json(ensure_remote(&state.remote, path.as_deref(), || remote_bridge(&state)).await, StatusCode::SERVICE_UNAVAILABLE)
+    let result = ensure_remote(&state.remote, path.as_deref(), || remote_bridge(&state)).await;
+    harness_json(result.map(|status| with_pairings(&state.remote, status)), StatusCode::SERVICE_UNAVAILABLE)
 }
+
+// Keep the public invite IDs on desktop responses only. The phone protocol and disk grants are unchanged.
+#[derive(serde::Serialize)]
+struct DesktopStatus {
+    #[serde(flatten)] status: RemoteStatus,
+    pairings: std::collections::BTreeMap<String, Option<String>>,
+}
+
+fn with_pairings(gateway: &remote::RemoteGateway, status: RemoteStatus) -> DesktopStatus {
+    DesktopStatus { status, pairings: gateway.auth.pairing_status() }
+}
+
 fn desktop_remote_status(gateway: &remote::RemoteGateway) -> RemoteStatus { with_desktop_enabled(gateway.status()) }
 
 fn with_desktop_enabled(mut status: RemoteStatus) -> RemoteStatus {
@@ -2569,7 +2586,8 @@ impl RemoteStatusQuery {
 }
 
 pub async fn get_remote_status(State(state): App, Query(q): Query<RemoteStatusQuery>) -> impl IntoResponse {
-    Json(if q.wants_refresh() { with_desktop_enabled(state.remote.refresh_tailscale_now().await) } else { desktop_remote_status(&state.remote) })
+    let status = if q.wants_refresh() { with_desktop_enabled(state.remote.refresh_tailscale_now().await) } else { desktop_remote_status(&state.remote) };
+    Json(with_pairings(&state.remote, status))
 }
 
 #[derive(Deserialize, Default)]
@@ -2670,7 +2688,8 @@ pub async fn post_remote_pairing(State(state): App, Json(req): Json<CreatePairin
 }
 
 pub async fn delete_remote_device(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
-    Json(serde_json::json!({ "ok": state.remote.auth.revoke_device(&id), "status": state.remote.status() }))
+    let ok = state.remote.auth.revoke_device(&id);
+    Json(serde_json::json!({ "ok": ok, "status": with_pairings(&state.remote, state.remote.status()) }))
 }
 pub async fn patch_remote_device(State(state): App, Path(id): Path<String>, Json(s): Json<remote::router::DeviceScopes>) -> impl IntoResponse {
     remote::router::patch_device_scopes(state.remote.auth.clone(), id, s).await
@@ -2866,6 +2885,23 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(headers[header::ETAG], etag);
         assert_eq!(body, list());
+    }
+
+    #[tokio::test]
+    async fn remote_search_drops_a_live_hit_unshared_during_the_disk_scan() {
+        let root = temp_dir();
+        let manager = manager_with(&root, &[search_thread("hidden", true, "private"), search_thread("shown", true, "public")]);
+        let desktop = manager.clone();
+        let query = RemoteSessionSearchQuery { q: "Fixture thread".into(), provider: None, limit: Some(1) };
+        let reply = search_with_disk(&manager, query, true, false, move |_, _| {
+            desktop.set_remote_shared("live-hidden", false).unwrap();
+            Vec::new()
+        }).await;
+        assert!(!reply.truncated);
+        assert_eq!(reply.hits.len(), 1);
+        assert_eq!(reply.hits[0].thread_id.as_deref(), Some("live-shown"));
+        manager.shutdown().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -3279,6 +3315,21 @@ mod tests {
         assert!(gw.needs_attention() && !gw.is_enabled());
         gw.set_desired_enabled(false);
         assert!(!desktop_remote_status(&gw).enabled);
+    }
+
+    #[test]
+    fn desktop_status_links_a_retried_pairing_without_exposing_the_code_or_token() {
+        let gw = remote::RemoteGateway::default();
+        let invite = gw.auth.create_invite("https://fixture.invalid", 60, false, false);
+        let redeem = || gw.auth.redeem_invite_with_options(&invite.code, "Phone", Some("0123456789abcdef"), None).unwrap();
+        let phone = redeem();
+        assert_eq!(redeem().device_id, phone.device_id);
+        let status = gw.status();
+        let value = serde_json::to_value(with_pairings(&gw, status.clone())).unwrap();
+        let text = value.to_string();
+        assert!(!text.contains(&invite.code) && !text.contains(&phone.bearer_token));
+        assert_eq!(value["pairings"][&invite.invite_id], phone.device_id);
+        assert_eq!(serde_json::from_value::<RemoteStatus>(value).unwrap(), status);
     }
 
     #[test]

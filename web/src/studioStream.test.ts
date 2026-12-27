@@ -225,6 +225,34 @@ test('random batches end where one event at a time ends, provider switches inclu
 });
 
 describe('openThread: when a frame is committed', () => {
+  test('a fresh turn clears the old recovery reason even before the next poll', () => {
+    const old = { ...snapshot(), thread: thread({ status: 'idle', interrupted_reason: 'interrupted_by_restart' }) };
+    const sent = applyHarnessEvent(old, event(1, { kind: 'turn_started', turn_id: 'new' }));
+    expect(sent.thread.interrupted_reason).toBe(undefined);
+    expect(old.thread.interrupted_reason).toBe('interrupted_by_restart');
+  });
+
+  test('a restart cannot reuse a pending snapshot from the old server', async () => {
+    const savedFetch = globals.fetch, { session, commits, synced } = open();
+    let finish!: (r: Response) => void, calls = 0;
+    const next = { ...snapshot(), epoch: 'e2', thread: thread({ epoch: 'e2' }) };
+    globals.fetch = async () => ++calls === 1 ? new Promise<Response>(resolve => { finish = resolve; }) : Response.json(next);
+    try {
+      const old = session.sync();
+      session.disconnected();
+      session.hello([next.thread], true);
+      session.hello([{ ...next.thread, last_seq: 1 }], false); // the slow capabilities probe completed during the download
+      const current = session.sync();
+      finish(Response.json(snapshot()));
+      await Promise.all([old, current]);
+      expect(commits.map(c => c.epoch)).toEqual(['e2']);
+      expect(calls).toBe(2);
+      expect(synced.at(-1)).toBe(false);
+      session.receive({ ...event(1, immediate[0][1]), epoch: 'e2' });
+      expect(synced.at(-1)).toBe(true);
+    } finally { globals.fetch = savedFetch; }
+  });
+
   test('a disconnect shows the text that was still waiting for its frame', () => {
     const { session, commits, synced, send } = open();
     send(delta(0, ' tail'));

@@ -262,7 +262,7 @@ export const WorkspaceLanding = memo(function WorkspaceLanding({ ko, order, coun
   return <div className="mx-auto flex min-h-[60vh] max-w-2xl flex-col items-center justify-center px-2 py-12 text-center">
     <div className="mb-2.5 inline-flex items-center gap-2 rounded-[5px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2.5 py-1">
       <HardwareLed tone="signal" size="xs"/>
-      <span className="te-label">02 · UNIFIED AGENT DECK</span>
+      <span className="te-label">{ko ? '02 · 통합 에이전트 덱' : '02 · UNIFIED AGENT DECK'}</span>
     </div>
     <h2 className="text-[22px] font-semibold tracking-tight text-[var(--ink)]">{ko ? '어디서 시작할까요?' : 'Where do you want to start?'}</h2>
     <p className="mt-1.5 text-[13px] text-[var(--ink-secondary)]">{ko ? 'Antigravity · Claude · Codex 대화를 한곳에서 이어가세요.' : 'Pick up your Antigravity, Claude and Codex chats in one place.'}</p>

@@ -68,6 +68,43 @@ describe('capability probes', () => {
     } finally { setSystemTime(); }
   });
 
+  test('a stale list stays visible and retries once after 30 seconds, even with two startup replies', async () => {
+    const now = Date.now(), seen: ProviderCapabilities[][] = [];
+    const stale = [{ provider: 'claude', models_stale: true } as ProviderCapabilities];
+    const fresh = [{ provider: 'claude' } as ProviderCapabilities];
+    let calls = 0;
+    const caps = createCapabilityLoader(async () => ++calls < 3 ? stale : fresh, c => seen.push(c), () => {}, () => true);
+    try {
+      setSystemTime(now);
+      const first = caps.refresh(true);
+      caps.hello(stale); await first;
+      expect(seen).toEqual([stale, stale]);
+      setSystemTime(now + 29_999); caps.retry(); expect(calls).toBe(1);
+      setSystemTime(now + 30_000); caps.retry(); caps.retry(); await Promise.resolve(); expect(calls).toBe(2);
+      setSystemTime(now + 60_000); caps.retry(); expect(calls).toBe(2);
+      // An old CLI that never supplies models must not keep all three CLIs running forever.
+      setSystemTime(now + 330_000); caps.retry(); expect(calls).toBe(2);
+      caps.refresh(); await Promise.resolve(); expect(seen.at(-1)).toBe(fresh);
+      setSystemTime(now + 640_000); caps.retry(); expect(calls).toBe(3);
+    } finally { setSystemTime(); }
+  });
+
+  test('a cached hello cannot cancel a newer live probe, and an older probe cannot overwrite hello', async () => {
+    const older = [{ provider: 'codex', observed_at: '2026-12-20T12:00:00Z' } as ProviderCapabilities];
+    const newer = [{ provider: 'codex', observed_at: '2026-12-20T12:01:00Z' } as ProviderCapabilities];
+    for (const hello of [older, newer]) {
+      const slow = deferred<ProviderCapabilities[]>(), seen: ProviderCapabilities[][] = [];
+      const caps = createCapabilityLoader(() => slow.promise, c => seen.push(c), () => {}, () => true);
+      const first = caps.refresh(true);
+      caps.hello(hello);
+      expect(seen[0]).toBe(hello);
+      slow.resolve(hello === older ? newer : older); await first;
+      expect(seen.at(-1)).toBe(newer);
+      caps.hello(older);
+      expect(seen.at(-1)).toBe(newer);
+    }
+  });
+
   test('a working socket suppresses probe failures and a successful load clears an offline error', async () => {
     let greeted = true, fail = true, error = '';
     const caps = createCapabilityLoader(async () => { if (fail) throw Error('probe failed'); return []; }, () => {}, e => { error = e; }, () => greeted);
@@ -210,6 +247,10 @@ describe('chat header', () => {
     const conflict = new HttpError(409, 'merge_conflict: src/a.ts, b.md; merge aborted, main is unchanged');
     expect(worktreeError(conflict, true, false)).toBe('충돌이 있어 병합을 취소했습니다. 바뀐 내용은 없습니다. · src/a.ts, b.md');
     expect(worktreeError(conflict, false, true)).toBe('Merge canceled because of conflicts. Nothing was changed.');
+    const stuck = new HttpError(409, 'merge_abort_failed');
+    expect(worktreeError(stuck, false, true).includes('could not abort')).toBe(true);
+    expect(worktreeError(stuck, true, false).includes('병합을 중단하지 못했습니다')).toBe(true);
+    for (const ko of [false, true]) expect(worktreeError(new HttpError(409, 'merge_failed'), ko, false).includes('git status')).toBe(true);
     const named = new HttpError(409, 'merge_conflict: src/rate_limit.py; merge aborted, main is unchanged');
     expect(worktreeError(named, false, false)).toBe('Merge canceled because of conflicts. Nothing was changed. · src/rate_limit.py');
     const ignored = new HttpError(400, 'would_overwrite_ignored: 설정 [id].json, base_dirty.txt; nothing was merged');
@@ -394,7 +435,7 @@ describe('chat drafts', () => {
       const memory = createSideDraftMemory(), failed = { provider: 'claude' as const, prompt: 'question', wasPrivate: true };
       memory.finish({ key: 'a', ...failed }); memory.finish({ key: 'b', ...failed });
       const reloaded = restoreDrafts();
-      expect(reloaded).toEqual({ drafts: { b: 'next message', a: '/btw question' }, privateDrafts: { a: true } });
+      expect(reloaded).toEqual({ drafts: { b: 'next message', a: '/btw question' }, privateDrafts: { a: true, b: true } });
       let state = memory.restore(reloaded);
       memory.connect(result => { state = applySideDraftResult(state, result); })();
       expect(state).toEqual({ drafts: reloaded.drafts, privateDrafts: { a: true, b: true }, sideDrafts: { b: 'question' } });
@@ -636,6 +677,19 @@ describe('saved Markdown exports', () => {
   const messages: SessionMessage[] = Array.from({ length: 100 }, (_, i) => ({ role: 'user', text: 'message ' + i, timestamp: null, model: null }));
   const loaded = messages.slice(-80);
   const items: ChatItem[] = [{ id: 'first', kind: 'message', role: 'user', text: 'message 0', timestamp: '', metadata: { attachments: [{ name: 'photo.png', kind: 'image' }] } }];
+  test('a 20,000-row export matches repeated prompts and attachment-only rows without rescanning the archive', async () => {
+    const rows = Array.from({ length: 20_000 }, (_, i) => ({ ...messages[0], text: i % 2 ? '계속' : String(i) }));
+    const rich: ChatItem[] = rows.map((m, i) => ({ ...items[0], id: String(i), text: m.text, metadata: undefined }));
+    rich.at(-1)!.metadata = items[0].metadata;
+    rich.splice(-1, 0, { ...items[0], text: '', metadata: { attachments: [{ name: 'file.pdf' }] } });
+    let reads = 0, output = '';
+    const counted = new Proxy(rows, { get(target, key, receiver) {
+      if (++reads > rows.length * 12) throw Error('Repeated full archive scans');
+      return Reflect.get(target, key, receiver);
+    } });
+    await exportSavedChat('export', session, [], false, () => false, async () => ({ messages: counted, items: rich }), (_, md) => { output = md; });
+    expect(output.trim().endsWith('19998\n\n## User\n\n[Attached document: file.pdf]\n\n## User\n\n계속\n[Attached image: photo.png]')).toBe(true);
+  });
   for (const action of ['export', 'download', 'copy'] as const) {
     test(action + ' requests all messages and preserves early attachments', async () => {
       const archive = deferred<{ messages: SessionMessage[]; items: ChatItem[] }>(), events: string[] = [];

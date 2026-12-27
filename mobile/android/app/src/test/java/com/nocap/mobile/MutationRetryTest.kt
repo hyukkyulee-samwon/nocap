@@ -5,6 +5,7 @@ import com.nocap.mobile.core.CommandAckState
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.RemoteRelayPreview
 import com.nocap.mobile.core.RemoteRelayPreviewReq
+import com.nocap.mobile.core.RemoteRelaySection
 import com.nocap.mobile.core.ThreadRecoveryState
 import com.nocap.mobile.ui.ApprovalChoices
 import com.nocap.mobile.ui.RecoveryRules
@@ -49,6 +50,37 @@ class MutationRetryTest {
         assertTrue(RelayHandoffState.isStalePreview("preview_expired"))
         assertFalse(RelayHandoffState.isStalePreview("http_502"))
         assertFalse(RelayHandoffState.isStalePreview(null))
+    }
+
+    @Test fun expiredPreviewKeepsEditsAcrossFailedRefreshAndReconcilesAvailableChoices() {
+        val source = RemoteRelayPreviewReq(sourceThreadId = "t")
+        fun section(id: String, included: Boolean) = RemoteRelaySection(id, id, id, "", included)
+        val old = RemoteRelayPreview(sourceProvider = Provider.Codex, sourceLabel = "", recommendedTarget = Provider.Claude,
+            reason = "", suggestedPrompt = "Continue", previewId = "p-1",
+            sections = listOf(section("diff", true), section("plan", false), section("gone", true)))
+        val initial = RelayHandoffState(source).withPreview(old)
+        val next = old.copy(previewId = "p-2", suggestedPrompt = "New",
+            sections = listOf(section("diff", true), section("plan", false), section("checks", true)))
+        for (prompt in listOf("", "  검토해 주세요  ")) {
+            val edited = initial.draft!!.copy(prompt = prompt, target = Provider.Antigravity)
+                .withSection("diff", false).withSection("plan", true)
+            val loading = initial.copy(draft = edited, previewStale = true).loadingPreview()
+            assertFalse(loading.canLaunchPreview)
+            assertNull(loading.launchRequest(old))
+            val ready = loading.copy(error = "offline").loadingPreview().withPreview(next)
+            assertTrue(ready.canLaunchPreview)
+            assertEquals("p-2", ready.preview?.previewId)
+            assertEquals(prompt, ready.draft?.prompt)
+            assertEquals(setOf("plan", "checks"), ready.draft?.included)
+            assertEquals(Provider.Antigravity, ready.draft?.target)
+            assertNull(ready.launchRequest(old))
+            val request = ready.launchRequest(next)!!
+            assertEquals("p-2", request.previewId)
+            assertEquals(prompt, request.customPrompt)
+            assertEquals(listOf("plan", "checks"), request.includedSectionIds)
+            assertEquals(Provider.Antigravity, request.targetProvider)
+            assertEquals(Provider.Claude, ready.loadingPreview().withPreview(next.copy(targetCandidates = listOf(Provider.Claude))).draft?.target)
+        }
     }
 
     @Test fun approvalSheetClosesOnceTheMacHasNothingPending() {

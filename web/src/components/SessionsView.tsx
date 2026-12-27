@@ -16,11 +16,11 @@ import { shortcutOf } from '../shortcuts';
 import { isWindowResetElapsed, maskIdentity, useNow } from '../utils';
 import { accountQuota, percent as pctText } from './ThreeChannelMixer';
 import { settingsEq, useCommandId, useHarnessStream, type StudioSnapshot } from './studio/useHarnessStream';
-import { CloseButton, isModalOpen, ModalShell, useEscape } from './modalShared';
-import PunchedTapeStrip, { AnonymousTimeline, TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
+import { CloseButton, isModalOpen, ModalShell, useEscape, useSearchEscape } from './modalShared';
+import PunchedTapeStrip, { TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, parseAttachments, PlanCard, PriorConversation, ReadingPlaceContext, reconcileHistory, reviewDiff, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, type HistoryBoundary } from './studio/ChatItemRenderer';
 import { followsLatest, LATEST_THRESHOLD, scrollsUp } from './studio/paneScroll';
 import {
   ComposerToolbar, ControlsPopover, composerAttachments, composeTurn, flattenTurn, inferAttachmentKind, isComposerSendKey, SendKeyToggle, sendKeyLabel, sideCommandFor, sidePromotion,
@@ -28,7 +28,7 @@ import {
 } from './studio/ComposerExtras';
 import {
   dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, QueuedPromptStrip, queueReleased,
-  readQueues, removeQueued, restoreDrafts, saveClosedDraft, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
+  readClosed, readQueues, removeQueued, restoreDrafts, saveClosedDraft, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
 } from './studio/promptQueue';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { createDiffDrafts, DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
@@ -184,7 +184,8 @@ const harnessErrors: Record<string, [string, string]> = {
   would_overwrite_ignored: ['Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry.', '병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요.'],
   merge_signing_failed: ['Not merged: the merge commit could not be signed. Check your GPG setup, or merge in a terminal.', '병합 커밋에 서명하지 못해 병합하지 않았습니다. GPG 설정을 확인하거나 터미널에서 병합해 주세요.'],
   merge_conflict: ['Merge canceled because of conflicts. Nothing was changed.', '충돌이 있어 병합을 취소했습니다. 바뀐 내용은 없습니다.'],
-  merge_failed: ['Could not merge. Nothing was changed.', '병합하지 못했습니다. 바뀐 내용은 없습니다.'],
+  merge_failed: ['Merge failed. Run git status in the destination folder before retrying.', '병합하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.'],
+  merge_abort_failed: ['Git could not abort the merge. Run git status in the destination folder before retrying.', 'Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.'],
   worktree_protected: ['This worktree is still in use.', '아직 사용 중인 Worktree입니다.'],
   version_probe_failed: ['Could not run the CLI. Check its installation.', 'CLI를 실행할 수 없습니다. 설치 상태를 확인해 주세요.'],
   attachment_write_failed: ['Could not save the attachment. Try again.', '첨부 파일을 저장하지 못했습니다. 다시 시도해 주세요.'],
@@ -273,18 +274,28 @@ const formatMd = (title: string, speaker: string, msgs: SessionMessage[], privac
 const attachmentLine = (a: ChatAttachmentMeta) => `[Attached ${a.kind ?? inferAttachmentKind(a.mime, a.name ?? a.path)}: ${a.path ?? a.name ?? a.id ?? 'file'}]`;
 /** Archived messages carry text only; their attachments live on the matching items. */
 function withAttachments(messages: SessionMessage[], items?: ChatItem[]): SessionMessage[] {
-  let out: SessionMessage[] | undefined, from = 0;
-  for (const item of items ?? []) {
-    if (item.kind !== 'message' || (item.role !== 'user' && item.role !== 'assistant')) continue;
-    const attachments = parseAttachments(item.metadata), text = item.text.trim(), list: SessionMessage[] = out ?? messages;
-    const at = list.findIndex((m, i) => i >= from && m.role === item.role && m.text.trim() === text);
-    if (at >= 0) from = at + 1;
-    if (!attachments.length) continue;
-    out ??= messages.slice();
-    if (at >= 0) out[at] = { ...out[at], attachments };
-    else if (!text) out.splice(from++, 0, { role: item.role, text: '', timestamp: item.timestamp, model: null, attachments });
+  if (!items?.some(item => item.kind === 'message' && parseAttachments(item.metadata).length)) return messages;
+  // Rich items and plain messages can have different boundaries. Match repeated text in order,
+  // without scanning the entire export for every item or shifting it for every standalone file.
+  const positions = new Map<string, number[]>(), out: SessionMessage[] = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i], key = m.role + ':' + m.text.trim(), indices = positions.get(key);
+    if (indices) indices.push(i); else positions.set(key, [i]);
   }
-  return out ?? messages;
+  let from = 0;
+  for (const item of items) {
+    if (item.kind !== 'message' || (item.role !== 'user' && item.role !== 'assistant')) continue;
+    const attachments = parseAttachments(item.metadata), text = item.text.trim(), indices = positions.get(item.role + ':' + text);
+    let at = indices?.pop();
+    while (at !== undefined && at < from) at = indices?.pop();
+    if (at !== undefined) {
+      while (from < at) out.push(messages[from++]);
+      const message = messages[from++];
+      out.push(attachments.length ? { ...message, attachments } : message);
+    } else if (!text && attachments.length) out.push({ role: item.role, text: '', timestamp: item.timestamp, model: null, attachments });
+  }
+  while (from < messages.length) out.push(messages[from++]);
+  return out;
 }
 
 type SavedExport = Pick<SessionSummary, 'provider' | 'id' | 'title' | 'provider_name'> & Partial<Pick<SessionSummary, 'project' | 'model' | 'updated_at'>>;
@@ -432,6 +443,7 @@ export function createSideDraftMemory() {
   };
 }
 const sideDraftMemory = createSideDraftMemory();
+const diffDrafts = createDiffDrafts();
 export function applySideDraftResult(state: ChatDrafts, result: SideDraftResult, cli?: ProviderKind): ChatDrafts {
   const { key } = result;
   if ('sent' in result) return state.sideDrafts[key] === result.sent ? { ...state, sideDrafts: { ...state.sideDrafts, [key]: '' } } : state;
@@ -501,11 +513,14 @@ export function migrateDraft(drafts: Record<string, string>, from: string, to: s
 }
 
 const gitCache = new Map<string, { at: number; value: GitStatusInfo | null }>(), gitPending = new Map<string, Promise<GitStatusInfo | null>>();
-function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown) {
+function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown, menuOpen = false) {
   const [loaded, setLoaded] = useState<{ cwd: string; git: GitStatusInfo | null } | null>(null), prev = useRef({ cwd, refreshKey });
   useEffect(() => {
-    const force = prev.current.cwd === cwd && prev.current.refreshKey !== refreshKey;
+    // A terminal commit won't change the thread. Recheck this checkout on menu open,
+    // independently of the slower orphan scan across all worktrees.
+    const force = menuOpen || prev.current.cwd === cwd && prev.current.refreshKey !== refreshKey;
     prev.current = { cwd, refreshKey }; if (!cwd) return;
+    if (force) gitCache.delete(cwd);
     let alive = true; const cached = gitCache.get(cwd);
     const req = !force && cached && Date.now() - cached.at < 10_000 ? Promise.resolve(cached.value)
       : (!force && gitPending.get(cwd)) || (() => {
@@ -517,15 +532,15 @@ function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown) {
       })();
     void req.then(git => { if (alive) setLoaded({ cwd, git }); });
     return () => { alive = false; };
-  }, [cwd, refreshKey]);
+  }, [cwd, refreshKey, menuOpen]);
   return cwd && loaded?.cwd === cwd ? loaded.git : undefined;
 }
 
 type WtMessage = (ko: boolean, privacy: boolean) => string;
 type WtMenu = { list?: ManagedWorktreeInfo[] | null; busy?: boolean; msg?: WtMessage };
 const GitBadge = memo(function GitBadge({ cwd, refreshKey, privacy, ko }: { cwd?: string | null; refreshKey?: unknown; privacy: boolean; ko: boolean }) {
-  const git = useGitStatus(cwd, refreshKey), wt = detectWorktree(cwd);
   const [menu, setMenu] = useState<WtMenu | null>(null), box = useRef<HTMLSpanElement>(null), open = menu !== null;
+  const wt = detectWorktree(cwd), git = useGitStatus(cwd, refreshKey, open && !!wt?.managed);
   useEffect(() => {
     if (!open) return;
     const away = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setMenu(null); };
@@ -547,7 +562,7 @@ const GitBadge = memo(function GitBadge({ cwd, refreshKey, privacy, ko }: { cwd?
       title={(iso ? L(ko, 'Isolated Git worktree', '격리된 Git Worktree') : L(ko, 'Git branch', 'Git 브랜치')) + (privacy ? '' : ' · ' + branch) + (dirty ? L(ko, ` · ${dirty} uncommitted`, ` · 미커밋 ${dirty}개`) : '')}
       className={`${chipBase} inline-flex max-w-44 cursor-pointer hover:bg-[var(--surface-hover)]`}>
       {iso ? <GitBranch size={11} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/> : <GitBranch size={11} aria-hidden="true" className="shrink-0"/>}
-      <span className="truncate font-mono-num">{privacy ? (iso ? 'worktree' : 'branch') : branch}</span>
+      <span className="truncate font-mono-num">{privacy ? (iso ? L(ko, 'worktree', '워크트리') : L(ko, 'branch', '브랜치')) : branch}</span>
       {dirty > 0 && <span className="shrink-0 font-mono-num text-[var(--warn-ink)]">±{dirty}</span>}
     </button>
     {menu && <div role="menu" className="absolute left-0 top-full z-30 mt-1 w-60 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] p-1 text-[11px] text-[var(--ink)] shadow-lg">
@@ -646,12 +661,12 @@ function PaneHeader({ chrome, ko, privacy, provider, presentationMode, onRelay, 
     {chrome.pane === 'a' && !chrome.sidebarOpen && <SidebarReopen ko={ko} onOpen={chrome.onOpenSidebar} onNewChat={chrome.onNewChat}/>}
     {provider && <ProviderMark provider={provider} size={16} className="text-[var(--ink)]"/>}
     <h2 title={title} className={'min-w-0 truncate text-[13px] font-semibold tracking-[-0.01em] ' + (chrome.split && !chrome.focused ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink)]')}>{title}</h2>
-    {folder && <span title={privacy ? undefined : cwd ?? folder} className={`${metaChip} max-w-40 @[360px]:inline-flex`}><Folder size={11} aria-hidden="true" className="shrink-0"/><span className="truncate">{privacy ? 'workspace' : folder}</span></span>}
+    {folder && <span title={privacy ? undefined : cwd ?? folder} className={`${metaChip} max-w-40 @[360px]:inline-flex`}><Folder size={11} aria-hidden="true" className="shrink-0"/><span className="truncate">{privacy ? L(ko, 'workspace', '워크스페이스') : folder}</span></span>}
     {!presentationMode && <GitBadge cwd={cwd} refreshKey={gitKey} privacy={privacy} ko={ko}/>}
     {status}
     <div className="ml-auto flex shrink-0 items-center gap-0.5 pl-1">
       {onRelay && <RelayButton onClick={onRelay} ko={ko}/>}
-      {diff !== undefined && !privacy && <ToolBtn label={L(ko, 'Turn diff', '턴 변경 사항 (Diff)')} pressed={chrome.diffOpen} onClick={chrome.onToggleDiff}><span aria-hidden="true" className="font-mono-num text-[13px] leading-none">±</span><span className="hidden @[540px]:inline">Diff</span><span className="hidden @[540px]:inline-flex"><DiffStat diff={diff}/></span></ToolBtn>}
+      {diff !== undefined && !privacy && <ToolBtn label={L(ko, 'Turn diff', '턴 변경 사항 (Diff)')} pressed={chrome.diffOpen} onClick={chrome.onToggleDiff}><span aria-hidden="true" className="font-mono-num text-[13px] leading-none">±</span><span className="hidden @[540px]:inline">{L(ko, 'Diff', '변경 사항')}</span><span className="hidden @[540px]:inline-flex"><DiffStat diff={diff}/></span></ToolBtn>}
       <ToolBtn label={chrome.split ? L(ko, 'Close split view', '2분할 닫기') : L(ko, 'Split into two panes', '2분할로 보기')} pressed={chrome.split} onClick={chrome.onToggleSplit}><Columns2 size={14} aria-hidden="true"/><span className="hidden @[540px]:inline">{L(ko, 'Split', '2분할')}</span></ToolBtn>
       {provider && !presentationMode && <ControlsPopover header ko={ko}>
         {children}
@@ -888,7 +903,7 @@ export default function SessionsView({
   const sideSessions = useSyncExternalStore(sideSessionStore.subscribe, sideSessionStore.read);
   const sideThreadIds = useSyncExternalStore(sideThreads.subscribe, sideThreads.read);
   const sideBusy = useSyncExternalStore(pendingSideDrafts.subscribe, pendingSideDrafts.keys);
-  const [diffDrafts] = useState(createDiffDrafts), pendingBranches = useRef(new Set<string>()), command = useCommandId();
+  const pendingBranches = useRef(new Set<string>()), command = useCommandId();
   const sideVisible = !presentationMode && !!sideKey && sideKey === focusKey, sideSession = sideVisible ? sideSessions[sideKey] : undefined, sideChatThreadId = sideSession?.threadId;
   const extraThreads = useMemo(() => [...new Set([liveB, sideChatThreadId].filter((id): id is string => !!id && id !== liveA))], [liveA, liveB, sideChatThreadId]);
   const didInitialSelectRef = useRef(false);
@@ -966,8 +981,8 @@ export default function SessionsView({
     setChatDrafts(p => ({ drafts: migrateDraft(p.drafts, from, to, sent), sideDrafts: migrateDraft(p.sideDrafts, from, to),
       privateDrafts: p.privateDrafts[from] ? { ...p.privateDrafts, [to]: true } : p.privateDrafts }));
     diffDrafts.migrate(from, to); migrateQueue(from, to); composerAttachments.migrate(from, to);
-    command.migrate(from, to); command.migrate('side:' + from, 'side:' + to);
-  }, [diffDrafts, command]);
+    command.migrate(from, to); command.migrate('side:' + from, 'side:' + to); command.migrate('fork:' + from, 'fork:' + to);
+  }, [command]);
   /** For a chat that can no longer run its queue: the prompts go back to the composer. */
   const queueToDraft = useCallback((key: string) => {
     const text = takeQueueText(key); if (!text) return;
@@ -1021,11 +1036,14 @@ export default function SessionsView({
   const topRemaining = showWeekly ? L(ko, `${pct} weekly`, `주간 ${pct}`) : `5h ${pct}`, quotaHint = topMode === 'unlimited' ? topRemaining + L(ko, ' (no 5h limit)', ' (5h 제한 없음)') : topRemaining;
   const needle = presentationMode ? '' : fold(normalizedQuery), searching = needle.length > 0;
   const [archivedSettingsByKey, setArchivedSettingsByKey] = useState<Record<string, ProviderSettings>>({}), [priorMessagesByThreadId, setPriorMessagesByThreadId] = useState<Record<string, SessionMessage[]>>({});
-  const setDraftFor = useDraftUpdater(useCallback((k: string, u: React.SetStateAction<string>, isPrivate?: boolean) => setChatDrafts(p => {
-    const cur = p.drafts[k] ?? '', next = typeof u === 'function' ? u(cur) : u; if (next === cur) return p;
-    const drafts = { ...p.drafts }; delete drafts[k]; if (next) drafts[k] = next; // most recently edited last: the saved copy keeps the newest
-    return { ...p, drafts, ...(isPrivate && { privateDrafts: { ...p.privateDrafts, [k]: true } }) };
-  }), []));
+  const setDraftFor = useDraftUpdater(useCallback((k: string, u: React.SetStateAction<string>, isPrivate?: boolean) => {
+    const mask = isPrivate || !privacyRef.current;
+    setChatDrafts(p => {
+      const cur = p.drafts[k] ?? '', next = typeof u === 'function' ? u(cur) : u; if (next === cur) return p;
+      const drafts = { ...p.drafts }; delete drafts[k]; if (next) drafts[k] = next; // most recently edited last: the saved copy keeps the newest
+      return { ...p, drafts, ...(next && mask && !p.privateDrafts[k] && { privateDrafts: { ...p.privateDrafts, [k]: true } }) };
+    });
+  }, [privacyRef]));
   const voice = useVoice({ ko, onError: onToast, onLiveDraft: d => { if (focusKey) setDraftFor(focusKey, d); } });
   const { commitForImmediateSend } = voice;
   useLayoutEffect(() => () => { commitForImmediateSend(); }, [focusKey, privacy, commitForImmediateSend]);
@@ -1046,6 +1064,7 @@ export default function SessionsView({
   const lastNewPrompt = useRef('');
   const cookProvider = useMemo(() => cookRanking.find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider, [cookRanking, stream.capabilities]);
   const searchInputRef = useRef<HTMLInputElement | null>(null), shortcuts = useRef({ newChat: () => {}, find: () => {}, toggleSide: () => {}, reopen: () => {}, canFind: false, canReopen: false });
+  const searchEscape = useSearchEscape(query, () => setQuery(''));
   const focusSearch = useCallback(() => { setSidebarOpen(true); setTimeout(() => { searchInputRef.current?.focus(); searchInputRef.current?.select(); }, 20); }, [setSidebarOpen]);
   useEffect(() => {
     // ⌘K (command palette) and ⌘, belong to App.
@@ -1073,17 +1092,32 @@ export default function SessionsView({
     if (sessionsRequest.current?.showAgents === showAgents) return;
     const req = { showAgents }; sessionsRequest.current = req;
     try {
-      const all = await api.getSessions(120, showAgents); if (req !== sessionsRequest.current) return;
+      const limit = 120, all = await api.getSessions(limit, showAgents); if (req !== sessionsRequest.current) return;
       const list = (showAgents ? all : all.filter(s => !s.is_background_worker)).map(s => mergeWatchedSession(s, watchedRef.current));
       setSessions(list);
       const keys = new Set([panes.current.primaryKey, panes.current.secondaryKey]);
-      // Check closed chats only when a Codex file appears, including the first load.
       const prev = archives.current;
+      // Falling out of the recent list must not unmount a pane. Keep older search results
+      // only while a pane (including Reopen Closed Chat) can still refer to them.
+      const keep = [...keys, ...readClosed().map(c => c.key)], saved = readThreadArchives();
+      const recent = new Set(list.map(sessionKey));
+      setPinnedSearchSessions(pins => {
+        const next: Record<string, SessionSummary> = {};
+        for (const pane of keep) {
+          const id = liveIdOf(pane), key = id ? saved[id] : pane;
+          if (!key || recent.has(key) || movedChatKey(key, list)) continue;
+          const s = pins[key] ?? (all.length >= limit && prev.sessionByKey.get(key));
+          if (s && (showAgents || !s.is_background_worker)) next[key] = s;
+        }
+        return Object.keys(next).length || Object.keys(pins).length ? next : pins;
+      });
+      // Check closed chats only when a Codex file appears, including the first load.
       if (list.some(s => s.provider === 'codex' && !prev.sessionByKey.has(sessionKey(s)))) {
         for (const state of [prev.draftsByKey, prev.sideDrafts, prev.archivedSettingsByKey, sideSessionStore.read(), readQueues()]) {
           for (const key of Object.keys(state)) if (key.startsWith('codex:')) keys.add(key);
         }
         for (const key of composerAttachments.keys()) if (key.startsWith('codex:')) keys.add(key);
+        for (const key of diffDrafts.keys()) if (key.startsWith('codex:')) keys.add(key);
       }
       for (const key of keys) {
         const next = movedChatKey(key, list);
@@ -1383,7 +1417,7 @@ export default function SessionsView({
     const cap = capFor(thread);
     if (!isActiveThread(thread) || steerTurnId(thread, cap)) { patchQueued(id, { held: false, forced: !isActiveThread(thread) }, true); await dispatchQueued(id); return; } // forced: during a CLI switch it goes out right after
     patchQueued(id, { held: false, forced: true }, true); // goes out as soon as the thread is idle
-    if (thread.status === 'stopping' || !thread.active_turn_id || !cap?.supports_interrupt) return;
+    if (thread.status === 'stopping' || !thread.active_turn_id || !canInterrupt(cap)) return;
     try { await interruptThread(command, thread, ko); void stream.refresh(); } catch (e) { patchQueued(id, { forced: false }); toastErr(e); }
   }
   useLayoutEffect(() => {
@@ -1458,11 +1492,15 @@ export default function SessionsView({
         rememberSide(request.key, t, false); return;
       }
       if (provider === 'claude' && liveId) {
-        try { const r = await api.askSideQuestion(liveId, prompt, session.exchanges); patchSide(request.key, h => ({ notice: r.fallback_notice, exchanges: [...h.exchanges, { question: prompt, response: r.response }] })); return; }
+        try {
+          const r = await command(scope, ['btw', liveId, prompt, session.exchanges], id => api.askSideQuestion(liveId, prompt, session.exchanges, id));
+          patchSide(request.key, h => ({ notice: r.fallback_notice, exchanges: [...h.exchanges, { question: prompt, response: r.response }] }));
+          return;
+        }
         catch (e) { if (!unsupported(e) && !(e instanceof HttpError && e.message === 'side_question_unsupported')) throw e; }
       }
       if (provider === 'codex' && liveId) {
-        const t = (await api.runThreadCommand(liveId, 'side').catch(e => { if (!unsupported(e)) throw e; }))?.thread;
+        const t = (await command(scope, ['side-fork', liveId, prompt], cmd => api.runThreadCommand(liveId, 'side', undefined, cmd)).catch(e => { if (!unsupported(e)) throw e; }))?.thread;
         if (t) { rememberSide(request.key, t, true); await sendInto(request.key, t); return; }
       }
       const t = await startThread(command, scope, {
@@ -1534,7 +1572,10 @@ export default function SessionsView({
     }
     if (name === 'compact' || name === 'review' || name === 'mcp' || name === 'skills') {
       if (!source.liveId) throw new Notice(L(ko, `/${name} needs a live chat. Send a message first.`, `/${name} 명령은 라이브 대화에서 쓸 수 있습니다.`));
-      const res = await api.runThreadCommand(source.liveId, name, argument || undefined); if (!res.ok) throw Error(res.text?.trim() || L(ko, `/${name} failed`, `/${name} 실행 실패`));
+      const id = source.liveId;
+      const res = name === 'mcp' || name === 'skills' ? await api.runThreadCommand(id, name, argument || undefined)
+        : await command(key, [name, id, argument], cmd => api.runThreadCommand(id, name, argument || undefined, cmd));
+      if (!res.ok) throw Error(res.text?.trim() || L(ko, `/${name} failed`, `/${name} 실행 실패`));
       if (res.thread) stream.remember(res.thread); void stream.refresh(); const reply = res.text?.trim();
       onToast(name === 'compact' ? L(ko, 'Compacting conversation…', '대화를 요약해 컨텍스트를 확보하는 중입니다.') : name === 'review' ? L(ko, 'Review started.', '리뷰를 시작했습니다.')
         : !reply ? L(ko, `/${name}: nothing to show.`, `/${name}: 표시할 항목이 없습니다.`) : privacyRef.current ? L(ko, 'Result hidden in privacy mode.', '프라이버시 모드에서는 결과를 숨깁니다.') : toastLine(reply));
@@ -1545,9 +1586,11 @@ export default function SessionsView({
     pendingBranches.current.add(key);
     try {
       // Codex can only copy its own session, which is not the whole chat once other CLIs took part.
-      const shared = !!source.liveId && !!threadForKey('live:' + source.liveId)?.cli_sessions?.length;
-      const thread = (name === 'fork' && source.provider === 'codex' && source.liveId && !shared ? (await api.runThreadCommand(source.liveId, 'fork').catch(e => { if (!unsupported(e)) throw e; }))?.thread : undefined)
-        ?? await createSeeded('branch', key, source, branchOptions(name, source, archivedSettingsByKey[key]));
+      const id = source.liveId, shared = !!id && !!threadForKey('live:' + id)?.cli_sessions?.length;
+      const native = name === 'fork' && source.provider === 'codex' && id && !shared
+        ? await command('fork:' + key, ['fork', id], cmd => api.runThreadCommand(id, 'fork', undefined, cmd)).catch(e => { if (!unsupported(e)) throw e; })
+        : undefined;
+      const thread = native?.thread ?? await createSeeded('branch', key, source, branchOptions(name, source, archivedSettingsByKey[key]));
       stream.remember(thread); const now = panes.current;
       if ((pane === 'a' ? now.primaryKey : now.secondaryKey) === key && (pane === 'a' || now.splitOpen)) place(pane, 'live:' + thread.thread_id, undefined, false);
     } finally { pendingBranches.current.delete(key); }
@@ -1564,7 +1607,7 @@ export default function SessionsView({
   const newChatInA = useCallback((p?: ProviderKind) => { if (panes.current.splitOpen) setFocusedPane('a'); opsRef.current.openNewChat(p); }, []);
   const newChatInB = useCallback((p?: ProviderKind) => { if (panes.current.splitOpen) setFocusedPane('b'); opsRef.current.openNewChat(p); }, []);
   const sideSource = sideVisible ? sourceFor(sideKey) : undefined, sideThread = sideChatThreadId ? stream.snapshotsById[sideChatThreadId]?.thread : undefined;
-  const sideCanStop = sideThread && capFor(sideThread)?.supports_interrupt, sideError = (sideChatThreadId && stream.errorsById[sideChatThreadId]) || stream.connectionError || sideThread?.last_error;
+  const sideCanStop = sideThread?.active_turn_id && canInterrupt(capFor(sideThread)), sideError = (sideChatThreadId && stream.errorsById[sideChatThreadId]) || stream.connectionError || sideThread?.last_error;
   function renderPane(pane: PaneId) {
     const key = pane === 'a' ? primaryKey : paneBKey, chrome = pane === 'a' ? chromeA : chromeB, lid = liveIdOf(key);
     if (key && lid) {
@@ -1596,7 +1639,7 @@ export default function SessionsView({
         </button>
         <ToolBtn label={L(ko, 'Open in split', '분할 창에서 열기')} onClick={() => openRow(row, 'b')}><Columns2 size={12}/></ToolBtn>
       </div>
-      {active && sidebarOpen && <ActiveTape row={row} snapshot={snapshot} privacy={privacy} onSelectItem={id => {
+      {active && sidebarOpen && <ActiveTape ko={ko} row={row} snapshot={snapshot} privacy={privacy} onSelectItem={id => {
         openRow(row, pane);
         selectEvent(key, id);
       }}/>}
@@ -1619,7 +1662,7 @@ export default function SessionsView({
       <div className="flex h-full flex-col border-r border-[var(--border)] bg-[var(--bg)]" style={{ width: `var(${SIDEBAR_WIDTH_VAR})` }}>
         <div className="flex h-11 shrink-0 items-center gap-1 border-b border-dashed border-[var(--border)] px-2">
           <ToolBtn label={L(ko, 'Close sidebar', '사이드바 닫기')} title={L(ko, 'Close sidebar (⌘\\)', '사이드바 닫기 (⌘\\)')} onClick={() => setSidebarOpen(false)} className={barTool}><PanelLeftClose size={16}/></ToolBtn>
-          <h2 className="shrink-0 pr-0.5 font-mono text-[11.5px] font-bold uppercase tracking-[0.06em] text-[var(--ink)]">Sessions</h2>
+          <h2 className="shrink-0 pr-0.5 font-mono text-[11.5px] font-bold uppercase tracking-[0.06em] text-[var(--ink)]">{L(ko, 'Sessions', '세션')}</h2>
           {top && (canSwitchTop ? <button type="button" onClick={() => activate[topAccount.provider](topAccount)} title={cookHint + L(ko, ' — click to switch', ' — 눌러서 전환')} className={cookPill + ' cursor-pointer transition-colors hover:border-[var(--signal)] hover:bg-[var(--surface-hover)]'}>{cookBody}</button> : <span title={cookHint} className={cookPill}>{cookBody}</span>)}
           <div className="ml-auto flex shrink-0 items-center">
             <ToolBtn label={L(ko, 'Show background agents', '에이전트 작업 표시')} pressed={showAgents} onClick={() => setShowAgents(v => !v)} className={barTool + ' aria-pressed:bg-[var(--surface-hover)] aria-pressed:text-[var(--ink)]'}><Bot size={14}/></ToolBtn>
@@ -1630,7 +1673,7 @@ export default function SessionsView({
         <div className="flex items-center gap-1.5 px-2.5 py-2.5">
           <div className="te-well flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
             <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
-            <input ref={searchInputRef} type="text" disabled={presentationMode} value={presentationMode ? '' : query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); if (query) setQuery(''); else e.currentTarget.blur(); } }}
+            <input ref={searchInputRef} type="text" disabled={presentationMode} value={presentationMode ? '' : query} onChange={e => setQuery(e.target.value)} {...searchEscape}
               aria-label={L(ko, 'Search chats and prompts', '대화 및 프롬프트 검색')} placeholder={L(ko, 'Search prompts & titles (⌘⇧F)', '제목 · 프롬프트 검색 (⌘⇧F)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
             {searching && (deepSearchFailed
               ? <button type="button" onClick={() => setSearchNonce(n => n + 1)} className="shrink-0 cursor-pointer font-mono-num text-[10.5px] font-semibold text-[var(--signal)] underline">{L(ko, 'Retry', '재시도')}</button>
@@ -1649,7 +1692,7 @@ export default function SessionsView({
               onOpen={r => openRow(r, focus)} onOpenSplit={r => openRow(r, 'b')} onOpenNative={s => void openNativeWithToast({ provider: s.provider, resumeId: s.resume_id, cwd: s.cwd, ko, privacyRef, onToast }).catch(toastErr)}
               onNewChat={openNewChat} newChatProvider={cookProvider} onRemoveWorktree={root => {
                 if (stream.threads.some(t => isActiveThread(t) && !!t.cwd && (t.cwd === root || t.cwd.startsWith(root + '/')))) { onToast(L(ko, 'Cannot remove a worktree while an agent is running in it.', '실행 중인 에이전트가 있어 Worktree를 삭제할 수 없습니다.')); return; }
-                const lbl = privacyRef.current ? 'worktree' : baseName(root) || root;
+                const lbl = privacyRef.current ? L(ko, 'worktree', '워크트리') : baseName(root) || root;
                 if (!window.confirm(L(ko, `Remove isolated Git worktree (${lbl})?\nUncommitted changes will be discarded.`, `격리된 Git Worktree(${lbl})를 삭제할까요?\n미커밋 변경 사항도 함께 정리됩니다.`))) return;
                 void api.removeWorktree(root).then(() => { gitCache.clear(); void loadSessions(false); onToast(L(ko, `Removed Git worktree (${lbl}).`, `Git Worktree(${lbl})를 정리했습니다.`)); }).catch(toastErr);
               }}/>
@@ -1694,7 +1737,8 @@ function archiveItems(detail: SessionDetail): ChatItem[] {
 }
 
 // Reuse the pane stream where available. Unselected active cards have summaries only.
-function ActiveTape({ row, snapshot, privacy, onSelectItem }: {
+function ActiveTape({ row, snapshot, privacy, ko, onSelectItem }: {
+  ko: boolean;
   row: ChatRow; snapshot?: StudioSnapshot | RemoteSessionTranscript; privacy: boolean; onSelectItem: (id: string) => void;
 }) {
   const [cached, setCached] = useState<{ items: ChatItem[]; pending_approvals?: ApprovalRequest[] }>();
@@ -1728,7 +1772,7 @@ function ActiveTape({ row, snapshot, privacy, onSelectItem }: {
     return () => { alive = false; window.clearTimeout(timer); };
   }, [visible, readingStream, threadId, sessionId, provider]);
   const data = snapshot ?? cached;
-  return <div ref={card} className="min-h-px">{data && <PunchedTapeStrip compact items={data.items} status={row.thread?.status ?? 'idle'}
+  return <div ref={card} className="min-h-px">{data && <PunchedTapeStrip ko={ko} compact items={data.items} status={row.thread?.status ?? 'idle'}
     approvals={'pending_approvals' in data ? data.pending_approvals : undefined} presentationMode={privacy} onSelectItem={onSelectItem}/>}</div>;
 }
 
@@ -1759,7 +1803,7 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
   return <ModalShell framed labelledBy="new-chat-title" canClose={() => !starting} className="max-w-lg" onClose={() => onClose(settings)}>
     <div className="flex shrink-0 items-center justify-between border-b border-dashed border-[var(--border)] px-5 py-3.5">
       <div>
-        <span className="te-label">02 · LAUNCH AGENT</span>
+        <span className="te-label">{L(ko, '02 · LAUNCH AGENT', '02 · 에이전트 시작')}</span>
         <h3 id="new-chat-title" className="mt-0.5 text-sm font-semibold tracking-[-0.01em]">{L(ko, 'New agent', '새 에이전트')}</h3>
         <p className="mt-0.5 text-[11px] text-[var(--ink-muted)]">{L(ko, 'Pick a provider, a project and a model.', '제공자 · 프로젝트 · 모델을 고르면 바로 시작합니다.')}</p>
       </div>
@@ -1787,7 +1831,7 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
         {(canIsolate || isolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-[8px] border border-[var(--border)] px-3 py-2.5 hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
           <input type="checkbox" checked={isolate} disabled={starting} onChange={e => setIsolate(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
           <span className="min-w-0"><span className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]"><GitBranch size={12} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>{L(ko, 'Run isolated in a new Git worktree', '새 Git Worktree로 격리 실행')}</span>
-            {canIsolate && git && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]"><GitBranch size={11} aria-hidden="true" className="shrink-0"/>{L(ko, 'Base', '기준')} <code className="rounded-[4px] bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">{privacy ? 'branch' : git.branch || L(ko, 'detached HEAD', '분리된 HEAD')}</code>{git.dirty_files > 0 && <span className="text-[var(--warn-ink)]">· {L(ko, `${git.dirty_files} uncommitted stay behind`, `미커밋 ${git.dirty_files}개 원본 유지`)}</span>}{git.worktrees.length > 1 && <span>· {L(ko, `${git.worktrees.length} worktrees`, `worktree ${git.worktrees.length}개`)}</span>}</span>}
+            {canIsolate && git && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]"><GitBranch size={11} aria-hidden="true" className="shrink-0"/>{L(ko, 'Base', '기준')} <code className="rounded-[4px] bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">{privacy ? L(ko, 'branch', '브랜치') : git.branch || L(ko, 'detached HEAD', '분리된 HEAD')}</code>{git.dirty_files > 0 && <span className="text-[var(--warn-ink)]">· {L(ko, `${git.dirty_files} uncommitted stay behind`, `미커밋 ${git.dirty_files}개 원본 유지`)}</span>}{git.worktrees.length > 1 && <span>· {L(ko, `${git.worktrees.length} worktrees`, `worktree ${git.worktrees.length}개`)}</span>}</span>}
           </span>
         </label>}
       </div>
@@ -1896,6 +1940,15 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     enterLive(thread, msgs);
     onToast(L(ko, 'Turn running. Draft moved to live chat.', '현재 턴이 끝나면 보낼 수 있습니다. 초안은 라이브 대화에 있습니다.')); return false;
   };
+  // A new API thread has no native resume ID linking it to the archive. Move the draft,
+  // files and retry scope there before sending, even if the reply is lost.
+  const sendFirstAttachment = async (started: HarnessThreadSummary, msgs: SessionMessage[], turn: ComposedTurn) => {
+    const lk = 'live:' + started.thread_id; enterLive(started, msgs);
+    // Once Sessions was closed that moves only the chips. Keep the text with them.
+    if (!mounted.current) { setDraftFor(lk, p => p || draft, chrome.privateDraft); setDraft(p => (p === draft ? '' : p)); }
+    await sendToThread(command, lk, started, cap, turn, ko, false);
+    setDraftFor(lk, p => (p === draft ? '' : p)); return true;
+  };
   /** Sends to the CLI picked for a chat that is not open. It opens on its own CLI first, so both keep their session in one chat. */
   const sendToPickedCli = async (turn: ComposedTurn, s: ProviderSettings): Promise<boolean> => {
     if (detailIsLive) throw new Notice(L(ko, 'Wait for the running turn to finish, then send.', '실행 중인 턴이 끝난 뒤 보내 주세요.'));
@@ -1924,14 +1977,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     }
     const body = pickedCliRequest(summary, s, turn);
     const started = await command(paneKey, body, command_id => createSessionThread({ ...body, command_id }));
-    if (body.wait_for_prompt) {
-      // Move the draft and its chips first so a failed send can be retried in this thread.
-      const lk = 'live:' + started.thread_id; enterLive(started, msgs);
-      // Once Sessions was closed that moves only the chips. The text follows them, or a retry would go out without its image.
-      if (!mounted.current) { setDraftFor(lk, p => p || draft, chrome.privateDraft); setDraft(p => (p === draft ? '' : p)); }
-      await sendToThread(command, lk, started, cap, turn, ko, false);
-      setDraftFor(lk, p => (p === draft ? '' : p)); return true;
-    }
+    if (body.wait_for_prompt) return sendFirstAttachment(started, msgs, turn);
     setDraft(p => (p === draft ? '' : p)); enterLive(started, msgs, { firstNewTurn: started.active_turn_id, initialPrompt: body.initial_prompt }); return true;
   };
   const handleOpenApp = async (turn?: ComposedTurn, s = linkedThread?.settings ?? archivedSettings): Promise<boolean> => {
@@ -1950,6 +1996,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
           try {
             thread = await startThread(command, paneKey, body);
             if (!hasAtt) { setDraft(p => (p === draft ? '' : p)); enterLive(thread, msgs, { firstNewTurn: thread.active_turn_id, initialPrompt: trimmed }); return true; }
+            if (body.wait_for_prompt) return await sendFirstAttachment(thread, msgs, turn);
             workspace.setArchiveLinks(p => ({ ...p, [paneKey]: { threadId: thread!.thread_id } })); rememberThread(thread);
           } catch (err) {
             if (!(err instanceof Error) || !err.message.includes('thread_already_open')) throw err;
@@ -1977,7 +2024,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const handleStopRun = async () => {
     if (stopping || workspace.presentationMode) return; setStopping(true);
     try {
-      if (linkedActive && linkedThread?.active_turn_id && cap?.supports_interrupt) { await interruptThread(command, linkedThread, ko); await refreshStream(); return; }
+      if (linkedActive && linkedThread?.active_turn_id && canInterrupt(cap)) { await interruptThread(command, linkedThread, ko); void refreshStream(); return; }
       await api.stopSessionRun({ provider, session_id: sessionId }); if (!mounted.current) return;
       setDetail(p => (p ? { ...p, active_run: false } : p)); onToast(L(ko, 'Stopped active run.', '실행을 중단했습니다.'));
       window.setTimeout(() => { if (mounted.current) void loadDetail(false); }, 500);
@@ -2048,7 +2095,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       <ToolBtn label={L(ko, 'Sync conversation', '새로고침')} onClick={() => { workspace.reloadSessions(); void loadDetail(false); }}><RefreshCw size={13}/></ToolBtn>
       {!settings.api_credit_account_id && <ToolBtn label={provider === 'antigravity' ? L(ko, 'Open Antigravity app', 'Antigravity 앱 열기') : L(ko, `Open in ${summary.provider_name}`, `${summary.provider_name}에서 열기`)} disabled={launching} onClick={() => void handleOpenApp()}><ArrowUpRight size={15}/></ToolBtn>}
     </PaneHeader>
-    <PunchedTapeStrip items={tapeItems} status={detailIsLive ? 'running' : detail?.last_run_error ? 'error' : 'idle'}
+    <PunchedTapeStrip ko={ko} items={tapeItems} status={detailIsLive ? 'running' : detail?.last_run_error ? 'error' : 'idle'}
       presentationMode={privacy} onSelectItem={selectItem}/>
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="py-6 pb-10">
       {loadingDetail && !detail && !liveTranscript ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading conversation...', '대화 불러오는 중...')}</div>
@@ -2058,7 +2105,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
           {!privacy ? <>
             <ChatItemRenderer selection={selection} items={tapeItems} provider={provider} ko={ko} streaming={detailIsLive} activeTurnId={activeTurnId}/>
             {latestPlan.length > 0 && !hasCurrentPlan(richItems, activeTurnId) && <div className="pl-10"><PlanCard steps={latestPlan} ko={ko} streaming={detailIsLive}/></div>}
-          </> : <AnonymousTimeline items={tapeItems} selected={selection}/>}
+          </> : <PrivateTranscript ko={ko} items={tapeItems} selected={selection}/>}
           {effectiveActiveRun && <div className="flex flex-wrap items-center gap-2 pl-10">
             <div className="inline-flex items-center gap-2 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
             <button type="button" disabled={stopping || workspace.presentationMode} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
@@ -2081,7 +2128,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       onSettingsChange={async next => { if (linkedThread) rememberThread(await api.updateHarnessSettings(linkedThread.thread_id, next)); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: next })); }}
       canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={handleOpenApp}
-      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && cap?.supports_interrupt) ? handleStopRun : undefined} stopDisabled={stopping || linkedThread?.status === 'stopping'}/>
+      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && canInterrupt(cap)) ? handleStopRun : undefined} stopDisabled={stopping || linkedThread?.status === 'stopping'}/>
   </section>;
 });
 
@@ -2124,7 +2171,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const recoveryWrapRef = useRef<HTMLDivElement>(null), [runDeepLink] = useState(createDeepLinkJump);
   const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]), pendingApprovals = snapshot?.pending_approvals ?? [], oneApproval = pendingApprovals.length === 1 ? 'flex min-h-0 flex-col' : '';
-  const ready = !!(connected && synchronized && cap?.available && snapshot), active = !!thread && isActiveThread(thread);
+  const inSync = !!(connected && synchronized && snapshot), ready = inSync && !!cap?.available, active = !!thread && isActiveThread(thread);
   const currentSeq = Math.max(thread?.last_seq ?? 0, snapshot?.seq ?? 0);
   useEffect(() => {
     if (active && thread) {
@@ -2171,7 +2218,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   async function perform(action: () => Promise<void>, refresh = true) {
     if (pending.current) return false;
     pending.current = true; setBusy(true);
-    try { await action(); if (refresh) await refreshStream(); return true; }
+    try { await action(); if (refresh) void refreshStream(); return true; }
     catch (e) { onToast(failText(e, ko, privacyRef.current)); return false; }
     finally { pending.current = false; setBusy(false); }
   }
@@ -2182,7 +2229,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const limited = sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
     /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? '');
   const needsYou = !!thread && (pendingApprovals.length > 0 || thread.status === 'needs_approval');
-  const stopsTurn = active && !!thread?.active_turn_id && !workspace.presentationMode && (thread.status === 'stopping' || !!cap?.supports_interrupt);
+  const stopsTurn = active && !!thread?.active_turn_id && !workspace.presentationMode && (thread.status === 'stopping' || canInterrupt(cap));
   const switchLocked = workspace.presentationMode || busy || needsYou || !connected || !synchronized || (active && !stopsTurn);
   const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== thread?.provider && capabilities.find(c => c.provider === id)?.available);
   const switchCli = (next: ProviderKind) => void perform(async () => {
@@ -2207,14 +2254,14 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         {!apiMode && <ToolBtn label={L(ko, 'Open native app', '앱 열기')} onClick={() => void openNativeWithToast({ provider: thread.provider, resumeId: thread.native_resume_id, cwd: thread.cwd, ko, privacyRef, onToast }).catch(e => onToast(privacyRef.current ? L(ko, 'Could not open app.', '앱을 열지 못했습니다.') : String(e)))}><ArrowUpRight size={15}/></ToolBtn>}
       </>}
     </PaneHeader>
-    <PunchedTapeStrip items={timeline.items} approvals={pendingApprovals} status={thread?.status ?? 'idle'}
+    <PunchedTapeStrip ko={ko} items={timeline.items} approvals={pendingApprovals} status={thread?.status ?? 'idle'}
       presentationMode={privacy} onSelectItem={selectItem}/>
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="space-y-5 py-6">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko, privacy) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={timeline.items.map(cliSwitch).find(Boolean)?.from ?? thread.provider} ko={ko}/>}
       {!snapshot ? <p role="status" hidden={!!streamError || (!privacy && !!timeline.prior.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">{connected ? L(ko, 'Loading conversation…', '대화 불러오는 중…') : L(ko, 'Connecting…', '연결 중…')}</p>
         : <>
-          {privacy ? <AnonymousTimeline items={timeline.items} selected={selection}/>
+          {privacy ? <PrivateTranscript ko={ko} items={timeline.items} selected={selection}/>
             : <>
               {!timeline.prior.length && !snapshot.items.length && !pendingApprovals.length && !isInterrupted && thread && <div className="py-16 text-center"><ProviderMark provider={thread.provider} size={32} className="mx-auto mb-4 text-[var(--ink)]"/><h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || L(ko, 'New conversation', '새 대화')}</p></div>}
               <ChatItemRenderer selection={selection} items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
@@ -2241,7 +2288,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     {pendingApprovals.length > 0 && <div className={'max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1 ' + (oneApproval ? 'flex flex-col' : '')}><div className={`mx-auto w-full space-y-2 ${oneApproval} ${readingWidth(chrome.wide)}`}>
       {pendingApprovals.map((a, i) => <TapeAnchor key={a.approval_id + ':' + a.revision} className={oneApproval} selected={a.approval_id === selection?.id ? selection : undefined}>
         {privacy ? <p role="status" className={warnBox}>◆ {L(ko, `Approval ${i + 1} · Details hidden`, `승인 ${i + 1} · 세부 정보 숨김`)}{!workspace.presentationMode && L(ko, '. Turn off privacy mode to respond.', '. 프라이버시 모드를 끄면 확인하고 응답할 수 있습니다.')}</p>
-          : <Suspense fallback={null}><ApprovalCard approval={a} ko={ko} disabled={!ready} hotkeys={pendingApprovals.length === 1 && chrome.focused} resolve={async res => {
+          : <Suspense fallback={null}><ApprovalCard approval={a} ko={ko} disabled={!inSync} hotkeys={pendingApprovals.length === 1 && chrome.focused} resolve={async res => {
             const r = await api.resolveHarnessApproval(a.approval_id, res);
             if (!r.ok) throw Error(L(ko, 'Approval failed', '승인 처리 실패'));
             void refreshStream();
@@ -2263,7 +2310,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
         }
         setDraft(p => p === draft ? '' : p);
       })}
-      onStop={active && cap?.supports_interrupt ? () => void perform(() => interruptThread(command, thread, ko)) : undefined} stopDisabled={!ready || busy || !thread.active_turn_id || thread.status === 'stopping'}/>}
+      onStop={active && canInterrupt(cap) ? () => void perform(() => interruptThread(command, thread, ko)) : undefined} stopDisabled={!inSync || busy || !thread.active_turn_id || thread.status === 'stopping'}/>}
   </section>;
 });
 
@@ -2325,6 +2372,8 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, scope: str
     : await send(false).catch(err => (!allowFallback || !turn.attachments?.length || errorMessage(err) !== 'attachments_unsupported' ? Promise.reject(err) : send(true)));
   if (!res.ok) throw Error(L(ko, 'Send failed', '전송 실패')); return res.turn_id ?? undefined;
 }
+// A cold or failed launch probe resets the flags. The running process still handles interrupts.
+const canInterrupt = (cap?: ProviderCapabilities) => !cap?.available || cap.supports_interrupt;
 async function interruptThread(command: ReturnType<typeof useCommandId>, t: HarnessThreadSummary, ko: boolean) {
   const res = await command('interrupt:' + t.thread_id, ['interrupt', t.thread_id, t.active_turn_id], command_id => api.interruptHarnessTurn(t.thread_id, { turn_id: t.active_turn_id, command_id }));
   if (!res.ok) throw Error(L(ko, 'Interrupt failed', '중단 실패'));
@@ -2523,9 +2572,9 @@ const StudioComposer = memo(function StudioComposer({
         <button type="button" className={paneTool + ' font-medium text-[var(--chat-accent-ink)]'} onClick={() => { voice.finishListening(); field.current?.focus(); }}>{L(ko, 'Done', '완료')}</button>
       </div>}
       <textarea ref={field} data-composer rows={1} value={visibleDraft} readOnly={hiddenDraft} aria-label={L(ko, 'Message', '메시지')} {...picker.aria}
-        placeholder={workspace.presentationMode ? 'DEMO MODE' : hiddenDraft ? L(ko, 'Turn off privacy mode to edit this draft.', '프라이버시 모드를 꺼 주세요.') : placeholder}
+        placeholder={workspace.presentationMode ? L(ko, 'DEMO MODE', '데모 모드') : hiddenDraft ? L(ko, 'Turn off privacy mode to edit this draft.', '프라이버시 모드를 꺼 주세요.') : placeholder}
         className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
-        onChange={e => { workspace.command.forget(paneKey); if (listening) voice.commitForImmediateSend(); picker.onEdit(e.currentTarget); }} onSelect={e => picker.onSelect(e.currentTarget)} onBlur={picker.dismiss}
+        onChange={e => { workspace.command.forget(paneKey); workspace.command.forget('fork:' + paneKey); if (listening) voice.commitForImmediateSend(); picker.onEdit(e.currentTarget); }} onSelect={e => picker.onSelect(e.currentTarget)} onBlur={picker.dismiss}
         onKeyDown={e => { if (!guard.blocked() && !picker.onKeyDown(e) && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}/>
       {!workspace.presentationMode && picker.popup}
       <div className="mt-1.5 flex items-end gap-2">

@@ -5,7 +5,7 @@ use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt, fs, io, net::IpAddr, path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, TryLockError, atomic::{AtomicI64, AtomicU64, Ordering}},
     time::{Duration, Instant},
@@ -57,6 +57,7 @@ impl std::error::Error for AuthError {}
 struct Grant {
     info: RemoteDeviceInfo,
     digest: [u8; 32],
+    #[serde(skip)] invite_id: Option<String>,
     #[serde(skip)] last_seen_ms: AtomicI64,
 }
 impl fmt::Debug for Grant {
@@ -90,7 +91,7 @@ impl fmt::Debug for DiskGrant<'_> {
             .finish()
     }
 }
-struct Invite { redeemed_device: Option<String>, created: Instant, ttl: Duration, allow_write: bool, allow_approvals: bool }
+struct Invite { id: String, redeemed_device: Option<String>, created: Instant, ttl: Duration, allow_write: bool, allow_approvals: bool }
 
 #[derive(Default)]
 struct Records {
@@ -220,6 +221,15 @@ impl RemoteAuthStore {
 
     pub fn clear_invites(&self) { self.0.records.write().unwrap_or_else(|e| e.into_inner()).invites.clear(); }
 
+    // Only public identifiers for the desktop QR dialog. A restart invalidates pending invites.
+    pub(crate) fn pairing_status(&self) -> BTreeMap<String, Option<String>> {
+        let r = self.0.records.read().unwrap_or_else(|e| e.into_inner());
+        let pending = r.invites.values().filter(|i| i.redeemed_device.is_none() && i.created.elapsed() < i.ttl)
+            .map(|i| (i.id.clone(), None));
+        let paired = r.devices.iter().filter_map(|(id, grant)| grant.invite_id.clone().map(|invite| (invite, Some(id.clone()))));
+        pending.chain(paired).collect()
+    }
+
     #[allow(dead_code)]
     pub fn create_invite(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool) -> RemotePairingInvite {
         self.create_invite_with(endpoint, ttl_secs, allow_write, allow_approvals, false)
@@ -231,6 +241,7 @@ impl RemoteAuthStore {
     }
 
     pub fn create_invite_with_alternates(&self, endpoint: &str, ttl_secs: u64, allow_write: bool, allow_approvals: bool, keep_existing: bool, alternate_endpoints: &[String]) -> RemotePairingInvite {
+        let invite_id = random_id::<16>();
         let (code, ttl) = (random_id::<16>(), Duration::from_secs(ttl_secs));
         let expires_at = TimeDelta::from_std(ttl).ok().and_then(|d| Utc::now().checked_add_signed(d)).unwrap_or(DateTime::<Utc>::MAX_UTC);
         {
@@ -240,13 +251,13 @@ impl RemoteAuthStore {
                 let Some(oldest) = r.invites.iter().min_by_key(|(_, i)| i.created).map(|(k, _)| *k) else { break };
                 r.invites.remove(&oldest);
             }
-            r.invites.insert(digest(&code), Invite { redeemed_device: None, created: Instant::now(), ttl, allow_write, allow_approvals });
+            r.invites.insert(digest(&code), Invite { id: invite_id.clone(), redeemed_device: None, created: Instant::now(), ttl, allow_write, allow_approvals });
         }
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query.append_pair("v", "1").append_pair("endpoint", endpoint).append_pair("code", &code);
         if !alternate_endpoints.is_empty() { query.append_pair("alt", &alternate_endpoints.join(",")); }
         let query = query.finish();
-        RemotePairingInvite { invite_id: random_id::<16>(), endpoint: endpoint.to_owned(), pair_uri: format!("nocap://pair?{query}"), code, expires_at: expires_at.to_rfc3339() }
+        RemotePairingInvite { invite_id, endpoint: endpoint.to_owned(), pair_uri: format!("nocap://pair?{query}"), code, expires_at: expires_at.to_rfc3339() }
     }
 
     #[allow(dead_code)]
@@ -273,6 +284,7 @@ impl RemoteAuthStore {
             if g.info.name != name || !bool::from(g.digest.ct_eq(&digest(&token))) { return Err(AuthError::Unauthorized); }
             return Ok(PairedCredentials { device_id: id.clone(), bearer_token: token, allow_write: g.info.allow_write, allow_approvals: g.info.allow_approvals });
         }
+        let invite_id = Some(invite.id.clone());
         let device_id = random_id::<16>();
         let creds = PairedCredentials {
             bearer_token: match client_nonce { Some(n) => bearer(&device_id, n), None => format!("ncp_{device_id}.{}", random_id::<32>()) },
@@ -286,6 +298,7 @@ impl RemoteAuthStore {
                 .then(|| r.devices.remove_entry(old_id)).flatten()
         });
         r.devices.insert(device_id.clone(), Grant {
+            invite_id,
             info: RemoteDeviceInfo {
                 device_id: device_id.clone(), name: name.to_owned(), created_at: Utc::now().to_rfc3339(),
                 connected: false, last_seen_at: None, allow_write: creds.allow_write, allow_approvals: creds.allow_approvals,
@@ -380,7 +393,9 @@ impl RemoteAuthStore {
         let snapshot = {
             let mut r = self.0.records.write().unwrap_or_else(|e| e.into_inner());
             if r.devices.remove(device_id).is_some() { let _ = self.0.revocations.send(device_id.to_owned()); }
-            else if !r.unflushed_revocations.contains(device_id) { return false; }
+            // The previous DELETE may have committed before its reply was lost.
+            // A temporary store after a load failure cannot confirm absence on disk.
+            else if !r.unflushed_revocations.contains(device_id) { return self.0.path.is_some(); }
             self.0.path.as_deref().map(|path| (path, serialize_devices(&r.devices)))
         };
         let persisted = snapshot.is_none_or(|(path, bytes)| bytes.and_then(|b| write_atomic_0600(path, &b)).is_ok());
@@ -438,6 +453,25 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_pairing_status_distinguishes_replaced_pending_and_redeemed_codes() {
+        let auth = RemoteAuthStore::new();
+        let invite = |keep| auth.create_invite_with("https://fixture.invalid", 60, true, false, keep);
+        let previous = invite(false);
+        let current = invite(false);
+        let other = invite(true);
+        let device = auth.redeem_invite(&other.code, "Phone").unwrap();
+        let status = auth.pairing_status();
+        assert!(!status.contains_key(&previous.invite_id));
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[&current.invite_id], None);
+        assert_eq!(status[&other.invite_id].as_deref(), Some(device.device_id.as_str()));
+        auth.clear_invites();
+        assert!(!auth.pairing_status().contains_key(&current.invite_id));
+        assert!(auth.revoke_device(&device.device_id));
+        assert!(auth.pairing_status().is_empty());
+    }
 
     #[test]
     fn concurrent_invites_are_retained_up_to_cap_and_evict_oldest() {

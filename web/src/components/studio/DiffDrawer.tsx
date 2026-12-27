@@ -79,6 +79,7 @@ type CommentDraft = OpenComment & { text: string };
 export function createDiffDrafts() {
   const drafts = new Map<string, CommentDraft>();
   return {
+    keys: () => Array.from(drafts.keys(), key => key.split('\0', 1)[0]),
     read: (thread: string, file: string) => drafts.get(thread + '\0' + file),
     migrate(from: string, to: string) {
       if (from === to) return;

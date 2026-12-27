@@ -86,13 +86,19 @@ declare global {
     __nocapOnApiCreditBalanceSynced?: (payload: ApiCreditBalanceSyncPayload) => void;
     webkit?: {
       messageHandlers?: {
-        nocapSync?: { postMessage: (msg: string | { action: 'setMenuBarMode'; mode: MenuBarMode }) => void };
+        nocapSync?: { postMessage: (msg: string | { action: 'setMenuBarMode'; mode: MenuBarMode } | { action: 'setLanguage'; lang: Lang }) => void };
         nocapGoogleBilling?: { postMessage: (msg: { accountId: string; email?: string | null; interactive?: boolean }) => void };
         nocapClaudeBilling?: { postMessage: (msg: { accountId: string; email?: string | null; interactive?: boolean; expectedOrgUuid?: string | null }) => void };
         nocapApiCreditBalance?: { postMessage: (msg: { accountId: string; provider: ProviderKind; email?: string | null; interactive?: boolean }) => void };
       };
     };
   }
+}
+
+export function syncNativeLanguage(lang: Lang, host: Pick<Window, 'webkit'> = window) {
+  try {
+    host.webkit?.messageHandlers?.nocapSync?.postMessage({ action: 'setLanguage', lang });
+  } catch { /* The web app can also run without a working native bridge. */ }
 }
 
 /** Structural equality for parsed JSON; exits on the first difference and allocates no strings. */
@@ -115,10 +121,10 @@ const DASH_KEYS = [
   'summary', 'protected_capacity', 'recommendations', 'timeline', 'news', 'promo_events', 'notifications',
   'auto_start_5h', 'auto_redeem_banked', 'auto_redeem_status', 'auto_failover', 'auto_failover_status', 'service_status', 'api_credit_summaries', 'active_api_accounts',
 ] as const;
-const DASH_SCALARS = ['menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count', 'bots_active_runs', 'bots_pending_needs_you'] as const;
+const DASH_SCALARS = ['account_store_unavailable', 'menu_bar_mode', 'sync_interval_mins', 'auto_failover_codex', 'keep_awake_for_banked_redeem', 'default_country', 'resolved_default_country', 'unread_notifications_count', 'bots_active_runs', 'bots_pending_needs_you'] as const;
 
 /** Preserves unchanged panel & per-account references so unchanged memo'd cards skip re-rendering. */
-function reconcileDashboard(prev: DashboardResponse | null, next: DashboardResponse): DashboardResponse {
+export function reconcileDashboard(prev: DashboardResponse | null, next: DashboardResponse): DashboardResponse {
   if (!prev || prev === next) return next;
   const prevById = new Map(prev.accounts.map(a => [a.id, a]));
   let changed = prev.accounts.length !== next.accounts.length;
@@ -138,9 +144,16 @@ function reconcileDashboard(prev: DashboardResponse | null, next: DashboardRespo
   return merged;
 }
 
+function readPreference(key: string) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writePreference(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* Storage blocked or full. Keep the in-window value. */ }
+}
+
 function useStoredState<T>(key: string, read: (raw: string | null) => T, serialize: (val: T) => string) {
-  const [val, setVal] = useState<T>(() => read(localStorage.getItem(key)));
-  useEffect(() => { localStorage.setItem(key, serialize(val)); }, [key, val, serialize]);
+  const [val, setVal] = useState<T>(() => read(readPreference(key)));
+  useEffect(() => { writePreference(key, serialize(val)); }, [key, val, serialize]);
   return [val, setVal] as const;
 }
 
@@ -237,9 +250,9 @@ export function demoBlocksNotification(action: string) {
 function DemoNotice({ lang, onClose, blockedControl }: { lang: Lang; onClose: () => void; blockedControl?: boolean }) {
   const t = tr(lang);
   useEscape(true, onClose);
-  return <ModalShell framed className="max-w-sm" label="Demo mode" onClose={onClose}>
+  return <ModalShell framed className="max-w-sm" label={t('데모 모드', 'Demo mode')} onClose={onClose}>
     <header className={modalHeader}>
-      <Presentation size={15}/><strong className="flex-1 font-mono text-xs">DEMO MODE</strong>
+      <Presentation size={15}/><strong className="flex-1 font-mono text-xs">{t('데모 모드', 'DEMO MODE')}</strong>
       <CloseButton onClick={onClose} label={t('닫기', 'Close')}/>
     </header>
     <p className={modalBody + ' text-xs'}>{blockedControl
@@ -418,12 +431,19 @@ export function autoRenewToast(label: string, autoRenew: boolean, lang: Lang) {
         `Marked "${label}" as not renewing in nocap. Cancel the subscription itself on the provider's site.`);
 }
 
-export function DashboardRefreshWarning({ error, lang, retry }: { error: string | null; lang: Lang; retry: () => void }) {
-  if (error === null) return null;
+export function needsAccountSetup(dashboard: Pick<DashboardResponse, 'account_store_unavailable' | 'accounts'> | null, enabledCount?: number) {
+  // Setup status is fetched once. The dashboard may have recovered or discovered accounts since then.
+  return enabledCount === 0 && !!dashboard && !dashboard.account_store_unavailable && !dashboard.accounts.some(a => a.enabled);
+}
+
+export function DashboardRefreshWarning({ error, lang, retry, accountsUnavailable }: { error: string | null; lang: Lang; retry: () => void; accountsUnavailable?: boolean }) {
+  if (error === null && !accountsUnavailable) return null;
   const t = tr(lang);
   return (
     <div role="status" className="flex items-center justify-between gap-3 rounded-[9px] bg-[var(--warn-bg)] px-3.5 py-2 text-xs text-[var(--warn-ink)]">
-      {t('쿼터를 갱신하지 못했습니다. 마지막으로 확인한 정보를 표시합니다.', 'Could not refresh quotas. Showing the last known data.')}
+      {accountsUnavailable
+        ? t('저장된 계정 정보를 읽을 수 없습니다.', 'Could not read the saved accounts.')
+        : t('쿼터를 갱신하지 못했습니다. 마지막으로 확인한 정보를 표시합니다.', 'Could not refresh quotas. Showing the last known data.')}
       <button type="button" className="te-key shrink-0 cursor-pointer px-2 py-1" onClick={retry}>{t('다시 시도', 'Retry')}</button>
     </div>
   );
@@ -436,6 +456,23 @@ export function toastMessage(message: string, lang: Lang) {
   }
   return /^(request_timeout|HTTP \d{3})$/i.test(message)
     ? formatUserFriendlyError(message, lang).title : message;
+}
+
+// A dashboard poll can be the first successful request after startup, discovery or a daemon restart.
+export function analyticsRefreshDue(
+  state: { analyticsReport: UsageAnalytics | null; analyticsPending: boolean; analyticsRetryAt: number },
+  dashboard: Pick<DashboardResponse, 'accounts' | 'generated_at' | 'account_store_unavailable'>, now: number,
+) {
+  // A failed store read reports an empty list. Keep the last report until the roster is known.
+  if (dashboard.account_store_unavailable || state.analyticsPending || now < state.analyticsRetryAt) return false;
+  const report = state.analyticsReport;
+  if (!report || state.analyticsRetryAt > 0 || dashboard.generated_at.slice(0, 10) > report.generated_at.slice(0, 10)) return true;
+  const accounts = dashboard.accounts.filter(a => a.enabled);
+  const generated = Date.parse(report.generated_at);
+  if (accounts.some(a => a.last_synced_at && Date.parse(a.last_synced_at) > generated)) return true;
+  if (!report.by_account) return false;
+  const live = new Map(report.by_account.filter(row => row.tier_label !== 'Archived').map(row => [row.account_id, row.label]));
+  return live.size !== accounts.length || accounts.some(a => live.get(a.id) !== a.label);
 }
 
 export function analyticsUpdate(state: { analyticsSeq: number; analyticsRange: AnalyticsRange; analyticsRollback: AnalyticsRange | null }, seq: number, report?: UsageAnalytics) {
@@ -471,11 +508,11 @@ export default function App() {
   const [botsNav, setBotsNav] = useState<BotsNavigation | null>(null);
   const [discardedBotDraft, setDiscardedBotDraft] = useState<BotDraftSnapshot | null>(null);
   const [botsCounts, setBotsCounts] = useState<{ activeRuns: number; pendingNeedsYou: number } | null>(null);
-  const [apiStudioVisited, setApiStudioVisited] = useState(() => localStorage.getItem('nocap-view') === 'api');
+  const [apiStudioVisited, setApiStudioVisited] = useState(view === 'api');
   useEffect(() => { if (view === 'api') setApiStudioVisited(true); }, [view]);
 
-  const [dark, setDark] = useState(() => localStorage.getItem('nocap-theme') === 'dark');
-  const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('nocap-lang') === 'ko' ? 'ko' : 'en'));
+  const [dark, setDark] = useState(() => readPreference('nocap-theme') === 'dark');
+  const [lang, setLang] = useState<Lang>(() => (readPreference('nocap-lang') === 'ko' ? 'ko' : 'en'));
   const [privacyMask, setPrivacy] = useStoredState('nocap-privacy', s => s === '1', boolStr);
   const [presentationMode, setPresentationMode] = useStoredState('nocap-presentation', s => s === '1', boolStr);
   const [demoControlBlocked, setDemoControlBlocked] = useState(false);
@@ -532,11 +569,14 @@ export default function App() {
   const [pendingSwitchAccountId, setPendingSwitchAccountId] = useState<string | null>(null);
   const [apiKeySetupTarget, setApiKeySetupTarget] = useState<{ accountId: string; seq: number } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  // A detailed error shown before masking may quote a prompt or other private text.
+  useLayoutEffect(() => { if (privacy) setToast(null); }, [privacy]);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   const refs = useRef({
     analyticsSeq: 0, analyticsRange, analyticsRollback: null as AnalyticsRange | null,
+    analyticsReport: null as UsageAnalytics | null, analyticsPending: false, analyticsRetryAt: 0,
     dashboardSeq: 0, lastFetch: 0, activating: false,
     refreshingAll: false, discovering: false,
     starting5h: new Map<string, Set<string>>(), toastTimer: null as number | null,
@@ -566,10 +606,10 @@ export default function App() {
   const openSettings = useCallback((tab?: SettingsTab, checkUpdate = false) => {
     setCmdkOpen(false);
     const count = accountsRef.current?.length ?? setupStatus?.accounts_count ?? 1;
-    setSettingsTab(tab ?? (count === 0 ? 'setup' : 'general'));
+    setSettingsTab(tab ?? (count === 0 && !data?.account_store_unavailable ? 'setup' : 'general'));
     if (checkUpdate) setAutoCheckUpdateSeq(n => n + 1);
     setSetupOpen(true);
-  }, [setupStatus?.accounts_count]);
+  }, [setupStatus?.accounts_count, data?.account_store_unavailable]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -583,11 +623,16 @@ export default function App() {
   const refreshAnalytics = useCallback(() => {
     const state = refs.current;
     const seq = ++state.analyticsSeq;
+    state.analyticsPending = true;
     const finish = (next?: UsageAnalytics) => {
+      if (seq !== state.analyticsSeq) return;
+      state.analyticsPending = false;
       const update = analyticsUpdate(state, seq, next);
+      state.analyticsRetryAt = update?.report ? 0 : Date.now() + 30_000;
       if (!update) return;
       state.analyticsRollback = null;
       if (update.report) {
+        state.analyticsReport = update.report;
         setAnalytics(prev => reuseIfUnchanged(prev, update.report));
       } else {
         state.analyticsRange = update.range;
@@ -621,6 +666,7 @@ export default function App() {
       if (seq !== refs.current.dashboardSeq) return;
       setData(prev => reconcileDashboard(prev, res));
       setLoadError(null);
+      if (analyticsRefreshDue(refs.current, res, Date.now())) refreshAnalytics();
     } catch (e) {
       if (seq !== refs.current.dashboardSeq) return;
       if (e instanceof DOMException && e.name === 'AbortError') return loadDashboard();
@@ -629,7 +675,7 @@ export default function App() {
     } finally {
       if (seq === refs.current.dashboardSeq) setLoading(false);
     }
-  }, [lang]);
+  }, [lang, refreshAnalytics]);
 
   const refreshAfterAccountChange = useCallback(() => {
     setApiCreditRevision(r => r + 1);
@@ -711,7 +757,7 @@ export default function App() {
     root.classList.toggle('dark', dark);
     void root.offsetHeight;
     const frame = requestAnimationFrame(() => root.classList.remove('no-theme-transition'));
-    localStorage.setItem('nocap-theme', dark ? 'dark' : 'light');
+    writePreference('nocap-theme', dark ? 'dark' : 'light');
     return () => cancelAnimationFrame(frame);
   }, [dark]);
   useEffect(() => {
@@ -720,7 +766,11 @@ export default function App() {
         .webkit?.messageHandlers?.nocapSync?.postMessage?.({ action: 'setPrivacy', enabled: privacyMask || presentationMode });
     } catch { /* ignore outside macOS WebKit */ }
   }, [privacyMask, presentationMode]);
-  useEffect(() => { document.documentElement.lang = lang; localStorage.setItem('nocap-lang', lang); }, [lang]);
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    writePreference('nocap-lang', lang);
+    syncNativeLanguage(lang);
+  }, [lang]);
 
   // Cleanup timers on unmount
   useEffect(() => () => {
@@ -793,12 +843,18 @@ export default function App() {
     api.getBrowsers().then(setInstalledBrowsers).catch(() => {});
     api.getSetupStatus().then(s => {
       setSetupStatus(s);
-      if (s.accounts_count > 0) localStorage.setItem('nocap-onboarding-done', '1');
-      else if (!refs.current.nativeNav && !localStorage.getItem('nocap-onboarding-done')) { setSettingsTab('setup'); setSetupOpen(true); }
+      if (s.accounts_count > 0) writePreference('nocap-onboarding-done', '1');
     }).catch(() => {});
     const tmr = window.setTimeout(() => { api.checkUpdates(false).then(setUpdateStatus).catch(() => {}); }, 1500);
     return () => window.clearTimeout(tmr);
   }, []);
+
+  const needsSetup = needsAccountSetup(data, setupStatus?.accounts_count);
+  useEffect(() => {
+    if (needsSetup && setupOpen === null && !refs.current.nativeNav && !readPreference('nocap-onboarding-done')) {
+      setSettingsTab('setup'); setSetupOpen(true);
+    }
+  }, [needsSetup, setupOpen]);
 
   // Native macOS bridge
   useEffect(() => {
@@ -1069,7 +1125,7 @@ export default function App() {
     const acc = accountsRef.current?.find(a => a.id === accountId);
     if (!acc) throw new Error('Account not found');
     try {
-      await api.patchAccount(accountId, { billing: { ...acc.billing, country }, preserve_renewal_dates: true });
+      await api.patchAccount(accountId, { billing: { country } });
       setApiCreditRevision(r => r + 1);
       await loadDashboard();
       const label = maskIdentity(acc.label, privacyRef.current);
@@ -1197,7 +1253,7 @@ export default function App() {
       onConfirm: async () => {
         await api.deleteAccount(acc.id);
         setApiCreditRevision(r => r + 1);
-        await loadDashboard(); refreshAnalytics();
+        refreshAnalytics(); await loadDashboard();
         const delLabel = maskIdentity(acc.label, privacyRef.current);
         showToast(t(`"${delLabel}" 계정을 삭제했습니다.`, `"${delLabel}" deleted`));
       },
@@ -1475,7 +1531,7 @@ export default function App() {
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const items: CommandItem[] = [
-      { id: 'v-quotas', group: t('뷰 전환', 'Views'), label: `01 · ${t('쿼터 대시보드', 'Quotas Dashboard')}`, detail: `${counts.all} ${t('계정', 'accounts')}`, icon: <Gauge className="h-3.5 w-3.5" />, onRun: () => setView('quotas') },
+      { id: 'v-quotas', group: t('뷰 전환', 'Views'), label: `01 · ${t('쿼터 대시보드', 'Quotas Dashboard')}`, detail: data?.account_store_unavailable ? undefined : `${counts.all} ${t('계정', 'accounts')}`, icon: <Gauge className="h-3.5 w-3.5" />, onRun: () => setView('quotas') },
       { id: 'v-sessions', group: t('뷰 전환', 'Views'), label: `02 · ${t('통합 세션', 'Unified Sessions')}`, detail: t('Codex · Claude · Antigravity 채팅', 'Codex · Claude · Antigravity chats'), icon: <Terminal className="h-3.5 w-3.5" />, onRun: () => setView('sessions') },
       { id: 'v-api', group: t('뷰 전환', 'Views'), label: `03 · ${t('API 스튜디오', 'API Studio')}`, detail: apiNavBadge ? apiNavBadge.text : undefined, icon: <KeyRound className="h-3.5 w-3.5" />, onRun: () => setView('api') },
       { id: 'v-bots', group: t('뷰 전환', 'Views'), label: `04 · ${t('쿼터 게이트 봇', 'Quota-Gated Bots')}`, detail: botsNavBadge ? botsNavBadge.text : undefined, icon: <Bot className="h-3.5 w-3.5" />, onRun: () => setView('bots') },
@@ -1567,7 +1623,7 @@ export default function App() {
       }
     }
     return items;
-  }, [lang, counts.all, apiNavBadge, botsNavBadge, botsNeedsYou, relayThreads, rankByAccountId, topRecId, data?.accounts, privacy, privacyMask, presentationMode, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, openChats, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
+  }, [lang, counts.all, data?.account_store_unavailable, apiNavBadge, botsNavBadge, botsNeedsYou, relayThreads, rankByAccountId, topRecId, data?.accounts, privacy, privacyMask, presentationMode, unreadNotifs, dark, refreshingAll, discovering, activatingId, txt.refresh, txt.addAccount, txt.discover, setView, openChats, handleActivateProvider, handleRefreshAll, openAddAccount, handleDiscover, openSettings, setPrivacy]);
   const chatSearchItem = useCallback((query: string): CommandItem | null => (presentationMode ? null : {
     id: 'ag-search-text', group: t('에이전트', 'Agents'), label: t(`대화에서 "${query}" 검색`, `Search chats for "${query}"`),
     icon: <Search className="h-3.5 w-3.5" />, onRun: () => openChats({ kind: 'search', query }),
@@ -1715,7 +1771,7 @@ export default function App() {
               <Settings className="h-3.5 w-3.5" />
               <span className="hidden xl:inline">{t('설정', 'Settings')}</span>
               {updateStatus?.update_available ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok-ink)]" />
-                : setupStatus?.accounts_count === 0 && <span className="h-1.5 w-1.5 rounded-full bg-[var(--warn-ink)]" />}
+                : needsSetup && <span className="h-1.5 w-1.5 rounded-full bg-[var(--warn-ink)]" />}
             </button>
             {counts.all === 0 && (
               <button type="button" onClick={handleDiscover} disabled={discovering} title={txt.discover} className={topBtn}>
@@ -1778,7 +1834,7 @@ export default function App() {
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] p-1.5 font-mono text-[10px] font-semibold tracking-[0.06em] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]"
               >
                 <Presentation size={14} aria-hidden/>
-                {presentationMode && <span>DEMO MODE</span>}
+                {presentationMode && <span>{t('데모 모드', 'DEMO MODE')}</span>}
               </button>
               <button
                 type="button"
@@ -1791,7 +1847,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setDark(d => !d)}
-                title={dark ? 'Light (Anodized Stone)' : 'Dark (Matte Gunmetal)'}
+                title={dark ? t('라이트 모드', 'Light (Anodized Stone)') : t('다크 모드', 'Dark (Matte Gunmetal)')}
                 className="cursor-pointer rounded-[4px] p-1.5 text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
               >
                 {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
@@ -1818,6 +1874,9 @@ export default function App() {
             </button>
           </div>
         </div>
+        {view !== 'quotas' && data?.account_store_unavailable && (
+          <DashboardRefreshWarning accountsUnavailable error={loadError} lang={lang} retry={loadDashboard} />
+        )}
         <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} />
       </header>
 
@@ -1897,6 +1956,8 @@ export default function App() {
         <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-5 sm:px-6">
           {loading ? (
             <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{txt.loading}</div>
+          ) : data?.account_store_unavailable ? (
+            <DashboardRefreshWarning accountsUnavailable error={loadError} lang={lang} retry={loadDashboard} />
           ) : !data || !displayData ? (
             <div className="bento-card mx-auto my-16 max-w-md space-y-3 px-6 py-10 text-center">
               <p className="text-sm font-semibold">{t('nocap 로컬 서버에 연결하지 못했습니다', 'Could not connect to nocap server')}</p>
@@ -2032,8 +2093,8 @@ export default function App() {
                 <aside className="space-y-4 lg:col-span-4">
                   <LazySlot lang={lang}>
                     <NewsPanel
-                      news={data.news} promos={presentationMode ? EMPTY_PROMOS : data.promo_events} lang={lang} privacy={privacy} refreshing={refreshingNews}
-                      onRefreshNews={handleRefreshNews} onAddPromo={presentationMode ? undefined : handleAddPromo} onDeletePromo={handleDeletePromo}
+                      news={data.news} accountLabels={accountLabels} promos={presentationMode ? EMPTY_PROMOS : data.promo_events} lang={lang} privacy={privacy} refreshing={refreshingNews}
+                      onRefreshNews={blockDemo ?? handleRefreshNews} onAddPromo={presentationMode ? undefined : handleAddPromo} onDeletePromo={handleDeletePromo}
                     />
                   </LazySlot>
                 </aside>
@@ -2088,7 +2149,7 @@ export default function App() {
             onUpdateAutoStart5h={handleUpdateAutoStart5h} onUpdateAutoRedeemBanked={handleUpdateAutoRedeemBanked}
             onUpdateAutoFailover={handleUpdateAutoFailover} defaultCountry={data?.default_country ?? null}
             resolvedDefaultCountry={data?.resolved_default_country} onChangeDefaultCountry={handleChangeDefaultCountry}
-            onClose={() => { localStorage.setItem('nocap-onboarding-done', '1'); setSetupOpen(false); }}
+            onClose={() => { writePreference('nocap-onboarding-done', '1'); setSetupOpen(false); }}
             onDiscover={handleDiscover} onOpenAddAccount={openAddAccount} onOpenNotificationHistory={() => setNotifHistoryOpen(true)} onStatusUpdated={setSetupStatus} onToast={showToast}
           />
         </LazySlot>

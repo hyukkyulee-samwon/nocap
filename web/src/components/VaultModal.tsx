@@ -468,7 +468,7 @@ export default function VaultModal({ open, onClose, onToast, lang, privacy }: Pr
                       className="rounded-md px-2 py-0.5 font-medium"
                       style={{ backgroundColor: 'var(--surface-subtle)', color: 'var(--ink-secondary)' }}
                     >
-                      {privacy ? 'workspace' : selectedSession.project}
+                      {privacy ? t('워크스페이스', 'workspace') : selectedSession.project}
                     </span>
                   )}
                   <span style={{ color: 'var(--ink-muted)' }}>
@@ -827,7 +827,7 @@ export default function VaultModal({ open, onClose, onToast, lang, privacy }: Pr
                                       className="rounded px-1.5 py-0.5 text-[10px]"
                                       style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
                                     >
-                                      {privacy ? 'workspace' : h.project}
+                                      {privacy ? t('워크스페이스', 'workspace') : h.project}
                                     </span>
                                   )}
                                   {h.source_deleted && (
@@ -889,7 +889,7 @@ export default function VaultModal({ open, onClose, onToast, lang, privacy }: Pr
                                       className="rounded px-1.5 py-0.5 text-[10px]"
                                       style={{ backgroundColor: 'var(--surface)', color: 'var(--ink-secondary)' }}
                                     >
-                                      {privacy ? 'workspace' : s.project}
+                                      {privacy ? t('워크스페이스', 'workspace') : s.project}
                                     </span>
                                   )}
                                   {s.source_deleted && (

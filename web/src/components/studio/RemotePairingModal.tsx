@@ -88,7 +88,10 @@ export function pairingAfterStatus(pairing: Pairing, remote: RemoteStatus): Pair
   if (!remote.enabled) return null;
   if (!pairing || pairing === 'expired') return pairing;
   if (pairing.joinedId !== null) return remote.devices.some(d => d.device_id === pairing.joinedId) ? pairing : null;
-  const joined = remote.devices.find(d => !pairing.known.includes(d.device_id));
+  // Another window can replace the QR or pair a different phone. Old servers only list devices.
+  const deviceId = remote.pairings?.[pairing.invite.invite_id];
+  if (remote.pairings && deviceId === undefined) return 'expired';
+  const joined = remote.devices.find(d => remote.pairings ? d.device_id === deviceId : !pairing.known.includes(d.device_id));
   if (joined) return { ...pairing, joinedId: joined.device_id };
   // The listener clears invites on shutdown, even when desktop keeps enabled true for a restart.
   const managed = remote.tunnel_mode === 'cloudflare' || remote.tunnel_mode === 'tailscale_serve';
@@ -165,7 +168,9 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
       else setStage(mode === 'cloudflare' && !status.tunnel_url ? t('Cloudflare 터널 확인 중…', 'Verifying tunnel…') : t('페어링 QR 생성 중…', 'Generating QR…'));
       const value = await api.createRemotePairing({ endpoint: direct ? phoneEndpoint : undefined, ...grant });
       setNow(Date.now()); setPairing({ invite: value, known: remote.devices.map(d => d.device_id), joinedId: null });
-      if (mode === 'cloudflare' && !remote.tunnel_url) setStatus(await api.getRemoteStatus().catch(() => remote));
+      if (mode === 'cloudflare' && !remote.tunnel_url) {
+        try { setStatus(await api.getRemoteStatus()); } catch { /* The pre-creation snapshot cannot confirm this invite. Poll again. */ }
+      }
     });
   };
   const isoRows = isolation?.claude && isolation?.codex && isolation?.antigravity && [
@@ -495,7 +500,8 @@ export default function RemotePairingModal({ lang, privacy, onClose }: { lang: L
                                   failedRevocations.set(d.device_id, d); const res = await api.revokeRemoteDevice(d.device_id); setStatus(res.status);
                                   if (joined?.device_id === d.device_id) setPairing(null);
                                   if (!res.ok) throw Error(t('해제 저장을 확인하지 못했습니다. 다시 시도하세요.', 'Revocation could not be confirmed. Retry.'));
-                                  for (const id of failedRevocations.keys()) if (!res.status.devices.some(dev => dev.device_id === id)) failedRevocations.delete(id);
+                                  // A retry may confirm only this device. Other removals can still be waiting for disk.
+                                  failedRevocations.delete(d.device_id);
                                 })}>{revoking ? t('재시도', 'Retry') : t('해제', 'Revoke')}</button>
                               </div>
                             </li>

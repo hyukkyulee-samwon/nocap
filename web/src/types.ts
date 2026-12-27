@@ -307,6 +307,7 @@ export interface UsageAnalytics {
   top_projects: ProjectSpendRow[]; top_models: ModelSpendRow[]; daily_14d: DailySpendBucket[]; chart_buckets?: ChartSpendBucket[];
 }
 export interface DashboardResponse {
+  account_store_unavailable?: boolean;
   generated_at: string; summary: DashboardSummary; recommendations: BurnRecommendation[]; timeline: TimelineEvent[];
   accounts: PublicAccount[]; news: NewsSnapshot; promo_events: PromoEvent[]; notifications: NotificationSettings;
   auto_start_5h?: AutoStart5hSettings; auto_redeem_banked?: AutoRedeemBankedSettings; auto_failover?: AutoFailoverSettings; keep_awake_for_banked_redeem?: boolean;
@@ -387,6 +388,7 @@ export type ProviderSettings = ({ provider: 'codex' } & CodexSettings) | ({ prov
 export interface ServiceTierOption { id: string; name: string; description?: string; }
 export interface ModelOption { id: string; display_name: string; description?: string; default_effort?: string; supported_efforts: string[]; service_tiers: ServiceTierOption[]; is_default: boolean; }
 export interface ProviderCapabilities {
+  models_stale?: boolean;
   provider: ProviderKind; available: boolean; surface: HarnessSurface; cli_version?: string; unavailable_reason?: string;
   install_hint?: string; supports_streaming: boolean; supports_steer: boolean; supports_interrupt: boolean;
   supports_approvals: boolean; supports_live_settings: boolean; models: ModelOption[]; permission_modes: string[];
@@ -494,6 +496,7 @@ export interface RemoteDeviceInfo {
   device_id: string; name: string; created_at: string; last_seen_at?: string; connected?: boolean; allow_write: boolean; allow_approvals: boolean;
 }
 export interface RemoteStatus {
+  pairings?: Record<string, string | null>;
   enabled: boolean; port: number; bind_address: string; listening: boolean; tailscale_ip?: string; tailscale_dns?: string;
   alternate_endpoints?: string[]; desired_enabled?: boolean;
   suggested_endpoint?: string; tunnel_mode?: 'none' | 'cloudflare' | 'tailscale_serve'; tunnel_url?: string;

@@ -654,6 +654,15 @@ class BotsController(
     }
 }
 
+internal fun botsCredentials(record: PairingRecord?, state: MobileUiState): BotsCredentials? {
+    // Keep the cache through a network loss, but drop it along with the grant on revocation.
+    if (record == null || state.connection.status == "auth_revoked") return null
+    val active = if (state.connection.status == "connected") PairingUriParser.validEndpointOrNull(state.endpoint) else null
+    val candidates = (listOfNotNull(active) + record.allEndpoints()).distinct()
+    if (candidates.isEmpty()) return null
+    return BotsCredentials(record.deviceId, candidates.joinToString("\n"), record.bearerToken)
+}
+
 /**
  * Keeps the view model's `BotsController` synchronized with the active paired Mac link
  * and live 3-way `(online, allowWrite, allowApprovals)` permissions, and refreshes it on returning to the foreground.
@@ -672,17 +681,8 @@ fun rememberBotsController(
     val permissions = remember(online, allowWrite, allowApprovals) {
         BotPermissions(online = online, allowWrite = allowWrite, allowApprovals = allowApprovals)
     }
-    val credentials = remember(paired, state.endpoint, online) {
-        paired?.let { record ->
-            val active = if (online) PairingUriParser.validEndpointOrNull(state.endpoint) else null
-            val candidates = (listOfNotNull(active) + record.allEndpoints()).distinct()
-            if (candidates.isEmpty()) null
-            else BotsCredentials(
-                deviceId = record.deviceId,
-                endpointCandidates = candidates.joinToString("\n"),
-                bearerToken = record.bearerToken,
-            )
-        }
+    val credentials = remember(paired, state.endpoint, state.connection.status) {
+        botsCredentials(paired, state)
     }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val started = lifecycleState.isAtLeast(Lifecycle.State.STARTED)

@@ -79,8 +79,12 @@ export function toRows(sessions: SessionSummary[], linked: Map<string, HarnessTh
 
 export function countChats(sessions: SessionSummary[], linked: Map<string, HarnessThreadSummary>, threads: HarnessThreadSummary[]) {
   const c: Record<ProviderFilter, number> = { all: 0, antigravity: 0, claude: 0, codex: 0 }, paired = new Set<string>();
-  for (const t of linked.values()) if (!t.cli_sessions?.length) paired.add(t.thread_id);
-  for (const s of sessions) if (!linked.get(`${s.provider}:${s.id}`)?.cli_sessions?.length) c[s.provider]++;
+  for (const s of sessions) {
+    const t = linked.get(`${s.provider}:${s.id}`);
+    if (t?.cli_sessions?.length) continue;
+    if (t) paired.add(t.thread_id);
+    c[s.provider]++;
+  }
   for (const t of threads) if (!paired.has(t.thread_id)) c[t.provider]++;
   c.all = c.antigravity + c.claude + c.codex; return c;
 }
@@ -134,7 +138,7 @@ const WorkspaceRow = memo(function WorkspaceRow({ row, status, timeLabel, select
       </span>
       {relayLbl && <span role="img" aria-label={relayLbl} title={relayLbl} className={'shrink-0 items-center gap-0.5 text-[var(--ink-secondary)] ' + tight}>{relay.map(p => <ProviderMark key={p} provider={p} size={11}/>)}</span>}
       {projectLabel && <span className={pill + ' max-w-[34%]'}><span className="truncate">{projectLabel}</span></span>}
-      {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? 'worktree' : wt.slug}</span></span>}
+      {wt && <span title={privacy ? undefined : wt.slug} className={pill + ' max-w-[38%]'}><GitBranch size={9.5} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/><span className="truncate">{privacy ? (ko ? '워크트리' : 'worktree') : wt.slug}</span></span>}
       {!inbox && row.provider === 'antigravity' && !row.thread && row.session?.cli_resumable === false && <span className={pill} title={ko ? 'Antigravity 앱 전용 대화' : 'Lives in the Antigravity app'}><span className="truncate">{ko ? 'Mac 앱' : 'Mac app'}</span></span>}
       {session && <ClaudeProfilePill session={session} privacy={privacy} ko={ko} variant="row" className={wt ? 'hidden shrink @[240px]:block' : 'shrink'}/>}
       {row.approvals > 1 && <span className="shrink-0 font-mono-num text-[10px] font-semibold text-[var(--warn-ink)]">{row.approvals}</span>}
@@ -210,7 +214,7 @@ export function OrcaHerdrSidebar({ rows, unreadDoneIds, searching = false, filte
   for (const r of rows) { if (isSelected(r)) { selectedKeys.add(r.key); firstSel ??= r.key; } if (isSplit?.(r)) { splitKeys.add(r.key); firstSplit ??= r.key; } }
   const openKeys = splitKeys.size ? new Set([...selectedKeys, ...splitKeys]) : selectedKeys; // rows open in either pane are never folded away
   useEffect(() => setAutoFolded(p => (p.size ? new Set() : p)), [searching, firstSel, firstSplit]);
-  const now = Date.now(), labelFor = (root: string | null) => (!root ? (ko ? GENERAL : 'No workspace') : privacy ? 'workspace' : index.labels.get(root)!.name);
+  const now = Date.now(), labelFor = (root: string | null) => (!root ? (ko ? GENERAL : 'No workspace') : privacy ? (ko ? '워크스페이스' : 'workspace') : index.labels.get(root)!.name);
   const inboxSecs: [AgentStatus, ChatRow[]][] = [['needs_you', index.inbox.needsYou], ['working', index.inbox.working], ['done', index.inbox.done]];
   const inboxTotal = index.inbox.needsYou.length + index.inbox.working.length + index.inbox.done.length;
   const renderRow = (row: ChatRow, status: AgentStatus, inbox?: boolean, projectLabel?: string) => (

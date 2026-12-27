@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_GAP_BUFFER: usize = 512;
@@ -74,11 +74,14 @@ wire! {
     }
     #[derive(Eq)] pub struct AttachmentRef { pub path: String, pub mime: Option<String>, }
     #[derive(Eq)] pub struct SideExchange { pub question: String, pub response: String, }
-    #[derive(Eq)] pub struct SideQuestionRequest { pub question: String, #[serde(default)] pub history: Vec<SideExchange>, }
+    #[derive(Eq)] pub struct SideQuestionRequest {
+        pub question: String, #[serde(default)] pub history: Vec<SideExchange>,
+        pub command_id: Option<String>,
+    }
     #[derive(Eq)] pub struct SideQuestionResponse {
         pub response: String, #[serde(default)] pub synthetic: bool, pub fallback_notice: Option<String>,
     }
-    #[derive(Eq)] pub struct ThreadCommandRequest { pub command: String, pub argument: Option<String>, }
+    #[derive(Eq)] pub struct ThreadCommandRequest { pub command: String, pub argument: Option<String>, pub command_id: Option<String>, }
     #[derive(Eq)] pub struct ThreadCommandResponse {
         pub ok: bool, pub kind: String, pub thread: Option<HarnessThreadSummary>, pub text: Option<String>,
     }
@@ -155,6 +158,7 @@ wire! {
         pub supports_streaming: bool, pub supports_steer: bool, pub supports_interrupt: bool,
         pub supports_approvals: bool, pub supports_live_settings: bool,
         #[serde(default)] pub models: Vec<ModelOption>,
+        #[serde(default, skip_serializing_if = "is_false")] pub models_stale: bool,
         #[serde(default)] pub permission_modes: Vec<String>,
         #[serde(default)] pub approval_policies: Vec<String>,
         #[serde(default)] pub sandbox_modes: Vec<String>,
@@ -718,6 +722,7 @@ pub enum ApplyOutcome {
 pub struct OrderedThreadState {
     pub snapshot: ThreadSnapshot,
     gap_buffer: BTreeMap<u64, HarnessEvent>,
+    item_index: ItemIndex,
 }
 
 impl std::fmt::Debug for OrderedThreadState {
@@ -870,12 +875,20 @@ impl RemoteSessionTranscript {
 
 impl OrderedThreadState {
     pub fn from_snapshot(snapshot: ThreadSnapshot) -> Self {
-        Self { snapshot, gap_buffer: BTreeMap::new() }
+        Self { snapshot, gap_buffer: BTreeMap::new(), item_index: ItemIndex::default() }
     }
 
     pub fn replace_snapshot(&mut self, snapshot: ThreadSnapshot) {
+        *self = Self::from_snapshot(snapshot);
+    }
+
+    /// Refresh the same cursor without dropping events waiting behind a gap.
+    pub fn refresh_snapshot(&mut self, snapshot: ThreadSnapshot) {
+        if self.snapshot.thread.thread_id != snapshot.thread.thread_id || self.epoch() != snapshot.epoch || self.last_seq() != snapshot.seq {
+            return self.replace_snapshot(snapshot);
+        }
         self.snapshot = snapshot;
-        self.gap_buffer.clear();
+        self.item_index = ItemIndex::default();
     }
 
     pub fn last_seq(&self) -> u64 { self.snapshot.seq }
@@ -935,7 +948,7 @@ impl OrderedThreadState {
             && snap.seq.checked_add(1) == Some(event.seq)
             && event.thread_id == snap.thread.thread_id
             && event.epoch == snap.epoch
-            && let Some(item) = find_item(&mut snap.items, item_id)
+            && let Some(item) = self.item_index.find(&mut snap.items, item_id)
         {
             item.text.push_str(delta);
             item.timestamp.clone_from(&event.timestamp);
@@ -1026,17 +1039,17 @@ impl OrderedThreadState {
                 }
                 thread.last_error = error;
             }
-            P::ItemUpserted { item } => upsert(&mut snap.items, item),
+            P::ItemUpserted { item } => self.item_index.upsert(&mut snap.items, item),
             P::TextDelta { item_id, delta } => append_delta(
-                &mut snap.items, item_id, delta, turn_id, timestamp,
+                &mut self.item_index, &mut snap.items, item_id, delta, turn_id, timestamp,
                 (ChatRole::Assistant, ChatItemKind::Message, None, None),
             ),
             P::ReasoningDelta { item_id, delta } => append_delta(
-                &mut snap.items, item_id, delta, turn_id, timestamp,
+                &mut self.item_index, &mut snap.items, item_id, delta, turn_id, timestamp,
                 (ChatRole::Assistant, ChatItemKind::Reasoning, Some("Thinking"), None),
             ),
             P::CommandOutputDelta { item_id, delta } => append_delta(
-                &mut snap.items, item_id, delta, turn_id, timestamp,
+                &mut self.item_index, &mut snap.items, item_id, delta, turn_id, timestamp,
                 (ChatRole::Tool, ChatItemKind::Command, Some("Command"), Some("shell")),
             ),
             P::PlanUpdated { explanation, steps } => {
@@ -1045,7 +1058,7 @@ impl OrderedThreadState {
                 let mut item = new_item(id, turn_id, ChatRole::Assistant, ChatItemKind::Plan, explanation.unwrap_or_default(), timestamp);
                 item.title = Some("Plan".into());
                 item.plan_steps = steps;
-                upsert(&mut snap.items, item);
+                self.item_index.upsert(&mut snap.items, item);
             }
             P::DiffUpdated { diff } => snap.latest_diff = Some(diff),
             P::TokenUsageUpdated { usage } => snap.token_usage = Some(usage),
@@ -1084,25 +1097,40 @@ fn new_item(id: String, turn_id: Option<String>, role: ChatRole, kind: ChatItemK
     }
 }
 
-/// Streaming targets the newest items, so reverse scan is O(1) per delta on long threads.
-#[optimize(speed)]
-fn find_item<'a>(items: &'a mut [ChatItem], id: &str) -> Option<&'a mut ChatItem> {
-    items.iter_mut().rev().find(|i| i.id == id)
+/// Items only append or change in place between snapshots. Index the new suffix on
+/// demand so restoring a long history doesn't scan every earlier row for each insert.
+#[derive(Clone, Default)]
+struct ItemIndex {
+    positions: HashMap<String, usize>,
+    indexed: usize,
 }
 
-#[optimize(speed)]
-fn upsert(items: &mut Vec<ChatItem>, item: ChatItem) {
-    match find_item(items, &item.id) {
-        Some(existing) => *existing = item,
-        None => items.push(item),
+impl ItemIndex {
+    #[optimize(speed)]
+    fn find<'a>(&mut self, items: &'a mut [ChatItem], id: &str) -> Option<&'a mut ChatItem> {
+        if items.last().is_some_and(|i| i.id == id) { return items.last_mut(); }
+        if items.len() < 256 { return items.iter_mut().rev().find(|i| i.id == id); }
+        for (at, item) in items.iter().enumerate().skip(self.indexed) {
+            self.positions.insert(item.id.clone(), at);
+        }
+        self.indexed = items.len();
+        items.get_mut(*self.positions.get(id)?)
+    }
+
+    #[optimize(speed)]
+    fn upsert(&mut self, items: &mut Vec<ChatItem>, item: ChatItem) {
+        match self.find(items, &item.id) {
+            Some(existing) => *existing = item,
+            None => items.push(item),
+        }
     }
 }
 
 type DeltaShape = (ChatRole, ChatItemKind, Option<&'static str>, Option<&'static str>);
 
 #[optimize(speed)]
-fn append_delta(items: &mut Vec<ChatItem>, id: String, delta: String, turn_id: Option<String>, timestamp: String, shape: DeltaShape) {
-    if let Some(item) = find_item(items, &id) {
+fn append_delta(index: &mut ItemIndex, items: &mut Vec<ChatItem>, id: String, delta: String, turn_id: Option<String>, timestamp: String, shape: DeltaShape) {
+    if let Some(item) = index.find(items, &id) {
         item.text.push_str(&delta);
         item.timestamp = timestamp;
         return;
@@ -1163,6 +1191,27 @@ mod tests {
         let raw = json!({"path": "/tmp/fixture.png", "name": "fixture.png", "size": 31});
         let upload: AttachmentUploadResponse = from_value(raw.clone()).unwrap();
         assert_eq!(to_value(upload).unwrap(), raw);
+    }
+
+    #[test]
+    fn older_side_requests_and_saved_capabilities_keep_their_defaults() {
+        let fork: ThreadCommandRequest = from_value(json!({"command":"fork"})).unwrap();
+        assert!(fork.command_id.is_none());
+        assert_eq!(to_value(fork).unwrap(), json!({"command":"fork"}));
+        let review = json!({"command":"review", "argument":"한글", "command_id":"retry"});
+        assert_eq!(to_value(from_value::<ThreadCommandRequest>(review.clone()).unwrap()).unwrap(), review);
+        let legacy: SideQuestionRequest = from_value(json!({"question":"왜?"})).unwrap();
+        assert!(legacy.history.is_empty() && legacy.command_id.is_none());
+        let request: SideQuestionRequest = from_value(json!({"question":"왜?", "command_id":"retry"})).unwrap();
+        assert_eq!(request.command_id.as_deref(), Some("retry"));
+        let mut cap: ProviderCapabilities = from_value(json!({
+            "provider":"claude", "available":true, "surface":"claude_stream_json",
+            "supports_streaming":true, "supports_steer":true, "supports_interrupt":true,
+            "supports_approvals":true, "supports_live_settings":true, "observed_at":"2026-12-05T00:00:00Z"
+        })).unwrap();
+        assert!(!cap.models_stale && to_value(&cap).unwrap().get("models_stale").is_none());
+        cap.models_stale = true;
+        assert_eq!(to_value(cap).unwrap()["models_stale"], true);
     }
 
     #[test]
@@ -1238,6 +1287,33 @@ mod tests {
         let mut ev = delta_event("t", "epoch", state.last_seq() + 1, "");
         (ev.turn_id, ev.payload) = (None, payload);
         assert_eq!(state.apply_event(ev), ApplyOutcome::Applied(1));
+    }
+
+    #[test]
+    fn long_restore_indexes_rows_once_and_refresh_preserves_buffered_deltas() {
+        use HarnessEventPayload::ItemUpserted;
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        for n in 0..20_000 {
+            let item = new_item(format!("item-{n}"), None, ChatRole::Assistant, ChatItemKind::Message, String::new(), String::new());
+            apply_next(&mut state, ItemUpserted { item });
+        }
+        assert_eq!(state.item_index.positions.len(), 19_999);
+        let mut item = state.snapshot.items[1].clone();
+        item.text = "answer".into();
+        apply_next(&mut state, ItemUpserted { item });
+        assert_eq!(state.snapshot.items.len(), 20_000);
+        let seq = state.last_seq();
+        assert_eq!(state.apply_event(delta_event("t", "epoch", seq + 2, "2")), ApplyOutcome::BufferedOutOfOrder);
+        let mut refreshed = state.snapshot.clone();
+        refreshed.items.swap(1, 3);
+        state.refresh_snapshot(refreshed);
+        assert_eq!(state.apply_event_ref(&delta_event("t", "epoch", seq + 1, "1")), ApplyOutcome::Applied(2));
+        assert_eq!(state.snapshot.items[3].text, "answer12");
+        assert!(state.snapshot.items[1].text.is_empty());
+        assert_eq!(state.apply_event(delta_event("t", "epoch", seq + 4, "old")), ApplyOutcome::BufferedOutOfOrder);
+        state.refresh_snapshot(empty_snapshot("t", "restarted"));
+        assert_eq!(state.buffered_gap_len(), 0);
+        assert!(state.item_index.positions.is_empty());
     }
 
     fn start(state: &mut OrderedThreadState, turn: &str) {

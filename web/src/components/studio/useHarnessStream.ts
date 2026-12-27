@@ -22,7 +22,7 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
       next.thread = { ...p.thread, last_seq: ev.seq }; break;
     case 'turn_started':
       next.latest_diff = null; next.latest_plan = [];
-      Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined, ...(p.model ? { model: p.model } : {}) });
+      Object.assign(thread, { status: 'running', active_turn_id: p.turn_id, last_error: undefined, interrupted_reason: undefined, ...(p.model ? { model: p.model } : {}) });
       break;
     case 'turn_completed': {
       const terminal = p.status === 'failed' || p.status === 'interrupted' ? p.status : 'completed', arr = items();
@@ -181,7 +181,9 @@ export function applySessionDelta(prev: RemoteSessionTranscript | null, delta: R
 export function openThread(threadId: string, link: { current: Link }, sinks: ThreadSinks) {
   let disposed = false, threadEpoch: string | undefined, current: StudioSnapshot | null = null, published: ChatItem[] | undefined, itemIndex = new Map<string, number>();
   let frameCommitted = true, pendingReset = false, pendingMeta = false, rafId = 0, lastFlushAt = 0, synced = false, cursorTarget = 0, generation = 0;
-  let fetching: Promise<void> | undefined, gapTimer: number | undefined, lagTimer: number | undefined;
+  let fetching: Promise<void> | undefined, request: AbortController | undefined, gapTimer: number | undefined, lagTimer: number | undefined;
+  // A fetch belongs to this subscription. It must not join a GET left over from before a restart.
+  const cancelSync = () => { generation++; request?.abort(); request = fetching = undefined; };
   const retired = new Set<string>(), dirtyItems = new Set<string>(), gaps = new Map<number, HarnessEvent>();
   const clearTimers = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } clearTimeout(gapTimer); clearTimeout(lagTimer); gapTimer = lagTimer = undefined; };
   const subscribe = () => { if (current && threadEpoch === current.epoch) link.current.send({ op: 'subscribe', targets: [{ thread_id: threadId, epoch: current.epoch, after_seq: current.seq }] }); };
@@ -214,7 +216,7 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     if (immediate) flush(); else scheduleFlush();
   }
   function resetCursor(epoch?: string) {
-    generation++; fetching = undefined; if (threadEpoch && epoch !== threadEpoch) retired.add(threadEpoch); if (epoch) retired.delete(epoch);
+    cancelSync(); if (threadEpoch && epoch !== threadEpoch) retired.add(threadEpoch); if (epoch) retired.delete(epoch);
     threadEpoch = epoch; current = null; published = undefined; itemIndex.clear(); dirtyItems.clear(); frameCommitted = true; pendingReset = true; pendingMeta = false; cursorTarget = 0;
     gaps.clear(); clearTimers(); unsynced(); sinks.snapshot(null);
   }
@@ -224,7 +226,7 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     if (threadEpoch && value.epoch !== threadEpoch) resetCursor(value.epoch);
     retired.delete(value.epoch); if (pendingReset) gaps.clear();
     threadEpoch = value.epoch; current = value; published = value.items; itemIndex = new Map(value.items.map((it, i) => [it.id, i]));
-    dirtyItems.clear(); frameCommitted = true; cursorTarget = value.seq; synced = true;
+    dirtyItems.clear(); frameCommitted = true; cursorTarget = Math.max(cursorTarget, value.seq); synced = true;
     for (const [seq, ev] of gaps) if (seq <= value.seq || ev.epoch !== value.epoch) gaps.delete(seq);
     sinks.error(''); pendingMeta = true; drainGaps(true);
     return true;
@@ -233,14 +235,15 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     if (disposed) return Promise.resolve();
     if (fetching) return fetching;
     const ver = generation, atReq = current;
-    return (fetching = api.getHarnessThread(threadId).then(v => {
+    request = new AbortController();
+    return (fetching = api.getHarnessThread(threadId, request.signal).then(v => {
       if (disposed || generation !== ver) return;
       if (current === atReq || current?.epoch !== v.epoch || current.seq <= v.seq) install(v);
       subscribe();
     }).catch(e => {
       if (disposed || ver !== generation) return;
       unsynced(); if (e instanceof HttpError && e.status === 404) sinks.missing(threadId); else sinks.error(e instanceof Error ? e.message : String(e));
-    }).finally(() => { if (ver === generation) fetching = undefined; }));
+    }).finally(() => { if (ver === generation) request = fetching = undefined; }));
   }
   return {
     threadId, sync, seq: () => current?.seq ?? 0,
@@ -256,7 +259,7 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     hello(threads: HarnessThreadSummary[], serverChanged: boolean) {
       if (disposed) return;
       const adv = threads.find(t => t.thread_id === threadId);
-      if (serverChanged || !adv || current?.epoch !== adv.epoch || current.seq > adv.last_seq) resetCursor(adv?.epoch);
+      if (serverChanged || !adv || threadEpoch !== adv.epoch || (current && current.seq > adv.last_seq)) resetCursor(adv?.epoch);
       cursorTarget = adv?.last_seq ?? 0; threadEpoch = adv?.epoch ?? current?.epoch;
       if (!adv) sinks.missing(threadId); else if (current && synced) { subscribe(); sinks.synchronized(!gaps.size && current.seq >= cursorTarget); } else void sync();
     },
@@ -273,13 +276,13 @@ export function openThread(threadId: string, link: { current: Link }, sinks: Thr
     snapshot(v: ThreadSnapshot) {
       const resub = pendingReset || current?.epoch !== v.epoch;
       if (!install(v)) return;
-      generation++; fetching = undefined;
+      cancelSync();
       if (resub) subscribe();
     },
     error(code: string | undefined, message: string, subFail = false) { if (subFail) unsynced(); if (code === 'thread_not_found') sinks.missing(threadId); else sinks.error(message); },
     expired(epoch: string) { if (!disposed) { resetCursor(epoch); void sync(); } },
-    disconnected() { if (!disposed) { generation++; fetching = undefined; if (!frameCommitted) flush(); clearTimers(); sinks.synchronized(false); } },
-    dispose() { disposed = true; generation++; clearTimers(); },
+    disconnected() { if (!disposed) { cancelSync(); if (!frameCommitted) flush(); clearTimers(); sinks.synchronized(false); } },
+    dispose() { disposed = true; cancelSync(); clearTimers(); },
   };
 }
 
@@ -292,15 +295,28 @@ const without = <T,>(rec: Record<string, T>, ids: string[]) => {
 export interface WatchedSessionTarget { provider: ProviderKind; sessionId: string; }
 
 export function createCapabilityLoader(load: typeof api.getHarnessCapabilities, publish: (caps: ProviderCapabilities[]) => void, report: (error: string) => void, greeted: () => boolean) {
-  let loadedAt = -Infinity, pending: Promise<void> | undefined;
-  let accounts: string | undefined, generation = 0;
-  const accept = (caps: ProviderCapabilities[]) => {
-    pending = undefined; loadedAt = Date.now(); publish(caps); report('');
+  let loadedAt = -Infinity, pending: Promise<void> | undefined, retryAt = Infinity;
+  let accounts: string | undefined, generation = 0, observedAt = -Infinity;
+  const accept = (caps: ProviderCapabilities[], retried = false) => {
+    // Probes are serialized on the server, but a cached Hello and the HTTP reply can arrive in either order.
+    const observed = Date.parse(caps[0]?.observed_at);
+    if (observed < observedAt) return;
+    if (Number.isFinite(observed)) observedAt = observed;
+    loadedAt = Date.now();
+    if (retried || !caps.some(c => c.models_stale)) retryAt = Infinity;
+    else if (retryAt === Infinity) retryAt = loadedAt + 30_000;
+    publish(caps); report('');
   };
   const refresh = (probe = false) => {
-    if (!probe && Date.now() - loadedAt < 5 * 60_000) return;
+    const retry = !probe && Date.now() >= retryAt;
+    if (!probe && !retry && Date.now() - loadedAt < 5 * 60_000) return;
     if (!pending) {
-      const req = load(accounts).then(caps => { if (pending === req) accept(caps); }, e => {
+      if (retry) retryAt = Infinity;
+      const req = load(accounts).then(caps => {
+        if (pending !== req) return;
+        pending = undefined;
+        accept(caps, retry);
+      }, e => {
         if (pending === req) { pending = undefined; if (!greeted()) report(String(e)); }
       });
       pending = req;
@@ -310,11 +326,12 @@ export function createCapabilityLoader(load: typeof api.getHarnessCapabilities, 
   const setAccounts = (ids: string) => {
     if (accounts === undefined) { if (ids) accounts = ids; return; }
     if (accounts === ids) return;
-    accounts = ids; generation++; pending = undefined; loadedAt = -Infinity;
+    accounts = ids; generation++; pending = undefined; loadedAt = observedAt = -Infinity; retryAt = Infinity;
     refresh();
   };
   const hello = (caps: ProviderCapabilities[], requested = generation) => { if (requested === generation) accept(caps); };
-  return { refresh, setAccounts, hello, get generation() { return generation; }, dispose: () => { pending = undefined; } };
+  const retry = () => { if (Date.now() >= retryAt) refresh(); };
+  return { refresh, retry, setAccounts, hello, get generation() { return generation; }, dispose: () => { pending = undefined; } };
 }
 
 export function useHarnessStream(
@@ -403,7 +420,8 @@ export function useHarnessStream(
           if (changed) { commitWatched(null); setWatchEnded(false); }
           endResync();
           serverEpoch = msg.epoch; retry = 0; ++listVersion.current; greeted = true;
-          caps.hello(msg.capabilities, generation); setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
+          if (msg.capabilities.length) caps.hello(msg.capabilities, generation);
+          setCookOrder(msg.cook_order); replaceIndex(msg.threads); setIndexLoaded(true); setConnected(true); setConnectionError('');
           for (const s of Array.from(sessions.values())) s.hello(msg.threads, changed);
           const wt = watchTargetRef.current;
           if (wt) { setWatchEnded(false); sentWatchRef.current = wt; send({ op: 'watch_session', provider: wt.provider, session_id: wt.sessionId, supports_delta: true }); }
@@ -447,7 +465,7 @@ export function useHarnessStream(
     const onVis = () => { if (!document.hidden) reconnectNow(); };
     window.__nocapReconnect = reconnectNow; document.addEventListener('visibilitychange', onVis);
     void loadIndex(); caps.refresh(); connect();
-    const indexTimer = window.setInterval(() => { if (!document.hidden) void loadIndex(); }, 5000);
+    const indexTimer = window.setInterval(() => { if (!document.hidden) { void loadIndex(); caps.retry(); } }, 5000);
     const heartbeat = window.setInterval(() => { if (Date.now() - lastRecv > 45000) replace(); else send({ op: 'ping', ts: Date.now() }); }, 15000);
     return () => {
       disposed = true; document.removeEventListener('visibilitychange', onVis);

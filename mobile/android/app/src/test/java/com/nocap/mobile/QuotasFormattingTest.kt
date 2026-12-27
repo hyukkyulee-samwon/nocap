@@ -3,6 +3,7 @@ package com.nocap.mobile
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.QuotasFormatting
 import com.nocap.mobile.ui.analyticsSessionCount
+import com.nocap.mobile.ui.timelineWithWindows
 import com.nocap.mobile.ui.quotas.VerticalQuotaFormatting
 import com.nocap.mobile.ui.quotas.nearestResetIso
 import com.nocap.mobile.ui.quotas.primarySessionWindow
@@ -141,6 +142,19 @@ class QuotasFormattingTest {
         assertEquals("D+1", QuotasFormatting.dayBadge(QuotasFormatting.calendarDays(after, before, seoul)))
         assertEquals(after, QuotasFormatting.instant("2026-01-01", seoul))
         assertEquals(after, QuotasFormatting.instant("2026-01-01T00:00:00+09:00", seoul))
+    }
+
+    @Test fun renewalKeepsTheBillingDayWhileResetsKeepTheirTime() {
+        val at = "2026-12-31T12:00:00+00:00"
+        val renewal = RemoteTimelineEvent("ren", "renewal", at, title = "Renewal")
+        val reset = renewal.copy(id = "reset", kind = "weekly_reset")
+        val timeline = timelineWithWindows(RemoteQuotas(at, timeline = listOf(renewal, reset)))
+        assertEquals(listOf("2026-12-31", at), timeline.map { it.at })
+        for (zone in listOf(ZoneId.of("Asia/Seoul"), ZoneId.of("Pacific/Auckland"))) {
+            val day = requireNotNull(QuotasFormatting.instant(timeline.first().at, zone))
+            val last = LocalDate.of(2027, 1, 1).atStartOfDay(zone).toInstant().minusSeconds(1)
+            assertEquals(0L, QuotasFormatting.calendarDays(last, day, zone))
+        }
     }
 
     @Test fun dstShortAndLongDaysEachCountAsOneCalendarDay() {

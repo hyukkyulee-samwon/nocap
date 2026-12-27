@@ -223,6 +223,28 @@ export function botEnabledPatch(saved: boolean, enabled: boolean | undefined) {
   return enabled === saved ? {} : { enabled };
 }
 
+// Another window can change a bot or reconnect its pinned account during an edit.
+// PATCH only controls the user changed. The server replaces schedule and gate as units.
+function botEditPatch(base: BotDraftForm, form: BotDraftForm, payload: CreateBotRequest): UpdateBotRequest {
+  const changed = (...fields: (keyof BotDraftForm)[]) => fields.some(key => form[key] !== base[key]);
+  const patch: UpdateBotRequest = botEnabledPatch(base.enabled, payload.enabled);
+  if (changed('name')) patch.name = payload.name;
+  if (changed('description')) patch.description = payload.description ?? null;
+  if (changed('providerRoute')) patch.provider = payload.provider ?? null;
+  if (changed('accountId')) patch.account_id = payload.account_id ?? null;
+  if (changed('model')) patch.model = payload.model ?? null;
+  if (changed('cwd')) patch.cwd = payload.cwd;
+  if (changed('prompt')) patch.prompt = payload.prompt;
+  if (changed('permissionMode')) patch.permission_mode = payload.permission_mode;
+  if (changed('schedTab', 'cronExpr', 'everyMins', 'useActiveHours', 'startHour', 'endHour', 'timezone', 'catchUpMissed')) patch.schedule = payload.schedule;
+  if (changed('minSurplus', 'safetyMargin', 'headroom5h', 'maxAgeMins', 'maxRunsPerDay', 'maxDailySpend',
+    'triggerTab', 'withinHours', 'withinDays', 'minRemUsd', 'allowManual')) patch.gate = payload.gate;
+  if (changed('timeoutSecs')) patch.timeout_secs = payload.timeout_secs;
+  if (changed('notifySuccess')) patch.notify_on_success = payload.notify_on_success;
+  if (changed('notifyNeedsYou')) patch.notify_on_needs_you = payload.notify_on_needs_you;
+  return patch;
+}
+
 export async function offerBotUndo(snapshot: BotDraftSnapshot | null, save: Promise<void> | null,
   onDiscardDraft: BotEditorModalProps['onDiscardDraft'], onFailure: (err: unknown) => void) {
   if (save) {
@@ -298,6 +320,9 @@ export function BotEditorModal({
   const [cwd, setCwd] = useState('');
   const [cwdFocused, setCwdFocused] = useState(false);
   const [prompt, setPrompt] = useState('');
+  const [editingText, setEditingText] = useState<'description' | 'prompt' | null>(null);
+  const maskDescription = privacy && !!description && editingText !== 'description';
+  const maskPrompt = privacy && !!prompt && editingText !== 'prompt';
   const [permissionMode, setPermissionMode] = useState<BotPermissionMode>('read_only');
   const [worktreeWriteConfirmed, setWorktreeWriteConfirmed] = useState(false);
 
@@ -352,6 +377,7 @@ export function BotEditorModal({
     setSimError(null);
     setFormError(null);
     setCwdFocused(false);
+    setEditingText(null);
     setConfirmDiscard(false);
     setConfirmPause(false);
 
@@ -437,17 +463,6 @@ export function BotEditorModal({
     () => accounts.filter(a => providerRoute === 'auto' || a.provider === providerRoute),
     [accounts, providerRoute],
   );
-
-  // Clear pinned account if provider filter no longer matches it
-  useEffect(() => {
-    if (!accountId || !accounts.length) return;
-    if (providerRoute !== 'auto' && !accounts.some(a => a.id === accountId && a.provider === providerRoute)) {
-      // An account that disappeared is not a user edit, so it must not make the form look unsaved.
-      const base = baselineRef.current;
-      if (base && base.accountId === accountId && base.providerRoute === providerRoute) baselineRef.current = { ...base, accountId: '' };
-      setAccountId('');
-    }
-  }, [accountId, accounts, providerRoute]);
 
   const draftRequest = useMemo<CreateBotRequest>(() => {
     let scheduleKind: BotScheduleKind;
@@ -632,23 +647,7 @@ export function BotEditorModal({
         prompt: prompt.trim(),
       };
       if (isEdit && seed.bot) {
-        const updatePayload: UpdateBotRequest = {
-          name: payload.name,
-          description: payload.description ?? null,
-          // Sent only when changed here: the bot may have been paused from Android or Telegram while this modal was open.
-          ...botEnabledPatch(seed.bot.spec.enabled, payload.enabled),
-          provider: payload.provider ?? null,
-          account_id: payload.account_id ?? null,
-          model: payload.model ?? null,
-          cwd: payload.cwd,
-          prompt: payload.prompt,
-          permission_mode: payload.permission_mode,
-          schedule: payload.schedule,
-          gate: payload.gate,
-          timeout_secs: payload.timeout_secs,
-          notify_on_success: payload.notify_on_success,
-          notify_on_needs_you: payload.notify_on_needs_you,
-        };
+        const updatePayload = botEditPatch(baselineRef.current ?? formFromSeed(seed, ko), currentForm(), payload);
         pendingSave.current = onSaveUpdate(seed.bot.spec.id, updatePayload);
       } else {
         pendingSave.current = onSaveCreate(payload);
@@ -709,7 +708,7 @@ export function BotEditorModal({
       )}
 
       <form onSubmit={e => { e.preventDefault(); void handleSubmit(); }} className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <div className={`${modalBody} grid grid-cols-1 gap-5 lg:grid-cols-12`}>
+        <fieldset disabled={saving} className={`${modalBody} grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-12`}>
           {/* Left Column: Bot Configuration Form */}
           <div className="space-y-4 lg:col-span-7">
             {formError && <Notice tone="danger" className="mt-0">{formError}</Notice>}
@@ -726,8 +725,10 @@ export function BotEditorModal({
               </Field>
               <Field label={txt.fieldDescription}>
                 <Input
-                  value={description}
-                  onChange={setDescription}
+                  value={maskDescription ? '••••••' : description}
+                  onFocus={() => setEditingText('description')}
+                  onBlur={() => setEditingText(null)}
+                  onChange={v => { if (!maskDescription) setDescription(v); }}
                   placeholder={t('간단한 목적 메모', 'Short purpose note')}
                 />
               </Field>
@@ -753,7 +754,12 @@ export function BotEditorModal({
               <SegmentedControl
                 ariaLabel={txt.fieldProvider}
                 value={providerRoute}
-                onChange={setProviderRoute}
+                onChange={next => {
+                  if (next !== providerRoute && next !== 'auto' && !accounts.some(a => a.id === accountId && a.provider === next)) {
+                    setAccountId('');
+                  }
+                  setProviderRoute(next);
+                }}
                 options={[
                   { id: 'auto', label: txt.filterAuto },
                   { id: 'codex', label: 'Codex' },
@@ -770,6 +776,9 @@ export function BotEditorModal({
                     style={inputStyle}
                   >
                     <option value="">{txt.fieldAccountAny}</option>
+                    {accountId && !matchingAccounts.some(a => a.id === accountId) && (
+                      <option value={accountId} disabled>{t('고정 계정을 사용할 수 없음', 'Pinned account unavailable')}</option>
+                    )}
                     {matchingAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {providerMeta(acc.provider).short} · {maskIdentity(acc.label, privacy)}
@@ -835,8 +844,10 @@ export function BotEditorModal({
             <Field label={txt.fieldPrompt}>
               <textarea
                 rows={4}
-                value={prompt}
-                onChange={e => setPrompt(e.target.value)}
+                value={maskPrompt ? '••••••' : prompt}
+                onFocus={() => setEditingText('prompt')}
+                onBlur={() => setEditingText(null)}
+                onChange={e => { if (!maskPrompt) setPrompt(e.target.value); }}
                 placeholder={t('격리 CLI에 전달할 프롬프트...', 'Prompt passed directly to isolated CLI...')}
                 className={`${INPUT_CLS} font-mono-num leading-relaxed`}
                 style={inputStyle}
@@ -1280,7 +1291,7 @@ export function BotEditorModal({
               )}
             </div>
           </aside>
-        </div>
+        </fieldset>
 
         <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-5 py-3">
           <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[var(--ink)]">

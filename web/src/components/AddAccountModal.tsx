@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { CheckCircle2, Copy, ExternalLink, Loader2 } from 'lucide-react';
-import { api } from '../api';
+import { api, HttpError } from '../api';
 import { isWeeklyOnlyManualPlan, useNow } from '../utils';
 import type { Lang } from '../i18n';
 import type { BankedResetCredit, InstalledBrowser, OAuthSessionView, ProviderKind } from '../types';
@@ -22,6 +22,17 @@ type TabId = 'oauth' | 'local' | 'manual';
 export function oauthCompletion(status: OAuthSessionView['status'] | null, tab: TabId) {
   if (status !== 'completed') return null;
   return tab === 'oauth' ? 'close' : 'notice';
+}
+
+async function pollWaitingOAuth(session: OAuthSessionView, lang: Lang) {
+  try {
+    return await api.pollOAuth(session.id);
+  } catch (err) {
+    // Pending sign-ins live in server memory. Only a missing session is terminal.
+    if (!(err instanceof HttpError && err.status === 404)) return null;
+    return { ...session, status: 'failed' as const, error: tr(lang === 'ko')(
+      '로그인 세션이 만료되었습니다. 다시 시도해 주세요.', 'This sign-in session has expired. Try again.') };
+  }
 }
 
 export function codexManualCode(session: Pick<OAuthSessionView, 'provider' | 'workflow'> | null, lang: Lang) {
@@ -91,7 +102,8 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   const [label, setLabel] = useState('');
   const [session, setSession] = useState<OAuthSessionView | null>(null);
   const [manualCode, setManualCode] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busyTab, setBusyTab] = useState<TabId | null>(null);
+  const busy = busyTab !== null;
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [m, setM] = useState(INIT_MANUAL);
@@ -103,7 +115,8 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   const isWeeklyOnly = isWeeklyOnlyManualPlan(m.provider, m.plan);
   const onSuccessRef = useLatest(onSuccess);
   const onCloseRef = useLatest(onClose);
-  useEscape(true, onClose);
+  const savingManual = busyTab === 'manual';
+  useEscape(true, onClose, () => savingManual);
 
   const quickBrowsers = useMemo(() => {
     const installed = browsers.filter((b) => b.installed);
@@ -112,36 +125,36 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
 
   const sessionId = session?.id ?? null;
   const sessionStatus = session?.status ?? null;
-  const sessionWorkflow = session?.workflow ?? null;
+  const tabRef = useLatest(tab);
   const completion = oauthCompletion(sessionStatus, tab);
   const connected = t('계정이 연결되었습니다.', 'Account connected.');
   const timeoutMessage = t('10분 안에 로그인이 완료되지 않아 대기를 멈췄습니다. 브라우저 탭을 닫았다면 [다시 시도]를 눌러 주세요.', 'Stopped waiting after 10 minutes without sign-in. If you closed the browser tab, press Try again.');
 
   useEffect(() => {
-    if (!sessionId || sessionStatus !== 'waiting' || sessionWorkflow !== 'browser_callback') return;
+    // A pasted-code session can also disappear or be superseded in another window.
+    // Pause while submitting so the POST and poll cannot both report success.
+    if (!session || session.status !== 'waiting' || busy) return;
     let cancelled = false;
     let inFlight = false;
     const timer = window.setInterval(async () => {
-      if (Date.now() >= deadline) {
+      if (cancelled || inFlight) return;
+      if (session.workflow === 'browser_callback' && Date.now() >= deadline) {
         window.clearInterval(timer);
         setSession((s) => s && s.status === 'waiting' ? { ...s, status: 'failed', error: timeoutMessage } : s);
         return;
       }
-      if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const latest = await api.pollOAuth(sessionId);
-        if (cancelled) return;
-        setSession(latest);
-        if (latest.status === 'completed') {
-          window.clearInterval(timer);
-          onSuccessRef.current();
-        } else if (latest.status === 'failed') {
-          window.clearInterval(timer);
-          setError(latest.error || t('OAuth 로그인 실패', 'OAuth sign-in failed'));
+        const latest = await pollWaitingOAuth(session, lang);
+        if (cancelled || !latest || latest.status === 'waiting') return;
+        window.clearInterval(timer);
+        setManualCode('');
+        if (tabRef.current === 'oauth') {
+          setInfo(null);
+          setError(null);
         }
-      } catch {
-        // ignore transient poll error
+        setSession(latest);
+        if (latest.status === 'completed') onSuccessRef.current();
       } finally {
         inFlight = false;
       }
@@ -150,7 +163,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [sessionId, sessionStatus, sessionWorkflow, deadline, ko, timeoutMessage, onSuccessRef]);
+  }, [session, busy, deadline, lang, timeoutMessage, onSuccessRef, tabRef]);
 
   useEffect(() => {
     if (completion !== 'close') return;
@@ -160,7 +173,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
 
   const run = async (fn: () => Promise<void>, fallbackErr: string, clearInfo = false) => {
     if (busy) return;
-    setBusy(true);
+    setBusyTab(tab);
     setError(null);
     if (clearInfo) setInfo(null);
     try {
@@ -168,7 +181,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
     } catch (err) {
       setError(err instanceof Error ? err.message : fallbackErr);
     } finally {
-      setBusy(false);
+      setBusyTab(null);
     }
   };
 
@@ -261,16 +274,17 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
   ];
 
   return (
-    <ModalShell onClose={onClose}>
+    <ModalShell onClose={onClose} canClose={() => !savingManual}>
       <div className="flex items-center justify-between">
         <h2 className="text-base font-semibold">{t('계정 추가', 'Add Account')}</h2>
-        <CloseButton onClick={onClose} label={t('닫기', 'Close')} />
+        <CloseButton onClick={onClose} disabled={savingManual} label={t('닫기', 'Close')} />
       </div>
 
       <div className="te-well mt-4 grid grid-cols-3 gap-1 rounded-[7px] p-1">
         {tabs.map(([id, text]) => (
           <button
             key={id}
+            disabled={savingManual}
             onClick={() => { setTab(id); setError(null); setInfo(null); }}
             className={tab === id
               ? 'te-key-primary rounded-[5px] py-1.5 text-xs font-semibold cursor-pointer'
@@ -317,6 +331,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
               type="text"
               placeholder={t('비워두면 이메일로 표시됩니다', 'e.g. Codex Pro #2 (defaults to email)')}
               value={label}
+              readOnly={busy || !!session}
               onChange={setLabel}
               className="mt-1 w-full rounded-lg border px-3 py-2 text-xs"
             />
@@ -388,7 +403,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
                   {(session.workflow === 'manual_code' || session.provider === 'codex' || session.provider === 'claude') && (
                     <form onSubmit={handleSubmitCode} className="space-y-2">
                       {manualCodex && <p className="text-xs leading-relaxed [overflow-wrap:anywhere]" style={{ color: 'var(--ink-secondary)' }}>{manualCodex.hint}</p>}
-                      <Input type="text" value={manualCode} onChange={setManualCode} placeholder={codePlaceholder} className="w-full rounded-lg border px-3 py-2 text-xs" />
+                      <Input type="text" readOnly={busy} value={manualCode} onChange={setManualCode} placeholder={codePlaceholder} className="w-full rounded-lg border px-3 py-2 text-xs" />
                       {manualCode.trim() && (
                         <button type="submit" disabled={busy} className="w-full rounded-lg py-2 text-xs font-semibold cursor-pointer" style={primaryStyle}>
                           {t('연결 완료', 'Complete Connection')}
@@ -425,7 +440,8 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
       )}
 
       {tab === 'manual' && (
-        <form onSubmit={handleCreateManual} className="mt-4 space-y-3">
+        <form onSubmit={handleCreateManual}>
+          <fieldset disabled={busy} className="mt-4 min-w-0 space-y-3">
           <div className="grid grid-cols-2 gap-2.5">
             <Field label={t('서비스', 'Provider')}>
               <select value={m.provider} onChange={(e) => patchM('provider', e.target.value as ProviderKind)} className={INPUT_CLS} style={inputStyle}>
@@ -477,6 +493,7 @@ function AddAccountInner({ browsers, lang, onClose, onSuccess }: Props) {
           <button type="submit" disabled={busy} className="mt-1 w-full rounded-lg py-2.5 text-xs font-semibold cursor-pointer disabled:opacity-50" style={primaryStyle}>
             {t('저장', 'Save Account')}
           </button>
+          </fieldset>
         </form>
       )}
     </ModalShell>

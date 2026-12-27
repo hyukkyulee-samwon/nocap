@@ -12,7 +12,7 @@ import type {
 } from '../types';
 import { formatRelativeTime, maskIdentity, providerMeta } from '../utils';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
-import { isModalOpen, preventRepeatedEnter, primaryStyle, tr, useLatest } from './modalShared';
+import { isModalOpen, preventRepeatedEnter, primaryStyle, isSubmitEnter, tr, useLatest } from './modalShared';
 import { HardwareLed, HorizontalVuBar, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 import { isComposerSendKey, SendKeyToggle, sendKeyLabel, useComposerGuard, useComposerSendKey } from './studio/composerInput';
 
@@ -20,7 +20,7 @@ type StudioMode = 'chat' | 'compare' | 'image';
 type ProxySnippetTab = 'apps' | 'cli' | 'sdk' | 'curl' | 'gemini';
 type ImageSize = '1024x1024' | '1536x1024' | '1024x1536';
 type ImageQuality = 'low' | 'medium' | 'high';
-type CardBusy = null | 'save' | 'test' | 'delete' | 'reset' | 'open' | 'adminSave' | 'adminDel';
+type CardBusy = 'save' | 'test' | 'delete' | 'reset' | 'open' | 'adminSave' | 'adminDel';
 
 interface ChatTurn { id: string; userPrompt: string; mode: StudioMode; results: StudioResultItem[] }
 interface ActiveRunState { prompt: string; mode: StudioMode; cols: number }
@@ -74,7 +74,7 @@ const B_COLOR: CSSProperties = { borderColor: 'var(--border)' };
 
 const C_XS_BTN = 'te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium disabled:opacity-50';
 const C_HDR_BTN = 'te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-medium disabled:opacity-50';
-const C_SEL = 'rounded-[6px] border px-2.5 py-1.5 text-xs outline-none focus-visible:border-[var(--ink-muted)]';
+const C_SEL = 'min-w-0 max-w-full rounded-[6px] border px-2.5 py-1.5 text-xs outline-none focus-visible:border-[var(--ink-muted)]';
 
 const STATUS_STALE_MS = 15_000;
 let cachedStatus: ApiCreditsStatusResponse | null = null;
@@ -89,7 +89,7 @@ const fmtUsd = (v: number, precise = false): string => {
 const fmtTokens = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1)}K` : String(n));
 const isLiveBalance = (src?: string) => src === 'web_console' || src === 'admin_api';
 const gridColsFor = (n: number) => (n > 1 ? (n === 2 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1 lg:grid-cols-3') : 'grid-cols-1');
-const toggleSet = (setter: Dispatch<SetStateAction<Set<string>>>, id: string, on: boolean) =>
+const toggleSet = <T,>(setter: Dispatch<SetStateAction<Set<T>>>, id: NoInfer<T>, on: boolean) =>
   setter((prev) => { if (prev.has(id) === on) return prev; const n = new Set(prev); if (on) n.add(id); else n.delete(id); return n; });
 
 export function studioNotice(notice: StudioResultItem['notice'], text: string, ko: boolean): string {
@@ -200,7 +200,9 @@ const AccountCard = memo(function AccountCard({
   const [keyDraft, setKeyDraft] = useState('');
   const [verifyBeforeSave, setVerifyBeforeSave] = useState(true);
   const [keyError, setKeyError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<CardBusy>(null);
+  const privacyRef = useLatest(privacy);
+  // Opening the key page and linking an Admin key can overlap key verification.
+  const [busy, setBusy] = useState(() => new Set<CardBusy>());
   const [confirming, setConfirming] = useState<'key' | 'admin' | null>(null);
   const [browserOverride, setBrowserOverride] = useState<string | undefined>(undefined);
   const [savingBrowser, setSavingBrowser] = useState(false);
@@ -218,11 +220,11 @@ const AccountCard = memo(function AccountCard({
   const inputRefCb = useCallback((n: HTMLInputElement | null) => actions.registerKeyInputRef(acc.account_id, n), [acc.account_id, actions]);
 
   const exec = async <T extends { status: ApiCreditsStatusResponse; dashboard: DashboardResponse }>(
-    op: NonNullable<CardBusy>, fn: () => Promise<T>, okMsg: (res: T) => string, errPair: [string, string],
+    op: CardBusy, fn: () => Promise<T>, okMsg: (res: T) => string, errPair: [string, string],
     opts?: { onErr?: (msg: string) => void; refreshOnErr?: boolean; after?: () => void },
   ) => {
-    if (actions.blockDemo() || busy === op) return;
-    setBusy(op);
+    if (actions.blockDemo() || busy.has(op)) return;
+    toggleSet(setBusy, op, true);
     try {
       const res = await fn();
       actions.applyResult(res.status, res.dashboard);
@@ -232,7 +234,7 @@ const AccountCard = memo(function AccountCard({
       const msg = actions.safeErr(e, errPair[0], errPair[1]);
       if (opts?.onErr) opts.onErr(msg); else actions.onToast(msg);
       if (opts?.refreshOnErr) actions.refreshQuiet();
-    } finally { setBusy((cur) => (cur === op ? null : cur)); }
+    } finally { toggleSet(setBusy, op, false); }
   };
 
   const handleSaveKey = (verify: boolean) => {
@@ -241,7 +243,7 @@ const AccountCard = memo(function AccountCard({
     if (!trimmed) { setKeyError(t('API 키를 붙여넣어 주세요.', 'Please paste an API key.')); return; }
     setKeyError(null);
     void exec('save', () => api.saveAccountApiKey(acc.account_id, trimmed, verify, lang), (res) => {
-      const hint = !privacy && res.key_hint ? ` (${res.key_hint})` : '';
+      const hint = !privacyRef.current && res.key_hint ? ` (${res.key_hint})` : '';
       return verify
         ? t(`macOS Keychain에 저장했습니다${hint} · 모델 ${res.verified_models.length}개 확인`, `Saved to macOS Keychain${hint} · ${res.verified_models.length} models verified`)
         : t(`macOS Keychain에 저장했습니다${hint} (검증 생략)`, `Saved to macOS Keychain${hint} (unverified)`);
@@ -305,13 +307,13 @@ const AccountCard = memo(function AccountCard({
   };
 
   const handleOpenKeyPage = async () => {
-    if (actions.blockDemo() || busy === 'open') return;
-    setBusy('open');
+    if (actions.blockDemo() || busy.has('open')) return;
+    toggleSet(setBusy, 'open', true);
     try {
       const res = await api.openAccountApiKeysPage(acc.account_id, browserOverride);
       actions.onToast(t(`${res.browser}에서 발급 페이지를 열었습니다 — 생성한 키를 해당 카드에 붙여넣어 주세요.`, `Opened in ${res.browser} — copy the new key and paste it into this card.`));
     } catch (e) { actions.onToast(actions.safeErr(e, '브라우저를 열지 못했습니다.', 'Failed to open browser.')); }
-    finally { setBusy((cur) => (cur === 'open' ? null : cur)); }
+    finally { toggleSet(setBusy, 'open', false); }
   };
 
   const cancelEdit = () => { setEditing(false); setKeyDraft(''); setKeyError(null); };
@@ -338,10 +340,10 @@ const AccountCard = memo(function AccountCard({
         {installedBrowsers.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
         {chosenBrowser !== 'default' && !installedBrowsers.some((b) => b.id === chosenBrowser) && <option value={chosenBrowser}>{chosenBrowser}</option>}
       </select>
-      <button type="button" onClick={() => void handleOpenKeyPage()} disabled={busy === 'open' || savingBrowser}
+      <button type="button" onClick={() => void handleOpenKeyPage()} disabled={busy.has('open') || savingBrowser}
         className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1 text-[11px] font-semibold disabled:opacity-50"
         title={t('선택한 브라우저에서 이 서비스의 API 키 발급 페이지 열기', 'Open API keys page in the selected browser')}>
-        {busy === 'open' ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}
+        {busy.has('open') ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <ExternalLink className="h-3 w-3" aria-hidden />}
         {t('발급 열기', 'Open')}
       </button>
       <CopyBtn text={acc.keys_url} ko={ko} label="URL" onError={actions.onCopyError} idleColor="var(--ink-muted)"
@@ -418,10 +420,10 @@ const AccountCard = memo(function AccountCard({
                   <RefreshCw className={`h-2.5 w-2.5 ${syncingBalance ? 'animate-spin' : ''}`} aria-hidden />
                   {privacy ? 'Admin ✓' : (acc.admin_key_hint ?? 'Admin API')}
                 </SmBtn>
-                <SmBtn disabled={busy === 'adminDel'} title={t('Admin 키 삭제', 'Remove Admin key')} ariaLabel={t('Admin 키 삭제', 'Remove Admin key')}
+                <SmBtn disabled={busy.has('adminDel')} title={t('Admin 키 삭제', 'Remove Admin key')} ariaLabel={t('Admin 키 삭제', 'Remove Admin key')}
                   style={confirming === 'admin' ? WARN_KEY : MUTED_KEY} className={C_XS_BTN}
                   onClick={handleDeleteAdminKey}>
-                  {busy === 'adminDel' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
+                  {busy.has('adminDel') ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
                   {confirming === 'admin' && t('삭제 확인', 'Confirm')}
                 </SmBtn>
               </>
@@ -445,17 +447,17 @@ const AccountCard = memo(function AccountCard({
                 )}
               </div>
               <div className="flex items-center gap-1.5">
-                <input type="password" autoComplete="off" spellCheck={false} {...studioInput(adminDraft, presentationMode)} onChange={(e) => setAdminDraft(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === 'Enter') handleSaveAdminKey(); if (e.key === 'Escape') setAdminOpen(false); }}
+                <input type="password" autoComplete="off" spellCheck={false} {...studioInput(adminDraft, presentationMode, busy.has('adminSave'))} onChange={(e) => setAdminDraft(e.target.value)}
+                  onKeyDown={(e) => { if (isSubmitEnter(e)) handleSaveAdminKey(); if (e.key === 'Escape') setAdminOpen(false); }}
                   placeholder={acc.provider === 'codex' ? 'sk-admin-...' : 'sk-ant-admin...'}
                   className="min-w-0 flex-1 rounded-[5px] border px-2 py-1 font-mono text-[11px] outline-none"
                   style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border-strong)', color: 'var(--ink)' }} />
-                <SmBtn busy={busy === 'adminSave'} disabled={!adminDraft.trim()} onClick={handleSaveAdminKey}
+                <SmBtn busy={busy.has('adminSave')} disabled={!adminDraft.trim()} onClick={handleSaveAdminKey}
                   className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-45">
                   {t('연동', 'Link')}
                 </SmBtn>
               </div>
-              {adminError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{adminError}</ToneChip>}
+              {adminError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{privacy ? t('Admin 키 검증/저장 실패', 'Failed to verify or save Admin key') : adminError}</ToneChip>}
             </div>
           )}
 
@@ -486,18 +488,18 @@ const AccountCard = memo(function AccountCard({
             <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
               {pinButton}
               {acc.exhausted && !acc.over_allowance && !expired && (
-                <SmBtn busy={busy === 'reset'}
+                <SmBtn busy={busy.has('reset')}
                   onClick={() => void exec('reset', () => api.resetAccountApiKeyExhausted(acc.account_id, lang), () => t('소진 상태를 해제했습니다.', 'Cleared exhausted flag.'), ['초기화 실패', 'Reset failed'], { refreshOnErr: true })}>
                   {t('재활성화', 'Reset')}
                 </SmBtn>
               )}
-              <SmBtn busy={busy === 'test'}
+              <SmBtn busy={busy.has('test')}
                 onClick={() => void exec('test', () => api.testAccountApiKey(acc.account_id, lang), (res) => t(`연결 정상 · 사용 가능 모델 ${res.verified_models.length}개`, `Key verified · ${res.verified_models.length} models available`), ['키 검증에 실패했습니다.', 'Key verification failed.'], { refreshOnErr: true })}>
                 {t('테스트', 'Test')}
               </SmBtn>
               <SmBtn onClick={() => { setEditing(true); setKeyDraft(''); setKeyError(null); setConfirming(null); }}>{t('교체', 'Replace')}</SmBtn>
-              <SmBtn disabled={busy === 'delete'} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirming === 'key' ? WARN_KEY : MUTED_KEY}>
-                {busy === 'delete' ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
+              <SmBtn disabled={busy.has('delete')} ariaLabel={t('키 삭제', 'Delete key')} onClick={handleDeleteKey} style={confirming === 'key' ? WARN_KEY : MUTED_KEY}>
+                {busy.has('delete') ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Trash2 className="h-2.5 w-2.5" />}
                 {confirming === 'key' && t('삭제 확인', 'Confirm')}
               </SmBtn>
             </div>
@@ -508,35 +510,35 @@ const AccountCard = memo(function AccountCard({
             <div className={editing ? 'space-y-2' : 'flex items-center gap-1.5'}>
               <input ref={inputRefCb} type="password" autoFocus={editing} autoComplete="off" spellCheck={false}
                 aria-label={editing ? t('API 키 입력', 'API key input') : t('API 키 붙여넣기', 'Paste API key')}
-                {...studioInput(keyDraft, presentationMode)} onChange={(e) => { setKeyDraft(e.target.value); if (keyError) setKeyError(null); }}
+                {...studioInput(keyDraft, presentationMode, busy.has('save'))} onChange={(e) => { setKeyDraft(e.target.value); if (keyError) setKeyError(null); }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && busy !== 'save' && (editing || keyDraft.trim())) { e.preventDefault(); handleSaveKey(editing ? verifyBeforeSave : true); }
-                  if (editing && e.key === 'Escape') cancelEdit();
+                  if (isSubmitEnter(e) && !busy.has('save') && (editing || keyDraft.trim())) { e.preventDefault(); handleSaveKey(editing ? verifyBeforeSave : true); }
+                  if (editing && !busy.has('save') && e.key === 'Escape') cancelEdit();
                 }}
                 placeholder={editing ? KEY_PREFIX[acc.provider] : t(`${KEY_PREFIX[acc.provider]} 키 붙여넣기`, `Paste ${KEY_PREFIX[acc.provider]} key`)}
                 className={`${editing ? 'w-full px-2.5 py-1.5' : 'min-w-0 flex-1 px-2 py-1'} rounded-[6px] border font-mono text-[11px] outline-none`} style={SUBTLE_CTRL} />
               {editing ? (
                 <div className="flex items-center justify-between gap-2 text-[11px]">
                   <label className="inline-flex cursor-pointer items-center gap-1" style={SECONDARY}>
-                    <input type="checkbox" checked={verifyBeforeSave} onChange={(e) => setVerifyBeforeSave(e.target.checked)} className="accent-[var(--ink)]" />
+                    <input type="checkbox" disabled={busy.has('save')} checked={verifyBeforeSave} onChange={(e) => setVerifyBeforeSave(e.target.checked)} className="accent-[var(--ink)]" />
                     {t('저장 전 연결 검증', 'Verify before saving')}
                   </label>
                   <div className="flex items-center gap-1">
-                    <button type="button" onClick={cancelEdit} className="te-key cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-medium" style={MUTED_KEY}>{t('취소', 'Cancel')}</button>
-                    <button type="button" onClick={() => handleSaveKey(verifyBeforeSave)} disabled={busy === 'save'}
+                    <button type="button" disabled={busy.has('save')} onClick={cancelEdit} className="te-key cursor-pointer rounded-[5px] px-2 py-1 text-[11px] font-medium" style={MUTED_KEY}>{t('취소', 'Cancel')}</button>
+                    <button type="button" onClick={() => handleSaveKey(verifyBeforeSave)} disabled={busy.has('save')}
                       className="te-key-primary inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50">
-                      {busy === 'save' && <Loader2 className="h-3 w-3 animate-spin" />}{t('Keychain 저장', 'Save')}
+                      {busy.has('save') && <Loader2 className="h-3 w-3 animate-spin" />}{t('Keychain 저장', 'Save')}
                     </button>
                   </div>
                 </div>
               ) : (
-                <button type="button" onClick={() => handleSaveKey(true)} disabled={busy === 'save' || !keyDraft.trim()}
+                <button type="button" onClick={() => handleSaveKey(true)} disabled={busy.has('save') || !keyDraft.trim()}
                   className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold disabled:cursor-default disabled:opacity-45">
-                  {busy === 'save' ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <KeyRound className="h-3 w-3" aria-hidden />}{t('저장', 'Save')}
+                  {busy.has('save') ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> : <KeyRound className="h-3 w-3" aria-hidden />}{t('저장', 'Save')}
                 </button>
               )}
             </div>
-            {keyError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{keyError}</ToneChip>}
+            {keyError && <ToneChip tone="warn" className="w-full py-1 font-sans wrap-anywhere">{privacy ? t('API 키 저장/검증에 실패했습니다.', 'Failed to save/verify API key.') : keyError}</ToneChip>}
           </div>
         )}
         {isPinned && (!acc.has_key || editing) && <div className="mt-1.5 flex justify-end">{pinButton}</div>}
@@ -555,11 +557,11 @@ const TurnRow = memo(function TurnRow({
   return (
     <div className="space-y-2.5">
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-[8px] px-3.5 py-2 text-xs leading-relaxed" style={primaryStyle}>{turn.userPrompt}</div>
+        <div className="max-w-[85%] wrap-anywhere rounded-[8px] px-3.5 py-2 text-xs leading-relaxed" style={primaryStyle}>{turn.userPrompt}</div>
       </div>
       <div className={`grid gap-3 ${gridColsFor(turn.results.length)}`}>
         {turn.results.map((r, ri) => (
-          <div key={`${r.account_id}-${ri}`} className="rounded-[9px] border p-3.5" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: r.error ? 'var(--warn-border)' : 'var(--border)' }}>
+          <div key={`${r.account_id}-${ri}`} className="min-w-0 wrap-anywhere rounded-[9px] border p-3.5" style={{ backgroundColor: 'var(--surface-subtle)', borderColor: r.error ? 'var(--warn-border)' : 'var(--border)' }}>
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-dashed pb-2 text-[11px]" style={B_COLOR}>
               <div className="flex flex-wrap items-center gap-1.5">
                 <HardwareLed tone="custom" color={providerMeta(r.provider).dotColor} size="sm" />
@@ -582,7 +584,7 @@ const TurnRow = memo(function TurnRow({
                   <div className="mb-2.5 space-y-2">
                     {r.images.map((src, ii) => (
                       <div key={ii} className="space-y-1.5">
-                        <img src={src} alt={r.text || 'Generated image'} className="max-h-[420px] rounded-[8px] border object-contain" style={B_COLOR} />
+                        <img src={src} alt={r.text || t('생성한 이미지', 'Generated image')} className="max-h-[420px] rounded-[8px] border object-contain" style={B_COLOR} />
                         <button type="button" onClick={() => onDownloadImage(src, turn.id, ii)}
                           className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold">
                           <Download className="h-3 w-3" />{t('이미지 다운로드', 'Download image')}
@@ -623,7 +625,7 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
 
   return (
     <div className="space-y-2.5">
-      <div className="flex justify-end"><div className="max-w-[85%] rounded-[8px] px-3.5 py-2 text-xs leading-relaxed opacity-90" style={primaryStyle}>{run.prompt}</div></div>
+      <div className="flex justify-end"><div className="max-w-[85%] wrap-anywhere rounded-[8px] px-3.5 py-2 text-xs leading-relaxed opacity-90" style={primaryStyle}>{run.prompt}</div></div>
       <div className={`grid gap-3 ${gridColsFor(run.cols)}`}>
         {Array.from({ length: run.cols }, (_, i) => (
           <div key={i} className="te-well flex items-center justify-between rounded-[9px] p-3.5 text-xs">
@@ -640,17 +642,17 @@ const ActiveTurn = memo(function ActiveTurn({ run, ko }: { run: ActiveRunState; 
 });
 
 export const shouldRestorePromptFocus = (modalOpen: boolean, active: EventTarget | null, body: EventTarget) => !modalOpen && (!active || active === body);
-export const studioInput = (value: string, presentationMode: boolean, running = false) => ({ value: presentationMode ? '' : value, readOnly: presentationMode || running });
+export const studioInput = (value: string, masked: boolean, running = false) => ({ value: masked ? '' : value, readOnly: masked || running });
 
 const PromptComposer = memo(function PromptComposer({
-  ko, mode, running, presentationMode, readyCount, hasCodexReady, compareCount, onSubmit, onAbort,
+  ko, mode, running, masked, readyCount, hasCodexReady, compareCount, onSubmit, onAbort,
 }: {
-  ko: boolean; mode: StudioMode; running: boolean; presentationMode: boolean; readyCount: number; hasCodexReady: boolean; compareCount: number;
+  ko: boolean; mode: StudioMode; running: boolean; masked: boolean; readyCount: number; hasCodexReady: boolean; compareCount: number;
   onSubmit: (text: string) => Promise<boolean>; onAbort: () => void;
 }) {
   const t = tr(ko);
   const [draft, setPrompt] = useState('');
-  const prompt = studioInput(draft, presentationMode, running);
+  const prompt = studioInput(draft, masked, running);
   const guard = useComposerGuard();
   const [sendKey] = useComposerSendKey();
   const keyName = sendKeyLabel(sendKey);
@@ -660,12 +662,12 @@ const PromptComposer = memo(function PromptComposer({
   useEffect(() => {
     const finished = wasRunningRef.current && !running;
     wasRunningRef.current = running;
-    if (!finished || presentationMode) return;
+    if (!finished || masked) return;
     const timer = window.setTimeout(() => {
       if (shouldRestorePromptFocus(isModalOpen(), document.activeElement, document.body)) textareaRef.current?.focus();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [running, presentationMode]);
+  }, [running, masked]);
 
   const submit = async () => {
     const text = prompt.value.trim();
@@ -689,7 +691,7 @@ const PromptComposer = memo(function PromptComposer({
       <textarea ref={textareaRef} rows={2} {...prompt} onChange={(e) => setPrompt(e.target.value)}
         onKeyDown={(e) => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); void submit(); } }}
         disabled={disabled} placeholder={placeholder}
-        className="min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none disabled:opacity-50" style={INK} />
+        className="min-h-[44px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-1 text-xs leading-relaxed outline-none disabled:opacity-50" style={INK} />
       <SendKeyToggle ko={ko} compact className="mb-1" />
       {/* A distinct key lets focus return to the body when Stop disappears. */}
       {running ? (
@@ -752,7 +754,7 @@ const ProxySnippetsCard = memo(function ProxySnippetsCard({
     <div className="bento-card p-4 sm:p-5 lg:col-span-3">
       <div className="flex flex-wrap items-start justify-between gap-2.5 border-b border-dashed pb-3" style={B_COLOR}>
         <div>
-          <span className="te-label">LOCAL PROXY · ENDPOINTS</span>
+          <span className="te-label">{t('로컬 프록시 · 엔드포인트', 'LOCAL PROXY · ENDPOINTS')}</span>
           <h2 className="mt-1 flex items-center gap-1.5 text-xs font-semibold"><Terminal className="h-3.5 w-3.5" />{t('로컬 통합 프록시 · 외부 앱/에이전트 연결', 'Local Auto-Rotating Proxy · External Tools')}</h2>
           <p className="mt-0.5 text-[11px]" style={MUTED}>{t('127.0.0.1 로컬 전용 · 실제 API 키 대신 nocap이 만료 임박 순으로 자동 로테이션 및 429 페일오버합니다.', 'Localhost-only · nocap injects Keychain keys in expiry-first order with automatic 429 failover.')}</p>
         </div>
@@ -785,7 +787,7 @@ const RecentCallsCard = memo(function RecentCallsCard({ calls, ko, privacy }: { 
   return (
     <div className="bento-card p-4 sm:p-5 lg:col-span-2">
       <div className="border-b border-dashed pb-3" style={B_COLOR}>
-        <span className="te-label">TELEMETRY · CALL LOG</span>
+        <span className="te-label">{t('사용 통계 · 호출 기록', 'TELEMETRY · CALL LOG')}</span>
         <h2 className="mt-1 text-xs font-semibold">{t('최근 API 크레딧 호출 로그', 'Recent API Credit Calls')}</h2>
         <p className="mt-0.5 text-[11px]" style={MUTED}>{t('스튜디오 · 로컬 프록시 · 세션 API 모드 · 봇 호출 집계 (프롬프트 미저장)', 'Tracked across Studio, Local Proxy, API-mode sessions and bots (no prompts saved)')}</p>
       </div>
@@ -876,7 +878,7 @@ export default function ApiStudioView({
   const [status, setStatus] = useState<ApiCreditsStatusResponse | null>(() => cachedStatus);
   const [loading, setLoading] = useState(() => !cachedStatus);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const balanceNotice = balanceLoadNotice(loadError, !!status, ko);
+  const balanceNotice = balanceLoadNotice(privacy && loadError ? t('API 크레딧 상태를 불러오지 못했습니다.', 'Failed to load API credit status.') : loadError, !!status, ko);
   const [refreshing, setRefreshing] = useState(false);
   const [loadedStatusSeq, setLoadedStatusSeq] = useState(0);
   const [fetchedBrowsers, setFetchedBrowsers] = useState<InstalledBrowser[]>(() => cachedBrowsers ?? []);
@@ -891,7 +893,8 @@ export default function ApiStudioView({
   const [webSearch, setWebSearch] = useState(false);
   const [showSystem, setShowSystem] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState('');
-  const system = studioInput(systemPrompt, presentationMode);
+  const maskConversation = privacy || presentationMode;
+  const system = studioInput(systemPrompt, maskConversation);
   const [compareProviders, setCompareProviders] = useState<ProviderKind[]>([...PROVIDERS]);
   const [imageSize, setImageSize] = useState<ImageSize>('1024x1024');
   const [imageQuality, setImageQuality] = useState<ImageQuality>('medium');
@@ -1164,8 +1167,8 @@ export default function ApiStudioView({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <HardwareLed tone="signal" size="sm" />
-              <span className="te-label">03 · API CREDIT ROUTER</span>
-              <ToneChip tone="ok"><ShieldCheck className="h-3 w-3" aria-hidden />macOS Keychain</ToneChip>
+              <span className="te-label">{t('03 · API 크레딧 라우터', '03 · API CREDIT ROUTER')}</span>
+              <ToneChip tone="ok"><ShieldCheck className="h-3 w-3" aria-hidden />{t('macOS 키체인', 'macOS Keychain')}</ToneChip>
             </div>
             <h1 className="mt-1.5 flex items-center gap-2 text-[15px] font-semibold tracking-tight">
               <Sparkles className="h-4 w-4 shrink-0" style={INK} aria-hidden />
@@ -1224,7 +1227,7 @@ export default function ApiStudioView({
         <div className="mt-5">
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="te-label">VAULT</span>
+              <span className="te-label">{t('금고', 'VAULT')}</span>
               <h2 className="text-xs font-semibold" style={SECONDARY}>{t('계정별 API 키 금고 · 소진 우선순위 (만료 임박 순)', 'Account API Key Vault · Burn Priority (Soonest Expiry First)')}</h2>
             </div>
             {loading && <Loader2 role="status" aria-label={t('불러오는 중', 'Loading')} className="h-3.5 w-3.5 animate-spin" style={MUTED} />}
@@ -1255,7 +1258,7 @@ export default function ApiStudioView({
               label: <><span className="font-mono-num opacity-75">{code}</span><Icon className="size-3.5" />{label}</>,
             }))} />
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-xs">
             {mode === 'chat' && (
               <>
                 <select aria-label={t('라우팅 계정', 'Routing account')} value={selectedRoute} onChange={(e) => setSelectedRoute(e.target.value)} className={`${C_SEL} font-medium`} style={SUBTLE_CTRL}>
@@ -1297,10 +1300,10 @@ export default function ApiStudioView({
             )}
             {mode === 'image' && (
               <>
-                <select aria-label="Image size" value={imageSize} onChange={(e) => setImageSize(e.target.value as ImageSize)} className={`${C_SEL} font-mono`} style={SUBTLE_CTRL}>
+                <select aria-label={t('이미지 크기', 'Image size')} value={imageSize} onChange={(e) => setImageSize(e.target.value as ImageSize)} className={`${C_SEL} font-mono`} style={SUBTLE_CTRL}>
                   {IMAGE_SIZES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
                 </select>
-                <select aria-label="Image quality" value={imageQuality} onChange={(e) => setImageQuality(e.target.value as ImageQuality)} className={C_SEL} style={SUBTLE_CTRL}>
+                <select aria-label={t('이미지 품질', 'Image quality')} value={imageQuality} onChange={(e) => setImageQuality(e.target.value as ImageQuality)} className={C_SEL} style={SUBTLE_CTRL}>
                   {IMAGE_QUALITIES.map(([id, k, e]) => <option key={id} value={id}>{t(k, e)} (~${imagePrice(id, imageSize)})</option>)}
                 </select>
               </>
@@ -1311,7 +1314,7 @@ export default function ApiStudioView({
                 {t('시스템 지시', 'System')}{system.value.trim() ? ' •' : ''}
               </button>
             )}
-            {!presentationMode && turns.length > 0 && (
+            {!maskConversation && turns.length > 0 && (
               <button type="button" onClick={() => setTurns([])} className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2 py-1.5 text-[11px] font-medium" style={MUTED_KEY}>
                 <RotateCcw className="h-3 w-3" />{t('비우기', 'Clear')}
               </button>
@@ -1328,8 +1331,10 @@ export default function ApiStudioView({
         )}
 
         <div className="mt-4 space-y-4">
-          {presentationMode ? (
-            <p className="te-well rounded-[9px] px-4 py-8 text-center text-xs" style={SECONDARY}>{t('데모 모드에서는 대화와 입력 내용이 숨겨집니다.', 'Conversation and drafts are hidden in demo mode.')}</p>
+          {maskConversation ? (
+            <p className="te-well rounded-[9px] px-4 py-8 text-center text-xs" style={SECONDARY}>{presentationMode
+              ? t('데모 모드에서는 대화와 입력 내용이 숨겨집니다.', 'Conversation and drafts are hidden in demo mode.')
+              : t('대화를 보고 입력하려면 프라이버시 모드를 꺼 주세요.', 'Turn off privacy mode to view and edit this conversation.')}</p>
           ) : turns.length === 0 && !activeRun ? (
             <div className="te-well rounded-[9px] border-dashed px-4 py-8 text-center">
               {readyAccounts.length === 0 ? (
@@ -1347,7 +1352,7 @@ export default function ApiStudioView({
                     {quickPrompts.map((q, i) => (
                       <button key={i} type="button" onClick={() => void handleRun(q)} disabled={running}
                         className="te-key cursor-pointer rounded-[7px] px-3 py-2 text-left text-xs leading-snug disabled:opacity-50">
-                        <span className="te-label block">PRESET 0{i + 1}</span>
+                        <span className="te-label block">{t('예시', 'PRESET')} 0{i + 1}</span>
                         <span className="mt-0.5 block font-medium" style={INK}>{q}</span>
                       </button>
                     ))}
@@ -1362,12 +1367,12 @@ export default function ApiStudioView({
               <div ref={transcriptEndRef} />
             </div>
           )}
-          <PromptComposer ko={ko} mode={mode} running={running} presentationMode={presentationMode} readyCount={readyAccounts.length} hasCodexReady={hasCodexReady} compareCount={activeCompareProviders.length} onSubmit={handleRun} onAbort={handleAbort} />
+          <PromptComposer ko={ko} mode={mode} running={running} masked={maskConversation} readyCount={readyAccounts.length} hasCodexReady={hasCodexReady} compareCount={activeCompareProviders.length} onSubmit={handleRun} onAbort={handleAbort} />
         </div>
       </section>
 
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-        <ProxySnippetsCard ko={ko} privacy={privacy} openaiProxyUrl={openaiProxyUrl} anthropicProxyUrl={anthropicProxyUrl} proxyToken={status?.proxy_token} onCopyError={handleCopyError} />
+        <ProxySnippetsCard ko={ko} privacy={privacy} openaiProxyUrl={openaiProxyUrl} anthropicProxyUrl={anthropicProxyUrl} proxyToken={presentationMode ? undefined : status?.proxy_token} onCopyError={handleCopyError} />
         <RecentCallsCard calls={recentCalls} ko={ko} privacy={privacy} />
       </section>
     </main>

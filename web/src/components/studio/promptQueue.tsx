@@ -125,7 +125,8 @@ function readStoredDrafts(): StoredDrafts {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [key, value] of Object.entries(raw)) {
       const d = value as Partial<StoredDraft> | null, text = typeof d?.text === 'string' ? d.text : '', queued = typeof d?.queued === 'string' ? d.queued : '';
       const owner = typeof d?.owner === 'string' ? d.owner : undefined;
-      if (text || queued) out[key] = { text, ...(d?.private === true ? { private: true } : {}), ...queueFields(queued, owner) };
+      // Old drafts did not distinguish ordinary typing from text entered entirely in privacy mode.
+      if (text || queued) out[key] = { text, private: !!text && d?.private !== false, ...queueFields(queued, owner) };
     }
   } catch { /* unreadable storage: start empty */ }
   return out;
@@ -143,7 +144,7 @@ function writeStoredDrafts(prev: StoredDrafts, next: StoredDrafts) {
     const text = typed && (n?.text || (d?.text ?? '') === (p?.text ?? '')) ? n : d;
     const queue = !sameQueue(p, n) && (n?.queued || sameQueue(d, p)) ? n : d;
     delete disk[k];
-    if (text?.text || queue?.queued) disk[k] = { text: text?.text ?? '', ...(text?.private ? { private: true } : {}), ...queueFields(queue?.queued, queue?.owner) };
+    if (text?.text || queue?.queued) disk[k] = { text: text?.text ?? '', ...(text?.text ? { private: !!text.private } : {}), ...queueFields(queue?.queued, queue?.owner) };
   }
   const entries = Object.entries(disk).slice(-MAX_DRAFTS);
   try { if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries))); else localStorage.removeItem(DRAFTS_KEY); } catch { /* storage full or blocked */ }
@@ -228,7 +229,6 @@ export function useDraftUpdater(setDraft: DraftUpdate): DraftUpdate {
 export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts: Record<string, boolean>, queued: QueuedTurns, paused: boolean) {
   const saved = useRef<StoredDrafts | null>(null), latest = useRef({ drafts, privateDrafts, queued, paused });
   saved.current ??= savedHere();
-  useLayoutEffect(() => { latest.current = { drafts, privateDrafts, queued, paused }; });
   const flush = useCallback(() => {
     const now = latest.current; if (now.paused) return;
     const next: StoredDrafts = {};
@@ -238,8 +238,18 @@ export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts
     }
     writeStoredDrafts(saved.current ?? {}, next); saved.current = lastSaved = next;
   }, []);
+  useLayoutEffect(() => {
+    // Save the editable view before Demo cancels its pending debounce.
+    if (paused && !latest.current.paused) flush();
+    latest.current = { drafts, privateDrafts, queued, paused };
+  });
   useEffect(() => { if (paused) return; const t = window.setTimeout(flush, 300); return () => clearTimeout(t); }, [drafts, privateDrafts, queued, paused, flush]);
-  useEffect(() => { queuesAreCurrent = true; window.addEventListener('pagehide', flush); return () => { window.removeEventListener('pagehide', flush); flush(); }; }, [flush]);
+  useEffect(() => {
+    if (paused) return;
+    queuesAreCurrent = true;
+    window.addEventListener('pagehide', flush);
+    return () => { window.removeEventListener('pagehide', flush); flush(); };
+  }, [flush, paused]);
 }
 
 /* ---------- Recently closed panes (⌘⇧T) ---------- */
@@ -247,7 +257,7 @@ export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts
 const CLOSED_KEY = 'nocap-sessions-closed-mru', MAX_CLOSED = 15;
 export interface ClosedPane { key: string; pane: 'a' | 'b' }
 
-function readClosed(): ClosedPane[] {
+export function readClosed(): ClosedPane[] {
   try {
     const raw: unknown = JSON.parse(sessionStorage.getItem(CLOSED_KEY) || '[]');
     return Array.isArray(raw) ? raw.flatMap((e): ClosedPane[] => (typeof e?.key === 'string' && e.key ? [{ key: e.key, pane: e.pane === 'b' ? 'b' : 'a' }] : [])).slice(-MAX_CLOSED) : [];

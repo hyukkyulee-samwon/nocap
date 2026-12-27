@@ -2178,6 +2178,20 @@ pub(crate) fn remove_verified_worktree_force(
     }
 }
 
+// The CLI can commit changes itself. A merge would carry the entire history,
+// even if a later commit removed a file excluded from the review.
+fn check_bot_commits(dir: &Path, base: &str, branch: &str) -> Result<(), String> {
+    let range = format!("refs/heads/{base}..refs/heads/{branch}");
+    let paths: Vec<_> = GIT_DIFF_SENSITIVE_EXCLUDES.iter()
+        .map(|p| p.replace(",exclude,", ",")).collect();
+    let mut args = vec!["rev-list", "--full-history", "-1", &range, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    if !run_git_checked(dir, &args).map_err(|_| "worktree_inspection_failed")?.trim().is_empty() {
+        return Err("worktree_sensitive_commit".into());
+    }
+    Ok(())
+}
+
 /// Verifies `<wt_path>/.git` exact bytes and auto-stages & commits non-sensitive dirty edits
 /// and merges the resulting HEAD without discarding excluded edits on a failed merge.
 #[optimize(size)]
@@ -2206,7 +2220,7 @@ pub(super) fn merge_verified_worktree_into_base(
     )
     .ok_or_else(|| "worktree_dirty: git status failed".to_owned())?;
     if status_out.lines().all(|l| l.trim().is_empty()) {
-        return worktree::merge_worktree_into_base(&canon_wt, None).map(|out| out.message);
+        return worktree::merge_worktree_with_check(&canon_wt, None, check_bot_commits).map(|out| out.message);
     }
 
     let (_, _, slug) = resolve_nocap_worktree_entry(&canon_wt).ok_or("not_a_nocap_worktree")?;
@@ -2262,7 +2276,7 @@ pub(super) fn merge_verified_worktree_into_base(
     )
     .ok_or_else(|| "worktree_dirty: git status failed after commit".to_owned())?;
     if remaining.trim().is_empty() {
-        return worktree::merge_worktree_into_base(&canon_wt, Some(&base)).map(|out| out.message);
+        return worktree::merge_worktree_with_check(&canon_wt, Some(&base), check_bot_commits).map(|out| out.message);
     }
     let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--", "."];
     status_args.extend_from_slice(GIT_DIFF_SENSITIVE_EXCLUDES);
@@ -2276,7 +2290,7 @@ pub(super) fn merge_verified_worktree_into_base(
     // The harness requires a clean source. Merge a clean checkout of this HEAD
     // and leave the original intact until the entire merge has succeeded.
     let clean = create_worktree(canon_wt.to_str().ok_or("worktree_not_found")?, Some("bot-merge"))?;
-    let result = worktree::merge_worktree_into_base(Path::new(&clean.path), Some(&base));
+    let result = worktree::merge_worktree_with_check(Path::new(&clean.path), Some(&base), check_bot_commits);
     let _ = remove_worktree_force(&clean.path);
     result.map(|out| out.message)
 }
@@ -3405,6 +3419,32 @@ echo "done editing"
         run_git_checked(&repo, &["add", "."]).unwrap();
         worktree::fixture_snapshot(&repo, "init");
         repo
+    }
+
+    #[test]
+    fn bot_merge_cannot_import_sensitive_files_hidden_from_review_in_an_earlier_commit() {
+        let dir = TempDir::new("bot-committed");
+        let repo = review_repo(&dir);
+        let before = git_rev_parse_head(&repo).unwrap();
+        let wt = create_worktree(repo.to_str().unwrap(), None).unwrap();
+        let path = Path::new(&wt.path);
+        let gitfile = capture_worktree_gitfile(path).unwrap();
+        fs::write(path.join(".env"), "private fixture").unwrap();
+        fs::write(path.join("fix.txt"), "visible fix").unwrap();
+        run_git_checked(path, &["add", "-f", ".env", "fix.txt"]).unwrap();
+        worktree::fixture_snapshot(path, "cli change");
+        for removed in [false, true] {
+            if removed {
+                run_git_checked(path, &["rm", ".env"]).unwrap();
+                worktree::fixture_snapshot(path, "remove local file");
+            }
+            let review = inspect_worktree_changes(path, &before);
+            assert!(review.diff_text.contains("visible fix") && !review.diff_text.contains("private fixture"));
+            assert_eq!(merge_verified_worktree_into_base(path, Some(&gitfile), "run1").unwrap_err(),
+                "worktree_sensitive_commit");
+            assert_eq!(git_rev_parse_head(&repo).unwrap(), before);
+            assert!(path.join("fix.txt").is_file());
+        }
     }
 
     #[test]

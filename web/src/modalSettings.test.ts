@@ -80,6 +80,27 @@ describe('Vault', () => {
     }
   });
 
+  test('reopening a slow Vault session after enabling redaction reads the masked transcript', async () => {
+    const original = globalThis.fetch;
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    let reads = 0;
+    try {
+      globalThis.fetch = async (_, init) => {
+        if (init?.method === 'PATCH') return Response.json({ redact_secrets: true });
+        return ++reads === 1 ? pending : Response.json({ turns: [{ text: 'masked' }] });
+      };
+      const before = api.getVaultSession('codex:slow');
+      await api.updateVaultSettings({ redact_secrets: true });
+      const after = api.getVaultSession('codex:slow');
+      finish(Response.json({ turns: [{ text: 'unmasked' }] }));
+      await before;
+      expect((await after).turns[0].text).toBe('masked');
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   test('private Vault masks recent chats, search hits and opened records in both languages and hides paths on both tabs', () => {
     const dir = '/Users/example/private';
     const session: VaultSessionRecord = {
@@ -109,7 +130,7 @@ describe('Vault', () => {
         if (view === 'months') expect(hidden.includes(marker)).toBe(true);
         else {
           expect(hidden.includes(lang === 'ko' ? 'Codex 대화' : 'Codex chat')).toBe(true);
-          expect(hidden.includes('workspace')).toBe(true);
+          expect(hidden.includes(lang === 'ko' ? '워크스페이스' : 'workspace')).toBe(true);
           expect(visible.includes('alpha')).toBe(true);
         }
       }
@@ -288,6 +309,14 @@ describe('Settings', () => {
     const available = { ...failed, update_available: true };
     expect(updateCheckFailed(available)).toBe(false);
     expect(settingsHtml({ updateStatus: available }).includes('Update available')).toBe(true);
+  });
+
+  test('a newer release without a compatible download explains the problem in either language', () => {
+    const updateStatus = { ...failed, latest_version: '9.0', last_error: 'No compatible download for this Mac. / 이 Mac과 호환되는 다운로드 파일이 없습니다.' };
+    const en = settingsHtml({ updateStatus, lang: 'en', privacy: true });
+    const ko = settingsHtml({ updateStatus, lang: 'ko', privacy: true });
+    expect(en.includes('No compatible download') && !en.includes('Up to date')).toBe(true);
+    expect(ko.includes('호환되는 다운로드') && !ko.includes('No compatible download')).toBe(true);
   });
 
   test('private update errors hide paths in both text and tooltips', () => {

@@ -23,6 +23,6 @@ Tasks include `coding`, `agent`, `refactoring`, `reasoning`, and `writing`. Cook
 - `nocap api status` shows API credits and expiry. Keep `nocap api env` output private.
 - `nocap vault status` checks the local vault. Use `nocap vault sync` only when requested.
 - `nocap status` shows all quotas and upcoming deadlines. `nocap refresh` syncs quotas and updates Cook Order.
-- `nocap perks [--country CODE] [--json]` lists regional subscription benefits. `nocap skill` prints the installed guide.
+- `nocap perks [--country CODE] [--json]` lists regional subscription benefits. `nocap skill` prints a CLI command guide.
 
 If the CLI is unavailable, request Cook Order from `http://127.0.0.1:4747/api/cook`. Never expose credentials or read the private account store.

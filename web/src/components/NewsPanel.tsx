@@ -3,11 +3,13 @@ import { AlertTriangle, ExternalLink, Plus, RefreshCw, Trash2, X } from 'lucide-
 import type { NewsSnapshot, PromoEvent, ProviderKind, UpcomingGlobalReset } from '../types';
 import { TEXT, tr, type Lang } from '../i18n';
 import { Countdown, formatShortDate, formatUserFriendlyError, providerMeta, RelativeTime, ticker } from '../utils';
+import { notificationMasker } from './modalShared';
 import { HardwareLed, LedMeter, SegmentedControl, ToneChip } from './InstrumentPrimitives';
 
 interface Props {
   news: NewsSnapshot;
   promos: PromoEvent[];
+  accountLabels?: string[];
   lang: Lang;
   privacy: boolean;
   refreshing: boolean;
@@ -95,13 +97,14 @@ export function watchlist(lang: Lang): { provider: ProviderKind; label: string; 
   ];
 }
 
-const inputCls = 'rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]';
+const inputCls = 'min-w-0 rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--ink)]';
 
 export const NewsPanel = memo(function NewsPanel({
-  news, promos, lang, privacy, refreshing, onRefreshNews, onAddPromo, onDeletePromo,
+  news, promos, accountLabels, lang, privacy, refreshing, onRefreshNews, onAddPromo, onDeletePromo,
 }: Props) {
   const txt = TEXT[lang];
   const t = tr(lang);
+  const promoText = useMemo(() => privacy ? notificationMasker(accountLabels ?? []) : (s: string) => s, [privacy, accountLabels]);
   const stored = useSyncExternalStore(editor.subscribe, editor.snapshot, editor.snapshot);
   const [open, setOpen] = useState(() => !!stored && !privacy);
   const [tab, setTab] = useState<'feed' | 'watchlist' | 'promos'>(() => open ? 'promos' : 'feed');
@@ -320,10 +323,10 @@ export const NewsPanel = memo(function NewsPanel({
                   <option value="claude">Claude</option>
                 </select>
                 <select value={eventType} onChange={e => editor.update({ eventType: e.target.value }, privacy)} className={inputCls}>
-                  <option value="free_reset">Free Reset</option>
-                  <option value="double_quota">2x Promo</option>
-                  <option value="off_peak">Off-Peak</option>
-                  <option value="policy_change">Policy</option>
+                  <option value="free_reset">{t('무료 리셋', 'Free Reset')}</option>
+                  <option value="double_quota">{t('2배 프로모션', '2x Promo')}</option>
+                  <option value="off_peak">{t('비혼잡 시간대', 'Off-Peak')}</option>
+                  <option value="policy_change">{t('정책 변경', 'Policy')}</option>
                 </select>
               </div>
               <input
@@ -351,9 +354,9 @@ export const NewsPanel = memo(function NewsPanel({
             <div className="divide-y divide-[var(--border)]">
               {promos.map(p => (
                 <div key={p.id} className="flex items-start justify-between gap-2 py-2 first:pt-0 last:pb-0">
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">{p.title}</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{p.description}</div>
+                  <div className="min-w-0 wrap-anywhere">
+                    <div className="text-xs font-semibold">{promoText(p.title)}</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--ink-secondary)]">{promoText(p.description)}</div>
                     {p.expires_at && <div className="mt-0.5 font-mono-num text-[11px] text-[var(--ink-muted)]">{formatShortDate(p.expires_at, lang, true)}</div>}
                   </div>
                   <button

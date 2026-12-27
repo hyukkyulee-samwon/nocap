@@ -8,7 +8,7 @@ import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { attachmentKindLabel, formatAttachmentSize, inferAttachmentKind } from './ComposerExtras';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
 import { isChangePhase, phaseOf, type Phase } from './itemPhase';
-import { TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
+import { AnonymousTimeline, TapeAnchor, type TapeSelection } from './PunchedTapeStrip';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
 const card = 'min-w-0 rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)]';
@@ -275,6 +275,15 @@ function useHistoryWindow(length: number, targetRow = -1, idAt: (i: number) => s
   return [start, more] as const;
 }
 
+export function PrivateTranscript({ items, selected, ko = false }: { ko?: boolean; items: ChatItem[]; selected?: TapeSelection }) {
+  const target = selected ? items.findIndex(it => it.id === selected.id) : -1;
+  const [start, more] = useHistoryWindow(items.length, target, i => items[i].id);
+  return <>
+    {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => more(WINDOW_STEP)} onAll={() => more(start)}/>}
+    <AnonymousTimeline ko={ko} items={start ? items.slice(start) : items} selected={selected} offset={start}/>
+  </>;
+}
+
 export const Transcript = memo(function Transcript({ messages, provider, ko, redacted, streaming }: {
   messages: SessionMessage[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean;
 }) {
@@ -519,7 +528,7 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
     {/* A click inside keeps the agent open: folding it later would unmount what was opened there. */}
     {content}{hasChildren && <div className="space-y-2" onClickCapture={() => setChoice(true)}>{children}</div>}
     {(item.kind === 'tool_call' || item.kind === 'subagent') && item.metadata != null && <div>
-      <button type="button" aria-expanded={raw} onClick={() => setRaw(v => !v)} className="rounded px-1 text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]">Raw</button>
+      <button type="button" aria-expanded={raw} onClick={() => setRaw(v => !v)} className="rounded px-1 text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]">{L(ko, 'Raw', '원문')}</button>
       {raw && <pre className="mt-1 max-h-60 overflow-auto rounded-lg border border-[var(--chat-card-border)] bg-[var(--chat-code-bg)] p-2 font-mono text-[10.5px] text-[var(--ink-secondary)]">{JSON.stringify(item.metadata, null, 2)}</pre>}
     </div>}
   </Step>;

@@ -117,11 +117,13 @@ impl CodexSupervisor {
     fn current_key(&self, m: &HarnessManager) -> Option<String> {
         cache_key(binary_fingerprint(&self.bin).as_ref(), self.login(m))
     }
-    fn cached_models(&self, m: &HarnessManager) -> Option<Vec<ModelOption>> {
+    fn cached_models(&self, m: &HarnessManager, allow_expired: bool) -> Option<Vec<ModelOption>> {
         self.cache_file(m)?;
         let key = self.current_key(m)?;
-        let models = lock(&self.cached).as_ref()
-            .filter(|c| c.key == key && (0..MODELS_TTL_SECS).contains(&c.age()))?.models.clone();
+        let models = lock(&self.cached).as_ref().filter(|c| {
+            let age = c.age();
+            c.key == key && age >= 0 && (allow_expired || age < MODELS_TTL_SECS)
+        })?.models.clone();
         lock(&self.catalog).clone_from(&models);
         Some(models)
     }
@@ -237,7 +239,11 @@ impl CodexSupervisor {
             *lock(&self.spawned_auth) = login;
             Ok(p)
         }).await.clone();
-        if result.is_ok() { self.touch(); } else { self.forget_models(m); }
+        match &result {
+            Ok(_) => self.touch(),
+            Err(e) if matches!(e.as_str(), "rpc_timeout" | "write_timeout") => {}
+            Err(_) => self.forget_models(m),
+        }
         result
     }
     async fn models(&self, m: &HarnessManager) -> Result<Vec<ModelOption>> {
@@ -274,17 +280,27 @@ impl CodexSupervisor {
         (cap.slash_commands, cap.slash_command_entries) =
             command_catalog(Provider::Codex, m.inner.workspace_home.clone(), Vec::new()).await;
         offer_side(&mut cap);
-        let cached = if force || self.live().is_some() { None } else { self.cached_models(m) };
+        // After a failed handshake an unforced probe must also retry, even if the saved list is recent.
+        let retry = lock(&self.current).get().is_some_and(|r| r.is_err());
+        let cached = if force || retry || self.live().is_some() { None } else { self.cached_models(m, false) };
         let models = match cached { Some(models) => Ok(models), None => self.models(m).await };
-        match models {
-            Err(e) => { self.forget_models(m); unavailable(cap, e) }
-            Ok(models) => {
-                cap.models = models;
-                cap.approval_policies = APPROVAL_POLICIES.map(String::from).to_vec();
-                cap.sandbox_modes = SANDBOX_MODES.map(String::from).to_vec();
-                cap
+        cap.models = match models {
+            Ok(models) => models,
+            Err(e) if matches!(e.as_str(), "rpc_timeout" | "write_timeout") => {
+                // A slow process says nothing about the saved list. Still require the same binary and login.
+                cap.models_stale = true;
+                match self.cached_models(m, true) {
+                    Some(saved) => saved,
+                    // A slow model/list need not disable a working app-server, even on first use.
+                    None if self.live().is_some() => Vec::new(),
+                    None => return unavailable(cap, e),
+                }
             }
-        }
+            Err(e) => { self.forget_models(m); return unavailable(cap, e); }
+        };
+        cap.approval_policies = APPROVAL_POLICIES.map(String::from).to_vec();
+        cap.sandbox_modes = SANDBOX_MODES.map(String::from).to_vec();
+        cap
     }
 }
 fn offer_side(cap: &mut ProviderCapabilities) {
@@ -1504,6 +1520,44 @@ done
             assert!(f.goes_live(false).await, "{case}");
             assert!(!f.goes_live(false).await, "{case}: the new list was saved");
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_model_list_does_not_disable_an_initialized_codex() {
+        let f = FakeCodex::new();
+        let p = f.m.inner.codex.connection(&f.m).await.unwrap();
+        std::fs::write(f.dir.join("mute"), "").unwrap();
+        f.m.set_rpc_timeout(Duration::from_millis(300));
+        let cap = probe_with(&f.m, false).await;
+        assert!(cap.available && cap.models_stale && cap.models.is_empty());
+        std::fs::remove_file(f.dir.join("mute")).unwrap();
+        f.m.set_rpc_timeout(RPC_TIMEOUT);
+        let fresh = probe_with(&f.m, false).await;
+        assert!(fresh.available && !fresh.models_stale && fresh.models.len() == 2);
+        assert!(Arc::ptr_eq(&p, &f.m.inner.codex.live().unwrap()));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_saved_models_only_for_the_same_codex_login() {
+        let f = FakeCodex::new();
+        f.log_in("a", "1");
+        assert!(f.goes_live(false).await);
+        let m = f.restarted();
+        m.set_rpc_timeout(Duration::from_millis(300));
+        std::fs::write(f.dir.join("mute"), "").unwrap();
+        let slow = probe_with(&m, true).await;
+        assert!(slow.available && slow.models_stale && f.saved_models().exists());
+        assert_eq!(slow.models.len(), 2);
+        f.log_in("b", "2");
+        let changed = probe_with(&m, true).await;
+        assert!(!changed.available && changed.models.is_empty() && changed.models_stale);
+        std::fs::remove_file(f.dir.join("mute")).unwrap();
+        m.set_rpc_timeout(RPC_TIMEOUT);
+        f.log_in("a", "3");
+        let fresh = probe_with(&m, false).await;
+        assert!(fresh.available && !fresh.models_stale && m.inner.codex.live().is_some());
+        m.shutdown().await;
     }
 
     #[tokio::test]

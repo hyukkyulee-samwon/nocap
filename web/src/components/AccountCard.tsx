@@ -396,7 +396,7 @@ export const AccountCard = memo(function AccountCard({
               <div className="absolute right-0 top-8 z-20 w-48 overflow-hidden rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface)] py-1 text-xs shadow-xl">
                 {([
                   ...(isClaude ? [[t('전용 Claude 앱 열기 (독립 프로필)', 'Open Dedicated Claude App'), <AppWindow key="c" className="h-3 w-3 shrink-0 opacity-65" />, () => actions.onOpenClaudeApp(account), false] as const] : []),
-                  [browserLabel ? `${browserLabel} Usage` : t('공식 Usage 열기', 'Open Usage'), <ExternalLink key="u" className="h-3 w-3 opacity-65" />, () => actions.onOpenUsage(account), false] as const,
+                  [browserLabel ? t(`${browserLabel} 사용량`, `${browserLabel} Usage`) : t('공식 사용량 페이지 열기', 'Open Usage'), <ExternalLink key="u" className="h-3 w-3 opacity-65" />, () => actions.onOpenUsage(account), false] as const,
                   [t('계정 설정 편집', 'Edit account'), <Settings2 key="e" className="h-3 w-3 opacity-65" />, () => actions.onEdit(account), false] as const,
                   [t('계정 삭제', 'Delete account'), <Trash2 key="d" className="h-3 w-3" />, () => actions.onDelete(account), true] as const,
                 ]).map(([label, icon, run, danger]) => (

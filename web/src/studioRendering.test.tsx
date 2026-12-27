@@ -1,11 +1,13 @@
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ChatItem, ProviderCapabilities, ProviderKind, RemoteStatus } from './types';
+import { api } from './api';
+import type { ApprovalRequest, ChatItem, ProviderCapabilities, ProviderKind, RemoteStatus } from './types';
 import ChatItemRenderer, { failedPatchMessage } from './components/studio/ChatItemRenderer';
 import ProviderControlsBar, { apiCreditSettings, apiDefaultModel, apiEfforts, codexApiDefault } from './components/studio/ProviderControlsBar';
 import RemotePairingModal, { pairingAfterStatus } from './components/studio/RemotePairingModal';
+import { CommandPalette } from './components/InstrumentPrimitives';
 import ApprovalCard from './components/studio/ApprovalCard';
-import PunchedTapeStrip from './components/studio/PunchedTapeStrip';
+import PunchedTapeStrip, { AnonymousTimeline } from './components/studio/PunchedTapeStrip';
 import { OrcaHerdrSidebar, type ChatRow } from './components/studio/SessionTree';
 import SideChatPanel from './components/studio/SideChatPanel';
 import type { StudioSnapshot } from './components/studio/useHarnessStream';
@@ -18,11 +20,55 @@ interface BunTestApi {
 const bunTestModuleId: string = 'bun:test';
 const { expect, spyOn, test } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
 
+test('in short zoomed windows the command list shrinks and scrolls inside the dialog', () => {
+  const items = Array.from({ length: 30 }, (_, i) => ({ id: String(i), label: '명령 ' + i, group: '앱', onRun() {} }));
+  const html = renderToStaticMarkup(<CommandPalette open lang="ko" items={items} onClose={() => {}}/>);
+  const dialog = html.match(/role="dialog"[^>]*class="([^"]+)"/)?.[1];
+  const list = html.match(/role="listbox"[^>]*class="([^"]+)"/)?.[1];
+  expect(dialog).toContain('max-h-full');
+  expect(dialog).toContain('flex-col');
+  expect(list).toContain('min-h-0');
+  expect(list).toContain('overflow-y-auto');
+  expect(html).toContain('명령 29');
+});
+
 const diff = '--- a/f.ts\n+++ b/f.ts\n@@ -1 +1 @@\n-before\n+after\n';
 const edit: ChatItem = { id: 'edit', role: 'tool', kind: 'file_change', status: 'stopped', diff, text: '', timestamp: '' };
 const command: ChatItem = { id: 'cmd', role: 'tool', kind: 'command', status: 'completed', text: '', timestamp: '' };
 const chat = (items: ChatItem[], ko: boolean, provider: ProviderKind = 'codex') =>
   renderToStaticMarkup(<ChatItemRenderer items={items} provider={provider} ko={ko} streaming={false}/>);
+
+test('the Korean execution tape localizes phases, counts and approvals even when details are private', () => {
+  const tape = renderToStaticMarkup(<PunchedTapeStrip ko presentationMode items={[{ ...edit, status: 'completed' }]} status="idle"
+    approvals={[{ approval_id: 'a', title: 'secret' } as ApprovalRequest]} onSelectItem={() => {}}/>);
+  for (const text of ['실행 테이프 · 1단계 · 파일 1개', '수정', '승인 1']) expect(tape).toContain(text);
+  const timeline = renderToStaticMarkup(<AnonymousTimeline ko items={[{ ...command, kind: 'message', role: 'user', text: 'secret' }, { ...command, id: 'tool' }]}/>);
+  expect(timeline).toContain('입력');
+  expect(timeline).toContain('실행');
+  expect(tape + timeline).not.toContain('secret');
+});
+
+test('a 20,000-row execution tape mounts only recent steps with their original numbers', () => {
+  const items = Array.from({ length: 20_000 }, (_, i) => ({ ...command, id: String(i), title: 'secret' }));
+  items[0] = { ...edit, id: '0', title: 'secret', status: 'completed' };
+  const tape = renderToStaticMarkup(<PunchedTapeStrip presentationMode items={items} status="running" onSelectItem={() => {}}/>);
+  expect(tape).toContain('20000 STEPS · 1 FILE');
+  expect(tape).toContain('20000 · TEST');
+  expect(tape.split('<button').length <= 257).toBe(true);
+  expect(tape).not.toContain('secret');
+});
+
+test('a long history keeps both selected rows reachable and localizes masked worktrees', () => {
+  const cwd = '/secret/' + '긴이름'.repeat(100) + '/.nocap-worktrees/feature';
+  const rows = Array.from({ length: 5000 }, (_, i): ChatRow => ({
+    key: String(i), provider: 'claude', title: 'secret' + i, project: '', cwd, updatedAt: '', time: Date.now(), state: 'idle', approvals: 0,
+  }));
+  const html = renderToStaticMarkup(<OrcaHerdrSidebar rows={rows} ko privacy isSelected={r => r.key === '4999'} isSplit={r => r.key === '4998'}
+    onOpen={() => {}} onOpenNative={() => {}} onOpenSplit={() => {}} onNewChat={() => {}}/>);
+  for (const text of ['워크스페이스', '워크트리', 'aria-current="true"', 'data-split="true"']) expect(html).toContain(text);
+  expect(html).not.toContain('secret');
+  expect(html.split('<li ').length < 20).toBe(true);
+});
 
 test('a busy nested checkout protects every enclosing nocap worktree from cleanup', () => {
   const outer = '/repo/.nocap-worktrees/outer', inner = outer + '/.nocap-worktrees/inner', child = inner + '/.claude/worktrees/child/src';
@@ -239,6 +285,33 @@ test('listener loss or a changed managed URL permanently expires a pending QR', 
   expect(pairingAfterStatus(pending, { ...remote, tunnel_url: undefined })).toBe(pending);
   expect(pairingAfterStatus(pending, { ...remote, tunnel_mode: 'none', tunnel_url: 'https://new.invalid' })).toBe(pending);
   expect(pairingAfterStatus(pending, { ...remote, enabled: false })).toBe(null);
+});
+
+test('a QR only confirms its own phone and expires after replacement or a restart at the same URL', () => {
+  const devices = [phone, { ...phone, device_id: 'other' }, { ...phone, device_id: 'mine' }];
+  expect(pairingAfterStatus(pending, { ...remote, devices, pairings: { invite: null } })).toBe(pending);
+  expect(pairingAfterStatus(pending, { ...remote, devices, pairings: { replacement: 'other' } })).toBe('expired');
+  expect(pairingAfterStatus(pending, { ...remote, pairings: {} })).toBe('expired');
+  expect(pairingAfterStatus(pending, { ...remote, devices, pairings: { invite: 'mine' } })).toEqual({ ...pending, joinedId: 'mine' });
+});
+
+test('the first poll after creating a QR cannot reuse a request from before creation', async () => {
+  const original = globalThis.fetch;
+  let resolve!: (value: Response) => void;
+  const old = new Promise<Response>(done => { resolve = done; });
+  let gets = 0;
+  try {
+    globalThis.fetch = async (_, init) => {
+      if (init?.method === 'POST') return Response.json(pending.invite);
+      return ++gets === 1 ? old : Response.json({ ...remote, pairings: { invite: null } });
+    };
+    const before = api.getRemoteStatus();
+    await api.createRemotePairing({});
+    const after = api.getRemoteStatus();
+    resolve(Response.json({ ...remote, pairings: {} }));
+    expect((await before).pairings).toEqual({});
+    expect(pairingAfterStatus(pending, await after)).toBe(pending);
+  } finally { globalThis.fetch = original; }
 });
 
 test('a newly detected device takes precedence over tunnel changes and stays paired until removed', () => {

@@ -40,7 +40,7 @@ impl WsHeartbeat {
         }
     }
 }
-const HELLO_BUDGET: Duration = Duration::from_millis(750);
+pub(super) const HELLO_BUDGET: Duration = Duration::from_millis(750);
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
 const REMOTE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(1_500);

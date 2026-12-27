@@ -1,4 +1,4 @@
-import { nativeOverlayActions, relayCompletion } from './App';
+import { nativeOverlayActions, relayCompletion, syncNativeLanguage } from './App';
 import { createPromoEditor, nextPromoDraft, promoDraftLocked, promoFormState } from './components/NewsPanel';
 import { botDraftSnapshot, formFromSeed, restoreBotDraft } from './components/bots/BotEditorModal';
 
@@ -6,6 +6,16 @@ interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown
 interface BunTestApi { test(name: string, fn: () => void): void; expect(actual: unknown): BunMatchers; }
 const bunTestModuleId: string = 'bun:test';
 const { expect, test } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
+
+test('the menu receives both Studio language choices and a missing bridge is harmless', () => {
+  const messages: unknown[] = [];
+  const host = { webkit: { messageHandlers: { nocapSync: { postMessage: (message: unknown) => messages.push(message) } } } };
+  syncNativeLanguage('ko', host);
+  syncNativeLanguage('en', host);
+  syncNativeLanguage('ko', {});
+  syncNativeLanguage('ko', { webkit: { messageHandlers: { nocapSync: { postMessage() { throw Error('unavailable'); } } } } });
+  expect(messages).toEqual([{ action: 'setLanguage', lang: 'ko' }, { action: 'setLanguage', lang: 'en' }]);
+});
 
 test('native view changes keep input dialogs except in demo mode, full navigation always closes them', () => {
   const calls: string[] = [];

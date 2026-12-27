@@ -35,9 +35,9 @@ test('private bot workspaces and run worktrees hide the last folder too', () => 
 test('each worktree merge refusal has a local explanation in both languages', () => {
   for (const code of [
     'worktree_not_found', 'tampered_worktree_gitfile', 'worktree_inspection_failed', 'worktree_dirty',
-    'not_a_nocap_worktree', 'base_dirty', 'worktree_autocommit_failed', 'worktree_sensitive_only',
+    'not_a_nocap_worktree', 'base_dirty', 'worktree_autocommit_failed', 'worktree_sensitive_only', 'worktree_sensitive_commit',
     'base_branch_not_checked_out', 'base_branch_unknown', 'invalid_base_branch', 'merge_failed',
-    'would_overwrite_ignored', 'merge_conflict', 'merge_signing_failed', 'git_unavailable',
+    'would_overwrite_ignored', 'merge_conflict', 'merge_signing_failed', 'merge_abort_failed', 'git_unavailable',
     'cwd_not_found', 'not_a_git_repo', 'git_repo_has_no_commits', 'worktree_create_failed',
   ]) {
     for (const raw of [code, code + ': private details']) {

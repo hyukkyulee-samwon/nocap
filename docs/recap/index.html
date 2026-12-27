@@ -881,9 +881,9 @@
   const fmtKor = n => n >= 1e8 ? (n / 1e8).toFixed(1) + "억" : n >= 1e6 ? Math.round(n / 1e4) + "만" : n >= 1e4 ? (n / 1e4).toFixed(1) + "만" : fmtInt(n);
   const FMT = { int: fmtInt, kor: fmtKor, dec: n => n >= 100 ? fmtInt(n) : n.toFixed(1), usd: n => "$" + fmtInt(n) };
   const counter = (to, f = "int") => `<span class="cnt" data-to="${to}" data-f="${f}">${FMT[f](to)}</span>`;
-  const fmtDate = s => {
+  const fmtDate = (s, withYear = false) => {
     const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(s || ""));
-    return m ? `${+m[2]}월 ${+m[3]}일` : "";
+    return m ? `${withYear ? m[1] + "년 " : ""}${+m[2]}월 ${+m[3]}일` : "";
   };
   const fmtHour = h => (h < 6 ? "새벽 " : h < 12 ? "오전 " : h < 18 ? "오후 " : "밤 ") + ((h % 12) || 12) + "시";
   const WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"];
@@ -1029,8 +1029,9 @@
     const providers = parseProviders(D.providers);
     const timeline = parseTimeline(D.timeline);
     const models = cleanPairs(D.models, 4);
+    const year = Number(D.year ?? /^(\d{4})-/.exec(D.to || D.from)?.[1]);
     const x = {
-      year: Number.isFinite(+D.year) && +D.year >= 2020 && +D.year <= 2100 ? Math.round(+D.year) : 2026,
+      year: year >= 2020 && year <= 2100 ? Math.round(year) : new Date().getFullYear(),
       range: esc(D.range || "year", 16),
       days: posNum(D.days), sessions: posNum(D.sessions), messages: posNum(D.messages),
       tokens: posNum(D.tokens), out: posNum(D.out_tokens), tools: posNum(D.tools),
@@ -1070,12 +1071,14 @@
     const ARCH = ARCHETYPES.find(a => a.test(x)) || ARCHETYPES[ARCHETYPES.length - 1];
     const maxH = Math.max(1, ...x.hours);
     const taskTotal = Math.max(1, x.tasks.reduce((a, t) => a + t[1], 0));
-    const fromLabel = fmtDate(D.from);
-    const period = fromLabel && D.to ? `${fromLabel} — ${fmtDate(D.to)}` : "";
-    const tag = x.range === "30d" ? "30D" : x.range === "90d" ? "90D" : x.range === "all" ? "ALL-TIME" : `${x.year} RECAP`;
+    const scope = ["30d", "90d", "365d"].includes(x.range) ? x.range.toUpperCase() : x.range === "all" ? "ALL-TIME" : x.year;
+    const tag = scope === x.year ? `${x.year} RECAP` : scope;
+    const fromLabel = fmtDate(D.from, scope !== x.year);
+    const toLabel = fmtDate(D.to, scope !== x.year);
+    const period = fromLabel && toLabel ? `${fromLabel} — ${toLabel}` : "";
     const roi = x.subUsd > 0 && x.apiUsd > 0 ? x.apiUsd / x.subUsd : 0;
 
-    if (!EMBED) document.title = `나의 ${x.year} AI 통합 결산 — nocap`;
+    if (!EMBED) document.title = `나의 ${scope} AI 통합 결산 — nocap`;
     const provStrip = providers.map(p => `<span class="prov-chip"><i style="background:${p.color}"></i>${p.name}</span>`).join("");
 
     const list = [
@@ -1085,7 +1088,7 @@
         backdrop: "prism", tag, bodyCls: "between",
         html: `
           <div style="display:flex;flex-direction:column;gap:2.6cqw">
-            <div class="year-chip">${x.range === "all" ? "ALL-TIME" : x.year}</div>
+            <div class="year-chip">${scope}</div>
             <div class="headline lg fit">나의<br>AI 통합 결산</div>
             <div class="kicker" style="color:rgba(241,245,249,0.88)">${period ? `${period} · ${x.days}일 기록` : "이 컴퓨터의 로컬 기록"}</div>
             ${provStrip ? `<div class="prov-strip">${provStrip}</div>` : ""}
@@ -1307,7 +1310,7 @@
           <div class="kicker">이 컴퓨터의 AI 오퍼레이터</div>
           <div class="holo-stage">
             <div class="holo-card" style="background-image:url('${ART.holo}')">
-              <div class="hc-top"><span>${x.year} NOCAP LOCAL</span><span>NO.${String(x.messages).padStart(4, "0")}</span></div>
+              <div class="hc-top"><span>${scope} NOCAP LOCAL</span><span>NO.${String(x.messages).padStart(4, "0")}</span></div>
               ${PRISM_EMBLEM}
               <div class="hc-title fit">${ARCH.name}</div>
               <div class="hc-stats">
@@ -1325,7 +1328,7 @@
         backdrop: "prismSoft", tag: "SUMMARY", bodyCls: "between",
         html: `
           <div>
-            <div class="kicker">이 컴퓨터의 ${x.year} AI 통합 결산</div>
+            <div class="kicker">이 컴퓨터의 ${scope} AI 통합 결산</div>
             <div class="headline fit" style="font-size:8.6cqw;margin-top:1cqw">${ARCH.name}</div>
           </div>
           <div class="swiss-grid">
@@ -1371,7 +1374,7 @@
   const SELF_SERVE_PROMPT = [
     "내 AI 사용 기록(로컬 Claude/Codex/Antigravity 로그가 있으면 우선 집계, 없으면 우리 대화 기준)을 분석해서 아래 형식의 JSON 1줄만 코드블록으로 출력해 줘.",
     "중요: 이메일, 이름, API 키, 파일 경로, 프로젝트명 등 개인정보는 절대 넣지 말고 숫자·통계·일반 표현만 담아줘.",
-    '형식: {"v":2,"scope":"local","year":2026,"range":"year","from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":0,"sessions":0,"messages":0,"tokens":0,"out_tokens":0,"tools":0,"longest":0,"avg_len":0,"hours":[0이 24개],"weekdays":[월~일 7개],"streak":0,"providers":[["claude",토큰,세션,메시지,도구,짜증],["codex",...],["antigravity",...]],"timeline":[["11월초",claude토큰,codex토큰,ag토큰]],"models":[["모델명",토큰]],"tasks":[["작업유형",횟수]],"anger":0,"angry_msgs":0,"anger_words":[["단어",횟수]],"anger_day":"YYYY-MM-DD","thanks":0,"say":"자주쓰는말투","words":[["단어",횟수]],"shortest":"짧은말","quote":"대표인용구"}'
+    `형식: {"v":2,"scope":"local","year":${new Date().getFullYear()},"range":"year","from":"YYYY-MM-DD","to":"YYYY-MM-DD","days":0,"sessions":0,"messages":0,"tokens":0,"out_tokens":0,"tools":0,"longest":0,"avg_len":0,"hours":[0이 24개],"weekdays":[월~일 7개],"streak":0,"providers":[["claude",토큰,세션,메시지,도구,짜증],["codex",...],["antigravity",...]],"timeline":[["11월초",claude토큰,codex토큰,ag토큰]],"models":[["모델명",토큰]],"tasks":[["작업유형",횟수]],"anger":0,"angry_msgs":0,"anger_words":[["단어",횟수]],"anger_day":"YYYY-MM-DD","thanks":0,"say":"자주쓰는말투","words":[["단어",횟수]],"shortest":"짧은말","quote":"대표인용구"}`
   ].join("\n");
 
   function landingSlides() {
@@ -1379,7 +1382,7 @@
       backdrop: "prism", tag: "CREATE YOUR OWN", bodyCls: "center", interactive: true,
       html: `
         <div class="kicker">서버·DB 0원 · 누구나 바로 만들기</div>
-        <div class="headline lg fit" style="font-size:9.5cqw">나의 AI 통합<br>결산 2026</div>
+        <div class="headline lg fit" style="font-size:9.5cqw">나의 AI 통합<br>결산 ${new Date().getFullYear()}</div>
         <div class="prov-strip" style="justify-content:center">
           <span class="prov-chip"><i style="background:var(--claude)"></i>Claude</span>
           <span class="prov-chip"><i style="background:var(--codex)"></i>Codex</span>

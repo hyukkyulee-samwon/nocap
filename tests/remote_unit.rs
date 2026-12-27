@@ -1168,6 +1168,7 @@ fn private_persistence_round_trip_contains_only_the_digest_and_public_metadata()
     assert_eq!(record[&issued.device_id]["digest"], json!(digest));
     assert!(!bytes.contains(issued.bearer_token.split_once('.').unwrap().1));
     assert!(!bytes.contains(&invite.code));
+    assert!(!bytes.contains(&invite.invite_id));
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1177,16 +1178,25 @@ fn private_persistence_round_trip_contains_only_the_digest_and_public_metadata()
     let header = format!("Bearer {}", issued.bearer_token);
     let device = auth.verify_bearer(&[&header]).unwrap();
     assert!(!device.allow_write && device.allow_approvals);
+    let other = auth.create_invite("https://fixture.invalid", 60, false, false);
+    let removed = auth.redeem_invite(&other.code, "other phone").unwrap();
+    assert!(auth.revoke_device(&removed.device_id));
     let offline_dir = fixture.0.join("offline");
     fs::rename(&active_dir, &offline_dir).unwrap();
     let mut rx = auth.subscribe_revocations();
     assert!(!auth.revoke_device(&issued.device_id)); // disk did not acknowledge the change
     assert_eq!(rx.try_recv().unwrap(), issued.device_id);
+    assert!(auth.revoke_device(&removed.device_id)); // This removal was already durable.
+    assert!(!auth.revoke_device(&issued.device_id));
+    assert!(rx.try_recv().is_err());
     assert_eq!(auth.verify_bearer(&[&header]), Err(AuthError::Unauthorized));
     fs::rename(offline_dir, active_dir).unwrap();
     assert!(auth.revoke_device(&issued.device_id));
+    assert!(auth.revoke_device(&issued.device_id)); // Retry after a lost response.
     drop(auth);
     let auth = RemoteAuthStore::with_persistence(&path).unwrap();
+    assert!(auth.revoke_device(&issued.device_id));
+    assert!(!RemoteAuthStore::new().revoke_device(&issued.device_id));
     assert_eq!(auth.verify_bearer(&[&header]), Err(AuthError::Unauthorized));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(RemoteAuthStore::with_persistence(&path).is_err());

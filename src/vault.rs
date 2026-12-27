@@ -16,7 +16,7 @@ use serde::{
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
@@ -397,6 +397,19 @@ fn manifest_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("manifest.json")
 }
 
+// The CLI and the app may sync the same vault. Hold the same lock from reading
+// the settings and index through committing the last shard and manifest.
+fn lock_vault_writer(vault_dir: &Path) -> io::Result<File> {
+    ensure_private_dir(vault_dir)?;
+    #[cfg(unix)]
+    let file = File::open(vault_dir)?;
+    #[cfg(not(unix))]
+    let file = File::options().read(true).write(true).create(true).truncate(false)
+        .open(vault_dir.join("manifest.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn months_dir(vault_dir: &Path) -> PathBuf {
     vault_dir.join("months")
 }
@@ -446,10 +459,15 @@ fn read_manifest_file(path: &Path) -> io::Result<Option<VaultManifest>> {
 }
 
 fn load_manifest_shared(vault_dir: &Path) -> io::Result<Arc<VaultManifest>> {
+    load_manifest(vault_dir, None)
+}
+
+fn load_manifest(vault_dir: &Path, writer: Option<&File>) -> io::Result<Arc<VaultManifest>> {
     let path = manifest_path(vault_dir);
     // Stamp is taken before reading, so a concurrent rewrite can only cause a later re-read.
     let stamp = manifest_stamp(&path);
-    if let Some(stamp) = stamp {
+    // Writers must see another process's commit even on filesystems with coarse timestamps.
+    if writer.is_none() && let Some(stamp) = stamp {
         let cache = MANIFEST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.as_ref()
             && cached.stamp == stamp
@@ -461,7 +479,7 @@ fn load_manifest_shared(vault_dir: &Path) -> io::Result<Arc<VaultManifest>> {
     match read_manifest_file(&path) {
         Ok(Some(manifest)) => {
             let manifest = Arc::new(manifest);
-            cache_manifest(path, stamp, &manifest);
+            if writer.is_none() { cache_manifest(path, stamp, &manifest); }
             Ok(manifest)
         }
         Ok(None) => {
@@ -474,6 +492,8 @@ fn load_manifest_shared(vault_dir: &Path) -> io::Result<Arc<VaultManifest>> {
             Ok(Arc::new(rebuild_manifest_from_shards(vault_dir)))
         }
         Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => {
+            // Recovery also replaces the manifest, even when triggered by a read.
+            let _guard = if writer.is_none() { Some(lock_vault_writer(vault_dir)?) } else { None };
             recover_corrupt_manifest(vault_dir, path)
         }
         Err(e) => Err(e),
@@ -537,24 +557,34 @@ fn rebuild_manifest_from_shards(vault_dir: &Path) -> VaultManifest {
 fn recover_unindexed_months(vault_dir: &Path, manifest: &mut VaultManifest) -> io::Result<()> {
     let dir = months_dir(vault_dir);
     let last = manifest.last_sync_at.map(SystemTime::from);
-    // Atomic replacement also updates the directory's modification time.
-    if let Some(last) = last && manifest_stamp(&dir).is_some_and(|(mtime, _)| mtime < last) {
-        return Ok(());
-    }
+    // Editing a shard in place doesn't touch the directory mtime. Stat once per month,
+    // and keep skipping the expensive decode for unchanged months.
+    let mut unchanged = HashSet::new();
+    // A pending move must verify the saved replacement before removing the original.
+    let mut keep_stamps: HashSet<_> = manifest.pending_moves.iter().map(|(_, key)| key.clone()).collect();
     let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    for entry in entries {
+    for entry in entries.into_iter().flatten() {
         let entry = entry?;
         let name = entry.file_name();
         let Some(month) = name.to_str().and_then(|s| s.strip_suffix(".jsonl.zst")) else { continue };
         if month.starts_with('.') { continue; }
-        if let Some(last) = last && entry.metadata()?.modified()? < last { continue; }
+        if let Some(last) = last && entry.metadata()?.modified()? < last {
+            unchanged.insert(month.to_owned());
+            continue;
+        }
         let (records, damage) = salvage_month_shard(vault_dir, month);
         if let Some(e) = damage {
             if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                // Never replace a readable record just because a different line was damaged.
+                for rec in records {
+                    if manifest.sessions.get(&rec.session_key).is_some_and(|m| m.month == month) {
+                        keep_stamps.insert(rec.session_key);
+                    }
+                }
                 continue; // The normal merge handles quarantine and salvage.
             }
             return Err(e);
@@ -569,6 +599,7 @@ fn recover_unindexed_months(vault_dir: &Path, manifest: &mut VaultManifest) -> i
             }
             let mut meta = meta_from_record(&rec);
             if let Some(old) = previous {
+                keep_stamps.insert(rec.session_key.clone());
                 meta.source_paths.clone_from(&old.source_paths);
                 meta.raw_bytes = old.raw_bytes.max(meta.raw_bytes);
                 meta.redactions = old.redactions;
@@ -577,6 +608,13 @@ fn recover_unindexed_months(vault_dir: &Path, manifest: &mut VaultManifest) -> i
                 meta.source_deleted = true;
             }
             manifest.sessions.insert(rec.session_key, meta);
+        }
+    }
+    // A missing month or lost line must not leave the original transcript stamped as
+    // archived forever. Keep the index entry even when its source is no longer available.
+    for meta in manifest.sessions.values() {
+        if !unchanged.contains(&meta.month) && !keep_stamps.contains(&meta.session_key) {
+            for path in &meta.source_paths { manifest.source_stamps.remove(path); }
         }
     }
     Ok(())
@@ -2005,7 +2043,9 @@ fn finish_vault_moves(vault_dir: &Path, manifest: &mut VaultManifest, months_wri
 }
 
 fn remove_moved_record(vault_dir: &Path, month: &str, meta: &VaultSessionMeta) -> io::Result<bool> {
-    if !read_healthy_shard(vault_dir, &meta.month)?.contains_key(&meta.session_key) {
+    if read_healthy_shard(vault_dir, &meta.month)?.get(&meta.session_key).is_none_or(|rec| {
+        rec.user_turns < meta.user_turns || rec.assistant_turns < meta.assistant_turns
+    }) {
         return Err(io::ErrorKind::NotFound.into());
     }
     let mut old = read_healthy_shard(vault_dir, month)?;
@@ -2122,9 +2162,9 @@ fn repair_mixed_session(
 pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<VaultSyncResult> {
     let _guard = vault_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let started = Instant::now();
-    ensure_private_dir(vault_dir)?;
+    let writer = lock_vault_writer(vault_dir)?;
 
-    let mut manifest = Arc::unwrap_or_clone(load_manifest_shared(vault_dir)?);
+    let mut manifest = Arc::unwrap_or_clone(load_manifest(vault_dir, Some(&writer))?);
     recover_unindexed_months(vault_dir, &mut manifest)?;
     let mut months_written = HashSet::new();
     finish_vault_moves(vault_dir, &mut manifest, &mut months_written);
@@ -2287,7 +2327,11 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
             let key = ex.record.session_key.clone();
             let should_write = match shard_map.get(&key) {
                 None => {
-                    new_sessions += 1;
+                    if manifest.sessions.contains_key(&key) {
+                        updated_sessions += 1;
+                    } else {
+                        new_sessions += 1;
+                    }
                     true
                 }
                 Some(existing) => {
@@ -2301,6 +2345,18 @@ pub fn sync_vault_in(home: &Path, vault_dir: &Path, force: bool) -> io::Result<V
             };
 
             if should_write {
+                // Restore even a surviving fragment, but never let a shortened source
+                // lower the index's threshold for replacing an earlier, complete export.
+                if let Some(previous) = manifest.sessions.get_mut(&key)
+                    && (ex.record.user_turns < previous.user_turns || ex.record.assistant_turns < previous.assistant_turns)
+                {
+                    if !previous.source_paths.contains(&ex.source_path) {
+                        previous.source_paths.push(ex.source_path);
+                    }
+                    shard_map.insert(key, ex.record);
+                    shard_changed = true;
+                    continue;
+                }
                 let mut meta = meta_from_record(&ex.record);
                 meta.raw_bytes = ex.raw_bytes;
                 meta.redactions = ex.redactions;
@@ -2433,8 +2489,8 @@ pub fn update_vault_settings_at(
     sync_interval_mins: Option<u32>,
 ) -> io::Result<VaultStatusResponse> {
     let _guard = vault_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    ensure_private_dir(vault_dir)?;
-    let mut manifest = Arc::unwrap_or_clone(load_manifest_shared(vault_dir)?);
+    let writer = lock_vault_writer(vault_dir)?;
+    let mut manifest = Arc::unwrap_or_clone(load_manifest(vault_dir, Some(&writer))?);
     if let Some(v) = auto_sync {
         manifest.auto_sync = v;
     }
@@ -2649,12 +2705,20 @@ pub fn search_vault(
     search_vault_at(&default_vault_dir(), query, provider_filter, limit)
 }
 
-/// Matching sessions of one shard: total count plus the last `limit` in file order, each with its
-/// matched turn split off and the remaining turns dropped.
-type MonthMatches = (usize, VecDeque<(VaultSessionRecord, VaultTurn)>);
+// A chat may continue for months after the date that determined its shard and file order.
+type MonthMatches = (usize, BTreeMap<(DateTime<Utc>, usize), (VaultSessionRecord, VaultTurn)>);
+
+// Older indexes could use one key for two different transcripts. Only a committed
+// repair has accounted for the old copy's turns and scheduled its removal.
+fn is_replaced_copy(manifest: &VaultManifest, month: &str, key: &str) -> bool {
+    !manifest.pending_moves.is_empty()
+        && manifest.sessions.get(key).is_some_and(|m| m.month != month)
+        && manifest.pending_moves.iter().any(|(old, id)| old == month && id == key)
+}
 
 fn search_month_shard(
     vault_dir: &Path,
+    manifest: &VaultManifest,
     month: &str,
     provider: Option<&str>,
     limit: usize,
@@ -2662,23 +2726,22 @@ fn search_month_shard(
     project_matches: &impl Fn(&str) -> bool,
 ) -> MonthMatches {
     let mut total = 0usize;
-    let mut newest: VecDeque<(VaultSessionRecord, VaultTurn)> = VecDeque::new();
+    let mut newest = BTreeMap::new();
     let read = for_each_shard_line(vault_dir, month, |line| {
         let Ok(mut rec) = serde_json::from_str::<VaultSessionRecord>(line) else {
             return;
         };
-        if provider.is_some_and(|p| rec.provider != p) {
+        if provider.is_some_and(|p| rec.provider != p) || is_replaced_copy(manifest, month, &rec.session_key) {
             return;
         }
 
-        // Match project name or turns (prefer user turn match if both match)
+        // Use the latest matching user turn, falling back to the latest assistant match.
         let mut matched_turn: Option<usize> = None;
-        for (i, turn) in rec.turns.iter().enumerate() {
-            if matches(&turn.text) {
+        for (i, turn) in rec.turns.iter().enumerate().rev() {
+            if turn.role == "user" {
+                if matches(&turn.text) { matched_turn = Some(i); break; }
+            } else if matched_turn.is_none() && matches(&turn.text) {
                 matched_turn = Some(i);
-                if turn.role == "user" {
-                    break;
-                }
             }
         }
         if matched_turn.is_none()
@@ -2692,10 +2755,8 @@ fn search_month_shard(
             total += 1;
             let turn = rec.turns.swap_remove(i);
             rec.turns = Vec::new();
-            if newest.len() >= limit {
-                newest.pop_front();
-            }
-            newest.push_back((rec, turn));
+            newest.insert((turn.ts, total), (rec, turn));
+            if newest.len() > limit { newest.pop_first(); }
         }
     });
     if let Err(e) = read {
@@ -2783,7 +2844,7 @@ pub fn search_vault_at(
                         break;
                     };
                     let found =
-                        search_month_shard(vault_dir, month, prov.as_deref(), limit, &text_matches, &contains);
+                        search_month_shard(vault_dir, &manifest, month, prov.as_deref(), limit, &text_matches, &contains);
                     month_results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2795,39 +2856,36 @@ pub fn search_vault_at(
     let mut month_results = month_results.into_inner().unwrap_or_else(|e| e.into_inner());
     month_results.sort_by_key(|(i, _)| *i);
 
+    let total_hits = month_results.iter().map(|(_, (total, _))| *total).sum();
+    let mut matches: Vec<_> = month_results.into_iter().flat_map(|(_, (_, newest))| newest.into_values().rev()).collect();
+    matches.sort_by_key(|(_, turn)| std::cmp::Reverse(turn.ts));
     let mut hits = Vec::new();
-    let mut total_hits = 0usize;
-    for (_, (month_total, newest)) in month_results {
-        total_hits += month_total;
-        let remaining = limit - hits.len();
-        for (rec, mut turn) in newest.into_iter().rev().take(remaining) {
-            // Mask the entire matched turn before the snippet can cut through a key.
-            if manifest.redact_secrets {
-                turn.text = redact_secrets_in_text(&turn.text).0;
-            }
-            let source_deleted = manifest
-                .sessions
-                .get(&rec.session_key)
-                .is_some_and(|m| m.source_deleted);
-            hits.push(VaultSearchHit {
-                session_key: rec.session_key,
-                provider: rec.provider,
-                month: rec.month,
-                started_at: rec.started_at,
-                ended_at: rec.ended_at,
-                project: rec.project,
-                models: rec.models,
-                source_deleted,
-                role: turn.role,
-                turn_ts: turn.ts,
-                snippet: make_snippet(&turn.text, &q_lower),
-                user_turns: rec.user_turns,
-                assistant_turns: rec.assistant_turns,
-            });
+    for (rec, mut turn) in matches.into_iter().take(limit) {
+        // Mask the entire matched turn before the snippet can cut through a key.
+        if manifest.redact_secrets {
+            turn.text = redact_secrets_in_text(&turn.text).0;
         }
+        let source_deleted = manifest
+            .sessions
+            .get(&rec.session_key)
+            .is_some_and(|m| m.source_deleted);
+        hits.push(VaultSearchHit {
+            session_key: rec.session_key,
+            provider: rec.provider,
+            month: rec.month,
+            started_at: rec.started_at,
+            ended_at: rec.ended_at,
+            project: rec.project,
+            models: rec.models,
+            source_deleted,
+            role: turn.role,
+            turn_ts: turn.ts,
+            snippet: make_snippet(&turn.text, &q_lower),
+            user_turns: rec.user_turns,
+            assistant_turns: rec.assistant_turns,
+        });
     }
 
-    hits.sort_by_key(|a| std::cmp::Reverse(a.turn_ts));
     Ok(VaultSearchResponse {
         query: trimmed,
         total_hits,
@@ -2853,7 +2911,10 @@ pub fn export_vault_to_dir(
     format: VaultExportFormat,
 ) -> io::Result<VaultExportResult> {
     let started = Instant::now();
-    let manifest = load_manifest_shared(vault_dir)?;
+    // A sync can temporarily move a month aside. Serialize exports with it,
+    // redaction changes and other exports replacing the same daily file.
+    let writer = lock_vault_writer(vault_dir)?;
+    let manifest = load_manifest(vault_dir, Some(&writer))?;
     fs::create_dir_all(out_dir)?;
 
     let out_path = out_dir.join(format.filename());
@@ -2893,6 +2954,7 @@ fn write_export(
             tracing::warn!(month, "vault export only includes the readable part of a damaged shard: {e}");
         }
         for mut rec in records {
+            if is_replaced_copy(manifest, &month, &rec.session_key) { continue; }
             if replacing && manifest.sessions.get(&rec.session_key).is_some_and(|m| {
                 m.month == month && rec.user_turns >= m.user_turns && rec.assistant_turns >= m.assistant_turns
             }) {
@@ -3150,7 +3212,7 @@ mod tests {
         assert_eq!(sync_vault_in(&dir, &dir, false).unwrap_err().kind(), kind);
         assert_eq!(update_vault_settings_at(&dir, Some(true), None, None).unwrap_err().kind(), kind);
         assert!(path.is_dir());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "manifest.lock").count(), 1);
         fs::remove_dir(&path).unwrap();
         fs::write(&path, r#"{"schema_version":1,"auto_sync":false,"sessions":"#).unwrap();
         assert!(!load_manifest_shared(&dir).unwrap().auto_sync);
@@ -3226,6 +3288,37 @@ mod tests {
     }
 
     #[test]
+    fn vault_writers_read_the_settings_after_the_other_process_commits() {
+        let home = temp_test_dir("writers");
+        let dir = home.join("vault");
+        let writer = lock_vault_writer(&dir).unwrap();
+        let path = manifest_path(&dir);
+        let mut settings = VaultManifest { sync_interval_mins: 15, ..Default::default() };
+        save_manifest_at(&dir, &settings).unwrap();
+        let fixed = UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        File::options().write(true).open(&path).unwrap().set_modified(fixed).unwrap();
+        let stamp = manifest_stamp(&path).unwrap();
+        assert_eq!(load_manifest_shared(&dir).unwrap().sync_interval_mins, 15);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = sync_vault_in(&home, &dir, false);
+                tx.send(result.unwrap().status.sync_interval_mins).unwrap();
+            });
+            assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            // Simulate an external commit without invalidating this process's cache.
+            settings.sync_interval_mins = 30;
+            atomic_write_private(&path, &serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+            File::options().write(true).open(&path).unwrap().set_modified(stamp.0).unwrap();
+            assert_eq!(manifest_stamp(&path), Some(stamp));
+            drop(writer);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), 30);
+        });
+        assert_eq!(load_manifest_at(&dir).sync_interval_mins, 30);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn sync_recovers_committed_months_after_an_interrupted_index_write() {
         let home = temp_test_dir("interrupted");
         let dir = home.join("vault");
@@ -3243,6 +3336,90 @@ mod tests {
         let status = sync_vault_in(&home, &dir, false).unwrap().status;
         assert_eq!((status.total_sessions, status.total_turns, status.preserved_after_deletion), (2, 10, 2));
         assert_eq!(search_vault_at(&dir, "later", None, 10).unwrap().total_hits, 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn incremental_sync_restores_a_lost_month_without_new_messages() {
+        let home = temp_test_dir("lost-month");
+        let dir = home.join("vault");
+        let (first, second) = rollout_paths(&home);
+        fs::write(first, rollout("2026-11-10", "복구", 2)).unwrap();
+        fs::write(second, rollout("2026-12-10", "other", 1)).unwrap();
+        let sync = || sync_vault_in(&home, &dir, false).unwrap();
+        sync();
+        let shard = month_shard_path(&dir, "2026-11");
+        for damage in ["truncated", "missing"] {
+            if damage == "truncated" {
+                fs::write(&shard, b"broken").unwrap();
+                File::options().write(true).open(&shard).unwrap()
+                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+            } else {
+                fs::remove_file(&shard).unwrap();
+            }
+            let result = sync();
+            assert_eq!((result.parsed_files, result.skipped_unchanged), (1, 1));
+            assert_eq!((result.new_sessions, result.updated_sessions), (0, 1));
+            assert_eq!(search_vault_at(&dir, "복구", None, 10).unwrap().total_hits, 1);
+            assert_eq!(sync().parsed_files, 0);
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn rebuilding_from_a_rotated_transcript_cannot_replace_the_last_full_export() {
+        let home = temp_test_dir("rotated-source");
+        let dir = home.join("vault");
+        let (first, _) = rollout_paths(&home);
+        let sync = || sync_vault_in(&home, &dir, false).unwrap();
+        let export = || export_vault_to_dir(&dir, &home.join("out"), VaultExportFormat::ArchiveJsonl);
+        let full = rollout("2026-11-10", "start", 3);
+        fs::write(&first, &full).unwrap();
+        sync();
+        let path = export().unwrap().file_path;
+        let original = fs::read(&path).unwrap();
+        fs::write(&first, rollout("2026-11-10", "start", 1)).unwrap();
+        sync();
+        fs::remove_file(month_shard_path(&dir, "2026-11")).unwrap();
+        sync();
+        let key = format!("codex:{THREAD}");
+        assert_eq!(get_vault_session_at(&dir, &key).unwrap().unwrap().turns.len(), 2);
+        assert!(export().is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(first, full).unwrap();
+        sync();
+        assert_eq!(export().unwrap().turns_exported, 6);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn export_waits_for_a_month_being_replaced_and_uses_the_committed_settings() {
+        let home = temp_test_dir("export-during-write");
+        let dir = home.join("vault");
+        let (first, _) = rollout_paths(&home);
+        let secret = "sk-proj-ABCDEFGHIJ1234567890abcdefghij";
+        fs::write(first, rollout("2026-11-10", secret, 1)).unwrap();
+        update_vault_settings_at(&dir, None, Some(false), None).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
+        let writer = lock_vault_writer(&dir).unwrap();
+        let shard = month_shard_path(&dir, "2026-11");
+        let aside = dir.join("aside");
+        fs::rename(&shard, &aside).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                tx.send(export_vault_to_dir(&dir, &home.join("out"), VaultExportFormat::ArchiveJsonl)).unwrap();
+            });
+            assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            fs::rename(&aside, &shard).unwrap();
+            let mut settings = load_manifest_at(&dir);
+            settings.redact_secrets = true;
+            save_manifest_at(&dir, &settings).unwrap();
+            drop(writer);
+            let exported = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap().unwrap();
+            let text = fs::read_to_string(exported.file_path).unwrap();
+            assert!(text.contains("[REDACTED_SECRET]") && !text.contains(secret));
+        });
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -3265,6 +3442,11 @@ mod tests {
         rec.assistant_turns = 1;
         write_month_shard(&dir, "2026-11", &short).unwrap();
         assert!(export().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        File::options().write(true).open(&shard).unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(sync_vault_in(&home, &dir, false).unwrap().updated_sessions, 1);
+        assert_eq!(export().unwrap().turns_exported, 4);
         assert_eq!(fs::read(&path).unwrap(), bytes);
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&shard, &damaged).unwrap();
@@ -3412,6 +3594,27 @@ mod tests {
     }
 
     #[test]
+    fn vault_search_limits_by_matched_turn_time_even_for_chats_started_in_an_older_month() {
+        for day in ["2026-11-15", "2026-12-15"] {
+            let home = temp_test_dir("search-latest");
+            let dir = home.join("vault");
+            let (first, next) = rollout_paths(&home);
+            let mut chat = rollout("2026-11-10", "찾기 begin", 1);
+            chat.push_str(&rollout("2026-12-20", "찾기", 1).lines().skip(1).collect::<Vec<_>>().join("\n"));
+            chat.push('\n');
+            fs::write(first, chat).unwrap();
+            fs::write(next, rollout(day, "찾기", 1)).unwrap();
+            sync_vault_in(&home, &dir, false).unwrap();
+            let hits = search_vault_at(&dir, "찾기", None, 1).unwrap();
+            assert_eq!((hits.total_hits, hits.hits.len()), (2, 1));
+            assert_eq!(hits.hits[0].session_key, format!("codex:{THREAD}"));
+            assert_eq!(hits.hits[0].role, "user");
+            assert_eq!(hits.hits[0].turn_ts.to_rfc3339(), "2026-12-20T10:00:01+00:00");
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
     fn interrupted_month_move_checks_the_replacement_before_cleanup() {
         let home = temp_test_dir("pending-move");
         let dir = home.join("vault");
@@ -3426,15 +3629,34 @@ mod tests {
         let mut old = read_healthy_shard(&dir, old_month).unwrap();
         let mut stale = old[&foreign].clone();
         stale.session_key = owner.clone();
+        let mut legacy = stale.clone();
+        legacy.turns[0].text = "legacy turn".into();
+        old.insert(owner.clone(), legacy);
+        write_month_shard(&dir, old_month, &old).unwrap();
+        assert_eq!(search_vault_at(&dir, "legacy turn", None, 10).unwrap().total_hits, 1);
+        let legacy_export = export_vault_to_dir(&dir, &home.join("legacy"), VaultExportFormat::ArchiveJsonl).unwrap();
+        assert!(fs::read_to_string(legacy_export.file_path).unwrap().contains("legacy turn"));
         old.insert(owner.clone(), stale);
         write_month_shard(&dir, old_month, &old).unwrap();
         index.pending_moves.push((old_month.into(), owner.clone()));
         save_manifest_at(&dir, &index).unwrap();
 
+        assert_eq!(search_vault_at(&dir, "next", None, 10).unwrap().total_hits, 1);
+        for format in [VaultExportFormat::ArchiveJsonl, VaultExportFormat::SftJsonl] {
+            let result = export_vault_to_dir(&dir, &home.join("out"), format).unwrap();
+            assert_eq!((result.sessions_exported, result.turns_exported), (2, 12));
+        }
+
         let destination = month_shard_path(&dir, "2026-11");
         fs::rename(&destination, dir.join("offline")).unwrap();
         fs::write(home.join(".codex/sessions/other.jsonl"), rollout("2026-12-12", "other", 1).replace(THREAD, "other")).unwrap();
         assert_eq!(sync_vault_in(&home, &dir, false).unwrap().new_sessions, 1);
+        assert_eq!(load_manifest_at(&dir).pending_moves.len(), 1);
+        assert!(read_healthy_shard(&dir, old_month).unwrap().contains_key(&owner));
+        let mut partial = old[&owner].clone();
+        partial.month = "2026-11".into();
+        write_month_shard(&dir, "2026-11", &BTreeMap::from([(owner.clone(), partial)])).unwrap();
+        sync_vault_in(&home, &dir, false).unwrap();
         assert_eq!(load_manifest_at(&dir).pending_moves.len(), 1);
         assert!(read_healthy_shard(&dir, old_month).unwrap().contains_key(&owner));
         fs::rename(dir.join("offline"), destination).unwrap();

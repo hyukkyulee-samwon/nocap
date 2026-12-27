@@ -108,14 +108,11 @@ export function accountPatch(account: PublicAccount, saved: PublicAccount['billi
     const before = { ...saved, currency: saved.currency || 'USD', extra_credits_is_prepaid: !!saved.extra_credits_is_prepaid };
     const next = patch.billing;
     const keys = Object.keys(next) as (keyof typeof next)[];
-    if (keys.every(k => (next[k] ?? null) === (before[k] ?? null))) {
-      delete patch.billing;
-    } else if (next.renewal_day === (saved.renewal_day ?? null) && next.next_renewal_date === (saved.next_renewal_date ?? null)) {
-      patch.preserve_renewal_dates = true;
-    } else {
-      patch.billing = { ...next };
-      delete patch.billing.renewal_source;
+    patch.billing = { ...next };
+    for (const k of keys) {
+      if ((next[k] ?? null) === (before[k] ?? null)) delete patch.billing[k];
     }
+    if (!Object.keys(patch.billing).length) delete patch.billing;
   }
   return patch;
 }
@@ -264,6 +261,7 @@ function EditAccountInner({
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const resets = collectResets();
     if (!resets) return;
     setSaving(true);
@@ -289,7 +287,6 @@ function EditAccountInner({
           currency,
           plan_name: planName,
           custom_weekly_tokens: manualPricing && parsedWeeklyB !== null ? Math.round(parsedWeeklyB * 1_000_000_000) : null,
-          renewal_source: renewalSource,
           extra_credits_is_prepaid: extraCreditsIsPrepaid,
           manual_promo_credits_usd: safeNum(manualPromoUsd),
           manual_promo_credits_expires_at: manualPromoExp || null,
@@ -344,7 +341,7 @@ function EditAccountInner({
       </div>
 
       <form onSubmit={handleSave} className="flex min-h-0 flex-1 flex-col">
-        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <fieldset disabled={saving} className="min-w-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {saveError && <Notice tone="danger" className="rounded-xl font-medium">{saveError}</Notice>}
         <div className="space-y-3">
           <h3 className="text-xs font-semibold">{t('기본 정보', 'General')}</h3>
@@ -606,7 +603,7 @@ function EditAccountInner({
           </div>
         </Section>
 
-        </div>
+        </fieldset>
 
         <div className="flex shrink-0 justify-end gap-2 border-t border-dashed border-[var(--border)] bg-[var(--surface-subtle)]/55 px-5 py-3">
           <button type="button" disabled={saving} onClick={() => !saving && onClose()} className="te-key rounded-[6px] px-4 py-1.5 text-xs font-medium text-[var(--ink-secondary)] cursor-pointer disabled:opacity-50">

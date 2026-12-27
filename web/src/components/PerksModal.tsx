@@ -12,7 +12,7 @@ import {
 } from '../perksMeta';
 import { maskIdentity, providerMeta } from '../utils';
 import { fmtUsd, okPillStyle as okPill, perMonth, perkGroup, type PerkGroup, warnPillStyle as warnPill } from './AccountPerksStrip';
-import { CloseButton, inputStyle, modalBody, ModalShell, Notice, preventRepeatedEnter, primaryStyle, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, inputStyle, modalBody, ModalShell, Notice, preventRepeatedEnter, primaryStyle, isSubmitEnter, tr, useEscape, useLatest } from './modalShared';
 
 const EMPTY_PREVIEW = { country: null as string | null, summary: null as AccountPerksSummary | null, loading: false, error: null as string | null };
 
@@ -707,9 +707,9 @@ function ApiCreditUsagePanel({ perk, guide, locked, openingKey, ctx }: {
                 {onSaveApiKey && (
                   <>
                     <input
-                      type={reveal && !privacy ? 'text' : 'password'} aria-label={t('API 키 입력', 'API key input')} value={keyDraft}
+                      type={reveal && !privacy ? 'text' : 'password'} aria-label={t('API 키 입력', 'API key input')} value={keyDraft} readOnly={keyOp === 'save'}
                       onChange={(e) => { setKeyDraft(e.target.value); if (vaultError) setVaultError(null); }}
-                      onKeyDown={(e) => { if (e.key === 'Enter' && keyDraft.trim() && keyOp !== 'save') { e.preventDefault(); void handleSaveKey(); } }}
+                      onKeyDown={(e) => { if (isSubmitEnter(e) && keyDraft.trim() && keyOp !== 'save') { e.preventDefault(); void handleSaveKey(); } }}
                       autoComplete="off" spellCheck={false} placeholder={KEY_PLACEHOLDER[perk.id] ?? 'AIzaSy...'}
                       className="min-w-[12rem] flex-1 rounded-lg border px-2.5 py-1 font-mono text-[11px]" style={inputStyle}
                     />

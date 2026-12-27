@@ -1197,9 +1197,22 @@ fn check_ignored_overwrites(target: &Path, base: &str, branch: &str) -> Result<(
 /// Merge where the requested branch (by default the worktree's starting branch) is checked out.
 #[optimize(size)]
 pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Result<WorktreeMergeOutcome> {
+    merge_worktree_with_check(worktree_path, base, |_, _, _| Ok(()))
+}
+
+#[optimize(size)]
+pub(crate) fn merge_worktree_with_check(
+    worktree_path: &Path,
+    base: Option<&str>,
+    check_incoming: fn(&Path, &str, &str) -> Result<()>,
+) -> Result<WorktreeMergeOutcome> {
     let path = worktree_path.canonicalize().map_err(|_| "worktree_not_found")?;
     let (repo, branch) = managed_checkout(&path, true)?;
     let (base, target) = merge_target(&repo, &branch, base)?;
+    // Two different inbox items can merge into the same checkout. Keep the
+    // clean checks, merge and possible abort exclusive to one of them.
+    let destination = fs::File::open(&target).map_err(|_| GIT_UNAVAILABLE)?;
+    destination.try_lock().map_err(|_| "merge_failed")?;
     for (dir, what) in [(&repo.toplevel, "worktree_dirty"), (&target, "base_dirty")] {
         match dirty_count(dir) {
             Some(0) => {}
@@ -1212,12 +1225,16 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
     if ahead == "0" {
         return Ok(outcome(format!("{base} already contains {branch}")));
     }
+    check_incoming(&target, &base, &branch)?;
     check_ignored_overwrites(&target, &base, &branch)?;
     let mut args = vec!["merge", "--no-ff", "--no-edit"];
     let anonymous = git(&target, &["config", "user.email"], QUERY_TIMEOUT).is_none();
     if anonymous { args.splice(0..0, ["-c", "user.name=nocap", "-c", "user.email=nocap@localhost"]); }
     let message = format!("Merge {branch} into {base}");
     args.extend(["-m", &message, &branch]);
+    // A merge resolved in favour of HEAD can have a clean index. Never abort that merge for the user.
+    let merge_head = git_path(&target, "--git-dir").ok_or(GIT_UNAVAILABLE)?.join("MERGE_HEAD");
+    if merge_head.try_exists().map_err(|_| GIT_UNAVAILABLE)? { return Err("merge_failed".into()); }
     // The checkout may have switched branches while Git was inspecting the incoming paths.
     match git_answer(&target, &["symbolic-ref", "--quiet", "HEAD"], QUERY_TIMEOUT) {
         Ok(head) if head == format!("refs/heads/{base}") => {}
@@ -1230,14 +1247,19 @@ pub fn merge_worktree_into_base(worktree_path: &Path, base: Option<&str>) -> Res
     let merged = run_git_output(cmd, MERGE_TIMEOUT);
     invalidate_cache(&repo.common_dir);
     if !matches!(&merged, Ok((status, _, _)) if status.success()) {
+        // Git can also refuse to start a merge, in which case there is nothing to abort.
+        let pending = merge_head.try_exists().map_err(|_| "merge_abort_failed")?;
         let conflicts = git(&target, &["diff", "--name-only", "-z", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
-        let _ = git_retry(&target, &["merge", "--abort"], MERGE_TIMEOUT);
+        if pending && git_retry(&target, &["merge", "--abort"], MERGE_TIMEOUT).is_none() {
+            return Err("merge_abort_failed".into());
+        }
         if let Ok((_, _, stderr)) = merged {
             let err = String::from_utf8_lossy(&stderr);
             if ["cannot run gpg", "gpg failed to sign", "failed to write commit object"].into_iter().any(|s| err.contains(s)) {
                 return Err("merge_signing_failed: could not sign the merge commit".into());
             }
         }
+        if !pending { return Err("merge_failed".into()); }
         return Err(match conflicts.split_terminator('\0').map(display_git_path).collect::<Vec<_>>().join(", ") {
             c if c.is_empty() => format!("merge_failed: could not merge {branch} into {base}; merge aborted"),
             c => format!("merge_conflict: {c}; merge aborted, {base} is unchanged"),
@@ -2062,6 +2084,42 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_merges_cannot_share_a_destination_checkout() {
+        let t = Temp::repo();
+        let wt = create_worktree(t.path(), None).unwrap();
+        let inside = Temp(wt.path.into());
+        fs::write(inside.0.join("new"), "new").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("change");
+        let other_merge = fs::File::open(&t.0).unwrap();
+        other_merge.lock().unwrap();
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "merge_failed");
+        assert!(!t.0.join("new").exists());
+        drop(other_merge);
+        merge_worktree_into_base(&inside.0, None).unwrap();
+        assert!(t.0.join("new").exists());
+    }
+
+    #[test]
+    fn a_clean_pending_merge_belongs_to_the_user() {
+        let t = Temp::repo();
+        let wt = create_worktree(t.path(), None).unwrap();
+        let inside = Temp(wt.path.into());
+        fs::write(inside.0.join("new"), "new").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("change");
+        fs::write(t.0.join(".git/index.lock"), []).unwrap();
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "merge_failed");
+        fs::remove_file(t.0.join(".git/index.lock")).unwrap();
+        t.git(&["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+            "merge", "--no-ff", "--no-commit", "-s", "ours", wt.branch.as_deref().unwrap()]);
+        assert!(t.git(&["status", "--porcelain"]).is_empty());
+        let pending = t.git(&["rev-parse", "--verify", "MERGE_HEAD"]);
+        assert!(merge_worktree_into_base(&inside.0, None).is_err());
+        assert_eq!(t.git(&["rev-parse", "--verify", "MERGE_HEAD"]), pending);
+    }
+
+    #[test]
     fn signing_failure_aborts_without_an_unsigned_merge() {
         use std::os::unix::fs::PermissionsExt;
         let t = Temp::repo();
@@ -2080,6 +2138,12 @@ mod tests {
         assert_eq!(t.git(&["rev-parse", "HEAD"]), before);
         assert!(t.git(&["status", "--porcelain"]).is_empty());
         assert!(!t.0.join(".git/MERGE_HEAD").exists());
+
+        // An edit to an incoming file during signing prevents Git from rolling it back.
+        fs::write(&gpg, "#!/bin/sh\necho 'edited while signing' > new\nexit 1\n").unwrap();
+        assert_eq!(merge_worktree_into_base(&inside.0, None).unwrap_err(), "merge_abort_failed");
+        assert!(t.0.join(".git/MERGE_HEAD").exists());
+        assert_eq!(fs::read_to_string(t.0.join("new")).unwrap(), "edited while signing\n");
     }
 
     #[test]

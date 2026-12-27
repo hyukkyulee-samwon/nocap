@@ -1,3 +1,30 @@
+// A downstream command such as head can close either pipe. Keep diagnostics
+// best-effort, and report a broken stdout like a command terminated by SIGPIPE.
+fn cli_io_error(error: std::io::Error) -> ! {
+    use std::io::Write as _;
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(141);
+    }
+    let _ = writeln!(std::io::stderr(), "nocap: {error}");
+    std::process::exit(1);
+}
+
+fn cli_output(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    if let Err(error) = std::io::stdout().write_fmt(args) { cli_io_error(error); }
+}
+
+macro_rules! cli_println {
+    ($($arg:tt)*) => { $crate::cli_output(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+macro_rules! cli_eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod advisor; mod analytics; mod api_credits; mod bots; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
 mod oauth; mod perks; mod providers; mod recap; mod recovery; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
@@ -140,6 +167,7 @@ struct AppState {
     failover_suggested: Mutex<HashMap<ProviderKind, (String, DateTime<Utc>)>>,
     active_proxy_requests: Arc<AtomicUsize>,
     telegram_last_error: RwLock<Option<String>>,
+    // Serialize pairing, preference changes and disconnect from reading the settings through saving them.
     telegram_pairing: Mutex<bool>,
     telegram_pairing_nonce: RwLock<Option<(String, DateTime<Utc>)>>,
     telegram_wake: tokio::sync::Notify,
@@ -332,7 +360,7 @@ impl RecentOAuthSessions {
 fn has_active_work(state: &AppState) -> bool {
     state.active_proxy_requests.load(Ordering::Relaxed) > 0
         || state.harness.active_turn_count() > 0
-        || state.bots.active_run_count() > 0
+        || state.bots.has_active_work()
         || state.recent_oauth.has_waiting_session(&state.oauth)
 }
 
@@ -368,7 +396,8 @@ fn cli_language(option: Option<&str>, nocap: Option<&str>, lc_all: Option<&str>,
 
 fn command_language(command: &str, args: &[String]) -> &'static str {
     let routing = matches!(command, "run" | "cook" | "status" | "refresh");
-    let locale = matches!(command, "run" | "switch" | "vault" | "recap");
+    let locale = matches!(command, "run" | "switch" | "vault" | "recap" | "server"
+        | "open" | "skill" | "mcp" | "--mcp" | "version" | "--version" | "-V");
     let mut option = None;
     let mut it = args.iter().map(String::as_str).take_while(|s| *s != "--");
     while let Some(flag) = it.next() {
@@ -393,13 +422,15 @@ enum VaultCommand {
 }
 
 enum CliCommand {
-    Help, Api(&'static str), Sessions(mcp::SessionsToolArgs), Update(bool),
+    Help, Version, Skill, Open, Mcp, Api(&'static str), Sessions(mcp::SessionsToolArgs), Update(bool),
     Recap(recap::RecapRange, bool, bool), Vault(VaultCommand, bool), Switch(Option<String>),
     Run(routing::RoutingQuery, bool, Option<String>), Cook(routing::RoutingQuery, bool, bool, bool),
 }
 
 fn cli_usage(command: &str, lang: &str) -> String {
     let options = match command {
+        "open" | "skill" | "mcp" | "--mcp" | "version" | "--version" | "-V" =>
+            return format!("{}: nocap {command}", tr(lang, "Usage", "사용법")),
         "api" => "[status|env|help]",
         "sessions" => "[--active] [--provider P] [--limit 1..50] [--json] [--lang ko|en]",
         "recap" => "[--range year|30d|90d|365d|all] [--json] [--url] [--lang ko|en] [--ko]",
@@ -419,6 +450,15 @@ fn parse_cli_args(command: &str, args: &[String]) -> Result<CliCommand, String> 
     }
     let mut it = args.iter();
     Ok(match command {
+        "open" | "skill" | "mcp" | "--mcp" | "version" | "--version" | "-V" => {
+            if let Some(word) = it.next() { return Err(word.clone()); }
+            match command {
+                "open" => CliCommand::Open,
+                "skill" => CliCommand::Skill,
+                "mcp" | "--mcp" => CliCommand::Mcp,
+                _ => CliCommand::Version,
+            }
+        }
         "api" => {
             let sub = match it.next().map(String::as_str) {
                 None | Some("status") => CliCommand::Api("status"),
@@ -514,8 +554,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(String::as_str) {
         match first {
-            "--version" | "-V" | "version" => return println!("nocap {} ({})", updater::CURRENT_VERSION, updater::CURRENT_COMMIT),
-            "--help" | "-h" | "help" => return println!(
+            "--help" | "-h" | "help" => return cli_println!(
                 "nocap {} — Multi-account AI quota & burn-priority advisor\n\nUSAGE:\n  \
                  nocap                       Start local server (http://127.0.0.1:4747)\n  \
                  nocap cook [--task T] [--model M] [--duration MINS] [--fallback] [--bar] [--lang ko|en] [--ko] [--refresh]\n  nocap status [--lang ko|en] [--ko]\n  \
@@ -531,24 +570,32 @@ fn main() {
                  nocap --mcp                 Run stdio MCP server\n  nocap --version             Print version & commit",
                 updater::CURRENT_VERSION
             ),
-            "skill" => return mcp::print_skill_guide(),
-            "open" => { let _ = std::process::Command::new("open").arg(format!("http://127.0.0.1:{}", server_port())).status(); return; }
             "--tunnel-sidecar" => return run_cli_async(remote::run_tunnel_sidecar_cli(&args[1..])),
-            "--mcp" | "mcp" => return run_cli_async(mcp::run_mcp_stdio()),
             "perks" => match parse_perks_args(&args[1..]) {
                 Ok((c, j, l)) => return run_cli_async(mcp::run_cli_perks(c, j, l)),
-                Err("HELP") => return println!("Usage: nocap perks [--country KR|US|JP|UK|DE|CA|AU|OTHER] [--json] [--lang ko|en]"),
-                Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+                Err("HELP") => return cli_println!("Usage: nocap perks [--country KR|US|JP|UK|DE|CA|AU|OTHER] [--json] [--lang ko|en]"),
+                Err(e) => { cli_eprintln!("{e}"); std::process::exit(2); }
             },
             "bots" => return run_cli_async(bots_client::run_cli_bots(&args[1..])),
-            "api" | "sessions" | "recap" | "vault" | "cook" | "status" | "refresh" | "switch" | "run" | "update" => {
+            "open" | "skill" | "mcp" | "--mcp" | "version" | "--version" | "-V"
+            | "api" | "sessions" | "recap" | "vault" | "cook" | "status" | "refresh" | "switch" | "run" | "update" => {
                 let lang = command_language(first, &args[1..]);
                 return match parse_cli_args(first, &args[1..]) {
                     Err(word) => {
-                        eprintln!("{}: {word:?}. {}", tr(lang, "Invalid argument", "잘못된 인자"), cli_usage(first, lang));
+                        cli_eprintln!("{}: {word:?}. {}", tr(lang, "Invalid argument", "잘못된 인자"), cli_usage(first, lang));
                         std::process::exit(2);
                     }
-                    Ok(CliCommand::Help) => println!("{}", cli_usage(first, lang)),
+                    Ok(CliCommand::Help) => cli_println!("{}", cli_usage(first, lang)),
+                    Ok(CliCommand::Version) => cli_println!("nocap {} ({})", updater::CURRENT_VERSION, updater::CURRENT_COMMIT),
+                    Ok(CliCommand::Skill) => mcp::print_skill_guide(),
+                    Ok(CliCommand::Mcp) => run_cli_async(mcp::run_mcp_stdio()),
+                    Ok(CliCommand::Open) => {
+                        let result = std::process::Command::new("open").arg(format!("http://127.0.0.1:{}", server_port())).status();
+                        if !result.is_ok_and(|s| s.success()) {
+                            cli_eprintln!("{}", tr(lang, "Could not open the dashboard in a browser.", "브라우저에서 대시보드를 열지 못했습니다."));
+                            std::process::exit(1);
+                        }
+                    }
                     Ok(CliCommand::Api(sub)) => run_cli_async(mcp::run_cli_api(sub)),
                     Ok(CliCommand::Sessions(opts)) => run_cli_async(mcp::run_cli_sessions(opts)),
                     Ok(CliCommand::Update(check)) => run_cli_async(updater::run_cli_update(check)),
@@ -561,7 +608,7 @@ fn main() {
             }
             other => {
                 let lang = command_language(first, &[]);
-                eprintln!("{}: {other:?}. {}: nocap --help", tr(lang, "Invalid argument", "잘못된 인자"), tr(lang, "Usage", "사용법"));
+                cli_eprintln!("{}: {other:?}. {}: nocap --help", tr(lang, "Invalid argument", "잘못된 인자"), tr(lang, "Usage", "사용법"));
                 std::process::exit(2);
             }
         }
@@ -571,20 +618,20 @@ fn main() {
 
 macro_rules! cli_line {
     ($lang:expr, $en:literal, $ko:literal, $($arg:expr),+ $(,)?) => {
-        if $lang == "ko" { println!($ko, $($arg),+); } else { println!($en, $($arg),+); }
+        if $lang == "ko" { cli_println!($ko, $($arg),+); } else { cli_println!($en, $($arg),+); }
     };
 }
 
 async fn run_cli_recap(range: recap::RecapRange, as_json: bool, url_only: bool, lang: &str) {
     let ctx = mcp::cli_recap_context(lang).await.unwrap_or_else(|| {
-        eprintln!("{}", tr(lang, "The account list could not be read, so words from chats were left out.", "계정 목록을 읽지 못해 대화 문구를 뺐습니다."));
+        cli_eprintln!("{}", tr(lang, "The account list could not be read, so words from chats were left out.", "계정 목록을 읽지 못해 대화 문구를 뺐습니다."));
         recap::RecapAccountContext { omit_chat_text: true, ..Default::default() }
     });
     let resp = recap::compute_local_recap(range, &ctx);
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
+        cli_println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".into()));
     } else if url_only {
-        println!("{}", resp.meta.share_url);
+        cli_println!("{}", resp.meta.share_url);
     } else {
         let p = &resp.payload;
         cli_line!(lang, "nocap local AI recap ({} ~ {}, {} days · {} files scanned / {}ms)", "nocap 로컬 AI 통합 결산 ({} ~ {}, {}일 · 파일 {}개 스캔 / {}ms)", p.from, p.to, p.days, resp.meta.files_scanned.total, resp.meta.scan_ms);
@@ -601,7 +648,7 @@ fn run_cli_vault(action: VaultCommand, as_json: bool, lang: &str) {
         VaultCommand::Sync(force) => {
             match vault::sync_vault(force) {
                 Ok(res) => if as_json {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
+                    cli_println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
                 } else {
                     cli_line!(lang, "nocap AI Vault synced ({}ms · {} scanned / {} parsed / {} skipped)", "nocap AI 볼트 동기화 완료 ({}ms · 스캔 {}개 / 파싱 {}개 / 스킵 {}개)", res.sync_ms, res.scanned_files, res.parsed_files, res.skipped_unchanged);
                     cli_line!(lang,
@@ -614,32 +661,32 @@ fn run_cli_vault(action: VaultCommand, as_json: bool, lang: &str) {
                     );
                     cli_line!(lang, "  Saved to: {}", "  저장 위치: {}", res.status.vault_dir);
                 },
-                Err(e) => { eprintln!("{}: {e}", tr(lang, "vault sync failed", "볼트 동기화 실패")); std::process::exit(1); }
+                Err(e) => { cli_eprintln!("{}: {e}", tr(lang, "vault sync failed", "볼트 동기화 실패")); std::process::exit(1); }
             }
         }
         VaultCommand::Export(format) => {
             match vault::export_vault_to_downloads(format) {
-                Ok(res) if as_json => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())),
+                Ok(res) if as_json => cli_println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())),
                 Ok(res) => cli_line!(lang, "Export complete ({}, {}ms): {} ({} sessions · {} turns · {:.2} MB)", "내보내기 완료 ({}, {}ms): {} ({}세션 · {}턴 · {:.2} MB)", res.format, res.export_ms, res.file_path, res.sessions_exported, res.turns_exported, res.file_bytes as f64 / (1024.0 * 1024.0)),
-                Err(e) => { eprintln!("{}: {e}", tr(lang, "vault export failed", "볼트 내보내기 실패")); std::process::exit(1); }
+                Err(e) => { cli_eprintln!("{}: {e}", tr(lang, "vault export failed", "볼트 내보내기 실패")); std::process::exit(1); }
             }
         }
         VaultCommand::Search(query) => {
             match vault::search_vault(&query, None, 20) {
-                Ok(res) if as_json => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())),
+                Ok(res) if as_json => cli_println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())),
                 Ok(res) => {
                     cli_line!(lang, "Search results for \"{}\" — {} hits ({} months searched / {}ms)", "검색 결과 \"{}\" — {}건 ({}개월 검색 / {}ms)", res.query, res.total_hits, res.searched_months, res.search_ms);
                     for h in &res.hits {
-                        println!("  [{}] {} · {} · {}", h.provider, h.turn_ts.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"), h.role, h.snippet);
+                        cli_println!("  [{}] {} · {} · {}", h.provider, h.turn_ts.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"), h.role, h.snippet);
                     }
                 }
-                Err(e) => { eprintln!("{}: {e}", tr(lang, "vault search failed", "볼트 검색 실패")); std::process::exit(1); }
+                Err(e) => { cli_eprintln!("{}: {e}", tr(lang, "vault search failed", "볼트 검색 실패")); std::process::exit(1); }
             }
         }
         VaultCommand::Status => {
             let st = vault::get_vault_status();
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+                cli_println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
             } else {
                 cli_line!(lang, "nocap Personal AI Vault ({} ~ {})", "nocap 개인 AI 볼트 ({} ~ {})", st.since.as_deref().unwrap_or("-"), st.until.as_deref().unwrap_or("-"));
                 cli_line!(lang,
@@ -718,6 +765,15 @@ async fn run_server() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "nocap=info,tower_http=warn".into()))
         .init();
+
+    // Bot recovery rewrites active runs as interrupted. A second launch must
+    // establish ownership of the port before opening any of the live files.
+    let addr = SocketAddr::from(([127, 0, 0, 1], server_port()));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|error| {
+        let lang = command_language("server", &[]);
+        cli_eprintln!("nocap: {} {addr} ({error})", tr(lang, "Could not listen on", "서버 주소를 사용할 수 없습니다"));
+        std::process::exit(1);
+    });
 
     let mut store = Store::load();
     tracing::info!("Vault path: {}", store.store_path().display());
@@ -843,9 +899,7 @@ async fn run_server() {
         .layer(axum::middleware::from_fn(cache_headers_middleware))
         .layer(axum::middleware::from_fn(local_security_middleware));
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], server_port()));
     tracing::info!("nocap running at http://{addr}");
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
@@ -861,7 +915,7 @@ async fn run_server() {
             bots_scheduler.abort();
             let _ = bots_scheduler.await;
             if tokio::time::timeout(Duration::from_secs(8), async {
-                while shutdown_state.bots.active_run_count() > 0 {
+                while shutdown_state.bots.has_active_work() {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }).await.is_err() {
@@ -969,17 +1023,17 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
             if expired_not_before.len() > 128 {
                 expired_not_before.retain(|_, (nb, _)| (*nb - now).num_minutes() > -60);
             }
-            let persisted = st.store.snapshot_arc().await;
             let upcoming = st.news.read().await.upcoming_resets.clone();
             let finalized_redeem_keys = redeem_keys_without_expiry_alert(&*st.auto_redeem_state.lock().await, now);
             let settings_guard = st.notification_settings_lock.lock().await;
-            let settings = st.store.snapshot_arc().await;
+            let persisted = st.store.snapshot_arc().await;
+            st.notifier.move_account_cooldowns(&persisted.merged_account_ids);
             let mut to_refresh = st.notifier.evaluate_reset_timers(
                 &persisted.accounts,
                 &upcoming,
                 &persisted.auto_redeem_banked,
                 &finalized_redeem_keys,
-                &settings.notifications,
+                &persisted.notifications,
             ).await;
             drop(settings_guard);
 
@@ -1639,6 +1693,12 @@ async fn post_open_account_api_keys_page(State(state): State<Arc<AppState>>, Pat
     }
 }
 
+fn set_key_verification(meta: &mut ApiCreditVaultMeta, at: Option<DateTime<Utc>>, models: Vec<String>) {
+    meta.verified_at = at;
+    meta.verified_models = models;
+    meta.last_error = None;
+}
+
 async fn post_account_api_key(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>, Json(req): Json<SaveApiKeyReq>) -> Resp {
     let lang = tr(q.lang(), "en", "ko");
     let snap = state.store.snapshot_arc().await;
@@ -1649,7 +1709,7 @@ async fn post_account_api_key(State(state): State<Arc<AppState>>, Path(id): Path
         match state.api_credits.verify_key(acc.provider, trimmed, lang).await { Ok(m) => (Some(Utc::now()), m), Err(m) => return err(StatusCode::BAD_REQUEST, m) }
     } else { (None, vec![]) };
     let cycle = api_credits::current_cycle_key(&acc, &snap, Utc::now());
-    let (st_s, id_s, key_s, vm_s, vf) = (Arc::clone(&state), id.clone(), trimmed.to_owned(), verified_models.clone(), req.verify);
+    let (st_s, id_s, key_s, vm_s) = (Arc::clone(&state), id.clone(), trimmed.to_owned(), verified_models.clone());
     let hint = match tokio::spawn(async move {
         let lock = st_s.account_locks.lock_for_account(&id_s).await;
         let _g = lock.lock().await;
@@ -1657,10 +1717,9 @@ async fn post_account_api_key(State(state): State<Arc<AppState>>, Path(id): Path
         let hint = st_s.api_credits.save_key(&id_s, &key_s, lang).await.map_err(|m| (StatusCode::INTERNAL_SERVER_ERROR, m))?;
         if let Err(msg) = st_s.store.update_api_credit_vault(&id_s, |slot| {
             let meta = slot.get_or_insert_with(ApiCreditVaultMeta::default);
-            meta.has_key = true; meta.key_hint = Some(hint.clone()); meta.verified_at = verified_at;
-            meta.last_error = None; meta.exhausted_cycle_key = None;
+            meta.has_key = true; meta.key_hint = Some(hint.clone()); meta.exhausted_cycle_key = None;
             if meta.cycle_key.is_none() { meta.cycle_key = Some(cycle.clone()); }
-            if vf { meta.verified_models = vm_s.clone(); }
+            set_key_verification(meta, verified_at, vm_s);
         }).await {
             if let Some(prev) = prior { let _ = st_s.api_credits.save_key(&id_s, &prev, "en").await.map_err(|e| tracing::warn!("Failed to restore prior API key: {e}")); }
             else { let _ = st_s.api_credits.delete_key(&id_s, "en").await.map_err(|e| tracing::warn!("Failed to undo API key write: {e}")); }
@@ -1694,6 +1753,8 @@ async fn delete_account_api_key(State(state): State<Arc<AppState>>, Path(id): Pa
 
 async fn post_test_account_api_key(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
     let lang = q.lang();
+    let lock = state.account_locks.lock_for_account(&id).await;
+    let _guard = lock.lock().await;
     let Some(acc) = state.store.account_by_id(&id).await else { return api_credit_pin_error(store::ActivateApiCreditError::NotFound, lang); };
     let key = match state.api_credits.load_key(&id, lang).await {
         Ok(Some(k)) => k,
@@ -1703,10 +1764,10 @@ async fn post_test_account_api_key(State(state): State<Arc<AppState>>, Path(id):
     match state.api_credits.verify_key(acc.provider, &key, lang).await {
         Ok(models) => {
             let now = Utc::now();
+            if let Err(e) = state.store.update_api_credit_vault(&id, |s| if let Some(m) = s.as_mut() {
+                set_key_verification(m, Some(now), models.clone());
+            }).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
             state.api_credits.clear_cooldown(&id).await;
-            let _ = state.store.update_api_credit_vault(&id, |s| if let Some(m) = s.as_mut() {
-                m.verified_at = Some(now); m.last_error = None; if !models.is_empty() { m.verified_models = models.clone(); }
-            }).await;
             with_api_status(&state, lang, serde_json::json!({ "ok": true, "verified_at": now, "verified_models": models })).await
         }
         Err(m) => { state.api_credits.mark_error(&state.store, &id, &m).await; err(StatusCode::BAD_REQUEST, m) }
@@ -1714,8 +1775,9 @@ async fn post_test_account_api_key(State(state): State<Arc<AppState>>, Path(id):
 }
 
 async fn post_reset_account_api_key_exhausted(State(state): State<Arc<AppState>>, Path(id): Path<String>, Query(q): Query<LangQuery>) -> Resp {
-    state.api_credits.clear_cooldown(&id).await;
-    let _ = state.store.update_api_credit_vault(&id, |s| if let Some(m) = s.as_mut() { m.exhausted_cycle_key = None; m.last_error = None; }).await;
+    if let Err(e) = state.api_credits.reset_exhausted(&state.store, &id).await {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
     with_api_status(&state, q.lang(), serde_json::json!({ "ok": true })).await
 }
 
@@ -1815,12 +1877,14 @@ fn proxy_v1(kind: api_credits::ProxyKind) -> axum::routing::MethodRouter<Arc<App
 #[derive(serde::Serialize)]
 struct DashboardOut {
     #[serde(flatten)] dash: DashboardResponse,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] account_store_unavailable: bool,
     #[serde(skip_serializing_if = "Option::is_none")] auto_redeem_status: Option<AutoRedeemStatusSummary>,
     auto_failover_status: AutoFailoverStatusSummary,
 }
 impl std::ops::Deref for DashboardOut { type Target = DashboardResponse; fn deref(&self) -> &DashboardResponse { &self.dash } }
 
 async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardOut {
+    let account_store_unavailable = state.store.load_failed();
     let persisted = state.store.snapshot_arc().await;
     let news_snap = state.news.read().await.clone();
     let mut dash = advisor::build_dashboard(&persisted, news_snap, lang);
@@ -1832,14 +1896,19 @@ async fn build_dashboard_full(state: &AppState, lang: &str) -> DashboardOut {
     dash.bots_pending_needs_you = Some(state.bots.pending_needs_you_count_sync());
     let last = state.auto_redeem_last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let auto_redeem_status = auto_redeem_status_summary(&persisted, &redeem_states, last, dash.keep_awake_for_banked_redeem, lang, now);
-    DashboardOut { dash, auto_redeem_status, auto_failover_status: persisted.auto_failover_status_summary() }
+    DashboardOut { dash, account_store_unavailable, auto_redeem_status, auto_failover_status: persisted.auto_failover_status_summary() }
 }
 
 async fn evaluate_notifications_now(state: &AppState) {
-    let dash = build_dashboard_full(state, "ko").await;
-    // A refresh that began before a settings save must not restore the old chat switch.
+    let news = state.news.read().await.clone();
+    let status = state.service_status.read().await.clone();
+    // Use one snapshot for the live cards, their prior ids and notification switches.
     let _guard = state.notification_settings_lock.lock().await;
-    state.notifier.evaluate(&dash, &state.store.snapshot_arc().await.notifications).await;
+    let persisted = state.store.snapshot_arc().await;
+    let mut dash = advisor::build_dashboard(&persisted, news, "ko");
+    dash.service_status = status;
+    state.notifier.move_account_cooldowns(&persisted.merged_account_ids);
+    state.notifier.evaluate(&dash, &persisted.notifications).await;
 }
 
 async fn get_dashboard(State(state): State<Arc<AppState>>, Query(q): Query<LangQuery>, headers: HeaderMap) -> Resp {
@@ -1854,6 +1923,11 @@ struct CookQuery { task: Option<String>, full: Option<String>, lang: Option<Stri
 
 async fn get_cook_order(State(state): State<Arc<AppState>>, Query(q): Query<CookQuery>, headers: HeaderMap) -> Resp {
     let lang = q.lang.as_deref().unwrap_or("en");
+    if state.store.load_failed() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+            "account_store_unavailable": true, "error": mcp::saved_accounts_error(lang)
+        }))).into_response();
+    }
     let is_full = query_bool(q.full.as_deref());
     let key = format!("cook:{lang}:{}:{}", u8::from(is_full), q.task.as_deref().unwrap_or(""));
     let ver = |s: &AppState| mix_gen(&[s.store.generation(), s.news_gen.load(Ordering::Acquire)]);
@@ -1969,6 +2043,7 @@ fn prepare_codex_rediscovery(acc: &mut AccountRecord, prev: &AccountRecord) {
 }
 
 async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startup: bool) -> Result<(usize, usize), String> {
+    if startup && state.store.load_failed() { return Ok((0, 0)); }
     let _cg = state.claude_switch_lock.lock().await;
     let _ag = state.antigravity_switch_lock.lock().await;
     let existing = state.store.snapshot_arc().await;
@@ -2009,7 +2084,7 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
         if startup && previous.is_some() { continue; }
         // Known when this scan began and gone now: deleted meanwhile, which is the later decision.
         if previous.is_none() && existing.accounts.iter().any(|a| accounts_match(a, &acc) || antigravity_discovery_conflicts(a, &acc)) { continue; }
-        // A deleted account comes back only when the user asks for a scan or signs in again.
+        // Skip polling a removed login. The store checks again when saving the result.
         if startup && previous.is_none() {
             let ext_id = acc.credentials.as_ref().and_then(|c| c.external_account_id.as_deref());
             if state.store.is_removed_login(acc.provider, ext_id, acc.email.as_deref()).await { continue; }
@@ -2030,6 +2105,10 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
             state.store.account_by_id(id).await
         };
         if known && previous.is_none() { continue; } // Deleted while this waited for its lock.
+        if !initial_import && let Some(prev) = &previous {
+            // The providers honor manual dates and fall back to the saved cycle on partial replies.
+            acc.billing.clone_from(&prev.billing);
+        }
         if !initial_import && acc.provider == ProviderKind::Codex {
             if let Some(prev) = &previous { prepare_codex_rediscovery(&mut acc, prev); }
             providers::sync_account(&state.http, &mut acc).await;
@@ -2058,14 +2137,10 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
             }
             providers::sync_account(&state.http, &mut acc).await;
         }
-        if let Some(prev) = previous {
-            // Deleted while this scan was syncing it: the deletion is the later decision.
-            if state.store.account_by_id(&prev.id).await.is_none() { continue; }
-            preserve_discovered_identity(&mut acc, &prev);
+        if let Some(prev) = &previous {
+            preserve_discovered_identity(&mut acc, prev);
             acc.id = prev.id.clone();
-            acc.billing = prev.billing.clone();
             acc.manual_banked_resets = prev.manual_banked_resets.clone();
-            acc.claimed_perks = prev.claimed_perks.clone();
             acc.enabled = prev.enabled;
             if !prev.task_tags.is_empty() { acc.task_tags = prev.task_tags.clone(); }
             if acc.profile_stats.is_none() { acc.profile_stats = prev.profile_stats.clone(); }
@@ -2076,11 +2151,10 @@ async fn discover_accounts(state: &Arc<AppState>, include_keychain: bool, startu
                 if acc.api_banked_resets.is_empty() && !prev.api_banked_resets.is_empty() { acc.api_banked_resets = prev.api_banked_resets.clone(); }
                 if acc.last_synced_at.is_none() { acc.last_synced_at = prev.last_synced_at; }
             }
-            updated += 1;
-        } else {
-            added += 1;
         }
-        state.store.upsert_account(acc).await?;
+        if state.store.save_discovered_account(acc, previous.as_ref(), startup).await? {
+            if previous.is_some() { updated += 1; } else { added += 1; }
+        }
     }
     Ok((added, updated))
 }
@@ -2128,10 +2202,30 @@ async fn post_manual_account(State(state): State<Arc<AppState>>, Json(req): Json
     }
 }
 
+// Missing fields keep their live values. An explicit null clears a nullable field.
+fn provided<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BillingPatch {
+    #[serde(deserialize_with = "provided")] renewal_day: Option<Option<u8>>,
+    #[serde(deserialize_with = "provided")] next_renewal_date: Option<Option<String>>,
+    #[serde(deserialize_with = "provided")] monthly_cost: Option<Option<f64>>,
+    #[serde(deserialize_with = "provided")] currency: Option<Option<String>>,
+    #[serde(deserialize_with = "provided")] plan_name: Option<Option<String>>,
+    #[serde(deserialize_with = "provided")] custom_weekly_tokens: Option<Option<u64>>,
+    #[serde(deserialize_with = "provided")] extra_credits_is_prepaid: Option<bool>,
+    #[serde(deserialize_with = "provided")] manual_promo_credits_usd: Option<Option<f64>>,
+    #[serde(deserialize_with = "provided")] manual_promo_credits_expires_at: Option<Option<String>>,
+    #[serde(deserialize_with = "provided")] country: Option<Option<String>>,
+}
+
 #[derive(Deserialize)]
 struct PatchAccountReq {
     label: Option<String>, plan: Option<String>, native_app_note: Option<String>, preferred_browser: Option<String>,
-    task_tags: Option<Vec<String>>, enabled: Option<bool>, auto_renew: Option<bool>, billing: Option<BillingInfo>,
+    task_tags: Option<Vec<String>>, enabled: Option<bool>, auto_renew: Option<bool>, billing: Option<BillingPatch>,
     #[serde(default)] reset_renewal: bool,
     #[serde(default)] preserve_renewal_dates: bool,
     manual_banked_resets: Option<Vec<BankedResetCredit>>, #[serde(flatten)] quotas: ManualQuotaOverrides,
@@ -2139,13 +2233,25 @@ struct PatchAccountReq {
 
 impl PatchAccountReq {
     fn apply_billing(&mut self, billing: &mut BillingInfo) {
-        // The provider may have synced while the editor was open.
-        if self.preserve_renewal_dates && let Some(edit) = &mut self.billing {
-            edit.renewal_day = billing.renewal_day;
-            edit.next_renewal_date.clone_from(&billing.next_renewal_date);
-            edit.renewal_source.clone_from(&billing.renewal_source);
+        let mut dates = None;
+        if let Some(edit) = self.billing.take() {
+            if let Some(v) = edit.monthly_cost { billing.monthly_cost = v; }
+            if let Some(v) = edit.currency { billing.currency = v; }
+            if let Some(v) = edit.plan_name { billing.plan_name = v; }
+            if let Some(v) = edit.custom_weekly_tokens { billing.custom_weekly_tokens = v; }
+            if let Some(v) = edit.extra_credits_is_prepaid { billing.extra_credits_is_prepaid = v; }
+            if let Some(v) = edit.manual_promo_credits_usd { billing.manual_promo_credits_usd = v; }
+            if let Some(v) = edit.manual_promo_credits_expires_at { billing.manual_promo_credits_expires_at = v; }
+            if let Some(v) = edit.country { billing.country = v; }
+            if !self.preserve_renewal_dates && (edit.renewal_day.is_some() || edit.next_renewal_date.is_some()) {
+                let mut next = billing.clone();
+                if let Some(v) = edit.renewal_day { next.renewal_day = v; }
+                if let Some(v) = edit.next_renewal_date { next.next_renewal_date = v; }
+                next.renewal_source = None;
+                dates = Some(next);
+            }
         }
-        billing.apply_edit(self.auto_renew, self.billing.take());
+        billing.apply_edit(self.auto_renew, dates);
         if self.reset_renewal { billing.reset_renewal(); }
     }
 }
@@ -2177,8 +2283,8 @@ impl ManualQuotaOverrides {
 }
 
 async fn patch_account(State(state): State<Arc<AppState>>, Path(id): Path<String>, Json(mut req): Json<PatchAccountReq>) -> Resp {
-    if let Some(billing) = req.billing.as_mut() {
-        billing.country = match optional_country(billing.country.as_deref().map(str::trim)) {
+    if let Some(country) = req.billing.as_mut().and_then(|b| b.country.as_mut()) {
+        *country = match optional_country(country.as_deref().map(str::trim)) {
             Ok(c) => c.map(str::to_owned), Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
         };
     }
@@ -2787,10 +2893,11 @@ struct RecapQuery { range: Option<String> }
 
 async fn get_recap(State(state): State<Arc<AppState>>, Query(q): Query<RecapQuery>) -> Resp {
     let range = recap::RecapRange::from_str_lossy(q.range.as_deref());
+    let account_store_unavailable = state.store.load_failed();
     let persisted = state.store.snapshot_arc().await;
     let news_snap = state.news.read().await.clone();
     let dash = advisor::build_dashboard(&persisted, news_snap, "en");
-    let mut ctx = recap::RecapAccountContext::from_dashboard(&dash);
+    let mut ctx = recap::RecapAccountContext::from_dashboard(&dash, account_store_unavailable);
     for thread in state.harness.list_threads() {
         if thread.provider == chat_protocol::Provider::Claude {
             ctx.own_claude_sessions.extend(thread.native_resume_id);
@@ -3257,7 +3364,6 @@ enum AutoRedeemAttempt {
 impl AutoRedeemAttempt {
     fn expires_at(&self) -> DateTime<Utc> { match *self { Self::Finalized { expires_at } | Self::RetryAfter { expires_at, .. } => expires_at } }
     fn is_finalized(&self) -> bool { matches!(self, Self::Finalized { .. }) }
-    fn ready_at(&self, now: DateTime<Utc>) -> bool { matches!(*self, Self::RetryAfter { retry_after, .. } if now >= retry_after) }
     fn attempts(&self) -> u32 { match *self { Self::RetryAfter { attempts, .. } => attempts, Self::Finalized { .. } => 0 } }
 
     fn missing_from(&self, key: &str, account: &AccountRecord) -> bool {
@@ -3271,10 +3377,10 @@ impl AutoRedeemAttempt {
         let Self::RetryAfter { pending, expires_at, .. } = self else { return None };
         let (provider, label, credit, exp) = (account.provider, &pending.account_label, &pending.credit, *expires_at);
         Some(if usage_confirms_redeem(account, credit, &pending.used_windows) {
-            let (record, alert) = redeemed_reset(provider, label, &credit.label, now, &pending.used_windows, pending.mins_left);
+            let (record, alert) = redeemed_reset(account, label, credit, now, &pending.used_windows, pending.mins_left);
             (record, Some(alert))
         } else if auto_on && now >= exp {
-            let (record, alert) = missed_reset(provider, label, &credit.label, now, exp);
+            let (record, alert) = missed_reset(account, label, credit, now, exp);
             (record, Some(alert))
         } else {
             (RedeemAttemptRecord {
@@ -3337,11 +3443,23 @@ fn next_recheck_before_expiry(now: DateTime<Utc>, expires_at: DateTime<Utc>) -> 
     (next > now).then_some(next)
 }
 
+fn auto_redeem_window(
+    acc: &AccountRecord, c: &BankedResetCredit, cfg: &AutoRedeemBankedSettings,
+    states: &HashMap<String, AutoRedeemAttempt>, now: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    if !acc.enabled || acc.source == AccountSource::Manual || !cfg.provider_enabled(acc.provider) { return None; }
+    let deadline = advisor::banked_deadline(acc, c, now)?;
+    let trigger = advisor::banked_auto_trigger(c, cfg.normalized_lead_minutes(), deadline)?;
+    let next = match states.get(&auto_redeem_credit_key(acc, c)?) {
+        Some(AutoRedeemAttempt::Finalized { .. }) => return None,
+        Some(AutoRedeemAttempt::RetryAfter { retry_after, .. }) => trigger.max(*retry_after),
+        None => trigger,
+    };
+    ((deadline - now.max(next)).num_seconds() > AUTO_REDEEM_MIN_REMAINING_SECS).then_some((next, deadline))
+}
+
 fn is_credit_due_for_auto_redeem(acc: &AccountRecord, c: &BankedResetCredit, cfg: &AutoRedeemBankedSettings, states: &HashMap<String, AutoRedeemAttempt>, now: DateTime<Utc>) -> bool {
-    if !acc.enabled || acc.source == AccountSource::Manual || !cfg.provider_enabled(acc.provider) { return false; }
-    let (Some(key), Some(exp)) = (auto_redeem_credit_key(acc, c), c.expires_at) else { return false };
-    let secs = (exp - now).num_seconds();
-    secs > AUTO_REDEEM_MIN_REMAINING_SECS && secs <= i64::from(cfg.normalized_lead_minutes()) * 60 && states.get(&key).is_none_or(|s| s.ready_at(now))
+    auto_redeem_window(acc, c, cfg, states, now).is_some_and(|(trigger, _)| trigger <= now)
 }
 
 fn has_any_due_auto_redeem(store: &PersistedStore, states: &HashMap<String, AutoRedeemAttempt>, now: DateTime<Utc>) -> bool {
@@ -3357,16 +3475,12 @@ fn redeem_keys_without_expiry_alert(states: &HashMap<String, AutoRedeemAttempt>,
 fn should_keep_awake_for_banked_redeem(store: &PersistedStore, states: &HashMap<String, AutoRedeemAttempt>, now: DateTime<Utc>) -> bool {
     let cfg = &store.auto_redeem_banked;
     if !cfg.enabled { return false; }
-    let limit = (i64::from(cfg.normalized_lead_minutes()) + AUTO_REDEEM_KEEP_AWAKE_BUFFER_MINS) * 60;
-    store.accounts.iter().any(|acc| {
-        acc.enabled && acc.source != AccountSource::Manual && cfg.provider_enabled(acc.provider)
-            && acc.api_banked_resets.iter().any(|c| {
-                auto_redeem_credit_key(acc, c).is_some_and(|k| !states.get(&k).is_some_and(AutoRedeemAttempt::is_finalized))
-                    && !credit_requires_limit_unmet(acc.provider, c)
-                    && !credit_redeemable_usage_windows(acc, c).is_empty()
-                    && c.expires_at.is_some_and(|exp| { let s = (exp - now).num_seconds(); s > AUTO_REDEEM_MIN_REMAINING_SECS && s <= limit })
-            })
-    })
+    let buffer = chrono::Duration::minutes(AUTO_REDEEM_KEEP_AWAKE_BUFFER_MINS);
+    store.accounts.iter().any(|acc| acc.api_banked_resets.iter().any(|c| {
+        auto_redeem_window(acc, c, cfg, states, now).is_some_and(|(trigger, _)| trigger - now <= buffer)
+            && !credit_requires_limit_unmet(acc.provider, c)
+            && !credit_redeemable_usage_windows(acc, c).is_empty()
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -3385,10 +3499,9 @@ fn auto_redeem_status_summary(store: &PersistedStore, states: &HashMap<String, A
     let cfg = &store.auto_redeem_banked;
     if !cfg.enabled { return None; }
     let armed: Vec<_> = store.accounts.iter()
-        .filter(|a| a.enabled && a.source != AccountSource::Manual && cfg.provider_enabled(a.provider))
         .flat_map(|a| a.api_banked_resets.iter().filter_map(move |c| {
-            let (key, exp) = (auto_redeem_credit_key(a, c)?, c.expires_at?);
-            ((exp - now).num_seconds() > AUTO_REDEEM_MIN_REMAINING_SECS && !states.get(&key).is_some_and(AutoRedeemAttempt::is_finalized)).then_some((a, c, key, exp))
+            let (trigger, exp) = auto_redeem_window(a, c, cfg, states, now)?;
+            Some((a, c, trigger, exp))
         }))
         .collect();
     let mut s = AutoRedeemStatusSummary { armed_count: armed.len(), keep_awake_active, ..Default::default() };
@@ -3401,14 +3514,12 @@ fn auto_redeem_status_summary(store: &PersistedStore, states: &HashMap<String, A
         s.last_attempt_credit_label = r.credit_label;
         s.last_attempt_detail = if lang == "ko" { r.detail_ko.or(r.detail_en) } else { r.detail_en.or(r.detail_ko) };
     }
-    if let Some((acc, c, key, exp)) = armed.into_iter().min_by_key(|(.., exp)| *exp) {
-        let trigger = exp - chrono::Duration::minutes(i64::from(cfg.normalized_lead_minutes()));
-        let retry = match states.get(&key) { Some(AutoRedeemAttempt::RetryAfter { retry_after, .. }) => *retry_after, _ => trigger };
+    if let Some((acc, c, trigger, exp)) = armed.into_iter().min_by_key(|(.., trigger, _)| *trigger) {
         let (limit_unmet, has_usage) = (credit_requires_limit_unmet(acc.provider, c), !credit_redeemable_usage_windows(acc, c).is_empty());
         s.next_skip_reason = if limit_unmet { Some(tr(lang, "Limit not reached (usable only at 0%)", "한도 미도달 (0%일 때만 사용 가능)")) }
             else if !has_usage { Some(tr(lang, "Nothing to reset (0% used)", "초기화할 사용량 없음 (0% 사용)")) } else { None }.map(str::to_owned);
         (s.next_credit_label, s.next_account_label, s.next_provider) = (Some(c.label.clone()), Some(acc.label.clone()), Some(acc.provider));
-        (s.next_expires_at, s.next_trigger_at, s.next_usable_now, s.next_has_usage) = (Some(exp), Some(retry.max(trigger)), c.usable_now != Some(false), has_usage);
+        (s.next_expires_at, s.next_trigger_at, s.next_usable_now, s.next_has_usage) = (Some(exp), Some(trigger), c.usable_now != Some(false), has_usage);
     }
     Some(s)
 }
@@ -3430,9 +3541,10 @@ fn presync_should_fallback(soonest_secs: i64, sync_error: Option<&str>) -> bool 
     soonest_secs <= AUTO_REDEEM_PRESYNC_FALLBACK_SECS || sync_error.is_some_and(is_rate_limit_error)
 }
 
-type RedeemAlert = (ProviderKind, String, String);
+type RedeemAlert = (ProviderKind, String, String, notifier::ResetNotice);
 
-fn redeemed_reset(provider: ProviderKind, label: &str, credit: &str, now: DateTime<Utc>, used: &[(String, f64)], mins_left: i64) -> (RedeemAttemptRecord, RedeemAlert) {
+fn redeemed_reset(account: &AccountRecord, label: &str, reset: &BankedResetCredit, now: DateTime<Utc>, used: &[(String, f64)], mins_left: i64) -> (RedeemAttemptRecord, RedeemAlert) {
+    let (provider, credit) = (account.provider, &reset.label);
     let usage_before = format_usage_summary(used);
     let record = RedeemAttemptRecord {
         at: now, outcome: "redeemed", provider, account_label: label.to_owned(), credit_label: Some(credit.to_owned()),
@@ -3441,10 +3553,11 @@ fn redeemed_reset(provider: ProviderKind, label: &str, credit: &str, now: DateTi
         error: None,
     };
     (record, (provider, format!("✅ 리셋권 자동 사용 완료 · {}", provider.display_name()),
-        format!("{label} — {credit} 만료 약 {mins_left}분 전 자동 적용 완료! ({usage_before} → 초기화됨)")))
+        format!("{label} — {credit} 만료 약 {mins_left}분 전 자동 적용 완료! ({usage_before} → 초기화됨)"), notifier::ResetNotice::new(account, reset, true)))
 }
 
-fn missed_reset(provider: ProviderKind, label: &str, credit: &str, now: DateTime<Utc>, exp: DateTime<Utc>) -> (RedeemAttemptRecord, RedeemAlert) {
+fn missed_reset(account: &AccountRecord, label: &str, reset: &BankedResetCredit, now: DateTime<Utc>, exp: DateTime<Utc>) -> (RedeemAttemptRecord, RedeemAlert) {
+    let (provider, credit) = (account.provider, &reset.label);
     let exp_clock = exp.with_timezone(&chrono::Local).format("%H:%M").to_string();
     let body_ko = format!("{label} — {credit} 만료 시각({exp_clock})을 지나 자동 사용을 실행하지 못했습니다.");
     let record = RedeemAttemptRecord {
@@ -3453,7 +3566,7 @@ fn missed_reset(provider: ProviderKind, label: &str, credit: &str, now: DateTime
         detail_en: Some(format!("Expired at {exp_clock} before auto-redeem could run")),
         error: Some(body_ko.clone()),
     };
-    (record, (provider, format!("❌ 리셋권 자동 사용 놓침 · {}", provider.display_name()), body_ko))
+    (record, (provider, format!("❌ 리셋권 자동 사용 놓침 · {}", provider.display_name()), body_ko, notifier::ResetNotice::new(account, reset, true)))
 }
 
 fn settle_missing_resets(state: &AppState, states: &mut HashMap<String, AutoRedeemAttempt>, account: &AccountRecord, auto_on: bool, now: DateTime<Utc>, alerts: &mut Vec<RedeemAlert>) -> bool {
@@ -3509,7 +3622,7 @@ async fn defer_or_finalize_skip(
         detail_en: Some(detail_en),
         error: Some(body_ko.clone()),
     });
-    finalized.then(|| (provider, format!("⏭️ 리셋권 자동 사용 건너뜀 · {}", provider.display_name()), body_ko))
+    finalized.then(|| (provider, format!("⏭️ 리셋권 자동 사용 건너뜀 · {}", provider.display_name()), body_ko, notifier::ResetNotice::new(account, credit, true)))
 }
 
 async fn auto_redeem_allowed(store: &Store, provider: ProviderKind) -> bool {
@@ -3533,7 +3646,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
         persisted.accounts.iter().filter(|a| a.api_banked_resets.iter().any(|c| is_credit_due_for_auto_redeem(a, c, &cfg, &states, now))).map(|a| a.id.clone()).collect()
     };
     if notify_on {
-        for (provider, title, body) in alerts { state.notifier.auto_redeem_event(provider, &title, &body); }
+        for (provider, title, body, reset) in alerts { state.notifier.auto_redeem_event(provider, &title, &body, reset); }
     }
 
     for acc_id in due_ids {
@@ -3543,7 +3656,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
         let initial_due: Vec<_> = {
             let (st, tnow) = (state.auto_redeem_state.lock().await, Utc::now());
             target.api_banked_resets.iter().filter(|c| is_credit_due_for_auto_redeem(&target, c, &cfg, &st, tnow))
-                .filter_map(|c| Some((auto_redeem_credit_key(&target, c)?, c.expires_at?, c.clone()))).collect()
+                .filter_map(|c| Some((auto_redeem_credit_key(&target, c)?, advisor::banked_deadline(&target, c, tnow)?, c.clone()))).collect()
         };
         if initial_due.is_empty() { continue; }
 
@@ -3600,13 +3713,13 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
         due_credits.retain(|(k, _)| seen.insert(k.clone()));
 
         for (credit_key, credit) in due_credits {
-            let Some(exp) = credit.expires_at else { continue };
             let now_step = Utc::now();
+            let Some(exp) = advisor::banked_deadline(&target, &credit, now_step) else { continue };
             let secs_left = (exp - now_step).num_seconds();
             if secs_left <= AUTO_REDEEM_MIN_REMAINING_SECS {
                 if (now_step - exp).num_seconds() <= 6 * 3600 {
                     state.auto_redeem_state.lock().await.insert(credit_key, AutoRedeemAttempt::Finalized { expires_at: exp });
-                    let (record, alert) = missed_reset(target.provider, &target.label, &credit.label, now_step, exp);
+                    let (record, alert) = missed_reset(&target, &target.label, &credit, now_step, exp);
                     state.record_redeem_attempt(record);
                     acc_alerts.push(alert);
                 }
@@ -3646,7 +3759,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                 Ok(outcome) => {
                     tracing::info!("Auto-redeemed expiring banked reset for {} ({}, outcome={outcome}, usage_before={})", target.label, credit.label, format_usage_summary(&used_windows));
                     state.auto_redeem_state.lock().await.insert(credit_key, AutoRedeemAttempt::Finalized { expires_at: exp });
-                    let (record, alert) = redeemed_reset(target.provider, &target.label, &credit.label, Utc::now(), &used_windows, mins_left);
+                    let (record, alert) = redeemed_reset(&target, &target.label, &credit, Utc::now(), &used_windows, mins_left);
                     state.record_redeem_attempt(record);
                     providers::sync_account(&state.http, &mut target).await;
                     let _ = state.store.merge_sync_result_guarded(&target, pre_creds.as_ref(), true).await;
@@ -3680,7 +3793,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                         acc_synced = true;
                         if credit_gone(&target, &credit_key) && usage_confirms_redeem(&target, &credit, &used_windows) {
                             tracing::info!("Auto-redeem confirmed after retry already_spent for {} ({}, usage_before={})", target.label, credit.label, format_usage_summary(&used_windows));
-                            let (record, alert) = redeemed_reset(target.provider, &target.label, &credit.label, Utc::now(), &used_windows, mins_left);
+                            let (record, alert) = redeemed_reset(&target, &target.label, &credit, Utc::now(), &used_windows, mins_left);
                             state.record_redeem_attempt(record);
                             redeemed_any = true;
                             acc_alerts.push(alert);
@@ -3703,6 +3816,7 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
                             target.provider,
                             format!("⚠️ 리셋권 자동 사용 실패 · {}", target.provider.display_name()),
                             format!("{} — {}: {err}", target.label, credit.label),
+                            notifier::ResetNotice::new(&target, &credit, true),
                         ));
                     }
                 }
@@ -3711,8 +3825,8 @@ async fn run_auto_redeem_banked_pass(state: &Arc<AppState>) {
         // Flush per-account so completion alerts fire immediately without waiting for later accounts.
         if acc_synced { evaluate_notifications_now(state).await; }
         if notify_on {
-            for (provider, title, body) in acc_alerts {
-                state.notifier.auto_redeem_event(provider, &title, &body);
+            for (provider, title, body, reset) in acc_alerts {
+                state.notifier.auto_redeem_event(provider, &title, &body, reset);
             }
         }
     }
@@ -4105,8 +4219,8 @@ fn failover_quota_eligible(
     protected: &[ProtectedCapacityPolicy], now: DateTime<Utc>,
 ) -> bool {
     let reserve = advisor::active_policy(protected, provider, now).map_or(0.0, |p| p.protected_pct);
-    if quota.depleted || quota.remaining_pct.is_some_and(|r| r - reserve <= 5.0) { return false; }
-    if provider == ProviderKind::Antigravity { return quota.remaining_pct.is_some_and(|r| r - reserve > 5.0); }
+    if quota.depleted || quota.remaining_pct.is_none_or(|r| r - reserve <= 5.0) { return false; }
+    if provider == ProviderKind::Antigravity { return true; }
     let prim = failover_primary_windows(provider, windows);
     prim.iter().all(|w| w.effective_remaining_pct_at(now).is_none_or(|r| r > 5.0)) &&
         prim.iter().any(|w| w.effective_remaining_pct_at(now).is_some_and(|r| r - reserve > 5.0))
@@ -4126,6 +4240,7 @@ async fn guard_failover_activation<'a>(
     }) { return Err(FAILOVER_CANCELLED.into()); }
     if !current.accounts.iter().any(|a| {
         a.id == target.id && a.provider == target.provider && a.enabled && a.credentials.is_some() &&
+            advisor::subscription_end_at(&a.billing, now).is_none_or(|end| end > now) &&
             !a.last_error.as_deref().is_some_and(is_auth_error) &&
             failover_quota_eligible(a.provider, &a.windows, routing::resolve_record_model_quota_at(a, None, now), &current.protected_capacity, now)
     }) { return Err(FAILOVER_CANCELLED.into()); }
@@ -4139,6 +4254,7 @@ fn select_failover_backup<'a>(
     let cur_email = cur.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
     accounts.iter().filter(|a| {
         if !(a.enabled && a.provider == provider && a.id != cur.id && a.has_credentials && !a.is_active_local) { return false; }
+        if advisor::subscription_end_at(&a.billing, now).is_some_and(|end| end <= now) { return false; }
         if a.last_error.as_deref().is_some_and(is_auth_error) { return false; }
         if provider == ProviderKind::Codex && active_codex_aid.is_some_and(|aid| a.external_account_id.as_deref() == Some(aid)) { return false; }
         if a.external_account_id.is_some() && a.external_account_id == cur.external_account_id { return false; }
@@ -4170,6 +4286,7 @@ async fn checked_failover_backup<F: Future<Output = Option<AccountRecord>> + Sen
         };
         let a = candidates.iter_mut().find(|a| a.id == id)?;
         a.session_5h_mode = Some(s.session_5h_mode());
+        a.billing = s.billing;
         a.windows = s.windows;
         a.last_error = s.last_error;
         a.external_account_id = s.credentials.and_then(|c| c.external_account_id);
@@ -4400,10 +4517,10 @@ async fn tg_send(state: &AppState, token: &str, chat_id: i64, html: &str, kb: Op
     }
 }
 async fn save_telegram_pairing(
-    store: &Store, cfg: TelegramSettings, pairing: &Mutex<bool>, nonce: &RwLock<Option<(String, DateTime<Utc>)>>,
+    store: &Store, cfg: TelegramSettings, pairing: &mut bool, nonce: &RwLock<Option<(String, DateTime<Utc>)>>,
 ) -> Result<TelegramSettings, String> {
     let saved = store.update_telegram(cfg).await?;
-    *pairing.lock().await = false;
+    *pairing = false;
     *nonce.write().await = None;
     Ok(saved)
 }
@@ -4412,8 +4529,10 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
     use telegram::UpdateRequest;
     let mut cursor = telegram::UpdateCursor::default();
     loop {
+        let pairing = state.telegram_pairing.lock().await;
         let cfg = state.store.telegram_settings().await;
-        let is_pairing = *state.telegram_pairing.lock().await;
+        let is_pairing = *pairing;
+        drop(pairing);
         let result = match cursor.next_request(&cfg, is_pairing) {
             UpdateRequest::Wait => {
                 let _ = tokio::time::timeout(Duration::from_secs(60), state.telegram_wake.notified()).await;
@@ -4425,6 +4544,7 @@ async fn run_telegram_bot_loop(state: Arc<AppState>) {
             }
             UpdateRequest::Poll(offset, timeout) => telegram::get_updates(&state.http, cursor.token(), offset, timeout).await,
         };
+        if !telegram::poll_is_current(&state.store.telegram_settings().await, cursor.token()) { continue; }
         match result {
             Ok(updates) => {
                 *state.telegram_last_error.write().await = None;
@@ -4455,8 +4575,12 @@ fn resolve_telegram_switch<'a>(accounts: &'a [AccountRecord], key: &str, prefix_
 }
 
 async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_json::Value) {
+    let mut pairing = state.telegram_pairing.lock().await;
     let mut cfg = state.store.telegram_settings().await;
+    // A long poll for the previous bot can finish after a new pairing.
+    if !telegram::poll_is_current(&cfg, token) { return; }
     if let Some(cb) = upd.get("callback_query") {
+        drop(pairing);
         let (cb_id, data) = (cb.get("id").and_then(serde_json::Value::as_str).unwrap_or(""), cb.get("data").and_then(serde_json::Value::as_str).unwrap_or(""));
         let Some(chat_id) = cb.pointer("/message/chat/id").and_then(serde_json::Value::as_i64) else { return };
         if !telegram::is_authorized_remote_command(&cfg, chat_id) { return; }
@@ -4532,7 +4656,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
     let chat_type = msg.pointer("/chat/type").and_then(serde_json::Value::as_str).unwrap_or("private");
     let text = msg.get("text").and_then(serde_json::Value::as_str).unwrap_or("").trim();
 
-    if cfg.chat_id.is_none() || *state.telegram_pairing.lock().await {
+    if cfg.chat_id.is_none() || *pairing {
         if chat_type != "private" { return; }
         let Some(expected_nonce) = state.current_pairing_nonce().await else { return };
         let mut parts = text.split_whitespace();
@@ -4543,10 +4667,11 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
             .or_else(|| msg.pointer("/from/first_name").and_then(serde_json::Value::as_str).map(str::to_owned))
             .or_else(|| Some("Paired Chat".into()));
         cfg.enabled = true;
-        if save_telegram_pairing(&state.store, cfg, &state.telegram_pairing, &state.telegram_pairing_nonce).await.is_err() {
+        if save_telegram_pairing(&state.store, cfg, &mut pairing, &state.telegram_pairing_nonce).await.is_err() {
             *state.telegram_last_error.write().await = Some("텔레그램 연결을 저장하지 못했습니다. 다시 시도하세요.".into());
             return;
         }
+        drop(pairing);
         let dash = build_dashboard_full(state, "ko").await;
         let welcome = format!(
             "🎉 <b>nocap 텔레그램 연결 완료!</b>\n이제 글로벌 리셋 예고({}), 소진 1순위 변경, 5h 타이머 (5h 한도 계정), 에이전트 작업 완료 알림을 바로 받아보실 수 있습니다.\n\n{}",
@@ -4555,6 +4680,7 @@ async fn handle_telegram_update(state: &Arc<AppState>, token: &str, upd: &serde_
         tg_send(state, token, chat_id, &welcome, Some(telegram::quick_actions_keyboard())).await;
         return;
     }
+    drop(pairing);
     if telegram::is_authorized_remote_command(&cfg, chat_id) { handle_telegram_command(state, token, chat_id, text).await; }
 }
 
@@ -4678,15 +4804,16 @@ async fn get_telegram_status(State(state): State<Arc<AppState>>) -> Resp { teleg
 #[derive(Deserialize)] struct TelegramPairReq { bot_token: String, #[serde(default)] chat_id: Option<i64> }
 async fn post_telegram_pair(State(state): State<Arc<AppState>>, Json(req): Json<TelegramPairReq>) -> Resp {
     let renew = req.bot_token.trim().is_empty();
-    let stored = if renew { state.store.telegram_settings().await.bot_token } else { None };
-    let Some(token) = telegram::pairing_token(&req.bot_token, stored.as_deref()).map(str::to_owned) else {
+    let before = state.store.telegram_settings().await;
+    let Some(token) = telegram::pairing_token(&req.bot_token, before.bot_token.as_deref()).map(str::to_owned) else {
         return err(StatusCode::BAD_REQUEST, "telegram_bot_token_required");
     };
     let username = match telegram::verify_and_register_bot(&state.http, &token).await { Ok(u) => u, Err(e) => return err(StatusCode::BAD_REQUEST, e) };
+    let mut pairing = state.telegram_pairing.lock().await;
     let mut cfg = state.store.telegram_settings().await;
+    // Verification runs outside the lock. A later disconnect or pairing takes precedence.
+    if !telegram::pairing_still_current(&before, &cfg, renew) { return telegram_status_json(&state, &cfg).await; }
     let same_bot = cfg.bot_token.as_deref().map(str::trim) == Some(token.as_str());
-    // A renewal must not replace a chat or bot that changed during verification.
-    if renew && (!same_bot || cfg.chat_id.is_some()) { return telegram_status_json(&state, &cfg).await; }
     cfg.bot_token = Some(token); cfg.bot_username = Some(username); cfg.enabled = true;
     if let Some(cid) = req.chat_id.filter(|_| !renew) { cfg.chat_id = Some(cid); cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid))); }
     else if !same_bot { cfg.chat_id = None; cfg.chat_label = None; }
@@ -4697,7 +4824,7 @@ async fn post_telegram_pair(State(state): State<Arc<AppState>>, Json(req): Json<
         *state.telegram_pairing_nonce.write().await = Some((n.clone(), Utc::now() + chrono::Duration::minutes(10)));
         Some(n)
     } else { *state.telegram_pairing_nonce.write().await = None; None };
-    *state.telegram_pairing.lock().await = need_pairing;
+    *pairing = need_pairing;
     *state.telegram_last_error.write().await = None;
     state.telegram_wake.notify_one();
     Json(telegram::build_public_status(&cfg, nonce.as_deref(), None)).into_response()
@@ -4706,18 +4833,24 @@ async fn post_telegram_pair(State(state): State<Arc<AppState>>, Json(req): Json<
 #[derive(Deserialize)]
 struct TelegramSettingsPatch { enabled: Option<bool>, notify_alerts: Option<bool>, notify_sessions: Option<bool>, allow_remote_commands: Option<bool>, chat_id: Option<i64> }
 
-async fn patch_telegram_settings(State(state): State<Arc<AppState>>, Json(req): Json<TelegramSettingsPatch>) -> Resp {
-    let mut cfg = state.store.telegram_settings().await;
+async fn save_telegram_settings_patch(
+    store: &Store, pairing: &Mutex<bool>, nonce: &RwLock<Option<(String, DateTime<Utc>)>>, req: TelegramSettingsPatch,
+) -> Result<TelegramSettings, String> {
+    let mut pairing = pairing.lock().await;
+    let mut cfg = store.telegram_settings().await;
     if let Some(v) = req.enabled { cfg.enabled = v; }
     if let Some(v) = req.notify_alerts { cfg.notify_alerts = v; }
     if let Some(v) = req.notify_sessions { cfg.notify_sessions = v; }
     if let Some(v) = req.allow_remote_commands { cfg.allow_remote_commands = v; }
-    let result = if let Some(cid) = req.chat_id {
+    if let Some(cid) = req.chat_id {
+        if cfg.chat_id != Some(cid) || cfg.chat_label.is_none() { cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid))); }
         cfg.chat_id = Some(cid);
-        if cfg.chat_label.is_none() { cfg.chat_label = Some(format!("Chat {}", telegram::mask_chat_id(cid))); }
-        save_telegram_pairing(&state.store, cfg, &state.telegram_pairing, &state.telegram_pairing_nonce).await
-    } else { state.store.update_telegram(cfg).await };
-    match result {
+        save_telegram_pairing(store, cfg, &mut pairing, nonce).await
+    } else { store.update_telegram(cfg).await }
+}
+
+async fn patch_telegram_settings(State(state): State<Arc<AppState>>, Json(req): Json<TelegramSettingsPatch>) -> Resp {
+    match save_telegram_settings_patch(&state.store, &state.telegram_pairing, &state.telegram_pairing_nonce, req).await {
         Ok(saved) => { state.telegram_wake.notify_one(); telegram_status_json(&state, &saved).await }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -4737,7 +4870,8 @@ async fn post_telegram_test(State(state): State<Arc<AppState>>) -> Resp {
 
 async fn delete_telegram(State(state): State<Arc<AppState>>) -> Resp {
     // Disconnect revokes an outstanding link immediately, even if the write fails.
-    *state.telegram_pairing.lock().await = false;
+    let mut pairing = state.telegram_pairing.lock().await;
+    *pairing = false;
     *state.telegram_pairing_nonce.write().await = None;
     *state.telegram_last_error.write().await = None;
     match state.store.update_telegram(TelegramSettings::default()).await {
@@ -4767,6 +4901,13 @@ mod cli_tests {
     }
 
     #[test]
+    fn no_argument_commands_do_not_run_on_help_or_extra_arguments() {
+        for cmd in ["open", "skill", "mcp", "--mcp", "version", "--version", "-V"] {
+            cases(cmd, &[""], &[("--typo", "--typo"), ("unexpected", "unexpected")]);
+        }
+    }
+
+    #[test]
     fn run_args_preserve_only_prompt_text() {
         cases("run", &["", "--dry-run", "--task coding --model opus --duration 60 --fallback --dry-run",
             "-t agent --provider codex -l en --bar --full --refresh", "--ko --prompt hello"],
@@ -4777,6 +4918,7 @@ mod cli_tests {
         for (args, expected) in [
             (vec!["--", "-h"], "-h"), (vec!["-c model=x"], "-c model=x"), (vec!["--literal text"], "--literal text"),
             (vec!["--prompt", "review this", "now"], "review this now"),
+            (vec!["--prompt", "    검토해 주세요\n  "], "    검토해 주세요\n  "),
             (vec!["--", "--dry-run", "--task", "agent", "--ko"], "--dry-run --task agent --ko"),
         ] {
             let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
@@ -5159,6 +5301,37 @@ mod account_switch_tests {
     }
 
     #[test]
+    fn concurrent_billing_edits_keep_omitted_fields_and_honor_clears() {
+        let mut b = BillingInfo {
+            renewal_source: Some("api".into()), renewal_day: Some(12), next_renewal_date: Some("2028-03-12".into()),
+            currency: Some("KRW".into()), extra_credits_is_prepaid: true, ..Default::default()
+        };
+        for patch in [json!({"country":"KR"}), json!({"monthly_cost":29000, "manual_promo_credits_usd":3})] {
+            serde_json::from_value::<PatchAccountReq>(json!({"billing":patch})).unwrap().apply_billing(&mut b);
+        }
+        assert_eq!((b.country.as_deref(), b.currency.as_deref(), b.monthly_cost), (Some("KR"), Some("KRW"), Some(29000.0)));
+        assert!(b.extra_credits_is_prepaid);
+        assert_eq!(b.renewal_source.as_deref(), Some("api"));
+        serde_json::from_value::<PatchAccountReq>(json!({"billing":{
+            "country":null, "monthly_cost":null, "extra_credits_is_prepaid":false, "next_renewal_date":null
+        }})).unwrap().apply_billing(&mut b);
+        assert!(b.country.is_none() && b.monthly_cost.is_none() && !b.extra_credits_is_prepaid);
+        assert_eq!(b.manual_promo_credits_usd, Some(3.0));
+        assert_eq!((b.renewal_day, b.next_renewal_date, b.renewal_source.as_deref()), (Some(12), None, Some("manual")));
+    }
+
+    #[test]
+    fn replacing_a_key_without_verifying_does_not_advertise_the_previous_models() {
+        let mut meta = ApiCreditVaultMeta { has_key: true, spent_usd: 2.5, ..Default::default() };
+        for at in [None, Some(Utc::now())] {
+            set_key_verification(&mut meta, Some(Utc::now()), vec!["old-model".into()]);
+            set_key_verification(&mut meta, at, vec![]);
+            assert!(meta.verified_models.is_empty());
+            assert_eq!((meta.verified_at, meta.spent_usd), (at, 2.5));
+        }
+    }
+
+    #[test]
     fn saving_an_open_editor_keeps_a_newer_billing_sync() {
         let mut billing = BillingInfo {
             renewal_source: Some("api".into()), renewal_day: Some(12), next_renewal_date: Some("2028-03-12".into()),
@@ -5328,12 +5501,33 @@ mod account_switch_tests {
     }
 
     #[tokio::test]
+    async fn concurrent_telegram_edits_keep_both_switches_and_only_the_current_chat_label() {
+        let cfg = TelegramSettings { chat_id: Some(42), chat_label: Some("@old".into()), ..Default::default() };
+        let store = Store::test_fixture(PersistedStore { telegram: cfg, ..Default::default() });
+        let pairing = Mutex::new(false);
+        let nonce = RwLock::new(None);
+        let save = |body| save_telegram_settings_patch(&store, &pairing, &nonce, serde_json::from_value(body).unwrap());
+        let (a, b) = tokio::join!(biased;
+            save(json!({"allow_remote_commands":false})),
+            save(json!({"notify_sessions":false})),
+        );
+        a.unwrap();
+        b.unwrap();
+        let saved = store.telegram_settings().await;
+        assert!(!saved.allow_remote_commands && !saved.notify_sessions);
+        assert_eq!(saved.chat_label.as_deref(), Some("@old"));
+        let next = save(json!({"chat_id":123456})).await.unwrap();
+        assert_eq!(next.chat_label.as_deref(), Some("Chat 12•••56"));
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
     async fn telegram_pairing_finishes_only_after_the_chat_is_saved() {
         let cfg = TelegramSettings { bot_token: Some("fixture".into()), ..Default::default() };
         let store = Store::test_fixture(PersistedStore { telegram: cfg.clone(), ..Default::default() });
         let pairing = Mutex::new(true);
         let nonce = RwLock::new(Some(("pending".into(), Utc::now() + chrono::Duration::minutes(10))));
-        let finish = || save_telegram_pairing(&store, TelegramSettings { chat_id: Some(42), ..cfg.clone() }, &pairing, &nonce);
+        let finish = || save_telegram_settings_patch(&store, &pairing, &nonce, serde_json::from_value(json!({"chat_id":42})).unwrap());
         std::fs::create_dir(store.store_path()).unwrap();
         assert!(finish().await.is_err());
         assert!(store.telegram_settings().await.chat_id.is_none());
@@ -5489,6 +5683,33 @@ mod account_switch_tests {
         assert_eq!(acc.windows[1].resets_at, Some(future));
         edit(Some(now)).apply(&mut acc);
         assert_eq!(acc.windows[1].resets_at, Some(now));
+    }
+
+    #[tokio::test]
+    async fn manual_weekly_edits_record_usage_once_without_a_provider_poll() {
+        let mut acc = account("manual", ProviderKind::Claude);
+        acc.source = AccountSource::Manual;
+        acc.credentials = None;
+        acc.windows = vec![make_manual_window("manual-weekly", "Weekly (7d)", 604_800, 80.0, Some(Utc::now() + chrono::Duration::days(2)))];
+        let mut data = PersistedStore::default();
+        store::record_account_usage_delta(&mut data.usage_ledger, &acc, Utc::now());
+        // A previous version saved the reading without updating the ledger.
+        acc.windows[0].remaining_percent = Some(60.0);
+        acc.windows[0].used_percent = Some(40.0);
+        data.accounts.push(acc);
+        let store = Store::test_fixture(data);
+        store.update_account("manual", |a| a.label = "업무".into()).await.unwrap();
+        assert!(store.snapshot_arc().await.usage_ledger["manual"].daily_deltas.is_empty());
+        for body in [json!({"weekly_remaining":25.0}), json!({"weekly_remaining":25.0})] {
+            let edit: PatchAccountReq = serde_json::from_value(body).unwrap();
+            store.update_account("manual", |a| edit.quotas.apply(a)).await.unwrap();
+        }
+        let disk: PersistedStore = serde_json::from_slice(&std::fs::read(store.store_path()).unwrap()).unwrap();
+        let ledger = &disk.usage_ledger["manual"];
+        assert_eq!((ledger.seed_used_pct, ledger.last_weekly_used_pct), (20.0, Some(75.0)));
+        assert_eq!(ledger.daily_deltas.len(), 1);
+        assert_eq!(ledger.daily_deltas[0].used_pct_delta, 55.0);
+        std::fs::remove_file(store.store_path()).unwrap();
     }
 
     fn codex_pair(exp: i64) -> AccountCredentials {
@@ -5881,6 +6102,41 @@ mod account_switch_tests {
     }
 
     #[test]
+    fn claude_cancellation_limits_auto_redeem_without_moving_the_trigger_earlier() {
+        let mut acc = account("ending", ProviderKind::Claude);
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some("2026-12-31".into());
+        let end = advisor::subscription_end_at(&acc.billing, Utc::now()).unwrap();
+        let now = end - chrono::Duration::minutes(1);
+        acc.windows = vec![qwin("seven_day", "Weekly (7d)", Some(604_800), 65.0, Some(end + chrono::Duration::days(5)))];
+        acc.api_banked_resets = vec![credit("later", "Reset", end + chrono::Duration::minutes(3), "claude_api", Some("grant"), &["seven_day"])];
+        let mut store = PersistedStore { accounts: vec![acc], ..Default::default() };
+        let mut states = HashMap::new();
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+        assert_eq!(auto_redeem_status_summary(&store, &states, None, false, "en", now).unwrap().armed_count, 0);
+        assert!(!has_any_due_auto_redeem(&store, &states, end));
+        let alerts = Notifier::new().evaluate_reset_timers_at(&store.accounts, &[], &store.auto_redeem_banked, &HashSet::new(), &store.notifications, now).0;
+        assert!(alerts.iter().any(|(title, _)| title.contains("1분 뒤 만료")));
+
+        store.accounts[0].api_banked_resets[0].expires_at = Some(end + chrono::Duration::minutes(2));
+        let summary = auto_redeem_status_summary(&store, &states, None, false, "en", now).unwrap();
+        assert_eq!((summary.next_trigger_at, summary.next_expires_at), (Some(now), Some(end)));
+        assert!(!has_any_due_auto_redeem(&store, &states, now - chrono::Duration::seconds(1)));
+        assert!(has_any_due_auto_redeem(&store, &states, now));
+        assert!(!has_any_due_auto_redeem(&store, &states, end));
+        let account = &store.accounts[0];
+        let credit = &account.api_banked_resets[0];
+        let alerts = Notifier::new().evaluate_reset_timers_at(&store.accounts, &[], &store.auto_redeem_banked, &HashSet::new(), &store.notifications, now - chrono::Duration::minutes(1)).0;
+        assert!(alerts.iter().any(|(title, body)| title.contains("1분 뒤 자동 사용") && body.contains("1분 전")));
+        // A previously scheduled retry now falls outside the shortened subscription.
+        defer_redeem(&mut states, auto_redeem_credit_key(account, credit).unwrap(), end, 1, credit.expires_at.unwrap(), account, credit);
+        assert_eq!(auto_redeem_status_summary(&store, &states, None, false, "en", now).unwrap().armed_count, 0);
+        assert!(!should_keep_awake_for_banked_redeem(&store, &states, now));
+        store.accounts[0].billing.auto_renew = true;
+        assert!(has_any_due_auto_redeem(&store, &states, end));
+    }
+
+    #[test]
     fn auto_redeem_banked_eligibility_clears_usage_and_keep_awake_rules() {
         let now = Utc::now();
         let mut store = PersistedStore::default();
@@ -6031,7 +6287,8 @@ mod account_switch_tests {
 
         // Verify DashboardOut flattens auto_redeem_status onto the top-level JSON object
         let dash = advisor::build_dashboard(&store, NewsSnapshot::default(), "en");
-        let v = serde_json::to_value(DashboardOut { dash, auto_redeem_status: Some(summary), auto_failover_status: store.auto_failover_status_summary() }).unwrap();
+        let v = serde_json::to_value(DashboardOut { dash, account_store_unavailable: true, auto_redeem_status: Some(summary), auto_failover_status: store.auto_failover_status_summary() }).unwrap();
+        assert_eq!(v["account_store_unavailable"], true);
         assert_eq!(v["auto_redeem_status"]["armed_count"], 1);
         assert_eq!(v["auto_redeem_status"]["next_provider"], "claude");
         assert!(v["auto_failover_status"].is_object());
@@ -6080,6 +6337,12 @@ mod account_switch_tests {
         assert_eq!(check().await.unwrap_err(), FAILOVER_CANCELLED);
         store.update_account("active", |a| a.windows[0].resets_at = None).await.unwrap();
         assert!(check().await.unwrap().is_some());
+        store.update_account(&backup.id, |a| {
+            a.billing.auto_renew = false;
+            a.billing.next_renewal_date = Some("2020-01-01".into());
+        }).await.unwrap();
+        assert_eq!(check().await.unwrap_err(), FAILOVER_CANCELLED);
+        store.update_account(&backup.id, |a| a.billing.auto_renew = true).await.unwrap();
         store.update_account(&backup.id, |a| a.windows[0].remaining_percent = Some(4.0)).await.unwrap();
         assert_eq!(check().await.unwrap_err(), FAILOVER_CANCELLED);
         std::fs::remove_file(store.store_path()).unwrap();
@@ -6107,6 +6370,25 @@ mod account_switch_tests {
         }).await.unwrap();
         assert_eq!(checked, ["b", "c"]);
         assert_eq!((chosen.id.as_str(), chosen.windows[0].remaining_percent), ("c", Some(33.0)));
+        // A fresh poll can reveal a cancellation or a missing primary reading even with 90% weekly.
+        for ended in [true, false] {
+            let chosen = checked_failover_backup(&dash, &cur, Some("a"), now, true, |id| {
+                let mut result = backup(&id, 90.0);
+                if id == "b" {
+                    if ended {
+                        result.billing.auto_renew = false;
+                        result.billing.next_renewal_date = Some("2020-01-01".into());
+                    } else {
+                        let mut unknown = qwin("five_hour", "Session (5h)", Some(18_000), 50.0, None);
+                        unknown.remaining_percent = None;
+                        unknown.used_percent = None;
+                        result.windows.push(unknown);
+                    }
+                }
+                ready(Some(result))
+            }).await.unwrap();
+            assert_eq!(chosen.id, "c");
+        }
         assert!(validate_failover_target(&backup("b", 0.0), ProviderKind::Codex).is_err());
 
         dash.accounts.retain(|a| a.id != "c");

@@ -192,7 +192,7 @@ function AccountLine({ row, next, props, now }: { row: Row; next: boolean; props
     <li className="flex flex-wrap items-center justify-between gap-2 py-2 text-[11px]">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
         <button type="button" className="max-w-full cursor-pointer truncate text-xs font-bold hover:underline" onClick={() => props.onSelectAccount(account.id)}>{name}</button>
-        {account.is_active_local && <ToneChip tone="ok"><HardwareLed tone="ok" size="xs" />ACTIVE</ToneChip>}
+        {account.is_active_local && <ToneChip tone="ok"><HardwareLed tone="ok" size="xs" />{t('활성', 'ACTIVE')}</ToneChip>}
         {!account.enabled && <ToneChip tone="muted">{t('비활성', 'Disabled')}</ToneChip>}
         <span className="font-mono-num text-(--ink-secondary)">{windowsText(row)} · {t('가용', 'Eligible')} {percent(eligible)}</span>
         {rec && !props.presentationMode && <span className="text-(--ink-secondary)">{rec.tier_label}</span>}
@@ -257,12 +257,12 @@ function Channel({ provider, rows, focus, top, next, expanded, onExpand, panelId
           </span>
         </span>
         <span className="mt-2 flex min-h-5 items-center gap-1 font-mono-num text-[11px]">
-          {focus?.account.is_active_local && <ToneChip tone="ok" title={focus.name}><HardwareLed tone="ok" size="xs" />ACTIVE</ToneChip>}
+          {focus?.account.is_active_local && <ToneChip tone="ok" title={focus.name}><HardwareLed tone="ok" size="xs" />{t('활성', 'ACTIVE')}</ToneChip>}
           {running > 0 && <span className="inline-flex items-center gap-1 font-semibold text-(--ink-on-well)" title={t('실행 중인 5시간 타이머', 'Running 5h timers')}>
-            <Activity className="size-3.5" /><span className="te-run-label">RUN</span> {running}
+            <Activity className="size-3.5" /><span className="te-run-label">{t('실행 중', 'RUN')}</span> {running}
           </span>}
-          {!running && !focus?.account.is_active_local && <span className="te-label">{rows.length ? 'STANDBY' : 'EMPTY'}</span>}
-          {next && !other && <ToneChip tone="signal" className="ml-auto">▶ NEXT</ToneChip>}
+          {!running && !focus?.account.is_active_local && <span className="te-label">{rows.length ? t('대기', 'STANDBY') : t('비어 있음', 'EMPTY')}</span>}
+          {next && !other && <ToneChip tone="signal" className="ml-auto">▶ {t('다음', 'NEXT')}</ToneChip>}
         </span>
         <span className="mt-2.5 flex items-end justify-between gap-1.5">
           <span className="min-w-0">
@@ -272,7 +272,7 @@ function Channel({ provider, rows, focus, top, next, expanded, onExpand, panelId
           <strong className="te-readout shrink-0 text-[28px]">{percent(focus?.eligible ?? null)}</strong>
         </span>
         {other && <span className="mt-1.5 flex items-center gap-1 font-mono-num text-[11px] text-(--ink-secondary)">
-          {next ? <ToneChip tone="signal" className="shrink-0">▶ NEXT</ToneChip> : <span className="te-label shrink-0">{t('추천', 'Top')}</span>}
+          {next ? <ToneChip tone="signal" className="shrink-0">▶ {t('다음', 'NEXT')}</ToneChip> : <span className="te-label shrink-0">{t('추천', 'Top')}</span>}
           {at === now && Number.isFinite(other.index) && <span>#{other.index + 1}</span>}
           <span className="min-w-0 truncate">{other.name}</span>
           <strong className="ml-auto shrink-0 text-(--ink)">{percent(other.eligible)}</strong>
@@ -366,7 +366,7 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
     <section className="bento-hero te-mixer min-w-0 overflow-hidden" aria-label={t('AI 용량 믹서', 'AI capacity mixer')}>
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-dashed border-(--border) px-3.5 py-2.5">
         <h2 className="inline-flex items-center gap-2 font-mono-num text-xs font-bold tracking-wider">
-          <SlidersHorizontal className="size-4" />AI MIXER <span className="te-label">/ 03 CH</span>
+          <SlidersHorizontal className="size-4" />{t('AI 믹서', 'AI MIXER')} <span className="te-label">{t('/ 3채널', '/ 03 CH')}</span>
         </h2>
         <div className="flex flex-wrap items-center gap-2">
           {!onUpdateProtectedCapacity && <span className="te-label" title={t('보호 비율은 현재 화면에만 적용됩니다.', 'Protected percentages apply to this view only.')}>{t('로컬 미리보기', 'Local limits')}</span>}
@@ -427,7 +427,7 @@ export const ThreeChannelMixer = memo(function ThreeChannelMixer(props: AdvisorH
             </summary>
             <div className="mt-2.5 space-y-2 border-t border-dashed border-(--border) pt-2">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="te-label">NOW</span>
+                <span className="te-label">{t('현재', 'NOW')}</span>
                 <span className="font-mono-num">{formatTokens(tokens)} tok · {resets} {t('리셋권', 'resets')}</span>
                 {value > 0 && <span className="font-mono-num font-semibold">≈ ${value < 10 ? value.toFixed(2) : Math.round(value).toLocaleString()}</span>}
                 {onJumpToValue && <button type="button" className={key + ' ml-auto'} onClick={onJumpToValue}><Layers3 className="size-3" />{t('본전 통계', 'Analytics')}</button>}

@@ -1,6 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { analyticsUpdate, DashboardRefreshWarning, demoCardClickAllowed, toastMessage } from './App';
+import { analyticsRefreshDue, analyticsUpdate, DashboardRefreshWarning, demoCardClickAllowed, needsAccountSetup, reconcileDashboard, toastMessage } from './App';
 import { affectsDashboard, api, invalidateDashboard } from './api';
 import { codexManualCode, oauthCompletion, writeSignInUrl } from './components/AddAccountModal';
 import { reportRange, utilizationKpi } from './components/AlertsStrip';
@@ -8,8 +8,8 @@ import AnalyticsPanel from './components/AnalyticsPanel';
 import EditAccountModal, { accountPatch, billingSyncUpdate, canAddResetOnEnter, editedPlan, withManualReset } from './components/EditAccountModal';
 import { promoPayload, resetBanners, watchlist } from './components/NewsPanel';
 import { accountQuota, projectQuota } from './components/ThreeChannelMixer';
-import { availabilityTape, notificationMasker } from './components/TimelineStrip';
-import type { BurnRecommendation, PublicAccount, QuotaWindow, UsageAnalytics } from './types';
+import { availabilityTape, buildTimeline, notificationMasker } from './components/TimelineStrip';
+import type { BurnRecommendation, DashboardResponse, PublicAccount, QuotaWindow, UsageAnalytics } from './types';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; }
 interface BunTestApi {
@@ -79,7 +79,50 @@ const account: PublicAccount = {
   },
 };
 
+test('a successful dashboard poll recovers failed or pre-discovery Usage without reloading unchanged history', () => {
+  const poll = { accounts: [account], generated_at: '2026-12-26T15:01:00Z' };
+  const state = { analyticsReport: null as UsageAnalytics | null, analyticsPending: false, analyticsRetryAt: 0 };
+  const due = () => analyticsRefreshDue(state, poll, 1000);
+  expect(due()).toBe(true);
+  state.analyticsPending = true;
+  expect(due()).toBe(false);
+  state.analyticsPending = false;
+  state.analyticsRetryAt = 2000;
+  expect(due()).toBe(false);
+  state.analyticsRetryAt = 0;
+  state.analyticsReport = { ...report, by_account: undefined };
+  expect(due()).toBe(false); // older reports omit the breakdown
+  state.analyticsRetryAt = 900;
+  expect(due()).toBe(true); // retry a failed refresh of an existing report
+  state.analyticsRetryAt = 0;
+  state.analyticsReport.by_account = [];
+  expect(due()).toBe(true);
+  state.analyticsReport.by_account = [{ account_id: account.id, label: account.label, tier_label: 'Pro' }] as NonNullable<UsageAnalytics['by_account']>;
+  expect(due()).toBe(false); // already Dec 27 in Seoul, still Dec 26 UTC
+  poll.accounts = [{ ...account, last_synced_at: '2026-12-26T15:00:00Z' }];
+  expect(due()).toBe(true);
+  poll.accounts = [account];
+  poll.generated_at = '2026-12-27T00:00:00Z';
+  expect(due()).toBe(true);
+  poll.accounts = [];
+  state.analyticsReport.generated_at = poll.generated_at;
+  expect(analyticsRefreshDue(state, { ...poll, account_store_unavailable: true }, 1000)).toBe(false);
+  expect(due()).toBe(true);
+  state.analyticsReport.by_account[0].tier_label = 'Archived';
+  expect(due()).toBe(false);
+});
+
 describe('mixer and timeline resets', () => {
+  test('the renewal stays on the card’s local calendar day through midnight', () => {
+    const acc = { ...account, next_renewal_iso: '2026-12-31', renewal_days_left: 0 };
+    const renewal = { id: 'ren', account_id: acc.id, account_label: acc.label, provider: acc.provider,
+      kind: 'renewal', at: '2026-12-31T12:00:00Z', title: 'Renewal', detail: '', urgent: true, days_from_now: 0 };
+    const timeline = (now: number) => buildTimeline([renewal], [acc], now, 7, 'deadline', 'en', false, false).items;
+    const midnight = new Date(2027, 0, 1).getTime();
+    expect(timeline(midnight - 1).map(item => [item.at, item.day])).toEqual([['2026-12-31', 'D-0']]);
+    expect(timeline(midnight)).toEqual([]);
+  });
+
   const now = Date.parse('2026-12-26T10:00:00Z');
   const meter = (label: string, pct: number, mins: number | null): QuotaWindow => ({
     id: label, label, remaining_percent: pct, used_percent: 100 - pct, extra_note: null,
@@ -258,7 +301,11 @@ describe('quota forms and messages', () => {
     };
     expect(accountPatch(opened, opened.billing, edits)).toEqual({ label: 'Renamed' });
     const priced = { ...edits.billing, monthly_cost: 300 };
-    expect(accountPatch(opened, opened.billing, { billing: priced })).toEqual({ billing: priced, preserve_renewal_dates: true });
+    expect(accountPatch(opened, opened.billing, { billing: priced })).toEqual({ billing: { monthly_cost: 300 } });
+    const cleared = { ...edits.billing, monthly_cost: null, next_renewal_date: null, country: 'KR' };
+    expect(accountPatch(opened, opened.billing, { billing: cleared })).toEqual({
+      billing: { monthly_cost: null, next_renewal_date: null, country: 'KR' },
+    });
     const inferred = { ...opened, billing: { ...opened.billing, plan_name: null, currency: null } };
     expect(accountPatch(inferred, inferred.billing, edits)).toEqual({ label: 'Renamed' });
     expect(accountPatch(account, account.billing, { plan: 'Pro' })).toEqual({});
@@ -267,7 +314,7 @@ describe('quota forms and messages', () => {
       enabled: false, task_tags: [], preferred_browser: 'firefox', native_app_note: 'Work',
       manual_banked_resets: withManualReset([], 'One', '', 'a')!, billing: { ...edits.billing, renewal_day: 5 },
     };
-    expect(accountPatch(opened, opened.billing, changed)).toEqual(changed);
+    expect(accountPatch(opened, opened.billing, changed)).toEqual({ ...changed, billing: { renewal_day: 5 } });
     const withReset = { ...opened, banked_resets: changed.manual_banked_resets };
     expect(accountPatch(withReset, opened.billing, { manual_banked_resets: [...withReset.banked_resets] })).toEqual({});
     expect(accountPatch(withReset, opened.billing, { manual_banked_resets: [] })).toEqual({ manual_banked_resets: [] });
@@ -367,6 +414,32 @@ describe('quota forms and messages', () => {
     expect(warning.includes('Retry')).toBe(true);
     expect(warning.includes('/Users/private')).toBe(false);
     expect(render(null)).toBe('');
+  });
+
+  test('setup waits for both reads and ignores a stale zero count after account recovery', () => {
+    expect(needsAccountSetup(null, 0)).toBe(false);
+    expect(needsAccountSetup({ accounts: [] })).toBe(false);
+    expect(needsAccountSetup({ accounts: [], account_store_unavailable: true }, 0)).toBe(false);
+    expect(needsAccountSetup({ accounts: [account] }, 0)).toBe(false);
+    expect(needsAccountSetup({ accounts: [] }, 1)).toBe(false);
+    expect(needsAccountSetup({ accounts: [] }, 0)).toBe(true);
+  });
+
+  test('identical empty account lists still report a change in store availability', () => {
+    const empty = { accounts: [] as PublicAccount[] } as DashboardResponse;
+    const failed = reconcileDashboard(empty, { ...empty, account_store_unavailable: true });
+    expect(failed.account_store_unavailable).toBe(true);
+    expect(reconcileDashboard(failed, empty).account_store_unavailable).toBe(undefined);
+  });
+
+  test('a successful poll can still report an unreadable account store', () => {
+    for (const lang of ['en', 'ko'] as const) {
+      const warning = renderToStaticMarkup(createElement(DashboardRefreshWarning, {
+        error: null, lang, accountsUnavailable: true, retry: () => {},
+      }));
+      expect(warning.includes(lang === 'ko' ? '저장된 계정 정보를 읽을 수 없습니다.' : 'Could not read the saved accounts.')).toBe(true);
+      expect(warning.includes(lang === 'ko' ? '다시 시도' : 'Retry')).toBe(true);
+    }
   });
 
   test('Chromium, WebKit and Firefox fetch failures point to the local server', () => {

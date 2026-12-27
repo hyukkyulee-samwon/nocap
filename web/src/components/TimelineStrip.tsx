@@ -132,7 +132,7 @@ function formatBurnBreakdown(burn: BurnSummary, lang: Lang, includeScore = false
   return `${dl}${t('소진 대상', 'Burn target')} ≈ $${Math.round(burn.mustBurnUsd)} (~${formatTokens(burn.mustBurnTokens)} tok${split})${rate}`;
 }
 
-function buildTimeline(
+export function buildTimeline(
   events: TimelineEvent[], accounts: PublicAccount[] | undefined, now: number,
   horizon: Horizon, sortMode: SortMode, lang: Lang, privacy: boolean, presentationMode: boolean,
 ) {
@@ -169,6 +169,8 @@ function buildTimeline(
     const acc = ev.account_id ? roster.get(ev.account_id) : undefined;
     if (ev.kind === 'renewal' && acc && !acc.billing.auto_renew) continue;
     let { at, nominal_at } = ev;
+    // The server uses noon UTC as a placeholder for a date-only renewal.
+    if (ev.kind === 'renewal' && acc?.next_renewal_iso) at = acc.next_renewal_iso;
     const end = ev.account_id ? ends.get(ev.account_id) : undefined;
     if (end && !acc?.billing.auto_renew && ev.policy_tag === 'forfeit_on_cancel' && timestamp(end.at, now) < timestamp(at, now)) {
       nominal_at ??= at;
@@ -398,7 +400,7 @@ const Axis = memo(function Axis({ now, horizon, guides, position, inspect, lang 
     <div className="relative z-10 flex border-b border-(--border-strong) bg-(--surface-subtle)">
       <div className={LABEL_COL + ' sticky left-0 z-20 flex items-center justify-between border-r border-(--border) bg-(--surface-subtle) px-4 py-2 font-mono-num text-[11px] font-bold tracking-wider uppercase text-(--ink-muted)'}>
         <span>{t('채널 / 계정', 'CHANNEL / ACCOUNT')}</span>
-        <span>TAPE</span>
+        <span>{t('테이프', 'TAPE')}</span>
       </div>
       <div className="relative mr-4 min-w-0 flex-1 font-mono-num text-[11px] tabular-nums text-(--ink-muted)" style={{ height: 36 + flags.rows * 23 }}>
         {/* Precision tape ruler micro-ticks along bottom edge */}
@@ -927,7 +929,7 @@ function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
   const clock = useMemo(() => new Intl.DateTimeFormat(lang === 'ko' ? 'ko-KR' : 'en-GB',
     { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }), [lang]);
   const time = clock.format(now + offset * 60_000);
-  const header = offset ? offsetLabel(offset) : 'NOW';
+  const header = offset ? offsetLabel(offset) : t('현재', 'NOW');
   const inspector = lanes.map(lane => {
     const { available, resets } = cursor === 0 ? lane.current : lane.steps[cursor - 1];
     return [lane.short, percent(available), resets.length && `↻ ${resets.join(' + ')}`].filter(Boolean).join(' ');
@@ -964,7 +966,7 @@ function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
             {playing ? <Pause className="size-3.5 fill-current" /> : <Play className="size-3.5 fill-current" />}
           </button>
           <button type="button" className="te-key h-7 cursor-pointer rounded-[5px] px-2 font-mono-num text-[11px] font-semibold"
-            onClick={() => seek(0)}>NOW</button>
+            onClick={() => seek(0)}>{t('현재', 'NOW')}</button>
           <span className="te-label">24 × {step === 15 ? '15m' : '1h'}</span>
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-medium text-(--ink-secondary)">
@@ -975,7 +977,7 @@ function Sequencer({ accounts, lang, horizon, now, offset, onPreview }: {
       </div>
       <div className="te-well flex gap-3 px-3 py-3 font-mono-num text-[11px]">
         <div className="grid shrink-0 grid-rows-[20px_repeat(3,32px)] gap-1.5">
-          <span className="te-label text-right">NOW</span>
+          <span className="te-label text-right">{t('현재', 'NOW')}</span>
           {lanes.map(({ provider, short, current }) => (
             <div key={provider} data-state="observed" data-graph="observed" data-graph-provider={provider} className="flex items-center gap-1.5">
               <strong className="text-(--p-mark)">{short}</strong>

@@ -63,9 +63,9 @@ class BotPermissionsAndModelsTest {
         val conflict = "merge_conflict: private.txt; merge aborted, release/private is unchanged"
         val errors = listOf(
             "base_dirty: commit or stash changes in /private", conflict, "worktree_sensitive_only: nothing safe to merge",
-            checkout, "base_branch_unknown", "would_overwrite_ignored: private.json; nothing was merged",
+            checkout, "base_branch_unknown", "would_overwrite_ignored: private.json; nothing was merged", "worktree_sensitive_commit",
             "merge_failed: could not merge nocap/private into main; merge aborted",
-            "merge_signing_failed: could not sign the merge commit",
+            "merge_signing_failed: could not sign the merge commit", "merge_abort_failed",
             "worktree_inspection_failed: private", "worktree_autocommit_failed: git add failed", "worktree_not_found",
             "worktree_dirty: new edits appeared during merge", "tampered_worktree_gitfile: private", "not_a_nocap_worktree",
             "invalid_base_branch", "worktree_create_failed", "not_a_git_repo", "git_repo_has_no_commits", "cwd_not_found",
@@ -296,6 +296,25 @@ class BotPermissionsAndModelsTest {
             lastRespondNote = note
             return """{"ok":true,"message":"Applied"}"""
         }
+    }
+
+    @Test
+    fun revocationAfterNetworkLossRemovesCachedBotsRunsAndDecisions() {
+        val record = PairingRecord("https://example.trycloudflare.com", "fixture", "dev")
+        val controller = BotsController(CoroutineScope(Dispatchers.Unconfined), FakeBotsTransport(), Dispatchers.Unconfined)
+        fun change(status: String) {
+            val state = MobileUiState(connection = ConnectionStatus(status))
+            controller.syncEnvironment(BotPermissions(status == "connected", false, false), botsCredentials(record, state))
+        }
+        change("connected")
+        assertTrue(controller.refresh())
+        assertTrue(controller.loadBotRuns("bot-1"))
+        change("reconnecting")
+        assertTrue(controller.ui.value.bots.isNotEmpty())
+        assertTrue(controller.ui.value.pendingNeedsYou.isNotEmpty())
+        assertTrue(controller.ui.value.runsByBotId.containsKey("bot-1"))
+        change("auth_revoked")
+        assertEquals(BotsUiState(), controller.ui.value)
     }
 
     @Test

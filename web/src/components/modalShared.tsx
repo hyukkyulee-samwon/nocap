@@ -7,6 +7,10 @@ import { COMMIT_KEY_MS } from './studio/composerInput';
 /** Bilingual picker: `const t = tr(ko); t('한국어', 'English')`. */
 export const tr = (ko: boolean) => (k: string, e: string) => (ko ? k : e);
 
+export function isSubmitEnter(e: React.KeyboardEvent) {
+  return e.key === 'Enter' && !e.repeat && !e.nativeEvent.isComposing && e.keyCode !== 229;
+}
+
 export function preventRepeatedEnter(e: Pick<KeyboardEvent, 'key' | 'repeat' | 'preventDefault'>) {
   if (e.key === 'Enter' && e.repeat) e.preventDefault();
 }
@@ -67,6 +71,24 @@ export function modalEscapeAction(e: Pick<KeyboardEvent, 'key' | 'defaultPrevent
   if (now - endedAt < COMMIT_KEY_MS) return 'consume';
   if (e.isComposing || e.keyCode === 229) return 'ignore';
   return e.repeat ? 'consume' : 'dismiss';
+}
+
+export function useSearchEscape(query: string, clear: () => void, active = true) {
+  const endedAt = useRef(-Infinity);
+  return {
+    onCompositionEnd: () => { endedAt.current = performance.now(); },
+    onKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+      if (!active || e.key !== 'Escape' || e.defaultPrevented || isModalOpen()) return;
+      const action = modalEscapeAction(e.nativeEvent, endedAt.current, performance.now());
+      if (action === 'ignore') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (action === 'dismiss') {
+        if (query) clear();
+        else e.currentTarget.blur();
+      }
+    },
+  };
 }
 
 function dismissTop(e: KeyboardEvent) {

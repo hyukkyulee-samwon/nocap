@@ -287,7 +287,7 @@ pub struct UsageProfileStats {
     pub daily_tokens_7d: Vec<DailyTokenBucket>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BillingInfo {
     pub renewal_day: Option<u8>, pub next_renewal_date: Option<String>, pub monthly_cost: Option<f64>,
@@ -606,6 +606,8 @@ pub struct ApiCreditVaultMeta {
     #[serde(default)] pub live_baseline_local_spent_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_first_admin_spent_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub live_latest_admin_spent_usd: Option<f64>,
+    // Order overlapping reads without extending the web balance's six-hour lifetime.
+    #[serde(skip)] pub last_admin_read: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -845,6 +847,8 @@ pub struct PersistedStore {
     #[serde(default = "default_menu_bar_mode")] pub menu_bar_mode: String,
     #[serde(default = "default_sync_interval_mins")] pub sync_interval_mins: u32,
     #[serde(default)] pub usage_ledger: HashMap<String, AccountUsageLedger>,
+    // A history writer can outlive the sign-in that replaced a local card.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub merged_account_ids: HashMap<String, String>,
     #[serde(default)] pub ledger_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub default_country: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")] pub api_credit_vaults: HashMap<String, ApiCreditVaultMeta>,

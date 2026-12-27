@@ -628,7 +628,7 @@ impl MobileStateStore {
                 if !resync && let Some(st) = inner.ordered.get_mut(&id) && st.epoch() == snapshot.epoch {
                     if st.snapshot == snapshot { return Vec::new(); }
                     if st.last_seq() == snapshot.seq {
-                        st.snapshot = snapshot;
+                        st.refresh_snapshot(snapshot);
                         let Inner { ui, ordered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
                         if let Some(st) = ordered.get(&id) { update_summary_in(ui, discovered, threads_dirty, cwds_dirty, &st.snapshot.thread); }
                         inner.bump();

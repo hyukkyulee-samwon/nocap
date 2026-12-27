@@ -105,7 +105,7 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
    ```bash
    claude mcp add nocap -- "$(pwd)/target/release/nocap" --mcp
    ```
-   Exposes `nocap_cook_order`, `nocap_status`, and `nocap_refresh`.
+   Exposes `nocap_cook_order`, `nocap_status`, `nocap_perks`, `nocap_refresh`, `nocap_api_credits`, `nocap_sessions`, `nocap_bots_status`, `nocap_switch`, and `nocap_start_5h`. Omitting `account_id` lets `nocap_switch` choose an account and makes `nocap_start_5h` target all eligible idle accounts.
 
 ## 5. Development Handoff & Hard Invariants (For Coding Agents)
 When continuing feature or performance work on `nocap`:

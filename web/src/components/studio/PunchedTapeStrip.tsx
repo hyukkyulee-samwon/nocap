@@ -1,8 +1,13 @@
-import { memo, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ApprovalRequest, ChatItem, JsonValue, ThreadRunStatus } from '../../types';
 import { isChangePhase, phaseOf } from './itemPhase';
 
 type Phase = 'PLAN' | 'READ' | 'EDIT' | 'TEST' | 'REPLY';
+const phaseKo: Record<Phase, string> = { PLAN: '계획', READ: '읽기', EDIT: '수정', TEST: '실행', REPLY: '응답' };
+const kindKo: Record<ChatItem['kind'], string> = {
+  message: '메시지', reasoning: '추론', command: '명령', file_change: '파일 변경', tool_call: '도구 호출',
+  plan: '계획', subagent: '하위 에이전트', diff: '변경 사항', artifact: '결과물', error: '오류',
+};
 const toolPhase = (it: ChatItem): Phase | undefined => {
   if (it.kind === 'message') return it.role === 'assistant' ? 'REPLY' : undefined;
   if (it.kind === 'plan') return it.plan_steps?.length || it.text.trim() ? 'PLAN' : undefined;
@@ -45,7 +50,7 @@ function factsOf(item: ChatItem) {
   return facts;
 }
 
-const TapeCell = memo(function TapeCell({ id, phase, label, active, cell, onSelect }: { id: string; phase: Phase; label: string; active: boolean; cell: string; onSelect: (id: string) => void }) {
+const TapeCell = memo(function TapeCell({ id, phase, label, active, cell, onSelect }: { id: string; phase: string; label: string; active: boolean; cell: string; onSelect: (id: string) => void }) {
   return <button type="button" title={label} aria-label={label} aria-current={active ? 'step' : undefined}
     className={cell + (active ? ' border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]' : ' border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]')}
     onClick={() => onSelect(id)}>{phase}</button>;
@@ -71,6 +76,7 @@ interface Props {
   status: ThreadRunStatus;
   presentationMode?: boolean;
   compact?: boolean;
+  ko?: boolean;
   onSelectItem: (itemId: string) => void;
 }
 
@@ -79,58 +85,77 @@ const perforations = {
   backgroundSize: '7px 5px',
 };
 
-export default memo(function PunchedTapeStrip({ items, approvals = [], status, presentationMode, compact, onSelectItem }: Props) {
-  const rail = useRef<HTMLDivElement>(null);
+const TAPE_PAGE = 256;
+export default memo(function PunchedTapeStrip({ items, approvals = [], status, presentationMode, compact, ko, onSelectItem }: Props) {
+  const rail = useRef<HTMLDivElement>(null), distanceFromEnd = useRef<number | null>(null);
+  const [limit, setLimit] = useState(TAPE_PAGE);
   const { events, fileCount } = useMemo(() => {
     const files = new Set<string>();
-    const events = items.flatMap(item => {
+    const events = items.filter(item => {
       const { phase, files: edited } = factsOf(item);
-      if (!phase) return [];
       edited?.forEach(f => files.add(f));
-      return [{ id: item.id, phase, title: presentationMode ? undefined : item.title || item.tool_name }];
+      return !!phase;
     });
     return { events, fileCount: files.size };
-  }, [items, presentationMode]);
-  const last = events.at(-1)?.id;
+  }, [items]);
+  const last = events.at(-1)?.id, start = Math.max(0, events.length - limit);
+  // Prepend older steps as the user scrolls left, keeping the same step under the pointer.
+  const earlier = () => {
+    const el = rail.current;
+    if (!el || !start || el.scrollLeft > el.clientWidth || distanceFromEnd.current !== null) return;
+    distanceFromEnd.current = el.scrollWidth - el.scrollLeft;
+    setLimit(n => n + TAPE_PAGE);
+  };
   useLayoutEffect(() => {
-    if (rail.current) rail.current.scrollLeft = rail.current.scrollWidth;
-  }, [last]);
+    if (rail.current) rail.current.scrollLeft = rail.current.scrollWidth - (distanceFromEnd.current ?? 0);
+    distanceFromEnd.current = null;
+  }, [last, limit]);
   if (!events.length && !approvals.length) return null;
-  const summary = `${events.length} STEP${events.length === 1 ? '' : 'S'}` + (fileCount ? ` · ${fileCount} FILE${fileCount === 1 ? '' : 'S'}` : '');
+  const summary = ko ? `${events.length}단계` + (fileCount ? ` · 파일 ${fileCount}개` : '')
+    : `${events.length} STEP${events.length === 1 ? '' : 'S'}` + (fileCount ? ` · ${fileCount} FILE${fileCount === 1 ? '' : 'S'}` : '');
   const cell = 'shrink-0 cursor-pointer rounded-[3px] border font-semibold tracking-[0.04em] hover:border-[var(--ink-muted)] focus-visible:outline-1 focus-visible:-outline-offset-2 ' +
     (compact ? 'px-1 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]');
-  return <div role="group" aria-label={`Execution tape · ${summary}`}
+  return <div role="group" aria-label={`${ko ? '실행 테이프' : 'Execution tape'} · ${summary}`}
     className={'@container flex min-w-0 shrink-0 items-center gap-2 bg-[var(--surface-subtle)] font-mono ' + (compact ? 'rounded-[5px] px-1' : 'border-b border-[var(--border)] px-3')}>
     {!compact && <span className="hidden shrink-0 text-[10px] tabular-nums text-[var(--ink-muted)] @[390px]:inline">{summary}</span>}
     <div className="relative min-w-0 flex-1">
       <div aria-hidden="true" style={perforations} className="absolute inset-x-0 top-0 h-[5px]"/>
-      <div ref={rail} className="flex gap-1 overflow-x-auto overscroll-x-contain py-1.5 [scrollbar-width:thin]">
-        {events.map(({ id, phase, title }, i) => {
+      <div ref={rail} onScroll={earlier} className="flex gap-1 overflow-x-auto overscroll-x-contain py-1.5 [scrollbar-width:thin]">
+        {events.slice(start).map((item, i) => {
+          const { id } = item, phase = factsOf(item).phase!, title = presentationMode ? undefined : item.title || item.tool_name;
           const active = status === 'running' && id === items.at(-1)?.id;
-          const label = `${i + 1} · ${phase}` + (title ? ' · ' + title : '');
-          return <TapeCell key={id} id={id} phase={phase} label={label} active={active} cell={cell} onSelect={onSelectItem}/>;
+          const name = ko ? phaseKo[phase] : phase;
+          const label = `${start + i + 1} · ${name}` + (title ? ' · ' + title : '');
+          return <TapeCell key={id} id={id} phase={name} label={label} active={active} cell={cell} onSelect={onSelectItem}/>;
         })}
       </div>
       <div aria-hidden="true" style={perforations} className="absolute inset-x-0 bottom-0 h-[5px]"/>
     </div>
     {approvals.length > 0 && <div className="flex max-w-[55%] gap-1 overflow-x-auto">
       {approvals.map((a, i) => <button key={a.approval_id} type="button" onClick={() => onSelectItem(a.approval_id)}
-        title={presentationMode ? undefined : a.title} aria-label={`Approval ${i + 1}`}
+        title={presentationMode ? undefined : a.title} aria-label={`${ko ? '승인' : 'Approval'} ${i + 1}`}
         className={cell + ' inline-flex items-center gap-1 border-[var(--signal)] text-[var(--ink)]'}>
-        <span aria-hidden="true" className="text-[var(--signal,#ef641f)]">◆</span>APPROVE
+        <span aria-hidden="true" className="text-[var(--signal,#ef641f)]">◆</span>{ko ? '승인' : 'APPROVE'}
       </button>)}
     </div>}
   </div>;
 });
 
 // Keep prompts, output, metadata and paths out of the rendered tree in Demo.
-export function AnonymousTimeline({ items, selected }: { items: ChatItem[]; selected?: TapeSelection }) {
+function anonymousLabel(it: ChatItem, ko: boolean) {
+  const phase = toolPhase(it);
+  if (phase) return ko ? phaseKo[phase] : phase;
+  if (it.role === 'user') return ko ? '입력' : 'INPUT';
+  return ko ? kindKo[it.kind] : it.kind.toUpperCase();
+}
+
+export function AnonymousTimeline({ items, selected, ko = false, offset = 0 }: { ko?: boolean; items: ChatItem[]; selected?: TapeSelection; offset?: number }) {
   return <div className="space-y-2">{items.map((it, i) =>
     <TapeAnchor key={it.id} selected={it.id === selected?.id ? selected : undefined}>
       <div className="te-well flex items-center gap-3 rounded-[7px] px-3 py-2.5 font-mono text-[11px]">
-        <span className="tabular-nums text-[var(--ink-muted)]">{String(i + 1).padStart(2, '0')}</span>
-        <span>{toolPhase(it) ?? (it.role === 'user' ? 'INPUT' : it.kind.toUpperCase())}</span>
-        <span className="ml-auto text-[var(--ink-muted)]">{it.plan_steps?.length ? `${it.plan_steps.length} STEPS` : '•••'}</span>
+        <span className="tabular-nums text-[var(--ink-muted)]">{String(offset + i + 1).padStart(2, '0')}</span>
+        <span>{anonymousLabel(it, ko)}</span>
+        <span className="ml-auto text-[var(--ink-muted)]">{it.plan_steps?.length ? ko ? `${it.plan_steps.length}단계` : `${it.plan_steps.length} STEPS` : '•••'}</span>
       </div>
     </TapeAnchor>)}</div>;
 }

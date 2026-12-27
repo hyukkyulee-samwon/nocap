@@ -56,6 +56,11 @@ pub fn pairing_token<'a>(sent: &'a str, stored: Option<&'a str>) -> Option<&'a s
     [Some(sent), stored].into_iter().flatten().map(str::trim).find(|s| !s.is_empty())
 }
 
+pub fn pairing_still_current(before: &TelegramSettings, current: &TelegramSettings, renew: bool) -> bool {
+    before.bot_token == current.bot_token && before.chat_id == current.chat_id
+        && before.enabled == current.enabled && (!renew || current.chat_id.is_none())
+}
+
 pub fn build_public_status(
     cfg: &TelegramSettings,
     pairing_nonce: Option<&str>,
@@ -230,6 +235,10 @@ pub const TELEGRAM_CALLBACK_DATA_MAX_BYTES: usize = 64;
 
 pub fn is_authorized_remote_command(cfg: &TelegramSettings, chat_id: i64) -> bool {
     cfg.enabled && cfg.allow_remote_commands && cfg.chat_id == Some(chat_id)
+}
+
+pub fn poll_is_current(cfg: &TelegramSettings, token: &str) -> bool {
+    !token.is_empty() && cfg.bot_token.as_deref().map(str::trim) == Some(token)
 }
 
 #[derive(Default)]
@@ -604,6 +613,22 @@ mod tests {
     }
 
     #[test]
+    fn delayed_bot_verification_respects_disconnect_replacement_and_pairing() {
+        let before = TelegramSettings { enabled: true, bot_token: Some(FIXTURE_TOKEN.into()), ..Default::default() };
+        for renew in [true, false] {
+            let mut live = before.clone();
+            live.notify_alerts = false;
+            assert!(pairing_still_current(&before, &live, renew));
+            assert!(!pairing_still_current(&before, &TelegramSettings::default(), renew));
+            live.chat_id = Some(42);
+            assert!(!pairing_still_current(&before, &live, renew));
+            live.chat_id = None;
+            live.bot_token = Some("different".into());
+            assert!(!pairing_still_current(&before, &live, renew));
+        }
+    }
+
+    #[test]
     fn pairing_link_requires_a_live_code_until_connected() {
         let mut cfg = TelegramSettings::default();
         let empty = build_public_status(&cfg, None, None);
@@ -640,8 +665,12 @@ mod tests {
         assert_eq!(cursor.next_request(&cfg, false), Drain);
         cursor.finish_drain(Ok(vec![])).unwrap();
         assert_eq!(cursor.next_request(&cfg, false), Poll(45, 25));
+        assert!(poll_is_current(&cfg, cursor.token()));
+        assert!(!poll_is_current(&TelegramSettings::default(), cursor.token()));
         cfg.bot_token = Some("different".into());
+        assert!(!poll_is_current(&cfg, cursor.token()));
         assert_eq!(cursor.next_request(&cfg, false), Drain);
+        assert!(poll_is_current(&cfg, cursor.token()));
         assert_eq!(cursor.next_request(&cfg, true), Poll(0, 5));
         assert_eq!(cursor.next_request(&cfg, false), Drain);
         cursor.finish_drain(Ok(vec![])).unwrap();

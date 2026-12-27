@@ -1467,10 +1467,17 @@ impl MessageAcc {
             ParseMessages::DetailCapped => MessageStore::Capped(VecDeque::with_capacity(80), 80),
             ParseMessages::All => MessageStore::All(Vec::new()),
         };
+        let mut corpus = SearchCorpusAcc::new(mode == ParseMessages::DetailCapped);
+        if mode == ParseMessages::SearchFull {
+            corpus.user_head_cap = usize::MAX;
+            corpus.assistant_tail_cap = usize::MAX;
+            corpus.user_char_cap = usize::MAX;
+            corpus.assistant_char_cap = usize::MAX;
+        }
         Self {
             store,
             earlier_requests: Vec::new(),
-            corpus: SearchCorpusAcc::new(matches!(mode, ParseMessages::SearchFull | ParseMessages::DetailCapped)),
+            corpus,
             first_user_title: None,
             last_user: None,
             last_assistant: None,
@@ -1491,6 +1498,14 @@ impl MessageAcc {
                 let tail = match &mut self.store { MessageStore::None => None, MessageStore::Capped(q, _) => q.back_mut(), MessageStore::All(v) => v.last_mut() };
                 if let Some(last) = tail { last.text.push_str("\n\n"); last.text.push_str(&text); }
                 if let Some(last_chunk) = self.corpus.assistant_tail.back_mut() {
+                    // Claude can split one answer into many rows. Don't rescan an uncapped prefix for every row.
+                    if self.corpus.assistant_char_cap == usize::MAX {
+                        for word in compose_hangul_cow(&text).split_whitespace() {
+                            last_chunk.push(' ');
+                            last_chunk.push_str(word);
+                        }
+                        return;
+                    }
                     let merged = format!("{last_chunk} {}", compose_hangul_cow(&text));
                     let (snippet, clipped) = clean_snippet_with_clip(&merged, self.corpus.assistant_char_cap);
                     self.corpus.assistant_evicted |= clipped;
@@ -1994,12 +2009,6 @@ fn parse_codex_file(file: &TranscriptFile, mode: ParseMessages, want_tail: bool,
     let head_only = compressed(path) && mode == ParseMessages::SummaryOnly && file.version.len > compressed_cap;
     let (mut cwd, mut resume_id, mut originator, mut model, mut acc) = (None, None, None, None, MessageAcc::new(mode));
     let mut is_bg = file.facts().is_some_and(|f| f.background);
-    if mode == ParseMessages::SearchFull {
-        acc.corpus.user_head_cap = usize::MAX;
-        acc.corpus.assistant_tail_cap = usize::MAX;
-        acc.corpus.user_char_cap = usize::MAX;
-        acc.corpus.assistant_char_cap = usize::MAX;
-    }
     let file_id = file_stem_str(path);
     let want_rich = matches!(mode, ParseMessages::DetailCapped);
     let mut rich = mode.rich(&file_id, mtime);
@@ -3312,8 +3321,8 @@ impl SessionSearch<'_> {
             let detail_slot = entry.detail.get();
             let full_slot = entry.full_search.get();
             let detail = detail_slot.and_then(Option::as_ref);
-            let can_scan = full_slot.is_none() && (detail_slot.is_none() || (provider == ProviderKind::Codex
-                && detail.is_some_and(|d| d.facts.search.user_evicted || d.facts.search.assistant_evicted)));
+            let can_scan = full_slot.is_none() && (detail_slot.is_none()
+                || detail.is_some_and(|d| d.facts.search.user_evicted || d.facts.search.assistant_evicted));
             let loaded = full_slot.and_then(Option::as_ref).map(|(f, t)| (f, t.as_ref()))
                 .or_else(|| detail.map(|d| (&d.facts, &d.turn)));
             let best = loaded.or_else(|| summary.map(|(f, t)| (f, t.as_ref())));
@@ -5961,6 +5970,38 @@ mod tests {
         detailed.detail(ProviderKind::Claude, "cache-search", &SessionIndexes::default()).unwrap();
         assert_eq!(f.search("alreadyloaded", provider, 10)[0].match_role, "assistant");
         assert!(cache_entry(&detailed).full_search.get().is_none());
+    }
+
+    #[test]
+    fn deep_search_keeps_long_and_middle_messages_even_after_opening_detail() {
+        for (provider, path) in [
+            (ProviderKind::Claude, ".claude/projects/demo/deep.jsonl"),
+            (ProviderKind::Antigravity, ".gemini/antigravity/brain/deep/.system_generated/logs/transcript.jsonl"),
+        ] {
+            for opened in [false, true] {
+                let f = Fixture::new();
+                let mut rows = Vec::new();
+                for i in 0..FULL_USER_HEAD_KEEP + FULL_USER_TAIL_KEEP + 1 {
+                    let prompt = if i == FULL_USER_HEAD_KEEP { "가운데 질문".to_owned() } else { format!("turn {i}") };
+                    rows.push(if provider == ProviderKind::Claude {
+                        json!({"type":"user","message":{"content":prompt}})
+                    } else {
+                        json!({"type":"USER_INPUT","content":prompt})
+                    });
+                }
+                let reply = "x".repeat(CORPUS_FULL_ASSISTANT_CHARS);
+                if provider == ProviderKind::Claude {
+                    rows.push(json!({"type":"assistant","message":{"content":reply}}));
+                    rows.push(json!({"type":"assistant","message":{"content":"긴  답변끝"}}));
+                } else {
+                    rows.push(json!({"type":"PLANNER_RESPONSE","content":format!("{reply} 긴답변끝")}));
+                }
+                let file = f.file(f.write(path, &rows, 1));
+                if opened { file.detail(provider, "deep", &SessionIndexes::default()).unwrap(); }
+                assert_eq!(f.search("가운데질문", Some(provider), 1)[0].match_role, "user");
+                assert_eq!(f.search("긴답변끝", Some(provider), 1)[0].match_role, "assistant");
+            }
+        }
     }
 
     #[test]

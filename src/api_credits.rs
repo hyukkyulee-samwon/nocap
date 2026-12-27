@@ -346,6 +346,17 @@ impl ApiCreditsManager {
     }
     pub async fn clear_cooldown(&self, account_id: &str) { self.cooldowns.write().await.remove(account_id); }
 
+    pub async fn reset_exhausted(&self, store: &Store, account_id: &str) -> Result<(), String> {
+        store.update_api_credit_vault(account_id, |slot| {
+            if let Some(meta) = slot {
+                meta.exhausted_cycle_key = None;
+                meta.last_error = None;
+            }
+        }).await?;
+        self.clear_cooldown(account_id).await;
+        Ok(())
+    }
+
     async fn apply_pending_unsupported(&self, ids: &[String]) {
         if ids.is_empty() { return; }
         let until = Instant::now() + UNSUPPORTED_ACCOUNT_COOLDOWN;
@@ -524,6 +535,7 @@ impl ApiCreditsManager {
         store.update_api_credit_vault(account_id, |slot| {
             if let Some(meta) = slot.as_mut() {
                 meta.has_admin_key = false;
+                meta.last_admin_read = None;
                 meta.admin_key_hint = None;
                 meta.live_first_admin_spent_usd = None;
                 meta.live_latest_admin_spent_usd = None;
@@ -547,20 +559,32 @@ impl ApiCreditsManager {
         let Some(admin_key) = self.load_admin_key(account_id, lang).await? else {
             return Err(tr(lang, "No Admin API key is registered.", "등록된 Admin API 키가 없습니다.").into());
         };
-        match self.fetch_admin_cycle_costs(provider, &admin_key, start_utc, end_utc, lang).await {
-            Ok(live_spent) => {
-                let _ = store.update_api_credit_vault(account_id, |slot| {
-                    apply_admin_spend_to_meta(slot.get_or_insert_with(ApiCreditVaultMeta::default), live_spent, cycle, now);
-                }).await;
-                Ok(live_spent)
+        let result = self.fetch_admin_cycle_costs(provider, &admin_key, start_utc, end_utc, lang).await;
+        self.finish_admin_sync(store, account_id, &admin_key, cycle, now, result, lang).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_admin_sync(
+        &self, store: &Store, account_id: &str, key: &str, cycle: &str, now: DateTime<Utc>,
+        result: Result<f64, String>, lang: &str,
+    ) -> Result<f64, String> {
+        // A slow request can finish after removal or replacement. A successful load cached this key.
+        let keys = self.admin_keys.cache.read().await;
+        let changed = tr(lang, "The Admin key changed during sync. Retry with the current key.", "동기화 중 Admin 키가 변경되었습니다. 현재 키로 다시 시도해 주세요.");
+        if keys.get(account_id).map(String::as_str) != Some(key) { return Err(changed.into()); }
+        let applied = store.update_api_credit_vault(account_id, |slot| {
+            let Some(meta) = slot.as_mut().filter(|m| m.has_admin_key) else { return Err(changed) };
+            if meta.last_admin_read.max(meta.live_synced_at).is_some_and(|at| at > now) {
+                return Err(tr(lang, "A newer balance sync already finished.", "더 최근의 잔액 동기화가 이미 완료되었습니다."));
             }
-            Err(err) => {
-                let _ = store.update_api_credit_vault(account_id, |slot| {
-                    if let Some(m) = slot.as_mut() { m.live_sync_error = Some(err.clone()); }
-                }).await;
-                Err(err)
+            match &result {
+                Ok(spent) => apply_admin_spend_to_meta(meta, *spent, cycle, now),
+                Err(e) => meta.live_sync_error = Some(e.clone()),
             }
-        }
+            Ok(())
+        }).await?;
+        applied?;
+        result
     }
 
     pub async fn sync_account_admin_costs(&self, store: &Store, account_id: &str, lang: &str) -> Result<f64, String> {
@@ -3199,6 +3223,7 @@ pub(crate) fn active_cycle_bounds(acc: &AccountRecord, store: &PersistedStore, n
 }
 
 fn apply_admin_spend_to_meta(meta: &mut ApiCreditVaultMeta, live_spent_usd: f64, cycle: &str, now: DateTime<Utc>) {
+    meta.last_admin_read = Some(now);
     let rounded = round_usd_cents(live_spent_usd);
     let keep_web = meta.live_cycle_key.as_deref() == Some(cycle) && meta.live_balance_source.as_deref() == Some("web_console")
         && meta.live_remaining_usd.is_some() && meta.live_synced_at.is_some_and(|t| (now - t).num_hours() < 6);
@@ -3892,6 +3917,90 @@ mod tests {
         assert_eq!(preferred(&store, None), ["soon", "mid", "unknown"]);
         store.active_api_accounts.clear();
         assert!(serde_json::to_value(build_status_response(&store, vec![], "", now)).unwrap().get("active_api_accounts").is_none());
+    }
+
+    #[tokio::test]
+    async fn reset_exhausted_keeps_the_cooldown_and_reports_a_failed_save() {
+        let (mut data, _) = pin_fixture();
+        data.api_credit_vaults.get_mut("pin").unwrap().exhausted_cycle_key = Some("cycle".into());
+        let store = Store::test_fixture(data);
+        let mgr = ApiCreditsManager::native_test_fixture(HashMap::new(), |_| panic!("unexpected request"));
+        mgr.set_cooldown("pin", Duration::from_secs(3600)).await;
+        std::fs::create_dir(store.store_path()).unwrap();
+        assert!(mgr.reset_exhausted(&store, "pin").await.is_err());
+        assert!(mgr.is_in_cooldown("pin").await);
+        assert!(store.snapshot_arc().await.api_credit_vaults["pin"].exhausted_cycle_key.is_some());
+        std::fs::remove_dir(store.store_path()).unwrap();
+        mgr.reset_exhausted(&store, "pin").await.unwrap();
+        assert!(!mgr.is_in_cooldown("pin").await);
+        assert!(store.snapshot_arc().await.api_credit_vaults["pin"].exhausted_cycle_key.is_none());
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn slower_admin_reads_cannot_undo_newer_spend_with_the_same_key() {
+        let (mut data, now) = pin_fixture();
+        let meta = data.api_credit_vaults.get_mut("pin").unwrap();
+        meta.has_admin_key = true;
+        let store = Store::test_fixture(data);
+        let mgr = ApiCreditsManager::native_test_fixture(HashMap::new(), |_| panic!("unexpected request"));
+        mgr.admin_keys.cache.write().await.insert("pin".into(), "same".into());
+        let finish = |seconds, result| mgr.finish_admin_sync(&store, "pin", "same", "2026-12", now + chrono::Duration::seconds(seconds), result, "en");
+        finish(3, Ok(80.0)).await.unwrap();
+        assert!(finish(1, Ok(10.0)).await.is_err());
+        assert!(finish(2, Err("stale".into())).await.is_err());
+        let snap = store.snapshot_arc().await;
+        let meta = &snap.api_credit_vaults["pin"];
+        assert_eq!(meta.live_spent_usd, Some(80.0));
+        assert!(meta.live_sync_error.is_none());
+
+        store.update_api_credit_vault("pin", |slot| {
+            let m = slot.as_mut().unwrap();
+            m.live_balance_source = Some("web_console".into());
+            m.live_synced_at = Some(now + chrono::Duration::seconds(5));
+            m.live_remaining_usd = Some(20.0);
+        }).await.unwrap();
+        assert!(finish(4, Ok(70.0)).await.is_err());
+        finish(6, Ok(80.0)).await.unwrap();
+        finish(8, Ok(100.0)).await.unwrap();
+        assert!(finish(7, Ok(83.0)).await.is_err());
+        let snap = store.snapshot_arc().await;
+        let meta = &snap.api_credit_vaults["pin"];
+        assert_eq!(effective_credit_figures(Some(meta), 100.0, "2026-12", true).remaining_usd, 0.0);
+        assert_eq!(meta.live_synced_at, Some(now + chrono::Duration::seconds(5)));
+        let saved = serde_json::to_value(meta).unwrap();
+        assert!(saved.get("last_admin_read").is_none());
+        let restored: ApiCreditVaultMeta = serde_json::from_value(saved).unwrap();
+        assert_eq!(effective_credit_figures(Some(&restored), 100.0, "2026-12", true).remaining_usd, 0.0);
+        std::fs::remove_file(store.store_path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_admin_sync_cannot_restore_a_removed_balance_or_report_a_failed_save_as_success() {
+        let (mut data, now) = pin_fixture();
+        let id = "pin";
+        data.api_credit_vaults.get_mut(id).unwrap().has_admin_key = true;
+        let store = Store::test_fixture(data);
+        let mgr = ApiCreditsManager::native_test_fixture(HashMap::new(), |_| panic!("unexpected request"));
+        mgr.admin_keys.cache.write().await.insert(id.into(), "first".into());
+        let finish = |reply| mgr.finish_admin_sync(&store, id, "first", "2026-12", now, reply, "en");
+        std::fs::create_dir(store.store_path()).unwrap();
+        assert!(finish(Ok(12.0)).await.is_err());
+        std::fs::remove_dir(store.store_path()).unwrap();
+        assert_eq!(finish(Ok(12.0)).await.unwrap(), 12.0);
+        mgr.admin_keys.cache.write().await.insert(id.into(), "second".into());
+        assert!(finish(Ok(42.0)).await.is_err());
+        assert!(finish(Err("old error".into())).await.is_err());
+        let saved = store.snapshot_arc().await;
+        let current = &saved.api_credit_vaults[id];
+        assert_eq!(current.live_spent_usd, Some(12.0));
+        assert!(current.has_admin_key && current.live_sync_error.is_none());
+        mgr.remove_admin_key(&store, id, "en").await.unwrap();
+        assert!(mgr.finish_admin_sync(&store, id, "second", "2026-12", now, Ok(42.0), "ko").await.is_err());
+        let snap = store.snapshot_arc().await;
+        let meta = &snap.api_credit_vaults[id];
+        assert!(meta.live_spent_usd.is_none() && meta.live_sync_error.is_none());
+        std::fs::remove_file(store.store_path()).unwrap();
     }
 
     #[tokio::test]

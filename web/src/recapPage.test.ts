@@ -22,6 +22,24 @@ function section(start: string, end: string) {
   return page.slice(from, to);
 }
 
+test('Recap follows the local year while old links and rolling periods retain their own scope', () => {
+  class January extends Date { override getFullYear() { return 2027; } }
+  const { landingSlides, SELF_SERVE_PROMPT, buildSlides } = new Function('Date', 'REPO_URL', 'EMBED', 'ART',
+    `${section('const esc =', 'async function parseDroppedJsonlFiles(')} return { landingSlides, SELF_SERVE_PROMPT, buildSlides };`)(January, '', true, {});
+  expect(landingSlides()[0].html.includes('2027')).toBe(true);
+  expect(SELF_SERVE_PROMPT.includes('"year":2027')).toBe(true);
+  expect(buildSlides({ range: 'year' })[0].tag).toBe('2027 RECAP');
+  expect(buildSlides({ range: 'year', year: 2026 })[0].tag).toBe('2026 RECAP');
+  expect(buildSlides({ to: '2026-12-31' })[0].tag).toBe('2026 RECAP');
+  for (const range of ['30d', '90d', '365d', 'all']) {
+    const cover = buildSlides({ range, year: 2027, from: '2026-12-31', to: '2027-01-01' })[0];
+    const label = range === 'all' ? 'ALL-TIME' : range.toUpperCase();
+    expect(cover.tag).toBe(label);
+    expect(cover.html.includes(`class="year-chip">${label}<`)).toBe(true);
+    expect(cover.html.includes('2026년 12월 31일 — 2027년 1월 1일')).toBe(true);
+  }
+});
+
 test('every backdrop parses in the PNG renderer with at least two gradient stops', () => {
   const backdrops = new Function('ART', `${section('const BACKDROPS =', 'let currentData')} return BACKDROPS;`)({}) as Record<string, { scrim: string }>;
   const fillScrim = new Function('SNAP_W', 'SNAP_H', `${section('function fillScrim(', 'async function captureSlide(')} return fillScrim;`)(1080, 1920);

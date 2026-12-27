@@ -1316,9 +1316,9 @@ fn dom_date_at(text: &str, today: NaiveDate) -> Option<(NaiveDate, &str)> {
         let Ok(rest) = parse_and_remainder(&mut p, text, StrftimeItems::new(fmt)) else { continue };
         if rest.starts_with(|c: char| c.is_ascii_alphanumeric()) { return None; }
         if p.year().is_none() {
-            let y = today.pred_opt()?;
-            let passed = (today.year(), p.month()?, p.day()?) < (y.year(), y.month(), y.day());
-            p.set_year(i64::from(today.year()) + i64::from(passed)).ok()?;
+            let yesterday = today.pred_opt()?;
+            let passed = (p.month()?, p.day()?) < (yesterday.month(), yesterday.day());
+            p.set_year(i64::from(yesterday.year()) + i64::from(passed)).ok()?;
         }
         return Some((p.to_naive_date().ok()?, rest));
     }
@@ -2470,6 +2470,11 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
         for (body, date) in [("Next billing Jan 5", "2027-01-05"), ("Next billing Dec 14", "2027-12-14"), ("12월 15일 결제 예정", "2026-12-15"), ("12월 16일 자동 갱신", "2026-12-16")] {
             assert_eq!(dom_billing(body, today).unwrap().next_renewal_date, date, "{body}");
+        }
+        let new_year = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        for (body, date) in [("Plan ends on Dec 31", "2026-12-31"), ("12월 31일에 구독이 종료됩니다", "2026-12-31"),
+            ("Next billing Jan 1", "2027-01-01"), ("Next billing Dec 30", "2027-12-30")] {
+            assert_eq!(dom_billing(body, new_year).unwrap().next_renewal_date, date, "{body}");
         }
     }
 

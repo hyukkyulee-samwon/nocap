@@ -1090,6 +1090,10 @@ fn merge_account_history(history: &mut PersistedAnalyticsHistory, store: &Persis
     let current_prices: HashMap<&str, f64> = accounts.iter().map(|a| (a.account_id.as_str(), a.monthly_subscription_usd.max(0.0))).collect();
     let mut recorded_prices: Option<HashMap<String, BTreeMap<String, f64>>> = None;
     let mut changed = false;
+    // Retry interrupted moves and catch rows written late by a pre-sign-in scan.
+    for (old, new) in &store.merged_account_ids {
+        changed |= move_account_days(history, std::slice::from_ref(old), new);
+    }
     for (id, ledger) in &store.usage_ledger {
         for delta in ledger.daily_deltas.iter().filter(|d| is_valid_delta(d, &today_key)) {
             let archived = history.days.get(&delta.date).and_then(|d| d.accounts.get(id));
@@ -1133,6 +1137,9 @@ fn history_needs_merge(
     provider_subs: &HashMap<ProviderKind, f64>, today_key: &str,
 ) -> bool {
     if history.schema_version != HISTORY_SCHEMA_VERSION { return true; }
+    if !store.merged_account_ids.is_empty() && history.days.values().any(|day| {
+        day.accounts.keys().any(|id| store.merged_account_ids.contains_key(id))
+    }) { return true; }
     let td = history.days.get(today_key);
     provider_subs.iter().any(|(&p, &s)| s > 0.0 && td.and_then(|d| d.providers.get(&p)).and_then(|x| x.monthly_sub_usd_snapshot) != Some(round1(s)))
         || accounts.iter().any(|a| td.and_then(|d| d.accounts.get(&a.account_id)).and_then(|x| x.monthly_sub_usd_snapshot) != Some(a.monthly_subscription_usd.max(0.0)))
@@ -2855,6 +2862,25 @@ mod tests {
             assert_eq!(r.chart_buckets[0].key, &ymd_str(start)[..7]);
             assert_eq!(r.chart_buckets.iter().map(|b| b.tokens).sum::<u64>(), r.total_tokens_30d);
         }
+    }
+
+    #[test]
+    fn a_late_archive_write_after_sign_in_is_folded_on_the_next_report() {
+        let mut history = PersistedAnalyticsHistory::default();
+        let today = fixture_now().date_naive();
+        let store = PersistedStore { merged_account_ids: HashMap::from([("old".into(), "new".into())]), ..Default::default() };
+        let accounts = [account("new", 100.0)];
+        merge_account_history(&mut history, &store, &accounts, today);
+        let needs_merge = |h: &PersistedAnalyticsHistory| history_needs_merge(h, &store, &accounts, &HashMap::new(), &ymd_str(today));
+        assert!(!needs_merge(&history));
+        history.days.entry("2026-12-02".into()).or_default().accounts.insert("old".into(), DailyAccountArchive {
+            provider: accounts[0].provider, used_pct_delta: Some(80.0), monthly_sub_usd_snapshot: Some(100.0),
+        });
+        assert!(needs_merge(&history));
+        assert!(merge_account_history(&mut history, &store, &accounts, today));
+        assert!(!needs_merge(&history));
+        let report = fixture_report(&mut history, &store, &accounts, AnalyticsRange::Days30);
+        assert_eq!((report.by_account.len(), report.by_account[0].total_burned_pct, report.period_subscription_usd), (1, 80.0, 100.0));
     }
 
     #[test]

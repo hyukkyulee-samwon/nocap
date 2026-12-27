@@ -46,6 +46,8 @@ const HISTORY: usize = 2048;
 const RECEIPTS: usize = 512;
 const STDERR_CAP: usize = 64 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+// Cold CLI starts can take several seconds while other agents are running.
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LINE: usize = 64 * 1024 * 1024;
 const STDERR_TAIL: usize = 2048;
@@ -402,7 +404,7 @@ fn compact_runs(text: &str) -> String {
 fn snapshot_messages(snapshot: &ThreadSnapshot) -> impl DoubleEndedIterator<Item = (bool, &str)> { messages_in(&snapshot.items) }
 
 /// Local commands, their replies and subagent messages stay out of copied conversations.
-fn message_items(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = &ChatItem> {
+pub(crate) fn message_items(items: &[ChatItem]) -> impl DoubleEndedIterator<Item = &ChatItem> {
     items.iter()
         .filter(|i| i.kind == ChatItemKind::Message && i.parent_tool_use_id.is_none())
         .filter(|i| !i.id.starts_with("local:") && !i.text.trim().is_empty())
@@ -863,7 +865,7 @@ fn capability(provider: Provider, surface: HarnessSurface) -> ProviderCapabiliti
         provider, surface, available: true, cli_version: None, unavailable_reason: None, install_hint: None,
         supports_streaming: true, supports_steer: true, supports_approvals: true, supports_interrupt: true,
         supports_live_settings: provider == Provider::Claude,
-        models: vec![], permission_modes: vec![], approval_policies: vec![], sandbox_modes: vec![],
+        models: vec![], models_stale: false, permission_modes: vec![], approval_policies: vec![], sandbox_modes: vec![],
         slash_commands: vec![], slash_command_entries: vec![], observed_at: now(),
     }
 }
@@ -1224,6 +1226,7 @@ enum Receipt {
     Turn(TurnDispatchReceipt),
     ApprovalResolved(String),
     Command(Box<ThreadCommandResponse>),
+    SideAnswer(SideQuestionResponse),
     Done,
 }
 type ReceiptTx = watch::Sender<Option<Result<Receipt>>>;
@@ -1409,15 +1412,17 @@ fn sanitize_restored_snapshot(mut snap: ThreadSnapshot) -> ThreadSnapshot {
         if snap.thread.last_error.is_none() {
             snap.thread.last_error = Some("interrupted_by_restart".into());
         }
+        let running = |s: &str| s.eq_ignore_ascii_case("in_progress")
+            || s.eq_ignore_ascii_case("inprogress")
+            || s.eq_ignore_ascii_case("running")
+            || s.eq_ignore_ascii_case("active");
         for item in &mut snap.items {
-            if item.status.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("in_progress")
-                    || s.eq_ignore_ascii_case("inprogress")
-                    || s.eq_ignore_ascii_case("running")
-                    || s.eq_ignore_ascii_case("active")
-            }) {
+            if item.status.as_deref().is_some_and(running) {
                 item.status = Some("interrupted".into());
             }
+        }
+        for step in snap.latest_plan.iter_mut().chain(snap.items.iter_mut().flat_map(|i| &mut i.plan_steps)) {
+            if running(&step.status) { step.status = "interrupted".into(); }
         }
     }
     snap.items.shrink_to_fit();
@@ -2191,6 +2196,18 @@ impl HarnessManager {
         let _guard = self.inner.probing.lock().await;
         if let Some(caps) = self.cached_capabilities(true) { return caps; }
         self.refresh_capabilities(false).await
+    }
+
+    /// The phone's entire bootstrap times out in 20 seconds. As for Hello, let a slow probe
+    /// finish in the background so the next poll can use its result.
+    pub(crate) async fn bootstrap_capabilities(&self) -> Vec<ProviderCapabilities> {
+        if let Some(caps) = self.cached_capabilities(true) { return caps; }
+        let m = self.clone();
+        let probe = tokio::spawn(async move { m.probe_capabilities().await });
+        match timeout(ws::HELLO_BUDGET, probe).await {
+            Ok(Ok(caps)) => caps,
+            _ => self.cached_capabilities(false).unwrap_or_default(),
+        }
     }
 
     pub async fn probe_capabilities_fresh(&self) -> Vec<ProviderCapabilities> {
@@ -3460,14 +3477,19 @@ impl HarnessManager {
         Ok(pipe)
     }
 
+    #[cfg(test)]
     pub async fn run_thread_command(&self, id: &str, command: &str, argument: Option<&str>) -> Result<ThreadCommandResponse> {
+        self.run_thread_command_once(id, command, argument, &uid()).await
+    }
+
+    pub async fn run_thread_command_once(&self, id: &str, command: &str, argument: Option<&str>, cmd: &str) -> Result<ThreadCommandResponse> {
         self.require_write()?;
         if api_agent::enabled(&self.summary(id)?.settings) { return Err("unsupported_in_api_mode".into()); }
         let command = command.trim().trim_start_matches('/').to_ascii_lowercase();
         if !codex::THREAD_COMMANDS.contains(&command.as_str()) { return Err("unknown_thread_command".into()); }
         let argument = argument.map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned);
-        let (m, tid, args, cmd) = (self.clone(), id.to_owned(), json!(["command", command, argument]), uid());
-        match self.dispatch(id, &cmd, args, async move {
+        let (m, tid, args) = (self.clone(), id.to_owned(), json!(["command", command, argument]));
+        match self.dispatch(id, cmd, args, async move {
             let response = if matches!(command.as_str(), "fork" | "side") {
                 let ephemeral = command == "side";
                 let child = m.fork(&tid, ephemeral).await?;
@@ -3477,7 +3499,15 @@ impl HarnessManager {
             };
             Ok(Receipt::Command(Box::new(response)))
         }).await? {
-            Receipt::Command(mut r) => { r.thread = r.thread.map(|t| self.project_summary(t)); Ok(*r) }
+            Receipt::Command(mut r) => {
+                // A replayed child may have changed or stopped being shared since the first request.
+                if let Some(child) = &mut r.thread {
+                    let current = self.summary(&child.thread_id)?;
+                    if current.epoch != child.epoch { return Err("thread_not_found".into()); }
+                    *child = self.project_summary(current);
+                }
+                Ok(*r)
+            }
             _ => Err("command_id_conflict".into()),
         }
     }
@@ -3569,6 +3599,31 @@ impl HarnessManager {
         }
         self.schedule_persist();
         self.summary(&child_id)
+    }
+
+    pub async fn side_question_command(&self, id: &str, question: &str, history: &[SideExchange], cmd: &str) -> Result<SideQuestionResponse> {
+        self.require_write()?;
+        let fingerprint = json!(["side_question", question, history]).to_string();
+        let (rx, tx) = {
+            let mut threads = self.threads_mut();
+            let r = threads.get_mut(id).filter(|r| self.visible(r)).ok_or("thread_not_found")?;
+            self.authorize_turn(&r.state.snapshot.thread.settings)?;
+            r.commands.reserve(cmd, fingerprint)?
+        };
+        // Keep the answer across disconnects without occupying the turn/interrupt queue.
+        if let Some(tx) = tx {
+            let (m, tid, question, history) = (self.clone(), id.to_owned(), question.to_owned(), history.to_vec());
+            tokio::spawn(async move {
+                let answer = m.ask_side_question(&tid, &question, &history).await;
+                tx.send_replace(Some(answer.map(Receipt::SideAnswer)));
+            });
+        }
+        let answer = receipt(rx).await?;
+        self.ensure_visible(id)?;
+        match answer {
+            Receipt::SideAnswer(response) => Ok(response),
+            _ => Err("command_id_conflict".into()),
+        }
     }
 
     pub async fn ask_side_question(&self, id: &str, question: &str, history: &[SideExchange]) -> Result<SideQuestionResponse> {
@@ -4273,6 +4328,19 @@ fn permission_subset(chosen: &Value, requested: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn phone_bootstrap_can_use_the_last_catalog_while_discovery_is_busy() {
+        let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let caps = vec![capability(Provider::Claude, HarnessSurface::ClaudeStreamJson)];
+        *lock(&m.inner.capability_cache) = Some((Instant::now() - Duration::from_secs(31), caps.clone()));
+        let busy = m.inner.probing.lock().await;
+        let reply = timeout(Duration::from_secs(5), m.bootstrap_capabilities()).await.unwrap();
+        assert_eq!(reply, caps);
+        *lock(&m.inner.capability_cache) = Some((Instant::now(), caps));
+        drop(busy);
+        m.shutdown().await;
+    }
+
     #[test]
     fn disk_completion_watcher_skips_only_the_running_chat_session() {
         let m = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
@@ -4589,6 +4657,11 @@ mod tests {
         live_item.text = "partial output".into();
         live_item.status = Some("in_progress".into());
         m1.publish_event(&running_id, Some("t1"), Payload::ItemUpserted { item: live_item });
+        m1.publish_event(&running_id, Some("t1"), Payload::PlanUpdated { explanation: None, steps: vec![
+            PlanStep { step: "first".into(), status: "completed".into() },
+            PlanStep { step: "second".into(), status: "inProgress".into() },
+            PlanStep { step: "last".into(), status: "pending".into() },
+        ] });
 
         // Thread 2: active turn waiting for approval
         m1.publish_event(&approval_id, Some("t2"), Payload::TurnStarted { turn_id: "t2".into(), model: None });
@@ -4615,6 +4688,8 @@ mod tests {
         assert_ne!(r1.epoch, old_epoch);
         assert_eq!(r1.items.iter().find(|i| i.id == "done-1").unwrap().status.as_deref(), Some("completed"));
         assert_eq!(r1.items.iter().find(|i| i.id == "live-1").unwrap().status.as_deref(), Some("interrupted"));
+        assert_eq!(r1.latest_plan.iter().map(|s| s.status.as_str()).collect::<Vec<_>>(), ["completed", "interrupted", "pending"]);
+        assert_eq!(r1.items.iter().find(|i| i.kind == ChatItemKind::Plan).unwrap().plan_steps, r1.latest_plan);
         assert!(matches!(m2.replay_since(&running_id, Some(&old_epoch), 0), ReplayResult::HistoryExpired { .. }));
         assert!(matches!(m2.replay_since(&running_id, Some(&r1.epoch), r1.seq), ReplayResult::Events(ev) if ev.is_empty()));
 

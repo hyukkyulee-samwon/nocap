@@ -164,7 +164,7 @@ pub fn evaluate_gate_with_active(
         .store
         .accounts
         .iter()
-        .filter(|acc| matches_candidate_filter(acc, bot))
+        .filter(|acc| matches_candidate_filter(acc, bot, ctx.now))
         .map(|acc| {
             evaluate_candidate(
                 acc,
@@ -264,8 +264,8 @@ fn check_bot_preconditions(bot: &BotSpec, ctx: &GateContext<'_>) -> Option<GateD
     None
 }
 
-pub(super) fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec) -> bool {
-    if !acc.enabled {
+pub(super) fn matches_candidate_filter(acc: &AccountRecord, bot: &BotSpec, now: DateTime<Utc>) -> bool {
+    if !acc.enabled || advisor::subscription_end_at(&acc.billing, now).is_some_and(|end| end <= now) {
         return false;
     }
     if let Some(req_provider) = bot.provider
@@ -431,13 +431,14 @@ pub fn earliest_quota_reset(
     store
         .accounts
         .iter()
-        .filter(|acc| matches_candidate_filter(acc, bot))
+        .filter(|acc| matches_candidate_filter(acc, bot, now))
         .filter(|acc| !is_inactive_principal(bot, acc, logins))
         .filter_map(|acc| {
             let protected_pct = advisor::active_policy(&store.protected_capacity, acc.provider, now)
                 .map_or(0.0, |p| p.protected_pct);
             let mq = resolve_record_model_quota(acc, requested_model);
             let windows = reset_relevant_windows(acc, requested_model, &mq);
+            let subscription_end = advisor::subscription_end_at(&acc.billing, now);
             let session_only = windows.iter().all(|w| is_primary_5h_window(w));
             let is_blocking = |w: &QuotaWindow| {
                 let Some(pct) = window_percent(w) else {
@@ -453,7 +454,7 @@ pub fn earliest_quota_reset(
                 if is_unsynced_past_reset(w, acc, now) {
                     Some(now)
                 } else {
-                    w.resets_at.filter(|&r| r > now)
+                    w.resets_at.filter(|&r| r > now && subscription_end.is_none_or(|end| r < end))
                 }
             };
             let pool_reset = |pool_windows: &[&QuotaWindow], require_all_blocking: bool| {
@@ -609,7 +610,7 @@ fn active_banked_resets(
         .iter()
         .chain(&acc.manual_banked_resets)
         .filter_map(move |b| {
-            let eff = b.effective_expires_at.or(b.expires_at);
+            let eff = advisor::banked_deadline(acc, b, now);
             if b.expires_at.is_some_and(|e| e <= now) || eff.is_some_and(|e| e <= now) {
                 None
             } else {
@@ -1116,6 +1117,25 @@ mod tests {
             backoff_until: None,
             bypass_schedule_checks: false,
         }
+    }
+
+    #[test]
+    fn ended_subscriptions_cannot_run_or_supply_a_wake_time_even_with_fresh_quota() {
+        let bot = default_bot();
+        let mut acc = make_account("ended", ProviderKind::Codex, AccountSource::OAuth, Some("Pro"), vec![weekly_window(90.0, 48)]);
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some("2026-12-18".into());
+        let mut store = PersistedStore { accounts: vec![acc], ..Default::default() };
+        let logins = LocalLogins::default();
+        let gate = evaluate_gate_with_active(&bot, &default_ctx(&store, &[]), &logins);
+        assert!(!gate.admitted);
+        assert!(super::super::resolve_execution_target(&bot, &gate, &store, &logins).is_none());
+        store.accounts[0].windows = vec![weekly_window(0.0, 48)];
+        assert_eq!(earliest_quota_reset(&bot, &store, &logins, now()), None);
+        store.accounts[0].billing.next_renewal_date = Some("2026-12-21".into());
+        assert_eq!(earliest_quota_reset(&bot, &store, &logins, now()), None);
+        store.accounts[0].billing.auto_renew = true;
+        assert_eq!(earliest_quota_reset(&bot, &store, &logins, now()), Some(now() + Duration::hours(48)));
     }
 
     #[test]
@@ -1742,6 +1762,27 @@ mod tests {
             dec_credit_ok.selected_account_id.as_deref(),
             Some("codex-credit")
         );
+    }
+
+    #[test]
+    fn expiring_reset_trigger_sees_claude_forfeiture_before_nominal_expiry() {
+        let mut acc = make_account("ending", ProviderKind::Claude, AccountSource::OAuth, Some("Pro"), vec![]);
+        acc.billing.auto_renew = false;
+        acc.billing.next_renewal_date = Some("2026-12-21".into());
+        let end = advisor::subscription_end_at(&acc.billing, now()).unwrap();
+        acc.api_banked_resets.push(banked_reset("later", 120));
+        assert_eq!(earliest_expiring_banked_within(&acc, end - Duration::hours(1), 2), Some(end));
+        assert_eq!(earliest_expiring_banked_within(&acc, end, 168), None);
+        // An older editor may have copied the previous cutoff to a manual reset.
+        let mut saved = acc.api_banked_resets.pop().unwrap();
+        saved.effective_expires_at = Some(end);
+        saved.cutoff_by_subscription = Some(true);
+        acc.manual_banked_resets.push(saved);
+        acc.billing.auto_renew = true;
+        assert_eq!(earliest_expiring_banked_within(&acc, end, 168), Some(now() + Duration::hours(120)));
+        acc.billing.auto_renew = false;
+        acc.provider = ProviderKind::Codex;
+        assert_eq!(earliest_expiring_banked_within(&acc, end - Duration::hours(1), 2), None);
     }
 
     #[test]

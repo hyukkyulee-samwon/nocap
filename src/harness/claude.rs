@@ -20,10 +20,7 @@ const MODELS_CACHE_VERSION: u32 = 1;
 /// A successful `initialize` probe is trusted this long before it is refreshed in the background.
 const MODELS_REPROBE_AFTER_SECS: u64 = 6 * 3600;
 /// After an attempt (successful or not) against the same CLI version, unforced probes wait this long.
-const PROBE_RETRY_BACKOFF: Duration = Duration::from_secs(300);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
-/// Giving up tells the user that the CLI is broken, and a busy Mac can take many seconds to start it.
-const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const PROBE_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n";
 
 /// On-disk snapshot of the last model/command catalog the Claude CLI advertised, so the picker is right at startup.
@@ -118,15 +115,22 @@ impl ClaudeManager {
         }
     }
     pub(super) async fn probe(&self, home: Option<PathBuf>, force: bool) -> ProviderCapabilities {
+        self.probe_with_timeout(home, force, CLI_PROBE_TIMEOUT).await
+    }
+    async fn probe_with_timeout(&self, home: Option<PathBuf>, force: bool, patience: Duration) -> ProviderCapabilities {
         let mut cap = capability(Provider::Claude, HarnessSurface::ClaudeStreamJson);
-        let version = self.cli_version(force).await;
+        let version = self.cli_version(force, patience).await;
         if let Ok(v) = &version && self.wants_probe(Some(v), force) {
-            self.probe_initialize(Some(v), force).await;
+            self.probe_initialize(Some(v), force, patience).await;
         }
         (cap.slash_commands, cap.slash_command_entries) =
             command_catalog(Provider::Claude, home, self.live_commands()).await;
         match version {
-            Ok(v) => cap.cli_version = Some(v),
+            Ok(v) => {
+                cap.cli_version = Some(v);
+                cap.models_stale = lock(&self.probe_state).probed_at_unix.is_none();
+            }
+            Err("rpc_timeout") => cap.models_stale = true,
             Err(reason) => return unavailable(cap, reason.into()),
         }
         let learned = lock(&self.models).clone();
@@ -136,7 +140,7 @@ impl ClaudeManager {
         cap
     }
     /// The installed CLI's version. An unforced call reuses the last answer while the same file is installed.
-    async fn cli_version(&self, force: bool) -> std::result::Result<String, &'static str> {
+    async fn cli_version(&self, force: bool, patience: Duration) -> std::result::Result<String, &'static str> {
         // Read before the spawn: if an update lands meanwhile, the stored file no longer matches and is asked again.
         let binary = binary_fingerprint(&self.bin);
         let known = lock(&self.probe_state).installed.as_ref()
@@ -144,12 +148,13 @@ impl ClaudeManager {
             .map(|(_, v)| v.clone());
         if let Some(v) = known { return Ok(v); }
         let out = timeout(
-            VERSION_TIMEOUT,
+            patience,
             cli_command(&self.bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output(),
         ).await;
         let version = match out {
             Ok(Ok(v)) if v.status.success() => Ok(String::from_utf8_lossy(&v.stdout).trim().to_owned()),
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("cli_missing"),
+            Err(_) => Err("rpc_timeout"),
             _ => Err("version_probe_failed"),
         };
         lock(&self.probe_state).installed = version.as_ref().ok().zip(binary)
@@ -172,13 +177,13 @@ impl ClaudeManager {
             || st.probed_at_unix.is_none_or(|at| unix_now().saturating_sub(at) >= MODELS_REPROBE_AFTER_SECS)
     }
     /// Runs a throwaway `claude -p` just long enough to read its `initialize` reply (models + commands).
-    async fn probe_initialize(&self, cli_version: Option<&str>, force: bool) {
+    async fn probe_initialize(&self, cli_version: Option<&str>, force: bool, patience: Duration) {
         let _serial = self.probe_lock.lock().await;
         if !force && !self.wants_probe(cli_version, false) { return; }
-        lock(&self.probe_state).last_attempt = Some(Instant::now());
-        let reply = self.initialize_reply().await;
+        let reply = self.initialize_reply(patience).await;
         let parsed = reply.map(|r| (parse_models(&r["models"]), command_names(&r["commands"])));
         let mut st = lock(&self.probe_state);
+        st.last_attempt = Some(Instant::now());
         st.probed_version = cli_version.map(str::to_owned);
         match parsed {
             Some((models, commands)) if !models.is_empty() => {
@@ -191,7 +196,7 @@ impl ClaudeManager {
             _ => st.probed_at_unix = None,
         }
     }
-    async fn initialize_reply(&self) -> Option<Value> {
+    async fn initialize_reply(&self, patience: Duration) -> Option<Value> {
         struct EphemeralProbeDir(std::path::PathBuf);
         impl EphemeralProbeDir {
             fn new() -> std::io::Result<Self> {
@@ -227,7 +232,7 @@ impl ClaudeManager {
             return None;
         };
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
-        let reply = timeout(PROBE_TIMEOUT, async move {
+        let reply = timeout(patience, async move {
             let (mut stdin, stdout) = (stdin?, stdout?);
             stdin.write_all(PROBE_REQUEST.as_bytes()).await.ok()?;
             stdin.flush().await.ok()?;
@@ -711,8 +716,12 @@ impl Stream {
                     if !s.ids.contains_key(&index) {
                         s.uncommitted.push_back(index);
                         // Without a block start the reducer would create a top-level answer from this delta.
-                        if is_text && let Lane::Helper(agent) = lane {
-                            let mut i = item(s.block_id(index, b), turn, ChatItemKind::Message, json!({"agent_id":agent}));
+                        if !matches!(lane, Lane::Main) {
+                            let kind = if is_text { ChatItemKind::Message } else { ChatItemKind::Reasoning };
+                            let mut i = item(s.block_id(index, b), turn, kind, Value::Null);
+                            if let Lane::Helper(agent) = lane { i.metadata = json!({"agent_id":agent}); }
+                            i.parent_tool_use_id = lane.parent().map(str::to_owned);
+                            i.status = Some("in_progress".into());
                             i.text = delta;
                             return m.publish_event(id, turn, Payload::ItemUpserted { item: i });
                         }
@@ -1512,6 +1521,7 @@ done
             initialized(json!({})), "read -r _\n".into(), init(HAIKU),
             emit(json!({"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":HAIKU,"content":[{"type":"tool_use","id":"t1","name":"Agent","input":{}}]}})),
             starts(Some("t1"), "s1", HAIKU), delta("o"),
+            emit(json!({"type":"stream_event","parent_tool_use_id":"t1","event":{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"partial"}}})),
             emit(json!({"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"in the background"}]}})),
             // The rest comes during the second turn, whose end shows that all of it has been read.
             ends(), "read -r _\n".into(), delta("k"), says(Some("t1"), "s1", HAIKU), ends(), "cat >/dev/null\n".into(),
@@ -1521,14 +1531,18 @@ done
         let idle = |s: &ThreadSnapshot| s.thread.active_turn_id.is_none();
         let id = cli.create(&m, Some("1")).await.unwrap();
         let cut = until(&m, &id, idle).await;
-        assert_eq!(cut.items.iter().find(|i| i.id == "s1:0").map(|i| i.text.as_str()), Some("o"));
+        let partial = cut.items.iter().find(|i| i.id == "s1:0").unwrap();
+        assert_eq!((partial.text.as_str(), partial.parent_tool_use_id.as_deref()), ("o", Some("t1")));
+        let thought = cut.items.iter().find(|i| i.id == "s1:1").unwrap();
+        assert_eq!((thought.kind, thought.parent_tool_use_id.as_deref()), (ChatItemKind::Reasoning, Some("t1")));
+        assert_eq!(snapshot_messages(&cut).collect::<Vec<_>>(), [(true, "1")]);
         let turn = cut.items[0].turn_id.as_deref();
         let second = m.send_turn(&id, "2", None, "2").await.unwrap().turn_id;
         assert_ne!(turn, Some(second.as_str()));
         let done = until(&m, &id, idle).await;
         assert_eq!(done.items.iter().filter(|i| i.role != ChatRole::User)
             .map(|i| (i.id.as_str(), i.turn_id.as_deref(), i.parent_tool_use_id.as_deref(), i.text.as_str())).collect::<Vec<_>>(),
-            [("t1", turn, None, "in the background"), ("s1:0", turn, Some("t1"), "ok")]);
+            [("t1", turn, None, "in the background"), ("s1:0", turn, Some("t1"), "ok"), ("s1:1", turn, Some("t1"), "partial")]);
         m.shutdown().await;
     }
 
@@ -1684,6 +1698,28 @@ done
         *lock(&m.inner.capability_cache) = None;
         assert_eq!(m.probe_capabilities().await[1].models, cap.models);
         assert!(!cli.0.join("claude.args").exists(), "a fresh catalog for the same CLI is reused without spawning");
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn slow_version_and_initialize_keep_the_last_catalog_and_retry_soon() {
+        let catalog = |name: &str| initialized(json!({"models":[{"value":"opus","displayName":name}]}));
+        let cli = Cli::new("2.1.400", &catalog("Original"));
+        let m = cli.manager();
+        let claude = &m.inner.claude;
+        let initial = claude.probe(None, false).await;
+        assert_eq!(initial.models[0].display_name, "Original");
+        for stalled in ["#!/bin/sh\nexec sleep 60\n".to_owned(), script("2.1.401", "exec sleep 60\n")] {
+            fs::write(cli.0.join("claude"), stalled).unwrap();
+            let cap = claude.probe_with_timeout(None, true, Duration::from_millis(300)).await;
+            assert!(cap.available && cap.models_stale);
+            assert_eq!(cap.models, initial.models);
+        }
+        fs::write(cli.0.join("claude"), script("2.1.401", &catalog("Updated"))).unwrap();
+        lock(&claude.probe_state).last_attempt = Instant::now().checked_sub(Duration::from_secs(31));
+        let cap = claude.probe(None, false).await;
+        assert!(cap.available && !cap.models_stale);
+        assert_eq!(cap.models[0].display_name, "Updated");
         m.shutdown().await;
     }
 

@@ -364,11 +364,11 @@ export function CommandPalette({ open, lang, items, searchItem, onClose }: {
   const activeOptionId = safeIdx >= 0 ? `${listId}-opt-${filtered[safeIdx].id}` : undefined;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-16 backdrop-blur-[2px]" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-[min(4rem,10vh)] pb-2 backdrop-blur-[2px]" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div role="dialog" aria-modal="true" aria-label={ko ? '명령 팔레트' : 'Command Palette'} onKeyDown={handlePaletteKeyDown}
         onMouseDown={e => { if (e.target !== inputRef.current) e.preventDefault(); /* a click must not take the focus out of the search field */ }}
-        className="te-modal-shell w-full max-w-lg overflow-hidden">
-        <div className="flex items-center gap-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-2.5">
+        className="te-modal-shell flex max-h-full w-full max-w-lg flex-col overflow-hidden">
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-2.5">
           <HardwareLed tone="signal" size="sm" />
           <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden />
           <input ref={inputRef} type="text" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={listId} aria-activedescendant={activeOptionId}
@@ -382,7 +382,7 @@ export function CommandPalette({ open, lang, items, searchItem, onClose }: {
           </button>
         </div>
 
-        <div id={listId} role="listbox" aria-label={ko ? '명령 목록' : 'Commands'} className="max-h-[360px] overflow-y-auto p-1.5">
+        <div id={listId} role="listbox" aria-label={ko ? '명령 목록' : 'Commands'} className="min-h-0 max-h-[360px] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <div className="py-8 text-center font-mono-num text-xs text-[var(--ink-muted)]">{ko ? '일치하는 명령이 없습니다.' : 'No matching commands.'}</div>
           ) : filtered.map((item, i) => {
@@ -410,7 +410,7 @@ export function CommandPalette({ open, lang, items, searchItem, onClose }: {
         </div>
 
         <div className="flex items-center justify-between border-t border-dashed border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-1.5 font-mono-num text-[11px] text-[var(--ink-muted)]">
-          <span>NOCAP // COMMAND DECK</span>
+          <span>{ko ? 'NOCAP // 명령 팔레트' : 'NOCAP // COMMAND DECK'}</span>
           <span>{ko ? '↑↓ 선택 · ↵ 실행 · ESC 닫기' : '↑↓ SELECT · ↵ RUN · ESC CLOSE'}</span>
         </div>
       </div>

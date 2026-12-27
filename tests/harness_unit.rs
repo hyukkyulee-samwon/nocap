@@ -3574,6 +3574,28 @@ async fn waiting_fork_keeps_archive_and_live_times_across_another_fork() {
 }
 
 #[tokio::test]
+async fn codex_fork_retry_returns_the_original_child() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let m = switching(&f);
+    let id = create(&m, &f, Provider::Codex).await;
+    say(&m, &id, "first").await;
+    m.set_remote_shared(&id, true).unwrap();
+    let first = m.run_thread_command_once(&id, "fork", None, "fork-request").await.unwrap().thread.unwrap();
+    assert!(first.remote_shared);
+    m.set_remote_shared(&first.thread_id, false).unwrap();
+    let retry = m.run_thread_command_once(&id, "fork", None, "fork-request").await.unwrap().thread.unwrap();
+    assert_eq!(first.thread_id, retry.thread_id);
+    assert!(!retry.remote_shared);
+    let remote = m.with_remote_scope(true, true);
+    assert_eq!(remote.run_thread_command_once(&id, "fork", None, "fork-request").await.unwrap_err(), "thread_not_found");
+    assert_eq!(log(&f, "codex").iter().filter(|r| r["method"] == "thread/fork").count(), 1);
+    assert_eq!(m.list_threads().len(), 2);
+    assert_eq!(m.run_thread_command_once(&id, "compact", None, "fork-request").await.unwrap_err(), "command_id_conflict");
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_codex_fork_resumes_with_its_pending_handover_after_restart() {
     let f = Fixture::new();
     fs::create_dir(f.0.join("rollouts")).unwrap();
@@ -4595,13 +4617,20 @@ async fn claude_shows_local_output_answers_beside_a_turn_and_changes_effort_live
         question: "earlier?".into(),
         response: "yes".into(),
     }];
-    let answer = m.ask_side_question(&id, "why?", &history).await.unwrap();
+    let ask = || m.side_question_command(&id, "why?", &history, "side-1");
+    // Drop the first HTTP caller after dispatch, before the CLI can answer.
+    assert!(futures_util::FutureExt::now_or_never(ask()).is_none());
+    let (answer, concurrent) = tokio::join!(ask(), ask());
     let plain = SideQuestionResponse {
         response: "beside: why?".into(),
         synthetic: false,
         fallback_notice: None,
     };
-    assert_eq!(answer, plain);
+    assert_eq!(answer.unwrap(), plain);
+    assert_eq!(concurrent.unwrap(), plain);
+    assert_eq!(ask().await.unwrap(), plain);
+    assert_eq!(m.side_question_command(&id, "why?", &[], "side-1").await.unwrap_err(), "command_id_conflict");
+    assert_eq!(m.side_question_command(&id, "different?", &history, "side-1").await.unwrap_err(), "command_id_conflict");
     assert_eq!(
         requests("side_question"),
         [json!({"subtype":"side_question","question":"why?",

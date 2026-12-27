@@ -2,7 +2,7 @@ import { createElement, type ComponentProps } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { CliSession, HarnessThreadSummary, ModelOption, ProviderCapabilities, ProviderKind } from './types';
 import ProviderControlsBar from './components/studio/ProviderControlsBar';
-import { OrcaHerdrSidebar, type ChatRow, type OrcaHerdrSidebarProps } from './components/studio/SessionTree';
+import { countChats, OrcaHerdrSidebar, type ChatRow, type OrcaHerdrSidebarProps } from './components/studio/SessionTree';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; }
 interface BunTestApi { describe(name: string, fn: () => void): void; test: (name: string, fn: () => void) => void; expect(actual: unknown): BunMatchers; }
@@ -33,6 +33,12 @@ describe('CLI relay icons', () => {
     const [, label, icons] = /<span role="img" aria-label="CLI switch: ([^"]*)"[^>]*>(.*?)<\/span>/.exec(sidebar([row('live:t1', 0, { thread, state: 'live' })])) ?? [];
     expect(label).toBe('Codex → Claude (earlier: Antigravity)');
     expect(Array.from((icons ?? '').matchAll(/<svg[^>]*aria-label="([^"]*)"/g), m => m[1])).toEqual(['Antigravity', 'OpenAI Codex']);
+  });
+
+  test('a search-only archive link does not subtract the live chat from the landing page', () => {
+    const live = { ...thread, cli_sessions: [], native_resume_id: 'older' };
+    const links = new Map([['claude:older', live]]);
+    expect(countChats([], links, [live]).claude).toBe(1);
   });
 });
 

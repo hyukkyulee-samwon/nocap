@@ -120,11 +120,15 @@ impl AntigravityManager {
         let mut cap = if let Some(bin) = self.resolve_bin().await {
             let mut cmd = cli_command(&bin);
             cmd.arg("models").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-            if let Ok(Ok(out)) = timeout(Duration::from_secs(5), cmd.output()).await && out.status.success() {
-                let models = parse_agy_models(&String::from_utf8_lossy(&out.stdout));
-                if !models.is_empty() { *self.models.write().unwrap_or_else(|e| e.into_inner()) = models; }
-            }
             let mut c = capability(Provider::Antigravity, HarnessSurface::AgyStreamJson);
+            c.models_stale = true;
+            if let Ok(Ok(out)) = timeout(CLI_PROBE_TIMEOUT, cmd.output()).await && out.status.success() {
+                let models = parse_agy_models(&String::from_utf8_lossy(&out.stdout));
+                if !models.is_empty() {
+                    *self.models.write().unwrap_or_else(|e| e.into_inner()) = models;
+                    c.models_stale = false;
+                }
+            }
             c.models = self.models.read().unwrap_or_else(|e| e.into_inner()).clone();
             c.permission_modes = MODES.map(String::from).into();
             c.supports_live_settings = false;
@@ -1155,6 +1159,19 @@ mod tests {
             let done = one_frame(&result(fields.clone()));
             assert!(matches!(&done[..], [Payload::TurnCompleted { turn_id, status: s, error: e }] if turn_id == "turn" && s == status && e.as_deref() == error), "{fields}: {done:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_model_listing_retains_the_previous_list_for_retry() {
+        let f = FakeAgy::new("echo 'gemini-fixture Test'".into());
+        let agy = &f.m.inner.antigravity;
+        let initial = agy.probe(None).await;
+        assert_eq!(initial.models[0].id, "gemini-fixture");
+        std::fs::write(f.home.join("agy"), "#!/bin/sh\nexit 1\n").unwrap();
+        let cap = agy.probe(None).await;
+        assert!(cap.available && cap.models_stale);
+        assert_eq!(cap.models, initial.models);
+        f.m.shutdown().await;
     }
 
     #[tokio::test]

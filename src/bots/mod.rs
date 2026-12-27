@@ -47,7 +47,7 @@ impl ManagerState {
             rt.reset_daily_if_needed(&spec.schedule.timezone, now);
         }
         rt.backoff_until = if spec.enabled && !prev.enabled { None } else { scheduler::clamp_backoff_until(rt.backoff_until, now) };
-        // The editor sends the whole form, so preserve the countdown on unrelated edits.
+        // Preserve the countdown on unrelated edits, including clients sending a full form.
         if !spec.enabled || !prev.enabled || spec.schedule != prev.schedule {
             rt.next_run_at = None;
         }
@@ -73,7 +73,7 @@ struct BotManagerInner {
     bots_path: PathBuf,
     runs_path: PathBuf,
     host: Arc<dyn BotHost>,
-    persist_lock: AsyncMutex<()>,
+    persist_lock: Arc<AsyncMutex<()>>,
     state: AsyncMutex<ManagerState>,
     // Synchronous snapshot for the harness. Never block a Tokio worker on the async state lock.
     worktree_paths: StdRwLock<HashSet<PathBuf>>,
@@ -209,7 +209,7 @@ impl BotManagerInner {
         store.accounts.iter().any(|acc| {
             acc.provider == req.provider
                 && Some(&acc.id) == req.account_id.as_ref()
-                && gate::matches_candidate_filter(acc, &req.bot)
+                && gate::matches_candidate_filter(acc, &req.bot, Utc::now())
                 && !gate::is_inactive_principal(&req.bot, acc, &logins)
         })
     }
@@ -337,6 +337,15 @@ enum DeferralUpdate {
     HoldUntil(DateTime<Utc>),
 }
 
+// A disconnected request can cancel validation, quota refresh or waiting for
+// the writer. Once the write starts it cannot be cancelled, so transfer the
+// writer guard to the task that also publishes the result to the scheduler.
+async fn finish_bot_change<T: Send + 'static>(
+    change: impl Future<Output = Result<T, BotError>> + Send + 'static,
+) -> Result<T, BotError> {
+    tokio::spawn(change).await.map_err(|e| BotError::Internal(e.to_string()))?
+}
+
 impl BotManager {
     #[optimize(size)]
     pub fn load(data_dir: PathBuf, host: Arc<dyn BotHost>) -> Self {
@@ -406,6 +415,7 @@ impl BotManager {
                 expected_gitfile,
                 suggested_actions: runner::worktree_needs_you_actions(),
                 created_at: now,
+                expires_at: Some(now + chrono::Duration::hours(NEEDS_YOU_TTL_HOURS)),
                 ..Default::default()
             };
             if !spec.enabled {
@@ -464,7 +474,7 @@ impl BotManager {
                 bots_path,
                 runs_path,
                 host,
-                persist_lock: AsyncMutex::new(()),
+                persist_lock: Arc::default(),
                 worktree_paths: StdRwLock::new(state.worktree_paths()),
                 state: AsyncMutex::new(state),
                 bins: StdRwLock::new(RunnerBins::default()),
@@ -498,6 +508,11 @@ impl BotManager {
 
     pub fn active_run_count(&self) -> usize {
         self.inner.active_runs.load(Ordering::Acquire)
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.active_run_count() > 0
+            || !self.inner.resolving_items.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub fn pending_needs_you_count_sync(&self) -> usize {
@@ -661,7 +676,7 @@ impl BotManager {
             ..Default::default()
         };
 
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
         let staged = {
             let guard = self.inner.state.lock().await;
             let mut staged = guard.bots_file.clone();
@@ -670,18 +685,22 @@ impl BotManager {
             staged.runtime.insert(spec.id.clone(), rt.clone());
             staged
         };
-        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
-        {
-            let mut guard = self.inner.state.lock().await;
-            guard.bots_file = staged;
-        }
-        let _ = self.inner.bot_lock_for(&spec.id);
-        self.inner.bump_generation();
-        Ok(rt.to_view(spec, 0))
+        let inner = Arc::clone(&self.inner);
+        finish_bot_change(async move {
+            let _persist_guard = persist_guard;
+            let staged = persist_bots_atomic(&inner.bots_path, staged).await?;
+            {
+                let mut guard = inner.state.lock().await;
+                guard.bots_file = staged;
+            }
+            let _ = inner.bot_lock_for(&spec.id);
+            inner.bump_generation();
+            Ok(rt.to_view(spec, 0))
+        }).await
     }
 
     pub async fn reassign_account_pins(&self, removed: &[String], new_id: &str) -> Result<(), BotError> {
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
         let mut staged = self.inner.state.lock().await.bots_file.clone();
         let mut changed = false;
         for bot in &mut staged.bots {
@@ -690,12 +709,15 @@ impl BotManager {
                 changed = true;
             }
         }
-        if changed {
-            let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
-            self.inner.state.lock().await.bots_file = staged;
-            self.inner.bump_generation();
-        }
-        Ok(())
+        if !changed { return Ok(()); }
+        let inner = Arc::clone(&self.inner);
+        finish_bot_change(async move {
+            let _persist_guard = persist_guard;
+            let staged = persist_bots_atomic(&inner.bots_path, staged).await?;
+            inner.state.lock().await.bots_file = staged;
+            inner.bump_generation();
+            Ok(())
+        }).await
     }
 
     pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> Result<BotView, BotError> {
@@ -704,7 +726,7 @@ impl BotManager {
         let only_disables = req.enabled == Some(false)
             && serde_json::to_value(&req)
                 .is_ok_and(|v| v.as_object().is_some_and(|fields| fields.len() == 1));
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
         let (idx, prev) = {
             let guard = self.inner.state.lock().await;
             let idx = guard
@@ -817,27 +839,30 @@ impl BotManager {
             (spec, rt, pending_cnt, staged, withdrawn)
         };
 
-        let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
-        {
-            let mut guard = self.inner.state.lock().await;
-            guard.bots_file = staged;
-            self.inner.refresh_worktree_state(&guard);
-            if spec.enabled {
-                self.inner
-                    .cancel_expire_after_resolve(&guard.bots_file.needs_you, &spec.id);
+        let inner = Arc::clone(&self.inner);
+        finish_bot_change(async move {
+            let staged = persist_bots_atomic(&inner.bots_path, staged).await?;
+            {
+                let mut guard = inner.state.lock().await;
+                guard.bots_file = staged;
+                inner.refresh_worktree_state(&guard);
+                if spec.enabled {
+                    inner
+                        .cancel_expire_after_resolve(&guard.bots_file.needs_you, &spec.id);
+                }
             }
-        }
-        // A response that already bailed out is picked up by the next `expire_needs_you` tick.
-        self.inner.mark_expire_after_resolve(withdrawn.resolving);
-        self.inner.bump_generation();
-        drop(_persist_guard);
+            // A response that already bailed out is picked up by the next `expire_needs_you` tick.
+            inner.mark_expire_after_resolve(withdrawn.resolving);
+            inner.bump_generation();
+            drop(persist_guard);
 
-        self.inner.retract_needs_you(&withdrawn.expired);
-        Ok(rt.to_view(spec, pending_cnt))
+            inner.retract_needs_you(&withdrawn.expired);
+            Ok(rt.to_view(spec, pending_cnt))
+        }).await
     }
 
     pub async fn delete_bot(&self, id: &str) -> Result<(), BotError> {
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
         let (staged_bots, staged_runs, worktrees_to_remove, withdrawn_ids, resolving_own_ids) = {
             let guard = self.inner.state.lock().await;
             let idx = guard
@@ -943,28 +968,39 @@ impl BotManager {
             (staged_bots, staged_runs, worktrees, withdrawn, resolving_own)
         };
 
-        let staged_bots = persist_bots_atomic(&self.inner.bots_path, staged_bots).await?;
-        let persisted_runs = match staged_runs {
-            Some(sr) => Some(persist_runs_atomic(&self.inner.runs_path, sr).await?),
-            None => None,
-        };
-
-        {
-            let mut guard = self.inner.state.lock().await;
-            if let Some(sr) = persisted_runs {
-                guard.runs_file = sr;
+        let id = id.to_owned();
+        let inner = Arc::clone(&self.inner);
+        finish_bot_change(async move {
+            let staged_bots = persist_bots_atomic(&inner.bots_path, staged_bots).await?;
+            let history_result = match staged_runs {
+                Some(sr) => persist_runs_atomic(&inner.runs_path, sr).await.map(drop),
+                None => Ok(()),
+            };
+            if let Err(err) = &history_result {
+                // Keep the bot and its reviews on a failed delete. If even
+                // rollback fails, never run a bot already deleted on disk.
+                let original = inner.state.lock().await.bots_file.clone();
+                if persist_bots_atomic(&inner.bots_path, original).await.is_ok() {
+                    return history_result;
+                }
+                tracing::error!("Deleted bot, but could not remove its history: {err}");
             }
-            guard.bots_file = staged_bots;
-            self.inner.refresh_worktree_state(&guard);
-        }
-        self.inner.mark_expire_after_resolve(resolving_own_ids);
-        self.inner.remove_bot_lock(id);
-        self.inner.bump_generation();
-        drop(_persist_guard);
 
-        self.inner.retract_needs_you(&withdrawn_ids);
-        remove_worktrees_best_effort(worktrees_to_remove).await;
-        Ok(())
+            {
+                let mut guard = inner.state.lock().await;
+                guard.runs_file.runs.retain(|r| r.bot_id != id);
+                guard.bots_file = staged_bots;
+                inner.refresh_worktree_state(&guard);
+            }
+            inner.mark_expire_after_resolve(resolving_own_ids);
+            inner.remove_bot_lock(&id);
+            inner.bump_generation();
+            drop(persist_guard);
+
+            inner.retract_needs_you(&withdrawn_ids);
+            remove_worktrees_best_effort(worktrees_to_remove).await;
+            history_result
+        }).await
     }
 
     pub async fn list_runs(&self, bot_id: &str, limit: usize) -> Result<BotRunsResponse, BotError> {
@@ -1701,7 +1737,8 @@ impl BotManager {
                 && in_wake_grace
                 // A held run has its own retry time; it must not keep a slot due on every tick.
                 && rt_snapshot.deferred_until.is_none()
-                && gate_decision.deny_reason == Some(GateDenyReason::StaleQuota);
+                // A depleted account can outrank a stale one in the summary.
+                && !gate::stale_quota_accounts(&gate_decision).is_empty();
             if defer_stale_wake {
                 self.record_deferred_wake_denial(id, &gate_decision, now).await;
             } else {
@@ -1758,8 +1795,8 @@ impl BotManager {
         };
 
         let run_id = Uuid::new_v4().to_string();
-        let spec_for_run = {
-            let _persist_guard = self.inner.persist_lock.lock().await;
+        let (persist_guard, spec, staged) = {
+            let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
             let (spec, staged) = {
                 let guard = self.inner.state.lock().await;
                 let Some(spec) = guard.bots_file.bots.iter().find(|b| b.id == id).cloned() else {
@@ -1812,27 +1849,41 @@ impl BotManager {
                 }
                 (spec, staged)
             };
-            let staged = persist_bots_atomic(&self.inner.bots_path, staged).await?;
-            {
-                let mut guard = self.inner.state.lock().await;
-                guard.bots_file = staged;
-            }
-            self.inner.bump_generation();
-            spec
+            (persist_guard, spec, staged)
         };
-
+        check_shutdown()?;
         let active_guard = ActiveRunGuard::acquire(Arc::clone(&self.inner));
+        let mgr = self.clone();
+        finish_bot_change(async move {
+            let staged = persist_bots_atomic(&mgr.inner.bots_path, staged).await?;
+            mgr.inner.state.lock().await.bots_file = staged;
+            mgr.inner.bump_generation();
+            drop(persist_guard);
+
+            let req = runner::RunRequest {
+                bot: spec,
+                run_id: run_id.clone(),
+                trigger,
+                provider,
+                account_id,
+                account_label,
+                gate_snapshot: Some(gate_decision.clone()),
+            };
+            mgr.spawn_run(req, active_guard, bot_guard, sem_permit);
+            Ok(DispatchRunOutcome::Started { run_id, gate: Some(gate_decision) })
+        }).await
+    }
+
+    fn spawn_run(
+        &self,
+        req: runner::RunRequest,
+        active_guard: ActiveRunGuard,
+        bot_guard: tokio::sync::OwnedMutexGuard<()>,
+        sem_permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
         let inner = Arc::clone(&self.inner);
         let cancel_rx = self.cancel_receiver();
-        let bins = self
-            .inner
-            .bins
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let gate_for_task = gate_decision.clone();
-        let run_id_for_task = run_id.clone();
-
+        let bins = inner.bins.read().unwrap_or_else(|e| e.into_inner()).clone();
         tokio::spawn(async move {
             // Declared first so `_bot_guard` and `_sem_permit` drop BEFORE `_active_guard`
             // decrements `active_runs` (AcqRel), guaranteeing permits are free once `active_run_count() == 0`.
@@ -1840,15 +1891,6 @@ impl BotManager {
             let _sem_permit = sem_permit;
             let _bot_guard = bot_guard;
 
-            let req = runner::RunRequest {
-                bot: spec_for_run.clone(),
-                run_id: run_id_for_task.clone(),
-                trigger,
-                provider,
-                account_id,
-                account_label,
-                gate_snapshot: Some(gate_for_task.clone()),
-            };
             let started_at = Utc::now();
             let started_mono = Instant::now();
             let run = async {
@@ -1893,20 +1935,15 @@ impl BotManager {
             };
             finalize_bot_run(
                 &inner,
-                &spec_for_run,
-                &run_id_for_task,
-                trigger,
-                provider,
-                gate_for_task,
+                &req.bot,
+                &req.run_id,
+                req.trigger,
+                req.provider,
+                req.gate_snapshot.expect("admitted run has a gate decision"),
                 exec,
             )
             .await;
         });
-
-        Ok(DispatchRunOutcome::Started {
-            run_id,
-            gate: Some(gate_decision),
-        })
     }
 
     async fn record_deferred_wake_denial(
@@ -1960,7 +1997,7 @@ impl BotManager {
         now: DateTime<Utc>,
     ) {
         let bot_id = spec_snapshot.id.as_str();
-        let _persist_guard = self.inner.persist_lock.lock().await;
+        let persist_guard = Arc::clone(&self.inner.persist_lock).lock_owned().await;
         let (staged_bots, staged_runs) = {
             let guard = self.inner.state.lock().await;
             let Some(spec) = guard
@@ -2096,23 +2133,28 @@ impl BotManager {
             (staged_bots, staged_runs)
         };
 
-        let persisted_runs = match staged_runs {
-            Some(sr) => persist_runs_atomic(&self.inner.runs_path, sr).await.ok(),
-            None => None,
-        };
-        let persisted_bots = persist_bots_atomic(&self.inner.bots_path, staged_bots)
-            .await
-            .ok();
+        let inner = Arc::clone(&self.inner);
+        let _ = finish_bot_change(async move {
+            let _persist_guard = persist_guard;
+            let persisted_runs = match staged_runs {
+                Some(sr) => persist_runs_atomic(&inner.runs_path, sr).await.ok(),
+                None => None,
+            };
+            let persisted_bots = persist_bots_atomic(&inner.bots_path, staged_bots)
+                .await
+                .ok();
 
-        let mut guard = self.inner.state.lock().await;
-        if let Some(sr) = persisted_runs {
-            guard.runs_file = sr;
-            self.inner.refresh_worktree_state(&guard);
-        }
-        if let Some(sb) = persisted_bots {
-            guard.bots_file = sb;
-            self.inner.bump_generation();
-        }
+            let mut guard = inner.state.lock().await;
+            if let Some(sr) = persisted_runs {
+                guard.runs_file = sr;
+                inner.refresh_worktree_state(&guard);
+            }
+            if let Some(sb) = persisted_bots {
+                guard.bots_file = sb;
+                inner.bump_generation();
+            }
+            Ok(())
+        }).await;
     }
 
     pub(crate) fn note_scheduler_tick(&self, now: DateTime<Utc>) -> bool {
@@ -2650,10 +2692,7 @@ fn resolve_execution_target(
     let req_model = spec.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
     let account_matches_spec = |acc: &AccountRecord| -> bool {
-        acc.enabled
-            && spec.provider.is_none_or(|p| acc.provider == p)
-            && req_account_id.is_none_or(|id| acc.id == id)
-            && (spec.gate.allow_manual_accounts || acc.source != crate::models::AccountSource::Manual)
+        gate::matches_candidate_filter(acc, spec, gate_decision.evaluated_at)
             && !gate::is_inactive_principal(spec, acc, logins)
             && !crate::routing::is_account_depleted_for_failover(acc, req_model)
             && !gate_decision
@@ -3276,6 +3315,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_disconnected_editor_can_cancel_a_queued_pause_but_not_an_accepted_write() {
+        let tmp = TempDirGuard::new("pause-disconnect");
+        let data = tmp.path().join("data");
+        let host = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(data.clone(), host.clone());
+        let bot = mgr.create_bot(sample_create_req(tmp.path().to_str().unwrap())).await.unwrap();
+        let id = &bot.spec.id;
+        let saving = mgr.inner.persist_lock.lock().await;
+        let generation = mgr.generation();
+        let pause = UpdateBotRequest { enabled: Some(false), ..Default::default() };
+        assert!(mgr.update_bot(id, pause.clone()).now_or_never().is_none());
+        drop(saving);
+        tokio::task::yield_now().await;
+        assert!(mgr.inner.persist_lock.try_lock().is_ok());
+        assert_eq!(mgr.generation(), generation);
+
+        // With both locks free the first poll reaches the write. Dropping this
+        // caller must not release the lock before publication to the scheduler.
+        assert!(mgr.update_bot(id, pause).now_or_never().is_none());
+        assert!(mgr.inner.persist_lock.try_lock().is_err());
+        wait_until("pause to reach scheduler", || mgr.generation() != generation).await;
+        assert!(!mgr.get_bot(id).await.unwrap().spec.enabled);
+        assert!(!BotManager::load(data, host).get_bot(id).await.unwrap().spec.enabled);
+    }
+
+    #[tokio::test]
+    async fn failed_history_write_during_delete_keeps_the_bot_after_restart() {
+        let tmp = TempDirGuard::new("delete-history");
+        let data = tmp.path().join("data");
+        let host = TestHost::with_healthy_codex();
+        let mgr = BotManager::load(data.clone(), host.clone());
+        let id = mgr.create_bot(sample_create_req(tmp.path().to_str().unwrap())).await.unwrap().spec.id;
+        let mut runs = PersistedBotRunsFile::default();
+        runs.runs.push(BotRunRecord { bot_id: id.clone(), ..Default::default() });
+        mgr.inner.state.lock().await.runs_file = write_state_file(&mgr.inner.runs_path, runs).unwrap();
+        let saved = data.join("saved-history");
+        std::fs::rename(&mgr.inner.runs_path, &saved).unwrap();
+        std::fs::create_dir(&mgr.inner.runs_path).unwrap();
+        assert!(matches!(mgr.delete_bot(&id).await, Err(BotError::Internal(_))));
+        assert_eq!(mgr.list_runs(&id, 1).await.unwrap().total, 1);
+        std::fs::remove_dir(&mgr.inner.runs_path).unwrap();
+        std::fs::rename(saved, &mgr.inner.runs_path).unwrap();
+        let restarted = BotManager::load(data, host);
+        assert_eq!(restarted.list_runs(&id, 1).await.unwrap().total, 1);
+        restarted.delete_bot(&id).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn sign_in_reassigns_all_pins_even_for_paused_bots_with_missing_folders() {
         let tmp = TempDirGuard::new("account-pins");
         let mgr = BotManager::load(tmp.path().join("data"), TestHost::with_healthy_codex());
@@ -3597,12 +3684,14 @@ mod tests {
         assert_eq!(recovered.get_bot(&id).await.unwrap().status, BotStatus::NeedsYou);
         let item = recovered.list_needs_you(false).await.items.remove(0);
         assert_eq!(item.run_id, run_id);
+        assert_eq!(item.expires_at, Some(item.created_at + chrono::Duration::hours(24)));
         assert!(item.expected_gitfile.is_none());
         assert_eq!(recovered.inner.state.lock().await.bots_file.needs_you[0].expected_gitfile,
             runner::capture_worktree_gitfile(&root));
         assert!(recovered.in_use_worktree_paths().contains(&root));
         let reloaded = BotManager::load(snapshot, host);
         assert_eq!(reloaded.pending_needs_you_count_sync(), 1);
+        assert_eq!(reloaded.list_needs_you(false).await.items[0].expires_at, item.expires_at);
         reloaded.update_bot(&id, UpdateBotRequest { enabled: Some(false), ..Default::default() }).await.unwrap();
         assert!(reloaded.in_use_worktree_paths().contains(&root));
         std::fs::write(repo.join("finish"), "").unwrap();
@@ -3987,6 +4076,7 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
         fx.hang_up_mid_merge().await;
 
         // Nobody waits for the result any more, but the item stays claimed until there is one.
+        assert!(fx.mgr.has_active_work(), "defer updates even after the caller leaves");
         assert_eq!(fx.item().await.status, NeedsYouStatus::Pending);
         let second = fx.respond("dismiss").await;
         assert!(matches!(second, Err(BotError::Conflict(_))), "{second:?}");
@@ -3996,6 +4086,7 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
 
         fx.mark("go");
         fx.response_finished().await;
+        assert!(!fx.mgr.has_active_work());
         fx.assert_merged_and_recorded().await;
     }
 
@@ -4650,6 +4741,28 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
     }
 
     #[tokio::test]
+    async fn disconnected_run_now_keeps_its_claim_until_the_run_is_recorded() {
+        let tmp = TempDirGuard::new("run-disconnect");
+        let (mgr, host, id, fresh) = stale_quota_bot(&tmp, Utc::now()).await;
+        let req = RunNowRequest::default();
+        // A remote request can be revoked while still checking quota.
+        *host.refresh_result.lock().unwrap() = Some(Box::pin(std::future::pending()));
+        assert!(mgr.run_now(&id, &req).now_or_never().is_none());
+        assert!(mgr.inner.bot_lock_for(&id).try_lock().is_ok());
+        assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);
+
+        // All gate reads complete on the first poll. This time the manager has
+        // accepted the run and its durable write is in flight.
+        Arc::make_mut(&mut *host.store.write().unwrap()).accounts[0] = fresh;
+        assert!(mgr.run_now(&id, &req).now_or_never().is_none());
+        assert!(mgr.inner.persist_lock.try_lock().is_err());
+        let retry = mgr.run_now(&id, &req).await.unwrap().0;
+        assert!(matches!(retry, DispatchRunOutcome::AlreadyRunning { .. }));
+        wait_until("run to finish", || mgr.inner.runs_path.is_file() && mgr.active_run_count() == 0).await;
+        assert_eq!(mgr.list_runs(&id, 2).await.unwrap().total, 1);
+    }
+
+    #[tokio::test]
     async fn quota_refresh_admits_manual_and_scheduled_runs_only_after_syncing_the_stale_candidate() {
         for trigger in [BotRunTrigger::Manual, BotRunTrigger::Scheduled] {
             let tmp = TempDirGuard::new("refresh-admit");
@@ -4691,6 +4804,13 @@ while [ -e "$0" ] && [ ! -e "$0.go" ] && [ "$i" -lt 2000 ]; do sleep 0.02; i=$((
             accounts.push(empty);
         }
         assert_eq!(mgr.dry_run(&id).await.unwrap().gate.deny_reason, Some(GateDenyReason::QuotaDepletedOrBankedTrap));
+        let missed = Some(now - chrono::Duration::minutes(10));
+        mgr.inner.state.lock().await.bots_file.runtime.get_mut(&id).unwrap().next_run_at = missed;
+        let next = Some(now + chrono::Duration::minutes(20));
+        let wake = mgr.dispatch_scheduled_run_at(&id, BotRunTrigger::CatchUp, next, true, now).await.unwrap();
+        assert!(matches!(wake, DispatchRunOutcome::Denied { .. }));
+        assert_eq!(mgr.get_bot(&id).await.unwrap().next_run_at, missed);
+        assert!(host.refreshed_ids.lock().unwrap().is_empty());
         *host.refresh_result.lock().unwrap() = Some(Box::pin(async move { fresh }));
         let (outcome, _) = mgr.run_now_at(&id, &RunNowRequest::default(), now).await.unwrap();
         assert_eq!(*host.refreshed_ids.lock().unwrap(), ["codex-1"]);

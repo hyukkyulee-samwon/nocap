@@ -212,6 +212,9 @@ fn refused_merge_text(raw: &str, ko: bool) -> Option<String> {
         "would_overwrite_ignored" => pick(ko,
             "병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요.",
             "Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry."),
+        "merge_abort_failed" => pick(ko,
+            "Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.",
+            "Git could not abort the merge. Run git status in the destination folder before retrying."),
         "merge_conflict" => pick(ko,
             "충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요.",
             "Merge canceled. Resolve the conflicts in Git and retry."),
@@ -221,6 +224,9 @@ fn refused_merge_text(raw: &str, ko: bool) -> Option<String> {
         "merge_failed" => pick(ko,
             "병합하지 못했습니다. Git 상태를 확인하거나 터미널에서 병합해 주세요.",
             "Merge failed. Check git status or merge in a terminal."),
+        "worktree_sensitive_commit" => pick(ko,
+            "민감 파일을 변경한 커밋이 있어 병합하지 않았습니다. 워크트리에서 커밋 내역을 확인해 주세요.",
+            "Merge stopped because a commit changed a sensitive file. Review the worktree history."),
         "worktree_sensitive_only" => pick(ko,
             "민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요.",
             "Not merged: only sensitive files remain. Review them in the worktree."),
@@ -2576,8 +2582,9 @@ pub fn parse_bots_cli_args(args: &[String], default_lang: &str) -> Result<Parsed
                 let val = it
                     .next()
                     .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing value for --note".to_owned())?;
+                    .filter(|s| !s.is_empty() && !matches!(*s, "-h" | "-l")
+                        && (!s.starts_with("--") || s.contains(char::is_whitespace)))
+                    .ok_or_else(|| pick(is_ko(&lang), "--note에 입력할 내용이 필요합니다.", "Missing value for --note").to_owned())?;
                 note = Some(val.to_owned());
             }
             other if other.starts_with('-') => {
@@ -2589,6 +2596,15 @@ pub fn parse_bots_cli_args(args: &[String], default_lang: &str) -> Result<Parsed
 
     let ko = is_ko(&lang);
     let sub = positionals.first().map(String::as_str).unwrap_or("list");
+    let responding = sub == "respond" || (matches!(sub, "needs-you" | "needs_you")
+        && positionals.get(1).is_some_and(|word| word == "respond"));
+    if (limit.is_some() && sub != "runs")
+        || (include_all && (!matches!(sub, "needs-you" | "needs_you") || responding))
+        || (bypass_schedule && sub != "run")
+        || (note.is_some() && !responding)
+    {
+        return Err(bots_cli_usage(ko).into());
+    }
     let command = match sub {
         "list" | "ls" => {
             if positionals.len() > 1 {
@@ -2700,8 +2716,18 @@ pub async fn execute_bots_cli_at(
     base_url: &str,
     parsed: &ParsedBotsCli,
 ) -> Result<String, String> {
+    bots_cli_result(client, base_url, parsed).await.map(|(output, _)| output)
+}
+
+// Run refusals still carry a useful gate decision, including in --json output.
+fn bot_run_succeeded(outcome: &TriggerBotRunResult) -> bool {
+    matches!(outcome, TriggerBotRunResult::Started { .. })
+}
+
+async fn bots_cli_result(client: &Client, base_url: &str, parsed: &ParsedBotsCli) -> Result<(String, bool), String> {
     let ko = is_ko(&parsed.lang);
-    match &parsed.command {
+    let mut succeeded = true;
+    let output = match &parsed.command {
         BotsSubcommand::Help => Ok(bots_cli_usage(ko).to_owned()),
         BotsSubcommand::List => {
             let list = fetch_bots_list_at(client, base_url, ko).await?;
@@ -2733,6 +2759,7 @@ pub async fn execute_bots_cli_at(
         } => {
             let (bot_id, bot_name, outcome, mut raw_val) =
                 post_bot_run_at(client, base_url, id, *bypass_schedule, ko).await?;
+            succeeded = bot_run_succeeded(&outcome);
             if parsed.json {
                 redact_json_value(&mut raw_val);
                 serde_json::to_string_pretty(&raw_val).map_err(|e| e.to_string())
@@ -2782,7 +2809,8 @@ pub async fn execute_bots_cli_at(
                 Ok(format_respond_needs_you_text(&resp, &parsed.lang))
             }
         }
-    }
+    }?;
+    Ok((output, succeeded))
 }
 
 pub async fn run_cli_bots(args: &[String]) {
@@ -2790,26 +2818,27 @@ pub async fn run_cli_bots(args: &[String]) {
     let parsed = match parse_bots_cli_args(args, &default_lang) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("{e}");
+            cli_eprintln!("{e}");
             std::process::exit(2);
         }
     };
     let base_url = daemon_base_url();
-    let command = execute_bots_cli_at(loopback_http(), &base_url, &parsed);
+    let command = bots_cli_result(loopback_http(), &base_url, &parsed);
     let (outcome, drift_note) = if parsed.command == BotsSubcommand::Help {
         (command.await, None)
     } else {
         with_version_drift_note(loopback_http(), &base_url, command).await
     };
     if let Some(note) = drift_note {
-        use std::io::Write as _;
-        // Not `eprintln!`: it panics when stderr is a closed pipe.
-        let _ = writeln!(std::io::stderr(), "{note}");
+        cli_eprintln!("{note}");
     }
     match outcome {
-        Ok(out) => println!("{out}"),
+        Ok((out, succeeded)) => {
+            cli_println!("{out}");
+            if !succeeded { std::process::exit(1); }
+        }
         Err(e) => {
-            eprintln!("{e}");
+            cli_eprintln!("{e}");
             std::process::exit(1);
         }
     }
@@ -2999,6 +3028,18 @@ mod tests {
     }
 
     #[test]
+    fn bot_run_exit_status_requires_an_actual_launch() {
+        for (code, body, launched) in [
+            (StatusCode::ACCEPTED, json!({"status":"started","run_id":"r"}), true),
+            (StatusCode::OK, json!({"status":"denied","gate":{"admitted":false,"evaluated_at":"2026-12-25T00:00:00Z"}}), false),
+            (StatusCode::CONFLICT, json!({"status":"already_running"}), false),
+            (StatusCode::CONFLICT, json!({"status":"concurrency_limited"}), false),
+        ] {
+            assert_eq!(bot_run_succeeded(&decode_trigger_run_response(code, body).unwrap()), launched);
+        }
+    }
+
+    #[test]
     fn cli_parser_supports_all_subcommands_languages_and_rejects_bad_flags() {
         let parse = |raw: &str| {
             let v: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
@@ -3058,8 +3099,21 @@ mod tests {
                 note: None
             }
         );
+        assert!(matches!(
+            parse("respond ny-1 dismiss --note -1").unwrap().command,
+            BotsSubcommand::Respond { note: Some(note), .. } if note == "-1"
+        ));
         for bad in [
             "unknown",
+            "run bot-1 --limit 10",
+            "run bot-1 --all",
+            "run bot-1 --note test",
+            "dry-run bot-1 --bypass-schedule",
+            "respond ny-1 merge_worktree --note --help",
+            "respond ny-1 dismiss --note -h",
+            "respond ny-1 dismiss --note -l",
+            "needs-you respond ny-1 dismiss --note --json",
+            "needs-you respond ny-1 dismiss --all",
             "dry-run",
             "run",
             "runs bot-1 --limit 0",
@@ -3267,6 +3321,12 @@ mod tests {
         let respond = ["respond", "ny-item-0001", "merge_worktree"].map(str::to_owned);
         let client = Client::new();
         for (raw, ko, en) in [
+            ("worktree_sensitive_commit",
+                "민감 파일을 변경한 커밋이 있어 병합하지 않았습니다. 워크트리에서 커밋 내역을 확인해 주세요.",
+                "Merge stopped because a commit changed a sensitive file. Review the worktree history."),
+            ("merge_abort_failed",
+                "Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.",
+                "Git could not abort the merge. Run git status in the destination folder before retrying."),
             ("merge_conflict: app.ts, lib.ts; merge aborted, main is unchanged",
                 "충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요. · app.ts, lib.ts",
                 "Merge canceled. Resolve the conflicts in Git and retry. · app.ts, lib.ts"),
@@ -3379,7 +3439,12 @@ mod tests {
             .route(
                 "/api/bots/{id}/run",
                 post(|AxumPath(id): AxumPath<String>, Json(req): Json<RunNowRequest>| async move {
-                    let _ = req.bypass_schedule;
+                    if req.bypass_schedule {
+                        return (StatusCode::OK, Json(json!({
+                            "status": "denied", "started": false, "ok": false,
+                            "gate": { "admitted": false, "evaluated_at": Utc::now() }
+                        })));
+                    }
                     (
                         StatusCode::ACCEPTED,
                         Json(json!({
@@ -3472,6 +3537,17 @@ mod tests {
         .await
         .unwrap();
         assert!(dry_en.contains("DENIED") && dry_en.contains("Banked Reset trap"));
+
+        for (args, expected, status) in [
+            ("run bot-health --json", true, "started"),
+            ("run bot-health --bypass-schedule --json", false, "denied"),
+        ] {
+            let words = args.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            let parsed = parse_bots_cli_args(&words, "en").unwrap();
+            let (output, succeeded) = bots_cli_result(&client, &base_url, &parsed).await.unwrap();
+            assert_eq!(succeeded, expected);
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap()["status"], status);
+        }
 
         let runs_json = execute_bots_cli_at(
             &client,

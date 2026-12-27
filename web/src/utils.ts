@@ -321,6 +321,8 @@ const SIGN_IN_EXPIRED: ErrorRule = [
   '해당 앱에 다시 로그인한 뒤 [로컬 감지] 또는 계정을 재연결해 주세요.', 'Sign in again in the app, then run Discover Local or reconnect the account.',
 ];
 const ERROR_RULES: ErrorRule[] = [
+  [/^No compatible download for this Mac\./, false, '이 Mac과 호환되는 다운로드 파일이 없습니다', 'No compatible download for this Mac',
+    '새 버전의 macOS 파일이 올라오면 다시 확인해 주세요.', 'Check again when a compatible macOS build is available.'],
   [/timed out|timeout|응답 시간이 초과/i, true, '서버 응답 시간이 초과되었습니다', 'Connection timed out',
     '인터넷 연결이나 VPN 상태를 확인한 뒤 다시 시도해 주세요.', 'Check your internet connection or VPN and try again.'],
   [/error sending request|dns error|failed to lookup address|connection refused|connection reset|network is unreachable|failed to fetch|networkerror|서버에 연결할 수 없습니다/i,

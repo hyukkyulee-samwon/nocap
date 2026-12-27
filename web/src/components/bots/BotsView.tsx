@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Clock,
@@ -20,7 +20,7 @@ import { shortcutOf } from '../../shortcuts';
 import { isAggregateWeeklyWindow, providerAccent } from '../../utils';
 import { botOutcomeLabel, botPauseWarnings, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives';
-import { isModalOpen, ModalShell, Notice, useEscape, useLatest } from '../modalShared';
+import { isModalOpen, ModalShell, Notice, useEscape, useLatest, useSearchEscape } from '../modalShared';
 import { BotCard, type BotCardAccount } from './BotCard';
 import { BotEditorModal, BotPauseDialog, canRestoreBotDraft, restoreBotDraft, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
 import { BotRunsDrawer } from './BotRunsDrawer';
@@ -115,6 +115,9 @@ export function botWorktreeError(raw: string, lang: Lang, privacy: boolean): str
     case 'would_overwrite_ignored':
       return t('병합하지 않았습니다. 원본 폴더의 Git 무시 파일을 덮어쓰게 됩니다. 파일을 옮기거나 이름을 바꾼 뒤 다시 시도해 주세요.',
         'Not merged: it would overwrite git-ignored files in your folder. Move or rename them, then retry.') + suffix;
+    case 'merge_abort_failed':
+      return t('Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.',
+        'Git could not abort the merge. Run git status in the destination folder before retrying.');
     case 'merge_conflict':
       return t('충돌이 있어 병합을 취소했습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요.', 'Merge canceled. Resolve the conflicts in Git and retry.') + suffix;
     case 'merge_signing_failed':
@@ -122,6 +125,9 @@ export function botWorktreeError(raw: string, lang: Lang, privacy: boolean): str
         'Not merged: the merge commit could not be signed. Check your GPG setup, or merge in a terminal.');
     case 'merge_failed':
       return t('병합하지 못했습니다. Git 상태를 확인하거나 터미널에서 병합해 주세요.', 'Merge failed. Check git status or merge in a terminal.');
+    case 'worktree_sensitive_commit':
+      return t('민감 파일을 변경한 커밋이 있어 병합하지 않았습니다. 워크트리에서 커밋 내역을 확인해 주세요.',
+        'Merge stopped because a commit changed a sensitive file. Review the worktree history.');
     case 'worktree_sensitive_only':
       return t('민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요.', 'Not merged: only sensitive files remain. Review them in the worktree.');
     case 'worktree_dirty':
@@ -708,17 +714,7 @@ export function BotsView({
     setFocusedCard(cur => (cur?.id === id && (cur.visible || !visible) ? cur : { id, visible }));
   }, []);
 
-  // Escape stays on the input: `useEscape` would register the search bar as an open modal.
-  const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Escape' || !active || isModalOpen() || e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
-    e.preventDefault();
-    if (query) {
-      e.stopPropagation();
-      setQuery('');
-    } else {
-      searchInputRef.current?.blur();
-    }
-  };
+  const searchEscape = useSearchEscape(query, () => setQuery(''), active);
 
   const handleKeyRef = useLatest((e: KeyboardEvent) => {
     if (!active || isModalOpen() || e.defaultPrevented) return;
@@ -989,7 +985,7 @@ export function BotsView({
             value={query}
             onChange={e => setQuery(e.target.value)}
             onFocus={() => setFocusedCard(null)}
-            onKeyDown={handleSearchKeyDown}
+            {...searchEscape}
             placeholder={searchLabel}
             aria-label={searchLabel}
             aria-keyshortcuts="Meta+F Control+F"

@@ -611,6 +611,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (next.connection.status == "auth_revoked") {
                     clearAllBankedResetReminders()
                     resetQuotasState()
+                    bots.syncEnvironment(BotPermissions(online = false, allowWrite = false, allowApprovals = false), null)
                     cancelNavigation()
                     markHome(true)
                 }
@@ -2032,21 +2033,27 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         relay = null
     }
 
+    // Multiple input events can arrive before the sheet recomposes.
+    internal fun editRelayDraft(edit: (RelayDraft) -> RelayDraft) {
+        val current = relay ?: return
+        val draft = current.draft ?: return
+        if (!current.executing && !current.completed && current.preview != null) relay = current.copy(draft = edit(draft))
+    }
+
     internal fun previewRelayHandoff(source: RemoteRelayPreviewReq) {
         if (commandPending) return
-        val loading = RelayHandoffState(source)
+        val loading = relay?.takeIf { it.source == source }?.loadingPreview() ?: RelayHandoffState(source)
         requestRelay(loading, "/api/remote/relay/preview", WireJson.encodeToString(source)) { json ->
             val preview = WireJson.decodeFromJsonElement<RemoteRelayPreview>(json["preview"] ?: json)
-            relay = loading.copy(preview = preview)
+            relay = loading.withPreview(preview)
         }
     }
 
     /** Launches the previewed handoff. A retry sends the same preview id, so the Mac does not start a second chat. */
-    internal fun continueRelayHandoff(request: RemoteRelayExecuteReq) {
+    internal fun continueRelayHandoff(shown: RemoteRelayPreview) {
+        if (commandPending) return
         val current = relay ?: return
-        val preview = current.preview ?: return
-        if (commandPending || !current.canLaunchPreview || request.sourceThreadId != current.source.sourceThreadId ||
-            request.sourceSessionId != current.source.sourceSessionId || request.targetProvider == preview.sourceProvider) return
+        val request = current.launchRequest(shown) ?: return
         requestRelay(current.copy(executing = true, error = null), "/api/remote/relay/execute", WireJson.encodeToString(request)) { json ->
             val reply = WireJson.decodeFromJsonElement<RemoteRelayExecuteReply>(json)
             if (!reply.ok) {

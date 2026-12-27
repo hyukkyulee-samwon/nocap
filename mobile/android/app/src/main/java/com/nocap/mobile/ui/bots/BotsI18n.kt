@@ -247,10 +247,14 @@ data class BotsStrings(
         when (code.substringBefore(':')) {
             "base_dirty" -> return if (korean) "병합하지 않았습니다. 기준 브랜치를 체크아웃한 폴더의 Git 상태를 확인하고 변경 사항을 커밋하거나 스태시한 뒤 다시 시도해 주세요."
                 else "Not merged: check Git status in the folder where the base branch is checked out. Commit or stash any changes, then retry."
+            "merge_abort_failed" -> return if (korean) "Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 Mac의 병합 대상 폴더에서 git status를 실행해 주세요."
+                else "Git could not abort the merge. Run git status in the destination folder on your Mac before retrying."
             "merge_conflict" -> return withFiles(
                 if (korean) "충돌로 병합하지 않았습니다. Git에서 충돌을 해결한 뒤 다시 시도해 주세요."
                 else "Not merged: resolve the conflicts in Git, then retry."
             )
+            "worktree_sensitive_commit" -> return if (korean) "민감 파일을 변경한 커밋이 있어 병합하지 않았습니다. 워크트리에서 커밋 내역을 확인해 주세요."
+                else "Merge stopped because a commit changed a sensitive file. Review the worktree history."
             "worktree_sensitive_only" -> return if (korean) "민감 파일만 남아 병합하지 않았습니다. 워크트리에서 직접 확인해 주세요."
                 else "Not merged: only sensitive files remain. Review them in the worktree."
             "base_branch_not_checked_out" -> {

@@ -342,7 +342,7 @@ fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
 }
 
 async fn check_release_target(target: &Path) -> Result<(), String> {
-    // rsync writes into an existing bundle, or creates it in the parent directory.
+    // Replace the contents of an existing bundle, or create it in the parent directory.
     let dir = if target.try_exists().map_err(|e| format!("Checking update target: {e}"))? {
         target
     } else {
@@ -584,6 +584,9 @@ impl UpdateManager {
         }
 
         let can_apply_rel = download_url.is_some() || repo_dir.is_some();
+        if has_rel && !can_apply_rel {
+            last_error = Some("No compatible download for this Mac. / 이 Mac과 호환되는 다운로드 파일이 없습니다.".into());
+        }
         let update_available = (has_rel && can_apply_rel) || has_commit;
         let update_kind = if has_rel && can_apply_rel { Some("release".into()) } else if has_commit { Some("commit".into()) } else { None };
         let mut g = self.state();
@@ -717,8 +720,21 @@ impl UpdateManager {
         verify_app_bundle(&new_app, true).await?;
         let _ = Command::new("/usr/bin/xattr").args(["-dr", "com.apple.quarantine"]).arg(&new_app).status().await;
 
-        let swap = schedule_swap_and_relaunch_async(Some(new_app), Some(tmp_dir.to_path_buf()), target);
-        self.schedule_release(automatic, swap).await
+        self.stage_and_schedule(new_app, tmp_dir.to_path_buf(), target, automatic).await
+    }
+
+    async fn stage_and_schedule(&self, staged: PathBuf, cleanup: PathBuf, target: PathBuf, automatic: bool) -> Result<Option<String>, String> {
+        // Staging on another volume can take time. Recheck activity and preferences
+        // only once all copying and verification have finished.
+        let dir = stage_on_target_volume(&staged, &target).await?;
+        let ready = dir.join("nocap.app");
+        let swap = async move {
+            tokio::task::spawn_blocking(move || schedule_swap_and_relaunch(Some(&ready), Some(&cleanup), &target))
+                .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
+        };
+        let result = self.schedule_release(automatic, swap).await;
+        if !matches!(result, Ok(Some(_))) { let _ = tokio::fs::remove_dir_all(dir).await; }
+        result
     }
 
     async fn schedule_release(&self, automatic: bool, swap: impl Future<Output = Result<(), String>>) -> Result<Option<String>, String> {
@@ -781,11 +797,10 @@ impl UpdateManager {
         run_git(repo, &["merge", "--ff-only", "--no-overwrite-ignore", commit]).await?;
 
         let target = detect_app_bundle().unwrap_or_else(|| repo.join("nocap.app"));
-        self.set_progress("Restarting nocap to apply update...").await;
         let staged = std::env::temp_dir().join(format!("nocap-built-{}.app", uuid::Uuid::new_v4()));
         tokio::fs::rename(&built_app, &staged).await.map_err(|e| format!("Staging verified app: {e}"))?;
         tree.cleanup().await;
-        if let Err(err) = schedule_swap_and_relaunch_async(Some(staged.clone()), Some(staged.clone()), target).await {
+        if let Err(err) = self.stage_and_schedule(staged.clone(), staged.clone(), target, false).await {
             let _ = tokio::fs::remove_dir_all(&staged).await;
             return Err(err);
         }
@@ -909,9 +924,38 @@ impl Drop for UpdateWorktree<'_> {
 
 fn shell_escape_single(path: &Path) -> String { path.display().to_string().replace('\'', "'\\''") }
 
-async fn schedule_swap_and_relaunch_async(staged: Option<PathBuf>, cleanup: Option<PathBuf>, target: PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || schedule_swap_and_relaunch(staged.as_deref(), cleanup.as_deref(), &target))
-        .await.map_err(|e| format!("Failed to schedule relaunch: {e}"))?
+async fn stage_on_target_volume(staged: &Path, target: &Path) -> Result<PathBuf, String> {
+    // Finish all copying before quitting. The relauncher only renames directories
+    // on the destination volume, so even rollback doesn't need a second copy.
+    let parent = target.parent().ok_or("Missing update target directory. / 업데이트 대상 폴더가 없습니다.")?;
+    let temp = format!(".nocap-update-{}", uuid::Uuid::new_v4());
+    let mut dir = parent.join(&temp);
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    if let Err(e) = builder.create(&dir).await {
+        if e.kind() != std::io::ErrorKind::PermissionDenied { return Err(e.to_string()); }
+        // Some installations allow replacing Contents but not the enclosing app.
+        dir = target.join(temp);
+        builder.create(&dir).await.map_err(|e| e.to_string())?;
+    }
+    let ready = dir.join("nocap.app");
+    let result = async {
+        if let Err(e) = tokio::fs::rename(staged, &ready).await {
+            if e.kind() != std::io::ErrorKind::CrossesDevices { return Err(e.to_string()); }
+            checked_output("Staging verified app / 검증된 앱 준비", Command::new("/usr/bin/ditto").arg(staged).arg(&ready).output().await)?;
+            verify_app_bundle(&ready, false).await?;
+        }
+        for executable in ["Contents/MacOS/nocap", "Contents/Resources/nocap-server"] {
+            let path = ready.join(executable);
+            if !path.is_file() || !Command::new("/bin/test").arg("-x").arg(path).status().await.is_ok_and(|s| s.success()) {
+                return Err("Missing or non-executable update binary. / 업데이트 실행 파일이 없거나 실행할 수 없습니다.".into());
+            }
+        }
+        Ok(())
+    }.await;
+    if result.is_err() { let _ = tokio::fs::remove_dir_all(&dir).await; }
+    result.map(|()| dir)
 }
 
 fn standalone_executable(exe: &Path) -> bool {
@@ -933,8 +977,25 @@ set -x
 APP='{app}'; STAGED='{staged}'; CLEANUP='{cleanup}'; UID_NUM="$(/usr/bin/id -u)"
 STANDALONE_PID={standalone_pid}
 sleep 0.35
-PARENT_DIR="$(/usr/bin/dirname "$APP")"
-[ -n "$STAGED" ] && [ ! -w "$PARENT_DIR" ] && [ ! -w "$APP" ] && {{ echo "Target not writable"; exit 1; }}
+install_swap() {{
+  SWAP="$(/usr/bin/dirname "$STAGED")" || return 1
+  DEST="$APP"
+  NEW="$STAGED"
+  case "$SWAP" in
+    "$APP"/.nocap-update-*) DEST="$APP/Contents"; NEW="$STAGED/Contents" ;;
+    */.nocap-update-*) ;;
+    *) return 1 ;;
+  esac
+  [ -x "$STAGED/Contents/MacOS/nocap" ] && [ -x "$STAGED/Contents/Resources/nocap-server" ] || return 1
+  if [ -d "$DEST" ] && ! /bin/mv "$DEST" "$SWAP/previous"; then
+    [ -d "$SWAP/previous" ] || rm -rf "$SWAP"
+    return 1
+  fi
+  if ! /bin/mv "$NEW" "$DEST"; then
+    [ -d "$SWAP/previous" ] && /bin/mv "$SWAP/previous" "$DEST" || return 1
+  fi
+  rm -rf "$SWAP"
+}}
 stop_app_guis() {{
   sig="$1"
   for p in $(/usr/bin/pgrep -u "$UID_NUM" -x nocap 2>/dev/null || true); do
@@ -982,15 +1043,8 @@ done
 stop_app_guis -9
 stop_main_servers -9
 sleep 0.25
-if [ -n "$STAGED" ] && [ -d "$STAGED" ] && [ "$STAGED" != "$APP" ]; then
-  BACKUP="${{APP}}.prev.$$"
-  [ -d "$APP" ] && (/bin/cp -cR "$APP" "$BACKUP" 2>/dev/null || /bin/cp -a "$APP" "$BACKUP" 2>/dev/null || true)
-  mkdir -p "$APP"
-  if /usr/bin/rsync -a --delete "$STAGED/" "$APP/" && [ -x "$APP/Contents/MacOS/nocap" ]; then
-    rm -rf "$BACKUP" 2>/dev/null || true
-  else
-    [ -d "$BACKUP" ] && (/usr/bin/rsync -a --delete "$BACKUP/" "$APP/" || true; rm -rf "$BACKUP" 2>/dev/null || true)
-  fi
+if [ -n "$STAGED" ] && [ "$STAGED" != "$APP" ]; then
+  install_swap || [ -d "$APP/Contents" ] || exit 1
   /usr/bin/touch "$APP"
 fi
 if [ -x "$APP/Contents/Resources/nocap-server" ]; then
@@ -1065,25 +1119,25 @@ async fn standalone_restart_notice(port: u16, latest: Option<String>, executable
 pub async fn run_cli_update(check_only: bool) {
     let (client, mgr) = (http(), Arc::new(UpdateManager::new()));
     let st = mgr.check_for_updates(client, true).await;
-    println!("nocap v{} ({}) — latest: {} ({})", st.current_version, st.current_commit, st.latest_version.as_deref().unwrap_or("unknown"), st.latest_commit.as_deref().unwrap_or("—"));
+    cli_println!("nocap v{} ({}) — latest: {} ({})", st.current_version, st.current_commit, st.latest_version.as_deref().unwrap_or("unknown"), st.latest_commit.as_deref().unwrap_or("—"));
     if !st.update_available {
-        if let Some(e) = st.last_error { eprintln!("{e}"); std::process::exit(1); }
-        println!("Already up to date!");
+        if let Some(e) = st.last_error { cli_eprintln!("{e}"); std::process::exit(1); }
+        cli_println!("Already up to date!");
         return;
     }
-    if let Some(notes) = &st.release_notes { println!("\nRelease notes:\n{}", notes.lines().take(8).collect::<Vec<_>>().join("\n")); }
-    if check_only { println!("\nRun `nocap update` to install the latest version."); return; }
-    println!("\nInstalling update...");
+    if let Some(notes) = &st.release_notes { cli_println!("\nRelease notes:\n{}", notes.lines().take(8).collect::<Vec<_>>().join("\n")); }
+    if check_only { cli_println!("\nRun `nocap update` to install the latest version."); return; }
+    cli_println!("\nInstalling update...");
     let latest = st.latest_commit.clone().or_else(|| st.latest_version.clone());
     match mgr.install_selected(client, st, false).await {
         Ok(Some(msg)) => {
-            println!("{msg}");
+            cli_println!("{msg}");
             if let Some(notice) = standalone_restart_notice(crate::server_port(), latest, server_executable).await {
-                eprintln!("{notice}");
+                cli_eprintln!("{notice}");
             }
         }
         Ok(None) => {}
-        Err(e) => { eprintln!("Update failed: {e}"); std::process::exit(1); }
+        Err(e) => { cli_eprintln!("Update failed: {e}"); std::process::exit(1); }
     }
 }
 
@@ -1308,6 +1362,39 @@ mod tests {
         assert!(mgr.schedule_release(false, async { Ok(()) }).await.unwrap().is_some());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_checks_executables_and_rechecks_busy_before_relaunch() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("nocap-staging-{}", uuid::Uuid::new_v4()));
+        // A non-app target prevents launching the real script even on a regression.
+        let target = root.join("installed");
+        let staged = root.join("new.app");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("original"), "old").unwrap();
+        for executable in [false, true] {
+            for path in ["Contents/MacOS/nocap", "Contents/Resources/nocap-server"] {
+                let file = staged.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, "fixture").unwrap();
+                let mode = if executable { 0o700 } else { 0o600 };
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let mgr = release_manager();
+            let source = staged.clone();
+            mgr.set_busy_check(Arc::new(move || !source.exists()));
+            let result = mgr.stage_and_schedule(staged.clone(), staged.clone(), target.clone(), true).await;
+            if executable {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(result.unwrap_err().contains("non-executable"));
+            }
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            assert_eq!(std::fs::read_to_string(target.join("original")).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn busy_check_after_download_defers_only_automatic_swap() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1344,6 +1431,19 @@ mod tests {
         let mut mgr = release_manager();
         mgr.github = GithubOrigin { api: format!("{web}/api"), web };
         Arc::new(mgr)
+    }
+
+    #[tokio::test]
+    async fn newer_release_without_a_mac_download_is_not_reported_as_current() {
+        let mgr = manager_on_fake_github(|_, _| async {
+            axum::Json(serde_json::json!({ "tag_name": "v9.0.0", "assets": [] })).into_response()
+        }).await;
+        let err = mgr.apply_update(&Client::new()).await.unwrap_err();
+        let st = mgr.status().await;
+        assert!(err.contains("No compatible download") && err.contains("호환"));
+        assert_eq!(st.last_error, Some(err));
+        assert_eq!(st.latest_version.as_deref(), Some("9.0.0"));
+        assert!(!st.updating && !st.update_available);
     }
 
     #[tokio::test]
@@ -1565,6 +1665,51 @@ mod tests {
             assert_eq!(out.stdout, expected.as_bytes());
         }
         assert_eq!(script.matches("for p in $(main_server_pids)").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_keeps_the_complete_old_bundle_if_install_or_rollback_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = render_relaunch_script(None, None, Path::new("/nocap.app"), Path::new("/log"), None);
+        let swap = &script[script.find("install_swap()").unwrap()..script.find("stop_app_guis()").unwrap()];
+        let swap = swap.replace("/bin/mv", "move_bundle");
+        for inside in [false, true] {
+            for failure in ["none", "backup", "install", "rollback"] {
+                let dir = std::env::temp_dir().join(format!("nocap swap '{}'", uuid::Uuid::new_v4()));
+                let app = dir.join("nocap.app");
+                let stage = (if inside { &app } else { &dir }).join(".nocap-update-test");
+                let new = stage.join("nocap.app");
+                for (path, version) in [(&app, "old"), (&new, "new")] {
+                    for file in ["MacOS/nocap", "Resources/nocap-server"] {
+                        let bin = path.join("Contents").join(file);
+                        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+                        std::fs::write(&bin, version).unwrap();
+                        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    }
+                }
+                // Exercise only the rename function, never the process or application controls.
+                let command = format!(r#"
+move_bundle() {{
+  if [ "$1" = "$DEST" ] && [ "$FAIL" = backup ]; then return 1; fi
+  if [ "$1" = "$NEW" ] && [ "$FAIL" != none ]; then return 1; fi
+  if [ "$1" = "$SWAP/previous" ] && [ "$FAIL" = rollback ]; then return 1; fi
+  /bin/mv "$@"
+}}
+{swap}
+install_swap"#);
+                let status = std::process::Command::new("/bin/sh").args(["-c", &command])
+                    .env("APP", &app).env("STAGED", &new).env("FAIL", failure).status().unwrap();
+                assert_eq!(status.success(), !matches!(failure, "backup" | "rollback"));
+                assert_eq!(stage.exists(), failure == "rollback");
+                let mut kept = if failure == "rollback" { stage.join("previous") } else { app.clone() };
+                if !inside || failure != "rollback" { kept.push("Contents"); }
+                for file in ["MacOS/nocap", "Resources/nocap-server"] {
+                    assert_eq!(std::fs::read_to_string(kept.join(file)).unwrap(), if failure == "none" { "new" } else { "old" });
+                }
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
     }
 
     #[test]

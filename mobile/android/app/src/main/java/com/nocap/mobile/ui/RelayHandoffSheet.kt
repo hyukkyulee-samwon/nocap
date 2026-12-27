@@ -7,8 +7,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.listSaver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
@@ -30,9 +28,31 @@ internal data class RelayHandoffState(
     val unconfirmed: Boolean = false,
     /** The Mac will not launch this preview any more. */
     val previewStale: Boolean = false,
+    val draft: RelayDraft? = null,
 ) {
     /** Retry can use the same preview until the Mac reports it stale. */
     val canLaunchPreview: Boolean get() = preview != null && !previewStale && !executing && !completed
+
+    // Keep the editor in the ViewModel while the replacement preview is loading (including failed retries).
+    fun loadingPreview() = RelayHandoffState(source, draft = draft)
+
+    fun withPreview(next: RemoteRelayPreview): RelayHandoffState {
+        val candidates = next.targets()
+        val target = draft?.target?.takeIf { it in candidates }
+            ?: next.recommendedTarget.takeIf { it in candidates } ?: candidates.firstOrNull()
+        val included = next.sections.filter { section ->
+            if (draft != null && section.id in draft.sectionIds) section.id in draft.included else section.included
+        }.map { it.id }.toSet()
+        return copy(preview = next, draft = RelayDraft(draft?.prompt ?: next.suggestedPrompt, included, target,
+            next.sections.map { it.id }.toSet()))
+    }
+
+    fun launchRequest(shown: RemoteRelayPreview): RemoteRelayExecuteReq? {
+        if (!canLaunchPreview || preview != shown) return null
+        val (prompt, included, target) = draft ?: return null
+        if (target == null || target !in shown.targets() || (included.isEmpty() && prompt.isBlank())) return null
+        return shown.handoffRequest(source, target, included, prompt)
+    }
 
     companion object {
         fun isStalePreview(code: String?): Boolean = code in setOf("preview_expired", "preview_mismatch", "preview_required")
@@ -40,16 +60,13 @@ internal data class RelayHandoffState(
 }
 
 /** The Mac appends selected sections separately from the editable prompt. */
-internal data class RelayDraft(val prompt: String, val included: Set<String>) {
+internal data class RelayDraft(
+    val prompt: String, val included: Set<String>, val target: Provider? = null, val sectionIds: Set<String> = included,
+) {
     fun withSection(id: String, include: Boolean) = copy(included = if (include) included + id else included - id)
-
-    companion object {
-        val saver = listSaver<RelayDraft, String>(
-            save = { listOf(it.prompt) + it.included },
-            restore = { RelayDraft(it.first(), it.drop(1).toSet()) },
-        )
-    }
 }
+
+private fun RemoteRelayPreview.targets() = targetCandidates.ifEmpty { Provider.entries }.filter { it != sourceProvider }
 
 internal fun RemoteRelayPreview.handoffRequest(
     source: RemoteRelayPreviewReq, target: Provider, included: Set<String>, prompt: String,
@@ -76,7 +93,8 @@ private fun RemoteRelaySection.localizedTitle(): String = when (id) {
 @Composable
 internal fun RelayHandoffSheet(
     state: RelayHandoffState, skin: ProviderChatSkin, canWrite: Boolean,
-    onRetry: () -> Unit, onDismiss: () -> Unit, onContinue: (RemoteRelayExecuteReq) -> Unit,
+    onRetry: () -> Unit, onDismiss: () -> Unit, onContinue: (RemoteRelayPreview) -> Unit,
+    onEdit: ((RelayDraft) -> RelayDraft) -> Unit,
 ) {
     val executing by rememberUpdatedState(state.executing)
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true,
@@ -100,21 +118,9 @@ internal fun RelayHandoffSheet(
                 }
                 return@Column
             }
-            val candidates = remember(preview) {
-                preview.targetCandidates.ifEmpty { Provider.entries }.filter { it != preview.sourceProvider }
-            }
-            val saveKey = preview.previewId ?: "${preview.sourceProvider.name}:${preview.sourceLabel}"
-            var targetName by rememberSaveable(saveKey) {
-                mutableStateOf((preview.recommendedTarget.takeIf { it in candidates } ?: candidates.firstOrNull())?.name)
-            }
-            val target = Provider.entries.firstOrNull { it.name == targetName && it in candidates }
-                ?: preview.recommendedTarget.takeIf { it in candidates }
-                ?: candidates.firstOrNull()
-            var draft by rememberSaveable(saveKey, stateSaver = RelayDraft.saver) {
-                mutableStateOf(RelayDraft(preview.suggestedPrompt, preview.sections.filter { it.included }.map { it.id }.toSet()))
-            }
-            val (prompt, included) = draft
-            val chosen = target
+            val candidates = remember(preview) { preview.targets() }
+            val draft = state.draft ?: return@Column
+            val (prompt, included, chosen) = draft
             Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("${preview.sourceProvider.relayName} · ${preview.sourceLabel}", style = MaterialTheme.typography.titleMedium)
@@ -135,7 +141,7 @@ internal fun RelayHandoffSheet(
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Provider.entries.forEach { provider ->
                         FilterChip(selected = chosen == provider, enabled = provider in candidates && !state.executing,
-                            onClick = { targetName = provider.name }, label = { Text(provider.relayName) })
+                            onClick = { onEdit { it.copy(target = provider) } }, label = { Text(provider.relayName) })
                     }
                 }
                 if (chosen == preview.recommendedTarget && preview.reason.isNotBlank()) {
@@ -148,7 +154,7 @@ internal fun RelayHandoffSheet(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Row(Modifier.weight(1f).heightIn(min = 48.dp).toggleable(checked, role = Role.Checkbox,
                             enabled = !state.executing) { include ->
-                            draft = draft.withSection(section.id, include)
+                            onEdit { it.withSection(section.id, include) }
                         }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Checkbox(checked, null, enabled = !state.executing)
                             Text(section.localizedTitle(), style = MaterialTheme.typography.bodyMedium)
@@ -162,13 +168,11 @@ internal fun RelayHandoffSheet(
                         else CodeBlock(section.content, wrap = true)
                     }
                 }
-                OutlinedTextField(prompt, { draft = draft.copy(prompt = it) }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
+                OutlinedTextField(prompt, { text -> onEdit { it.copy(prompt = text) } }, Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
                     enabled = !state.executing, label = { Text(stringResource(R.string.relay_prompt)) })
             }
             val canLaunch = canWrite && chosen != null && state.canLaunchPreview && (included.isNotEmpty() || prompt.isNotBlank())
-            fun launch() {
-                if (chosen != null) onContinue(preview.handoffRequest(state.source, chosen, included, prompt))
-            }
+            fun launch() = onContinue(preview)
             HorizontalDivider()
             state.error?.let { errMsg ->
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

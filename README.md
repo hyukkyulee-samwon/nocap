@@ -192,14 +192,14 @@ Check quotas and switch accounts without leaving your terminal or native coding 
 | `nocap cook [--task coding] [--model <m>] [--duration <mins>] [--lang ko\|en]` | Ranked **#1–#3 Cook Order**, preflight `ExecutionPlan`, exhaustion risk prediction, recommended native app, remaining tokens/value, and soonest Banked Reset expiry in local time. |
 | `nocap cook --bar` | Ultra-compact single-line prompt/tmux status bar (e.g., `[#1 CDX 16% · CLD 62% · AGY 78%]`). |
 | `nocap status [--lang ko\|en]` | Full multi-account quota breakdown, Protected Capacity reserves, 30-day deadline agenda, subscription cutoff policies, and `codex-reset.com` odds. |
-| `nocap sessions [--active] [--provider <p>] [--limit 1..50] [--json]` | Live read-only summary of local Codex, Claude, and Antigravity sessions, statuses, and pending approvals. |
-| `nocap bots [list\|templates\|dry-run <id>\|run <id>\|runs <id> [--limit 1..50]\|needs-you [--all]\|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko\|en]` | Inspect **Zero-Injection Quota-Gated Bots**, simulate Quota Gate admission, trigger runs, view Vault-redacted run logs, and resolve **`Needs You`** decisions via local loopback. |
+| `nocap sessions [--active] [--provider <p>] [--limit 1..50] [--json]` | Lists recent local sessions with ID, provider, status, model, message count and last update time. |
+| `nocap bots [list\|templates\|dry-run <id>\|run <id>\|runs <id> [--limit 1..50]\|needs-you [--all]\|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko\|en]` | Inspect **Zero-Injection Quota-Gated Bots**, simulate Quota Gate admission, trigger runs, view Vault-redacted run logs, and resolve **`Needs You`** decisions via local loopback. `bots run` prints the decision on stdout and exits with status 1 when the gate denies a run, the bot is already running, or the concurrency limit is reached. |
 | `nocap perks [--country US\|KR\|JP\|...] [--json] [--lang ko\|en]` | Country-aware subscription benefits catalog (monthly API credits, storage, media, compute) and claim guidance. |
 | `nocap switch [<provider>:<email\|label\|id>]` | Lists switchable accounts or safely switches your active local CLI/app account (`codex`, `claude`, `antigravity`). |
 | `nocap run [--task coding] [--model <m>] [--duration <mins>] [--fallback] [--dry-run]` | Auto-routes and launches the #1 Cook Order native CLI with Protected Capacity enforcement (`--dry-run` previews `ExecutionPlan`). |
 | `nocap refresh [--lang ko\|en]` | Force-syncs live quotas from every connected provider and prints the updated Cook Order. |
 | `nocap update [--check]` | Checks GitHub Releases (or `main` for git clones) and updates `nocap.app` seamlessly. |
-| `nocap skill` / `nocap --mcp` | Prints bundled `SKILL.md`, or runs the optional zero-dependency stdio MCP server (`nocap_cook_order`, `nocap_status`, `nocap_refresh`, `nocap_bots_status`, etc.). |
+| `nocap skill` / `nocap --mcp` | Prints a CLI command guide, or runs the optional zero-dependency stdio MCP server (`nocap_cook_order`, `nocap_status`, `nocap_refresh`, `nocap_bots_status`, etc.). |
 
 ```bash
 # 1-click install available inside Settings → Accounts & CLI, or run manually:

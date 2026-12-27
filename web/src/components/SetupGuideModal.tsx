@@ -15,7 +15,7 @@ import { formatUserFriendlyError, getLocalTimeZoneShort } from '../utils';
 import { AutoRedeemStatusPill } from './TimelineStrip';
 import { LogoMark } from './Logo';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
-import { CloseButton, ModalShell, inputStyle, primaryStyle, tr, useEscape, useLatest } from './modalShared';
+import { CloseButton, ModalShell, inputStyle, primaryStyle, isSubmitEnter, tr, useEscape, useLatest } from './modalShared';
 
 export type SettingsTab = 'general' | 'notifications' | 'setup';
 
@@ -294,6 +294,7 @@ export default function SetupGuideModal({
   const onUpdateStatusChangeRef = useLatest(onUpdateStatusChange);
   const hasUpdateStatusRef = useLatest(Boolean(updateStatus));
   const onToastRef = useLatest(onToast);
+  const privacyRef = useLatest(privacy);
 
   useEffect(() => { if (serviceStatus.length > 0) setLiveServiceStatus(serviceStatus); }, [serviceStatus]);
   useEffect(() => { if (open) setActiveTab(initialTab); }, [open, initialTab]);
@@ -328,8 +329,8 @@ export default function SetupGuideModal({
       if (cancelled()) return;
       setTelegram(next);
       if (next.connected && !next.pairing) {
-        const label = privacy ? 'Paired' : (next.chat_label ?? next.bot_username ?? 'Paired');
-        onToastRef.current(t(`텔레그램 연결 완료! (${label})`, `Telegram connected (${label})!`));
+        const label = privacyRef.current ? null : next.chat_label ?? next.bot_username;
+        onToastRef.current(label ? t(`텔레그램 연결 완료! (${label})`, `Telegram connected (${label})!`) : t('텔레그램 연결 완료!', 'Telegram connected!'));
       }
     } catch { /* ignore */ }
   }, true);
@@ -385,7 +386,7 @@ export default function SetupGuideModal({
     onStatusUpdated(res.status);
     const list = res.skills_installed.join(', ') || 'CLI';
     onToast(t(`nocap CLI 및 채팅 Skill 설치 완료 (${list})`, `Installed nocap CLI & Skills (${list})`));
-  }, (e) => onToast(errMsg(e, 'Install failed')));
+  }, (e) => onToast(errMsg(e, t('설치 실패', 'Install failed'))));
 
   const handleToggleAutostart = () => status && withBusy('autostart', async () => {
     const res = await api.setLaunchAtLogin(!status.launch_at_login);
@@ -394,7 +395,7 @@ export default function SetupGuideModal({
     onToast(res.launch_at_login
       ? t('macOS 로그인 시 자동 실행이 켜졌습니다.', 'Launch at Login enabled.')
       : t('macOS 로그인 시 자동 실행이 꺼졌습니다.', 'Launch at Login disabled.'));
-  }, (e) => onToast(errMsg(e, 'Failed to update Launch at Login')));
+  }, (e) => onToast(errMsg(e, t('로그인 시 자동 실행 설정 변경 실패', 'Failed to update Launch at Login'))));
 
   const handleApplyUpdate = () => withBusy('applyUpdate', async () => {
     preUpdateCommitRef.current = updateStatus?.current_commit ?? null;
@@ -436,7 +437,7 @@ export default function SetupGuideModal({
     return withBusy('tg', async () => {
       const st = await api.pairTelegram(renew ? '' : tgTokenInput.trim());
       setTelegram(st);
-      setTgTokenInput('');
+      if (!renew) setTgTokenInput('');
       if (st.pairing && st.deep_link) {
         window.open(st.deep_link, '_blank', 'noopener,noreferrer');
         onToast(t('텔레그램 봇 확인 완료! 열린 텔레그램에서 [Start] 버튼만 누르면 자동 연결됩니다.', 'Bot verified! Tap [Start] in Telegram to finish automatic pairing.'));
@@ -447,7 +448,7 @@ export default function SetupGuideModal({
   };
 
   const patchTg = (patch: Partial<Record<'enabled' | TgToggleKey, boolean>>) =>
-    withBusy('tg', async () => setTelegram(await api.updateTelegramSettings(patch)), (e) => onToast(errMsg(e, 'Failed to save Telegram settings')));
+    withBusy('tg', async () => setTelegram(await api.updateTelegramSettings(patch)), (e) => onToast(errMsg(e, t('텔레그램 설정 저장 실패', 'Failed to save Telegram settings'))));
 
   const copyAiTelegramPrompt = async () => {
     const prompt = t(
@@ -786,7 +787,7 @@ export default function SetupGuideModal({
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <span className="text-(--ink-secondary)">
                       {t('연결된 채팅: ', 'Paired chat: ')}
-                      <strong className="text-(--ink)">{privacy ? 'Paired Chat' : (telegram.chat_label ?? 'Paired')} ({telegram.chat_id_masked})</strong>
+                      <strong className="text-(--ink)">{privacy ? t('연결된 채팅', 'Paired Chat') : (telegram.chat_label ?? t('연결됨', 'Paired'))} ({telegram.chat_id_masked})</strong>
                     </span>
                     {telegram.deep_link && (
                       <a href={telegram.deep_link} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-semibold text-(--ink) hover:underline">
@@ -799,10 +800,10 @@ export default function SetupGuideModal({
                   ))}
                   {telegram.last_error && <p className="text-[11px] text-(--danger-ink)">{telegram.last_error}</p>}
                   <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <ActionBtn variant="secondary" disabled={busy.tg} onClick={() => withBusy('tg', async () => { await api.testTelegram(); onToast(t('텔레그램으로 테스트 메시지를 보냈습니다!', 'Sent test message to Telegram!')); }, (e) => onToast(errMsg(e, 'Telegram test failed')))}>
+                    <ActionBtn variant="secondary" disabled={busy.tg} onClick={() => withBusy('tg', async () => { await api.testTelegram(); onToast(t('텔레그램으로 테스트 메시지를 보냈습니다!', 'Sent test message to Telegram!')); }, (e) => onToast(errMsg(e, t('텔레그램 테스트 실패', 'Telegram test failed'))))}>
                       <Send className="h-3 w-3" />{t('테스트 메시지 보내기', 'Send Test Message')}
                     </ActionBtn>
-                    <ActionBtn variant="danger" compact disabled={busy.tg} onClick={() => withBusy('tg', async () => { setTelegram(await api.disconnectTelegram()); onToast(t('텔레그램 연결을 해제했습니다.', 'Disconnected Telegram bot.')); }, (e) => onToast(errMsg(e, 'Disconnect failed')))}>
+                    <ActionBtn variant="danger" compact disabled={busy.tg} onClick={() => withBusy('tg', async () => { setTelegram(await api.disconnectTelegram()); onToast(t('텔레그램 연결을 해제했습니다.', 'Disconnected Telegram bot.')); }, (e) => onToast(errMsg(e, t('연결 해제 실패', 'Disconnect failed'))))}>
                       <Trash2 className="h-3 w-3" />{t('연결 해제', 'Disconnect')}
                     </ActionBtn>
                   </div>
@@ -825,9 +826,9 @@ export default function SetupGuideModal({
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <input
-                        type="password" value={tgTokenInput}
+                        type="password" value={tgTokenInput} readOnly={busy.tg}
                         onChange={(e) => { setTgTokenInput(e.target.value); if (tgError) setTgError(null); }}
-                        onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !busy.tg) handlePairTelegram(); }}
+                        onKeyDown={(e) => { if (isSubmitEnter(e) && !busy.tg) handlePairTelegram(); }}
                         placeholder="123456789:ABCdefGHIjklMNOpqr..."
                         className="min-w-0 flex-1 rounded-lg border px-2.5 py-1.5 font-mono-num text-xs" style={inputStyle}
                       />
