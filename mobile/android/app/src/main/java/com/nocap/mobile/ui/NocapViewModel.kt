@@ -566,6 +566,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val commandPendingProbe: () -> Boolean = { commandPending }
 
     init {
+        runtime.screens.opened(this)
         runtime.ensureHandle()
         nocapApp.onStopBackgroundRequested = stopBgCallback
         runtime.commandPending = commandPendingProbe
@@ -1252,7 +1253,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun setForeground(visible: Boolean): Boolean {
         foreground = visible
-        val reconnected = runtime.setAppForeground(visible)
+        val reconnected = runtime.setAppForeground(this, visible)
         syncActiveForegroundThread()
         if (visible) {
             requireUpload { it.expired(System.currentTimeMillis()) }
@@ -1275,6 +1276,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun syncActiveForegroundThread(ui: MobileUiState = state.value) {
+        if (!foreground && runtime.appForeground) return // Another nocap screen is in front and reports its own chat.
         val openId = ui.selectedThreadId?.takeIf {
             foreground && !sessionState.value.homeVisible && sessionState.value.previewSource == null && it.isNotEmpty()
         }
@@ -2939,13 +2941,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         cancelUploads()
         requireUpload { it.uploading }
         flushDrafts()
-        runtime.updateActiveForegroundThread(null)
+        val last = runtime.screens.closed(this)
+        if (last) runtime.updateActiveForegroundThread(null)
         if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
             nocapApp.onStopBackgroundRequested = null
         }
         if (runtime.commandPending === commandPendingProbe) runtime.commandPending = null
         val keepAliveActive = sessionState.value.paired && nocapApp.alertNotifier.settings.backgroundKeepAlive
-        if (!keepAliveActive) {
+        if (last && !keepAliveActive) {
             runtime.retireHandle()
         }
         super.onCleared()

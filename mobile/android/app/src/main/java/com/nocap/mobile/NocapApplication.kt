@@ -92,6 +92,31 @@ internal fun resolveBackgroundDisposition(
 internal fun shouldDeferConnectInBackground(foreground: Boolean, keepAlive: Boolean): Boolean =
     !foreground && !keepAlive
 
+/**
+ * The nocap screens that share the connection. A link or an update can open a second one, and Android starts the new
+ * screen before it stops and closes the old one, so a screen may only take down what no other one still needs.
+ */
+internal class OpenScreens {
+    private val open = mutableSetOf<Any>()
+    private val visible = mutableSetOf<Any>()
+    val anyVisible: Boolean get() = visible.isNotEmpty()
+
+    fun opened(screen: Any) {
+        open += screen
+    }
+
+    fun show(screen: Any, shown: Boolean) {
+        if (shown) visible += screen else visible -= screen
+    }
+
+    /** True once no screen is left. */
+    fun closed(screen: Any): Boolean {
+        visible -= screen
+        open -= screen
+        return open.isEmpty()
+    }
+}
+
 internal enum class VaultRestoreDisposition {
     Connect,
     StopNoPairing,
@@ -144,7 +169,8 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private var networkSignal: Job? = null
     private var restoring: Job? = null
     private var backgroundSleepJob: Job? = null
-    private var appForeground: Boolean = false
+    val screens = OpenScreens()
+    val appForeground: Boolean get() = screens.anyVisible
     private var backgroundSuspended: Boolean = false
     private var lastNetworkAvailable: Boolean = true
     private var lastNetworkId: Long? = null
@@ -241,8 +267,9 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         activeForegroundThreadKey = epochAndThreadId
     }
 
-    fun setAppForeground(visible: Boolean): Boolean {
-        appForeground = visible
+    fun setAppForeground(screen: Any, visible: Boolean): Boolean {
+        screens.show(screen, visible)
+        if (!visible && appForeground) return false
         signal { NativeCore.nativeSetPowerMode(it, !visible) }
         if (visible) {
             backgroundSleepJob?.cancel()

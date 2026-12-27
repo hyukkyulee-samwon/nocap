@@ -1,7 +1,9 @@
 package com.nocap.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BackgroundCommandDeferralTest {
@@ -38,5 +40,23 @@ class BackgroundCommandDeferralTest {
         assertNull(backgroundSuspendDelayMs(0L, commandPending = false, graceMs = 0L))
         assertEquals(3_000L, suspendedAt(ackAfterMs = 2_500L, graceMs = 0L))
         assertEquals(60_000L, suspendedAt(ackAfterMs = Long.MAX_VALUE, graceMs = 0L))
+    }
+
+    @Test fun aClosingScreenLeavesTheConnectionToTheOneThatReplacedIt() {
+        val screens = OpenScreens()
+        val old = Any()
+        val new = Any()
+        screens.opened(old)
+        screens.show(old, true)
+        screens.opened(new)
+        screens.show(new, true)
+        screens.show(old, false)
+        assertTrue("the new screen is in front", screens.anyVisible)
+        assertFalse("the new screen still uses the connection", screens.closed(old))
+        assertTrue(screens.anyVisible)
+        screens.show(new, true)
+        screens.show(new, false)
+        assertFalse("one stop ends any number of starts", screens.anyVisible)
+        assertTrue("the last screen", screens.closed(new))
     }
 }
