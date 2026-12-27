@@ -20,7 +20,8 @@ import { CloseButton, isModalOpen, ModalShell, useEscape, useSearchEscape } from
 import PunchedTapeStrip, { TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
-import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, subscriptionLimitMessage, type HistoryBoundary } from './studio/ChatItemRenderer';
+import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, isLocal, isPrompt, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, subscriptionLimitMessage, type HistoryBoundary } from './studio/ChatItemRenderer';
+import { LiveDirection } from './studio/LiveDirection';
 import { followsLatest, LATEST_THRESHOLD, scrollsUp } from './studio/paneScroll';
 import {
   ComposerToolbar, ControlsPopover, composerAttachments, composeTurn, flattenTurn, inferAttachmentKind, isComposerSendKey, SendKeyToggle, sendKeyLabel, sideCommandFor, sidePromotion,
@@ -766,8 +767,10 @@ function usePaneScroll(live: boolean) {
   return { viewport, follow, gliding, behind, far, input, onScroll, settle, jumpBottom, jumpTop, unfollow };
 }
 
-const PaneViewport = ({ scroll, chrome, ko, className = '', children }: {
+const PaneViewport = ({ scroll, chrome, ko, directed, className = '', children }: {
   scroll: ReturnType<typeof usePaneScroll>; chrome: PaneChrome; ko: boolean; className?: string; children: React.ReactNode;
+  /** The agent's direction stands below. When there is little room it takes it from here, or a long message being written would push it away. */
+  directed?: boolean;
 }) => {
   const [searching, setSearching] = useState(false), expanded = useRef(false), content = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { if (!chrome.find.open) { expanded.current = false; setSearching(false); } }, [chrome.find.open]);
@@ -802,7 +805,7 @@ const PaneViewport = ({ scroll, chrome, ko, className = '', children }: {
     expanded.current = next;
     if (next) keep(() => setSearching(true), 0); else setSearching(false);
   };
-  return <div className="relative min-h-[180px] flex-1">
+  return <div className={'relative flex-1 ' + (directed ? 'min-h-[96px]' : 'min-h-[180px]')}>
     <ReadingPlaceContext.Provider value={place}><ConversationSearchContext.Provider value={chrome.find.open && searching}>
       <div ref={scroll.viewport} {...scroll.input} onScroll={scroll.onScroll} onClickCapture={e => { if (e.target instanceof Element && e.target.closest('button[aria-expanded]:not([aria-haspopup]), summary')) scroll.unfollow(); /* what was opened stays where it is */ }} className="h-full overflow-y-auto px-4"><div ref={content} className={`mx-auto ${className} ${readingWidth(chrome.wide)}`}>{children}</div></div>
     </ConversationSearchContext.Provider></ReadingPlaceContext.Provider>
@@ -2104,7 +2107,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     }
     return detailMessages;
   }, [preferLive, richItems, liveRevision, detailRevision, detailMessages]);
-  const tapeItems = useMemo(() => richItems.length || !detail ? richItems : archiveItems(detail), [richItems, detail]);
+  const tapeItems = useMemo(() => richItems.length || !detail ? richItems : archiveItems(detail), [richItems, detail]), directed = detailIsLive && tapeItems.length > 0;
   const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
   useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
   const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
@@ -2130,7 +2133,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     </PaneHeader>
     <PunchedTapeStrip ko={ko} items={tapeItems} status={detailIsLive ? 'running' : detail?.last_run_error ? 'error' : 'idle'}
       presentationMode={privacy} onSelectItem={selectItem}/>
-    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="py-6 pb-10">
+    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed} className="py-6 pb-10">
       {loadingDetail && !detail && !liveTranscript ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading conversation...', '대화 불러오는 중...')}</div>
         : loadError && !detail && !liveTranscript ? <div role="alert" className="py-24 text-center text-xs text-[var(--danger-ink)]"><p>{L(ko, 'Could not load this conversation.', '대화를 불러올 수 없습니다.')}</p><button type="button" className={paneTool} onClick={() => void loadDetail(true)}>{L(ko, 'Retry', '다시 시도')}</button></div>
         : !richItems.length && !messages.length ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'No messages found.', '표시할 메시지가 없습니다.')}</div>
@@ -2150,6 +2153,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
         </div>}
       {limited && !detailIsLive && !linkedActive && (switched ? <SwitchedNotice ko={ko}/> : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={cliLocked}/>)}
     </PaneViewport>
+    {directed && <LiveDirection items={tapeItems} provider={provider} activeTurnId={activeTurnId} plan={hasCurrentPlan(richItems, activeTurnId) ? latestPlan : undefined} activity={liveTranscript?.live_activity ?? undefined} ko={ko} privacy={privacy} width={readingWidth(chrome.wide)}/>}
     {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
       <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
@@ -2208,7 +2212,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const recoveryWrapRef = useRef<HTMLDivElement>(null), [runDeepLink] = useState(createDeepLinkJump);
   const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]), pendingApprovals = snapshot?.pending_approvals ?? [], oneApproval = pendingApprovals.length === 1 ? 'flex min-h-0 flex-col' : '';
-  const inSync = !!(connected && synchronized && snapshot), ready = inSync && !!cap?.available, active = !!thread && isActiveThread(thread);
+  const inSync = !!(connected && synchronized && snapshot), ready = inSync && !!cap?.available, active = !!thread && isActiveThread(thread), directed = inSync && active;
   const currentSeq = Math.max(thread?.last_seq ?? 0, snapshot?.seq ?? 0);
   useEffect(() => {
     if (active && thread) {
@@ -2293,7 +2297,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     </PaneHeader>
     <PunchedTapeStrip ko={ko} items={timeline.items} approvals={pendingApprovals} status={thread?.status ?? 'idle'}
       presentationMode={privacy} onSelectItem={selectItem}/>
-    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} className="space-y-5 py-6">
+    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed && !pendingApprovals.length} className="space-y-5 py-6">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko, privacy) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={timeline.items.map(cliSwitch).find(Boolean)?.from ?? thread.provider} ko={ko}/>}
       {!snapshot ? <p role="status" hidden={!!streamError || (!privacy && !!timeline.prior.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">{connected ? L(ko, 'Loading conversation…', '대화 불러오는 중…') : L(ko, 'Connecting…', '연결 중…')}</p>
@@ -2322,6 +2326,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       {limited && (switched ? <SwitchedNotice ko={ko}/>
         : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked} stops={stopsTurn}/>)}
     </PaneViewport>
+    {directed && <LiveDirection items={timeline.items} provider={snapshot.thread.provider} activeTurnId={thread.active_turn_id} plan={snapshot.latest_plan} waiting={pendingApprovals[0]?.created_at} stopping={thread.status === 'stopping'} unread={awaitsReading(thread, snapshot.items)} ko={ko} privacy={privacy} width={readingWidth(chrome.wide)}/>}
     {/* A single card shrinks with this box, so its buttons stay in view on a short window. */}
     {pendingApprovals.length > 0 && <div className={'max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1 ' + (oneApproval ? 'flex flex-col' : '')}><div className={`mx-auto w-full space-y-2 ${oneApproval} ${readingWidth(chrome.wide)}`}>
       {pendingApprovals.map((a, i) => <TapeAnchor key={a.approval_id + ':' + a.revision} className={oneApproval} selected={a.approval_id === selection?.id ? selection : undefined}>
@@ -2370,7 +2375,7 @@ function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate, thresh
   </label>;
 }
 
-const statusLabels: Record<ThreadRunStatus, [string, string]> = { idle: ['Ready', '준비됨'], running: ['Streaming', '스트리밍 중'], stopping: ['Stopping', '중단 중'], needs_approval: ['Needs approval', '승인 필요'], error: ['Failed', '실패'] };
+const statusLabels: Record<ThreadRunStatus, [string, string]> = { idle: ['Ready', '준비됨'], running: ['Working', '작업 중'], stopping: ['Stopping', '중단 중'], needs_approval: ['Needs approval', '승인 필요'], error: ['Failed', '실패'] };
 const statusLabel = (s: ThreadRunStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
 const usedCli = (t: HarnessThreadSummary, provider: ProviderKind) => t.provider === provider || !!t.cli_sessions?.some(c => c.provider === provider);
 const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => usedCli(t, s.provider) && (t.thread_id === lid || [s.resume_id, s.id].some(id => !!id && (t.thread_id === id ||
@@ -2380,6 +2385,11 @@ function startThread(command: ReturnType<typeof useCommandId>, scope: string, bo
   return command(scope, body, command_id => createSessionThread({ ...body, command_id }), { create: body });
 }
 
+/** The last message sent into a running Codex turn, by chat. Codex adds it to the chat only when it reads it, so until then nothing there shows it. */
+const sentToCodex = new Map<string, { turn: string; after: string }>();
+const awaitsReading = (t: HarnessThreadSummary, items: ChatItem[]) => {
+  const sent = sentToCodex.get(t.thread_id); return !!sent && sent.turn === t.active_turn_id && !items.some(it => isPrompt(it) && !isLocal(it) && Date.parse(it.timestamp) > Date.parse(sent.after));
+};
 async function sendToThread(command: ReturnType<typeof useCommandId>, scope: string, thread: HarnessThreadSummary, cap: ProviderCapabilities | undefined, turn: ComposedTurn, ko: boolean, allowFallback = thread.provider === 'antigravity') {
   requireApiWorkspace(thread.settings, thread.cwd); const id = thread.thread_id;
   // A lost reply can mean the chat has already opened, started a turn or finished one.
@@ -2396,6 +2406,8 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, scope: str
     try {
       const prompt = flattenTurn(turn), res = await command(scope, intent, command_id => api.steerHarnessTurn(id, { expected_turn_id: exp, prompt, command_id }), { steer: exp });
       if (!res.ok) throw Error(L(ko, 'Steer failed', '방향 조정 실패'));
+      // Most commands never get to Codex: nocap answers them.
+      if (thread.provider === 'codex' && !prompt.trimStart().startsWith('/')) sentToCodex.set(id, { turn: exp, after: thread.updated_at });
       return;
     } catch (e) {
       // A retry on an idle chat checks the old receipt first. Only a rejected steer can become a fresh send.

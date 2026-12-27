@@ -693,6 +693,8 @@ impl Stream {
                         let mut i = r.state.snapshot.items.iter().rev().find(|i| i.id == tool).cloned()
                             .unwrap_or_else(|| item(tool.into(), turn, ChatItemKind::ToolCall, json!({})));
                         i.status = Some(if b["is_error"] == true { "failed" } else { "completed" }.into());
+                        // Claude reads what was sent during the turn together with the first results that come after it.
+                        i.timestamp = now();
                         if let Some(output) = output { i.text = output; }
                         i.metadata["tool_result"] = result;
                         i.metadata["tool_use_result"] = detail;
@@ -746,8 +748,10 @@ impl Stream {
                 *self.blocks(lane) = Blocks { message: native.clone().unwrap_or_else(uid), native, ..Default::default() };
             }
             Some("content_block_start") => {
-                let bid = { let s = self.blocks(lane); s.uncommitted.push_back(index); s.block_id(index, b) };
+                let (bid, native) = { let s = self.blocks(lane); s.uncommitted.push_back(index); (s.block_id(index, b), s.native.clone()) };
                 let mut i = self.make_block(bid, turn, lane.parent(), b);
+                // Which response it belongs to, as the finished block says it.
+                if let (Some(id), Some(meta)) = (native, i.metadata.as_object_mut()) { meta.insert("message".into(), json!({"id": id})); }
                 if let Lane::Helper(agent) = lane && i.kind == ChatItemKind::Message {
                     i.metadata["agent_id"] = json!(agent);
                 }
@@ -1487,6 +1491,7 @@ done
             stream(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
             stream(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"안녕"}})),
             stream(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool-1","name":"Bash","input":{}}})),
+            "until [ -e \"$0.go\" ]; do sleep 0.02; done\n".into(),
             stream(json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls -la\"}"}})),
             stream(json!({"type":"content_block_start","index":2,"content_block":{"type":"block_added_later","data":{}}})),
             emit(json!({"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"안녕하세요"},tool,{"type":"block_added_later","data":{}}]}})),
@@ -1500,6 +1505,9 @@ done
         let m = cli.manager();
         assert_eq!(model_rows(&m.probe_capabilities().await[1].models), [("opus", "Opus 5.5", true), ("haiku", "Haiku 5.5", false)]);
         let id = cli.create(&m, Some("hi")).await.unwrap();
+        let streamed = until(&m, &id, |s| s.items.len() == 3).await;
+        assert!(streamed.items[1..].iter().all(|i| i.status.is_none() && i.metadata["message"]["id"] == "m1"), "a streamed block says which response it belongs to");
+        fs::write(cli.0.join("claude.go"), "").unwrap();
         let waiting = until(&m, &id, |s| !s.pending_approvals.is_empty()).await;
         let a = &waiting.pending_approvals[0];
         assert_eq!((a.command.as_deref(), a.description.as_deref()), (Some("ls -la"), Some("List files")));
@@ -1514,6 +1522,7 @@ done
         assert_eq!(done.items.iter().map(|i| (i.kind, i.text.as_str())).collect::<Vec<_>>(),
             [(ChatItemKind::Message, "hi"), (ChatItemKind::Message, "안녕하세요"), (ChatItemKind::ToolCall, "a.txt\nb.txt")]);
         assert_eq!(done.items[2].status.as_deref(), Some("completed"));
+        assert!(done.items[2].timestamp > running.timestamp, "a result moves the time of its call");
         let reply: Value = serde_json::from_str(&fs::read_to_string(cli.0.join("claude.reply")).unwrap()).unwrap();
         assert_eq!(reply["response"]["response"], json!({"behavior":"allow","updatedInput":input,"updatedPermissions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"destination":"session"}]}));
         let cap = &m.probe_capabilities().await[1];

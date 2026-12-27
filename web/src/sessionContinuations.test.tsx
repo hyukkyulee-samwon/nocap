@@ -78,7 +78,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     let reloadSessions!: () => void, scroll: any, listen!: () => () => void, restore!: () => void, retry: (() => void) | undefined, refIndex = 0;
     const layouts: (() => void | (() => void))[] = [];
     let diffButton: { pressed: boolean; onClick(): void } | undefined, diffDrafts: any, search: any, approval: React.ComponentProps<typeof ApprovalCard> | undefined;
-    let notice: React.ReactNode, badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined;
+    let notice: React.ReactNode, badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined, unread: boolean | undefined;
     const hooks = [
       spyOn(React, 'useState').mockImplementation(initial => {
         const i = index++;
@@ -121,6 +121,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       const withItems = items ? { ...connected, workspace: { ...connected.workspace, watchedTranscript: { ...summary, items } } } : connected;
       const content = (pane.type as React.MemoExoticComponent<any>).type(withItems);
       approval = find(content, 'approval')?.props;
+      unread = find(content, 'unread')?.props.unread;
       if (items) {
         const header = find(content, 'gitKey')!;
         const bar = (header.type as (p: any) => React.ReactNode)(header.props);
@@ -136,7 +137,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       if (inside) composer = (field.type as React.MemoExoticComponent<any>).type(field.props);
       return null;
     }
-    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline, notice }; }
+    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline, notice, unread }; }
     finally {
       for (const hook of hooks) hook.mockRestore();
       for (const [key, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
@@ -1359,6 +1360,25 @@ test('an existing process can be stopped or answered while a fresh CLI probe is 
     const { main, approval } = savedChat(undefined, false, summary, '{}', live)();
     expect([!!main.onStop, main.stopDisabled, approval?.disabled, main.canSend]).toEqual([true, false, false, false]);
   } finally { hook.mockRestore(); }
+});
+
+test('a message for a running Codex turn waits until Codex reads it, a command that nocap answers does not', async () => {
+  const original = { ...api }, open = { ...thread('new', { provider: 'codex' }), status: 'running' as const, active_turn_id: 'turn', updated_at: '2026-12-01T00:00:00Z' };
+  const said = (id: string, second: number) => ({ id, kind: 'message', role: 'user', text: 'x', timestamp: `2026-12-01T00:00:0${second}Z`, turn_id: id.startsWith('local:') ? undefined : 'turn' }) as ChatItem;
+  const items = [said('first', 0)], hook = serve([open], true, 'codex', { new: { thread: open, items, latest_plan: [], pending_approvals: [] } });
+  const render = savedChat(undefined, false, { ...summary, provider: 'codex' }, '{}', live);
+  try {
+    api.steerHarnessTurn = async () => ({ ok: true });
+    await render().main.onSend({ prompt: '/model' });
+    expect(render().unread).toBe(false);
+    await render().main.onSend({ prompt: 'Only the web part' });
+    expect(render().unread).toBe(true);
+    await render().main.onSend({ prompt: '/model' });
+    items.push(said('local:x:user', 1));
+    expect(render().unread).toBe(true);
+    items.push(said('second', 2));
+    expect(render().unread).toBe(false);
+  } finally { hook.mockRestore(); Object.assign(api, original); }
 });
 
 test('Send now still stops the running turn when a CLI probe fails', async () => {

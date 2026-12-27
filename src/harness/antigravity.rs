@@ -493,6 +493,16 @@ impl AcpStream {
         self.segment += 1;
     }
 
+    /// A steer cancels the prompt and with it the tools that still run. The CLI says so late or never.
+    fn cut_tools(&mut self, turn: &str, emit: &mut impl FnMut(Payload)) {
+        for (call, step) in self.tools.iter_mut().filter(|(_, step)| step["state"] == "in_progress") {
+            step["state"] = json!("interrupted");
+            let name = string(&step["tool_info"], "name");
+            if matches!(name.as_deref(), Some("update_steps" | "update_focus")) { continue; }
+            upsert(emit, tool_item(format!("{turn}:acp-tool:{call}"), turn, name, step, &step["tool_info"], Value::Null));
+        }
+    }
+
     #[optimize(speed)]
     fn update(&mut self, turn: &str, u: &Value, emit: &mut impl FnMut(Payload)) {
         match u["sessionUpdate"].as_str() {
@@ -511,6 +521,8 @@ impl AcpStream {
                     i
                 });
                 i.text.push_str(text);
+                // Closed, it keeps the time of its last words.
+                i.timestamp = now();
                 emit(if thought {
                     Payload::ReasoningDelta { item_id: i.id.clone(), delta: text.into() }
                 } else {
@@ -538,7 +550,12 @@ impl AcpStream {
         if !self.tools.contains_key(call) { self.close_segment(emit); }
         let step = self.tools.entry(call.into()).or_insert_with(|| json!({"state":"in_progress","tool_info":{}}));
         if let Some(st) = u["status"].as_str() {
-            step["state"] = json!(match st { "completed" => "completed", "failed" | "error" | "cancelled" => "failed", _ => "in_progress" });
+            step["state"] = json!(match st {
+                "completed" => "completed",
+                "failed" | "error" | "cancelled" if step["state"] == "interrupted" => "interrupted",
+                "failed" | "error" | "cancelled" => "failed",
+                _ => "in_progress",
+            });
         }
         if u["title"].is_string() { step["title"] = u["title"].clone(); }
         let info = &mut step["tool_info"];
@@ -584,6 +601,7 @@ fn acp_frame(m: &HarnessManager, p: &Arc<Pipe>, id: &str, frame: Value, stream: 
             m.publish_event(id, Some(&turn), Payload::TokenUsageUpdated { usage: c });
         }
         if let Some(ack) = next {
+            stream.cut_tools(&turn, &mut |ev| m.publish_event(id, Some(&turn), ev));
             let (m, id, p) = (m.clone(), id.to_owned(), p.clone());
             tokio::spawn(async move {
                 if let Err(e) = send_ack(&p, ack).await { m.finish_failed(&id, &turn, &e); p.close().await; }
@@ -601,8 +619,10 @@ fn acp_frame(m: &HarnessManager, p: &Arc<Pipe>, id: &str, frame: Value, stream: 
     };
     let params = &frame["params"];
     let sessions = lock(sessions);
+    // While a steer waits for the prompt to end, the only news that counts is a tool that got done.
+    let ended = params["update"]["status"] == "completed" && params["update"]["toolCallId"].as_str().is_some_and(|call| stream.tools.contains_key(call));
     let turn = sessions.get(&p.generation)
-        .filter(|s| params["sessionId"] == s.sid && s.queued_steer.is_none())
+        .filter(|s| params["sessionId"] == s.sid && (s.queued_steer.is_none() || ended))
         .and_then(|s| s.prompt.as_ref().map(|(_, turn)| turn.clone()));
     match (method.as_str(), frame.get("id"), turn) {
         (Some("session/update"), None, Some(turn)) => stream.update(&turn, &params["update"], &mut |ev| m.publish_event(id, Some(&turn), ev)),
@@ -776,18 +796,22 @@ fn tool_step(turn: &str, run: &str, step: &Value, emit: &mut impl FnMut(Payload)
     let (info, params) = (&step["tool_info"], &step["tool_info"]["parameters"]);
     let name = string(info, "name").or_else(|| string(step, "tool_name"));
     match name.as_deref() {
-        Some("update_steps") if params["steps"].is_array() => {
-            let steps = array(&params["steps"])
-                .filter_map(|s| Some(PlanStep { step: string(s, "title")?, status: string(s, "status").unwrap_or_default() }))
-                .collect();
-            plan_card(turn, steps, step, emit);
+        Some("update_steps") => {
+            // The list can come as JSON text.
+            let parsed = params["steps"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+            let steps = parsed.as_ref().unwrap_or(&params["steps"]);
+            if steps.is_array() {
+                let steps = array(steps)
+                    .filter_map(|s| Some(PlanStep { step: string(s, "title")?, status: string(s, "status").unwrap_or_default() }))
+                    .collect();
+                plan_card(turn, steps, step, emit);
+            }
         }
         Some("update_focus") => if let Some(focus) = string(params, "focus").filter(|f| !f.trim().is_empty()) {
             let mut i = item(format!("{run}:focus"), Some(turn), ChatItemKind::Artifact, json!({"focus": true, "step_update": step}));
             (i.title, i.text, i.status) = (Some("focus".into()), focus, string(step, "state"));
             upsert(emit, i);
         },
-        Some("update_steps") => {}
         _ if name.is_some() || info.is_object() => {
             upsert(emit, tool_item(format!("{run}:{}:tool_info", step["step_index"]), turn, name, step, info, step.clone()));
         }
@@ -1104,7 +1128,7 @@ mod tests {
             step(json!({"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_info": {"name": "update_focus"}})),
             call(2, "DONE", "update_focus", json!({"focus": "Reading the code"})),
             call(3, "DONE", "read_file", json!({"Path": "foo.rs"})),
-            call(4, "DONE", "update_steps", steps("completed", "in_progress")),
+            call(4, "DONE", "update_steps", json!({"steps": steps("completed", "in_progress")["steps"].to_string()})),
             call(5, "ACTIVE", "update_focus", json!({"focus": "Writing the fix"})),
         ];
         assert!(one_frame(&frames[0]).is_empty() && one_frame(&frames[2]).is_empty());
@@ -1586,6 +1610,8 @@ mod tests {
         let events = f.events(&id);
         assert!(events.iter().any(|e| matches!(&e.payload, Payload::PlanUpdated { steps, .. } if steps[0].step == "Build")));
         assert!(events.iter().any(|e| matches!(&e.payload, Payload::TokenUsageUpdated { usage } if usage.total_tokens == 80 && usage.model_context_window == Some(1000))));
+        let first = events.iter().find(|e| matches!(&e.payload, Payload::TextDelta { delta, .. } if delta == "Af")).unwrap();
+        assert!(items[7].timestamp >= first.timestamp, "a closed reply does not go back to when it began");
         f.m.shutdown().await;
         assert!(lock(&f.m.inner.antigravity.acp).is_empty());
     }
@@ -1648,6 +1674,26 @@ mod tests {
             assert_eq!(events.iter().filter(|e| matches!(e.payload, Payload::TurnCompleted { .. })).count(), 1);
             f.m.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_acp_steer_ends_the_tools_it_cuts_off() {
+        let call = |id, status| update("tool_call", json!({"toolCallId":id,"name":"run_command","status":status,"args":{"CommandLine":id}}));
+        let later = |id, status| update("tool_call_update", json!({"toolCallId":id,"status":status}));
+        let body = handshake() + "recv\n" + &call("ls", "completed") + &call("touch", "in_progress") + &call("sleep", "in_progress") + "recv\n"
+            + &later("touch", "completed") + &reply(3, json!({"stopReason":"cancelled"})) + "recv\n"
+            + &later("sleep", "failed") + &call("make", "in_progress") + "recv\n" + &reply(4, json!({"stopReason":"cancelled"}));
+        let (f, id) = FakeAgy::acp(body);
+        let turn = f.m.send_turn(&id, "start", None, "send").await.unwrap().turn_id;
+        let status = |s: &ThreadSnapshot, cmd: &str| s.items.iter().find(|i| i.command.as_deref() == Some(cmd)).and_then(|i| i.status.clone()).unwrap_or_default();
+        f.until(&id, |s| status(s, "sleep") == "in_progress").await;
+        f.m.steer_turn(&id, &turn, "redirect", "steer").await.unwrap();
+        let next = f.until(&id, |s| status(s, "make") == "in_progress").await;
+        assert_eq!(["ls", "touch", "sleep"].map(|cmd| status(&next, cmd)), ["completed", "completed", "interrupted"]);
+        assert!(next.thread.active_turn_id.as_ref() == Some(&turn) && next.items.iter().filter(|i| i.command.is_some()).count() == 4);
+        f.m.interrupt_turn(&id, Some(&turn), "stop").await.unwrap();
+        f.wait_idle(&id).await;
+        f.m.shutdown().await;
     }
 
     #[tokio::test]

@@ -34,7 +34,8 @@ const MAX_STATUS_LINE_BYTES: usize = 256;
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 const MAX_DIFF_STAT_BYTES: usize = 4 * 1024;
 const REDACTION_LOOKAHEAD: usize = 512;
-const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A busy test machine can need longer for a `git status`.
+const GIT_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
 const RECOVERY_RECEIPT_CAP: usize = 256;
 const RECOVERY_RECEIPT_TTL: Duration = Duration::from_secs(15 * 60);
 

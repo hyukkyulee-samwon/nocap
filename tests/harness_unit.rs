@@ -2978,7 +2978,9 @@ async fn codex_lists_skills_without_a_native_thread_and_mcp_servers_with_one() {
         let id = unstarted_codex_chat(&m, &f, paid).await;
         assert_eq!(say(&m, &id, "/skills").await.thread.native_resume_id, None);
         let frames = log(&f, "codex");
-        assert!(frames.iter().any(|r| r["method"] == "skills/list" && r["params"] == json!({"cwds":[f.cwd()]})));
+        // The temporary folder of macOS is reached through a link, which a chat on API credits resolves.
+        let folder = [json!({"cwds":[f.cwd()]}), json!({"cwds":[f.0.canonicalize().unwrap()]})];
+        assert!(frames.iter().any(|r| r["method"] == "skills/list" && folder.contains(&r["params"])));
         assert!(!frames.iter().any(|r| r["method"] == "thread/start"));
         // Codex only knows the MCP servers of a project through a thread in it.
         let asked = || log(&f, "codex").iter().filter(|r| r["method"] == "mcpServerStatus/list")
