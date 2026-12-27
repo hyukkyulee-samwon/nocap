@@ -42,17 +42,25 @@ internal object WorkspaceRules {
     }
 
     /**
-     * The Mac's own recent list leads; folders of live threads and archived sessions follow, newest
-     * first. One entry per folder and provider, so each provider can find its own newest folder.
+     * The Mac's recent list supplies the preferred path spelling and fallback order. It only lists
+     * each path once, so rank each provider's folders by its own latest session or live thread.
      */
     fun merge(recent: List<RecentWorkspace>, threads: List<HarnessThreadSummary>, sessions: List<RemoteRecentSession>): List<RecentWorkspace> {
-        val all = recent.map { it.copy(provider = key(it.provider)) } +
-            threads.sortedByDescending { it.updatedAt }.map { RecentWorkspace(it.cwd.orEmpty(), "", key(it.provider.name)) } +
-            sessions.sortedByDescending { it.updatedAt.orEmpty() }.map { RecentWorkspace(it.cwd.orEmpty(), it.project.orEmpty(), key(it.provider)) }
-        // Most rows repeat a folder verbatim; dropping those first leaves few paths to normalize.
-        return all.distinctBy { it.path to it.provider }
-            .filter { usable(clean(it.path)) }.distinctBy { pathKey(it.path) to it.provider }
-            .map { if (it.project.isBlank()) it.copy(project = name(it.path)) else it }
+        val folders = linkedMapOf<Pair<String, String>, RecentWorkspace>()
+        val latest = mutableMapOf<Pair<String, String>, Long>()
+        fun add(row: RecentWorkspace, updatedAt: String?) {
+            if (!usable(clean(row.path))) return
+            val id = pathKey(row.path) to key(row.provider)
+            folders.getOrPut(id) { row.copy(provider = id.second, project = row.project.ifBlank { name(row.path) }) }
+            latest[id] = maxOf(latest[id] ?: 0L, GroupingText.millis(updatedAt))
+        }
+        for (row in recent) add(row, null)
+        val macOrder = folders.keys.toList()
+        for (thread in threads) add(RecentWorkspace(thread.cwd.orEmpty(), "", thread.provider.name), thread.updatedAt)
+        for (session in sessions) add(RecentWorkspace(session.cwd.orEmpty(), session.project.orEmpty(), session.provider), session.updatedAt)
+        // A CLI switch can hide a session. Tie its undated folder with the next older one for the stable sort.
+        for ((older, newer) in macOrder.asReversed().zipWithNext()) if (latest[newer] == 0L) latest[newer] = latest.getValue(older)
+        return folders.entries.sortedByDescending { latest.getValue(it.key) }.map { it.value }
     }
 
     /** One row per folder, the chosen provider's folders ahead of the rest. */
@@ -71,9 +79,24 @@ internal object WorkspaceRules {
     }
 }
 
-internal class CreateDialogState(attemptId: String?, opening: Boolean, ack: CommandAckState?) {
+internal class CreateDialogState(attemptId: String?, opening: Boolean, ack: CommandAckState?, uncertain: Boolean = false) {
     val result = ack?.takeIf { it.commandId == attemptId }
     val editable = !opening && result?.ok != true
+    val pendingId = attemptId.takeIf { result == null || uncertain }
+    // A blank submitted folder is a choice too. The next list may contain the chat we just made.
+    val suggestFolder = editable && pendingId == null
+
+    // An unchanged ID helps only while the Mac still has the receipt. A restored form has no in-memory result.
+    val needsConfirmation = editable && pendingId != null
+
+    fun start(confirmed: Boolean, submit: (String?) -> Unit): Boolean {
+        if (!editable || (needsConfirmation && !confirmed)) return false
+        submit(pendingId)
+        return true
+    }
+
+    fun folder(current: String, chosen: Boolean, offered: List<RecentWorkspace>) =
+        if (!chosen && suggestFolder) offered.firstOrNull()?.path.orEmpty() else current
 }
 
 private const val VISIBLE_WORKSPACES = 5
@@ -84,36 +107,61 @@ private const val VISIBLE_WORKSPACES = 5
  * [workspaces] are recent Mac folders (see [WorkspaceRules.merge]); the newest one
  * for the chosen provider is preselected so a chat never starts in an accidental folder.
  * [initialCwd] is a project's folder, when the dialog was opened from that project.
- * [onCreate]'s last argument asks for the chat to run in its own Git worktree of the folder.
+ * [onCreate]'s last arguments request a Git worktree and identify an earlier attempt from this form.
  */
 @Composable
 internal fun NewThreadDialog(
     capabilities: List<ProviderCapabilities>, cookOrder: List<CookOrderProjection>, workspaces: List<RecentWorkspace>,
     preferred: Provider?, enabled: Boolean, ack: CommandAckState?, onDismiss: () -> Unit,
-    onCreate: (Provider, String?, ProviderSettings, String?, Boolean) -> String?,
+    onCreate: (Provider, String?, ProviderSettings, String?, Boolean, String?) -> String?,
     allowApprovals: Boolean = true, opening: Boolean = false, initialCwd: String? = null, queueError: String? = null,
+    uncertain: Boolean = false, draft: NewChatDraft?, onLeave: (NewChatDraft) -> Unit,
 ) {
     fun available(provider: Provider) = capabilities.find { it.provider == provider }?.available == true
     var provider by rememberSaveable {
-        mutableStateOf(preferred
+        mutableStateOf(draft?.provider ?: preferred
             ?: cookOrder.sortedBy { it.rank }.firstOrNull { available(it.provider) }?.provider
             ?: capabilities.firstOrNull { it.available }?.provider
             ?: Provider.Codex)
     }
-    var selectedSettings by rememberSaveable(provider, stateSaver = providerSettingsSaver) { mutableStateOf(provider.defaultSettings()) }
+    var selectedSettings by rememberSaveable(provider, stateSaver = providerSettingsSaver) {
+        mutableStateOf(draft?.settings?.takeIf { draft.provider == provider } ?: provider.defaultSettings())
+    }
     val settings = SettingsRules.forApprovalScope(selectedSettings, allowApprovals)
     val offered = remember(workspaces, provider) { WorkspaceRules.forProvider(workspaces, provider) }
     // The folder follows the provider (and a late-arriving list) until the user picks or types one.
-    var cwdChosen by rememberSaveable { mutableStateOf(!initialCwd.isNullOrBlank()) }
-    var cwd by rememberSaveable { mutableStateOf(initialCwd?.takeIf { it.isNotBlank() } ?: offered.firstOrNull()?.path.orEmpty()) }
-    var worktree by rememberSaveable { mutableStateOf(false) }
+    var cwdChosen by rememberSaveable { mutableStateOf(draft?.cwdChosen ?: !initialCwd.isNullOrBlank()) }
+    var cwd by rememberSaveable {
+        mutableStateOf(draft?.cwd?.takeIf { cwdChosen } ?: initialCwd?.takeIf { it.isNotBlank() } ?: offered.firstOrNull()?.path.orEmpty())
+    }
+    var worktree by rememberSaveable { mutableStateOf(draft?.worktree == true) }
     var query by rememberSaveable { mutableStateOf("") }
-    var prompt by rememberSaveable { mutableStateOf("") }
-    var attemptId by rememberSaveable { mutableStateOf<String?>(null) }
-    val form = CreateDialogState(attemptId, opening, ack)
+    var prompt by rememberSaveable { mutableStateOf(draft?.prompt.orEmpty()) }
+    var attemptId by rememberSaveable { mutableStateOf(draft?.attemptId) }
+    DisposableEffect(Unit) {
+        onDispose { onLeave(NewChatDraft(prompt, attemptId, provider, selectedSettings, cwd, cwdChosen, worktree)) }
+    }
+    var refusal by rememberSaveable { mutableStateOf<String?>(null) }
+    val form = CreateDialogState(attemptId, opening, ack, uncertain)
+    val message = if (form.result?.ok == false) form.result.error ?: stringResource(R.string.new_chat_declined) else refusal
+    if (form.result?.ok == false && form.pendingId == null) SideEffect {
+        refusal = message
+        attemptId = null
+    }
     LaunchedEffect(form.result) { if (form.result?.ok == true) onDismiss() }
-    LaunchedEffect(offered, form.editable) { if (!cwdChosen && form.editable) cwd = offered.firstOrNull()?.path.orEmpty() }
+    LaunchedEffect(offered, form.suggestFolder) { cwd = form.folder(cwd, cwdChosen, offered) }
     val capability = capabilities.find { it.provider == provider }
+    val canStart = enabled && form.editable && capability?.available == true
+    var confirmRetry by remember(attemptId, form.needsConfirmation) { mutableStateOf(false) }
+    fun start(confirmed: Boolean) {
+        confirmRetry = !form.start(confirmed) { prior ->
+            val folder = cwd.takeIf { it.isNotBlank() }
+            onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null, prior)?.let {
+                attemptId = it
+                refusal = null
+            }
+        }
+    }
     val first = cookOrder.minByOrNull { it.rank }?.provider
     val tokens = LocalInstrumentTokens.current
     val korean = LocalConfiguration.current.locales[0].language == "ko"
@@ -213,16 +261,30 @@ internal fun NewThreadDialog(
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(stringResource(R.string.opening_chat), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (form.result?.ok == false) {
-                val message = form.result.error
+            if (message != null) {
                 val reason = if (message == stringResource(R.string.vm_not_queued)) queueError ?: message else message
-                Text(errorText(reason ?: stringResource(R.string.new_chat_declined)), color = MaterialTheme.colorScheme.error)
+                Text(errorText(reason), color = MaterialTheme.colorScheme.error)
             }
         }
     }, confirmButton = {
-        InstrumentKey(primary = true, enabled = enabled && form.editable && capability?.available == true, onClick = {
-            val folder = cwd.takeIf { it.isNotBlank() }
-            onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null)?.let { attemptId = it }
-        }) { Text(stringResource(R.string.create_chat)) }
+        InstrumentKey(primary = true, enabled = canStart, onClick = { start(false) }) { Text(stringResource(R.string.create_chat)) }
     }, dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } })
+    if (confirmRetry) {
+        AlertDialog(onDismissRequest = { confirmRetry = false },
+            title = { Text(if (korean) "대화 시작을 다시 시도할까요?" else "Try starting the chat again?") },
+            text = {
+                Text(when {
+                    prompt.isBlank() -> if (korean) "Mac에 이미 새 대화가 만들어졌을 수 있어요. 다시 시도하면 대화가 하나 더 생길 수 있어요."
+                        else "Your Mac may have started this chat already. Trying again could create a second chat."
+                    korean -> "Mac에 이미 새 대화가 만들어졌을 수 있어요. 다시 시도하면 대화가 하나 더 생기고 첫 메시지가 두 번 전송될 수 있어요."
+                    else -> "Your Mac may have started this chat already. Trying again could create a second chat and send the first message twice."
+                })
+            },
+            confirmButton = {
+                TextButton(enabled = canStart, onClick = { start(true) }) {
+                    Text(if (korean) "그래도 다시 시도" else "Try again anyway")
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmRetry = false }) { Text(stringResource(R.string.cancel)) } })
+    }
 }

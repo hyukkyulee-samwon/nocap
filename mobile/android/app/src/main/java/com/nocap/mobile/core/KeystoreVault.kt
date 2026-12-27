@@ -151,7 +151,9 @@ internal class KeystoreVault(context: Context) {
         }
     }
 
-    fun save(device: PairingRecord) = synchronized(lock) {
+    fun save(device: PairingRecord, current: () -> Boolean = { true }) = synchronized(lock) {
+        // Check inside the same lock as clear(), even if the IO dispatcher ran us after logout.
+        if (!current()) return@synchronized
         val bytes = WireJson.encodeToString(device).encodeToByteArray()
         try {
             val encoded = Base64.getEncoder().encodeToString(seal(bytes))

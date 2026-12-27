@@ -7,7 +7,9 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ExpandLess
@@ -19,11 +21,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nocap.mobile.R
@@ -55,6 +59,17 @@ internal object RecoveryRules {
     fun markerFor(thread: HarnessThreadSummary): String? =
         thread.effectiveInterruptedReason?.let { "${thread.epoch}:${thread.lastSeq}:$it" }
 
+    /** A GET belongs to one interruption from the moment it starts, including any error it returns. */
+    fun forThread(thread: HarnessThreadSummary, state: ThreadRecoveryState?): ThreadRecoveryState {
+        val marker = state?.dismissedMarker ?: state?.loadedMarker
+        if (state == null || (!state.resuming && !state.dismissing && marker != null && marker != markerFor(thread))) {
+            return ThreadRecoveryState(thread.threadId, thread.provider, fallbackReason = thread.effectiveInterruptedReason)
+        }
+        return state
+    }
+
+    fun workspaceMaxHeight(cardHeight: Dp): Dp = minOf(160.dp, cardHeight / 2)
+
     fun isInterruptedCode(raw: String?): Boolean =
         raw?.trim()?.substringBefore(':')?.trim() in KNOWN_INTERRUPTED_REASONS
 
@@ -73,12 +88,10 @@ internal object RecoveryRules {
         thread: HarnessThreadSummary?,
         state: ThreadRecoveryState?,
     ): Boolean {
-        if (!online || !shouldDisplayCard(thread, state)) return false
-        val current = state ?: return true
+        if (!online || thread == null || !shouldDisplayCard(thread, state)) return false
+        val current = forThread(thread, state)
         if (current.loading || current.resuming || current.dismissing) return false
-        val marker = markerFor(thread!!)
-        if (current.context != null && current.loadedMarker == marker && current.error == null) return false
-        return current.error == null
+        return current.error == null && (current.context == null || current.loadedMarker != markerFor(thread))
     }
 
     fun canRefresh(state: ThreadRecoveryState): Boolean =
@@ -179,6 +192,7 @@ internal fun InterruptedRecoveryCard(
 ) {
     if (state.dismissed) return
     val tokens = instrumentTokens(skin.dark)
+    val cardMaxHeight = LocalConfiguration.current.screenHeightDp.dp / 2
     val context = state.context
     val canRefresh = RecoveryRules.canRefresh(state)
     val canResume = RecoveryRules.canResume(canWrite, state)
@@ -205,6 +219,8 @@ internal fun InterruptedRecoveryCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .animateContentSize()
+                    .heightIn(max = cardMaxHeight)
+                    .verticalScroll(rememberScrollState())
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -324,26 +340,26 @@ internal fun InterruptedRecoveryCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        InstrumentLabel(
-                            text = stringResource(R.string.recovery_workspace_label),
-                            color = tokens.mutedInk,
-                        )
-                        if (branchSummary.isNotEmpty()) {
+                        FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            InstrumentLabel(
+                                text = stringResource(R.string.recovery_workspace_label),
+                                color = tokens.mutedInk,
+                            )
+                            if (branchSummary.isNotEmpty()) {
+                                Text(
+                                    text = branchSummary,
+                                    style = NocapTypography.labelSmall,
+                                    color = tokens.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Text(
-                                text = branchSummary,
+                                text = dirtySummary,
                                 style = NocapTypography.labelSmall,
-                                color = tokens.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                color = if (workspace.dirtyFiles > 0) skin.accentInk else tokens.mutedInk,
                             )
                         }
-                        Text(
-                            text = "· $dirtySummary",
-                            style = NocapTypography.labelSmall,
-                            color = if (workspace.dirtyFiles > 0) skin.accentInk else tokens.mutedInk,
-                            maxLines = 1,
-                        )
-                        Spacer(Modifier.weight(1f))
                         if (hasGitDetails) {
                             Icon(
                                 imageVector = if (showWorkspace) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
@@ -356,6 +372,8 @@ internal fun InterruptedRecoveryCard(
 
                     if (showWorkspace && hasGitDetails) {
                         InstrumentWell(
+                            modifier = Modifier.heightIn(max = RecoveryRules.workspaceMaxHeight(cardMaxHeight))
+                                .verticalScroll(rememberScrollState()),
                             padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             spacing = 4.dp,
                         ) {

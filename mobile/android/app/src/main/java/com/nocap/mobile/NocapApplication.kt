@@ -92,17 +92,54 @@ internal fun resolveBackgroundDisposition(
 internal fun shouldDeferConnectInBackground(foreground: Boolean, keepAlive: Boolean): Boolean =
     !foreground && !keepAlive
 
+// Starting a second screen while another is visible does not trigger a foreground refresh.
+internal fun canReuseForegroundRefresh(alreadyVisible: Boolean, previousNetworkId: Long?, networkId: Long?): Boolean =
+    !alreadyVisible && networkId != null && previousNetworkId == networkId
+
 /**
  * The nocap screens that share the connection. A link or an update can open a second one, and Android starts the new
  * screen before it stops and closes the old one, so a screen may only take down what no other one still needs.
  */
 internal class OpenScreens {
-    private val open = mutableSetOf<Any>()
-    private val visible = mutableSetOf<Any>()
-    val anyVisible: Boolean get() = visible.isNotEmpty()
+    private class Observer(
+        val commandPending: () -> Boolean,
+        val keepAliveChanged: (Boolean) -> Unit,
+        val pairingRetired: () -> Unit,
+        val needsLiveSelection: () -> Boolean,
+    )
 
-    fun opened(screen: Any) {
-        open += screen
+    private val open = mutableMapOf<Any, Observer>()
+    private val visible = mutableSetOf<Any>()
+    @Volatile private var pairingGeneration = 0L
+    val anyVisible: Boolean get() = visible.isNotEmpty()
+    val commandPending: Boolean get() = open.values.any { it.commandPending() }
+    val needsLiveSelection: Boolean get() = open.values.any { it.needsLiveSelection() }
+
+    fun opened(
+        screen: Any,
+        commandPending: () -> Boolean = { false },
+        keepAliveChanged: (Boolean) -> Unit = {},
+        pairingRetired: () -> Unit = {},
+        needsLiveSelection: () -> Boolean = { false },
+    ) {
+        open[screen] = Observer(commandPending, keepAliveChanged, pairingRetired, needsLiveSelection)
+    }
+
+    fun keepAliveChanged(enabled: Boolean) {
+        open.values.forEach { it.keepAliveChanged(enabled) }
+    }
+
+    // Also checked by the IO thread holding the vault lock. A restore can change the device
+    // without a retirement, and logout can take an initially empty runtime back to empty.
+    fun pairingGuard(device: () -> PairingRecord?): () -> Boolean {
+        val generation = pairingGeneration
+        val original = device()?.deviceId
+        return { generation == pairingGeneration && original == device()?.deviceId }
+    }
+
+    fun pairingRetiredBy(screen: Any) {
+        pairingGeneration++
+        open.forEach { (owner, observer) -> if (owner !== screen) observer.pairingRetired() }
     }
 
     fun show(screen: Any, shown: Boolean) {
@@ -180,9 +217,6 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     private var submittedEndpoints = emptySet<String>()
     private var activeForegroundThreadKey: String? = null
 
-    /** Whether the UI is waiting for the Mac to acknowledge a command. Called on the main thread. */
-    var commandPending: (() -> Boolean)? = null
-
     init {
         // Serialize writes without delaying state drains or touching the Keystore on the main thread.
         scope.launch {
@@ -238,6 +272,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                             activeVisibleThreadKey = visibleThread,
                         )
                     }
+                    app.alertNotifier.retractResolvedApprovals(next, paired.deviceId)
                     val keepService = !isTerminalConnectionStatus(next.connection.status) &&
                         !manualDisconnect && !backgroundSuspended
                     NocapConnectionService.syncServiceState(app, keepService, app.alertNotifier.settings)
@@ -319,7 +354,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         backgroundSleepJob = scope.launch {
             while (true) {
                 val elapsedMs = SystemClock.elapsedRealtime() - startedAtMs
-                delay(backgroundSuspendDelayMs(elapsedMs, commandPending?.invoke() == true, graceMs) ?: break)
+                delay(backgroundSuspendDelayMs(elapsedMs, screens.commandPending, graceMs) ?: break)
             }
             suspendForBackground()
         }
@@ -344,6 +379,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
     }
 
     fun onKeepAliveChanged(enabled: Boolean) {
+        screens.keepAliveChanged(enabled)
         val terminal = isTerminalConnectionStatus(mutableState.value.connection.status)
         if (enabled) {
             backgroundSleepJob?.cancel()
@@ -480,8 +516,10 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
         }
     }
 
-    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null) {
+    /** Returns whether the upcoming foreground transition can handle the refresh. */
+    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null): Boolean {
         val wasAvailable = lastNetworkAvailable
+        val sameNetwork = wasAvailable && available && canReuseForegroundRefresh(appForeground, lastNetworkId, networkId)
         lastNetworkAvailable = available
         lastNetworkId = if (available) networkId ?: lastNetworkId else null
         signal { NativeCore.nativeSetNetworkAvailable(it, available) }
@@ -496,6 +534,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                 noteUnparkedDial(lastNetworkId)
             }
         }
+        return sameNetwork
     }
 
     fun onNetworkChanged(available: Boolean = true, networkId: Long? = null) {
@@ -634,9 +673,6 @@ class NocapApplication : Application() {
     internal val drafts by lazy {
         DraftStore(File(noBackupFilesDir, "drafts.json"), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
     }
-
-    /** Invoked on the main thread. The owner clears the callback when it stops observing. */
-    var onStopBackgroundRequested: (() -> Unit)? = null
 
     override fun onCreate() {
         super.onCreate()

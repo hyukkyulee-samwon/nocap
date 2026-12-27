@@ -4,7 +4,10 @@ import androidx.annotation.StringRes
 import com.nocap.mobile.R
 import com.nocap.mobile.core.AttachmentRules
 import com.nocap.mobile.core.Provider
+import com.nocap.mobile.core.ProviderSettings
 import com.nocap.mobile.core.SlashCommandInfo
+import com.nocap.mobile.core.WsClientMsg
+import com.nocap.mobile.core.toWireJson
 
 internal sealed interface ChatCommand {
     data class SideChat(val question: String) : ChatCommand
@@ -48,6 +51,44 @@ internal object ComposerRules {
     /** Whether all of a message's files can go out with it. One still uploading or failed holds it back, instead of being left behind. */
     fun attachmentsReady(attachments: List<PendingAttachment>): Boolean =
         attachments.size <= AttachmentRules.MAX_ATTACHMENTS && attachments.all { it.isReady }
+
+    // SteerTurn has no file field. Keep the entire draft for the next ordinary turn.
+    fun canSubmitMessage(
+        text: String, attachments: List<PendingAttachment>, steering: Boolean, requiresMacChange: Boolean = false,
+    ): Boolean =
+        !requiresMacChange && (!steering || attachments.isEmpty()) && attachmentsReady(attachments) &&
+            canSubmit(text, hasReadyAttachments = attachments.isNotEmpty())
+
+    // The Rust client's MAX_COMMAND_BYTES covers the whole JSON, including the 36-byte command UUID.
+    private const val MAX_COMMAND_BYTES = 61_440
+
+    fun showSteerAttachmentsHint(
+        text: String, attachments: List<PendingAttachment>, permissions: RibbonPermissions, threadId: String, settings: ProviderSettings?,
+    ): Boolean {
+        if (!permissions.allowsNextTurn || attachments.isEmpty() || !attachmentsReady(attachments)) return false
+        // Slash commands may be handled locally or reject files on the Mac.
+        if (text.length > MAX_COMMAND_BYTES || text.trimStart().startsWith('/')) return false
+        val turn = WsClientMsg.SendTurn("", threadId, promptForSend(text), settings, attachments.mapNotNull { it.toRef() })
+        return turn.toWireJson().toByteArray().size + 36 <= MAX_COMMAND_BYTES
+    }
+
+    /** Reserve Material's 48 dp touch targets for each action, plus 4 dp action gaps. */
+    private fun actionWidth(showStop: Boolean, showSend: Boolean): Int {
+        val actions = 2 + (if (showStop) 1 else 0) + (if (showSend) 1 else 0)
+        return actions * 48 + (actions - 1) * 4
+    }
+
+    fun needsActionRow(widthDp: Float, paletteButtons: Int, showStop: Boolean, showSend: Boolean): Boolean =
+        widthDp < 48 + paletteButtons * 40 + actionWidth(showStop, showSend)
+
+    fun needsInputRow(widthDp: Float, showStop: Boolean, showSend: Boolean): Boolean =
+        widthDp < actionWidth(showStop, showSend)
+
+    // The preview is measured first. Leave room for the controls below the editor even when both scroll.
+    fun secondaryHeight(heightDp: Float, editorDp: Int, preview: Boolean): Float {
+        val spare = (heightDp - editorDp - 48).coerceAtLeast(0f)
+        return if (preview) spare - minOf(48f, spare / 2) else spare
+    }
 
     // A hardware Enter during composition belongs to the IME (it commits the
     // syllable), so that path keeps the composing guard.

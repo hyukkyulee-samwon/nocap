@@ -33,6 +33,13 @@ sealed interface WsClientMsg {
         @SerialName("thread_id") val threadId: String,
     ) : WsClientMsg
 
+    @Serializable @SerialName("close_empty_thread")
+    data class CloseEmptyThread(
+        @SerialName("command_id") val commandId: String,
+        @SerialName("thread_id") val threadId: String,
+        val epoch: String,
+    ) : WsClientMsg
+
     @Serializable @SerialName("send_turn")
     data class SendTurn(
         @SerialName("command_id") val commandId: String,

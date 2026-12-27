@@ -593,28 +593,24 @@ fn normalize_needs_you_item(raw: &Value) -> Option<Value> {
 }
 
 async fn send_request_once(
-    client: &reqwest::Client,
+    client: &Arc<reqwest::Client>,
     method: reqwest::Method,
     url: &str,
     auth: &HeaderValue,
     timeout: Duration,
     body: Option<&Value>,
 ) -> reqwest::Result<reqwest::Response> {
-    let mut builder = client
-        .request(method, url)
-        .header(AUTHORIZATION, auth.clone())
-        .timeout(timeout);
-    if let Some(json_body) = body {
-        builder = builder.json(json_body);
-    }
+    let build = |client: &reqwest::Client| {
+        let builder = client.request(method.clone(), url).header(AUTHORIZATION, auth.clone());
+        if let Some(json_body) = body { builder.json(json_body) } else { builder }
+    };
     #[cfg(test)]
-    if let Some(cloned) = builder.try_clone()
-        && let Ok(built) = cloned.build()
+    if let Ok(built) = build(client).timeout(timeout).build()
         && let Some(resp) = test_fixtures::send(built).await
     {
         return resp;
     }
-    builder.send().await
+    crate::client::send_bot_http(client.clone(), url, timeout, method == reqwest::Method::GET, build).await
 }
 
 /// Tries the candidates in order, one at a time. A GET moves on after any path failure. A mutation
@@ -873,6 +869,13 @@ pub fn trigger_remote_bot_run(endpoint: &str, bearer: &str, bot_id: &str) -> Str
             },
         )
         .await?;
+        if status == reqwest::StatusCode::CONFLICT
+            && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(code @ ("already_running" | "concurrency_limited")) = body.get("code").and_then(Value::as_str)
+        {
+            let bot = body.get("bot").and_then(normalize_bot_summary);
+            return Ok(json!({ "ok": false, "started": false, "error": code, "bot": bot }));
+        }
         if !status.is_success() {
             return Err(parse_error_code(&bytes, status, ScopeKind::Write));
         }
@@ -1366,6 +1369,17 @@ mod tests {
                     }
                 }),
             ),
+            "POST /api/remote/bots/bot-busy/run HTTP/1.1" => http_json(
+                "409 Conflict",
+                &json!({
+                    "ok": false, "started": false, "code": "already_running",
+                    "error": "bot run is already in progress",
+                    "bot": {
+                        "spec": {"id": "bot-busy", "cwd": "/Users/private/docs", "permission_mode": "worktree_write"},
+                        "status": "running", "pending_needs_you_count": 1
+                    }
+                }),
+            ),
             "POST /api/remote/bots/bot-forbidden/toggle HTTP/1.1" => http_json("403 Forbidden", &json!({})),
             "POST /api/remote/bots/needs-you/ny-forbidden/respond HTTP/1.1" => http_json("403 Forbidden", &json!({})),
             "POST /api/remote/bots/needs-you/ny-ok/respond HTTP/1.1" => http_json(
@@ -1397,6 +1411,16 @@ mod tests {
         assert_eq!(gated["started"], false);
         assert_eq!(gated["deny_reason"], "below_protected_capacity");
         assert_eq!(gated["dry_run"]["admitted"], false);
+
+        let busy: Value = serde_json::from_str(&trigger_remote_bot_run(&ep, "ncp_dev.secret", "bot-busy")).unwrap();
+        assert_eq!(busy["ok"], false);
+        assert_eq!(busy["started"], false);
+        assert_eq!(busy["error"], "already_running");
+        assert_eq!(busy["bot"]["status"], "running");
+        assert_eq!(busy["bot"]["permission_mode"], "worktree_write");
+        assert_eq!(busy["bot"]["pending_needs_you_count"], 1);
+        assert_eq!(busy["bot"]["project"], "docs");
+        assert!(!busy.to_string().contains("/Users/private"));
 
         let write_denied: Value =
             serde_json::from_str(&toggle_remote_bot(&ep, "ncp_dev.secret", "bot-forbidden", false)).unwrap();

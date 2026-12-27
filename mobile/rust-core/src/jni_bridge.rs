@@ -152,14 +152,17 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
             m!("nativeConnect", "(JLjava/lang/String;Ljava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeConnect),
             m!("nativeDisconnect", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDisconnect),
             m!("nativeNetworkChanged", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged),
+            m!("nativeProbeConnection", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeProbeConnection),
             m!("nativeSetPowerMode", "(JZ)V", Java_com_nocap_mobile_core_NativeCore_nativeSetPowerMode),
             m!("nativeSetNetworkAvailable", "(JZ)V", Java_com_nocap_mobile_core_NativeCore_nativeSetNetworkAvailable),
             m!("nativeDismissError", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDismissError),
             m!("nativePair", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativePair),
-            m!("nativeSendCommand", "(JLjava/lang/String;)Z", Java_com_nocap_mobile_core_NativeCore_nativeSendCommand),
+            m!("nativeSendCommand", "(JLjava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeSendCommand),
             m!("nativeSelectThread", "(JLjava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeSelectThread),
             m!("nativeWatchSession", "(JLjava/lang/String;Ljava/lang/String;)V", Java_com_nocap_mobile_core_NativeCore_nativeWatchSession),
             m!("nativeDrainState", "(J)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeDrainState),
+            m!("nativeLastBootstrapMs", "(J)J", Java_com_nocap_mobile_core_NativeCore_nativeLastBootstrapMs),
+            m!("nativeRequestApprovalSync", "(J)J", Java_com_nocap_mobile_core_NativeCore_nativeRequestApprovalSync),
             m!("nativeDestroy", "(J)V", Java_com_nocap_mobile_core_NativeCore_nativeDestroy),
             m!("nativeVersion", "()Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeVersion),
             m!("nativeFetchBots", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", Java_com_nocap_mobile_core_NativeCore_nativeFetchBots),
@@ -223,6 +226,7 @@ macro_rules! jni_handle_void {
 jni_handle_void!(
     Java_com_nocap_mobile_core_NativeCore_nativeDisconnect => disconnect,
     Java_com_nocap_mobile_core_NativeCore_nativeNetworkChanged => network_changed,
+    Java_com_nocap_mobile_core_NativeCore_nativeProbeConnection => probe_connection,
     Java_com_nocap_mobile_core_NativeCore_nativeDismissError => dismiss_error,
 );
 
@@ -300,8 +304,11 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativePairReplacing
 
 #[optimize(speed)]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSendCommand(mut env: JNIEnv, _c: JClass, handle: jlong, cmd: JString) -> jboolean {
-    with_handle(handle, 0, |e| e.zip(jstr(&mut env, &cmd)).is_some_and(|(e, c)| e.send_command_json(&c).is_ok()).into())
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeSendCommand(env: JNIEnv, _c: JClass, handle: jlong, cmd: JString) -> jstring {
+    json_call(env, "device_offline", |env| {
+        let result = slot(handle)?.engine.queue_command(&jstr(env, &cmd)?);
+        Some(result.err().map_or("", |(code, _)| code).into())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -318,6 +325,16 @@ pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeWatchSession(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeDrainState(env: JNIEnv, _c: JClass, handle: jlong) -> jstring {
     with_handle(handle, ptr::null_mut(), |e| match e { Some(e) => to_jstr(&env, &e.drain_snapshot_arc()), None => to_jstr(&env, "{}") })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeLastBootstrapMs(_env: JNIEnv, _c: JClass, handle: jlong) -> jlong {
+    with_handle(handle, 0, |e| e.map_or(0, |e| e.last_bootstrap_ms() as jlong))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nocap_mobile_core_NativeCore_nativeRequestApprovalSync(_env: JNIEnv, _c: JClass, handle: jlong) -> jlong {
+    with_handle(handle, 0, |e| e.map_or(0, |e| e.request_approval_sync() as jlong))
 }
 
 #[optimize(size)]

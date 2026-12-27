@@ -104,7 +104,10 @@ import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.bots.*
 import java.time.OffsetDateTime
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 
@@ -118,11 +121,18 @@ private fun displayTitle(title: String) =
 /** The file changes of a thread's latest turn, read from whichever shape the provider reports them in. */
 internal object ChangeRules {
     private val editTools = setOf("Edit", "Write", "MultiEdit", "NotebookEdit")
-    private val failed = setOf("failed", "error", "declined", "denied", "rejected")
 
     /** Codex and Antigravity report a change as its own item; Claude as an Edit or Write tool call. */
-    fun isChange(item: ChatItem): Boolean = item.kind == "diff" || item.kind == "file_change" ||
-        (item.kind == "tool_call" && (item.toolName in editTools || !item.diff.isNullOrBlank()) && item.status !in failed)
+    fun isChange(item: ChatItem): Boolean {
+        if (unsuccessfulStatusRes(item.status) != null) return false
+        if (item.kind == "diff" || item.kind == "file_change") return true
+        if (item.kind != "tool_call" || (item.toolName !in editTools && item.diff.isNullOrBlank())) return false
+        // Claude completes the request block before approval. Only the later result confirms the edit.
+        val root = item.metadata as? JsonObject ?: return true
+        val block = root["block"] as? JsonObject
+        return (block?.get("type") as? JsonPrimitive)?.content != "tool_use" ||
+            root["tool_result"] is JsonObject || (root["tool_use_result"] ?: JsonNull) != JsonNull
+    }
 
     /** The unified diff [item] contributes, or "" when it carries none. */
     fun diff(item: ChatItem): String {
@@ -170,6 +180,19 @@ internal object DrawerRules {
 
     fun needsRepair(connection: ConnectionStatus): Boolean =
         connection.status == "repair_required" || (connection.status == "error" && connection.message == "endpoint_gone")
+
+    @StringRes
+    fun grantSummary(session: SessionUi, state: MobileUiState): Int? {
+        if (state.connection.status == "auth_revoked") return null
+        val write = session.effectiveAllowWrite(state)
+        val approvals = session.effectiveAllowApprovals(state)
+        return when {
+            write && approvals -> R.string.grant_chat_approvals
+            write -> R.string.grant_chat
+            approvals -> R.string.grant_approvals
+            else -> R.string.grant_read_only
+        }
+    }
 }
 
 /** The project a live thread belongs to: its folder, or the repository its worktree was cut from. */
@@ -207,6 +230,12 @@ internal fun ChatCommand.Plan.submitPlan(
     return if (prompt.isBlank()) editSettings(planned) else sendTurn(prompt, planned)
 }
 
+/** Keep the cached transcript while replay catches up, without reviving approvals the index has cleared. */
+internal fun ThreadSnapshot.withApprovalHead(head: HarnessThreadSummary): ThreadSnapshot =
+    if (epoch == head.epoch && thread.threadId == head.threadId && seq < head.lastSeq &&
+        head.pendingApprovalCount == 0uL && pendingApprovals.isNotEmpty()
+    ) copy(pendingApprovals = emptyList()) else this
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapViewModel) {
@@ -225,23 +254,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val side = studio.sideChat
     val mainId = side?.parent?.threadId ?: state.selectedThreadId
     val selectedSnapshot = state.activeSnapshot?.takeIf { it.thread.threadId == mainId } ?: side?.parentSnapshot
-    val listed = state.threads.find { it.threadId == mainId } ?: side?.parent
-    val linkedThread = if (session.homeVisible) null else selectedSnapshot?.thread?.takeIf {
-        listed == null || (listed.epoch == it.epoch && it.lastSeq > listed.lastSeq)
-    } ?: listed
+    val linkedThread = if (session.homeVisible) null else state.findLiveThread(mainId, selectedSnapshot, side?.parent)
     val thread = linkedThread?.takeIf { preview == null }
-    val snapshot = selectedSnapshot?.takeIf { thread != null && it.epoch == thread.epoch }
+    val snapshot = thread?.let { head -> selectedSnapshot?.takeIf { it.epoch == head.epoch }?.withApprovalHead(head) }
     val rememberedMacSession = linkedThread?.let(studio::rememberedSessionFor)
     val matchingMacSession = remember(linkedThread, state.recentSessions, rememberedMacSession) {
         linkedThread?.let { t ->
             state.recentSessions.firstOrNull { listOf(t).liveThreadFor(it) != null }
                 ?: rememberedMacSession
-        }
-    }
-    // Another device may have opened the chat, hiding its preview row.
-    if (thread != null && matchingMacSession != null) {
-        LaunchedEffect(studio, thread.threadId, matchingMacSession.id) {
-            studio.movePreviewDraft(matchingMacSession, thread.threadId)
         }
     }
     val macKey = if (linkedThread?.status == "idle" && matchingMacSession != null)
@@ -259,6 +279,19 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         watched?.takeIf { macKey != null && it.provider == macKey.provider && it.id == macKey.sessionId },
         session.syncedMacTranscript?.takeIf { macKey != null && session.syncedMacKey == macKey }, state.watchedSessionEnded,
     )
+    // The live chat can hide its preview row. Keep checking the same Mac session as new items arrive.
+    val source = preview ?: matchingMacSession
+    val queueDraft = source?.let(studio::queueDraft)
+    if (source != null && queueDraft != null) {
+        val transcript = if (preview != null) previewTranscript else syncedMac
+        val pending = queueDraft.openQueue
+        LaunchedEffect(queueDraft, thread?.threadId, pending, transcript.takeIf { pending != null }) {
+            if (transcript != null && transcript.id == source.id && transcript.provider == source.providerKind) {
+                queueDraft.reconcileQueue(transcript.items)
+            }
+            if (thread != null) studio.movePreviewDraft(source, thread.threadId)
+        }
+    }
     val externalMacWorking = thread?.status == "idle" && resolveMacLiveness(matchingMacSession, syncedMac)
     val externalMacActivity = if (externalMacWorking) resolveMacActivity(matchingMacSession, syncedMac) else null
     val displaySnapshot = remember(snapshot, syncedMac, thread) {
@@ -276,6 +309,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val neutral = MaterialTheme.colorScheme
     val chatColors = remember(skin, neutral) { skin?.colorScheme(neutral) ?: neutral }
     var newChat by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
+    // After replacement the new pairing may be read-only, with no way to open New Chat.
+    LaunchedEffect(session.newChatDraft) { if (session.newChatDraft != null) newChat = true }
     // The project folder the new chat was asked for, or null to let the dialog pick the newest one.
     var newChatCwd by rememberSaveable { mutableStateOf<String?>(null) }
     var newChatProvider by rememberSaveable { mutableStateOf<Provider?>(null) }
@@ -305,15 +340,12 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             studio.consumeRequestedHomeTab(version)
         }
     }
-    LaunchedEffect(home.tab, online) {
-        if (home.tab == 2 && online) {
-            studio.onQuotasTabVisible()
-        }
-    }
     val approvals = snapshot?.pendingApprovals.orEmpty()
     var showApprovals by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
-    var lastAutoShownApprovalId by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf<String?>(null) }
-    val chatOpen = !session.homeVisible && preview == null && !switcher && relay == null
+    // A stale notification can leave this chat selected. Only an explicit review should reopen its dismissed request.
+    var lastAutoShownApprovalId by rememberSaveable(thread?.threadId) { mutableStateOf<String?>(null) }
+    val waitingForApproval = studio.approvalNavigation.waiting
+    val chatOpen = !session.homeVisible && preview == null && !switcher && relay == null && !waitingForApproval
     LaunchedEffect(thread?.threadId, approvals.firstOrNull()?.approvalId, chatOpen, effectiveAllowApprovals) {
         val headId = approvals.firstOrNull()?.approvalId
         if (approvals.isEmpty()) {
@@ -325,10 +357,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     }
     val submittedApproval = studio.submittedApproval?.takeIf { it.threadId == thread?.threadId }
     val approvalAck = studio.commandFor("approval")?.ack
-    val showApproval = thread != null && (showApprovals || review != null) && snapshot != null &&
+    val showApproval = !waitingForApproval && thread != null && (showApprovals || review != null) && snapshot != null &&
         (approvals.isNotEmpty() || thread.pendingApprovalCount == 0uL || submittedApproval != null)
     // Don't pause just because approval is pending: only an actual sheet covers the chat.
-    val approvalsUpToDate = thread != null && SentTurnRules.currentSnapshot(state, thread.threadId) != null
+    val approvalsUpToDate = thread != null && studio.approvalNavigation.upToDate(state, thread.threadId)
     val approvalSheetVisible = showApproval &&
         !ApprovalChoices(approvals, null, submittedApproval, approvalAck).finished(approvalsUpToDate)
     val sideSheetVisible = side != null && !side.returning
@@ -382,21 +414,26 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     val surfacedThreadError = thread?.lastError?.takeUnless { err ->
         showRecoveryCard && RecoveryRules.isInterruptedCode(err)
     }
-    val problem = (session.error ?: state.lastError ?: rejected?.let { it.error ?: stringResource(R.string.command_declined) }
-        ?: surfacedThreadError)?.takeUnless { it == studio.dismissedProblem }
+    val declined = rejected?.let { it.error ?: stringResource(R.string.command_declined) }
+    val problem = InboxRules.firstProblem(session.error, state.lastError, declined, surfacedThreadError)
+        ?.takeUnless { it == studio.dismissedProblem }
     val needsRepair = DrawerRules.needsRepair(state.connection)
 
     AnimatedContent(detail, transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) }, label = "screen") { open ->
         if (!open) {
-            HomeScreen(state, session, studio, home, inboxList, projectList, quotasList, botsList, botsController,
-                allowWrite = effectiveAllowWrite, canWrite = canWrite,
-                problem = problem, onConnection = { preferences = true },
-                onNewChat = { cwd ->
-                    newChatProvider = null
-                    newChatCwd = cwd
-                    newChat = true
-                },
-                onApprove = studio::reviewThread)
+            val clock = if (home.tab < 2) remember { homeMinuteTicks() }
+                .collectAsStateWithLifecycle(initialValue = System.currentTimeMillis()) else null
+            CompositionLocalProvider(LocalHomeClock provides clock) {
+                HomeScreen(state, session, studio, home, inboxList, projectList, quotasList, botsList, botsController,
+                    allowWrite = effectiveAllowWrite, canWrite = canWrite,
+                    problem = problem, onConnection = { preferences = true },
+                    onNewChat = { cwd ->
+                        newChatProvider = null
+                        newChatCwd = cwd
+                        newChat = true
+                    },
+                    onApprove = studio::reviewThread)
+            }
         } else if (skin == null) {
             // The chat has just closed and this side of the transition is fading out.
             Box(Modifier.fillMaxSize())
@@ -404,7 +441,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             val voice = key(thread?.threadId, preview?.rowKey) { rememberVoiceController() }
             val lastSyncedAt = studio.lastSyncedAt
             // Read only where the time is shown, so a tick does not recompose the whole chat.
-            val clock = runtimeClock(state.connection, lastSyncedAt)
+            val clock = runtimeClock(state.connection, studio)
             val now by clock
             val live by remember(state.connection, lastSyncedAt, clock) {
                 derivedStateOf {
@@ -538,14 +575,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         session.previewError.takeIf { previewTranscript == null }, skin,
                                         effectiveAllowWrite, canWrite, live,
                                         activeWriterOnMac = session.previewActiveWriter,
-                                        queueing = draft.queueing,
+                                        queueDraft = draft,
                                         queueNotice = session.previewQueueNotice,
                                         queueError = session.previewQueueError,
                                         onRetry = { studio.openSessionPreview(preview, activeWriterOnMac = session.previewActiveWriter) },
                                         onResumeInCli = { studio.resumeInCli(it) },
                                         onQueuePrompt = studio::queueSessionPrompt,
                                         voice = voice, imeVisible = imeVisible,
-                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend, queueDraftState = draft.plainText,
+                                        voicePaused = voicePaused, voiceAutoSend = studio.voiceAutoSend,
                                         loadAttachment = studio.attachmentFiles,
                                     ) {
                                         // Same place as in a live chat: right above the input.
@@ -579,14 +616,18 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             val liveSettings = capability?.supportsLiveSettings == true
                             chatStates.SaveableStateProvider(thread.threadId) {
                                 val draft = studio.draft(thread.threadId)
-                                var nextTurnSettings by rememberSaveable(thread.settings, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
-                                var settingsEdited by key(thread.settings) {
-                                    rememberSaveable(thread.threadId) { mutableStateOf(false) }
-                                }
-                                val current = if (!liveSettings && settingsEdited) nextTurnSettings else thread.settings
-                                val settings = SettingsRules.forApprovalScope(current, effectiveAllowApprovals)
+                                if (queueDraft != null) QueueReview(queueDraft, draft)
+                                // A snapshot settling an older send must not reset a more recent edit.
+                                var nextTurnSettings by rememberSaveable(thread.threadId, thread.provider, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
+                                var editBase by rememberSaveable(thread.threadId, thread.provider, stateSaver = providerSettingsSaver) { mutableStateOf(thread.settings) }
+                                var settingsEdited by rememberSaveable(thread.threadId, thread.provider) { mutableStateOf(false) }
+                                val turnOverride = if (liveSettings) null else draft.nextTurnSettings(thread.settings, effectiveAllowApprovals,
+                                    nextTurnSettings.takeIf { settingsEdited }, editBase)
+                                val settings = turnOverride ?: SettingsRules.forApprovalScope(thread.settings, effectiveAllowApprovals)
                                 fun editSettings(updated: ProviderSettings): Boolean {
                                     if (liveSettings) return studio.updateSettings(thread.threadId, updated)
+                                    draft.replaceTurnSettings(updated, thread.settings)
+                                    editBase = thread.settings
                                     nextTurnSettings = updated
                                     settingsEdited = true
                                     return true
@@ -597,7 +638,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     return queued
                                 }
                                 Composer(thread, capability, effectiveAllowWrite, canWrite && !externalMacWorking, allowApprovals = effectiveAllowApprovals,
-                                    settings = settings, turnSettings = if (!liveSettings && settingsEdited) settings else null,
+                                    settings = settings, turnSettings = turnOverride,
                                     rateLimit = snapshot?.rateLimit, onSendTurn = ::sendTurn, onSettings = { editSettings(it) },
                                     studio = studio, skin = skin, draft = draft, voice = voice, voiceInputPaused = voicePaused,
                                     onSteerQueued = {}, onLocalCommand = { action ->
@@ -643,7 +684,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 if (showApproval) {
                     key(thread?.threadId, review, studio.linkVersion) {
-                        ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove, onDismiss = {
+                        ApprovalBottomSheet(approvals, effectiveAllowApprovals, canApprove && approvalsUpToDate, onDismiss = {
                             showApprovals = false
                             studio.closeApproval()
                         }, submitted = submittedApproval, ack = approvalAck, skin = skin, initialApprovalId = review?.approvalId,
@@ -656,7 +697,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
 
     if (newChat) {
         NewThreadDialog(state.capabilities, state.cookOrder, workspaces, newChatProvider, canWrite, studio.createAck, { studio.leaveCreate(); newChat = false },
-            studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError)
+            studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError,
+            uncertain = studio.createUncertain, draft = session.newChatDraft, onLeave = studio::leavingNewChat)
     }
     if (preferences) ConnectionDialog(state, session, onClose = { preferences = false }, studio, onUnpair = { confirmUnpair = true })
     if (confirmUnpair) {
@@ -681,14 +723,46 @@ internal fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): 
     if (items.filter(TranscriptRules::visible).all { it.id.startsWith("hist:") }) {
         return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
     }
-    val anchor = items.lastOrNull { it.kind == "message" && (it.role == "user" || it.role == "assistant") }
+    fun isMessage(item: ChatItem) = item.kind == "message" && (item.role == "user" || item.role == "assistant")
+    val messages = items.filter(::isMessage)
+    val anchor = messages.lastOrNull()
         ?: return copy(items = macItems.distinctBy { it.id }, latestPlan = mergedPlan)
+    val macIndices = macItems.indices.filter { isMessage(macItems[it]) }
     val text = anchor.text.trim()
-    // Repeated replies like "OK" must line up with the same occurrence on both sides.
+    // The harness persists only its last 200 items. At that boundary a local occurrence
+    // number cannot break ties. Prefer the closest reply time, then the later match.
+    val mayBeTruncated = items.size >= 200
+    val anchorTime = if (mayBeTruncated) GroupingText.millis(anchor.timestamp) else 0L
+    fun distance(index: Int): Long {
+        val time = GroupingText.millis(macItems[index].timestamp)
+        return if (time == 0L || anchorTime == 0L) Long.MAX_VALUE else kotlin.math.abs(time - anchorTime)
+    }
     fun occurrence(matchesText: (String) -> Boolean): Int {
-        fun matches(item: ChatItem) = item.kind == "message" && item.role == anchor.role && matchesText(item.text.trim())
-        val ordinal = items.count(::matches)
-        return macItems.indices.asSequence().filter { matches(macItems[it]) }.drop(ordinal - 1).firstOrNull() ?: -1
+        fun matches(item: ChatItem) = item.role == anchor.role && matchesText(item.text.trim())
+        val ordinal = messages.count(::matches)
+        var seen = 0
+        var longest = 0
+        var best = -1
+        for ((position, index) in macIndices.withIndex()) {
+            if (!matches(macItems[index])) continue
+            seen++
+            var overlap = 0
+            while (overlap < position && overlap < messages.lastIndex) {
+                val local = messages[messages.lastIndex - overlap - 1]
+                val mac = macItems[macIndices[position - overlap - 1]]
+                if (local.role != mac.role || local.text.trim() != mac.text.trim()) break
+                overlap++
+            }
+            val betterTie = mayBeTruncated && overlap == longest && (best < 0 || distance(index) <= distance(best))
+            if (overlap > longest || betterTie) {
+                best = index
+                longest = overlap
+            }
+            // Attachment notes can make an earlier reply look closer. In a complete history
+            // use at least this occurrence, but still allow a stronger match later on the Mac.
+            if (!mayBeTruncated && seen == ordinal) best = index
+        }
+        return best
     }
     val exactIdx = occurrence { it == text }
     val idx = if (exactIdx >= 0 || text.length < 24) exactIdx else {
@@ -742,10 +816,12 @@ private fun ChatActions(
 internal class SessionGroups(
     state: MobileUiState,
     unread: Set<String>,
-    query: String,
+    private val query: String,
     searchHits: List<RemoteSessionSearchHit> = emptyList(),
-    providerFilter: Provider? = null,
+    private val providerFilter: Provider? = null,
     knownProvidersOnly: Boolean = false,
+    private val online: Boolean = true,
+    private val macOnline: Boolean = online,
 ) {
     private val threads = state.threads.distinctBy { it.threadId }
     private val needle = GroupingText.fold(query)
@@ -778,14 +854,30 @@ internal class SessionGroups(
         }
     }
 
-    val mergedRecents = (state.recentSessions + searchHits.mapNotNull { it.session }).distinctBy { it.rowKey }
-    val twins = InboxRules.macActiveThreads(threads, mergedRecents)
+    private val searchSessions = searchHits.mapNotNull { it.session }
+    private val bootstrap = state.recentSessions
+    private val mergedRecents = InboxRules.mergeRecents(bootstrap, searchSessions)
+    private val cachedTwins = InboxRules.macActiveThreads(threads, mergedRecents)
+    val twins = if (macOnline) cachedTwins else emptyMap()
+    // A cached Mac turn can hide an older completion even when we cannot show it as live.
+    val visibleUnread = if (macOnline) unread else unread - cachedTwins.keys
     val live = InboxRules.partition(
-        threads, unread, query, providerFilter,
+        InboxRules.withMacTimes(threads, mergedRecents), visibleUnread, query, providerFilter,
         macActiveThreadIds = twins.keys,
         extraMatchedThreadIds = hitsByThread.keys,
         searchRankByThreadId = rankByThread,
+        online = online,
     )
+    // Keep the same project names and matches as the counts, with the scoped search's ranks and latest dates.
+    fun projects(workspaces: List<RecentWorkspace>, scope: SessionGroups = this) = ProjectGroupRules.build(
+        threads, if (scope === this || scope.searchSessions.isEmpty()) mergedRecents
+        else InboxRules.mergeRecents(bootstrap, searchSessions + scope.searchSessions),
+        workspaces, visibleUnread, query, scope.providerFilter,
+        extraMatchedThreadIds = hitsByThread.keys, extraMatchedSessionKeys = hitsBySession.keys,
+        searchRankByThreadId = scope.rankByThread, searchRankBySessionKey = scope.rankBySession,
+        online = online, macOnline = macOnline,
+    )
+
     val archived: List<RemoteRecentSession> = mergedRecents.filter {
         (!knownProvidersOnly || it.providerKind != null) &&
             (providerFilter == null || it.providerKind == providerFilter) && !isLive(it) &&
@@ -798,8 +890,8 @@ internal class SessionGroups(
             .sortedWith(compareBy<Triple<Int, Long, RemoteRecentSession>> { it.first }.thenByDescending { it.second })
             .map { it.third }
     }
-    val active = archived.filter { it.isActive }
-    val recent = archived.filterNot { it.isActive }
+    val active = archived.filter { macOnline && it.isActive }
+    val recent = archived.filterNot { macOnline && it.isActive }
     val isEmpty: Boolean get() = live.isEmpty && archived.isEmpty()
 
     /** Same answer as [liveThreadFor] on every thread, without rescanning them for each row. */
@@ -943,14 +1035,11 @@ private fun HomeScreen(
     val needsRepair = DrawerRules.needsRepair(state.connection)
     val unread = session.unreadDoneIds
     val filter = home.provider
-    var confirmClose by rememberSaveable { mutableStateOf<String?>(null) }
+    val confirmClose by studio.closeConfirmation.collectAsStateWithLifecycle()
 
-    // Rows are keyed by id, and a repeated key crashes a lazy list.
-    // The Mac should never repeat one, but the lists must not depend on that.
-    val threads = remember(state.threads) { state.threads.distinctBy { it.threadId } }
-
-    LaunchedEffect(home.query, filter, online, home.tab, session.homeVisible, state.epoch) {
-        if (home.tab < 2 && session.homeVisible) {
+    val searchHome = SearchQueryRules.canSearchHome(session, state.selectedThreadId)
+    LaunchedEffect(home.query, filter, online, home.tab, searchHome, state.epoch) {
+        if (home.tab < 2 && searchHome) {
             studio.updateSessionSearch(if (online) home.query else "", filter, epoch = state.epoch)
         }
     }
@@ -960,16 +1049,17 @@ private fun HomeScreen(
     val allHits = remember(searchUi, home.query) { searchUi.allHitsForQuery(home.query) }
     val activeSearchHits = remember(searchUi, home.query, filter) { searchUi.hitsForQuery(home.query, filter) }
     // The tab's badge counts everything that wants a look, whatever is being searched for.
-    val attention = remember(threads, state.recentSessions, unread) {
-        SessionGroups(state, unread, "")
+    val macOnline = InboxRules.macActivityConfirmed(state)
+    val attention = remember(state.threads, state.recentSessions, unread, online, macOnline) {
+        SessionGroups(state, unread, "", online = online, macOnline = macOnline)
     }
     // Count actual rows (including local matches and resumed twins) before applying the selected pill.
     val allMatches = remember(attention, home.query, allHits) {
-        if (needle.isEmpty()) attention else SessionGroups(state, unread, home.query, allHits)
+        if (needle.isEmpty()) attention else SessionGroups(state, unread, home.query, allHits, online = online, macOnline = macOnline)
     }
     val matches = remember(allMatches, activeSearchHits, filter) {
         if (filter == null && activeSearchHits == allHits) allMatches
-        else SessionGroups(state, unread, home.query, activeSearchHits, filter)
+        else SessionGroups(state, unread, home.query, activeSearchHits, filter, online = online, macOnline = macOnline)
     }
     val searchHitsByThread = matches.hitsByThread
     val searchHitsBySession = matches.hitsBySession
@@ -977,24 +1067,19 @@ private fun HomeScreen(
     val sections = matches.live
     val activeRecents = matches.active
     val idleRecents = matches.recent
-    val allGroups = remember(threads, attention, state.recentCwds, unread) {
-        ProjectGroupRules.build(threads, attention.mergedRecents, state.recentCwds, unread)
+    val allGroups = remember(attention, state.recentCwds) { attention.projects(state.recentCwds) }
+    val matchingProjects = remember(allMatches, allGroups, home.tab) {
+        if (home.tab == 1 && allMatches !== attention) allMatches.projects(state.recentCwds) else allGroups
     }
-    val groups = remember(matches, state.recentCwds, home.query, filter, home.tab) {
-        if (home.tab != 1 || (needle.isEmpty() && filter == null)) allGroups
-        else ProjectGroupRules.build(
-            threads, matches.mergedRecents, state.recentCwds, unread, home.query, filter,
-            extraMatchedThreadIds = searchHitsByThread.keys,
-            extraMatchedSessionKeys = searchHitsBySession.keys,
-            searchRankByThreadId = matches.rankByThread,
-            searchRankBySessionKey = matches.rankBySession,
-        )
+    val groups = remember(matches, matchingProjects, state.recentCwds, home.tab) {
+        if (home.tab == 1 && matches !== allMatches) allMatches.projects(state.recentCwds, matches) else matchingProjects
     }
     val activeProjectsCount = remember(allGroups) {
         allGroups.count { it.status == AgentInboxStatus.NeedsYou || it.status == AgentInboxStatus.Working }
     }
     val hasWorkingProject = remember(allGroups) { allGroups.any { it.workingCount > 0 } }
-    val matchedByProvider = remember(allMatches) {
+    val matchedByProvider = remember(allMatches, matchingProjects, home.tab) {
+        if (home.tab == 1) return@remember ProjectGroupRules.providerCounts(matchingProjects)
         val live = allMatches.live
         val counts = HashMap<Provider?, Int>()
         for (rows in listOf(live.needsYou, live.working, live.doneUnread, live.idleLive)) {
@@ -1018,32 +1103,47 @@ private fun HomeScreen(
     val openRecent: (RemoteRecentSession) -> Unit = { row ->
         if (allowWrite && online) studio.resumeSession(row) else studio.openSessionPreview(row)
     }
-    val closeLive: (HarnessThreadSummary) -> Unit = { row ->
-        // A chat that is still working is not closed on a stray tap.
-        if (InboxRules.statusOf(row, emptySet(), macActiveAll.keys) == AgentInboxStatus.Idle) studio.closeThread(row.threadId) else confirmClose = row.threadId
-    }
     val liveChatRow: @Composable (HarnessThreadSummary, ProjectGroup?, Modifier) -> Unit = { row, group, modifier ->
         val macTwin = group?.macActiveByThreadId?.get(row.threadId)
         val project = remember(row.cwd) { projectName(row.cwd) }
         ChatRow(row.provider, row.title, if (group == null) project else null, row.updatedAt, modifier,
-            worktree = remember(row.cwd) { InboxRules.worktreeBadge(row.cwd) }, openIdle = true,
-            status = if (group == null) AgentInboxStatus.Idle else InboxRules.statusOf(row, unread, group.macActiveByThreadId.keys),
+            worktree = remember(row.cwd) { InboxRules.worktreeBadge(row.cwd) }, openIdle = online,
+            status = if (group == null) AgentInboxStatus.Idle else InboxRules.statusOf(row, allMatches.visibleUnread, group.macActiveByThreadId.keys, online),
             macTwin = macTwin, tape = studio.tapeFor(row), macLive = row.status == "idle" && macTwin != null,
             searchHit = searchHitsByThread[row.threadId], searchQuery = home.query,
-            trailing = if (allowWrite) ({ CloseAction(studio.closingThread == row.threadId, canWrite) { closeLive(row) } }) else null,
+            trailing = if (allowWrite) ({
+                CloseAction(studio.closingThread == row.threadId, canWrite) { studio.requestClose(row, macTwin != null) }
+            }) else null,
             onOpen = { studio.selectThread(row.threadId) })
     }
 
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 14.dp, top = 10.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("nocap", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp)
-            Spacer(Modifier.weight(1f))
+        Layout(modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 14.dp, top = 10.dp, bottom = 8.dp), content = {
+            Text("nocap", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // Keep ConnectionDialog reachable even when the account needs a line of its own.
+            ConnectionChip(state.connection, needsRepair, onConnection)
             state.cookOrder.minByOrNull { it.rank }?.let { first ->
                 CookChip(first, home.tab == 2, quotasPrivacy) { home.tab = if (home.tab == 2) 0 else 2 }
             }
-            // Always open ConnectionDialog so Unpair/Reconnect stay reachable; RepairBanner below offers 1-tap QR rescan.
-            ConnectionChip(state.connection, needsRepair, onConnection)
+        }) { children, limits ->
+            val gap = 8.dp.roundToPx()
+            val width = limits.maxWidth
+            val loose = limits.copy(minWidth = 0, minHeight = 0)
+            val connection = children[1].measure(loose)
+            val title = children[0].measure(loose.copy(maxWidth = (width - connection.width - gap).coerceAtLeast(0)))
+            val account = children.getOrNull(2)?.measure(loose)
+            val wrap = account != null && wrapHomeAccount(width, title.width, connection.width, account.width, gap)
+            val accountHeight = account?.height ?: 0
+            val rowHeight = maxOf(title.height, connection.height, if (wrap) 0 else accountHeight)
+            layout(width, rowHeight + if (wrap) accountHeight else 0) {
+                title.placeRelative(0, (rowHeight - title.height) / 2)
+                connection.placeRelative(width - connection.width, (rowHeight - connection.height) / 2)
+                if (account != null) {
+                    if (wrap) account.placeRelative(width - account.width, rowHeight)
+                    else account.placeRelative(width - connection.width - gap - account.width, (rowHeight - account.height) / 2)
+                }
+            }
         }
         // The pairing stays in place: scanning a new QR replaces it, backing out keeps retrying.
         if (needsRepair) RepairBanner(onScan = studio::openPairing)
@@ -1055,7 +1155,7 @@ private fun HomeScreen(
             SegmentedTabs(home.tab, attention.live.needsYou.size + attention.live.working.size + attention.active.size + attention.live.doneUnread.size,
                 urgent = attention.live.needsYou.isNotEmpty(), activeProjectsCount = activeProjectsCount,
                 hasWorking = hasWorkingProject,
-                pendingNeedsYouCount = botsUi.pendingNeedsYouCount, activeBotRuns = botsUi.activeRunCount,
+                pendingNeedsYouCount = botsUi.pendingNeedsYouCount, activeBotRuns = if (online) botsUi.activeRunCount else 0,
                 dark = dark, modifier = Modifier.padding(top = 4.dp)) { home.tab = it }
             if (home.tab < 2) {
                 SearchField(home.query, onSubmit = {
@@ -1142,7 +1242,7 @@ private fun HomeScreen(
                             when (item) {
                                 is HarnessThreadSummary -> liveChatRow(item, null, Modifier.animateItem())
                                 is RemoteRecentSession -> RecentChatRow(
-                                    item, studio, refused, allowWrite, Modifier.animateItem(),
+                                    item, studio, refused, allowWrite, Modifier.animateItem(), online = macOnline,
                                     searchHit = searchHitsBySession[item.rowKey], searchQuery = home.query,
                                 ) { openRecent(item) }
                             }
@@ -1153,7 +1253,7 @@ private fun HomeScreen(
                         }
                         items(idleRecents, key = { "recent:" + it.rowKey }) { row ->
                             RecentChatRow(
-                                row, studio, refused, allowWrite, Modifier.animateItem(),
+                                row, studio, refused, allowWrite, Modifier.animateItem(), online = macOnline,
                                 searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
                             ) { openRecent(row) }
                         }
@@ -1166,7 +1266,7 @@ private fun HomeScreen(
                         // A search lists its matches without a tap on every project.
                         val expanded = group.key in home.expanded || needle.isNotEmpty()
                         item(key = "project:" + group.key) {
-                            ProjectCard(group, expanded, canWrite, Modifier.padding(top = 8.dp).animateItem(),
+                            ProjectCard(group, expanded, canWrite, Modifier.padding(top = 8.dp).animateItem(), online = online,
                                 onToggle = { home.expanded = if (group.key in home.expanded) home.expanded - group.key else home.expanded + group.key },
                                 onNew = { if (canWrite) onNewChat(group.cwd) else if (!allowWrite) readOnly() })
                         }
@@ -1177,7 +1277,7 @@ private fun HomeScreen(
                         items(group.recentSessions, key = { "recent:" + it.rowKey }) { row ->
                             RecentChatRow(
                                 row, studio, refused, allowWrite, Modifier.padding(start = 12.dp).animateItem(),
-                                showProject = false, searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
+                                online = macOnline, showProject = false, searchHit = searchHitsBySession[row.rowKey], searchQuery = home.query,
                             ) { openRecent(row) }
                         }
                     }
@@ -1186,6 +1286,7 @@ private fun HomeScreen(
                     ui = quotasState.value,
                     online = online,
                     canWrite = online && allowWrite,
+                    onCheckFreshness = studio::onQuotasTabVisible,
                     listState = quotasList,
                     onRefreshAll = studio::refreshAllQuotas,
                     onRefreshAccount = studio::refreshAccountQuota,
@@ -1224,21 +1325,28 @@ private fun HomeScreen(
         }
     }
 
-    confirmClose?.let { id ->
-        val row = state.threads.find { it.threadId == id }
-        if (row == null) confirmClose = null else AlertDialog(onDismissRequest = { confirmClose = null },
-            title = { Text(stringResource(R.string.close_chat)) }, text = { Text(displayTitle(row.title)) },
+    confirmClose?.let { pending ->
+        val row = InboxRules.closeRow(state.threads, pending)
+        if (row == null) studio.cancelClose() else AlertDialog(onDismissRequest = studio::cancelClose,
+            title = { Text(stringResource(R.string.close_chat)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(displayTitle(row.title), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.close_chat_warning))
+                }
+            },
             confirmButton = {
-                TextButton(enabled = canWrite, onClick = {
-                    confirmClose = null
-                    studio.closeThread(id)
-                }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
+                TextButton(enabled = canWrite, onClick = { studio.confirmClose(pending, canWrite) },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
                     Text(stringResource(R.string.close_chat))
                 }
             },
-            dismissButton = { TextButton(onClick = { confirmClose = null }) { Text(stringResource(R.string.cancel)) } })
+            dismissButton = { TextButton(onClick = studio::cancelClose) { Text(stringResource(R.string.cancel)) } })
     }
 }
+
+internal fun wrapHomeAccount(width: Int, title: Int, connection: Int, account: Int, gap: Int) =
+    title + account + connection + 2 * gap > width
 
 /** The account to burn first. A tap jumps directly to the Quotas tab. */
 @Composable
@@ -1247,7 +1355,7 @@ private fun CookChip(first: CookOrderProjection, open: Boolean, privacy: Boolean
     val dark = isSystemInDarkTheme()
     val brand = quotaBrandColor(first.provider)
     val ink = quotaBrandInk(first.provider, dark)
-    val pctText = first.weeklyRemaining?.takeIf { it.isFinite() }?.let { " · ${pct(it)}" }.orEmpty()
+    val pctText = first.weeklyRemaining?.takeIf { it.isFinite() }?.let { "· ${pct(it)}" }.orEmpty()
     val shortIdentity = remember(first.label, first.provider, privacy) {
         quotaChipIdentity(first.provider, first.label, privacy = privacy)
     }
@@ -1262,15 +1370,17 @@ private fun CookChip(first: CookOrderProjection, open: Boolean, privacy: Boolean
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Text("🔥 #1", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text("🔥 #${first.rank}", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
             QuotaEmblem(first.provider, size = 13.dp)
             Text(
-                shortIdentity + pctText,
+                shortIdentity, Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.SemiBold,
                 color = ink,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
+            if (pctText.isNotEmpty()) Text(pctText, style = MaterialTheme.typography.labelSmall, color = ink, maxLines = 1)
         }
     }
 }
@@ -1546,8 +1656,7 @@ private fun AgentCard(
                         status == AgentInboxStatus.Working && thread.status != "idle" -> threadStatusLabel(thread.status) ?: statusBadgeLabel(status)
                         else -> statusBadgeLabel(status)
                     }, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = StatusColors.ink(status, dark), maxLines = 1)
-                    val time = if (macLive) macTwin?.updatedAt ?: thread.updatedAt else thread.updatedAt
-                    val meta = listOfNotNull(remember(thread.cwd) { projectName(thread.cwd) }, relativeTime(time))
+                    val meta = listOfNotNull(remember(thread.cwd) { projectName(thread.cwd) }, relativeTime(thread.updatedAt))
                         .joinToString(" · ")
                     if (meta.isNotEmpty()) Text("· $meta", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelSmall,
                         color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1635,7 +1744,7 @@ private fun ChatRow(
                     }
                     val hasLeadLabel = status != AgentInboxStatus.Idle || openIdle
                     val meta = listOfNotNull(project, if (archivedIdle) stringResource(R.string.status_archived_idle) else null,
-                        relativeTime(macTwin?.updatedAt ?: time)).joinToString(" · ")
+                        relativeTime(time)).joinToString(" · ")
                     if (meta.isNotEmpty()) Text((if (hasLeadLabel) "· " else "") + meta, Modifier.weight(1f, fill = false),
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (worktree != null) WorktreeBadge(worktree)
@@ -1665,15 +1774,15 @@ private fun ChatRow(
 @Composable
 private fun RecentChatRow(
     row: RemoteRecentSession, studio: NocapViewModel, refused: CommandAckState?, allowWrite: Boolean, modifier: Modifier = Modifier,
-    showProject: Boolean = true, searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "", onOpen: () -> Unit,
+    online: Boolean = true, showProject: Boolean = true, searchHit: RemoteSessionSearchHit? = null, searchQuery: String = "", onOpen: () -> Unit,
 ) {
     val target = studio.resumeTarget == row.rowKey
     // A transcript opens without a command, so only a resume waits for the one in flight.
     ChatRow(row.providerKind, row.title, DrawerRules.projectLabel(row).takeIf { showProject }, row.updatedAt, modifier,
         snippet = remember(row.preview) { row.preview?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() },
         desktopOnly = !row.cliResumable, worktree = remember(row.cwd) { InboxRules.worktreeBadge(row.cwd) },
-        status = if (row.isActive) AgentInboxStatus.Working else AgentInboxStatus.Idle,
-        macLive = row.isActive, liveStep = row.liveActivity, tape = studio.tapeFor(row), archivedIdle = !row.isActive,
+        status = if (online && row.isActive) AgentInboxStatus.Working else AgentInboxStatus.Idle,
+        macLive = online && row.isActive, liveStep = row.liveActivity.takeIf { online }, tape = studio.tapeFor(row), archivedIdle = online && !row.isActive,
         enabled = row.providerKind != null && (!allowWrite || !row.cliResumable || !studio.commandPending), opening = target && studio.opening,
         problem = refused?.takeIf { target }?.let { it.error ?: stringResource(R.string.command_declined) },
         searchHit = searchHit, searchQuery = searchQuery, onOpen = onOpen)
@@ -1704,7 +1813,7 @@ private fun StatusPill(label: String, status: AgentInboxStatus, dark: Boolean, p
 /** A project and its rolled-up state. A tap lists its chats from every provider; + starts one in its folder. */
 @Composable
 private fun ProjectCard(
-    group: ProjectGroup, expanded: Boolean, canWrite: Boolean, modifier: Modifier = Modifier, onToggle: () -> Unit, onNew: () -> Unit,
+    group: ProjectGroup, expanded: Boolean, canWrite: Boolean, modifier: Modifier = Modifier, online: Boolean, onToggle: () -> Unit, onNew: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val muted = colors.onSurfaceVariant
@@ -1736,7 +1845,7 @@ private fun ProjectCard(
                     val chatCount = group.liveThreads.size + group.recentSessions.size
                     Text(pluralStringResource(R.plurals.project_chats_count, chatCount, chatCount),
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1)
-                    if (group.status == AgentInboxStatus.Idle) Text("· " + stringResource(R.string.status_idle),
+                    if (online && group.status == AgentInboxStatus.Idle) Text("· " + stringResource(R.string.status_idle),
                         style = MaterialTheme.typography.labelSmall, color = muted, maxLines = 1)
                 }
                 if (!expanded && !group.activeHeadline.isNullOrBlank()) {
@@ -1831,11 +1940,11 @@ private fun OpeningBar() {
 private fun ColumnScope.SessionPreview(
     source: RemoteRecentSession, provider: Provider, transcript: RemoteSessionTranscript?, error: String?, skin: ProviderChatSkin,
     allowWrite: Boolean, canWrite: Boolean, live: Boolean,
-    activeWriterOnMac: Boolean, queueing: Boolean, queueNotice: String?, queueError: String?,
+    activeWriterOnMac: Boolean, queueDraft: Draft, queueNotice: String?, queueError: String?,
     onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
     onQueuePrompt: (String) -> Unit,
     voice: VoiceController, imeVisible: Boolean,
-    voicePaused: Boolean, voiceAutoSend: Boolean, queueDraftState: MutableState<String>,
+    voicePaused: Boolean, voiceAutoSend: Boolean,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
     sessionBar: @Composable () -> Unit,
 ) {
@@ -1843,6 +1952,7 @@ private fun ColumnScope.SessionPreview(
     val previewWorking = resolveMacLiveness(source, transcript)
     val previewActivity = resolveMacActivity(source, transcript)
     val isCodexActiveWriter = provider == Provider.Codex && activeWriterOnMac
+    val queueing = queueDraft.queueing
     // While typing, the transcript gets the room; the notices come back with the keyboard down.
     AnimatedVisibility(!imeVisible) {
         if (isCodexActiveWriter) {
@@ -1892,7 +2002,7 @@ private fun ColumnScope.SessionPreview(
     }
     when {
         snapshot != null || (transcript == null && error == null) -> {
-            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking,
+            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking, nativePreview = true,
                 externalActivity = previewActivity, showWorkingFooter = false, live = live,
                 loadAttachment = loadAttachment)
         }
@@ -1902,9 +2012,13 @@ private fun ColumnScope.SessionPreview(
         }
     }
     sessionBar()
-    if (isCodexActiveWriter) {
+    if (isCodexActiveWriter && queueDraft.unconfirmedQueue != null) {
+        if (queueError != null) Text(queueError, Modifier.padding(horizontal = 20.dp),
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        QueueReview(queueDraft, queueDraft, canWrite, onQueuePrompt)
+    } else if (isCodexActiveWriter) {
         CodexQueueComposer(skin, allowWrite, canWrite, queueing, queueNotice, queueError, voice, voicePaused, voiceAutoSend,
-            imeVisible, queueDraftState, onQueuePrompt)
+            imeVisible, queueDraft.plainText, onQueuePrompt)
     } else if (cliResumable || !allowWrite) {
         Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1919,6 +2033,44 @@ private fun ColumnScope.SessionPreview(
             }
         }
     }
+}
+
+@Composable
+private fun QueueReview(source: Draft, target: Draft, enabled: Boolean = true, retry: ((String) -> Unit)? = null) {
+    val attempt = source.unconfirmedQueue ?: return
+    val korean = LocalConfiguration.current.locales[0].language == "ko"
+    var review by remember(attempt.commandId) { mutableStateOf(false) }
+    TextButton(onClick = { review = true }) {
+        Text(if (korean) "메시지 전송 여부 확인" else "Review unconfirmed message")
+    }
+    if (!review) return
+    AlertDialog(onDismissRequest = { review = false },
+        title = { Text(if (korean) "대화에 이 메시지가 보이나요?" else "Is this message in the chat?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (korean) "Mac에 이미 전달됐을 수 있어요. 다시 보내면 같은 메시지가 두 번 전송될 수 있어요."
+                    else "Your Mac may have received it. Sending again could duplicate the message.")
+                Text(attempt.prompt)
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = enabled, onClick = {
+                review = false
+                if (retry == null) source.reviewQueue(attempt, target, restore = true)
+                else if (source.unconfirmedQueue == attempt) retry(attempt.prompt)
+            }) {
+                if (retry != null) Text(if (korean) "다시 보내기" else "Send again")
+                else Text(if (korean) "입력창에 추가" else "Add to draft")
+            }
+        },
+        dismissButton = {
+            if (retry != null) TextButton(onClick = { source.reviewQueue(attempt, target, restore = true) }) {
+                Text(if (korean) "초안 편집" else "Edit draft")
+            }
+            TextButton(onClick = { source.reviewQueue(attempt, target, restore = false) }) {
+                Text(if (korean) "대화에서 확인했어요" else "Already sent")
+            }
+        })
 }
 
 /** The queue input of a Codex thread the Mac is writing to, styled and voiced like the live chat's [Composer]. */
@@ -2076,11 +2228,12 @@ private fun Notice(text: String, color: Color) {
 }
 
 @Composable
-private fun runtimeClock(connection: ConnectionStatus, lastSyncedAt: Long?): State<Long> {
+private fun runtimeClock(connection: ConnectionStatus, studio: NocapViewModel): State<Long> {
     val lifecycleOwner = LocalLifecycleOwner.current
-    return produceState(System.currentTimeMillis(), connection, lastSyncedAt, lifecycleOwner) {
+    return produceState(System.currentTimeMillis(), connection, studio, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
+                if (connection.status == "connected") studio.refreshSyncTime()
                 value = System.currentTimeMillis()
                 if (connection.status !in setOf("connected", "reconnecting")) break
                 delay(if (connection.status == "reconnecting") 1_000L else 15_000L)
@@ -2204,9 +2357,22 @@ private fun RuntimeMetadata(usage: TurnTokenUsage?, cwd: String?, tone: Color) {
     }
 }
 
+// Share a single timer across the list, reading its state only where the date is rendered.
+private val LocalHomeClock = staticCompositionLocalOf<State<Long>?> { null }
+
+internal fun homeMinuteTicks(
+    now: () -> Long = System::currentTimeMillis,
+    pause: suspend (Long) -> Unit = { delay(it) },
+) = flow {
+    while (true) {
+        emit(now())
+        pause(60_000L)
+    }
+}
+
 /** How long ago [timestamp] was, against [now]; under a minute reads "Just now" rather than "0 minutes ago". */
 @Composable
-private fun relativeTime(timestamp: String?, now: Long = System.currentTimeMillis()): String? {
+private fun relativeTime(timestamp: String?, now: Long = LocalHomeClock.current?.value ?: System.currentTimeMillis()): String? {
     val then = remember(timestamp) {
         timestamp?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() }
     } ?: return null
@@ -2233,8 +2399,6 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
     val fallbacks = configured.filterNot { it == endpoint }
     val shownAddress = { address: String -> if (quotasUi.privacy) maskedEndpoint(address) else address }
     val hasTailscaleCandidate = allEndpoints.any(PairingUriParser::isTailscaleEndpoint)
-    val effectiveAllowWrite = session.effectiveAllowWrite(state)
-    val effectiveAllowApprovals = session.effectiveAllowApprovals(state)
     val needsRepair = DrawerRules.needsRepair(state.connection)
     val reconnect = { onClose(); studio.reconnect() }
     val openPairing = { onClose(); studio.openPairing() }
@@ -2254,12 +2418,9 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
                 Text(fallbacks.map(shownAddress).distinct().joinToString("\n"), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(stringResource(when {
-                effectiveAllowWrite && effectiveAllowApprovals -> R.string.grant_chat_approvals
-                effectiveAllowWrite -> R.string.grant_chat
-                effectiveAllowApprovals -> R.string.grant_approvals
-                else -> R.string.grant_read_only
-            }), style = MaterialTheme.typography.bodyMedium)
+            DrawerRules.grantSummary(session, state)?.let {
+                Text(stringResource(it), style = MaterialTheme.typography.bodyMedium)
+            }
             when (status) {
                 "auth_revoked" -> Text(stringResource(R.string.revoked_detail))
                 "update_required" -> Text(stringResource(R.string.update_required_detail))
@@ -2277,7 +2438,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
             Row(
                 Modifier.fillMaxWidth()
                     .toggleable(quotasUi.backgroundKeepAlive, role = Role.Switch) { enabled ->
-                        studio.updateMobileAlertPrefs(quotasUi.notifySessionDone, quotasUi.notifyQuotaReset, enabled)
+                        studio.updateMobileAlertPrefs(keepAlive = enabled)
                     }
                     .padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),

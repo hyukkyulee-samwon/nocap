@@ -14,7 +14,14 @@ import androidx.compose.ui.unit.dp
 import com.nocap.mobile.R
 import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.Provider
-import com.nocap.mobile.core.WsClientMsg
+
+internal fun SideChatSession.questionState(initial: MutableState<String>, draftFor: (String) -> Draft): MutableState<String> =
+    threadId?.let { draftFor(it).plainText } ?: initial
+
+/** The sheet can only submit plain text. The full composer owns files and next-turn overrides. */
+internal fun SideChatSession.followUpPrompt(draft: Draft): String? =
+    if (existingDraft || draft.attachments.isNotEmpty() || draft.hasTurnSettings) null
+    else ComposerRules.promptForSend(draft.text)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -31,16 +38,11 @@ internal fun SideChatBottomSheet(
     val reply = remember(items) {
         items.lastOrNull { it.kind == "message" && it.role == "assistant" && it.text.isNotBlank() }?.text
     }
-    var question by rememberSaveable(side.parent.threadId, id) { mutableStateOf(if (id == null) side.initialQuestion else "") }
+    val initial = rememberSaveable(side.parent.threadId, id) { mutableStateOf(if (id == null) side.initialQuestion else "") }
+    var question by side.questionState(initial, studio::draft)
+    val needsReview = id != null && side.followUpPrompt(studio.draft(id)) == null
     val command = studio.sideCommand
     val ack = command?.ack
-    LaunchedEffect(id, ack) {
-        val message = command?.message as? WsClientMsg.SendTurn
-        if (ack?.ok == true && id != null && message != null && message.threadId == id) {
-            if (question == message.prompt) question = ""
-            studio.consumeCommand("composer:$id", ack.commandId)
-        }
-    }
     val idle = id == null || (snapshot != null && thread != null && thread.activeTurnId == null && thread.status in setOf("idle", "error"))
     val usable = canWrite && capability?.available == true
     ModalBottomSheet(onDismissRequest = studio::dismissSideChat,
@@ -69,6 +71,7 @@ internal fun SideChatBottomSheet(
             if (reply != null) TextButton(onClick = { onInsert(reply) }) { Text(stringResource(R.string.side_insert)) }
             val error = if (ack != null && !ack.ok) ack.error ?: stringResource(R.string.command_declined) else thread?.lastError
             if (error != null) Text(errorText(error), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (needsReview) Text(stringResource(R.string.side_review_draft), color = skin.inkMuted, style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(question, { question = it }, Modifier.weight(1f), maxLines = 4,
                     readOnly = command != null && ack == null,
@@ -82,7 +85,7 @@ internal fun SideChatBottomSheet(
                         Icon(Icons.Default.Stop, stringResource(R.string.stop))
                     }
                 } else {
-                    FilledIconButton(onClick = { studio.sendSideQuestion(question) }, enabled = usable && idle && question.isNotBlank()) {
+                    FilledIconButton(onClick = { studio.sendSideQuestion(question) }, enabled = usable && idle && !needsReview && question.isNotBlank()) {
                         Icon(Icons.Default.ArrowUpward, stringResource(R.string.send))
                     }
                 }

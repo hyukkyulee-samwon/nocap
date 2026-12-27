@@ -35,6 +35,12 @@ import com.nocap.mobile.core.PairingInvite
 import com.nocap.mobile.core.PairingUriParser
 import kotlinx.coroutines.launch
 
+// Keep the fallback form on screen if the service restores the Mac after typing starts.
+internal fun SessionUi.manualPairingEdit(open: () -> Unit, edit: (String) -> Unit): (String) -> Unit = { value ->
+    if (!openPairing) open()
+    edit(value)
+}
+
 @Composable
 fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapViewModel) {
     val context = LocalContext.current
@@ -52,8 +58,6 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
     var error by rememberSaveable(session.invite) { mutableStateOf<String?>(null) }
     var manual by rememberSaveable { mutableStateOf(false) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
-    // A parsed invite waiting for the user to confirm replacing the current pairing.
-    var replacing by remember { mutableStateOf<PairingInvite?>(null) }
     val editable = !session.busy
     val reconnected = session.paired && session.openPairing && connectionStatus == "connected"
     val scanCancelled = stringResource(R.string.scan_cancelled)
@@ -62,7 +66,7 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
 
     fun pair(invite: PairingInvite) {
         error = null
-        if (session.paired) replacing = invite else studio.pairAndConnect(invite, device)
+        studio.pairAndConnect(invite, device)
     }
 
     fun applyPairingLink(value: String) {
@@ -163,7 +167,8 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
                 AnimatedVisibility(visible = manual) {
                     InstrumentWell(spacing = 10.dp) {
                         // Shown as typed: a masked link cannot be checked, and its code works only once.
-                        OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.pairing_link)) },
+                        OutlinedTextField(link, session.manualPairingEdit(studio::openPairing) { link = it }, Modifier.fillMaxWidth(),
+                            label = { Text(stringResource(R.string.pairing_link)) },
                             placeholder = { Text("nocap://pair?…") }, singleLine = true, enabled = editable,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                             trailingIcon = {
@@ -172,13 +177,13 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
                                 }) { Text(stringResource(R.string.use_link)) }
                             })
                         HorizontalDivider(Modifier.padding(vertical = 2.dp))
-                        OutlinedTextField(endpoint, { endpoint = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        OutlinedTextField(endpoint, session.manualPairingEdit(studio::openPairing) { endpoint = it }, Modifier.fillMaxWidth(), singleLine = true,
                             label = { Text(stringResource(R.string.mac_endpoint)) }, placeholder = { Text("https://….trycloudflare.com") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false), enabled = editable)
-                        OutlinedTextField(code, { code = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        OutlinedTextField(code, session.manualPairingEdit(studio::openPairing) { code = it }, Modifier.fillMaxWidth(), singleLine = true,
                             label = { Text(stringResource(R.string.pairing_code)) }, visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), enabled = editable)
-                        OutlinedTextField(device, { device = it }, Modifier.fillMaxWidth(), singleLine = true,
+                        OutlinedTextField(device, session.manualPairingEdit(studio::openPairing) { device = it }, Modifier.fillMaxWidth(), singleLine = true,
                             label = { Text(stringResource(R.string.device_name)) }, enabled = editable)
                         InstrumentKey(primary = true, modifier = Modifier.fillMaxWidth(), enabled = editable && endpoint.isNotBlank() &&
                             code.isNotBlank() && device.isNotBlank(), onClick = {
@@ -204,15 +209,14 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(12.dp))
     }
 
-    replacing?.let { invite ->
-        AlertDialog(onDismissRequest = { replacing = null }, title = { Text(stringResource(R.string.replace_pairing_title)) },
-            text = { Text(stringResource(R.string.replace_pairing_body)) },
+    session.replacement?.let { invite ->
+        AlertDialog(onDismissRequest = studio::cancelReplacement, title = { Text(stringResource(R.string.replace_pairing_title)) },
+            text = { Text(stringResource(R.string.replace_pairing_body) + "\n\n" + invite.endpoint) },
             confirmButton = {
-                InstrumentKey(primary = true, onClick = {
-                    replacing = null
-                    studio.pairAndConnect(invite, device)
+                InstrumentKey(primary = true, enabled = editable && session.paired, onClick = {
+                    studio.pairAndConnect(invite, device, confirmed = true)
                 }) { Text(stringResource(R.string.replace_pairing_action)) }
             },
-            dismissButton = { TextButton(onClick = { replacing = null }) { Text(stringResource(R.string.cancel)) } })
+            dismissButton = { TextButton(onClick = studio::cancelReplacement) { Text(stringResource(R.string.cancel)) } })
     }
 }

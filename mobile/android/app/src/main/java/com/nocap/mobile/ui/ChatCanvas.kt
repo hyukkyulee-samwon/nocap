@@ -15,6 +15,7 @@ import android.util.LruCache
 import android.widget.MediaController
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -165,6 +166,7 @@ internal fun ChatCanvas(
     externalWorking: Boolean = false, externalActivity: String? = null,
     showWorkingFooter: Boolean = true, live: Boolean = true,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
+    nativePreview: Boolean = false,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rowMemory = remember { RowMemory() }
@@ -184,11 +186,8 @@ internal fun ChatCanvas(
         threadStatus in setOf("running", "in_progress", "inprogress", "stopping", "starting", "initializing")
     val isWorking = live && (threadWorking || externalWorking)
     val planTurnId = if (isWorking) activeTurnId ?: latestTurnId else latestTurnId
-    val fallbackPlan = remember(snapshot?.latestPlan, rows, planTurnId) {
-        val plan = snapshot?.latestPlan.orEmpty()
-        plan.takeUnless { rows.any { group ->
-            group.any { it.kind == "plan" && it.planSteps.isNotEmpty() && it.turnId == planTurnId }
-        } }.orEmpty()
+    val fallbackPlan = remember(snapshot?.latestPlan, rows, planTurnId, nativePreview) {
+        fallbackPlanSteps(snapshot?.latestPlan.orEmpty(), rows, planTurnId, nativePreview)
     }
     val streamingReply = StreamingReply(
         active = isWorking && (activeTurnId != null || snapshot?.thread?.status in setOf("running", "needs_approval", "stopping")),
@@ -317,6 +316,12 @@ internal fun ChatCanvas(
 
 private val ChatItem.isFromUser get() = kind == "message" && role == "user"
 
+/** Native transcripts keep the last plan even after a later turn has started. */
+internal fun fallbackPlanSteps(plan: List<PlanStep>, rows: List<List<ChatItem>>, turnId: String?, nativePreview: Boolean): List<PlanStep> =
+    plan.takeUnless { rows.any { group ->
+        group.any { it.kind == "plan" && it.planSteps.isNotEmpty() && (it.turnId == turnId || (nativePreview && it.planSteps == plan)) }
+    } }.orEmpty()
+
 /** Hands back the same list instance for every row that did not change, so Compose skips it while another row streams. */
 private class RowMemory {
     private var rows: Map<String, List<ChatItem>> = emptyMap()
@@ -353,7 +358,6 @@ internal data class TurnChangedFile(
 
 /** Works out which files each finished turn changed, for the card that closes it. */
 internal object TurnChangedFilesRules {
-    private val notApplied = setOf("failed", "error", "declined", "denied", "rejected")
     // Titles a harness gives a change without naming its file.
     private val genericTitles = setOf("file", "files", "file change", "file changes", "change", "changes", "diff", "edit", "update",
         "write", "patch", "apply_patch", "변경", "수정", "편집")
@@ -363,9 +367,9 @@ internal object TurnChangedFilesRules {
     private val diffOpenings = listOf("diff --git ", "--- ", "+++ ", "@@ ")
 
     private class Edit(val path: String, val diff: String) {
-        private val summary = DiffRules.summarize(diff)
-        val added = summary.added
-        val removed = summary.removed
+        private val summary by lazy { DiffRules.summarize(diff) }
+        val added get() = summary.added
+        val removed get() = summary.removed
         /** The changed lines that tell one edit from another. Blank lines and lone braces turn up in any of them. */
         val telling by lazy {
             diff.split('\n').filterIndexed { index, line ->
@@ -382,7 +386,7 @@ internal object TurnChangedFilesRules {
 
     /** The files changed by [items], one turn's worth, in the order the turn first touched them. */
     fun extractFromItems(items: List<ChatItem>): List<TurnChangedFile> {
-        val changes = items.filter { it.status?.lowercase() !in notApplied }.flatMap { item -> edits(item).map { item.kind to it } }
+        val changes = items.filter(ChangeRules::isChange).flatMap { item -> edits(item).map { item.kind to it } }
         val wholes = changes.filter { it.first == "diff" }.map { it.second }
         val steps = changes.filter { it.first != "diff" }.map { it.second }
         // A harness can send the whole turn as one more diff. On top of the edits it sums up, it would count their lines twice.
@@ -437,31 +441,54 @@ internal object TurnChangedFilesRules {
             .mapNotNull { turn -> extract(turn.items).takeIf { it.isNotEmpty() }?.let { turn.end to it } }.toMap()
     }
 
-    /** The files one item changed. They are named in its diff, else in its metadata, else only in its title. */
-    private fun edits(item: ChatItem): List<Edit> {
-        if (item.kind != "file_change" && item.kind != "diff" && item.kind != "tool_call") return emptyList()
-        val patch = (ChangeRules.diff(item) ?: ToolCallRules.itemDiff(item))?.takeIf(String::isNotBlank)
-        if (patch == null && !ChangeRules.isChange(item)) return emptyList()
-        val named = patch != null && DiffRules.summarize(patch).files.isNotEmpty()
-        if (!named) {
-            val listed = listedEdits(item.metadata)
-            // The diff of a single file may sit on the item instead of beside the file's path.
-            listed.singleOrNull()?.let { if (it.diff.isBlank() && patch != null) return listOf(Edit(it.path, patch)) }
-            if (listed.isNotEmpty()) return listed
+    /** The inline patch and drawer use the same marked file bodies as the closing card. */
+    fun displayPatch(metadata: JsonElement?, patch: String?): String? {
+        val edits = listedEdits(metadata, patch).filter { it.diff.isNotBlank() }
+        if (edits.isEmpty()) return patch
+        return buildString {
+            for ((index, edit) in edits.withIndex()) {
+                if (index > 0 && last() != '\n') append('\n')
+                if (!edit.diff.startsWith("--- ") && !edit.diff.startsWith("diff --git ")) {
+                    append("--- a/${edit.path}\n+++ b/${edit.path}\n")
+                }
+                append(edit.diff)
+            }
         }
-        val fallback = if (named) null else pathOf(item)
+    }
+
+    private fun edits(item: ChatItem): List<Edit> {
+        val patch = if (item.kind == "tool_call") ChangeRules.diff(item).takeIf(String::isNotBlank) else ToolCallRules.fileDiff(item)
+        val listed = listedEdits(item.metadata, patch)
+        if (listed.isNotEmpty()) return listed
+        val fallback = if (patch != null && DiffRules.summarize(patch).files.isNotEmpty()) null else pathOf(item)
         if (patch == null) return listOfNotNull(fallback?.let { Edit(it, "") })
         return DiffRules.files(patch, fallback).mapNotNull { (path, part) ->
             (normalize(path) ?: normalize(DiffRules.summarize(part).files.firstOrNull()) ?: fallback)?.let { Edit(it, part) }
         }
     }
 
-    /** The `changes` in a file change's metadata: a path and a diff for each file. */
-    private fun listedEdits(metadata: JsonElement?): List<Edit> =
-        ((metadata as? JsonObject)?.get("changes") as? JsonArray).orEmpty().mapNotNull { entry ->
-            val change = entry as? JsonObject ?: return@mapNotNull null
-            normalize(change.stringAt("path"))?.let { Edit(it, markedDiff(change)) }
+    /** Match each Codex body to its joined patch once. Either side may be missing a path or a body. */
+    private fun listedEdits(metadata: JsonElement?, patch: String?): List<Edit> {
+        val changes = (metadata as? JsonObject)?.get("changes") as? JsonArray ?: return emptyList()
+        if (changes.isEmpty()) return emptyList()
+        val joined = patch?.let { DiffRules.files(it) }.orEmpty().mapNotNullTo(ArrayList<Edit>()) { (path, part) ->
+            normalize(path)?.let { Edit(it, part) }
         }
+        val unnamed = patch?.takeIf { changes.size == 1 && joined.isEmpty() }
+        val listed = changes.mapNotNull { entry ->
+            val change = entry as? JsonObject ?: return@mapNotNull null
+            val body = markedDiff(change)
+            val path = normalize(change.stringAt("path")) ?: normalize(DiffRules.summarize(body).files.singleOrNull())
+                ?: return@mapNotNull null
+            val match = joined.firstOrNull { it.path == path } ?: joined.singleOrNull {
+                (path.startsWith('/') != it.path.startsWith('/') && sameFile(it.path, path)) ||
+                    it.diff.startsWith("--- $path\n+++ $path\n")
+            }
+            if (match != null) joined.remove(match)
+            Edit(path, body.ifBlank { match?.diff ?: unnamed.orEmpty() })
+        }
+        return listed + joined
+    }
 
     /** Codex sends a file it added or deleted as bare text. With a mark on every line it counts and reads like any other diff. */
     private fun markedDiff(change: JsonObject): String {
@@ -894,35 +921,22 @@ private fun ImageAttachmentView(
     val file = state?.first
     val thumb = state?.second
     val shape = RoundedCornerShape(10.dp)
-    if (thumb != null) {
-        Box(
-            Modifier
-                .clip(shape)
-                .border(1.dp, skin.cardBorder, shape)
-                .clickable { showLightbox = true },
-        ) {
-            Image(
+    // A late download must not move the reply below this message or shift a reader's scroll position.
+    Box(Modifier.size(width = 260.dp, height = 220.dp), contentAlignment = Alignment.Center) {
+        when {
+            thumb != null -> Image(
                 bitmap = thumb.asImageBitmap(),
                 contentDescription = att.name,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .widthIn(min = 120.dp, max = 260.dp)
-                    .heightIn(min = 90.dp, max = 220.dp),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().clip(shape).background(skin.chip)
+                    .border(1.dp, skin.cardBorder, shape).clickable { showLightbox = true },
             )
-        }
-    } else if (state == null) {
-        Surface(
-            modifier = Modifier.size(width = 180.dp, height = 110.dp),
-            shape = shape,
-            color = skin.chip,
-            border = BorderStroke(1.dp, skin.chipBorder),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
+            state == null -> Box(Modifier.fillMaxSize().clip(shape).background(skin.chip)
+                .border(1.dp, skin.chipBorder, shape), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = skin.accentInk)
             }
+            else -> FileAttachmentCard(att, skin, loadAttachment)
         }
-    } else {
-        FileAttachmentCard(att, skin, loadAttachment)
     }
 
     if (showLightbox && file != null) {
@@ -1511,7 +1525,7 @@ internal object MarkdownImageRules {
                     text = afterListMark(markdown, text, end) ?: break
                     listed = true
                 }
-                fence = fenceAt(markdown, text, end, quotes)
+                fence = fenceAt(markdown, text, end, quotes, listed)
                 val kind = when {
                     fence != null -> LineKind.Fence
                     text >= end -> if (listed) LineKind.Text else LineKind.Blank
@@ -1538,12 +1552,12 @@ internal object MarkdownImageRules {
         return i
     }
 
-    private fun fenceAt(markdown: String, at: Int, end: Int, quotes: Int): Fence? {
-        if (at >= end || markdown[at] !in "`~") return null
-        val length = runAt(markdown, at, end)
-        // More backticks further along make it code within a line.
-        val inline = markdown[at] == '`' && markdown.indexOf('`', at + length) in 0 until end
-        return if (length < 3 || inline) null else Fence(markdown[at], length, quotes)
+    private fun fenceAt(markdown: String, at: Int, end: Int, quotes: Int, listed: Boolean): Fence? {
+        val checkbox = if (listed) Markdown.taskAt(markdown, at) else null
+        val start = at + (checkbox?.value?.length ?: 0)
+        if (start >= end || (checkbox == null && markdown[start] !in "`~")) return null
+        val mark = Markdown.openingFence(markdown.substring(start, end))?.groupValues?.get(2) ?: return null
+        return Fence(mark[0], mark.length, quotes)
     }
 
     private fun images(markdown: String, lines: List<Line>): List<Found> {
@@ -2177,11 +2191,16 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolea
     }
 }
 
+@StringRes
+internal fun changeLabelRes(style: StepStyle, status: String?): Int? =
+    unsuccessfulStatusRes(status) ?: R.string.history_edited.takeIf { style == StepStyle.Inline }
+
 /** A change in the active skin's form. [treeVerb] is Claude Code's word for it: "Update" for an edit, "Write" for a new file. */
 @Composable
 private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, isWorking: Boolean, treeVerb: String = "Update") {
+    val label = changeLabelRes(skin.stepStyle, status)?.let { stringResource(it) }
     when (skin.stepStyle) {
-        StepStyle.Inline -> ChatCard(skin) { DiffView(diff, title, verb = stringResource(R.string.history_edited)) }
+        StepStyle.Inline, StepStyle.Card -> ChatCard(skin) { DiffView(diff, title, verb = label) }
         StepStyle.Tree -> {
             val summary = remember(diff) { DiffRules.summarize(diff) }
             val file = when (summary.files.size) {
@@ -2190,11 +2209,10 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
                 else -> pluralStringResource(R.plurals.diff_files, summary.files.size, summary.files.size)
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                TreeStep(skin, treeVerb, file, status ?: "completed", "+${summary.added} −${summary.removed}", null, {}, isWorking) {}
+                TreeStep(skin, treeVerb, file, status ?: "completed", label ?: "+${summary.added} −${summary.removed}", null, {}, isWorking) {}
                 Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffView(diff, title) } }
             }
         }
-        StepStyle.Card -> ChatCard(skin) { DiffView(diff, title) }
     }
 }
 

@@ -68,6 +68,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -108,6 +109,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 
 data class QuotasUiState(
@@ -130,6 +132,21 @@ data class QuotasUiState(
     val notifyBankedResetReminder: Boolean = true,
     val bankedResetReminderMinutes: List<Int> = BankedResetReminderRules.DEFAULT_LEAD_MINUTES,
     val nextBankedResetReminderAtMs: Long? = null,
+)
+
+internal fun QuotasUiState.withoutPairing(confirmedRange: String, nextReminderAt: Long?) = copy(
+    nextBankedResetReminderAtMs = nextReminderAt,
+    loading = false,
+    refreshingAll = false,
+    refreshingAccountIds = emptySet(),
+    starting5hKey = null,
+    activatingAccountId = null,
+    switchNotice = null,
+    togglingNotifications = false,
+    range = confirmedRange,
+    quotas = null,
+    fallbackCookOrder = emptyList(),
+    error = null,
 )
 
 /** Legacy callers can ask for a swatch outside composition. Local JVM tests have no Android resources. */
@@ -173,6 +190,13 @@ object QuotasFormatting {
         val next = instant(incoming.generatedAt) ?: return false
         return current?.generatedAt == startedWith || !next.isBefore(latest)
     }
+
+    fun accountPrivacyText(masked: Boolean, korean: Boolean = Locale.getDefault().language == "ko"): Pair<String, String> =
+        if (masked) {
+            if (korean) "계정 이름 가려짐" to "계정 이름 표시" else "Account names hidden" to "Show account names"
+        } else {
+            if (korean) "계정 이름 표시 중" to "계정 이름 가리기" else "Account names visible" to "Mask accounts"
+        }
 
     fun masterAlertText(korean: Boolean = Locale.getDefault().language == "ko"): Pair<String, String> =
         if (korean) "nocap 알림 (Mac · 휴대폰 · 텔레그램)" to
@@ -620,6 +644,35 @@ private fun PillSelect(text: String, selected: Boolean, accent: Color? = null, o
     }
 }
 
+internal fun QuotasUiState.overviewOrder(): List<RemoteBurnRecommendation> =
+    (quotas?.recommendations ?: fallbackCookOrder.map {
+        RemoteBurnRecommendation(
+            rank = it.rank.toInt(),
+            accountId = it.accountId,
+            provider = it.provider,
+            providerName = quotaServiceName(it.provider),
+            label = it.label,
+            tierLabel = it.tierLabel,
+            weeklyRemaining = it.weeklyRemaining,
+            sessionRemaining = it.sessionRemaining,
+            session5hMode = it.session5hMode,
+        )
+    }).sortedBy { it.rank }
+
+internal fun List<RemoteBurnRecommendation>.nextEligible() =
+    filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }
+
+internal const val QUOTA_REFRESH_INTERVAL_MS = 30_000L
+
+// Each STARTED collection checks immediately, even when keep-alive retained the connection.
+internal fun quotaTicks(online: Boolean, pause: suspend (Long) -> Unit = { delay(it) }, checkFreshness: () -> Long) = flow {
+    while (true) {
+        val intervalMs = if (online) checkFreshness() else QUOTA_REFRESH_INTERVAL_MS
+        emit(Instant.now())
+        pause(intervalMs)
+    }
+}
+
 @Composable
 fun QuotasScreen(
     ui: QuotasUiState,
@@ -633,7 +686,7 @@ fun QuotasScreen(
     onChangeRange: (String) -> Unit,
     onTogglePrivacy: () -> Unit,
     onToggleMacNotifications: (Boolean) -> Unit,
-    onUpdateMobileAlertPrefs: (notifyDone: Boolean, notifyReset: Boolean, keepAlive: Boolean) -> Unit,
+    onUpdateMobileAlertPrefs: (notifyDone: Boolean?, notifyReset: Boolean?, keepAlive: Boolean?) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     modifier: Modifier = Modifier,
     onUpdateBankedResetReminder: (enabled: Boolean, minutes: List<Int>) -> Unit = { _, _ -> },
@@ -642,36 +695,21 @@ fun QuotasScreen(
     onToggleBankedReminderMinute: ((Int) -> Unit)? = null,
     onAddBankedReminderMinute: ((Int) -> Unit)? = null,
     linkVersion: Int = 0,
+    onCheckFreshness: () -> Long = { QUOTA_REFRESH_INTERVAL_MS },
 ) {
     val quotas = ui.quotas
     val lifecycleOwner = LocalLifecycleOwner.current
-    val now by produceState(Instant.now(), lifecycleOwner) {
+    val checkFreshness by rememberUpdatedState(onCheckFreshness)
+    val now by produceState(Instant.now(), lifecycleOwner, online) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (true) {
-                value = Instant.now()
-                delay(30_000)
-            }
+            quotaTicks(online) { checkFreshness() }.collect { value = it }
         }
     }
     val accounts = quotas?.accounts.orEmpty()
     val byId = remember(accounts) { accounts.associateBy { it.id } }
     val timeline = remember(quotas?.timeline, accounts) { quotas?.let(::timelineWithWindows).orEmpty() }
     val order = remember(quotas?.recommendations, ui.fallbackCookOrder) {
-        quotas?.recommendations.orEmpty().ifEmpty {
-            ui.fallbackCookOrder.map {
-                RemoteBurnRecommendation(
-                    rank = it.rank.toInt(),
-                    accountId = it.accountId,
-                    provider = it.provider,
-                    providerName = quotaServiceName(it.provider),
-                    label = it.label,
-                    tierLabel = it.tierLabel,
-                    weeklyRemaining = it.weeklyRemaining,
-                    sessionRemaining = it.sessionRemaining,
-                    session5hMode = it.session5hMode,
-                )
-            }
-        }.sortedBy { it.rank }
+        ui.overviewOrder()
     }
     val ranks = remember(order) { order.associate { it.accountId to it.rank } }
     val legacyActive = remember(ui.fallbackCookOrder) { ui.fallbackCookOrder.filter { it.isActiveLocal }.map { it.accountId }.toSet() }
@@ -775,10 +813,15 @@ fun QuotasScreen(
                     Icon(Icons.Default.Refresh, tr("전체 새로고침", "Refresh all"), Modifier.size(17.dp), tint = colors.onSurfaceVariant)
                 }
             }
-            IconButton(onClick = onTogglePrivacy, modifier = Modifier.size(32.dp)) {
+            val (privacyState, privacyAction) = QuotasFormatting.accountPrivacyText(ui.privacy)
+            IconToggleButton(
+                checked = ui.privacy,
+                onCheckedChange = { onTogglePrivacy() },
+                modifier = Modifier.size(32.dp).semantics { stateDescription = privacyState },
+            ) {
                 Icon(
                     if (ui.privacy) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                    tr("계정 가리기", "Mask accounts"),
+                    privacyAction,
                     Modifier.size(17.dp),
                     tint = if (ui.privacy) colors.primary else colors.onSurfaceVariant,
                 )
@@ -976,6 +1019,7 @@ private fun OverviewPage(
         val rec = recommendations[account.id]
         val issue = when {
             account.syncFailed -> tr("동기화 실패 · 계정 확인", "Sync failed · Review account")
+            account.subscriptionEnded() -> tr("구독 종료", "Subscription ended")
             rec?.subscriptionCutoffRisk == true || account.bankedResets.any { it.cutoffBySubscription } ->
                 tr("구독 종료 전 리셋권 확인", "Review resets before subscription ends")
             !account.autoRenew && (account.renewalDaysLeft ?: Long.MAX_VALUE) <= 14 ->
@@ -1217,7 +1261,7 @@ private fun AccountsPage(
                 }
             } else {
                 AccountAccordionCard(
-                    acc = acc,
+                    acc = acc.forQuotaDisplay(),
                     rank = ranks[id],
                     expanded = expanded,
                     onToggleExpand = { onToggleExpand(id) },
@@ -1366,10 +1410,7 @@ private fun AccountAccordionCard(
     val tokens = LocalInstrumentTokens.current
     val brand = providerMeterColor(acc.provider, tokens.dark)
     val recommendation = ui.quotas?.recommendations?.firstOrNull { it.accountId == acc.id }
-    val nextAccountId = ui.quotas?.recommendations
-        ?.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }
-        ?.minByOrNull { it.rank }
-        ?.accountId
+    val nextAccountId = ui.quotas?.recommendations?.nextEligible()?.accountId
     val weeklyOnly = acc.isWeeklyOnly()
     val (session, weekly) = primaryWindows(acc, recommendation, now)
     val extra = acc.windows.filter { it !== session && it !== weekly }
@@ -1439,7 +1480,9 @@ private fun AccountAccordionCard(
                         if (acc.bankedResets.isNotEmpty()) {
                             StatusTag(tr("리셋권 ${acc.bankedResets.size}", "+${acc.bankedResets.size}"))
                         }
-                        if (!acc.autoRenew && (acc.renewalDaysLeft ?: Long.MAX_VALUE) <= 14) {
+                        if (acc.subscriptionEnded()) {
+                            StatusTag(tr("구독 종료", "Ended"), AgentInboxStatus.NeedsYou)
+                        } else if (!acc.autoRenew && (acc.renewalDaysLeft ?: Long.MAX_VALUE) <= 14) {
                             StatusTag(tr("종료 ", "Ends ") + QuotasFormatting.dayBadge(acc.renewalDaysLeft ?: 0), AgentInboxStatus.NeedsYou)
                         }
                         if (acc.syncFailed) StatusTag(tr("동기화 오류", "Stale"), AgentInboxStatus.NeedsYou)
@@ -1491,7 +1534,8 @@ private fun AccountAccordionCard(
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (weeklyOnly && acc.provider == Provider.Claude) No5hCapBadge()
-                val renewText = (if (acc.autoRenew) tr("자동 갱신", "Auto-renews") else tr("구독 종료", "Ends")) +
+                val renewText = if (acc.subscriptionEnded()) tr("구독 종료", "Ended")
+                else (if (acc.autoRenew) tr("자동 갱신", "Auto-renews") else tr("구독 종료", "Ends")) +
                     acc.renewalDaysLeft?.let { " ${QuotasFormatting.dayBadge(it)}" }.orEmpty()
                 StatusTag(renewText, if (acc.autoRenew) AgentInboxStatus.Idle else AgentInboxStatus.NeedsYou)
 
@@ -1663,6 +1707,8 @@ private enum class Horizon(val label: String, val hours: Int) {
 private val sessionResetKinds = setOf("session_reset", "five_hour_reset")
 private val resetKinds = sessionResetKinds + setOf("weekly_reset", "global_reset")
 
+internal fun RemoteTimelineEvent.isRecovery() = kind in resetKinds && at.length > 10
+
 private data class Deadline(val event: RemoteTimelineEvent, val time: Instant, val day: Long, val position: Float) {
     val guide get() = event.accountId == null || event.kind == "global_reset" || event.kind == "promo_expiry"
 }
@@ -1681,22 +1727,59 @@ private fun deadlines(events: List<RemoteTimelineEvent>, now: Instant, horizon: 
 
 // Older timelines omit session resets. Use only reset times actually reported by the Mac.
 internal fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent> {
-    val seen = quotas.timeline.filter { it.kind in resetKinds }
-        .map { Triple(it.accountId, it.kind in sessionResetKinds, QuotasFormatting.instant(it.at)?.epochSecond) }
-        .toMutableSet()
+    val seen = mutableSetOf<Triple<String?, Boolean, Long>>()
+    val cutoffs = mutableMapOf<String, Instant>()
+    val ends = mutableMapOf<String, RemoteTimelineEvent>()
+    for (event in quotas.timeline) {
+        val id = event.accountId ?: continue
+        if (event.kind != "subscription_end" || event.at.length <= 10) continue
+        cutoffs[id] = QuotasFormatting.instant(event.at) ?: continue
+        ends[id] = event
+    }
     return buildList {
         for (event in quotas.timeline) {
+            val id = event.accountId
+            if (event.kind == "subscription_end" && id != null && id in ends) continue
+            if (event.kind in resetKinds) {
+                for (timestamp in listOfNotNull(event.at, event.nominalAt)) {
+                    val time = QuotasFormatting.instant(timestamp) ?: continue
+                    seen.add(Triple(event.accountId, event.kind in sessionResetKinds, time.epochSecond))
+                }
+            }
+            if (event.kind == "weekly_reset") {
+                val at = QuotasFormatting.instant(event.at)
+                val end = id?.let(ends::get)
+                if (id != null && end != null && at != null && at >= cutoffs.getValue(id)) {
+                    // The Mac's end value already includes the weekly loss and any forfeited credits.
+                    ends[id] = end.copy(
+                        nominalAt = event.nominalAt ?: event.at,
+                        valueUsd = end.valueUsd ?: event.valueUsd,
+                        remainingPercent = event.remainingPercent,
+                        policyTag = end.policyTag ?: event.policyTag,
+                        policyNote = end.policyNote ?: event.policyNote,
+                    )
+                    continue
+                }
+                if (event.policyTag == "forfeit_on_cancel" || event.policyTag == "forfeited_on_cancel") {
+                    if (id != null && at != null && event.at.length > 10) cutoffs.putIfAbsent(id, at)
+                    add(event.copy(kind = "weekly_expiry"))
+                    continue
+                }
+            }
             // The Mac sends the billing date at noon UTC. Date-only events stay visible all day.
             add(if (event.kind == "renewal") event.copy(at = event.at.substringBefore('T')) else event)
         }
+        addAll(ends.values)
         for (account in quotas.accounts) {
-            if (!account.enabled) continue
+            if (!account.enabled || account.subscriptionEnded()) continue
+            val cutoff = cutoffs[account.id]
             for (window in account.windows) {
                 val session = isPrimary5hWindow(window)
                 if (session && account.isWeeklyOnly()) continue
                 if (!session && !isAggregateWeeklyWindow(window)) continue
                 val at = window.resetsAt ?: continue
                 val time = QuotasFormatting.instant(at) ?: continue
+                if (cutoff != null && time >= cutoff) continue
                 if (at.length == 10 || !seen.add(Triple(account.id, session, time.epochSecond))) continue
                 val kind = if (session) "session_reset" else "weekly_reset"
                 add(RemoteTimelineEvent(
@@ -1712,7 +1795,7 @@ internal fun timelineWithWindows(quotas: RemoteQuotas): List<RemoteTimelineEvent
 @Composable
 private fun markerColor(kind: String): Color = when (kind) {
     "global_reset", "subscription_end" -> colors.error
-    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> amber()
+    "weekly_expiry", "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> amber()
     "renewal" -> StatusColors.ink(AgentInboxStatus.Working, LocalInstrumentTokens.current.dark)
     "weekly_reset", "final_cycle" -> colors.onSurface
     else -> colors.onSurfaceVariant
@@ -1720,7 +1803,7 @@ private fun markerColor(kind: String): Color = when (kind) {
 
 private fun eventGlyph(kind: String): String = when (kind) {
     "global_reset", "subscription_end" -> "■"
-    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> "◆"
+    "weekly_expiry", "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> "◆"
     "renewal" -> "●"
     "final_cycle" -> "▲"
     else -> "○"
@@ -1730,7 +1813,7 @@ private fun markerPriority(kind: String): Int = when (kind) {
     "weekly_reset" -> 0
     "final_cycle" -> 4
     "renewal" -> 1
-    "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> 2
+    "weekly_expiry", "banked_expiry", "credit_expiry", "perk_credit_expiry", "promo_expiry" -> 2
     "subscription_end", "global_reset" -> 3
     else -> 1
 }
@@ -1763,7 +1846,7 @@ private fun DeadlinesPage(
         deadlines(timeline, now, horizon)
             .filter { accounts[it.event.accountId]?.enabled != false }
     }
-    val resets = remember(events) { events.filter { it.event.kind in resetKinds && it.event.at.length > 10 } }
+    val resets = remember(events) { events.filter { it.event.isRecovery() } }
     val haptics = LocalHapticFeedback.current
     fun scrub(position: Float) {
         val previous = playhead
@@ -1818,7 +1901,7 @@ private fun DeadlinesPage(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     LegendItem("▲", eventLabel("final_cycle"), markerColor("final_cycle"))
                     LegendItem("○", tr("5시간·주간 리셋", "5h / weekly reset"), markerColor("weekly_reset"))
-                    LegendItem("◆", tr("리셋권·크레딧 만료", "Expiry"), markerColor("banked_expiry"))
+                    LegendItem("◆", tr("주간 한도·리셋권·크레딧 만료", "Expiry"), markerColor("banked_expiry"))
                     LegendItem("■", tr("구독 종료", "Ends"), markerColor("subscription_end"))
                     LegendItem("●", tr("재결제", "Renewal"), markerColor("renewal"))
                 }
@@ -2018,7 +2101,10 @@ private fun DeadlineLaneTrack(
         Triple(it.position, it.event.kind, if (it.event.id == selectedId) signal else markerColor(it.event.kind))
     }
     val guideMarks = guides.map { it.position to markerColor(it.event.kind) }
-    val weeklyStop = entries.firstOrNull { it.event.kind == "weekly_reset" || it.event.kind == "final_cycle" } ?: entries.first()
+    val weeklyStop = entries.firstOrNull {
+        it.event.kind == "weekly_reset" || it.event.kind == "weekly_expiry" || it.event.kind == "final_cycle" ||
+            (it.event.kind == "subscription_end" && it.event.nominalAt != null)
+    } ?: entries.first()
 
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         // Line 1: Full-width account name (`alice@acme.example` NEVER loses its domain!) + Chevron
@@ -2073,7 +2159,7 @@ private fun DeadlineLaneTrack(
                         drawRect(surfaceBg, Offset(cx - r - 1.dp.toPx(), cy - r - 1.dp.toPx()), Size((r + 1.dp.toPx()) * 2, (r + 1.dp.toPx()) * 2))
                         drawRect(c, Offset(cx - r * 0.8f, cy - r * 0.8f), Size(r * 1.6f, r * 1.6f))
                     }
-                    "banked_expiry", "credit_expiry", "promo_expiry" -> {
+                    "weekly_expiry", "banked_expiry", "credit_expiry", "promo_expiry" -> {
                         val diamond = Path().apply {
                             moveTo(cx, cy - r * 1.15f)
                             lineTo(cx + r * 1.15f, cy)
@@ -2144,7 +2230,7 @@ private fun EventDetailCard(
 ) {
     val event = item.event
     val provider = account?.provider ?: event.provider
-    val weekly = account?.tokenEstimate?.takeIf { event.kind == "weekly_reset" }
+    val weekly = account?.tokenEstimate?.takeIf { event.kind == "weekly_reset" || event.kind == "weekly_expiry" }
     val signal = LocalInstrumentTokens.current.signalOrange
     val amount = valueSummary(event.valueUsd ?: weekly?.remainingWeeklyValueUsd, event.tokens ?: weekly?.remainingWeeklyTokens)
     Surface(
@@ -2164,6 +2250,7 @@ private fun EventDetailCard(
             if (amount != "—") {
                 Caption(tr("기한 내 사용 가능 가치: ", "Value before deadline: ") + amount)
             }
+            if (event.kind == "subscription_end" && event.nominalAt != null) Caption(eventLabel("weekly_expiry"))
             val note = policyText(event.policyTag) ?: event.policyNote?.takeUnless { privacy }
             note?.let { Caption(it) }
             if (note == null && !privacy && event.detail.isNotBlank()) Caption(event.detail)
@@ -2250,12 +2337,7 @@ private fun AnalyticsPage(
                     }
 
                     HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.6f))
-                    InteractiveUsageBarChart(
-                        buckets = analytics.chartBuckets,
-                        periodSubscriptionUsd = analytics.periodSubscriptionUsd,
-                        archiveDays = analytics.archiveDays,
-                        range = analytics.range,
-                    )
+                    InteractiveUsageBarChart(analytics, quotas?.generatedAt)
 
                     Caption(
                         listOfNotNull(
@@ -2456,34 +2538,39 @@ private fun SpendBreakdownCard(
     }
 }
 
+internal fun chartBreakEven(analytics: RemoteUsageAnalytics, generatedAt: String?, bucketDays: Double): Double {
+    if (!analytics.periodSubscriptionUsd.isFinite() || analytics.periodSubscriptionUsd <= 0.0) return 0.0
+    val periodDays = when (analytics.range) {
+        "30d" -> 30.0
+        "90d" -> 90.0
+        "365d" -> 365.0
+        else -> {
+            // archiveDays counts populated dates only. Subscription costs accrue across gaps too.
+            val start = QuotasFormatting.instant(analytics.archiveSince, ZoneOffset.UTC) ?: return 0.0
+            val end = QuotasFormatting.instant(generatedAt, ZoneOffset.UTC) ?: return 0.0
+            QuotasFormatting.calendarDays(start, end, ZoneOffset.UTC).coerceAtLeast(0L) + 1.0
+        }
+    }
+    return analytics.periodSubscriptionUsd / periodDays * bucketDays
+}
+
 @Composable
-private fun InteractiveUsageBarChart(
-    buckets: List<RemoteChartBucket>,
-    periodSubscriptionUsd: Double,
-    archiveDays: Int?,
-    range: String,
-) {
+private fun InteractiveUsageBarChart(analytics: RemoteUsageAnalytics, generatedAt: String?) {
+    val buckets = analytics.chartBuckets
     if (buckets.isEmpty()) {
         Caption(tr("이 기간에 표시할 그래프 데이터가 없습니다.", "No chart buckets for this period."))
         return
     }
-    var selectedKey by rememberSaveable(range) { mutableStateOf<String?>(null) }
+    var selectedKey by rememberSaveable(analytics.range) { mutableStateOf<String?>(null) }
     val index = buckets.indexOfFirst { it.key == selectedKey }.takeIf { it >= 0 } ?: buckets.lastIndex
     val bucket = buckets[index]
 
-    // Accurate daily/weekly break-even calculation based on true period length (never divided by sparse bucket count!)
-    val periodDays = when (range) {
-        "30d" -> 30.0
-        "90d" -> 90.0
-        "365d" -> 365.0
-        else -> (archiveDays?.toDouble() ?: 30.0).coerceAtLeast(1.0)
-    }
     val bucketDays = when (buckets.firstOrNull()?.granularity) {
         "month" -> 30.4375
         "week" -> 7.0
         else -> 1.0
     }
-    val breakEvenPerBucket = if (periodSubscriptionUsd > 0.0) (periodSubscriptionUsd / periodDays) * bucketDays else 0.0
+    val breakEvenPerBucket = chartBreakEven(analytics, generatedAt, bucketDays)
     val peak = remember(buckets, breakEvenPerBucket) {
         niceAxisCeiling(maxOf(buckets.maxOf { it.apiUsd }, breakEvenPerBucket * 1.15))
     }
@@ -2746,6 +2833,7 @@ private fun RoiProgressBody(
 private fun eventLabel(kind: String): String = when (kind) {
     "session_reset", "five_hour_reset" -> tr("5시간 리셋", "5h reset")
     "weekly_reset" -> tr("주간 리셋", "Weekly reset")
+    "weekly_expiry" -> tr("유료 요금제의 주간 한도 만료", "Paid weekly quota expires")
     "banked_expiry" -> tr("리셋권 만료", "Reset expiry")
     "subscription_end" -> tr("구독 종료", "Sub ends")
     "renewal" -> tr("재결제", "Renewal")
@@ -2770,7 +2858,7 @@ private fun AlertSettingsDialog(
     ui: QuotasUiState,
     write: Boolean,
     mac: (Boolean) -> Unit,
-    prefs: (Boolean, Boolean, Boolean) -> Unit,
+    prefs: (Boolean?, Boolean?, Boolean?) -> Unit,
     permission: () -> Unit,
     updateReminder: (Boolean, List<Int>) -> Unit,
     resetReminderMinutes: () -> Unit,
@@ -2796,12 +2884,12 @@ private fun AlertSettingsDialog(
                     tr("작업 완료 · 승인 요청 알림", "Task done & approval alerts"),
                     ui.notifySessionDone,
                     tr("원격 스레드 응답 완료 및 도구 승인 요청", "Turn completion and tool approval requests"),
-                ) { prefs(it, ui.notifyQuotaReset, ui.backgroundKeepAlive) }
+                ) { prefs(it, null, null) }
                 SettingSwitchRow(
                     tr("한도 및 계정 전환 알림", "Quota and account switching alerts"),
                     ui.notifyQuotaReset,
                     tr("5h/주간 리셋, 카운트다운, 리셋권 만료 (뉴스 제외)", "5h/weekly resets, countdowns, banked resets (no news)"),
-                ) { prefs(ui.notifySessionDone, it, ui.backgroundKeepAlive) }
+                ) { prefs(null, it, null) }
                 SettingSwitchRow(
                     tr("화면 잠금 중에도 실시간 알림 유지", "Keep live alerts while locked"),
                     ui.backgroundKeepAlive,
@@ -2810,7 +2898,7 @@ private fun AlertSettingsDialog(
                     } else {
                         tr("꺼짐 (배터리 절약 · 권장) · 앱을 닫으면 15초 후 연결을 종료합니다", "Off (battery saver · recommended) · Disconnects 15s after leaving the app")
                     },
-                ) { prefs(ui.notifySessionDone, ui.notifyQuotaReset, it) }
+                ) { prefs(null, null, it) }
                 BatteryOptimizationButton(backgroundKeepAlive = ui.backgroundKeepAlive)
                 HorizontalDivider(color = colors.outlineVariant)
                 SettingSwitchRow(

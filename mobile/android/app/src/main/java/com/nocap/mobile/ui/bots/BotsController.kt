@@ -85,6 +85,7 @@ data class BotsUiState(
     val dryRunningBotIds: Set<String> = emptySet(),
     val respondingItemIds: Set<String> = emptySet(),
     val loadingRunsBotIds: Set<String> = emptySet(),
+    val failedRunsBotIds: Set<String> = emptySet(),
     val dryRunsByBotId: Map<String, RemoteBotDryRunReport> = emptyMap(),
     val runsByBotId: Map<String, List<RemoteBotRunSummary>> = emptyMap(),
     val selectedSheetBotId: String? = null,
@@ -108,6 +109,7 @@ data class BotsUiState(
 
 internal const val MAX_CACHED_RUN_BOTS = 8
 internal const val ACTIVE_RUN_POLL_INTERVAL_MS = 5_000L
+private const val MAX_DECISION_RETRIES = 2
 
 internal fun putBoundedRunsCache(
     current: Map<String, List<RemoteBotRunSummary>>,
@@ -170,10 +172,16 @@ class BotsController(
     private var credentials: BotsCredentials? = null
     private var generation: Long = 0L
     private var fetchJob: Job? = null
+    private var requestedRevision: ULong? = null
+    private var syncedRevision: ULong? = null
+    private var decisionRetries = 0
     private var tabActive: Boolean = false
     private var activePollJob: Job? = null
-    /** A bot whose run history was asked for before the Mac was reachable. */
+    /** Only one simulation per bot can be in flight. An enabled change invalidates it until completion. */
+    private val validSimulations = mutableSetOf<String>()
+    /** A sheet waiting for the Mac to be reachable or for an older history request to finish. */
     private var runsWantedForBotId: String? = null
+    internal val decisionNotes = mutableStateMapOf<String, String>()
 
     fun setTabActive(active: Boolean) {
         if (tabActive == active) return
@@ -204,11 +212,13 @@ class BotsController(
                 ) {
                     break
                 }
-                refresh(force = false)
-                val openSheetBotId = mutableUi.value.selectedSheetBotId
-                if (openSheetBotId != null && mutableUi.value.selectedSheetTab == BotSheetTab.Runs) {
-                    loadBotRuns(openSheetBotId)
+                // Let the list and a possible running-to-idle transition request the same history read.
+                val sheet = mutableUi.value
+                val id = sheet.selectedSheetBotId
+                if (id != null && sheet.selectedSheetTab == BotSheetTab.Runs && id !in sheet.loadingRunsBotIds) {
+                    runsWantedForBotId = id
                 }
+                refresh(force = false)
             }
         }
     }
@@ -218,15 +228,20 @@ class BotsController(
         if (newPermissions == permissions && newCredentials == prevCreds) return
         val pairingChanged = prevCreds?.deviceId != newCredentials?.deviceId ||
             prevCreds?.bearerToken != newCredentials?.bearerToken
+        if (!newPermissions.online || newCredentials != prevCreds) decisionRetries = 0
         permissions = newPermissions
         credentials = newCredentials
         if (pairingChanged) {
             generation++
+            requestedRevision = null
+            syncedRevision = null
+            validSimulations.clear()
             fetchJob?.cancel()
             activePollJob?.cancel()
             activePollJob = null
             // The first pairing seen has nothing to clear, and a tapped notification may already have set the focus.
             if (prevCreds != null) {
+                decisionNotes.clear()
                 runsWantedForBotId = null
                 mutableUi.value = BotsUiState()
             }
@@ -257,7 +272,6 @@ class BotsController(
         }
         if (decision == null && bot != null) {
             openBotSheet(bot, BotSheetTab.Runs)
-            runsWantedForBotId = bot.takeUnless { permissions.canFetchRuns && credentials != null }
         } else {
             runsWantedForBotId = null
         }
@@ -276,8 +290,9 @@ class BotsController(
     }
 
     /** Opening the tab always asks again: a decision may have been made on the Mac a moment ago. */
-    fun onTabVisible() {
-        refresh(force = false)
+    fun onTabVisible(): Boolean {
+        decisionRetries = 0
+        return refresh(force = false)
     }
 
     fun openBotSheet(botId: String, tab: BotSheetTab = BotSheetTab.Gate) {
@@ -289,12 +304,7 @@ class BotsController(
                 error = null,
             )
         }
-        if (permissions.online) {
-            when (tab) {
-                BotSheetTab.Gate -> if (botId !in mutableUi.value.dryRunsByBotId) dryRunBot(botId, openSheet = false)
-                BotSheetTab.Runs -> loadBotRuns(botId)
-            }
-        }
+        requestSheetData(botId, tab)
     }
 
     fun switchSheetTab(tab: BotSheetTab) {
@@ -305,16 +315,52 @@ class BotsController(
                 runsByBotId = if (tab == BotSheetTab.Runs) touchBoundedRunsCache(it.runsByBotId, botId) else it.runsByBotId,
             )
         }
-        if (permissions.online) {
-            when (tab) {
-                BotSheetTab.Gate -> if (botId !in mutableUi.value.dryRunsByBotId) dryRunBot(botId, openSheet = false)
-                BotSheetTab.Runs -> if (botId !in mutableUi.value.runsByBotId) loadBotRuns(botId)
-            }
+        requestSheetData(botId, tab)
+    }
+
+    private fun requestSheetData(botId: String, tab: BotSheetTab) {
+        runsWantedForBotId = botId.takeIf { tab == BotSheetTab.Runs }
+        when (tab) {
+            BotSheetTab.Gate -> if (botId !in mutableUi.value.dryRunsByBotId) dryRunBot(botId, openSheet = false)
+            BotSheetTab.Runs -> loadWantedRuns()
         }
     }
 
+    private fun loadWantedRuns() {
+        val id = runsWantedForBotId ?: return
+        val ui = mutableUi.value
+        if (!permissions.canFetchRuns || credentials == null || id in ui.loadingRunsBotIds) return
+        runsWantedForBotId = null
+        if (ui.selectedSheetBotId == id && ui.selectedSheetTab == BotSheetTab.Runs) loadBotRuns(id)
+    }
+
     fun closeBotSheet() {
+        runsWantedForBotId = null
         mutableUi.update { it.copy(selectedSheetBotId = null) }
+    }
+
+    /** Runs in the foreground effect, so going offline or leaving the foreground stops retries. */
+    internal suspend fun refreshForDecisionRevision(
+        revision: ULong?,
+        initialDelayMs: Long = 1_000L,
+        openingTab: Boolean = false,
+    ) {
+        val gen = generation
+        if (requestedRevision != revision) decisionRetries = 0
+        requestedRevision = revision
+        val started = if (openingTab) onTabVisible() else refresh()
+        if (!started || revision == null) return
+        // Foreground and alert changes still get one read, but share the same retry budget.
+        fun outstanding() = gen == generation && permissions.canFetchBots &&
+            (!openingTab || tabActive) &&
+            requestedRevision == revision && syncedRevision != revision && decisionRetries < MAX_DECISION_RETRIES
+        while (true) {
+            fetchJob?.join()
+            if (!outstanding()) return
+            delay(initialDelayMs shl decisionRetries)
+            if (!outstanding()) return
+            if (refresh(force = false)) decisionRetries++
+        }
     }
 
     /** [keepError] leaves the banner up when the refresh is itself the reaction to that error. */
@@ -339,13 +385,20 @@ class BotsController(
                 )
                 decoded.copy(snapshot = decoded.snapshot?.sanitized())
             }
-            if (gen != generation) return@launch
+            if (!isActive || gen != generation) return@launch
             if (reply.ok && reply.snapshot != null) {
                 val previous = mutableUi.value.snapshot
                 val sanitized = reply.snapshot.copy(
                     bots = reuseUnchanged(previous?.bots, reply.snapshot.bots) { it.id },
                     needsYou = reuseUnchanged(previous?.needsYou, reply.snapshot.needsYou) { it.id },
                 )
+                val changed = if (previous?.bots === sanitized.bots ||
+                    (mutableUi.value.dryRunsByBotId.isEmpty() && validSimulations.isEmpty())
+                ) emptyList() else {
+                    val enabled = sanitized.bots.associate { it.id to it.enabled }
+                    previous?.bots.orEmpty().filter { it.enabled != enabled[it.id] }.map { it.id }
+                }
+                validSimulations.removeAll(changed)
                 mutableUi.update { cur ->
                     val autoTab = if (cur.snapshot == null && sanitized.effectivePendingNeedsYouCount > 0 && sanitized.bots.isEmpty()) {
                         BotsSubTab.NeedsYou
@@ -354,6 +407,7 @@ class BotsController(
                         loading = false,
                         refreshing = false,
                         snapshot = sanitized,
+                        dryRunsByBotId = if (changed.isEmpty()) cur.dryRunsByBotId else cur.dryRunsByBotId - changed,
                         subTab = autoTab,
                         error = cur.error.takeIf { keepError },
                         focusedNeedsYouId = cur.focusedNeedsYouId?.takeIf { id -> sanitized.needsYou.any { it.id == id } },
@@ -362,17 +416,25 @@ class BotsController(
                 }
                 // The Mac may send fewer items than it counts. A missing one is only resolved if the list is whole.
                 val pendingIds = sanitized.pendingItems.mapTo(HashSet()) { it.id }
-                if (pendingIds.size >= sanitized.pendingNeedsYouCount) onPendingNeedsYou(pendingIds, requestedAtMs)
-                runsWantedForBotId?.let {
-                    runsWantedForBotId = null
-                    if (mutableUi.value.selectedSheetBotId == it) loadBotRuns(it)
+                if (pendingIds.size >= sanitized.pendingNeedsYouCount) {
+                    syncedRevision = requestedRevision
+                    onPendingNeedsYou(pendingIds, requestedAtMs)
                 }
+                val sheet = mutableUi.value
+                val bot = sheet.selectedSheetBot
+                if (sheet.selectedSheetTab == BotSheetTab.Runs && bot != null && bot.statusKind != BotStatusKind.Running &&
+                    previous?.bots?.any { it.id == bot.id && it.statusKind == BotStatusKind.Running } == true
+                ) {
+                    runsWantedForBotId = bot.id
+                }
+                loadWantedRuns()
             } else {
+                if (tabActive && mutableUi.value.activeRunCount > 0) loadWantedRuns()
                 mutableUi.update {
                     it.copy(
                         loading = false,
                         refreshing = false,
-                        error = reply.error ?: "invalid_response",
+                        error = it.error.takeIf { keepError } ?: reply.error ?: "invalid_response",
                     )
                 }
             }
@@ -387,7 +449,13 @@ class BotsController(
         if (botId in mutableUi.value.loadingRunsBotIds) return false
         val gen = generation
         val clamped = limit.coerceIn(1, 50)
-        mutableUi.update { it.copy(loadingRunsBotIds = it.loadingRunsBotIds + botId, error = null) }
+        mutableUi.update {
+            it.copy(
+                loadingRunsBotIds = it.loadingRunsBotIds + botId,
+                failedRunsBotIds = it.failedRunsBotIds - botId,
+                error = null,
+            )
+        }
         scope.launch {
             val reply = decodeCall(RemoteBotRunsReply(error = "invalid_response")) {
                 val decoded = WireJson.decodeFromString<RemoteBotRunsReply>(
@@ -408,10 +476,12 @@ class BotsController(
                 mutableUi.update {
                     it.copy(
                         loadingRunsBotIds = it.loadingRunsBotIds - botId,
+                        failedRunsBotIds = it.failedRunsBotIds + botId,
                         error = reply.error ?: "invalid_response",
                     )
                 }
             }
+            loadWantedRuns()
         }
         return true
     }
@@ -428,6 +498,8 @@ class BotsController(
         }
         if (botId in mutableUi.value.dryRunningBotIds) return false
         val gen = generation
+        validSimulations.add(botId)
+        val enabled = mutableUi.value.bots.firstOrNull { it.id == botId }?.enabled
         mutableUi.update { it.copy(dryRunningBotIds = it.dryRunningBotIds + botId, error = null) }
         scope.launch {
             val reply = decodeCall(RemoteBotDryRunReply(error = "invalid_response")) {
@@ -436,11 +508,16 @@ class BotsController(
                 )
             }
             if (gen != generation) return@launch
-            if (reply.ok && reply.dryRun != null) {
+            if (!validSimulations.remove(botId)) {
+                mutableUi.update { it.copy(dryRunningBotIds = it.dryRunningBotIds - botId) }
+            } else if (reply.ok && reply.dryRun != null) {
                 mutableUi.update {
+                    // A simulation started before a toggle can finish after it.
+                    val current = it.bots.firstOrNull { bot -> bot.id == botId }?.enabled
                     it.copy(
                         dryRunningBotIds = it.dryRunningBotIds - botId,
-                        dryRunsByBotId = it.dryRunsByBotId + (botId to reply.dryRun),
+                        dryRunsByBotId = if (current == enabled) it.dryRunsByBotId + (botId to reply.dryRun)
+                            else it.dryRunsByBotId,
                     )
                 }
             } else {
@@ -506,12 +583,31 @@ class BotsController(
                 refresh(force = true)
             } else {
                 val reason = reply.denyReason ?: reply.error ?: "blocked_by_gate"
+                val conflict = reply.error == "already_running" || reply.error == "concurrency_limited"
+                val denied = reply.bot != null || reply.dryRun?.admitted == false ||
+                    reply.denyReason != null || reply.error == "blocked_by_gate"
+                // reuseUnchanged retains the row instance until a refresh or mutation changes this bot.
+                val current = mutableUi.value.bots.firstOrNull { it.id == botId }
+                val stale = current !== knownBot
+                val deniedBot = reply.bot?.takeIf { it.id == botId && !stale && current != null }?.sanitized()
+                if (deniedBot != null && deniedBot.enabled != current?.enabled) validSimulations.remove(botId)
                 mutableUi.update { cur ->
                     cur.copy(
                         triggeringBotIds = cur.triggeringBotIds - botId,
-                        dryRunsByBotId = updatedDryRuns,
+                        dryRunsByBotId = if (stale) cur.dryRunsByBotId else updatedDryRuns,
+                        snapshot = if (deniedBot == null) cur.snapshot else cur.snapshot?.copy(
+                            bots = cur.bots.map { if (it.id == botId) deniedBot else it },
+                        ),
                         error = reason,
                     )
+                }
+                syncActiveRunPolling()
+                if (conflict || (denied && (deniedBot == null || fetchJob?.isActive == true))) {
+                    if (!refresh(force = true, keepError = true)) {
+                        // Going offline keeps the pairing, but the older list still has to be discarded.
+                        fetchJob?.cancel()
+                        mutableUi.update { it.copy(loading = false, refreshing = false) }
+                    }
                 }
             }
         }
@@ -545,6 +641,7 @@ class BotsController(
             if (gen != generation) return@launch
             if (reply.ok) {
                 val confirmed = reply.enabled ?: enabled
+                validSimulations.remove(botId)
                 mutableUi.update { cur ->
                     val updatedSnapshot = cur.snapshot?.let { snap ->
                         val nextBots = snap.bots.map { existing ->
@@ -562,6 +659,7 @@ class BotsController(
                     cur.copy(
                         togglingBotIds = cur.togglingBotIds - botId,
                         snapshot = updatedSnapshot,
+                        dryRunsByBotId = cur.dryRunsByBotId - botId,
                         notice = toggledNotice?.let { BotNotice(it) },
                         error = null,
                     )
@@ -606,6 +704,7 @@ class BotsController(
             }
             if (gen != generation) return@launch
             if (reply.ok) {
+                if (decisionNotes[itemId] == note) decisionNotes.remove(itemId)
                 val updatedItem = reply.item?.sanitized()
                 mutableUi.update { cur ->
                     val updatedSnapshot = cur.snapshot?.let { snap ->
@@ -663,6 +762,8 @@ internal fun botsCredentials(record: PairingRecord?, state: MobileUiState): Bots
     return BotsCredentials(record.deviceId, candidates.joinToString("\n"), record.bearerToken)
 }
 
+internal val MobileUiState.botRefreshKey get() = alertHead to botDecisionRevision
+
 /**
  * Keeps the view model's `BotsController` synchronized with the active paired Mac link
  * and live 3-way `(online, allowWrite, allowApprovals)` permissions, and refreshes it on returning to the foreground.
@@ -689,9 +790,9 @@ fun rememberBotsController(
     SideEffect {
         controller.syncEnvironment(permissions, credentials)
     }
-    LaunchedEffect(online, started, credentials?.deviceId, state.alertHead?.seq) {
+    LaunchedEffect(online, started, credentials, state.botRefreshKey) {
         if (online && started && credentials != null) {
-            controller.refresh(force = true)
+            controller.refreshForDecisionRevision(state.botDecisionRevision)
         }
     }
     return controller

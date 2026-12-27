@@ -13,13 +13,17 @@ object NativeCore {
     @JvmStatic external fun nativePair(endpoint: String, inviteCode: String, deviceName: String): String
     // Pairs while cryptographically proving possession of an existing bearer so Mac replaces the old device row.
     @JvmStatic external fun nativePairReplacing(endpoint: String, inviteCode: String, deviceName: String, replaceBearer: String): String
-    @JvmStatic external fun nativeSendCommand(handle: Long, commandJson: String): Boolean
+    // Empty on success, a rejection code on failure. A missing JNI result never confirms a send.
+    @JvmStatic external fun nativeSendCommand(handle: Long, commandJson: String): String?
     @JvmStatic external fun nativeSelectThread(handle: Long, threadId: String)
     @JvmStatic external fun nativeWatchSession(handle: Long, provider: String, sessionId: String)
     @JvmStatic external fun nativeDrainState(handle: Long): String
+    @JvmStatic external fun nativeLastBootstrapMs(handle: Long): Long
+    @JvmStatic external fun nativeRequestApprovalSync(handle: Long): Long
     @JvmStatic external fun nativeDestroy(handle: Long)
     // Wakes the reconnect loop after a Wi-Fi/cellular change or a return to foreground.
     @JvmStatic external fun nativeNetworkChanged(handle: Long)
+    @JvmStatic external fun nativeProbeConnection(handle: Long)
     // Switches between foreground responsiveness and low-power background mode.
     @JvmStatic external fun nativeSetPowerMode(handle: Long, background: Boolean)
     // Pauses reconnect retries when the device has no active network.

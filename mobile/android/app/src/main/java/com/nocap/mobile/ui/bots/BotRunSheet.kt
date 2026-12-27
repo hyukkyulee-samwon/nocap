@@ -47,6 +47,7 @@ fun BotRunSheet(
     runs: List<RemoteBotRunSummary>?,
     loadingDryRun: Boolean,
     loadingRuns: Boolean,
+    runsFailed: Boolean,
     triggeringRun: Boolean,
     permissions: BotPermissions,
     strings: BotsStrings,
@@ -155,6 +156,7 @@ fun BotRunSheet(
                 BotSheetTab.Runs -> RunHistoryContent(
                     runs = runs,
                     loadingRuns = loadingRuns,
+                    runsFailed = runsFailed,
                     permissions = permissions,
                     strings = strings,
                     privacy = privacy,
@@ -387,12 +389,13 @@ private fun GateCandidateCard(
             fillColor = providerMeterColor(candidate.provider, tokens.dark),
         )
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             CandidateMetric(
-                label = "7D",
+                label = strings.remainingQuotaLabel,
                 value = candidate.remainingPct?.let { "${it.roundToInt()}%" } ?: "—",
             )
             CandidateMetric(
@@ -507,6 +510,7 @@ private fun HorizontalSurplusLedBar(
 private fun RunHistoryContent(
     runs: List<RemoteBotRunSummary>?,
     loadingRuns: Boolean,
+    runsFailed: Boolean,
     permissions: BotPermissions,
     strings: BotsStrings,
     privacy: Boolean,
@@ -541,7 +545,12 @@ private fun RunHistoryContent(
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
                     }
                     Spacer(Modifier.width(5.dp))
-                    Text(if (loadingRuns) strings.refreshing else strings.refresh, maxLines = 1)
+                    val label = when {
+                        loadingRuns -> strings.refreshing
+                        runsFailed -> strings.retryRuns
+                        else -> strings.refresh
+                    }
+                    Text(label, maxLines = 1)
                 }
             }
         }
@@ -556,13 +565,19 @@ private fun RunHistoryContent(
                     )
                 }
             }
-        } else if (runs.isNullOrEmpty()) {
-            item(key = "runs_empty") {
+        }
+        strings.runHistoryMessage(runs, loadingRuns, runsFailed)?.let { message ->
+            item(key = "runs_message") {
                 InstrumentWell(padding = PaddingValues(12.dp), spacing = 4.dp) {
-                    Text(strings.emptyRunsBody, style = MaterialTheme.typography.bodySmall, color = tokens.mutedInk)
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (runsFailed) MaterialTheme.colorScheme.error else tokens.mutedInk,
+                    )
                 }
             }
-        } else {
+        }
+        if (!runs.isNullOrEmpty()) {
             items(runs, key = { "run:${it.id}" }) { run ->
                 val startedText = remember(run.startedAt, now, strings.korean) {
                     formatRelativeTimestamp(run.startedAt, now, strings.korean)

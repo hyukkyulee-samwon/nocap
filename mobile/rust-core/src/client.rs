@@ -114,7 +114,7 @@ const MAX_ATTACHMENT_DOWNLOAD_BYTES: u64 = 55 * 1024 * 1024;
 const MAX_REMOTE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAIR_BODY_BYTES: usize = 1024 * 1024;
 const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
-const COMMAND_TOO_LARGE: &str = "That message is too large to send. Shorten it and try again.";
+const COMMAND_TOO_LARGE: (&str, &str) = ("command_too_large", "That message is too large to send. Shorten it and try again.");
 const INVALID_COMMAND: (&str, &str) = ("invalid_command", "Invalid WebSocket command");
 const DEVICE_OFFLINE: (&str, &str) = ("device_offline", "Device is offline");
 const QUEUE_FULL: (&str, &str) = ("command_queue_full", "Command queue is full");
@@ -407,6 +407,15 @@ async fn refresh_tunnel_pin(tunnel: &Tunnel, tried: Option<Ipv4Addr>) -> DohOutc
 }
 
 struct Http { plain: Arc<reqwest::Client>, tunnel: Option<Tunnel>, limit: Duration }
+
+/// Keep the bots connection pool, but share the live tunnel's DNS pins and fallback.
+pub(crate) async fn send_bot_http(
+    plain: Arc<reqwest::Client>, url: &str, limit: Duration, is_read: bool,
+    build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let http = Http { plain, tunnel: Tunnel::of(url), limit };
+    if is_read { http.send(build).await } else { http.send_mutation(build).await }
+}
 
 impl Http {
     fn new(tunnel: Option<Tunnel>, limit: Duration) -> Result<Self, String> {
@@ -805,11 +814,12 @@ struct PowerMode {
     background: bool,
     network_available: bool,
     network_epoch: u64,
+    approval_sync: u64,
 }
 
 impl Default for PowerMode {
     fn default() -> Self {
-        Self { background: false, network_available: true, network_epoch: 0 }
+        Self { background: false, network_available: true, network_epoch: 0, approval_sync: 0 }
     }
 }
 
@@ -829,9 +839,11 @@ struct Shared {
     generation: AtomicU64,
     control: Mutex<Control>,
     state: MobileStateStore,
+    last_bootstrap_ms: AtomicU64,
     on_change: OnChange,
     reset_backoff: AtomicBool,
     wake_reconnect: Notify,
+    resume_probe: Notify,
     power_tx: watch::Sender<PowerMode>,
 }
 
@@ -875,26 +887,25 @@ impl Shared {
             policy.reset();
             return true;
         }
-        tokio::select! {
-            _ = sleep(Duration::from_millis(delay_ms)) => {},
-            _ = self.wake_reconnect.notified() => {},
-            res = mode_rx.changed() => {
-                if res.is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
+        loop {
+            tokio::select! {
+                _ = sleep_until(deadline) => return self.take_wake(policy),
+                _ = self.wake_reconnect.notified() => return self.take_wake(policy),
+                res = mode_rx.changed() => {
+                    if res.is_err() { return false; }
                     let next = *mode_rx.borrow_and_update();
                     if !next.network_available {
                         return false;
                     }
-                    if (!prev.network_available && next.network_available)
-                        || (next.network_available && next.network_epoch != dial_epoch)
-                        || (prev.background && !next.background)
-                    {
+                    // Power changes can coalesce. A return to the foreground wakes even a brief detour.
+                    if next.network_epoch != dial_epoch || !next.background {
                         policy.reset();
                         return true;
                     }
                 }
             }
         }
-        self.take_wake(policy)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -953,7 +964,9 @@ impl Shared {
     async fn send(&self, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, msg: WsClientMsg) -> Result<(), DisconnectReason> {
         self.send_within(sock, msg, WRITE_TIMEOUT).await
     }
-    async fn subscribe(&self, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, targets: Vec<SubscribeTarget>) -> Result<(), DisconnectReason> {
+    async fn subscribe(&self, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, subscribed: Option<&str>, mut targets: Vec<SubscribeTarget>) -> Result<(), DisconnectReason> {
+        // A repair can race a selection change. Only follow_selection may switch the live stream.
+        targets.retain(|t| Some(t.thread_id.as_str()) == subscribed);
         if !targets.is_empty() { self.send(sock, WsClientMsg::Subscribe { targets }).await?; }
         Ok(())
     }
@@ -1034,18 +1047,19 @@ impl Shared {
     }
 
     async fn follow_selection(&self, generation: u64, sock: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>, subscribed: &mut Option<String>, background: bool) -> Result<(), DisconnectReason> {
-        let targets = if background {
-            Vec::new()
+        let (targets, deferred) = if background {
+            (Vec::new(), false)
         } else {
-            self.current(generation, |_| self.state.subscriptions_for_reconnect())?
+            self.current(generation, |_| self.state.selection_targets())?
         };
         let next = targets.first().map(|t| t.thread_id.clone());
         if next != *subscribed {
             if let Some(id) = subscribed.take() { self.send(sock, WsClientMsg::Unsubscribe { thread_ids: vec![id] }).await?; }
             *subscribed = next;
-            self.subscribe(sock, targets).await?;
+        } else if !deferred {
+            return Ok(());
         }
-        Ok(())
+        self.subscribe(sock, subscribed.as_deref(), targets).await
     }
 
     async fn follow_watch(
@@ -1101,6 +1115,7 @@ impl Shared {
         let ((out, mut commands), (selection, mut selected)) = (mpsc::channel(128), watch::channel(()));
         let targets = self.current(generation, |c| {
             (c.outbound, c.selection) = (Some(out), Some(selection));
+            self.last_bootstrap_ms.store(0, Ordering::Relaxed);
             self.state.apply_server_msg(hello);
             self.state.subscriptions_for_reconnect()
         })?;
@@ -1108,7 +1123,7 @@ impl Shared {
         let mut subscribed = if mode.background { None } else { targets.first().map(|t| t.thread_id.clone()) };
         let mut watched = None;
         if !mode.background {
-            self.subscribe(&mut sock, targets).await?;
+            self.subscribe(&mut sock, subscribed.as_deref(), targets).await?;
         }
         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
         let (ping_iv, idle_timeout) = ping_and_idle(mode.background, proxied);
@@ -1127,6 +1142,7 @@ impl Shared {
             let now = SystemTime::now();
             if slept_through_with(last_seen, now, liveness.idle_timeout) { self.reset_backoff.store(true, Ordering::Release); return Err(DisconnectReason::TransientNetwork); }
             last_seen = now;
+            let mut probe = false;
             tokio::select! {
                 first = sock.next() => {
                     let mut frames = Vec::with_capacity(1);
@@ -1176,7 +1192,7 @@ impl Shared {
                     if ack_seen { next_poll = Instant::now(); repoll = fetch.is_some(); bg_bootstrap_pending = true; }
                     if let Some(err) = trailing_err { return Err(err); }
                     if !mode.background {
-                        self.subscribe(&mut sock, targets).await?;
+                        self.subscribe(&mut sock, subscribed.as_deref(), targets).await?;
                     }
                     if epoch_changed {
                         fetch = None;
@@ -1201,7 +1217,7 @@ impl Shared {
                     gap_repair_deadline = None;
                     if !mode.background {
                         let targets = self.current(generation, |_| self.state.resync_gap_buffered())?;
-                        self.subscribe(&mut sock, targets).await?;
+                        self.subscribe(&mut sock, subscribed.as_deref(), targets).await?;
                     }
                 }
                 cmd = commands.recv() => self.send_raw_within(&mut sock, cmd.ok_or(DisconnectReason::ManualDisconnect)?, WRITE_TIMEOUT).await?,
@@ -1216,6 +1232,18 @@ impl Shared {
                     if !next_mode.network_available || next_mode.network_epoch != dial_epoch {
                         return Err(DisconnectReason::TransientNetwork);
                     }
+                    // A brief background stay can coalesce back to foreground. Keep any post-ack poll
+                    // owed after the current fetch, even when that fetch also covers the resume.
+                    if !next_mode.background {
+                        next_poll = Instant::now();
+                        bootstrap_retries = 0;
+                    }
+                    if next_mode.approval_sync != mode.approval_sync {
+                        // A poll already in flight may have read the index before the notification tap.
+                        fetch = None;
+                        next_poll = Instant::now();
+                        repoll = false;
+                    }
                     if next_mode.background != mode.background {
                         let (new_ping, new_idle) = ping_and_idle(next_mode.background, proxied);
                         let wall_now = SystemTime::now();
@@ -1229,10 +1257,6 @@ impl Shared {
                         ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         if mode.background {
                             bg_bootstrap_pending = !bootstrapped || fetch.is_some() || repoll || unauthorized || bootstrap_retries > 0;
-                        } else {
-                            next_poll = Instant::now();
-                            repoll = false;
-                            bootstrap_retries = 0;
                         }
                         self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
                         self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
@@ -1259,7 +1283,12 @@ impl Shared {
                             bootstrapped = true;
                             bg_bootstrap_pending = repoll;
                             bootstrap_retries = 0;
-                            if self.current(generation, |_| self.state.note_bootstrap_unchanged())? {
+                            if self.current(generation, |_| {
+                                self.last_bootstrap_ms.store(unix_millis(), Ordering::Relaxed);
+                                let evicted = self.state.note_bootstrap_unchanged();
+                                self.state.confirm_approval_sync(mode.approval_sync);
+                                evicted
+                            })? {
                                 self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
                             }
                             (false, None)
@@ -1270,12 +1299,14 @@ impl Shared {
                             bootstrap_retries = 0;
                             let (c, stale_targets) = self.current(generation, |control| {
                                 let (c, endpoints) = self.state.apply_bootstrap_with_endpoints(*b);
+                                self.state.confirm_approval_sync(mode.approval_sync);
+                                self.last_bootstrap_ms.store(unix_millis(), Ordering::Relaxed);
                                 if let Some(route) = &mut control.route { route.adopt_advertised(endpoints); }
                                 let stale = if mode.background { Vec::new() } else { self.state.stale_selected_resync() };
                                 (c, stale)
                             })?;
                             if !mode.background {
-                                self.subscribe(&mut sock, stale_targets).await?;
+                                self.subscribe(&mut sock, subscribed.as_deref(), stale_targets).await?;
                             }
                             self.follow_selection(generation, &mut sock, &mut subscribed, mode.background).await?;
                             self.follow_watch(generation, &mut sock, &mut watched, mode.background).await?;
@@ -1296,6 +1327,7 @@ impl Shared {
                         poll_rest(changed, self.state.busy())
                     };
                 }
+                _ = self.resume_probe.notified() => probe = true,
                 _ = self.wake_reconnect.notified() => {
                     fetch = None;
                     repoll = false;
@@ -1304,13 +1336,15 @@ impl Shared {
                     next_poll = Instant::now();
                     bg_bootstrap_pending = true;
                     bootstrap_retries = 0;
-                    if liveness.wake_probe.is_some() { continue; }
-                    probe_id += 1;
-                    self.send_within(&mut sock, WsClientMsg::Ping { ts: probe_id }, WAKE_PROBE_TIMEOUT).await?;
-                    self.reset_backoff.store(true, Ordering::Release);
-                    liveness.wake_probe = Some((probe_id, Instant::now() + WAKE_PROBE_TIMEOUT));
+                    probe = true;
                 }
                 _ = sleep_until(liveness.deadline()) => return Err(DisconnectReason::TransientNetwork),
+            }
+            if probe && liveness.wake_probe.is_none() {
+                probe_id += 1;
+                self.send_within(&mut sock, WsClientMsg::Ping { ts: probe_id }, WAKE_PROBE_TIMEOUT).await?;
+                self.reset_backoff.store(true, Ordering::Release);
+                liveness.wake_probe = Some((probe_id, Instant::now() + WAKE_PROBE_TIMEOUT));
             }
         }
     }
@@ -1467,6 +1501,8 @@ impl MobileCoreEngine {
         let (power_tx, _) = watch::channel(PowerMode::default());
         let shared = Arc::new(Shared {
             generation: AtomicU64::new(0), control: Mutex::default(), state: MobileStateStore::default(),
+            last_bootstrap_ms: AtomicU64::new(0),
+            resume_probe: Notify::new(),
             on_change, reset_backoff: AtomicBool::new(false), wake_reconnect: Notify::new(), power_tx,
         });
         let mut engines = ENGINES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1474,6 +1510,15 @@ impl MobileCoreEngine {
         engines.push(Arc::downgrade(&shared));
         drop(engines);
         Ok(Self { shared })
+    }
+
+    pub(crate) fn request_approval_sync(&self) -> u64 {
+        let mut ticket = 0;
+        self.shared.power_tx.send_modify(|mode| {
+            mode.approval_sync += 1;
+            ticket = mode.approval_sync;
+        });
+        ticket
     }
 
     pub fn set_background(&self, background: bool) {
@@ -1565,12 +1610,17 @@ impl MobileCoreEngine {
     pub fn disconnect(&self) { self.stop(false); }
     pub fn shutdown(&self) { self.stop(true); }
     pub fn dismiss_error(&self) { self.shared.update(MobileStateStore::dismiss_error); }
+    pub(crate) fn last_bootstrap_ms(&self) -> u64 { self.shared.last_bootstrap_ms.load(Ordering::Relaxed) }
     pub(crate) fn drain_snapshot_arc(&self) -> Arc<String> { self.shared.state.drain_snapshot_arc() }
     pub fn drain_snapshot_json(&self) -> String { self.shared.state.drain_snapshot_json() }
     pub fn pair_device(ep: &str, code: &str, name: &str) -> String { Self::pair_device_replacing(ep, code, name, None) }
     #[optimize(size)]
 pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_id: &str) -> String {
         fetch_session_transcript(ep, bearer, provider, session_id)
+    }
+
+    pub(crate) fn probe_connection(&self) {
+        if self.shared.control().outbound.is_some() { self.shared.resume_probe.notify_one(); }
     }
 
     pub fn network_changed(&self) {
@@ -1589,9 +1639,13 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
     }
 
     pub fn send_command_json(&self, json: &str) -> Result<(), String> {
+        self.queue_command(json).map_err(|(_, message)| message.into())
+    }
+
+    pub(crate) fn queue_command(&self, json: &str) -> Result<(), (&'static str, &'static str)> {
         if json.len() > MAX_COMMAND_BYTES {
-            self.shared.update(|s| s.report_error(COMMAND_TOO_LARGE));
-            return Err(COMMAND_TOO_LARGE.into());
+            self.shared.update(|s| s.report_error(COMMAND_TOO_LARGE.0));
+            return Err(COMMAND_TOO_LARGE);
         }
         let queued = match serde_json::from_str::<WsClientMsg>(json) {
             Ok(_) => match &self.shared.control().outbound {
@@ -1603,7 +1657,7 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
             },
             Err(_) => Err(INVALID_COMMAND),
         };
-        queued.map_err(|(code, msg)| { self.shared.update(|s| s.report_error(code)); msg.into() })
+        queued.inspect_err(|(code, _)| self.shared.update(|s| s.report_error(code)))
     }
 
     pub fn select_thread(&self, thread_id: &str) {
@@ -2075,14 +2129,15 @@ mod fixtures {
         pub async fn bind() -> Self {
             match tokio::net::TcpListener::bind("127.0.0.1:0").await {
                 Ok(l) => Self::Tcp(l),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    PORTS.lock().unwrap().insert(port, tx);
-                    Self::Memory((Ipv4Addr::LOCALHOST, port).into(), rx)
-                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Self::memory(),
                 Err(e) => panic!("loopback fixture: {e}"),
             }
+        }
+        pub fn memory() -> Self {
+            let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::unbounded_channel();
+            PORTS.lock().unwrap().insert(port, tx);
+            Self::Memory((Ipv4Addr::LOCALHOST, port).into(), rx)
         }
         pub fn addr(&self) -> SocketAddr {
             match self { Self::Tcp(l) => l.local_addr().unwrap(), Self::Memory(addr, _) => *addr }
@@ -2385,6 +2440,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bot_list_and_actions_use_the_live_quick_tunnel_pin() {
+        let _cache = CACHE_TEST.lock().await;
+        // The in-memory HTTPS fixture accepts a hostname only with a loopback pin.
+        let mut mac = Listener::memory();
+        let base = format!("https://bots.trycloudflare.com:{}", mac.addr().port());
+        let tunnel = Tunnel::of(&base).unwrap();
+        tunnel.remember(Ipv4Addr::LOCALHOST);
+        let replies = tokio::task::spawn_blocking(move || [
+            crate::bots::fetch_remote_bots(&base, "fixture"),
+            crate::bots::trigger_remote_bot_run(&base, "fixture", "a"),
+        ]);
+        for path in ["GET /api/remote/bots ", "POST /api/remote/bots/a/run "] {
+            let mut stream = timeout(Duration::from_secs(2), mac.accept()).await.unwrap().unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(path));
+            stream.write_all(http_reply("200 OK", &json!({"bots":[], "started":true})).as_bytes()).await.unwrap();
+        }
+        for reply in replies.await.unwrap() {
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
+        }
+        tunnel.forget(Ipv4Addr::LOCALHOST);
+    }
+
+    #[tokio::test]
     async fn tls_failure_reports_the_slow_retry_and_can_use_an_immediate_fallback() {
         let _cache = CACHE_TEST.lock().await;
         let listener = Listener::bind().await;
@@ -2583,8 +2663,8 @@ mod tests {
         let largest = cmd(MAX_COMMAND_BYTES - overhead);
         assert_eq!((largest.len(), engine.send_command_json(&largest).unwrap_err().as_str()), (61_440, "Device is offline"));
         engine.dismiss_error();
-        assert_eq!(engine.send_command_json(&cmd(MAX_COMMAND_BYTES - overhead + 1)).unwrap_err(), COMMAND_TOO_LARGE);
-        assert_eq!(ui(&engine)["last_error"], COMMAND_TOO_LARGE);
+        assert_eq!(engine.send_command_json(&cmd(MAX_COMMAND_BYTES - overhead + 1)).unwrap_err(), COMMAND_TOO_LARGE.1);
+        assert_eq!(ui(&engine)["last_error"], "command_too_large");
         engine.dismiss_error();
         assert!(ui(&engine)["last_error"].is_null());
 
@@ -2608,6 +2688,21 @@ mod tests {
         for old in [Some(" "), Some("legacy-format")] { let mut b = pairing_request("invite", "Phone", old); b.as_object_mut().unwrap().remove("client_nonce"); assert_eq!(b, legacy); }
         let b = pairing_request("invite", "Phone", Some(" ncp_device.test-secret "));
         assert!(b["replace_device_id"] == "device" && b["replace_proof"] == "1d7a7338fe6b1e31c31ce0d6000d235c083f4a9ccaa9cbd25ca82d40744cf865" && !b.to_string().contains("test-secret"));
+    }
+
+    #[tokio::test]
+    async fn oversized_utf8_command_returns_a_size_code_without_a_socket_write() {
+        let engine = engine_viewing("t");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let command = json!({"op": "send_turn", "command_id": "c", "thread_id": "t",
+            "prompt": "가".repeat(MAX_COMMAND_BYTES / 3)}).to_string();
+        assert_eq!(engine.queue_command(&command).unwrap_err().0, "command_too_large");
+        assert_eq!(ui(&engine)["last_error"], "command_too_large");
+        engine.send_command_json(r#"{"op":"ping","ts":7}"#).unwrap();
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Ping { ts: 7 });
+        task.abort();
     }
 
     #[tokio::test]
@@ -3001,6 +3096,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_preview_keeps_only_the_mac_watch_after_a_late_expiry() {
+        let engine = engine_viewing("a");
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![snapshot("a").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        engine.select_thread("");
+        engine.watch_session("codex", "b");
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["a".into()] });
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::WatchSession {
+            provider: Provider::Codex, session_id: "b".into(), supports_delta: true,
+        });
+        push(&mut peer, WsServerMsg::HistoryExpired { thread_id: "a".into(), epoch: "a".into(), earliest_seq: 9 }).await;
+        push_raw(&mut peer, json!({"op": "session_snapshot", "transcript": {"provider": "codex", "id": "b", "title": "Desktop"}})).await;
+        let shown = eventually(&engine, |u| u["watched_session"]["id"] == "b").await;
+        assert!(shown["selected_thread_id"].is_null() && shown["active_snapshot"].is_null());
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::UnwatchSession { provider: Provider::Codex, session_id: "b".into() });
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn late_expiry_and_snapshot_do_not_restart_the_previous_stream() {
+        let engine = engine_viewing("a");
+        let mut cached = snapshot("a");
+        (cached.seq, cached.thread.last_seq) = (7, 7);
+        engine.shared.state.apply_server_msg(WsServerMsg::Snapshot { snapshot: cached.clone() });
+        let (mut peer, task) = link(&engine, no_bootstrap()).await;
+        push(&mut peer, hello(vec![cached.thread.clone(), snapshot("b").thread])).await;
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Subscribe { targets: vec![
+            SubscribeTarget { thread_id: "a".into(), epoch: Some("a".into()), after_seq: 7 }
+        ] });
+        engine.select_thread("b");
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["a".into()] });
+        assert_eq!(incoming(&mut peer).await, cold("b"));
+
+        push(&mut peer, WsServerMsg::HistoryExpired { thread_id: "a".into(), epoch: "a".into(), earliest_seq: 9 }).await;
+        (cached.seq, cached.thread.last_seq) = (11, 11);
+        push(&mut peer, WsServerMsg::Snapshot { snapshot: cached }).await;
+        eventually(&engine, |u| u["threads"].as_array().unwrap().iter().any(|t| t["last_seq"] == 11)).await;
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["b".into()] });
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn coalesced_return_repairs_an_invalid_cursor_once_unless_a_snapshot_arrived() {
+        let event = |seq| WsServerMsg::Event { event: HarnessEvent {
+            v: PROTOCOL_VERSION, epoch: "next".into(), seq, thread_id: "a".into(), provider: Provider::Codex,
+            turn_id: None, item_id: None, timestamp: "now".into(),
+            payload: chat_protocol::HarnessEventPayload::TextDelta { item_id: "msg".into(), delta: "x".into() },
+        }};
+        for (away, late_snapshot) in [("", false), ("b", false), ("b", true)] {
+            let engine = engine_viewing("a");
+            let mut cached = snapshot("a");
+            (cached.seq, cached.thread.last_seq) = (7, 7);
+            engine.shared.state.apply_server_msg(WsServerMsg::Snapshot { snapshot: cached.clone() });
+            let (mut peer, task) = link(&engine, no_bootstrap()).await;
+            push(&mut peer, hello(vec![cached.thread.clone(), snapshot("b").thread])).await;
+            assert_eq!(incoming(&mut peer).await, WsClientMsg::Subscribe { targets: vec![
+                SubscribeTarget { thread_id: "a".into(), epoch: Some("a".into()), after_seq: 7 }
+            ] });
+
+            // Apply the frame between selections without yielding to the selection receiver.
+            (cached.epoch, cached.thread.epoch) = ("next".into(), "next".into());
+            (cached.seq, cached.thread.last_seq) = (8, 8);
+            let fresh = WsServerMsg::Snapshot { snapshot: cached };
+            engine.select_thread(away);
+            assert!(engine.shared.state.apply_server_msg(event(8)).is_empty());
+            if late_snapshot { engine.shared.state.apply_server_msg(fresh.clone()); }
+            engine.select_thread("a");
+            if !late_snapshot { assert_eq!(incoming(&mut peer).await, cold("a")); }
+
+            // A watch change also follows selection. It must not request another snapshot.
+            engine.watch_session("codex", "preview");
+            assert!(matches!(incoming(&mut peer).await, WsClientMsg::WatchSession { .. }));
+            if !late_snapshot { push(&mut peer, fresh).await; }
+            push(&mut peer, event(9)).await;
+            eventually(&engine, |u| u["active_snapshot"]["seq"] == 9).await;
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn websocket_resume_fence_and_pairing_retries() {
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         let mut cache = snapshot("t"); (cache.seq, cache.thread.last_seq) = (7, 7);
@@ -3209,8 +3387,154 @@ mod tests {
             while polls.load(Ordering::SeqCst) <= count_bg { sleep(Duration::from_millis(10)).await; }
         }).await.unwrap();
 
+        sleep(Duration::from_millis(250)).await;
+        engine.probe_connection();
+        let WsClientMsg::Ping { ts } = incoming(&mut peer).await else { panic!("expected resume probe") };
+        push(&mut peer, WsServerMsg::Pong { ts }).await;
+        engine.set_background(true);
+        assert_eq!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { thread_ids: vec!["t1".into()] });
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), count_bg + 1);
+
         engine.disconnect();
         assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Err(DisconnectReason::ManualDisconnect));
+    }
+
+    fn controlled_bootstrap() -> (Box<BootstrapSource>, mpsc::UnboundedReceiver<oneshot::Sender<Polled>>) {
+        let (requests, polls) = mpsc::unbounded_channel();
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let (reply, pending) = oneshot::channel::<Polled>();
+            requests.send(reply).unwrap();
+            Box::pin(async move { pending.await.unwrap() })
+        });
+        (source, polls)
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_the_repoll_for_a_background_close_ack() {
+        let engine = engine_viewing("kept");
+        let (source, mut polls) = controlled_bootstrap();
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("kept").thread, snapshot("a").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let held = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        engine.set_background(true);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { .. }));
+        push(&mut peer, WsServerMsg::CommandAck {
+            command_id: "close".into(), ok: true, error: None, thread_id: Some("a".into()), turn_id: None,
+        }).await;
+        eventually(&engine, |u| u["last_command_ack"]["command_id"] == "close").await;
+        engine.set_background(false);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        assert_eq!(ui(&engine)["threads"].as_array().unwrap().len(), 2);
+        held.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+        let fresh = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let index = serde_json::from_value(json!({"threads": [snapshot("kept").thread]})).unwrap();
+        fresh.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).unwrap();
+        let after = eventually(&engine, |u| u["threads"].as_array().unwrap().len() == 1).await;
+        assert_eq!(after["threads"][0]["thread_id"], "kept");
+        assert!(timeout(Duration::from_millis(50), polls.recv()).await.is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn coalesced_background_and_foreground_refresh_once_with_a_separate_probe() {
+        for early_probe in [true, false] {
+            let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+            let (source, mut polls) = controlled_bootstrap();
+            let (mut peer, task) = link(&engine, source).await;
+            push(&mut peer, hello(vec![])).await;
+            let initial = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+            initial.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+            eventually(&engine, |_| engine.last_bootstrap_ms() > 0).await;
+
+            // No yield between the two writes on this single-thread runtime.
+            engine.set_background(true);
+            engine.set_background(false);
+            let mut probe = async || {
+                engine.probe_connection();
+                let WsClientMsg::Ping { ts } = incoming(&mut peer).await else { panic!("expected resume probe") };
+                push(&mut peer, WsServerMsg::Pong { ts }).await;
+            };
+            if early_probe { probe().await; }
+            let foreground = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+            let index = serde_json::from_value(json!({"threads": [snapshot("new").thread]})).unwrap();
+            foreground.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).unwrap();
+            eventually(&engine, |u| u["threads"][0]["thread_id"] == "new").await;
+            if !early_probe { probe().await; }
+            assert!(timeout(Duration::from_millis(50), polls.recv()).await.is_err());
+            assert!(peer.next().now_or_never().is_none());
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_probe_keeps_a_pending_foreground_poll_but_a_network_change_replaces_it() {
+        let engine = engine_viewing("t");
+        let (source, mut polls) = controlled_bootstrap();
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let initial = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let index = serde_json::from_value(json!({"threads": [snapshot("t").thread]})).unwrap();
+        assert!(initial.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).is_ok());
+        eventually(&engine, |_| engine.last_bootstrap_ms() > 0).await;
+        engine.set_background(true);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { .. }));
+        engine.set_background(false);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let mut foreground = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        engine.probe_connection();
+        let WsClientMsg::Ping { ts } = incoming(&mut peer).await else { panic!("expected resume probe") };
+        assert!(!foreground.is_closed() && polls.try_recv().is_err());
+        push(&mut peer, WsServerMsg::Pong { ts }).await;
+        engine.shared.wake();
+        timeout(Duration::from_secs(2), foreground.closed()).await.unwrap();
+        let _replacement = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_sync_requires_a_post_request_poll_even_on_a_retained_connection() {
+        let engine = engine_viewing("t");
+        let (requests, mut polls) = mpsc::unbounded_channel();
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let (reply, pending) = oneshot::channel::<Polled>();
+            requests.send(reply).unwrap();
+            Box::pin(async move { pending.await.unwrap() })
+        });
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let initial = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let index = serde_json::from_value(json!({"threads": [snapshot("t").thread]})).unwrap();
+        assert!(initial.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).is_ok());
+        eventually(&engine, |_| engine.last_bootstrap_ms() > 0).await;
+        engine.set_background(true);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Unsubscribe { .. }));
+        let resume = engine.request_approval_sync();
+        engine.set_background(false);
+        assert!(matches!(incoming(&mut peer).await, WsClientMsg::Subscribe { .. }));
+        let mut previous = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let tap = engine.request_approval_sync();
+        assert!(tap > resume);
+        timeout(Duration::from_secs(2), previous.closed()).await.unwrap();
+        let fresh = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let cached = ui(&engine);
+        assert_eq!(cached["approval_sync"], 0);
+        assert_eq!(cached["active_snapshot"]["thread"]["thread_id"], "t");
+        assert!(fresh.send(Ok(BootstrapOutcome::Unchanged)).is_ok());
+        let confirmed = eventually(&engine, |s| s["approval_sync"] == tap).await;
+        assert_ne!(confirmed["version"], cached["version"]);
+        let next = engine.request_approval_sync();
+        let changed = timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let mut head = snapshot("t").thread;
+        head.last_seq = 13;
+        let index = serde_json::from_value(json!({"threads": [head]})).unwrap();
+        assert!(changed.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).is_ok());
+        let confirmed = eventually(&engine, |s| s["approval_sync"] == next).await;
+        assert_eq!(confirmed["threads"][0]["last_seq"], 13);
+        task.abort();
     }
 
     #[tokio::test]
@@ -3539,6 +3863,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_keeps_backoff_pending_until_foreground_wakes_it() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let mut mode_rx = engine.shared.power_tx.subscribe();
+        let mut policy = BackoffPolicy::seeded(1);
+        policy.next_delay_ms();
+        {
+            let mut waiting = std::pin::pin!(engine.shared.backoff(30_000, &mut policy, &mut mode_rx, 0));
+            assert!(waiting.as_mut().now_or_never().is_none());
+            engine.set_background(true);
+            assert!(waiting.as_mut().now_or_never().is_none());
+            engine.set_background(false);
+            assert_eq!(waiting.as_mut().now_or_never(), Some(true));
+        }
+        assert_eq!(policy.attempt(), 0);
+    }
+
+    #[tokio::test]
     async fn backoff_exits_immediately_on_prior_network_bounce_or_offline() {
         let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
         let mut mode_rx = engine.shared.power_tx.subscribe();
@@ -3707,6 +4048,33 @@ mod tests {
         // A declared length over the limit is refused before any of it is read.
         let declared = reqwest::Response::from(Response::builder().body(vec![b' '; 65]).unwrap());
         assert!(matches!(read_bounded_body(declared, 64).await, Err(BodyError::TooLarge)));
+    }
+
+    #[tokio::test]
+    async fn unchanged_poll_advances_freshness_without_publishing_another_snapshot() {
+        let engine = engine_viewing("t");
+        let polls = AtomicU64::new(0);
+        let source: Box<BootstrapSource> = Box::new(move || {
+            let n = polls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(if n == 0 {
+                    BootstrapOutcome::Updated(Box::new(serde_json::from_value(json!({"threads": [snapshot("t").thread]})).unwrap()))
+                } else {
+                    BootstrapOutcome::Unchanged
+                })
+            })
+        });
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![snapshot("t").thread])).await;
+        eventually(&engine, |_| engine.last_bootstrap_ms() > 0).await;
+        let first = engine.last_bootstrap_ms();
+        let version = engine.shared.state.version();
+        sleep(Duration::from_millis(10)).await;
+        // An ack requests the next poll immediately. Only the ack should change the state version.
+        push(&mut peer, WsServerMsg::CommandAck { command_id: "c".into(), ok: true, error: None, thread_id: None, turn_id: None }).await;
+        eventually(&engine, |_| engine.last_bootstrap_ms() > first).await;
+        assert_eq!(engine.shared.state.version(), version + 1);
+        task.abort();
     }
 
     #[tokio::test]

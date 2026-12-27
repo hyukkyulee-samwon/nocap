@@ -58,17 +58,22 @@ internal fun dangerNote(value: String): String = stringResource(
 private val runningStatuses = setOf("in_progress", "inprogress", "running", "active")
 internal fun isRunningStatus(status: String?) = status?.lowercase() in runningStatuses
 
+@StringRes
+internal fun unsuccessfulStatusRes(status: String?): Int? = when (status?.lowercase()) {
+    "failed", "error" -> R.string.status_failed
+    "declined", "denied", "rejected" -> R.string.status_declined
+    "cancelled", "canceled", "interrupted", "stopped" -> R.string.status_stopped
+    else -> null
+}
+
 /** A word for an item status, or null when there is nothing worth showing. */
 @Composable
 internal fun statusLabel(status: String?): String? = when (status?.lowercase()) {
     null, "" -> null
     in runningStatuses -> stringResource(R.string.status_running)
     "completed", "done", "success" -> stringResource(R.string.status_done)
-    "failed", "error" -> stringResource(R.string.status_failed)
-    "declined", "denied", "rejected" -> stringResource(R.string.status_declined)
-    "cancelled", "canceled", "interrupted" -> stringResource(R.string.status_stopped)
     "pending" -> stringResource(R.string.status_pending)
-    else -> SettingsRules.prettify(status)
+    else -> unsuccessfulStatusRes(status)?.let { stringResource(it) } ?: SettingsRules.prettify(status)
 }
 
 @Composable

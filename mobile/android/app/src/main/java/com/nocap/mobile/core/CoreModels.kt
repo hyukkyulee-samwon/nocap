@@ -626,6 +626,9 @@ data class ConnectionStatus(
 )
 
 @Serializable
+data class ApprovalHead(val epoch: String, val seq: ULong, val ids: List<String>)
+
+@Serializable
 data class MobileUiState(
     val version: ULong = 0uL,
     val connection: ConnectionStatus = ConnectionStatus(),
@@ -648,6 +651,9 @@ data class MobileUiState(
     @SerialName("alert_head") val alertHead: AlertCursor? = null,
     @SerialName("recent_alerts") val recentAlerts: List<MobileAlert> = emptyList(),
     @SerialName("watched_session_ended") val watchedSessionEnded: Boolean = false,
+    @SerialName("bot_decision_revision") val botDecisionRevision: ULong? = null,
+    @SerialName("approval_sync") val approvalSync: Long = 0L,
+    @SerialName("approval_heads") val approvalHeads: Map<String, ApprovalHead> = emptyMap(),
 )
 
 private fun <T> reuse(previous: T, next: T): T = if (previous == next) previous else next

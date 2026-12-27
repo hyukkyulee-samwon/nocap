@@ -4,11 +4,13 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.ChatItem
 import com.nocap.mobile.core.ConnectionStatus
 import com.nocap.mobile.core.HarnessThreadSummary
+import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.Provider
 import com.nocap.mobile.core.ProviderSettings
 import com.nocap.mobile.core.RecentWorkspace
 import com.nocap.mobile.core.RemoteSessionTranscript
 import com.nocap.mobile.core.RemoteRecentSession
+import com.nocap.mobile.core.WsClientMsg
 import java.text.Normalizer
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -136,6 +138,9 @@ internal enum class RuntimeStatus { Offline, Reconnecting, Stale, NeedsApproval,
 
 internal object RuntimeRules {
     const val STALE_AFTER_MS = 120_000L
+
+    fun latestSync(previous: Long?, bootstrapMs: Long): Long? =
+        if (bootstrapMs > (previous ?: 0L)) bootstrapMs else previous
 
     fun status(
         connection: ConnectionStatus, lastSyncedAt: Long?, now: Long,
@@ -361,6 +366,7 @@ internal object ErrorRules {
         "invalid_resume_id" to R.string.error_invalid_resume_id,
         "invalid_settings" to R.string.error_invalid_settings,
         "command_queue_full" to R.string.error_command_queue_full,
+        "command_too_large" to R.string.error_command_too_large,
         "no_active_turn" to R.string.error_no_active_turn,
         "invalid_message" to R.string.error_invalid_message,
         "dispatch_cancelled" to R.string.error_dispatch_cancelled,
@@ -389,6 +395,12 @@ internal object ErrorRules {
     /** The sentence for a wire error, matched whole or by the code before ": ". Null for anything else. */
     fun resId(raw: String): Int? = if (RateLimitRules.isSubscriptionLimit(raw.trim())) R.string.error_subscription_limit
         else codes[raw.trim()] ?: codes[head(raw)]
+
+    fun submissionErrorRes(result: String?): Int? = when (result) {
+        "" -> null
+        null, "device_offline" -> R.string.vm_not_queued
+        else -> resId(result) ?: R.string.vm_not_queued
+    }
 
     /**
      * The code to name in the generic sentence when [raw] is a wire code this
@@ -618,6 +630,9 @@ internal object ToolCallRules {
         return if (body.isEmpty()) null else (listOf("--- $path", "+++ $path") + body).joinToString("\n")
     }
 
+    fun fileDiff(item: ChatItem): String? = item.diff?.takeIf(String::isNotBlank) ?: item.text.takeIf(String::isNotBlank)
+        ?: (item.metadata as? JsonObject).field("diff")
+
     /**
      * The unified diff an item contributes to its turn, whichever provider made
      * it: Codex sends one, Claude's is rebuilt from its edit. A Claude edit still
@@ -625,8 +640,7 @@ internal object ToolCallRules {
      * change. Null for an item that changed nothing.
      */
     fun itemDiff(item: ChatItem): String? = when (item.kind) {
-        "diff", "file_change" -> item.diff?.takeIf(String::isNotBlank) ?: item.text.takeIf(String::isNotBlank)
-            ?: (item.metadata as? JsonObject).field("diff")
+        "diff", "file_change" -> TurnChangedFilesRules.displayPatch(item.metadata, fileDiff(item))
         "tool_call" -> item.diff?.takeIf(String::isNotBlank) ?: claudePatch(item.metadata)
             ?: approvalView(item.toolName ?: item.title, input(item.metadata))?.diff?.takeIf { item.status !in setOf("failed", "error") }
         else -> null
@@ -796,6 +810,10 @@ internal data class InboxSections(
 }
 
 internal object SearchQueryRules {
+    // The Mac can clear selection without a Back action. Ignore the outgoing home screen during a chat transition.
+    fun canSearchHome(session: SessionUi, selectedThreadId: String?) =
+        session.homeVisible || (selectedThreadId == null && session.previewSource == null)
+
     // Kotlin's isWhitespace covers Unicode separators, but not NEXT LINE.
     fun isSpace(char: Char) = char.isWhitespace() || char == '\u0085'
 
@@ -899,6 +917,29 @@ internal object InboxRules {
     private fun findWorktree(cwd: String): MatchResult? =
         if ("/.nocap-worktrees/" in cwd || "/.claude/worktrees/" in cwd) worktree.find(cwd) else null
 
+    // An idle summary can be a poll behind the Mac. Only the Mac can verify an empty chat.
+    fun canTryEmptyClose(row: HarnessThreadSummary, macWork: Boolean, hasDraft: Boolean) =
+        row.status == "idle" && row.activeTurnId == null && row.pendingApprovalCount == 0uL &&
+            row.lastCompletedSeq == null && row.lastError == null && row.interruptedReason == null && !macWork && !hasDraft
+
+    const val CLOSE_CONFIRMATION_REQUIRED = "close_confirmation_required"
+
+    /** The first problem to show. A close that needs an answer has its own dialog and must not hide a real one. */
+    fun firstProblem(vararg candidates: String?): String? = candidates.firstOrNull { it != null && it != CLOSE_CONFIRMATION_REQUIRED }
+
+    fun refusedEmptyClose(command: TrackedCommand): Pair<String, String>? {
+        val close = command.message as? WsClientMsg.CloseEmptyThread ?: return null
+        val ack = command.ack ?: return null
+        if (ack.ok || ack.commandId != close.commandId || ack.error != CLOSE_CONFIRMATION_REQUIRED) return null
+        return close.threadId to close.epoch
+    }
+
+    fun closeRow(threads: List<HarnessThreadSummary>, target: Pair<String, String>) =
+        threads.find { it.threadId == target.first && it.epoch == target.second }
+
+    fun confirmedClose(threads: List<HarnessThreadSummary>, target: Pair<String, String>?, canWrite: Boolean): String? =
+        if (canWrite && target != null) closeRow(threads, target)?.threadId else null
+
     /**
      * Where a thread stands. A pending approval outranks a running turn, since
      * the turn is waiting on it. [unreadDoneIds] holds the threads that finished
@@ -909,12 +950,61 @@ internal object InboxRules {
         thread: HarnessThreadSummary,
         unreadDoneIds: Set<String>,
         macActiveThreadIds: Set<String> = emptySet(),
+        online: Boolean = true,
     ): AgentInboxStatus = when {
         thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
         thread.status in busy || (thread.activeTurnId != null && thread.status !in settled) ||
-            (thread.status == "idle" && thread.threadId in macActiveThreadIds) -> AgentInboxStatus.Working
+            (thread.status == "idle" && thread.threadId in macActiveThreadIds) ->
+            if (online) AgentInboxStatus.Working else AgentInboxStatus.Idle
         thread.threadId in unreadDoneIds -> AgentInboxStatus.DoneUnread
         else -> AgentInboxStatus.Idle
+    }
+
+    // The core clears the device grant on disconnect. Every bootstrap includes it, even for read-only devices.
+    fun macActivityConfirmed(state: MobileUiState) = state.connection.status == "connected" && state.allowWrite != null
+
+    /** Preserve bootstrap activity and metadata, but keep the latest date even for a duplicate search hit. */
+    fun mergeRecents(bootstrap: List<RemoteRecentSession>, search: List<RemoteRecentSession>): List<RemoteRecentSession> {
+        val rows = LinkedHashMap<String, RemoteRecentSession>()
+        val bootstrapKeys = if (search.isEmpty()) emptySet() else bootstrap.mapTo(HashSet()) { it.rowKey }
+        for (row in bootstrap + search) {
+            val key = row.rowKey
+            val first = rows.putIfAbsent(key, row) ?: continue
+            // A provider search can refresh activity for a session outside the bootstrap window.
+            val date = GroupingText.millis(row.updatedAt).compareTo(GroupingText.millis(first.updatedAt))
+            val newer = if (row.revision > 0uL && first.revision > 0uL && row.revision != first.revision) {
+                row.revision > first.revision
+            } else date >= 0
+            val source = if (key !in bootstrapKeys && newer) row else first
+            val latest = if (date > 0) row.updatedAt else first.updatedAt
+            rows[key] = if (latest == source.updatedAt) source else source.copy(updatedAt = latest)
+        }
+        return rows.values.toList()
+    }
+
+    /** A hidden Mac twin still contributes its date after its turn ends. Only the display rows change. */
+    fun withMacTimes(
+        threads: List<HarnessThreadSummary>,
+        recents: List<RemoteRecentSession>,
+    ): List<HarnessThreadSummary> {
+        if (threads.isEmpty() || recents.isEmpty()) return threads
+        val latest = HashMap<Pair<Provider, String>, String>()
+        val times = ParsedTimes()
+        for (row in recents) {
+            val provider = row.providerKind ?: continue
+            val time = row.updatedAt ?: continue
+            for (id in listOf(row.resumeId, row.id)) {
+                if (id.isBlank()) continue
+                val key = provider to id
+                val previous = latest[key]
+                if (previous == null || (previous != time && times.millis(time) > times.millis(previous))) latest[key] = time
+            }
+        }
+        return threads.map { thread ->
+            val time = listOfNotNull(thread.updatedAt, latest[thread.provider to thread.threadId],
+                thread.nativeResumeId?.let { latest[thread.provider to it] }).maxBy { times.millis(it) }
+            if (time == thread.updatedAt) thread else thread.copy(updatedAt = time)
+        }
     }
 
     /** Maps each open harness thread ID to its actively-running Mac session twin, if any. */
@@ -949,6 +1039,7 @@ internal object InboxRules {
         macActiveThreadIds: Set<String> = emptySet(),
         extraMatchedThreadIds: Set<String> = emptySet(),
         searchRankByThreadId: Map<String, Int> = emptyMap(),
+        online: Boolean = true,
     ): InboxSections {
         val needle = GroupingText.fold(query)
         val times = ParsedTimes()
@@ -966,7 +1057,7 @@ internal object InboxRules {
                     compareByDescending { times.millis(it.updatedAt) }
                 }
             )
-            .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds) }
+            .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds, online) }
         return InboxSections(
             needsYou = byStatus[AgentInboxStatus.NeedsYou].orEmpty(),
             working = byStatus[AgentInboxStatus.Working].orEmpty(),
@@ -1010,11 +1101,21 @@ internal data class ProjectGroup(
 )
 
 internal object ProjectGroupRules {
+    fun providerCounts(groups: List<ProjectGroup>): Map<Provider?, Int> {
+        val counts = HashMap<Provider?, Int>()
+        fun count(provider: Provider?) { counts[provider] = (counts[provider] ?: 0) + 1 }
+        for (group in groups) {
+            group.liveThreads.forEach { count(it.provider) }
+            group.recentSessions.forEach { count(it.providerKind) }
+        }
+        return counts
+    }
+
     private class Bucket(var name: String) {
         var cwd: String? = null
         val threads = ArrayList<HarnessThreadSummary>()
         val recents = ArrayList<RemoteRecentSession>()
-        val providers = LinkedHashSet<Provider>()
+        var hasWorkspace = false
     }
 
     private fun provider(slug: String): Provider? = when (slug.trim().lowercase()) {
@@ -1043,6 +1144,8 @@ internal object ProjectGroupRules {
         extraMatchedSessionKeys: Set<String> = emptySet(),
         searchRankByThreadId: Map<String, Int> = emptyMap(),
         searchRankBySessionKey: Map<String, Int> = emptyMap(),
+        online: Boolean = true,
+        macOnline: Boolean = online,
     ): List<ProjectGroup> {
         // The Mac's own name for each folder. A workspace entry wins over a session's.
         val named = HashMap<String, String>()
@@ -1066,30 +1169,26 @@ internal object ProjectGroupRules {
             return group
         }
 
-        val shown = threads.filter { providerFilter == null || it.provider == providerFilter }
         // Every live thread hides its archived twin, whether or not the thread itself passes the filters.
         val live = threads.flatMap { thread ->
             listOfNotNull(thread.nativeResumeId, thread.threadId).map { id -> thread.provider to id }
         }.toHashSet()
-        for (thread in shown) bucket(thread.cwd, null).apply {
-            this.threads += thread
-            providers += thread.provider
+        // Name every bucket before filtering so a provider pill cannot remove a matching parent path.
+        for (thread in InboxRules.withMacTimes(threads, recents)) {
+            val group = bucket(thread.cwd, null)
+            if (providerFilter == null || thread.provider == providerFilter) group.threads += thread
         }
         for (recent in recents) {
             val kind = recent.providerKind
             if (kind != null && ((kind to recent.resumeId) in live || (kind to recent.id) in live)) continue
-            if (providerFilter != null && kind != providerFilter) continue
-            bucket(recent.cwd, recent.project).apply {
-                this.recents += recent
-                kind?.let { providers += it }
-            }
+            val group = bucket(recent.cwd, recent.project)
+            if (providerFilter == null || kind == providerFilter) group.recents += recent
         }
         // A workspace with no chats yet is still a project to start one in.
         for (workspace in workspaces) {
             if (workspace.path.isBlank()) continue
-            val kind = provider(workspace.provider)
-            if (providerFilter != null && kind != providerFilter) continue
-            bucket(workspace.path, workspace.project)
+            val group = bucket(workspace.path, workspace.project)
+            if (providerFilter == null || provider(workspace.provider) == providerFilter) group.hasWorkspace = true
         }
 
         for (duplicates in buckets.values.groupBy { it.name.lowercase() }.values) {
@@ -1099,7 +1198,7 @@ internal object ProjectGroupRules {
                 group.name += " (" + GroupingText.nfc(parent.ifEmpty { "/" }) + ")"
             }
         }
-        val macActive = InboxRules.macActiveThreads(threads, recents)
+        val macActive = if (macOnline) InboxRules.macActiveThreads(threads, recents) else emptyMap()
         val needle = GroupingText.fold(query)
         val ranked = needle.isNotEmpty() && (searchRankByThreadId.isNotEmpty() || searchRankBySessionKey.isNotEmpty())
         fun threadRank(thread: HarnessThreadSummary) =
@@ -1129,7 +1228,7 @@ internal object ProjectGroupRules {
                 }
                 .sortedWith(
                     compareBy<HarnessThreadSummary> { threadRank(it) }
-                        .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
+                        .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online) }
                         .thenByDescending { times.millis(it.updatedAt) }
                 )
             val sessions = group.recents
@@ -1139,20 +1238,20 @@ internal object ProjectGroupRules {
                 }
                 .sortedWith(
                     compareBy<RemoteRecentSession> { sessionRank(it) }
-                        .thenByDescending { it.isActive }
+                        .thenByDescending { macOnline && it.isActive }
                         .thenByDescending { times.millis(it.updatedAt) }
                 )
-            if (!whole && liveThreads.isEmpty() && sessions.isEmpty()) return@mapNotNull null
+            if (liveThreads.isEmpty() && sessions.isEmpty() && !(whole && group.hasWorkspace)) return@mapNotNull null
             newestByKey[key] = maxOf(
                 liveThreads.maxOfOrNull { times.millis(it.updatedAt) } ?: 0L,
                 sessions.maxOfOrNull { times.millis(it.updatedAt) } ?: 0L,
             )
             val liveIds = liveThreads.mapTo(HashSet()) { it.threadId }
             val groupMacActive = macActive.filterKeys { it in liveIds }
-            val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys) }
+            val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online) }
             val needsYouThreads = threadStates.filter { it.second == AgentInboxStatus.NeedsYou }.map { it.first }
             val workingThreads = threadStates.filter { it.second == AgentInboxStatus.Working }.map { it.first }
-            val workingSessions = sessions.filter { it.isActive }
+            val workingSessions = sessions.filter { macOnline && it.isActive }
             val bestThreadStatus = threadStates.minOfOrNull { it.second }
             val bestSessionStatus = if (workingSessions.isNotEmpty()) AgentInboxStatus.Working else null
             val rolledStatus = listOfNotNull(bestThreadStatus, bestSessionStatus).minOrNull() ?: AgentInboxStatus.Idle
@@ -1177,8 +1276,7 @@ internal object ProjectGroupRules {
                 key = key, name = group.name, cwd = group.cwd,
                 status = rolledStatus,
                 liveThreads = liveThreads, recentSessions = sessions,
-                providers = if (whole) group.providers.toSet()
-                else (liveThreads.map { it.provider } + sessions.mapNotNull { it.providerKind }).toSet(),
+                providers = (liveThreads.map { it.provider } + sessions.mapNotNull { it.providerKind }).toSet(),
                 workingCount = workingThreads.size + workingSessions.size,
                 needsYouCount = needsYouThreads.size,
                 activeHeadline = activeHeadline,

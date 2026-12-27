@@ -1,7 +1,7 @@
 use std::{cmp::Reverse, collections::{HashMap, HashSet}, sync::{Arc, Mutex, MutexGuard}};
 use chat_protocol::{
     AlertCursor, ApplyOutcome, ChatItem, ChatItemKind, CookOrderProjection, HarnessEvent, HarnessThreadSummary, MobileAlert,
-    OrderedThreadState, Provider, ProviderCapabilities, RemoteSessionTranscript, SubscribeTarget,
+    MobileAlertTarget, OrderedThreadState, Provider, ProviderCapabilities, RemoteSessionTranscript, SubscribeTarget,
     ThreadRunStatus, ThreadSnapshot, WsServerMsg,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -73,7 +73,42 @@ pub struct RemoteBootstrap {
     #[serde(default, deserialize_with = "readable")] pub recent_sessions: Vec<RemoteRecentSession>,
     #[serde(default, deserialize_with = "readable")] pub recent_cwds: Vec<RecentWorkspace>,
     #[serde(default)] pub alert_head: Option<AlertCursor>,
+    #[serde(default)] pub bot_decision_revision: Option<u64>,
     #[serde(default, deserialize_with = "readable")] pub recent_alerts: Vec<MobileAlert>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalHead {
+    epoch: String,
+    seq: u64,
+    ids: Vec<String>,
+}
+
+impl RemoteBootstrap {
+    // The Mac filters out resolved requests. Only a complete set from this poll (before merging
+    // with socket history) identifies the pending requests of a thread we aren't subscribed to.
+    fn approval_heads(&self) -> HashMap<String, ApprovalHead> {
+        let mut heads = HashMap::new();
+        let Some(cursor) = &self.alert_head else { return heads };
+        for thread in self.threads.iter().filter(|t| t.pending_approval_count > 0) {
+            let mut ids = Vec::new();
+            for alert in &self.recent_alerts {
+                if let MobileAlertTarget::Thread { thread_id, thread_epoch: Some(epoch), approval_id: Some(id) } = &alert.target
+                    && alert.stream_id == cursor.stream_id && alert.seq <= cursor.seq
+                    && *thread_id == thread.thread_id && *epoch == thread.epoch
+                    && alert.approval_opened_seq.is_some_and(|seq| seq <= thread.last_seq)
+                {
+                    ids.push(id.clone());
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() == thread.pending_approval_count {
+                heads.insert(thread.thread_id.clone(), ApprovalHead { epoch: thread.epoch.clone(), seq: thread.last_seq, ids });
+            }
+        }
+        heads
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -91,6 +126,9 @@ pub struct MobileUiState {
     #[serde(default)] pub recent_sessions: Vec<RemoteRecentSession>,
     #[serde(default)] pub recent_cwds: Vec<RecentWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub alert_head: Option<AlertCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub bot_decision_revision: Option<u64>,
+    pub approval_sync: u64,
+    #[serde(skip_serializing_if = "HashMap::is_empty")] pub approval_heads: HashMap<String, ApprovalHead>,
     #[serde(default)] pub recent_alerts: Vec<MobileAlert>,
     pub selected_thread_id: Option<String>,
     pub active_snapshot: Option<ThreadSnapshot>,
@@ -117,6 +155,9 @@ struct UiSnapshotView<'a> {
     recent_sessions: &'a [RemoteRecentSession],
     recent_cwds: &'a [RecentWorkspace],
     #[serde(skip_serializing_if = "Option::is_none")] alert_head: &'a Option<AlertCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")] bot_decision_revision: Option<u64>,
+    approval_sync: u64,
+    #[serde(skip_serializing_if = "HashMap::is_empty")] approval_heads: &'a HashMap<String, ApprovalHead>,
     recent_alerts: &'a [MobileAlert],
     selected_thread_id: &'a Option<String>,
     active_snapshot: Option<&'a ThreadSnapshot>,
@@ -210,13 +251,15 @@ impl MobileUiState {
     }
 }
 
+enum SnapshotWait { Deferred, Requested }
+
 #[derive(Default)]
 struct Inner {
     ui: MobileUiState,
     has_bootstrap_order: bool,
     awaiting_initial_order: bool,
     ordered: HashMap<String, OrderedThreadState>,
-    awaiting_snapshot: HashSet<String>,
+    awaiting_snapshot: HashMap<String, SnapshotWait>,
     // Threads missing an event, with copies of the later events their reducer is holding. Replacing the
     // snapshot discards the reducer's own buffer, and the Mac has already sent those events.
     gap_buffered: HashMap<String, Vec<HarnessEvent>>,
@@ -244,6 +287,7 @@ struct AcceptedSessionStatus {
     revision: u64,
     // A newer legacy poll can advance the status without supplying a new revision.
     highest_revision: u64,
+    preview: Option<String>,
     status: String,
     turn_completed: bool,
     live_activity: Option<String>,
@@ -255,6 +299,7 @@ impl AcceptedSessionStatus {
     fn from_row(row: &RemoteRecentSession, highest_revision: u64, last_watched: u64) -> Self {
         Self {
             revision: row.revision, highest_revision: highest_revision.max(row.revision),
+            preview: row.preview.clone(),
             status: row.status.clone(), turn_completed: row.turn_completed,
             live_activity: row.live_activity.clone(), updated_at: row.updated_at.clone(), last_watched,
         }
@@ -262,6 +307,7 @@ impl AcceptedSessionStatus {
 
     fn apply_to(&self, row: &mut RemoteRecentSession) {
         row.revision = self.revision;
+        row.preview.clone_from(&self.preview);
         row.status.clone_from(&self.status);
         row.turn_completed = self.turn_completed;
         row.live_activity.clone_from(&self.live_activity);
@@ -377,11 +423,19 @@ impl Inner {
         }
     }
     fn cursor(&self, id: &str) -> SubscribeTarget {
-        let cached = self.ordered.get(id).filter(|_| !self.awaiting_snapshot.contains(id));
+        let cached = self.ordered.get(id).filter(|_| !self.awaiting_snapshot.contains_key(id));
         SubscribeTarget { thread_id: id.into(), epoch: cached.map(|s| s.epoch().into()), after_seq: cached.map_or(0, OrderedThreadState::last_seq) }
     }
     fn resync(&mut self, id: String) -> Vec<SubscribeTarget> {
-        if self.awaiting_snapshot.insert(id.clone()) { self.bump(); vec![self.cursor(&id)] } else { Vec::new() }
+        // A late frame invalidates the cached cursor even after the user left the chat.
+        let std::collections::hash_map::Entry::Vacant(wait) = self.awaiting_snapshot.entry(id.clone()) else { return Vec::new() };
+        if self.ui.selected_thread_id.as_ref() != Some(&id) {
+            wait.insert(SnapshotWait::Deferred);
+            return Vec::new();
+        }
+        wait.insert(SnapshotWait::Requested);
+        self.bump();
+        vec![self.cursor(&id)]
     }
     /// Runs when the connection turns to another chat. Chats opened before the last two stay whole while they fit
     /// in `budget`, latest first, and the others are shortened. A shortened chat waits for a snapshot, so what still
@@ -408,7 +462,7 @@ impl Inner {
         for id in past {
             let Some(st) = self.ordered.remove(&id) else { continue };
             self.ordered.insert(id.clone(), OrderedThreadState::from_snapshot(shortened(st.snapshot)));
-            self.awaiting_snapshot.insert(id);
+            self.awaiting_snapshot.insert(id, SnapshotWait::Deferred);
         }
     }
     fn forget(&mut self, id: &str) {
@@ -440,8 +494,13 @@ impl Inner {
             .max_by_key(|s| (s.highest_revision, s.last_watched));
         let accepted = match prior {
             Some(prior) if prior.supersedes_poll(row) => {
-                prior.apply_to(row);
-                prior.clone()
+                // Equal revisions may carry a better server snippet. Older polls must keep the accepted one.
+                let older = row.revision < prior.highest_revision ||
+                    row.updated_at.as_deref().map(Timestamp::of) < prior.updated_at.as_deref().map(Timestamp::of);
+                let mut accepted = prior.clone();
+                if !older { accepted.preview.clone_from(&row.preview); }
+                accepted.apply_to(row);
+                accepted
             }
             Some(prior) => AcceptedSessionStatus::from_row(row, prior.highest_revision, prior.last_watched),
             None if row.revision > 0 => AcceptedSessionStatus::from_row(row, 0, 0),
@@ -485,6 +544,9 @@ impl Inner {
         let prior = self.accepted_sessions.get(&key);
         let accepted = AcceptedSessionStatus {
             revision: tr.revision, highest_revision: tr.revision, status: tr.status.clone(),
+            preview: tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty())
+                .map(|msg| preview_text(&msg.text, 160))
+                .or_else(|| row.as_ref()?.preview.clone()).or_else(|| prior?.preview.clone()),
             turn_completed: tr.turn_completed, live_activity: tr.live_activity.clone(),
             updated_at: tr.updated_at.clone().or_else(|| row.as_ref()?.updated_at.clone())
                 .or_else(|| prior?.updated_at.clone()),
@@ -493,9 +555,6 @@ impl Inner {
         if let Some(row) = row {
             let before = row.clone();
             accepted.apply_to(row);
-            if let Some(msg) = tr.items.iter().rev().find(|it| it.kind == ChatItemKind::Message && !it.text.trim().is_empty()) {
-                row.preview = Some(preview_text(&msg.text, 160));
-            }
             changed |= *row != before;
             self.cwds_dirty |= row.updated_at != before.updated_at;
             let alias = row.keys().find(|alias| *alias != key);
@@ -597,6 +656,9 @@ impl MobileStateStore {
                 if inner.ui.connection != ConnectionStatus::Connected || inner.ui.epoch.as_ref() != Some(&epoch) {
                     inner.has_bootstrap_order = false;
                     inner.awaiting_initial_order = cook_order.is_empty();
+                    // The new greeting has thread summaries but no live approval grant.
+                    inner.ui.approval_sync = 0;
+                    inner.ui.approval_heads.clear();
                 }
                 if inner.ui.epoch.as_ref().is_some_and(|old| *old != epoch) {
                     inner.ui.watched_session = None;
@@ -610,7 +672,7 @@ impl MobileStateStore {
                     inner.discovered.clear();
                 } else {
                     let heads: HashMap<_, _> = threads.iter().map(|t| (&t.thread_id, t)).collect();
-                    inner.awaiting_snapshot.retain(|id| heads.contains_key(id));
+                    inner.awaiting_snapshot.retain(|id, _| heads.contains_key(id));
                     inner.gap_buffered.retain(|id, _| heads.contains_key(id));
                     inner.ordered.retain(|id, st| heads.get(id).is_some_and(|t| t.epoch == st.epoch()));
                     if inner.ui.epoch.is_none() {
@@ -632,7 +694,7 @@ impl MobileStateStore {
                 if inner.ordered.get(&id).is_some_and(|st| st.epoch() == snapshot.epoch && st.last_seq() > snapshot.seq) {
                     return Vec::new();
                 }
-                let resync = inner.awaiting_snapshot.remove(&id);
+                let resync = inner.awaiting_snapshot.remove(&id).is_some();
                 if !resync && let Some(st) = inner.ordered.get_mut(&id) && st.epoch() == snapshot.epoch {
                     if st.snapshot == snapshot { return Vec::new(); }
                     if st.last_seq() == snapshot.seq {
@@ -678,7 +740,7 @@ impl MobileStateStore {
                 if !inner.install_transcript(key, transcript, changed) { return Vec::new(); }
             }
             WsServerMsg::Event { event } => {
-                if inner.awaiting_snapshot.contains(&event.thread_id) { return Vec::new(); }
+                if inner.awaiting_snapshot.contains_key(&event.thread_id) { return Vec::new(); }
                 if !inner.ordered.contains_key(&event.thread_id) { return inner.resync(event.thread_id); }
                 let Inner { ui, ordered, gap_buffered, discovered, threads_dirty, cwds_dirty, .. } = &mut *inner;
                 let st = ordered.get_mut(&event.thread_id).unwrap();
@@ -708,7 +770,7 @@ impl MobileStateStore {
                 if inner.ordered.get(&thread_id).is_some_and(|s| s.epoch() != epoch || s.last_seq() < earliest_seq) {
                     return inner.resync(thread_id);
                 }
-                inner.awaiting_snapshot.insert(thread_id);
+                inner.awaiting_snapshot.insert(thread_id, SnapshotWait::Requested);
             }
             WsServerMsg::CommandAck { command_id, ok, error, thread_id, turn_id } => {
                 inner.ui.last_error = if ok { None } else { error.clone() };
@@ -736,8 +798,18 @@ impl MobileStateStore {
         self.apply_bootstrap_with_endpoints(bootstrap).0
     }
 
+    // Even a 304 must wake a screen waiting for confirmation. Ordinary idle polls stay silent.
+    pub(crate) fn confirm_approval_sync(&self, ticket: u64) {
+        let mut inner = self.lock();
+        if ticket > inner.ui.approval_sync {
+            inner.ui.approval_sync = ticket;
+            inner.bump();
+        }
+    }
+
     pub(crate) fn apply_bootstrap_with_endpoints(&self, bootstrap: RemoteBootstrap) -> (bool, Vec<NormalizedEndpoints>) {
         let endpoints = normalize_endpoints(bootstrap.endpoints.iter().map(String::as_str)).unwrap_or_default();
+        let approval_heads = bootstrap.approval_heads();
         let mut inner = self.lock();
         inner.has_bootstrap_order = true;
         let endpoints_changed = !bootstrap.endpoints.is_empty()
@@ -771,6 +843,14 @@ impl MobileStateStore {
         let (allow_write, allow_approvals) = bootstrap.device.map(|d| (d.allow_write, d.allow_approvals)).unzip();
         let head = bootstrap.alert_head.as_ref();
         let mut alerts_changed = head.is_some_and(|h| inner.ui.advance_alert_head(&h.stream_id, h.seq));
+        if inner.ui.approval_heads != approval_heads {
+            inner.ui.approval_heads = approval_heads;
+            alerts_changed = true;
+        }
+        if inner.ui.bot_decision_revision != bootstrap.bot_decision_revision {
+            inner.ui.bot_decision_revision = bootstrap.bot_decision_revision;
+            alerts_changed = true;
+        }
         let stream_id = head.map(|h| &h.stream_id).or_else(|| bootstrap.recent_alerts.last().map(|a| &a.stream_id)).cloned();
         for alert in bootstrap.recent_alerts {
             if Some(&alert.stream_id) == stream_id.as_ref() { alerts_changed |= inner.ui.merge_alert(alert); }
@@ -872,7 +952,7 @@ impl MobileStateStore {
     pub fn stale_selected_resync(&self) -> Vec<SubscribeTarget> {
         let mut inner = self.lock();
         let Some(id) = inner.ui.selected_thread_id.clone() else { return Vec::new() };
-        if inner.awaiting_snapshot.contains(&id) { return Vec::new(); }
+        if inner.awaiting_snapshot.contains_key(&id) { return Vec::new(); }
         let Some(summary) = inner.ui.threads.iter().find(|t| t.thread_id == id) else { return Vec::new() };
         let Some(st) = inner.ordered.get(&id) else { return Vec::new() };
         let behind = summary.epoch != st.epoch()
@@ -882,9 +962,7 @@ impl MobileStateStore {
     }
 
     pub fn resync_thread(&self, thread_id: &str) -> Vec<SubscribeTarget> {
-        let mut inner = self.lock();
-        let targets = inner.resync(thread_id.into());
-        if inner.ui.selected_thread_id.as_deref() == Some(thread_id) { targets } else { Vec::new() }
+        self.lock().resync(thread_id.into())
     }
 
     pub fn report_error(&self, message: &str) {
@@ -906,9 +984,20 @@ impl MobileStateStore {
     /// What to follow on this connection. The caller moves its subscription here, so this is also where the chats
     /// left behind are brought within their budget.
     pub fn subscriptions_for_reconnect(&self) -> Vec<SubscribeTarget> {
+        self.selection_targets().0
+    }
+
+    /// Selection notifications can coalesce back to the same chat. Request a deferred repair once
+    /// even if the socket never switched away from it.
+    pub(crate) fn selection_targets(&self) -> (Vec<SubscribeTarget>, bool) {
         let mut inner = self.lock();
         inner.follow_selected(MAX_IDLE_SNAPSHOT_BYTES);
-        inner.ui.selected_thread_id.iter().map(|id| inner.cursor(id)).collect()
+        let Some(id) = &inner.ui.selected_thread_id else { return (Vec::new(), false) };
+        let target = inner.cursor(id);
+        let deferred = inner.awaiting_snapshot.get_mut(&target.thread_id).is_some_and(|wait| {
+            matches!(std::mem::replace(wait, SnapshotWait::Requested), SnapshotWait::Deferred)
+        });
+        (vec![target], deferred)
     }
 
     #[optimize(speed)]
@@ -928,6 +1017,9 @@ impl MobileStateStore {
             recent_sessions: &ui.recent_sessions,
             recent_cwds: if ui.recent_cwds.is_empty() { &inner.derived_cwds } else { &ui.recent_cwds },
             alert_head: &ui.alert_head, recent_alerts: &ui.recent_alerts,
+            bot_decision_revision: ui.bot_decision_revision,
+            approval_sync: ui.approval_sync,
+            approval_heads: &ui.approval_heads,
             selected_thread_id: &ui.selected_thread_id,
             active_snapshot: ui.selected_thread_id.as_deref().and_then(|id| inner.ordered.get(id)).map(|s| &s.snapshot),
             watched_session: &ui.watched_session, watched_session_ended: ui.watched_session_ended,
@@ -1029,6 +1121,123 @@ mod tests {
     }
     fn push_alert(store: &MobileStateStore, stream: &str, seq: u64) {
         store.apply_server_msg(WsServerMsg::MobileAlert { alert: alert(stream, seq) });
+    }
+
+    #[test]
+    fn approval_decisions_advance_the_snapshot_independently_of_alert_delivery() {
+        let store = MobileStateStore::default();
+        let mut chat = snapshot("t");
+        (chat.seq, chat.thread.last_seq) = (10, 10);
+        store.apply_server_msg(hello(vec![chat.thread.clone()]));
+        store.select_thread(Some("t".into()));
+        store.apply_server_msg(WsServerMsg::Snapshot { snapshot: chat });
+        let event = |seq, payload| WsServerMsg::Event { event: HarnessEvent {
+            v: 1, epoch: "a".into(), seq, thread_id: "t".into(), provider: Provider::Codex,
+            turn_id: None, item_id: None, timestamp: "now".into(), payload,
+        }};
+        for (seq, id) in [(11, "A"), (12, "B")] {
+            store.apply_server_msg(WsServerMsg::MobileAlert { alert: serde_json::from_value(json!({
+                "stream_id":"alerts","seq":seq + 50,"id":id,"created_at_ms":0,"category":"approval_needed",
+                "title":"Review","body":"","approval_opened_seq":seq,
+                "target":{"kind":"thread","thread_id":"t","thread_epoch":"a","approval_id":id}
+            })).unwrap() });
+            assert_eq!(view(&store)["active_snapshot"]["seq"], seq - 1);
+            store.apply_server_msg(event(seq, chat_protocol::HarnessEventPayload::ApprovalOpened {
+                approval: serde_json::from_value(json!({
+                    "approval_id":id,"thread_id":"t","provider":"codex","kind":"tool_use","title":id,"revision":1,"created_at":"now"
+                })).unwrap(),
+            }));
+        }
+        let before = view(&store);
+        assert_eq!(before["recent_alerts"][1]["approval_opened_seq"], 12);
+        for (seq, id, decision) in [(13, "A", "accept"), (14, "B", "timeout")] {
+            store.apply_server_msg(event(seq, chat_protocol::HarnessEventPayload::ApprovalResolved {
+                approval_id: id.into(), decision: decision.into(),
+            }));
+            let ui = view(&store);
+            assert_eq!(ui["recent_alerts"], before["recent_alerts"]);
+            let pending = ui["active_snapshot"]["pending_approvals"].as_array().unwrap();
+            if id == "A" { assert_eq!(pending.len(), 1); assert_eq!(pending[0]["approval_id"], "B"); }
+            else { assert!(pending.is_empty()); }
+        }
+    }
+
+    #[test]
+    fn reconnect_waits_for_the_new_approval_grant() {
+        let store = MobileStateStore::default();
+        let greeting = hello(vec![snapshot("t").thread]);
+        store.apply_server_msg(greeting.clone());
+        store.confirm_approval_sync(1);
+        store.apply_server_msg(greeting.clone());
+        assert_eq!(view(&store)["approval_sync"], 1);
+        store.set_connection(ConnectionStatus::Disconnected);
+        store.apply_server_msg(greeting);
+        assert_eq!(view(&store)["approval_sync"], 0);
+        store.confirm_approval_sync(1);
+        assert_eq!(view(&store)["approval_sync"], 1);
+    }
+
+    #[test]
+    fn only_complete_polled_approval_sets_identify_unselected_requests() {
+        let store = MobileStateStore::default();
+        let mut poll = bootstrap(&["t", "other"]);
+        store.apply_server_msg(hello(poll.threads.clone()));
+        store.select_thread(Some("other".into()));
+        let approval = |id: &str, seq: u64| serde_json::from_value::<MobileAlert>(json!({
+            "stream_id":"mac","seq":seq + 50,"id":id,"created_at_ms":0,"category":"approval_needed",
+            "title":"Review","body":"","approval_opened_seq":seq,
+            "target":{"kind":"thread","thread_id":"t","thread_epoch":"a","approval_id":id}
+        })).unwrap();
+        let (a, b) = (approval("A", 11), approval("B", 12));
+        for alert in [b.clone(), a.clone()] { store.apply_server_msg(WsServerMsg::MobileAlert { alert }); }
+        poll.alert_head = Some(AlertCursor { stream_id: "mac".into(), seq: 62 });
+        poll.threads[0].last_seq = 11;
+        poll.threads[0].pending_approval_count = 1;
+        poll.recent_alerts = vec![b.clone()];
+        store.apply_bootstrap(poll.clone());
+        assert!(view(&store)["approval_heads"].is_null());
+        poll.threads[0].last_seq = 12;
+        poll.threads[0].pending_approval_count = 2;
+        poll.recent_alerts.push(b);
+        store.apply_bootstrap(poll.clone());
+        assert!(view(&store)["approval_heads"].is_null());
+        poll.recent_alerts[0] = a;
+        assert!(store.apply_bootstrap(poll.clone()));
+        assert_eq!(view(&store)["approval_heads"]["t"]["ids"], json!(["A", "B"]));
+        poll.threads[0].last_seq = 13;
+        poll.threads[0].pending_approval_count = 1;
+        poll.recent_alerts.remove(0);
+        assert!(store.apply_bootstrap(poll.clone()));
+        let ui = view(&store);
+        assert_eq!(ui["approval_heads"]["t"], json!({"epoch":"a","seq":13,"ids":["B"]}));
+        assert_eq!(ui["recent_alerts"].as_array().unwrap().len(), 2);
+        assert_eq!(ui["selected_thread_id"], "other");
+        poll.threads[0].last_seq = 14;
+        poll.threads[0].pending_approval_count = 0;
+        poll.recent_alerts.clear();
+        store.apply_bootstrap(poll);
+        assert!(view(&store)["approval_heads"].is_null());
+    }
+
+    #[test]
+    fn bot_retraction_reaches_the_ui_without_rewinding_the_live_alert_cursor() {
+        let store = MobileStateStore::default();
+        let mut poll: RemoteBootstrap = serde_json::from_value(json!({
+            "alert_head": {"stream_id":"a","seq":5},
+            "recent_alerts": [alert("a", 4), {
+                "stream_id":"a","seq":5,"id":"decision","created_at_ms":0,"category":"approval_needed",
+                "title":"Review","body":"","target":{"kind":"bots","needs_you_id":"pending"}
+            }]
+        })).unwrap();
+        assert!(store.apply_bootstrap(poll.clone()));
+        poll.alert_head.as_mut().unwrap().seq = 4;
+        poll.recent_alerts.pop();
+        poll.bot_decision_revision = Some(1);
+        assert!(store.apply_bootstrap(poll.clone()));
+        let ui = view(&store);
+        assert_eq!(ui["alert_head"]["seq"], 5);
+        assert_eq!(ui["bot_decision_revision"], 1);
+        assert!(!store.apply_bootstrap(poll));
     }
 
     #[test]
@@ -1327,25 +1536,36 @@ mod tests {
 
     #[test]
     fn unwatched_completion_survives_delayed_polls_and_stale_rewatch() {
-        for (done_rev, poll_rev, poll_time) in [(20, 19, LATER), (20, 0, ENDED), (0, 0, EARLIER)] {
+        for (done_rev, poll_rev, poll_time) in [(20, 19, LATER), (20, 20, EARLIER), (20, 0, ENDED), (0, 0, EARLIER)] {
             let store = MobileStateStore::default();
             store.apply_bootstrap(active_poll(0, EARLIER));
             watch(&store, "resume");
-            store.apply_server_msg(completed("resume", done_rev));
+            let WsServerMsg::SessionSnapshot { mut transcript } = completed("resume", done_rev) else { unreachable!() };
+            transcript.items.push(serde_json::from_value(json!({
+                "id": "final", "role": "assistant", "kind": "message", "text": "Final  reply", "timestamp": ENDED
+            })).unwrap());
+            store.apply_server_msg(WsServerMsg::SessionSnapshot { transcript });
             assert!(!store.busy());
             let row = view(&store)["recent_sessions"][0].clone();
             assert_eq!(row["status"], "recent");
             assert_eq!(row["revision"], done_rev);
             assert_eq!(row["turn_completed"], true);
             assert_eq!(row["updated_at"], ENDED);
+            assert_eq!(row["preview"], "Final reply");
             assert!(row.get("live_activity").is_none());
 
             store.watch_session(None);
-            store.apply_bootstrap(active_poll(poll_rev, poll_time));
+            let mut delayed = active_poll(poll_rev, poll_time);
+            delayed.recent_sessions[0].preview = Some("Earlier reply".into());
+            store.apply_bootstrap(delayed);
             let ui = view(&store);
             assert!(ui.get("watched_session").is_none());
             assert_eq!(ui["recent_sessions"][0], row);
             if done_rev > 0 {
+                let mut equivalent = active_poll(done_rev, ENDED);
+                equivalent.recent_sessions[0].preview = Some("Server preview".into());
+                store.apply_bootstrap(equivalent);
+                assert_eq!(view(&store)["recent_sessions"][0]["preview"], "Server preview");
                 watch(&store, "listed");
                 let version = store.version();
                 for msg in [completed("listed", 19), completed("listed", 0), completed("other", 30)] {
@@ -1353,6 +1573,10 @@ mod tests {
                     assert_eq!(store.version(), version);
                 }
             }
+            let mut newer = active_poll(21, LATER);
+            newer.recent_sessions[0].preview = Some("Next reply".into());
+            store.apply_bootstrap(newer);
+            assert_eq!(view(&store)["recent_sessions"][0]["preview"], "Next reply");
         }
     }
 
@@ -1661,6 +1885,25 @@ mod tests {
     }
 
     #[test]
+    fn late_repairs_at_home_only_invalidate_the_next_cursor() {
+        let WsServerMsg::Event { mut event } = delta(8) else { unreachable!() };
+        event.epoch = "other".into();
+        for msg in [
+            WsServerMsg::HistoryExpired { thread_id: "t".into(), epoch: "a".into(), earliest_seq: 9 },
+            WsServerMsg::Event { event },
+        ] {
+            let store = MobileStateStore::default();
+            store.apply_server_msg(WsServerMsg::Snapshot { snapshot: mac_snapshot(7) });
+            assert_eq!(store.select_thread(Some("t".into())).unwrap().after_seq, 7);
+            store.select_thread(None);
+            assert!(store.apply_server_msg(msg).is_empty());
+            assert!(store.subscriptions_for_reconnect().is_empty());
+            assert_eq!(store.select_thread(Some("t".into())).unwrap(),
+                SubscribeTarget { thread_id: "t".into(), epoch: None, after_seq: 0 });
+        }
+    }
+
+    #[test]
     fn late_events_reach_the_previous_chat_and_ask_nothing_for_a_shortened_one() {
         let store = MobileStateStore::default();
         visit(&store, &["t", "b"], 0);
@@ -1709,7 +1952,7 @@ mod tests {
         assert_eq!((kept(&store, "a"), open(&store, "a", 0).epoch), (3, None));
         store.apply_server_msg(listed(&["b", "c"]));
         let inner = store.lock();
-        assert!(!inner.ordered.contains_key("a") && !inner.awaiting_snapshot.contains("a"));
+        assert!(!inner.ordered.contains_key("a") && !inner.awaiting_snapshot.contains_key("a"));
     }
 
     proptest! {

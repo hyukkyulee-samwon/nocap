@@ -32,7 +32,8 @@ internal data class MdListItem(
 internal sealed interface MdBlock {
     data class Heading(val level: Int, val content: List<MdInline>) : MdBlock
     data class Paragraph(val content: List<MdInline>) : MdBlock
-    data class Items(val items: List<MdListItem>) : MdBlock
+    /** When [endsWithFence] is true, the next Code block belongs to the last marker. */
+    data class Items(val items: List<MdListItem>, val endsWithFence: Boolean = false) : MdBlock
     data class Quote(val blocks: List<MdBlock>) : MdBlock
     data class Code(val language: String, val text: String) : MdBlock
     data class Table(
@@ -65,7 +66,9 @@ internal object Markdown {
     private val heading = Regex("^ {0,3}(#{1,6})(?:[ \\t]+(.*?))?(?:[ \\t]+#+)?[ \\t]*$")
     private val rule = Regex("^ {0,3}(?:(?:\\*[ \\t]*){3,}|(?:-[ \\t]*){3,}|(?:_[ \\t]*){3,})$")
     private val listItem = Regex("^([ \\t]*)(?:([-*+])|(\\d{1,9})([.)]))[ \\t]+(.*)$")
-    private val task = Regex("^\\[([ xX])][ \\t]+(.*)$")
+    /** "> 200 ms" compares, "> note" quotes. */
+    private val quoteInTable = Regex("^[ \\t]*> +[^ \\d~\$€₩]")
+    private val task = Regex("\\[([ xX])][ \\t]")
     private val fence = Regex("^([ \\t]*)(`{3,}|~{3,})(.*)$")
     private val tableDelimiter = Regex("^[ \\t]*\\|?[ \\t]*:?-+:?[ \\t]*(?:\\|[ \\t]*:?-+:?[ \\t]*)*\\|?[ \\t]*$")
     private val lineBreakTag = Regex("^<br[ \\t]*/?>", RegexOption.IGNORE_CASE)
@@ -105,7 +108,7 @@ internal object Markdown {
                 result = settled + tail
                 // Only the last line can still change, and a block looks at most one line past the start
                 // of the block after it (a table's delimiter row).
-                val open = starts.indexOfLast { it + 2 < lines.size }
+                val open = starts.indexOfLast { it >= 0 && it + 2 < lines.size }
                 if (open > 0) {
                     settled = settled + tail.subList(0, open)
                     for (index in 0 until starts[open]) settledEnd += lines[index].length + 1
@@ -144,7 +147,9 @@ internal object Markdown {
 
     private fun indentOf(prefix: String) = prefix.fold(0) { width, c -> width + if (c == '\t') 4 else 1 }
 
-    private fun openingFence(line: String): MatchResult? = when (firstMark(line)) {
+    fun taskAt(text: String, at: Int): MatchResult? = if (text.getOrNull(at) == '[') task.matchAt(text, at) else null
+
+    fun openingFence(line: String): MatchResult? = when (firstMark(line)) {
         '`', '~' -> fence.matchEntire(line)?.takeUnless { it.groupValues[2][0] == '`' && '`' in it.groupValues[3] }
         else -> null
     }
@@ -189,7 +194,7 @@ internal object Markdown {
         return startsTable(lines, i)
     }
 
-    /** [starts], when given, receives the index of the line each block begins on. */
+    /** [starts] receives each block's first line, or -1 if it must be read with the previous block. */
     private fun blocks(lines: List<String>, nesting: Int, starts: MutableList<Int>? = null): List<MdBlock> {
         val out = mutableListOf<MdBlock>()
         var i = 0
@@ -198,9 +203,8 @@ internal object Markdown {
             if (line.isBlank()) { i++; continue }
             starts?.add(i)
 
-            val opening = openingFence(line)
-            if (opening != null) {
-                val indent = opening.groupValues[1].length
+            fun readFence(opening: MatchResult, listIndent: Int = 0) {
+                val indent = listIndent + opening.groupValues[1].length
                 val mark = opening.groupValues[2]
                 val language = opening.groupValues[3].trim().takeWhile { !it.isWhitespace() }
                 val body = mutableListOf<String>()
@@ -216,6 +220,11 @@ internal object Markdown {
                 }
                 i++ // the closing fence, or one past the end while streaming
                 out += MdBlock.Code(language, body.joinToString("\n"))
+            }
+
+            val opening = openingFence(line)
+            if (opening != null) {
+                readFence(opening)
                 continue
             }
 
@@ -254,7 +263,9 @@ internal object Markdown {
                 }
                 i += 2
                 val rows = mutableListOf<List<List<MdInline>>>()
-                while (i < lines.size && lines[i].isNotBlank() && '|' in lines[i] && openingFence(lines[i]) == null) {
+                // A bare ">" has no pipe. In a row, "> " starts a quote but ">=90%" and "> 200 ms" are cells.
+                while (i < lines.size && '|' in lines[i] && openingFence(lines[i]) == null &&
+                    listItemOf(lines[i]) == null && headingOf(lines[i]) == null && !quoteInTable.containsMatchIn(lines[i])) {
                     val cells = splitRow(lines[i])
                     rows += List(header.size) { column -> inline(cells.getOrElse(column) { "" }) }
                     i++
@@ -266,34 +277,51 @@ internal object Markdown {
             if (listItemOf(line) != null) {
                 val items = mutableListOf<Pending>()
                 val indents = ArrayDeque<Int>()
+                val listStart = out.size
+                fun emitItems(endsWithFence: Boolean) {
+                    // A sibling after a fence needs the same indentation stack when Growing restarts.
+                    if (out.size > listStart) starts?.add(-1)
+                    val parsed = items.map { MdListItem(it.depth, it.marker, it.checked, inline(it.text.toString())) }
+                    out += MdBlock.Items(parsed, endsWithFence)
+                    items.clear()
+                }
                 while (i < lines.size) {
                     val current = lines[i]
                     val match = listItemOf(current)?.takeUnless { isRule(current) }
                     if (match != null) {
+                        if (items.isEmpty() && startsTable(lines, i)) break
                         val indent = indentOf(match.groupValues[1])
                         while (indents.isNotEmpty() && indent < indents.last()) indents.removeLast()
                         if (indents.isEmpty() || indent >= indents.last() + 2) indents.addLast(indent)
-                        val checkbox = task.matchEntire(match.groupValues[5])
+                        val raw = match.groupValues[5]
+                        val checkbox = taskAt(raw, 0)
+                        val content = if (checkbox == null) raw else raw.substring(checkbox.value.length)
+                        val itemFence = openingFence(content)
                         items += Pending(
                             depth = indents.size - 1,
                             marker = match.groupValues[3].takeIf { it.isNotEmpty() }?.let { it + match.groupValues[4] },
                             checked = checkbox?.let { it.groupValues[1] != " " },
-                            text = StringBuilder(checkbox?.groupValues?.get(2) ?: match.groupValues[5]),
+                            text = StringBuilder(if (itemFence == null) content.trimStart(' ', '\t') else ""),
                         )
-                        i++
+                        if (itemFence != null) {
+                            emitItems(endsWithFence = true)
+                            starts?.add(-1)
+                            // Only the list marker sets the continuation indent, not the checkbox.
+                            readFence(itemFence, current.length - raw.length)
+                        } else i++
                     } else if (current.isBlank()) {
                         // A blank line keeps the list going only when another item follows.
                         var next = i
                         while (next < lines.size && lines[next].isBlank()) next++
                         if (next < lines.size && listItemOf(lines[next]) != null && !isRule(lines[next])) i = next
                         else break
-                    } else if (!startsBlock(lines, i, interrupting = true)) {
+                    } else if (items.isNotEmpty() && !startsBlock(lines, i, interrupting = true)) {
                         // Wrapped or lazily continued text belongs to the item above.
                         items.last().text.append('\n').append(current.trim())
                         i++
                     } else break
                 }
-                out += MdBlock.Items(items.map { MdListItem(it.depth, it.marker, it.checked, inline(it.text.toString())) })
+                if (items.isNotEmpty()) emitItems(endsWithFence = false)
                 continue
             }
 
@@ -394,6 +422,25 @@ internal object Markdown {
             return -1
         }
 
+        private fun afterSpace(from: Int, end: Int): Int {
+            var i = from
+            while (i < end && s[i].isWhitespace()) i++
+            return i
+        }
+
+        /** After '>' only whitespace, an optional title and the outer ')' may follow. */
+        private fun closeAngleLink(from: Int, end: Int): Int {
+            var i = afterSpace(from, end)
+            if (i > from && i < end && s[i] in "\"'(") {
+                val quote = if (s[i] == '(') ')' else s[i]
+                i++
+                while (i < end && s[i] != quote) i += if (s[i] == '\\') 2 else 1
+                if (i >= end) return -1
+                i = afterSpace(i + 1, end)
+            }
+            return if (i < end && s[i] == ')') i else -1
+        }
+
         private fun bareUrlEnd(start: Int, end: Int): Int {
             var i = start
             // Stop at non-ASCII so a particle glued to the address ("…com에서") stays text.
@@ -471,10 +518,36 @@ internal object Markdown {
                     (c == '[' || (c == '!' && i + 1 < end && s[i + 1] == '[')) && nest -> {
                         val open = if (c == '!') i + 1 else i
                         val label = closeBracket(open, end, '[', ']')
-                        val target = if (label >= 0 && label + 1 < end && s[label + 1] == '(') closeBracket(label + 1, end, '(', ')') else -1
-                        var url = if (target >= 0) s.substring(label + 2, target).trim() else ""
-                        // Drop an optional title: [label](url "title")
-                        url = url.substringBefore(' ').substringBefore('\n').removeSurrounding("<", ">")
+                        val paren = label + 1
+                        if (label < 0 || paren >= end || s[paren] != '(') {
+                            plain.append(c)
+                            i++
+                            continue
+                        }
+                        val limit = minOf(end, paren + MAX_SPAN)
+                        val from = afterSpace(paren + 1, limit)
+                        val target: Int
+                        val url: String
+                        if (from < limit && s[from] == '<') {
+                            // Parentheses inside the angle brackets are part of the address.
+                            var close = from + 1
+                            while (close < limit && s[close] !in "<>\r\n") close++
+                            val closed = close < limit && s[close] == '>'
+                            target = if (closed && close > from + 1) closeAngleLink(close + 1, limit) else -1
+                            if (target < 0) {
+                                // Keep a malformed or still streaming link literal, including any bare URL inside.
+                                var next = if (closed) close + 1 else from + 1
+                                while (next < limit && s[next] !in ")\r\n") next++
+                                if (next < limit && s[next] == ')') next++
+                                plain.append(s, i, next)
+                                i = next
+                                continue
+                            }
+                            url = s.substring(from + 1, close)
+                        } else {
+                            target = closeBracket(paren, end, '(', ')')
+                            url = if (target >= 0) s.substring(paren + 1, target).trim().substringBefore(' ').substringBefore('\n') else ""
+                        }
                         if (url.isEmpty()) {
                             plain.append(c)
                             i++

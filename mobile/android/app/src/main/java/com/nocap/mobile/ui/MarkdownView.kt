@@ -53,12 +53,12 @@ import com.nocap.mobile.R
 import kotlinx.coroutines.delay
 
 /** [latin] restyles Latin runs of prose only, so a serif skin leaves Hangul and CJK in the system sans. */
-private class InlineStyles(val code: SpanStyle, val link: SpanStyle, val latin: SpanStyle?)
+internal class InlineStyles(val code: SpanStyle, val link: SpanStyle, val latin: SpanStyle?)
 
 // Only these open from a transcript. Anything else (intent:, file:, javascript:) stays plain text.
 private val openableSchemes = listOf("https://", "http://", "mailto:")
 
-private fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: InlineStyles) {
+internal fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: InlineStyles) {
     for (node in nodes) when (node) {
         is MdInline.Text -> appendProse(node.text, styles.latin)
         is MdInline.Code -> withStyle(styles.code) { append(node.text) }
@@ -67,7 +67,8 @@ private fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: 
         is MdInline.Strike -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendInline(node.children, styles) }
         is MdInline.Link ->
             if (openableSchemes.any { node.url.startsWith(it, ignoreCase = true) }) {
-                withLink(LinkAnnotation.Url(node.url, TextLinkStyles(style = styles.link))) { appendInline(node.children, styles) }
+                val url = node.url.replace(" ", "%20")
+                withLink(LinkAnnotation.Url(url, TextLinkStyles(style = styles.link))) { appendInline(node.children, styles) }
             } else appendInline(node.children, styles)
     }
 }
@@ -134,8 +135,10 @@ private fun rememberInline(nodes: List<MdInline>, styles: InlineStyles): Annotat
     remember(nodes, styles) { buildAnnotatedString { appendInline(nodes, styles) } }
 
 /** Parsed messages that scrolled out of view, by text and bounded by total length, so scrolling back does not parse them again. */
-private val offscreenReaders = object : LruCache<String, Markdown.Growing>(400_000) {
-    override fun sizeOf(key: String, value: Markdown.Growing): Int = key.length
+private val offscreenReaders by lazy {
+    object : LruCache<String, Markdown.Growing>(400_000) {
+        override fun sizeOf(key: String, value: Markdown.Growing): Int = key.length
+    }
 }
 
 /**
@@ -155,13 +158,24 @@ internal fun MarkdownText(
     val styles = inlineStyles(skin)
     SelectionContainer(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(if (skin == null) 8.dp else 10.dp)) {
-            for (block in blocks) MarkdownBlock(block, style, styles, skin)
+            MarkdownBlocks(blocks, style, styles, skin)
         }
     }
 }
 
 @Composable
-private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles, skin: ProviderChatSkin?) {
+private fun MarkdownBlocks(blocks: List<MdBlock>, style: TextStyle, styles: InlineStyles, skin: ProviderChatSkin?) {
+    var i = 0
+    while (i < blocks.size) {
+        val block = blocks[i++]
+        val code = if (block is MdBlock.Items && block.endsWithFence) blocks.getOrNull(i) as? MdBlock.Code else null
+        if (code != null) i++
+        MarkdownBlock(block, style, styles, skin, code)
+    }
+}
+
+@Composable
+private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles, skin: ProviderChatSkin?, code: MdBlock.Code?) {
     when (block) {
         is MdBlock.Paragraph -> Text(rememberInline(block.content, styles), style = style)
         is MdBlock.Heading -> {
@@ -181,7 +195,7 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
             CompositionLocalProvider(LocalContentColor provides (skin?.inkMuted ?: MaterialTheme.colorScheme.onSurfaceVariant)) {
                 Column(Modifier.drawBehind { drawRect(bar, size = Size(3.dp.toPx(), size.height)) }.padding(start = 13.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (inner in block.blocks) MarkdownBlock(inner, style, styles, skin)
+                    MarkdownBlocks(block.blocks, style, styles, skin)
                 }
             }
         }
@@ -200,7 +214,8 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
                         }, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                Text(rememberInline(item.content, styles), Modifier.weight(1f), style = style)
+                if (code != null && item === block.items.last()) FencedCode(code.language, code.text, skin)
+                else Text(rememberInline(item.content, styles), Modifier.weight(1f), style = style)
             }
         }
         is MdBlock.Table -> MarkdownTable(block, style, styles)

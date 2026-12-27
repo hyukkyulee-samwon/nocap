@@ -48,6 +48,14 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
+internal fun RemoteAccountCard.subscriptionEnded() = !autoRenew && (renewalDaysLeft ?: 0L) < 0L
+
+// Keep the original snapshot and banked inventory intact, including for surviving credits.
+internal fun RemoteAccountCard.forQuotaDisplay() = if (!subscriptionEnded()) this else copy(
+    windows = windows.map { it.copy(remainingPercent = 0.0, usedPercent = null, resetsAt = null) },
+    startableWindowIds = emptyList(),
+)
+
 internal fun RemoteQuotaWindow.remaining(now: Instant = Instant.now()) =
     (remainingPercent ?: usedPercent?.let { 100.0 - it })?.takeIf {
         it in 0.0..100.0 && (it >= 99 || QuotasFormatting.instant(resetsAt)?.isAfter(now) != false)
@@ -712,7 +720,6 @@ internal data class AccountWindowSlot(
     val protectedPct: Double,
     val idle: Boolean,
     val exhausted: Boolean,
-    val isPrimarySession: Boolean = false,
 )
 
 /**
@@ -760,7 +767,6 @@ internal fun VerticalAccountWindowRack(
                         protectedPct = 0.0,
                         idle = idle,
                         exhausted = !idle && rem.isExhausted(),
-                        isPrimarySession = true,
                     )
                 )
             }
@@ -921,9 +927,11 @@ internal fun VerticalAccountWindowRack(
 
         // Fixed inline detail readout for the selected vertical window bar
         val behindPace = activeSlot.pin != null && activeSlot.remaining != null && activeSlot.remaining.roundToInt() < activeSlot.pin - 4
+        val startLabel = if (canStart5h) acc.start5hLabel(activeSlot.window.id) else null
         val resetDetail = when {
-            activeSlot.idle -> if (canStart5h && activeSlot.isPrimarySession) {
-                tr("5시간 타이머 미시작 · 아래 5h 시작으로 개시", "5h clock idle · Tap Start 5h below")
+            acc.subscriptionEnded() -> tr("구독 종료", "Ended")
+            activeSlot.idle -> if (startLabel != null) {
+                tr("아래에서 ‘$startLabel’ 버튼을 누르세요", "5h clock idle · Tap $startLabel below")
             } else {
                 tr("5시간 타이머 미시작", "5h clock not started")
             }
@@ -1197,6 +1205,23 @@ internal fun VerticalRoiConsole(
     }
 }
 
+internal fun RemoteAccountCard.start5hLabel(windowId: String?): String? {
+    if (windowId.isNullOrBlank() || windowId !in startableWindowIds || isWeeklyOnly() || subscriptionEnded()) return null
+    val start = tr("5h 시작", "Start 5h")
+    if (provider != Provider.Antigravity && startableWindowIds.size == 1) return start
+    val window = windows.firstOrNull { it.id == windowId }
+    val pool = window?.let { VerticalQuotaFormatting.compactWindowLabel(it).removeSuffix(" 5H") }
+    return "$start · ${pool?.takeUnless { it.isBlank() || it == "5H" } ?: windowId}"
+}
+
+internal class Start5hAction(val windowId: String, val label: String, val onClick: () -> Unit)
+
+internal fun RemoteAccountCard.start5hActions(onStart5h: (String, String) -> Unit) =
+    startableWindowIds.distinct().mapNotNull { windowId ->
+        val label = start5hLabel(windowId) ?: return@mapNotNull null
+        Start5hAction(windowId, label) { onStart5h(id, windowId) }
+    }
+
 @Composable
 internal fun AccountActions(
     account: RemoteAccountCard,
@@ -1207,16 +1232,16 @@ internal fun AccountActions(
     onRefresh: ((String) -> Unit)? = null,
 ) {
     val canSwitch = account.enabled && !account.isActiveLocal && account.hasCredentials
-    val windowId = account.startableWindowIds.firstOrNull()?.takeUnless { account.isWeeklyOnly() }
-    if (!canSwitch && windowId == null && onRefresh == null) return
+    val starts = account.start5hActions(onStart5h)
+    if (!canSwitch && starts.isEmpty() && onRefresh == null) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (canSwitch) {
             ActionKey(tr("Mac 계정 전환", "Switch account on Mac"), write && ui.activatingAccountId == null,
                 ui.activatingAccountId == account.id) { onActivate(account.provider, account.id) }
         }
-        if (windowId != null) {
-            ActionKey(tr("5h 시작", "Start 5h"), write && ui.starting5hKey == null,
-                ui.starting5hKey == "${account.id}:$windowId") { onStart5h(account.id, windowId) }
+        for (start in starts) {
+            ActionKey(start.label, write && ui.starting5hKey == null,
+                ui.starting5hKey == "${account.id}:${start.windowId}", start.onClick)
         }
         if (onRefresh != null) {
             ActionKey(tr("새로고침", "Refresh"), write && !ui.refreshingAll,

@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.security.NetworkSecurityPolicy
 import android.webkit.MimeTypeMap
@@ -51,7 +52,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
@@ -63,6 +66,16 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
+
+internal fun QuotasUiState.quotaRefreshDue(lastFetchedAtMs: Long, nowMs: Long, pending: Boolean): Boolean =
+    !pending && !refreshingAll && refreshingAccountIds.isEmpty() && starting5hKey == null && activatingAccountId == null &&
+        (quotas == null || lastFetchedAtMs == 0L || nowMs - lastFetchedAtMs >= QUOTA_REFRESH_INTERVAL_MS)
+
+internal fun nextQuotaCheckMs(lastFetchedAtMs: Long, nowMs: Long): Long {
+    val age = nowMs - lastFetchedAtMs
+    return if (lastFetchedAtMs != 0L && age in 1L until QUOTA_REFRESH_INTERVAL_MS) QUOTA_REFRESH_INTERVAL_MS - age
+    else QUOTA_REFRESH_INTERVAL_MS
+}
 
 internal fun switchNotice(reply: RemoteActionReply): String {
     if (!reply.ok) {
@@ -90,14 +103,22 @@ data class MacSessionWatch(
     val epoch: String? = null,
 )
 
+/** The new-chat form as a pairing link interrupted it. */
+class NewChatDraft(
+    val prompt: String, val attemptId: String?, val provider: Provider? = null, val settings: ProviderSettings? = null,
+    val cwd: String = "", val cwdChosen: Boolean = false, val worktree: Boolean = false,
+)
+
 data class SessionUi(
     val ready: Boolean = false,
     val paired: Boolean = false,
+    val pairedDeviceId: String? = null,
     val busy: Boolean = false,
     val allowWrite: Boolean = false,
     val allowApprovals: Boolean = false,
     val openPairing: Boolean = false,
     val invite: PairingInvite? = null,
+    val replacement: PairingInvite? = null,
     val error: String? = null,
     /** The Mac session shown in the read-only transcript view; null while that view is closed. */
     val previewSource: RemoteRecentSession? = null,
@@ -115,7 +136,11 @@ data class SessionUi(
     val unreadDoneIds: Set<String> = emptySet(),
     /** The inbox is on screen. True at launch; opening a chat or a transcript clears it, Back restores it. */
     val homeVisible: Boolean = true,
+    val newChatDraft: NewChatDraft? = null,
 ) {
+    internal fun visibleThreadId(foreground: Boolean, selected: String?): String? =
+        selected?.takeIf { foreground && !openPairing && needsLiveSelection && it.isNotEmpty() }
+
     internal val desiredWatch: MacSessionWatch?
         get() = when {
             homeVisible -> null
@@ -123,9 +148,62 @@ data class SessionUi(
             else -> syncedMacKey
         }
 
+    internal val needsLiveSelection get() = !homeVisible && previewSource == null
+    internal fun liveThreadId(id: String?): String? = id?.takeIf { needsLiveSelection }
+
+    internal fun lostSelection(prior: MobileUiState, next: MobileUiState, savedId: String?): Boolean {
+        val id = liveThreadId(prior.selectedThreadId) ?: return false
+        return next.connection.status == "connected" && next.selectedThreadId == null &&
+            savedId == id && prior.activeSnapshot?.thread?.threadId == id && next.threads.none { it.threadId == id }
+    }
+
     // Older snapshots omit live grants; an explicit false still revokes the pairing grant.
     internal fun effectiveAllowWrite(uiState: MobileUiState) = uiState.allowWrite ?: allowWrite
     internal fun effectiveAllowApprovals(uiState: MobileUiState) = uiState.allowApprovals ?: allowApprovals
+
+    internal fun withPairing(device: PairingRecord, vaultError: String?) = copy(
+        paired = true, pairedDeviceId = device.deviceId, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals,
+        error = error?.takeUnless { it == vaultError },
+    )
+
+    internal fun withoutPairing() = SessionUi(ready = true, busy = busy)
+
+    // A replacement discards the Studio state. Carry the text across the detour with the choices made for it.
+    internal fun leavingNewChat(form: NewChatDraft) = copy(
+        newChatDraft = form.takeIf { openPairing && it.prompt.isNotEmpty() },
+    )
+
+    internal fun replacingPairing(ack: CommandAckState?) = copy(
+        paired = false, pairedDeviceId = null, allowWrite = false, allowApprovals = false,
+        newChatDraft = newChatDraft?.takeUnless { ack?.ok == true && ack.commandId == it.attemptId },
+    )
+
+    internal fun withInvite(next: PairingInvite?, problem: String? = null) =
+        copy(invite = next, replacement = null, error = problem)
+
+    internal fun submittedHash(requested: PairingInvite) = requested.uriHash ?: invite?.takeIf {
+        it.endpoint == requested.endpoint && it.code.trim() == requested.code.trim()
+    }?.uriHash
+
+    internal fun canSubmitPairing(shared: PairingRecord?, requested: PairingInvite, confirmed: Boolean): Boolean {
+        if (!ready || busy) return false
+        if (!confirmed) return !paired && shared == null
+        return paired && openPairing && replacement === requested && shared != null && shared.deviceId == pairedDeviceId
+    }
+}
+
+// The service can finish its longer vault retry during or after the screen's own attempt.
+internal suspend fun observeRestoredPairing(
+    deviceState: StateFlow<PairingRecord?>,
+    session: StateFlow<SessionUi>,
+    draftsLoaded: () -> Boolean,
+    attach: (PairingRecord) -> Unit,
+) {
+    deviceState.collect { shared ->
+        if (shared == null || session.value.paired) return@collect
+        val ui = session.first { it.ready && !it.busy }
+        if (!ui.paired && draftsLoaded() && shared === deviceState.value) attach(shared)
+    }
 }
 
 @Serializable
@@ -140,6 +218,18 @@ private class PairReply(
 
 @Serializable
 private class QueuePromptReq(val prompt: String, @SerialName("command_id") val commandId: String)
+
+/** A refused retry has its own error even if delivery of the original is still unknown. */
+internal fun queueErrorRes(error: String?, unconfirmed: Boolean): Int? = when {
+    error == null || unconfirmed -> null
+    error == "https_required" -> R.string.codex_queue_requires_https
+    error == "prompt_too_long" -> R.string.error_command_too_large
+    error == "codex_not_installed" -> R.string.error_cli_missing
+    error == "session not found" -> R.string.error_session_unavailable
+    error == "unsupported" -> R.string.error_unsupported_provider
+    error == "write access required" || error == "unauthorized" -> R.string.error_forbidden
+    else -> ErrorRules.resId(error) ?: R.string.codex_queue_failed
+}
 
 internal fun isCodexActiveWriterError(error: String?): Boolean {
     val lower = error?.lowercase(Locale.ROOT) ?: return false
@@ -170,7 +260,16 @@ internal data class TrackedCommand(
     val knownItemIds: Set<String> = emptySet(),
     /** An unconfirmed turn that the chat's next snapshot will show to be delivered or lost. */
     val awaitingSnapshot: Boolean = false,
-)
+) {
+    fun retryId(build: (String) -> WsClientMsg): String? = id.takeIf { uncertain && build(it) == message }
+}
+
+/** Only the same saved dialog can retry this creation, even if a new form has identical fields. */
+internal fun pendingCreate(attemptId: String?, wire: String?): TrackedCommand? {
+    if (attemptId == null || wire == null) return null
+    val request = runCatching { WireJson.decodeFromString<WsClientMsg>(wire) }.getOrNull() as? WsClientMsg.CreateThread ?: return null
+    return TrackedCommand(attemptId, request, uncertain = true).takeIf { request.commandId == attemptId }
+}
 
 @Serializable
 data class PendingAttachment(
@@ -222,11 +321,13 @@ internal data class SideChatSession(
     val createId: String? = null,
     val threadId: String? = null,
     val returning: Boolean = false,
+    val existingDraft: Boolean = false,
 ) {
-    fun created(ack: CommandAckState, latest: ThreadSnapshot?): SideChatSession? {
+    fun created(ack: CommandAckState, latest: ThreadSnapshot?, draftIds: Set<String> = emptySet()): SideChatSession? {
         if (returning || threadId != null || !ack.ok || createId != ack.commandId || ack.threadId == null) return null
         val snapshot = latest?.takeIf { it.thread.threadId == parent.threadId } ?: parentSnapshot
-        return copy(threadId = ack.threadId, parentSnapshot = snapshot)
+        // A replayed creation can reopen a child with unsent settings kept by the full-screen composer.
+        return copy(threadId = ack.threadId, parentSnapshot = snapshot, existingDraft = ack.threadId in draftIds)
     }
 }
 
@@ -244,6 +345,16 @@ internal fun List<HarnessThreadSummary>.liveThreadFor(recent: RemoteRecentSessio
 internal fun List<HarnessThreadSummary>.liveThreadFor(provider: Provider, sessionId: String): HarnessThreadSummary? =
     if (sessionId.isBlank()) null
     else firstOrNull { it.provider == provider && (it.nativeResumeId == sessionId || it.threadId == sessionId) }
+
+/** The inbox can advance while the selected transcript is still cached from a previous visit. */
+internal fun MobileUiState.findLiveThread(
+    threadId: String?, snapshot: ThreadSnapshot? = activeSnapshot, fallback: HarnessThreadSummary? = null,
+): HarnessThreadSummary? {
+    val listed = threads.find { it.threadId == threadId } ?: fallback
+    return snapshot?.thread?.takeIf {
+        it.threadId == threadId && (listed == null || (listed.epoch == it.epoch && it.lastSeq > listed.lastSeq))
+    } ?: listed
+}
 
 internal val RemoteRecentSession.rowKey get() = "${providerKind?.wireName ?: provider.lowercase()}:$id"
 
@@ -302,28 +413,102 @@ data class SessionSearchUiState(
     }
 }
 
-internal data class ThreadLink(val threadId: String, val approvalId: String? = null) {
+@Serializable
+internal data class ThreadLink(
+    val threadId: String, val approvalId: String? = null, val threadEpoch: String? = null, val approvalOpenedSeq: ULong? = null,
+    val deviceId: String? = null,
+) {
+    /** A zero count before the opening event says nothing about this request. */
+    fun resolvedBy(state: MobileUiState): Boolean {
+        if (approvalId == null || threadEpoch == null || approvalOpenedSeq == null || state.connection.status != "connected") return false
+        val head = state.threads.find { it.threadId == threadId && it.epoch == threadEpoch } ?: return false
+        if (head.lastSeq > approvalOpenedSeq && head.pendingApprovalCount == 0uL) return true
+        SentTurnRules.currentSnapshot(state, threadId)?.let { snapshot ->
+            return snapshot.seq > approvalOpenedSeq && snapshot.pendingApprovals.none { it.approvalId == approvalId }
+        }
+        val polled = state.approvalHeads[threadId] ?: return false
+        return polled.epoch == threadEpoch && polled.seq == head.lastSeq && polled.seq > approvalOpenedSeq &&
+            polled.ids.size.toULong() == head.pendingApprovalCount && approvalId !in polled.ids
+    }
+
     /** A cached snapshot can predate both the thread index and the notification. */
-    fun readySnapshot(state: MobileUiState): ThreadSnapshot? {
+    fun readySnapshot(state: MobileUiState, refreshed: Boolean = false): ThreadSnapshot? {
         if (state.selectedThreadId != threadId) return null
         val head = state.threads.find { it.threadId == threadId } ?: return null
         val snapshot = state.activeSnapshot ?: return null
         if (snapshot.thread.threadId != threadId || snapshot.epoch != head.epoch || snapshot.seq < head.lastSeq) return null
-        if (approvalId != null && snapshot.pendingApprovals.none { it.approvalId == approvalId }) return null
+        if (threadEpoch != null && threadEpoch != head.epoch) return null
+        if (approvalOpenedSeq != null && snapshot.seq < approvalOpenedSeq) return null
+        if (approvalId != null && snapshot.pendingApprovals.none { it.approvalId == approvalId }) {
+            // A legacy tap has no opening sequence. Only a post-tap index can confirm absence.
+            if (approvalOpenedSeq == null) {
+                if (!refreshed || snapshot.pendingApprovals.size.toULong() != head.pendingApprovalCount) return null
+            } else if (!resolvedBy(state)) return null
+        }
         if (head.pendingApprovalCount > 0uL && snapshot.pendingApprovals.isEmpty()) return null
         return snapshot
     }
 
     companion object {
-        fun parse(threadExtra: String?, approvalExtra: String?, viewUri: String?): ThreadLink? {
+        fun parse(threadExtra: String?, approvalExtra: String?, viewUri: String?, epoch: String? = null, openedSeq: ULong? = null): ThreadLink? {
             val id = threadExtra?.takeIf(String::isNotBlank) ?: viewUri?.let { raw ->
                 val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return null
                 if (uri.scheme != "nocap" || uri.rawAuthority != "thread" ||
                     !uri.rawPath.matches(Regex("/[^/]+"))) return null
                 uri.path.removePrefix("/").takeIf(String::isNotBlank)
             } ?: return null
-            return ThreadLink(id, approvalExtra?.takeIf(String::isNotBlank))
+            val approvalId = approvalExtra?.takeIf(String::isNotBlank) ?: return ThreadLink(id)
+            return ThreadLink(id, approvalId, epoch, openedSeq)
         }
+    }
+}
+
+internal fun MobileUiState.hasCurrentApproval(request: ApprovalRequest): Boolean =
+    SentTurnRules.currentSnapshot(this, request.threadId)?.pendingApprovals?.any {
+        it.approvalId == request.approvalId && it.revision == request.revision
+    } == true
+
+/** The socket can stay connected while both the thread index and transcript are frozen. */
+internal class ApprovalNavigation(initial: ThreadLink? = null, private val requestSync: () -> Long) {
+    var pending by mutableStateOf(initial)
+        private set
+    val waiting get() = pending?.approvalId != null
+    private var required by mutableStateOf<Long?>(null)
+
+    fun setForeground(visible: Boolean) {
+        required = if (visible) requestSync() else null
+    }
+
+    fun refresh() {
+        if (required != null) required = requestSync()
+    }
+
+    fun open(link: ThreadLink?) {
+        pending = link
+        if (waiting) refresh()
+    }
+
+    private fun confirmed(state: MobileUiState) = required?.let { it > 0 && state.approvalSync >= it } == true
+
+    fun upToDate(state: MobileUiState, id: String) =
+        !waiting && confirmed(state) && SentTurnRules.currentSnapshot(state, id) != null
+
+    fun canResolve(state: MobileUiState, request: ApprovalRequest) =
+        !waiting && confirmed(state) && state.hasCurrentApproval(request)
+
+    fun follow(next: MobileUiState, display: (String) -> Unit, finish: (ThreadLink?) -> Unit): Boolean {
+        val link = pending ?: return false
+        if (next.connection.status != "connected") return false
+        if (waiting && !confirmed(next)) return true
+        val head = next.threads.find { it.threadId == link.threadId }
+        if (head == null || (link.threadEpoch != null && head.epoch != link.threadEpoch)) {
+            if (waiting) finish(null)
+            return false
+        }
+        display(link.threadId)
+        val snapshot = link.readySnapshot(next, refreshed = true) ?: return true
+        finish(link.takeIf { snapshot.pendingApprovals.isNotEmpty() })
+        return true
     }
 }
 
@@ -338,11 +523,39 @@ internal object LastScreenRules {
 /** Only the command whose originating screen is still current may navigate on acknowledgement. */
 internal class CreateNavigation {
     var commandId: String? = null
+        set(value) {
+            field = value
+            cancelWait()
+        }
+    private var waiting: Pair<String, RemoteRecentSession>? = null
+    private var expiresAt = 0L
 
-    fun consume(ack: CommandAckState): Boolean {
+    fun cancelWait() { waiting = null }
+
+    fun dismiss(shown: String?, ack: CommandAckState?) {
+        if (shown == "thread_already_open" && ack != null && ack.error == shown && ack.commandId == waiting?.first) cancelWait()
+    }
+
+    fun consume(ack: CommandAckState, resume: RemoteRecentSession? = null, nowMs: Long = 0L): Boolean {
         if (commandId != ack.commandId) return false
         commandId = null
+        if (!ack.ok && ack.error == "thread_already_open" && resume != null) {
+            waiting = ack.commandId to resume
+            expiresAt = nowMs + 10_000L
+        }
         return true
+    }
+
+    /** The acknowledgement and the refreshed thread index arrive independently. */
+    fun takeLive(threads: List<HarnessThreadSummary>, nowMs: Long): Pair<RemoteRecentSession, String>? {
+        val recent = waiting?.second ?: return null
+        if (nowMs >= expiresAt) {
+            waiting = null
+            return null
+        }
+        val live = threads.liveThreadFor(recent.providerKind ?: return null, recent.resumeId) ?: return null
+        waiting = null
+        return recent to live.threadId
     }
 }
 
@@ -393,6 +606,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal var lastSyncedAt by mutableStateOf<Long?>(null)
         private set
 
+    // The banner clock can pick up successful idle polls without draining the whole transcript.
+    internal fun refreshSyncTime() {
+        signal { lastSyncedAt = RuntimeRules.latestSync(lastSyncedAt, NativeCore.nativeLastBootstrapMs(it)) }
+    }
+
     // Keep operation labels only. The native state exposes a transcript for the selected thread alone.
     private val tapes = mutableStateMapOf<String, List<TapeStep>>()
     private val sessionTapes = mutableStateMapOf<String, List<TapeStep>>()
@@ -428,7 +646,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     init {
         // Before anything below restores from the saved state. This only decides what is on screen; drafts are kept.
         if (LastScreenRules.isStale(saved.get<Bundle>(KEY_LEFT)?.getLong(KEY_LEFT_AT), System.currentTimeMillis())) {
-            for (key in listOf(KEY_HOME, KEY_SELECTED, KEY_LINK, KEY_LINK_APPROVAL, KEY_REVIEW, KEY_REVIEW_APPROVAL)) {
+            for (key in listOf(KEY_HOME, KEY_SELECTED, KEY_LINK, KEY_LINK_APPROVAL, KEY_LINK_EPOCH, KEY_LINK_SEQ, KEY_REVIEW, KEY_REVIEW_APPROVAL)) {
                 saved.remove<Any>(key)
             }
         }
@@ -436,6 +654,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         saved.setSavedStateProvider(KEY_LEFT) { Bundle().apply { putLong(KEY_LEFT_AT, System.currentTimeMillis()) } }
     }
 
+    internal val approvalNavigation = ApprovalNavigation(saved.get<String>(KEY_LINK)?.let {
+        ThreadLink(it, saved[KEY_LINK_APPROVAL], saved[KEY_LINK_EPOCH], saved.get<String>(KEY_LINK_SEQ)?.toULongOrNull())
+    }) { NativeCore.nativeRequestApprovalSync(runtime.handle) }
     internal var review by mutableStateOf(saved.get<String>(KEY_REVIEW)?.let { ThreadLink(it, saved[KEY_REVIEW_APPROVAL]) })
         private set
     internal var linkVersion by mutableStateOf(0)
@@ -552,24 +773,29 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** A new, resumed or continued chat is waiting for the Mac to open it. */
     internal val opening get() = activeOwner == CREATE
     internal val createAck get() = commands[CREATE]?.ack
+    internal val createUncertain get() = commands[CREATE]?.uncertain == true
     /** The live thread a close request is in flight for. */
-    internal val closingThread get() = (commands[CLOSE]?.takeIf { activeOwner == CLOSE }?.message as? WsClientMsg.CloseThread)?.threadId
+    internal val closingThread get() = when (val message = commands[CLOSE]?.takeIf { activeOwner == CLOSE }?.message) {
+        is WsClientMsg.CloseThread -> message.threadId
+        is WsClientMsg.CloseEmptyThread -> message.threadId
+        else -> null
+    }
+    internal val closeConfirmation = saved.getStateFlow<Pair<String, String>?>(KEY_CONFIRM_CLOSE, null)
     private fun text(@StringRes id: Int) = getApplication<Application>().getString(id)
     internal fun commandFor(owner: String) = commands[owner]
     internal fun consumeCommand(owner: String, id: String) {
         if (commands[owner]?.id == id && activeOwner != owner) commands.remove(owner)
     }
 
-    private val stopBgCallback: () -> Unit = {
-        quotasState.update { it.copy(backgroundKeepAlive = false) }
-    }
-    private val commandPendingProbe: () -> Boolean = { commandPending }
-
     init {
-        runtime.screens.opened(this)
+        runtime.screens.opened(
+            this,
+            commandPending = { commandPending },
+            keepAliveChanged = { enabled -> quotasState.update { it.copy(backgroundKeepAlive = enabled) } },
+            pairingRetired = ::onSharedPairingRetired,
+            needsLiveSelection = { session.value.needsLiveSelection },
+        )
         runtime.ensureHandle()
-        nocapApp.onStopBackgroundRequested = stopBgCallback
-        runtime.commandPending = commandPendingProbe
         viewModelScope.launch {
             runtime.unreadable.collect { id ->
                 if (id == handle) report(text(R.string.vm_state_unreadable))
@@ -588,7 +814,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 val side = sideChat
                 if (side != null && side.returning && next.selectedThreadId == side.parent.threadId &&
                     next.activeSnapshot?.thread?.threadId == side.parent.threadId) sideChat = null
-                (sideChat?.parent?.threadId ?: next.selectedThreadId)?.let { if (saved.get<String>(KEY_SELECTED) != it) saved[KEY_SELECTED] = it }
+                if (side == null && session.value.lostSelection(prior, next, saved.get<String>(KEY_SELECTED))) {
+                    // Only forget the vanished chat. A pending notification can still navigate below.
+                    saved.remove<String>(KEY_SELECTED)
+                    markHome(true)
+                }
+                session.value.liveThreadId(sideChat?.parent?.threadId ?: next.selectedThreadId)?.let {
+                    if (saved.get<String>(KEY_SELECTED) != it) saved[KEY_SELECTED] = it
+                }
                 val ack = next.lastCommandAck
                 val connected = next.connection.status == "connected"
                 if (next.lastError != prior.lastError || ack != prior.lastCommandAck) dismissedProblem = null
@@ -621,7 +854,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     next.activeSnapshot?.takeIf { it != prior.activeSnapshot }?.let {
                         val steps = TapeRules.steps(it.items, it.thread.activeTurnId)
                         if (tapes[it.thread.threadId] != steps) tapes[it.thread.threadId] = steps
-                        if (!it.thread.isInterrupted) {
+                        if (it.thread.threadId in recoveryStates && next.findLiveThread(it.thread.threadId)?.isInterrupted != true) {
                             recoveryJobs.remove(it.thread.threadId)?.cancel()
                             recoveryStates.remove(it.thread.threadId)
                         }
@@ -637,27 +870,25 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 if (ack != null && ack != prior.lastCommandAck) {
                     val message = acknowledge(ack)
-                    if (message is WsClientMsg.CreateThread && connected && prior.epoch == next.epoch) {
-                        // Also if the user has gone elsewhere: the preview's row is hidden once its chat is live.
-                        val resumed = pendingResumeSession?.takeIf { it.providerKind == message.provider && it.resumeId == message.resumeId }
-                        val live = if (ack.ok) ack.threadId else message.resumeId?.takeIf { ack.error == "thread_already_open" }
-                            ?.let { next.threads.liveThreadFor(message.provider, it)?.threadId }
-                        if (resumed != null && live != null) movePreviewDraft(resumed, live)
+                    val current = connected && prior.epoch == next.epoch
+                    val resumed = pendingResumeSession?.takeIf {
+                        current && message is WsClientMsg.CreateThread && it.providerKind == message.provider && it.resumeId == message.resumeId
                     }
-                    if (message is WsClientMsg.CreateThread && createNavigation.consume(ack) && connected && prior.epoch == next.epoch) {
+                    val navigate = message is WsClientMsg.CreateThread &&
+                        createNavigation.consume(ack, resumed, SystemClock.elapsedRealtime()) && current
+                    if (resumed != null) {
+                        // Also if the user has gone elsewhere: the preview's row is hidden once its chat is live.
+                        val live = when {
+                            ack.ok -> ack.threadId
+                            !navigate && ack.error == "thread_already_open" -> next.threads.liveThreadFor(resumed)?.threadId
+                            else -> null
+                        }
+                        if (live != null) movePreviewDraft(resumed, live)
+                    }
+                    if (message is WsClientMsg.CreateThread && navigate) {
                         if (ack.ok && ack.threadId != null) {
                             pendingResumeSession = null
                             selectThread(ack.threadId)
-                            return@collect
-                        }
-                        // The chat went live between the tap and the Mac's answer: open it instead of refusing.
-                        val open = message.resumeId?.takeIf { ack.error == "thread_already_open" }
-                            ?.let { next.threads.liveThreadFor(message.provider, it) }
-                        if (open != null) {
-                            pendingResumeSession = null
-                            resumeTarget = null
-                            dismissError(ack.error)
-                            selectThread(open.threadId)
                             return@collect
                         }
                         // Codex Desktop or another CLI owns the thread's writer lock: fall back to live transcript + queue mode.
@@ -693,7 +924,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         pendingResumeSession = null
                     }
                     if (message is WsClientMsg.CreateThread && connected && prior.epoch == next.epoch) {
-                        val created = sideChat?.created(ack, next.activeSnapshot)
+                        val created = sideChat?.created(ack, next.activeSnapshot, drafts.all.keys)
                         if (created != null && ack.threadId != null) {
                             sideChat = created
                             displayThread(ack.threadId)
@@ -701,7 +932,16 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         }
                     }
                 }
-                if (!connected || prior.epoch != next.epoch) markUnconfirmed()
+                if (!connected || prior.epoch != next.epoch) {
+                    createNavigation.cancelWait()
+                    markUnconfirmed()
+                } else createNavigation.takeLive(next.threads, SystemClock.elapsedRealtime())?.let { (recent, id) ->
+                    movePreviewDraft(recent, id)
+                    resumeTarget = null
+                    if (next.lastError == "thread_already_open") dismissError(next.lastError)
+                    selectThread(id)
+                    return@collect
+                }
                 settleSentTurns(next)
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
@@ -741,6 +981,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
         }
         restorePairing()
+        viewModelScope.launch {
+            observeRestoredPairing(deviceState, session, { drafts.loaded }, ::attachPairing)
+        }
     }
 
     private fun restorePairing() {
@@ -789,14 +1032,20 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     /** Opens the pairing screen over the current pairing, which stays in place until a new QR is accepted. */
-    fun openPairing() = sessionState.update { it.copy(openPairing = true) }
+    fun openPairing() {
+        sessionState.update { it.copy(openPairing = true) }
+        syncActiveForegroundThread()
+    }
 
     internal fun openThreadLink(link: ThreadLink) {
         cancelNavigation()
         linkVersion++
+        approvalNavigation.open(link)
         saved[KEY_LINK] = link.threadId
         saved[KEY_LINK_APPROVAL] = link.approvalId
-        if (session.value.paired) closeInvite()
+        saved[KEY_LINK_EPOCH] = link.threadEpoch
+        saved[KEY_LINK_SEQ] = link.approvalOpenedSeq?.toString()
+        if (session.value.paired) dismissInvite(returnToChat = state.value.selectedThreadId == link.threadId)
         followThreadLink(state.value)
     }
 
@@ -806,7 +1055,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         requestedHomeTabVersion++
         saved[KEY_HOME_TAB] = tab
         saved[KEY_HOME_TAB_VERSION] = requestedHomeTabVersion
-        if (session.value.paired) closeInvite()
+        if (session.value.paired) dismissInvite(returnToChat = false)
         showHome()
         if (tab == 2) loadQuotas(force = true)
     }
@@ -819,30 +1068,20 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    private fun followThreadLink(next: MobileUiState): Boolean {
-        val id = saved.get<String>(KEY_LINK) ?: return false
-        if (next.connection.status != "connected") return false
-        if (next.threads.none { it.threadId == id }) return false
-        if (home || session.value.previewSource != null || next.selectedThreadId != id) displayThread(id)
-        val link = ThreadLink(id, saved[KEY_LINK_APPROVAL])
-        val snapshot = link.readySnapshot(next) ?: run {
-            val head = next.threads.find { it.threadId == id }
-            val resolvedAlready = head != null && next.selectedThreadId == id &&
-                next.activeSnapshot?.let {
-                    it.thread.threadId == id && it.epoch == head.epoch && it.seq >= head.lastSeq &&
-                        head.pendingApprovalCount == 0uL
-                } == true
-            if (resolvedAlready) clearThreadLink()
-            return true
+    private fun followThreadLink(next: MobileUiState): Boolean =
+        approvalNavigation.follow(next, display = { id ->
+            if (home || session.value.previewSource != null || next.selectedThreadId != id) displayThread(id)
+        }) { review ->
+            if (review != null) updateReview(review)
+            clearThreadLink()
         }
-        if (snapshot.pendingApprovals.isNotEmpty()) updateReview(link)
-        clearThreadLink()
-        return true
-    }
 
     private fun clearThreadLink() {
+        approvalNavigation.open(null)
         saved.remove<String>(KEY_LINK)
         saved.remove<String>(KEY_LINK_APPROVAL)
+        saved.remove<String>(KEY_LINK_EPOCH)
+        saved.remove<String>(KEY_LINK_SEQ)
     }
 
     private fun updateReview(link: ThreadLink?) {
@@ -856,7 +1095,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         updateReview(ThreadLink(id))
     }
 
-    internal fun leaveCreate() { createNavigation.commandId = null }
+    internal fun leavingNewChat(form: NewChatDraft) {
+        sessionState.update { it.leavingNewChat(form) }
+    }
+
+    internal fun leaveCreate() {
+        createNavigation.commandId = null
+        saved.remove<String>(KEY_CREATE)
+    }
 
     private fun cancelNavigation() {
         dismissRelayHandoff()
@@ -867,16 +1113,26 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun openInvite(link: String) {
+        openPairing()
         val invite = try {
             PairingUriParser.parse(link)
         } catch (failure: IllegalArgumentException) {
-            sessionState.update { it.copy(openPairing = true, invite = null, error = text(pairingProblemRes(failure))) }
+            sessionState.update { it.withInvite(null, text(pairingProblemRes(failure))) }
             return
         }
-        sessionState.update { it.copy(openPairing = true, invite = invite, error = null) }
+        sessionState.update { it.withInvite(invite) }
     }
 
-    fun closeInvite() = sessionState.update { it.copy(invite = null, openPairing = false, error = null) }
+    fun closeInvite() = dismissInvite(returnToChat = true)
+
+    fun cancelReplacement() = sessionState.update { it.copy(replacement = null) }
+
+    private fun dismissInvite(returnToChat: Boolean) {
+        val wasOpen = session.value.openPairing
+        sessionState.update { it.copy(invite = null, replacement = null, openPairing = false, error = null) }
+        syncActiveForegroundThread()
+        if (returnToChat && wasOpen && foreground && state.value.connection.status == "connected") trackUnread(state.value, state.value)
+    }
     fun clearError() = sessionState.update { it.copy(error = null) }
     private fun report(message: String) {
         dismissedProblem = null
@@ -890,6 +1146,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      */
     fun dismissError(shown: String? = null) {
         dismissedProblem = shown
+        createNavigation.dismiss(shown, state.value.lastCommandAck)
         if (!opening) resumeTarget = null
         clearError()
         signal { NativeCore.nativeDismissError(it) }
@@ -900,18 +1157,20 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * so it reconnects now instead of waiting out a backoff sleep. Bursts (a
      * lost/available pair during a Wi-Fi to cellular handoff) collapse into one.
      */
-    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null) {
+    fun syncNetworkAvailability(available: Boolean, networkId: Long? = null): Boolean =
         runtime.syncNetworkAvailability(available, networkId)
-    }
 
-    fun onNetworkChanged(available: Boolean = true, networkId: Long? = null) {
+    fun onNetworkChanged(available: Boolean = true, networkId: Long? = null, sameNetworkResume: Boolean = false) {
         val current = session.value
         if (!current.paired) {
             runtime.syncNetworkAvailability(available, networkId)
             if (available && current.ready && !current.busy && vaultLoadFailed) restorePairing()
             return
         }
-        runtime.onNetworkChanged(available, networkId)
+        if (sameNetworkResume && available && state.value.connection.status == "connected") {
+            // Foreground power mode already refreshes bootstrap. Only validate the surviving socket.
+            if (!manualDisconnect) signal { NativeCore.nativeProbeConnection(it) }
+        } else runtime.onNetworkChanged(available, networkId)
     }
 
     private fun signal(call: (Long) -> Unit) = runtime.signal(call)
@@ -922,11 +1181,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun attachPairing(device: PairingRecord) {
+        val vaultError = if (vaultLoadFailed) text(R.string.vm_vault_failed) else null
         vaultLoadFailed = false
         readPositions = getApplication<Application>().getSharedPreferences(
             UnreadRules.preferencesName(device.pairedEndpoint, device.deviceId), Context.MODE_PRIVATE,
         )
-        sessionState.update { it.copy(paired = true, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals) }
+        sessionState.update { it.withPairing(device, vaultError) }
         BankedResetReminderScheduler.rescheduleFromPrefs(nocapApp, nocapApp.alertNotifier.settings)
         val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
         quotasState.update { it.copy(nextBankedResetReminderAtMs = nextReminderAt) }
@@ -940,26 +1200,40 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun retireHandle() {
+        clearAllBankedResetReminders()
+        clearPairingUi()
+        runtime.retireHandle()
+        runtime.screens.pairingRetiredBy(this)
+    }
+
+    private fun onSharedPairingRetired() {
+        if (!session.value.paired) return
+        cancelUploads()
+        clearPairingUi()
+        forgetNavigation()
+        sessionState.update { it.withoutPairing() }
+    }
+
+    private fun clearPairingUi() {
         tapes.clear()
         sessionTapes.clear()
         rememberedSearchSessions.clear()
         clearRecoveryState()
         lastSyncedAt = null
-        // Reminders belong to the pairing being retired. Logging out also comes through here.
-        clearAllBankedResetReminders()
         resetQuotasState()
         resetSessionSearchState()
         clearSessionWatches()
-        runtime.retireHandle()
         ackTimeout?.cancel()
         snapshotTimeout?.cancel()
         activeOwner = null
         commands.clear()
+        cancelClose()
         bots.syncEnvironment(BotPermissions(online = false, allowWrite = false, allowApprovals = false), null)
         submittedApproval = null
         readPositions = null
         cancelNavigation()
         resumeTarget = null
+        pendingResumeSession = null
         sessionState.update { if (it.unreadDoneIds.isEmpty()) it else it.copy(unreadDoneIds = emptySet()) }
     }
 
@@ -969,22 +1243,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         quotasAutoRefreshJob?.cancel()
         lastQuotasFetchedAtMs = 0L
         val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
-        quotasState.update {
-            it.copy(
-                nextBankedResetReminderAtMs = nextReminderAt,
-                loading = false,
-                refreshingAll = false,
-                refreshingAccountIds = emptySet(),
-                starting5hKey = null,
-                activatingAccountId = null,
-                switchNotice = null,
-                togglingNotifications = false,
-                range = confirmedQuotasRange,
-                quotas = null,
-                fallbackCookOrder = emptyList(),
-                error = null,
-            )
-        }
+        quotasState.update { it.withoutPairing(confirmedQuotasRange, nextReminderAt) }
     }
 
     private fun resetSessionSearchState() {
@@ -1105,8 +1364,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun pairAndConnect(invite: PairingInvite, deviceName: String) {
-        if (!session.value.ready || session.value.busy) return
+    fun pairAndConnect(invite: PairingInvite, deviceName: String, confirmed: Boolean = false) {
+        val ui = session.value
+        val original = device
+        // The service can restore a pairing while the scanner covers the activity.
+        if (!ui.canSubmitPairing(original, invite, confirmed)) {
+            if (!confirmed && original != null && (!ui.paired || !ui.busy)) {
+                sessionState.update { it.copy(openPairing = true, replacement = invite) }
+                syncActiveForegroundThread()
+            }
+            return
+        }
+        if (confirmed) cancelReplacement()
         val inviteCode = invite.code
         val address = try {
             PairingUriParser.validateEndpoint(invite.endpoint)
@@ -1118,11 +1387,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             report(text(R.string.vm_pairing_incomplete))
             return
         }
+        // Capture the submitted link before another intent can replace the form.
+        val submittedHash = ui.submittedHash(invite)
+        val current = runtime.screens.pairingGuard { deviceState.value }
         sessionState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
-                val existingBearer = this@NocapViewModel.device?.bearerToken
-                    ?: (if (session.value.paired) runCatching { vault.loadWithRetry()?.bearerToken }.getOrNull() else null)
+                val existingBearer = original?.bearerToken
                 val reply = withContext(Dispatchers.IO) {
                     val result = try {
                         NativeCore.nativePairReplacing(address, inviteCode.trim(), deviceName.trim(), existingBearer.orEmpty())
@@ -1131,27 +1402,32 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     }
                     WireJson.decodeFromString<PairReply>(result)
                 }
+                if (!current()) return@launch
                 if (!reply.ok) {
                     report(reply.error ?: text(R.string.vm_pairing_declined))
                     return@launch
                 }
                 check(!reply.deviceId.isNullOrBlank() && !reply.bearerToken.isNullOrBlank())
+                if (submittedHash != null) alertPrefs.edit().putString("lastRedeemedPairUriHash", submittedHash).apply()
                 val device = PairingRecord(
                     address, reply.bearerToken, reply.deviceId, reply.allowWrite, reply.allowApprovals,
                     endpoints = invite.alternateEndpoints,
                 )
-                withContext(Dispatchers.IO) { vault.save(device) }
+                withContext(Dispatchers.IO) { vault.save(device, current) }
+                if (!current()) return@launch
                 if (session.value.paired) {
                     // A fresh store prevents cached transcripts crossing pairings to the same URL.
                     // The saved selection is kept: re-pairing with the same Mac lands on the same chat.
+                    val ack = createAck
                     retireHandle()
-                    sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
+                    sessionState.update { it.replacingPairing(ack) }
                 }
                 // The Mac behind the new pairing may not have what was uploaded over the old one.
                 cancelUploads()
                 requireUpload { it.error == null }
                 draftsFromOldPairing = true
                 check(runtime.ensureHandle() != 0L)
+                approvalNavigation.setForeground(foreground)
                 connect(device)
                 resumeSentTurns()
                 closeInvite()
@@ -1178,7 +1454,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (device == null) {
                     retireHandle()
                     forgetDrafts()
-                    sessionState.update { it.copy(paired = false, allowWrite = false, allowApprovals = false) }
+                    sessionState.update { it.copy(paired = false, pairedDeviceId = null, allowWrite = false, allowApprovals = false) }
                     report(text(R.string.vm_pair_again))
                 } else connect(device)
             } catch (cancel: CancellationException) {
@@ -1215,24 +1491,36 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** Opens a live chat. This is the user's (or a new chat's) choice, so it also leaves the inbox and any preview, and reads the chat. */
     fun selectThread(threadId: String) {
         cancelNavigation()
+        if (state.value.threads.any { it.threadId == threadId && it.pendingApprovalCount > 0uL }) approvalNavigation.refresh()
         displayThread(threadId)
     }
 
     private fun displayThread(threadId: String) {
+        closeSessionPreview()
         if (threadId.isNotEmpty()) {
             markHome(false)
             trackUnread(state.value, state.value, threadId)
         }
-        closeSessionPreview()
-        if (handle != 0L) NativeCore.nativeSelectThread(handle, threadId)
-        syncActiveForegroundThread()
+        syncLiveSelection(threadId)
     }
 
     /** Returns to the inbox, and keeps it across reconnects until a chat is opened. */
     fun showHome() {
         cancelNavigation()
         markHome(true)
-        if (handle != 0L) NativeCore.nativeSelectThread(handle, "")
+        syncLiveSelection()
+    }
+
+    private fun syncLiveSelection(threadId: String? = state.value.selectedThreadId) {
+        val selected = session.value.liveThreadId(threadId)
+        if (selected == null) {
+            // Standalone previews are transient. Restore the inbox if the process is reclaimed.
+            saved[KEY_HOME] = true
+            saved.remove<String>(KEY_SELECTED)
+        }
+        if (handle != 0L && (selected != null || !runtime.screens.needsLiveSelection)) {
+            NativeCore.nativeSelectThread(handle, selected.orEmpty())
+        }
         syncActiveForegroundThread()
     }
 
@@ -1253,6 +1541,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun setForeground(visible: Boolean): Boolean {
         foreground = visible
+        approvalNavigation.setForeground(visible)
         val reconnected = runtime.setAppForeground(this, visible)
         syncActiveForegroundThread()
         if (visible) {
@@ -1277,9 +1566,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun syncActiveForegroundThread(ui: MobileUiState = state.value) {
         if (!foreground && runtime.appForeground) return // Another nocap screen is in front and reports its own chat.
-        val openId = ui.selectedThreadId?.takeIf {
-            foreground && !sessionState.value.homeVisible && sessionState.value.previewSource == null && it.isNotEmpty()
-        }
+        val openId = session.value.visibleThreadId(foreground, ui.selectedThreadId)
         val epoch = openId?.let { id ->
             ui.threads.find { it.threadId == id }?.epoch ?: ui.activeSnapshot?.takeIf { it.thread.threadId == id }?.epoch
         }
@@ -1292,9 +1579,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         NocapConnectionService.syncServiceState(nocapApp, paired, nocapApp.alertNotifier.settings, fromForeground = foreground)
     }
 
-    private fun trackUnread(previous: MobileUiState, next: MobileUiState, open: String? =
-        next.selectedThreadId?.takeIf { foreground && !home && session.value.previewSource == null }) {
+    private fun trackUnread(previous: MobileUiState, next: MobileUiState, selected: String? = next.selectedThreadId) {
         val positions = readPositions ?: return
+        val open = session.value.visibleThreadId(foreground, selected)
         var edits: SharedPreferences.Editor? = null
         val marks = UnreadRules.advance(session.value.unreadDoneIds, previous.threads, next.threads, open,
             lastSeenCompletedSeq = { positions.getString(it, null)?.toULongOrNull() },
@@ -1307,8 +1594,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
         val (owner, command) = commands.entries.find { it.value.id == ack.commandId } ?: return null
+        if (owner == CREATE) saved.remove<String>(KEY_CREATE)
         val answered = command.copy(ack = ack, uncertain = false, awaitingSnapshot = false)
         finish(owner, answered)
+        if (owner == CLOSE) InboxRules.refusedEmptyClose(answered)?.let { saved[KEY_CONFIRM_CLOSE] = it }
         if (command.uncertain && session.value.error == command.ack?.error) clearError()
         settleDraft(owner, answered)
         return command.message
@@ -1382,16 +1671,22 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    private fun submit(owner: String, build: (String) -> WsClientMsg): Boolean {
-        val prior = commands[owner]
+    private fun submit(owner: String, prior: TrackedCommand? = commands[owner], build: (String) -> WsClientMsg): Boolean {
         if (commandPending || prior?.awaitingSnapshot == true) return false
-        val id = if (prior?.uncertain == true && build(prior.id) == prior.message) prior.id else commandId()
+        val id = prior?.retryId(build) ?: commandId()
         val message = build(id)
+        // Screens share a draft and the native connection, but each tracks its own commands.
+        val turn = message.userTurn
+        if (turn != null && !drafts[turn.threadId].canSubmitTurn(runtime.screens.commandPending)) {
+            // The screen that sent it may have closed. Reconcile it before accepting another send.
+            if (!runtime.screens.commandPending) resumeSentTurns()
+            return false
+        }
         val uiState = state.value
         // A retry under the same id may already have been delivered the first time, so it keeps that attempt's marks.
         val tracked = prior?.takeIf { it.id == id }?.copy(ack = null, uncertain = false) ?: TrackedCommand(
             id, message, sentAtMs = System.currentTimeMillis(),
-            knownItemIds = message.userTurn?.let { SentTurnRules.userMessageIds(uiState, it.threadId) }.orEmpty(),
+            knownItemIds = turn?.let { SentTurnRules.userMessageIds(uiState, it.threadId) }.orEmpty(),
         )
         val pairing = session.value
         val effectiveAllowWrite = pairing.effectiveAllowWrite(uiState)
@@ -1399,9 +1694,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val allowed = if (message is WsClientMsg.ResolveApproval) effectiveAllowApprovals else effectiveAllowWrite
         val error = when {
             !allowed -> text(R.string.vm_not_allowed)
-            uiState.connection.status != "connected" || !NativeCore.nativeSendCommand(handle, message.toWireJson()) ->
-                text(R.string.vm_not_queued)
-            else -> null
+            uiState.connection.status != "connected" -> text(R.string.vm_not_queued)
+            else -> ErrorRules.submissionErrorRes(NativeCore.nativeSendCommand(handle, message.toWireJson()))?.let(::text)
         }
         if (error != null) {
             commands[owner] = tracked.copy(ack = CommandAckState(id, false, error), uncertain = prior?.id == id)
@@ -1426,14 +1720,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** [createWorktree] asks the Mac to cut a Git worktree of [cwd] and run the chat there; it needs a folder. */
     fun createThread(
         provider: Provider, cwd: String?, settings: ProviderSettings, initialPrompt: String?, createWorktree: Boolean = false,
+        attemptId: String? = null,
     ): String? {
         if (commandPending) return null
-        val sent = submit(CREATE) {
+        val sent = submit(CREATE, pendingCreate(attemptId, saved[KEY_CREATE])) {
             WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree && !cwd.isNullOrBlank(),
                 settings = settings, initialPrompt = initialPrompt)
         }
-        if (sent) resumeTarget = null
-        return commands.getValue(CREATE).id
+        val attempt = commands.getValue(CREATE)
+        if (sent) {
+            resumeTarget = null
+            saved[KEY_CREATE] = attempt.message.toWireJson()
+        }
+        return attempt.id
     }
 
     /**
@@ -1559,8 +1858,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 previewSource = recent, previewTranscript = null, previewError = null,
                 previewActiveWriter = activeWriterOnMac,
                 previewQueueNotice = null, previewQueueError = null, homeVisible = false,
+                syncedMacKey = null, syncedMacTranscript = null,
             )
         }
+        syncLiveSelection()
         applyDesiredWatch(retry = true)
     }
 
@@ -1576,7 +1877,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val draft = queueDraft(source)
         // Not cancelled by leaving the preview, so a prompt that did arrive is never offered as unsent.
         viewModelScope.launch {
-            val commandId = draft.beginQueue(prompt, ::commandId) ?: return@launch
+            val previous = freshestMacTranscript(
+                ui.watchedSession?.takeIf { it.provider == provider && it.id == source.id },
+                sessionState.value.previewTranscript, ui.watchedSessionEnded,
+            )
+            val commandId = draft.beginQueue(prompt, previous?.items, ::commandId) ?: return@launch
+            var unconfirmed = true
             val error = try {
                 drafts.save()
                 sessionState.update { it.copy(previewQueueNotice = null, previewQueueError = null) }
@@ -1584,24 +1890,26 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     paired, "POST", "/api/remote/sessions/${provider.wireName}/${encodedPathSegment(source.id)}/queue",
                     WireJson.encodeToString(QueuePromptReq(prompt, commandId)), connectTimeoutMs = 15_000, readTimeoutMs = 25_000,
                 )
-                if (reply.error == null) draft.queueAccepted(prompt, commandId)
-                reply.error
+                if (reply.error == null && reply.json?.get("ok") == JsonPrimitive(true)) {
+                    draft.queueAccepted(prompt, commandId)
+                    unconfirmed = false
+                    null
+                } else {
+                    unconfirmed = reply.error != "https_required" && (reply.status !in 400..499 || reply.status == 408 ||
+                        reply.json?.get("code") == JsonPrimitive("queue_timed_out"))
+                    (reply.json?.get("code") as? JsonPrimitive)?.content ?: reply.error ?: "http_0"
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
                 "http_0"
             } finally {
-                draft.endQueue()
+                draft.endQueue(unconfirmed)
             }
             if (sessionState.value.previewSource?.rowKey != source.rowKey || !paired.samePairing(device)) return@launch
             sessionState.update {
                 it.copy(previewQueueNotice = text(R.string.codex_queue_sent).takeIf { error == null },
-                    previewQueueError = when {
-                        error == null -> null
-                        error == "https_required" -> text(R.string.codex_queue_requires_https)
-                        error.startsWith("http_") -> text(R.string.codex_queue_failed)
-                        else -> error
-                    })
+                    previewQueueError = queueErrorRes(error, unconfirmed)?.let(::text))
             }
             if (error == null) applyDesiredWatch(retry = true)
         }
@@ -1655,7 +1963,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val side = sideChat ?: return false
         if (side.returning || commandPending || question.isBlank()) return false
         val id = side.threadId
-        if (id != null) return id == state.value.selectedThreadId && sendTurn(id, question, null)
+        if (id != null) {
+            val draft = draft(id)
+            if (id != state.value.selectedThreadId || question != draft.text) return false
+            val prompt = side.followUpPrompt(draft) ?: return false
+            if (!sendTurn(id, prompt, null)) return false
+            draftSent(id, question, emptyList())
+            return true
+        }
         val sent = submit(SIDE_CREATE) {
             side.parent.branchMessage(it, session.value.effectiveAllowApprovals(state.value), question)
         }
@@ -1677,8 +1992,26 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         } else showHome()
     }
 
-    /** Closes a live thread on the Mac. Its session stays in the Mac's history and can be resumed later. */
-    fun closeThread(threadId: String) = submit(CLOSE) { WsClientMsg.CloseThread(it, threadId) }
+    internal fun requestClose(row: HarnessThreadSummary, macActive: Boolean) {
+        val target = row.threadId to row.epoch
+        val ui = state.value
+        val current = InboxRules.closeRow(ui.threads, target) ?: return
+        val hasDraft = drafts.all[row.threadId]?.toSaved()?.isEmpty == false
+        val macWork = macActive || ui.recentSessions.any {
+            (it.isActive || it.messageCount > 0 || it.turnCompleted || !it.preview.isNullOrBlank()) && listOf(current).liveThreadFor(it) != null
+        }
+        if (InboxRules.canTryEmptyClose(current, macWork, hasDraft)) {
+            submit(CLOSE) { WsClientMsg.CloseEmptyThread(it, row.threadId, row.epoch) }
+        } else saved[KEY_CONFIRM_CLOSE] = target
+    }
+
+    internal fun cancelClose() { saved[KEY_CONFIRM_CLOSE] = null }
+
+    internal fun confirmClose(pending: Pair<String, String>, canWrite: Boolean) {
+        if (closeConfirmation.value != pending) return
+        val target = InboxRules.confirmedClose(state.value.threads, pending, canWrite) ?: return
+        if (submit(CLOSE) { WsClientMsg.CloseThread(it, target) }) cancelClose()
+    }
 
     fun sendTurn(
         threadId: String,
@@ -1700,7 +2033,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun queueDraft(session: RemoteRecentSession): Draft = drafts[queueKey(session)]
     private fun queueKey(session: RemoteRecentSession) = "preview:" + session.rowKey
 
-    /** Text typed below a preview follows it into its live chat once any queue request settles. */
+    /** Unconfirmed queues stay with the preview until confirmed or reviewed. */
     internal fun movePreviewDraft(recent: RemoteRecentSession, threadId: String) {
         drafts.moveText(queueKey(recent), threadId)
     }
@@ -1708,7 +2041,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     /** The composer's message is on its way. Its text and files wait in the draft until the Mac says how that went. */
     internal fun draftSent(threadId: String, text: String, attachments: List<PendingAttachment>) {
         val command = commands["composer:$threadId"] ?: return
-        drafts[threadId].send(SentDraft(text, command.message, attachments, command.sentAtMs, command.knownItemIds))
+        val base = (command.message as? WsClientMsg.SendTurn)?.settings?.let { state.value.findLiveThread(threadId)?.settings }
+        drafts[threadId].send(SentDraft(text, command.message, attachments, command.sentAtMs, command.knownItemIds), base)
         // Written at once: were the app killed now, the file would still offer the text as unsent.
         drafts.save()
     }
@@ -1717,29 +2051,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun settleDraft(owner: String, command: TrackedCommand) {
         val ack = command.ack ?: return
         val turn = command.message.userTurn ?: return
-        // The side chat's sheet has a field of its own.
-        if (command.awaitingSnapshot || turn.threadId == sideChat?.threadId) return
-        val draft = drafts[turn.threadId]
-        if (ack.ok) {
-            draft.delivered(turn.attachments)
-            consumeCommand(owner, command.id)
-        } else if (command.uncertain) draft.restoreSent()
-        else draft.refused(ack.error, turn.attachments, text(R.string.attachment_error_again))
+        drafts[turn.threadId].settleTurn(command, turn.attachments) { text(R.string.attachment_error_again) }
+        if (ack.ok) consumeCommand(owner, command.id)
     }
 
     /** Follows up messages whose confirmation was lost with the app or the pairing: the chat's next snapshot shows if they arrived. */
     private fun resumeSentTurns() {
         for ((threadId, draft) in drafts.all) {
-            val sent = draft.sent ?: continue
-            val id = when (val message = sent.message) {
-                is WsClientMsg.SendTurn -> message.commandId
-                is WsClientMsg.SteerTurn -> message.commandId
-                else -> continue
-            }
             val owner = "composer:$threadId"
-            if (owner in commands) continue
-            commands[owner] = TrackedCommand(id, sent.message, CommandAckState(id, false, text(R.string.vm_unconfirmed)),
-                uncertain = true, sentAtMs = sent.sentAtMs, knownItemIds = sent.knownItemIds, awaitingSnapshot = true)
+            val command = draft.resumeCommand(text(R.string.vm_unconfirmed)) ?: continue
+            if (commands[owner]?.id == command.id) continue
+            commands[owner] = command
         }
         settleSentTurns(state.value)
     }
@@ -2031,11 +2353,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         submit("settings") { WsClientMsg.UpdateSettings(it, threadId, settings) }
 
     internal fun resolveApproval(request: ApprovalRequest, decision: String, answers: Map<String, List<String>>?) {
-        if (commandPending) return
-        val snapshot = state.value.activeSnapshot ?: return
-        if (snapshot.thread.threadId != request.threadId || snapshot.pendingApprovals.none {
-                it.approvalId == request.approvalId && it.revision == request.revision
-            }) return
+        if (commandPending || !approvalNavigation.canResolve(state.value, request)) return
         if (submittedApproval?.approvalId == request.approvalId && commands["approval"]?.ack?.ok == true) return
         submittedApproval = request
         submit("approval") {
@@ -2150,12 +2468,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         recoveryStates.clear()
     }
 
-    private fun findLiveThread(threadId: String): HarnessThreadSummary? {
-        val ui = state.value
-        return ui.activeSnapshot?.thread?.takeIf { it.threadId == threadId }
-            ?: ui.threads.find { it.threadId == threadId }
-    }
-
     private fun encodedPathSegment(raw: String): String =
         URLEncoder.encode(raw, Charsets.UTF_8.name()).replace("+", "%20")
 
@@ -2166,21 +2478,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         privacy: Boolean,
     ): ThreadRecoveryState? {
         if (!thread.isInterrupted) return null
-        val marker = RecoveryRules.markerFor(thread)
-        val stored = recoveryStates[thread.threadId]
-        val base = if (stored == null || (stored.dismissed && stored.dismissedMarker != null && stored.dismissedMarker != marker)) {
-            ThreadRecoveryState(
-                threadId = thread.threadId,
-                provider = thread.provider,
-                fallbackReason = thread.effectiveInterruptedReason,
-            )
-        } else {
-            stored.copy(
-                provider = thread.provider,
-                fallbackReason = thread.effectiveInterruptedReason ?: stored.fallbackReason,
-            )
-        }
-        return base.copy(
+        return RecoveryRules.forThread(thread, recoveryStates[thread.threadId]).copy(
+            provider = thread.provider,
+            fallbackReason = thread.effectiveInterruptedReason,
             allowWrite = allowWrite,
             offline = !online,
             privacy = privacy,
@@ -2194,25 +2494,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun loadThreadRecovery(threadId: String, force: Boolean = false) {
         val ui = state.value
         if (ui.connection.status != "connected") return
-        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val thread = ui.findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
         val paired = platformPairing() ?: return
-        val marker = RecoveryRules.markerFor(thread)
-        val current = recoveryStates[threadId]
-        if (current?.resuming == true || current?.dismissing == true) return
-        if (!force && current != null) {
-            if (current.loading) return
-            if (current.dismissed && current.dismissedMarker == marker) return
-            if (current.context != null && current.loadedMarker == marker && current.error == null) return
-        }
+        val marker = RecoveryRules.markerFor(thread) ?: return
+        val current = RecoveryRules.forThread(thread, recoveryStates[threadId])
+        if (current.resuming || current.dismissing) return
+        if (!force && !RecoveryRules.shouldAutoFetchContext(true, thread, current)) return
         recoveryJobs.remove(threadId)?.cancel()
-        val loadingState = (current ?: ThreadRecoveryState(
-            threadId = threadId,
-            provider = thread.provider,
-            fallbackReason = thread.effectiveInterruptedReason,
-        )).copy(
+        val loadingState = current.copy(
             provider = thread.provider,
             fallbackReason = thread.effectiveInterruptedReason,
             loading = true,
+            loadedMarker = marker,
             dismissed = false,
             dismissedMarker = null,
             error = null,
@@ -2220,6 +2513,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         recoveryStates[threadId] = loadingState
         val encodedId = encodedPathSegment(threadId)
         recoveryJobs[threadId] = viewModelScope.launch {
+            fun stillCurrent(): Boolean {
+                if (!isActive) return false
+                if (paired.samePairing(device) && state.value.findLiveThread(threadId)?.let(RecoveryRules::markerFor) == marker) return true
+                recoveryStates.remove(threadId)
+                return false
+            }
             try {
                 val reply = requestPairedHttpsJson(
                     paired = paired,
@@ -2228,11 +2527,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     connectTimeoutMs = 15_000,
                     readTimeoutMs = 30_000,
                 )
-                if (!isActive) return@launch
-                if (!paired.samePairing(device)) {
-                    recoveryStates.remove(threadId)
-                    return@launch
-                }
+                if (!stillCurrent()) return@launch
                 if (reply.error == "https_required") {
                     recoveryStates[threadId] = loadingState.copy(
                         loading = false,
@@ -2252,13 +2547,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 recoveryStates[threadId] = loadingState.copy(
                     loading = false,
                     context = ctx,
-                    loadedMarker = marker,
                     error = null,
                 )
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                if (isActive) {
+                if (stillCurrent()) {
                     recoveryStates[threadId] = loadingState.copy(
                         loading = false,
                         error = text(R.string.recovery_load_failed),
@@ -2279,12 +2573,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val ui = state.value
         val allowWrite = session.value.effectiveAllowWrite(ui)
         val canWriteNow = ui.connection.status == "connected" && allowWrite && !commandPending
-        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
-        val current = recoveryStates[threadId] ?: ThreadRecoveryState(
-            threadId = threadId,
-            provider = thread.provider,
-            fallbackReason = thread.effectiveInterruptedReason,
-        )
+        val thread = ui.findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val current = RecoveryRules.forThread(thread, recoveryStates[threadId])
         val gatedState = current.copy(allowWrite = allowWrite, offline = ui.connection.status != "connected")
         if (!RecoveryRules.canResume(canWriteNow, gatedState)) {
             if (!allowWrite) {
@@ -2380,12 +2670,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val ui = state.value
         val allowWrite = session.value.effectiveAllowWrite(ui)
         val canWriteNow = ui.connection.status == "connected" && allowWrite && !commandPending
-        val thread = findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
-        val current = recoveryStates[threadId] ?: ThreadRecoveryState(
-            threadId = threadId,
-            provider = thread.provider,
-            fallbackReason = thread.effectiveInterruptedReason,
-        )
+        val thread = ui.findLiveThread(threadId)?.takeIf { it.isInterrupted } ?: return
+        val current = RecoveryRules.forThread(thread, recoveryStates[threadId])
         val gatedState = current.copy(allowWrite = allowWrite, offline = ui.connection.status != "connected")
         if (!RecoveryRules.canDismiss(canWriteNow, gatedState)) {
             if (!allowWrite) {
@@ -2519,11 +2805,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun onQuotasTabVisible() {
-        val stale = System.currentTimeMillis() - lastQuotasFetchedAtMs > 30_000L
-        if (quotasState.value.quotas == null || stale) {
-            loadQuotas(force = true)
+    fun onQuotasTabVisible(): Long {
+        val now = System.currentTimeMillis()
+        val pending = quotasAutoRefreshJob?.isActive == true || quotasFetchJob?.isActive == true
+        if (foreground && quotasState.value.quotaRefreshDue(lastQuotasFetchedAtMs, now, pending)) {
+            loadQuotas()
         }
+        return nextQuotaCheckMs(lastQuotasFetchedAtMs, now)
     }
 
     /** Reschedules the phone's own alarms. Keep it out of `quotasState.update` lambdas, which may run more than once. */
@@ -2692,7 +2980,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun toggleQuotasPrivacy() {
         val next = !quotasState.value.privacy
         alertPrefs.edit().putBoolean("quotasPrivacy", next).apply()
-        if (next) BankedResetReminderScheduler.clearPosted(nocapApp)
+        if (next) {
+            nocapApp.alertNotifier.clearSensitiveAlerts()
+            BankedResetReminderScheduler.clearPosted(nocapApp)
+        }
         quotasState.update { it.copy(privacy = next) }
     }
 
@@ -2750,9 +3041,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     fun updateMobileAlertPrefs(
-        notifyDone: Boolean,
-        notifyReset: Boolean,
-        keepAlive: Boolean,
+        notifyDone: Boolean? = null,
+        notifyReset: Boolean? = null,
+        keepAlive: Boolean? = null,
         notifyBankedReminder: Boolean = nocapApp.alertNotifier.settings.notifyBankedResetReminder,
         reminderMinutes: List<Int> = nocapApp.alertNotifier.settings.bankedResetReminderMinutes,
     ) {
@@ -2762,10 +3053,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         // Deselecting the last interval turns reminders off. Turning them back on restores the defaults.
         val effectiveEnabled = notifyBankedReminder && !(noIntervals && previous.notifyBankedResetReminder)
         val effectiveMinutes = if (noIntervals && effectiveEnabled) BankedResetReminderRules.DEFAULT_LEAD_MINUTES else normalized
-        val newSettings = MobileAlertSettings(
-            notifySessionDone = notifyDone,
-            notifyQuotaReset = notifyReset,
-            backgroundKeepAlive = keepAlive,
+        val newSettings = previous.withAlertSwitches(notifyDone, notifyReset, keepAlive).copy(
             notifyBankedResetReminder = effectiveEnabled,
             bankedResetReminderMinutes = effectiveMinutes,
         )
@@ -2774,15 +3062,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val nextReminderAt = BankedResetReminderScheduler.nextScheduledReminderAtMs(nocapApp)
         quotasState.update {
             it.copy(
-                notifySessionDone = notifyDone,
-                notifyQuotaReset = notifyReset,
-                backgroundKeepAlive = keepAlive,
+                notifySessionDone = newSettings.notifySessionDone,
+                notifyQuotaReset = newSettings.notifyQuotaReset,
+                backgroundKeepAlive = newSettings.backgroundKeepAlive,
                 notifyBankedResetReminder = effectiveEnabled,
                 bankedResetReminderMinutes = effectiveMinutes,
                 nextBankedResetReminderAtMs = nextReminderAt,
             )
         }
-        runtime.onKeepAliveChanged(keepAlive)
+        if (newSettings.backgroundKeepAlive != previous.backgroundKeepAlive) {
+            runtime.onKeepAliveChanged(newSettings.backgroundKeepAlive)
+        }
         if (effectiveEnabled && !previous.notifyBankedResetReminder && !hasNotificationPermission(nocapApp)) {
             requestNotificationPermission()
         }
@@ -2792,11 +3082,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         enabled: Boolean,
         minutes: List<Int> = quotasState.value.bankedResetReminderMinutes,
     ) {
-        val current = nocapApp.alertNotifier.settings
         updateMobileAlertPrefs(
-            notifyDone = current.notifySessionDone,
-            notifyReset = current.notifyQuotaReset,
-            keepAlive = current.backgroundKeepAlive,
             notifyBankedReminder = enabled,
             reminderMinutes = minutes,
         )
@@ -2917,6 +3203,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         quotasState.update {
             it.copy(
                 notificationPermissionGranted = granted,
+                notifySessionDone = settings.notifySessionDone,
+                notifyQuotaReset = settings.notifyQuotaReset,
+                backgroundKeepAlive = settings.backgroundKeepAlive,
                 notifyBankedResetReminder = settings.notifyBankedResetReminder,
                 bankedResetReminderMinutes = settings.bankedResetReminderMinutes,
                 nextBankedResetReminderAtMs = nextReminderAt,
@@ -2943,10 +3232,6 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         flushDrafts()
         val last = runtime.screens.closed(this)
         if (last) runtime.updateActiveForegroundThread(null)
-        if (nocapApp.onStopBackgroundRequested === stopBgCallback) {
-            nocapApp.onStopBackgroundRequested = null
-        }
-        if (runtime.commandPending === commandPendingProbe) runtime.commandPending = null
         val keepAliveActive = sessionState.value.paired && nocapApp.alertNotifier.settings.backgroundKeepAlive
         if (last && !keepAliveActive) {
             runtime.retireHandle()
@@ -2962,11 +3247,15 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val CREATE = "create"
         const val SIDE_CREATE = "side_create"
         const val CLOSE = "close"
+        const val KEY_CONFIRM_CLOSE = "confirm_close"
         const val KEY_LINK = "link_thread"
         const val KEY_LINK_APPROVAL = "link_approval"
+        const val KEY_LINK_EPOCH = "link_epoch"
+        const val KEY_LINK_SEQ = "link_opened_seq"
         const val KEY_REVIEW = "review_thread"
         const val KEY_REVIEW_APPROVAL = "review_approval"
         const val KEY_SELECTED = "selected_thread"
+        const val KEY_CREATE = "pending_create"
         const val KEY_LEFT = "left"
         const val KEY_LEFT_AT = "at"
         const val KEY_HOME = "home"

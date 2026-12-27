@@ -176,6 +176,61 @@ private fun OptionSheet(
 }
 
 /**
+ * Without approval access the Mac only permits attended modes and rejects looser settings.
+ * Compare against applied settings so a pending change can still be undone before sending.
+ */
+internal class RibbonPermissions(private val allowApprovals: Boolean, applied: ProviderSettings?) {
+    private val codex = applied as? ProviderSettings.Codex
+    private val claude = applied as? ProviderSettings.Claude
+    private val attendedSandboxes = listOf("read-only", "workspace-write")
+    private val attendedPolicies = listOf("untrusted", "on-request", "on-failure")
+
+    // The Mac checks the committed thread before applying a SendTurn override.
+    val requiresMacChange = !allowApprovals && codex != null && codex.apiCreditAccountId == null &&
+        (codex.sandboxMode?.let { it !in attendedSandboxes } == true ||
+            codex.approvalPolicy?.let { it !in attendedPolicies } == true)
+
+    // A running turn can have been started on the Mac with permissions the phone lacks.
+    val allowsNextTurn = applied?.apiCreditAccountId == null && (allowApprovals || when (applied) {
+        is ProviderSettings.Claude -> SettingsRules.forApprovalScope(applied, false) == applied
+        is ProviderSettings.Antigravity -> applied.mode !in listOf("auto", "accept-edits", "bypass-permissions")
+        else -> !requiresMacChange
+    })
+
+    private fun choices(values: List<String>, attended: List<String>, current: String?): List<String> {
+        if (requiresMacChange) return emptyList()
+        if (allowApprovals) return values.distinct()
+        val limit = current?.let { attended.indexOf(it) }?.takeIf { it >= 0 } ?: attended.lastIndex
+        return values.distinct().filter { attended.indexOf(it) in 0..limit }
+    }
+
+    fun sandboxes(values: List<String>) = choices(values.ifEmpty { listOf("danger-full-access", "workspace-write", "read-only") },
+        attendedSandboxes, codex?.sandboxMode)
+    fun policies(values: List<String>) = choices(values.ifEmpty { listOf("never", "on-request", "untrusted") },
+        attendedPolicies, codex?.let { it.approvalPolicy ?: "on-request" })
+    fun modes(values: List<String>) = choices(values, listOf("plan", "default"), claude?.permissionMode)
+}
+
+internal fun ribbonModel(
+    settings: ProviderSettings, models: List<ModelOption>, fallback: String?, id: String? = settings.model,
+): ModelOption? {
+    if (id != null) return models.find { it.id == id }
+    if (!fallback.isNullOrBlank()) {
+        // An inherited Codex model missing from the catalog cannot borrow the default's tiers.
+        if (settings is ProviderSettings.Codex) return models.find { it.id == fallback }
+        if (settings is ProviderSettings.Antigravity && settings.model == null) {
+            models.find { it.id == fallback }?.let { return it }
+        }
+    }
+    return models.find { it.isDefault }
+}
+
+internal fun ProviderSettings.Codex.selectModel(id: String?, models: List<ModelOption>, fallback: String?): ProviderSettings.Codex {
+    val tiers = ribbonModel(this, models, fallback, id)?.serviceTiers.orEmpty()
+    return copy(model = id, serviceTier = serviceTier?.takeIf { tier -> tiers.any { it.id == tier } })
+}
+
+/**
  * The provider controls: a `Model · Effort` chip, a permissions chip, and a Speed
  * chip only when the selected model offers tiers. Each opens a sheet listing
  * every option with the current one checked. With a [skin] the chips and
@@ -186,20 +241,16 @@ internal fun SettingsRibbon(
     settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean, allowApprovals: Boolean,
     rateLimit: LiveRateLimit? = null, appliesNextTurn: Boolean = false, modifier: Modifier = Modifier,
     skin: ProviderChatSkin? = null, runningModel: String? = null, compact: Boolean = false, expanded: Boolean = true,
+    permissions: RibbonPermissions = RibbonPermissions(allowApprovals, null),
     onChange: (ProviderSettings) -> Unit,
 ) {
     val models = capability?.models.orEmpty()
-    // An inherited thread can be running a different model from the catalog default.
-    val inheritedModel = if (settings.model == null && runningModel != null && settings !is ProviderSettings.Claude) {
-        models.find { it.id == runningModel }
-    } else null
-    fun modelFor(id: String?) = if (id == null) inheritedModel ?: models.find { it.isDefault } else models.find { it.id == id }
-    val model = modelFor(settings.model)
+    val model = ribbonModel(settings, models, runningModel)
     val names = remember(models) { models.associate { it.id to it.displayName } }
     var sheet by rememberSaveable { mutableStateOf<String?>(null) }
 
     val defaultLabel = stringResource(R.string.option_default)
-    val defaultModel = Choice(null, defaultLabel, modelFor(null)?.displayName)
+    val defaultModel = Choice(null, defaultLabel, ribbonModel(settings, models, runningModel, id = null)?.displayName)
     // The Mac lists a Claude alias and its full id side by side; one row stands for both.
     val modelChoices = remember(settings, models) {
         when (settings) {
@@ -223,11 +274,9 @@ internal fun SettingsRibbon(
         is ProviderSettings.Antigravity -> settings.model ?: model?.id
         else -> settings.model
     }, listOf(defaultModel) + modelChoices) { id ->
-        val target = modelFor(id)
         onChange(when (settings) {
             // The chosen effort stays, for when a model that has it is picked again.
-            is ProviderSettings.Codex -> settings.copy(model = id,
-                serviceTier = settings.serviceTier?.takeIf { tier -> target?.serviceTiers.orEmpty().any { it.id == tier } })
+            is ProviderSettings.Codex -> settings.selectModel(id, models, runningModel)
             is ProviderSettings.Claude -> settings.copy(model = id)
             is ProviderSettings.Antigravity -> settings.copy(model = id)
         })
@@ -254,17 +303,17 @@ internal fun SettingsRibbon(
     val accessDanger: Boolean
     when (settings) {
         is ProviderSettings.Codex -> {
-            val sandboxes = capability?.sandboxModes.orEmpty().ifEmpty { listOf("danger-full-access", "workspace-write", "read-only") }
-            val policies = capability?.approvalPolicies.orEmpty().ifEmpty { listOf("never", "on-request", "untrusted") }
+            val sandboxes = capability?.sandboxModes.orEmpty()
+            val policies = capability?.approvalPolicies.orEmpty()
             val currentSandbox = settings.sandboxMode ?: if (allowApprovals) "danger-full-access" else "workspace-write"
             val currentPolicy = settings.approvalPolicy ?: if (allowApprovals) "never" else "on-request"
             accessSections = listOf(
                 Section(stringResource(R.string.setting_sandbox), currentSandbox,
-                    sandboxes.distinct().map { Choice(it, valueLabel(it)) }) {
+                    permissions.sandboxes(sandboxes).map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(sandboxMode = it))
                 },
                 Section(stringResource(R.string.setting_approval), currentPolicy,
-                    policies.distinct().map { Choice(it, valueLabel(it)) }) {
+                    permissions.policies(policies).map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(approvalPolicy = it))
                 },
             )
@@ -276,7 +325,7 @@ internal fun SettingsRibbon(
             val currentMode = settings.permissionMode ?: if (allowApprovals) "auto" else "default"
             accessSections = listOf(
                 Section(stringResource(R.string.setting_permission), currentMode,
-                    modes.distinct().map { Choice(it, valueLabel(it)) }) {
+                    permissions.modes(modes).map { Choice(it, valueLabel(it)) }) {
                     onChange(settings.copy(permissionMode = it))
                 },
             )
@@ -307,7 +356,7 @@ internal fun SettingsRibbon(
         val chip = if (compact) Modifier.weight(1f) else Modifier
         SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false,
             enabled, skin, chip) { sheet = "model" }
-        if (accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger,
+        if (!permissions.requiresMacChange && accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger,
             enabled, skin, chip) { sheet = "access" }
     }
     val secondary: @Composable RowScope.() -> Unit = {

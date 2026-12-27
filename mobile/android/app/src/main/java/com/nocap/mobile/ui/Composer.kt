@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
@@ -241,6 +242,7 @@ internal fun Composer(
     val canSteer = ComposerRules.canSteer(thread.provider, thread.status, turn, capability?.supportsSteer == true)
     val idle = turn == null && thread.status in setOf("idle", "error")
     val usable = canWrite && capability?.available == true
+    val permissions = remember(allowApprovals, thread.settings) { RibbonPermissions(allowApprovals, thread.settings) }
     val canAttach = usable && idle && !recordingMemo
     val canDictate = usable && (idle || canSteer) && !voiceInputPaused && !recordingMemo
     val provider = thread.provider
@@ -253,11 +255,8 @@ internal fun Composer(
         ChatCommand.Diff, ChatCommand.Clear -> true
         ChatCommand.Fork, is ChatCommand.SideChat -> usable
         is ChatCommand.Plan -> usable && (current.prompt.isBlank() || idle && !settlingLastSend && attachmentsReady)
-        ChatCommand.Send -> usable && !settlingLastSend && attachmentsReady && when {
-            canSteer -> ComposerRules.canSubmit(text)
-            idle -> ComposerRules.canSubmit(text, hasReadyAttachments = attachments.isNotEmpty())
-            else -> false
-        }
+        ChatCommand.Send -> usable && !settlingLastSend && (idle || canSteer) &&
+            ComposerRules.canSubmitMessage(text, draft.attachments, canSteer, permissions.requiresMacChange)
     }
 
     fun submit(overrideDraft: String? = null) {
@@ -275,7 +274,7 @@ internal fun Composer(
             return
         }
         val text = ComposerRules.promptForSend(typed)
-        val sendingAttachments = if (canSteer && turn != null) emptyList() else attachments
+        val sendingAttachments = draft.attachments
         val queued = if (canSteer && turn != null) studio.steerTurn(thread.threadId, turn, text)
             else onSendTurn(text, turnSettings, sendingAttachments.mapNotNull { it.toRef() })
         if (queued) {
@@ -304,6 +303,10 @@ internal fun Composer(
     val effectiveText = fieldValue.text
     val effectiveAction = remember(effectiveText, provider) { ComposerRules.dispatch(effectiveText, provider) }
     val submitEnabled = canSubmitFor(effectiveText, effectiveAction)
+    val showSteerAttachmentsHint = canSteer && usable && !settlingLastSend && draft.sent == null && attachments.isNotEmpty() &&
+        remember(effectiveText, attachments, permissions, thread.threadId, turnSettings) {
+            ComposerRules.showSteerAttachmentsHint(effectiveText, attachments, permissions, thread.threadId, turnSettings)
+        }
     fun submitDisplayedText() {
         if (voice.inputActive) {
             val textNow = if (voice.partialText.isNotEmpty()) {
@@ -353,7 +356,7 @@ internal fun Composer(
         manualTrigger = if (typedPrefix && value.text.startsWith(trigger)) value.text else trigger
         manualPalette = !open
     }
-    Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val suggestionsBar: @Composable () -> Unit = {
         if (!dictating && action is ChatCommand.Hint) {
             Text(stringResource(action.message, provider.label), Modifier.padding(horizontal = 8.dp), color = skin.accentInk,
                 style = MaterialTheme.typography.labelMedium)
@@ -390,10 +393,19 @@ internal fun Composer(
                 }
             }
         }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp)) {
+        // Trim only padding when a preview, controls and actions cannot each fit a 48 dp row.
+        val compactEditor = maxHeight < (80 + 6 + 3 * 48).dp
+        val outerInset = if (compactEditor) 2 else 8
+        val innerInset = if (compactEditor) 2 else 10
+        val editorDp = 44 + 2 * (outerInset + innerInset)
+        val previewHeight = ComposerRules.secondaryHeight(maxHeight.value - 6, editorDp, preview = true)
         Surface(shape = skin.composerShape, color = skin.composer, contentColor = skin.ink,
             shadowElevation = if (focused) 4.dp else skin.composerElevation,
             border = BorderStroke(if (focused) 1.5.dp else 1.dp, if (focused) skin.accent else skin.composerBorder)) {
-            Column {
+            val preview: @Composable ColumnScope.() -> Unit = {
+                suggestionsBar()
                 if (dictating) Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
                     Pill(stringResource(if (studio.voiceAutoSend) R.string.voice_auto_badge else R.string.voice_review_badge),
                         if (studio.voiceAutoSend) amber() else skin.accentInk)
@@ -437,6 +449,10 @@ internal fun Composer(
                         onStopAndAttach = ::stopAndAttachAudioMemo,
                     )
                 }
+                if (permissions.requiresMacChange) {
+                    Text(stringResource(R.string.composer_codex_permissions), Modifier.padding(horizontal = 16.dp),
+                        color = skin.inkMuted, style = MaterialTheme.typography.labelMedium)
+                }
                 if (attachments.isNotEmpty()) {
                     AttachmentPreviewStrip(
                         attachments = attachments,
@@ -449,8 +465,14 @@ internal fun Composer(
                         Text(stringResource(R.string.attachment_error_limit, AttachmentRules.MAX_ATTACHMENTS),
                             Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp), color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.labelMedium)
+                    } else if (showSteerAttachmentsHint) {
+                        Text(stringResource(R.string.composer_steer_attachments), Modifier.padding(horizontal = 16.dp),
+                            color = skin.inkMuted, style = MaterialTheme.typography.labelMedium)
                     }
                 }
+            }
+            Column {
+                Column(Modifier.heightIn(max = previewHeight.dp).verticalScroll(rememberScrollState()), content = preview)
                 val textStyle = skin.prose.copy(color = skin.ink, fontSize = 15.5.sp, lineHeight = 23.sp)
                 var expandedInput by rememberSaveable(thread.threadId) { mutableStateOf(false) }
                 var lineCount by remember { mutableIntStateOf(1) }
@@ -459,7 +481,8 @@ internal fun Composer(
                 val canExpand = lineCount > collapsedLines || expandedInput
                 // A well of its own, set off from both the composer card and the transcript behind it.
                 val wellShape = RoundedCornerShape(12.dp)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp).clip(wellShape)
+                // Measure the controls first. A long draft scrolls within the height left above them.
+                Row(Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = 10.dp, vertical = outerInset.dp).clip(wellShape)
                     .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0))
                     .border(1.dp, skin.composerBorder.copy(alpha = .55f), wellShape)
                     // The margin around the text opens the keyboard too.
@@ -469,7 +492,7 @@ internal fun Composer(
                             keyboard?.show()
                         }
                     }
-                    .padding(start = 12.dp, end = if (canExpand) 4.dp else 12.dp, top = 10.dp, bottom = 10.dp)) {
+                    .padding(start = 12.dp, end = if (canExpand) 4.dp else 12.dp, top = innerInset.dp, bottom = innerInset.dp)) {
                     BasicTextField(fieldValue, {
                         // Read-only fields can still emit selection changes; don't save the live preview as the draft.
                         if (!voice.inputActive) {
@@ -518,7 +541,9 @@ internal fun Composer(
                         }
                     }
                 }
-                val actions: @Composable () -> Unit = {
+                // Keep the steering target in place even when the field is empty or the draft is in flight.
+                val sending = idle || canSteer || effectiveAction != ChatCommand.Send
+                val inputActions: @Composable () -> Unit = {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         val attachLabel = stringResource(R.string.attachment_add)
                         VoiceTooltip(attachLabel) {
@@ -561,8 +586,11 @@ internal fun Composer(
                                 })
                             }
                         }
-                        // Keep the steering target in place even when the field is empty or the draft is in flight.
-                        val sending = idle || canSteer || effectiveAction != ChatCommand.Send
+                    }
+                }
+                val actions: @Composable (Boolean) -> Unit = { split ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (!split) inputActions()
                         if (!idle && turn != null) {
                             ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
                                 enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {
@@ -581,11 +609,19 @@ internal fun Composer(
                     var controls by rememberSaveable(thread.threadId) { mutableStateOf(false) }
                     // With the keyboard up on a phone, the settings fold into this one bar until they are asked for.
                     val typingBar = narrow && imeVisible && !controls
+                    val showPalette = !narrow || controls || typingBar
+                    val paletteButtons = if (!showPalette) 0 else if (provider == Provider.Codex) 2 else 1
+                    val separateActions = narrow && ComposerRules.needsActionRow(maxWidth.value, paletteButtons,
+                        showStop = !idle && turn != null, showSend = sending)
+                    val split = ComposerRules.needsInputRow(maxWidth.value, showStop = !idle && turn != null, showSend = sending)
+                    val controlsHeight = ComposerRules.secondaryHeight(maxHeight.value, editorDp, preview = false)
+                    val modelFallback = composerModelFallback(thread.settings, thread.model, capability?.models.orEmpty())
                     val ribbon: @Composable () -> Unit = {
                         if (!idle && (!narrow || controls)) Text(stringResource(R.string.applies_next_turn), Modifier.padding(start = 6.dp),
                             style = MaterialTheme.typography.labelSmall, color = skin.inkMuted)
                         SettingsRibbon(settings, capability, usable, allowApprovals, rateLimit, appliesNextTurn = !idle,
-                            skin = skin, runningModel = thread.model, compact = narrow, expanded = controls, onChange = onSettings)
+                            skin = skin, runningModel = modelFallback, compact = narrow, expanded = controls,
+                            permissions = permissions, onChange = onSettings)
                     }
                     val controlsLabel = stringResource(R.string.composer_controls)
                     val controlsPill: @Composable (Boolean) -> Unit = { showLabel ->
@@ -603,9 +639,8 @@ internal fun Composer(
                             }
                         }
                     }
-                    Column {
-                        if (narrow && !typingBar) ribbon()
-                        Row(if (typingBar) Modifier.fillMaxWidth().height(44.dp) else Modifier.fillMaxWidth(),
+                    val toolbar: @Composable () -> Unit = {
+                        Row(Modifier.fillMaxWidth().heightIn(max = if (narrow) 48.dp else (48 + controlsHeight).dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             if (typingBar) {
                                 // The buttons to the right never shrink. Above the keyboard the settings pill is icon-only,
@@ -616,15 +651,17 @@ internal fun Composer(
                                         controlsPill(false)
                                         if (badgeRoom >= 56.dp) Surface(Modifier.weight(1f, fill = false), shape = CircleShape, color = skin.chip,
                                             contentColor = skin.inkMuted) {
-                                            Text(settingsBadge(settings, capability, thread.model), Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            Text(settingsBadge(settings, capability, modelFallback), Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                                 style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                 }
+                            } else if (narrow && !controls) {
+                                Box(Modifier.weight(1f)) { controlsPill(true) }
                             } else if (narrow) {
-                                controlsPill(!controls)
+                                controlsPill(false)
                             }
-                            if (!narrow || controls || typingBar) {
+                            if (showPalette) {
                                 val paletteLabel = stringResource(R.string.slash_palette)
                                 IconButton(onClick = { togglePalette("/") }, enabled = !dictating,
                                     modifier = Modifier.size(40.dp).semantics { contentDescription = paletteLabel }) {
@@ -639,9 +676,18 @@ internal fun Composer(
                                     }
                                 }
                             }
-                            if (!narrow) Column(Modifier.weight(1f)) { ribbon() } else if (!typingBar) Spacer(Modifier.weight(1f))
-                            actions()
+                            if (!narrow) Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) { ribbon() }
+                            else if (controls) Spacer(Modifier.weight(1f))
+                            if (!separateActions) actions(false)
                         }
+                    }
+                    Column {
+                        Column(Modifier.fillMaxWidth().heightIn(max = controlsHeight.dp).verticalScroll(rememberScrollState())) {
+                            if (narrow && !typingBar) ribbon()
+                            if (separateActions) toolbar()
+                            if (split) Box(Modifier.align(Alignment.End)) { inputActions() }
+                        }
+                        if (separateActions) Box(Modifier.align(Alignment.End)) { actions(split) } else toolbar()
                     }
                 }
             }
@@ -653,7 +699,7 @@ internal fun Composer(
             containerColor = skin.composer,
             contentColor = skin.ink,
         ) {
-            Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 20.dp)) {
                 Text(
                     stringResource(R.string.attachment_sheet_title),
                     Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -721,6 +767,7 @@ private fun AttachmentSheetRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AudioMemoRecorderBar(
     elapsedSec: Int,
@@ -729,26 +776,21 @@ private fun AudioMemoRecorderBar(
     onStopAndAttach: () -> Unit,
 ) {
     val formatted = String.format(Locale.US, "%d:%02d", elapsedSec / 60, elapsedSec % 60)
-    Row(
+    FlowRow(
         Modifier
             .fillMaxWidth()
             .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Surface(Modifier.size(10.dp), shape = CircleShape, color = MaterialTheme.colorScheme.error) {}
-        Text(
-            stringResource(R.string.attachment_recording),
-            style = MaterialTheme.typography.labelLarge,
-            color = skin.ink,
-        )
-        Text(
-            formatted,
-            fontFamily = FontFamily.Monospace,
-            style = MaterialTheme.typography.labelLarge,
-            color = skin.accentInk,
-        )
-        Spacer(Modifier.weight(1f))
+        // Keep the timer visible as the label wraps. Each button can move to its own line.
+        Row(Modifier.align(Alignment.CenterVertically), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(Modifier.size(10.dp), shape = CircleShape, color = MaterialTheme.colorScheme.error) {}
+            Text(stringResource(R.string.attachment_recording), Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.labelLarge, color = skin.ink)
+            Text(formatted, fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelLarge, color = skin.accentInk)
+        }
         TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp)) {
             Text(stringResource(R.string.cancel))
         }
@@ -876,6 +918,13 @@ private fun AttachmentPreviewStrip(
     }
 }
 
+/** Clearing a Codex override asks the Mac for its default. A resumed chat with no override keeps its model. */
+internal fun composerModelFallback(
+    applied: ProviderSettings, runningModel: String?, models: List<ModelOption>,
+): String? = if (applied is ProviderSettings.Codex && applied.model != null) {
+    models.find { it.isDefault }?.id
+} else runningModel
+
 /** The model and effort a turn would run with, as the ribbon's model chip names them. */
 @Composable
 private fun settingsBadge(settings: ProviderSettings, capability: ProviderCapabilities?, runningModel: String?): String {
@@ -883,11 +932,7 @@ private fun settingsBadge(settings: ProviderSettings, capability: ProviderCapabi
     val names = remember(models) { models.associate { it.id to it.displayName } }
     val running = runningModel?.takeIf { it.isNotBlank() }
     // An inherited thread can be running a different model from the catalog default.
-    val option = when {
-        settings.model != null -> models.find { it.id == settings.model }
-        running != null && settings !is ProviderSettings.Claude -> models.find { it.id == running }
-        else -> null
-    } ?: models.find { it.isDefault }.takeIf { settings.model == null }
+    val option = ribbonModel(settings, models, running)
     val chosen = settings.model ?: option?.id.takeIf { settings is ProviderSettings.Antigravity }
     val model = (chosen ?: running)?.let { SettingsRules.modelName(it, names) } ?: option?.displayName
         ?: stringResource(R.string.model_default)

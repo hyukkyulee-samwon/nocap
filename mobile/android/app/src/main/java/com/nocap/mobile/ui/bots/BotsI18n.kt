@@ -79,6 +79,17 @@ data class BotsStrings(
 ) {
     val dismissAndDelete: String get() = if (korean) "닫고 삭제" else "Dismiss and delete"
     val pauseTitle: String get() = if (korean) "봇을 일시정지할까요?" else "Pause this bot?"
+    val remainingQuotaLabel: String get() = if (korean) "남은 한도" else "QUOTA"
+    val retryRuns: String get() = if (korean) "다시 시도" else "RETRY"
+    val noteDraft: String get() = if (korean) "메모 초안" else "Note draft"
+    val discardNote: String get() = if (korean) "초안 삭제" else "Discard draft"
+
+    fun runHistoryMessage(runs: List<RemoteBotRunSummary>?, loading: Boolean, failed: Boolean): String? = when {
+        loading -> null
+        failed -> if (korean) "실행 기록을 불러오지 못했습니다." else "Could not load run history."
+        runs?.isEmpty() == true -> emptyRunsBody
+        else -> null
+    }
 
     fun botPauseWarnings(bot: RemoteBotSummary): List<String> = buildList {
         if (!bot.enabled) return@buildList
@@ -182,8 +193,8 @@ data class BotsStrings(
                 if (korean) "실제 잔여 쿼터 0% (만료 임박 리셋권만으로는 봇 실행 불가)"
                 else "0% active quota (expiring banked reset cannot fund bot runs)"
             GateDenyReasonKind.BelowProtectedCapacity ->
-                if (korean) "보호 용량(Protected Capacity) + 안전 여유분 미달"
-                else "Below Protected Capacity + safety margin floor"
+                if (korean) "보호 용량과 안전 여유분을 빼면 봇 실행에 필요한 최소 잉여분이 남지 않습니다."
+                else "Not enough quota for protected capacity, the safety margin, and the required surplus."
             GateDenyReasonKind.StaleQuota ->
                 if (korean) "쿼터 동기화 데이터가 오래되어 안전을 위해 보류됨"
                 else "Quota snapshot is stale; refresh required before dispatch"
@@ -297,6 +308,9 @@ data class BotsStrings(
         if (code.startsWith("git ")) return if (korean) "Git 명령이 실패해 병합하지 않았습니다. Mac에서 Git 상태를 확인한 뒤 다시 시도해 주세요."
             else "Not merged: a Git command failed. Check Git status on your Mac, then retry."
         return when (code.lowercase(Locale.ROOT)) {
+            "concurrency_limited" ->
+                if (korean) "봇 동시 실행 한도에 도달했습니다."
+                else "The maximum number of bots is already running."
             "write access required" ->
                 if (korean) "쓰기(실행) 권한이 없는 기기입니다. Mac 원격 설정에서 권한을 허용하세요."
                 else "Write access required. Enable Chat/Write scope for this device on your Mac."

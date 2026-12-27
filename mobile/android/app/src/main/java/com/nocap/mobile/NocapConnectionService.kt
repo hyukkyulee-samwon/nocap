@@ -108,7 +108,6 @@ class NocapConnectionService : Service() {
         if (intent?.action == MobileAlertNotifier.ACTION_STOP_SERVICE) {
             notifier.disableBackgroundKeepAlive()
             runtime.onKeepAliveChanged(false)
-            app.onStopBackgroundRequested?.invoke()
         }
         if (stopPending || !notifier.settings.backgroundKeepAlive || runtime.manualDisconnect) {
             stopPending = false

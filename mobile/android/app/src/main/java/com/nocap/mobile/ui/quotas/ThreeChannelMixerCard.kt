@@ -78,7 +78,7 @@ internal fun buildStableQuotaChannels(
     sharedSlotLetters: Map<String, String> = emptyMap(),
 ): List<QuotaChannel> {
     val recById = order.associateBy { it.accountId }
-    val nextId = order.filter { (it.eligibleRemainingPct ?: 100.0) > 0.0 }.minByOrNull { it.rank }?.accountId
+    val nextId = order.nextEligible()?.accountId
 
     val basePairs: List<Pair<String, Provider>> = if (ui.quotas?.accounts?.isNotEmpty() == true) {
         ui.quotas.accounts.filter { it.enabled }.map { it.id to it.provider }
@@ -100,7 +100,7 @@ internal fun buildStableQuotaChannels(
     }
 
     return stablePairs.map { (id, provider) ->
-        val acc = byId[id]
+        val acc = byId[id]?.forQuotaDisplay()
         val rec = recById[id]
         val (session, weekly) = primaryWindows(acc, rec, now)
         val weeklyOnly = acc?.isWeeklyOnly() ?: (rec?.isWeeklyOnly() == true)
@@ -125,6 +125,7 @@ internal fun buildStableQuotaChannels(
             if (day != null) "+${acc.bankedResets.size} $day" else "+${acc.bankedResets.size}"
         } else null
         val footerText = when {
+            acc?.subscriptionEnded() == true -> tr("종료", "Ended")
             syncFailed -> tr("동기화 오류", "Sync err")
             bankedBadge != null -> bankedBadge
             ui.privacy && tierLabel.isNotBlank() -> VerticalQuotaFormatting.compactTier(tierLabel)
@@ -274,6 +275,7 @@ private fun VerticalChannelColumn(
     }
     val a11y = listOfNotNull(
         spokenName,
+        if (channel.account?.subscriptionEnded() == true) tr("구독 종료", "Ended") else null,
         if (channel.isNext) tr("1순위 추천", "Recommended next") else channel.rank?.let { "#$it" },
         if (channel.isActiveMac) tr("Mac 활성", "Active on Mac") else null,
         if (channel.syncFailed) tr("동기화 실패, 이전 캐시 값", "Sync failed, showing cached values") else null,
@@ -551,14 +553,14 @@ internal fun SelectedChannelInspector(
             InstrumentWell(padding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), spacing = 4.dp) {
                 if (!ch.weeklyOnly) {
                     val sessionExhausted = ch.sessionLeft.isExhausted() && !ch.sessionIdle
-                    val canStart5h = write && (ch.account?.startableWindowIds?.isNotEmpty() == true)
+                    val startLabel = if (write) ch.account?.start5hLabel(ch.session?.id) else null
                     val sessionVal = when {
                         ch.sessionIdle -> tr("100% 대기", "100% RDY")
                         sessionExhausted -> tr("0% 소진", "0% Exhausted")
                         else -> pct(ch.sessionLeft)
                     }
                     val sessionDetail = when {
-                        ch.sessionIdle -> if (canStart5h) tr("아직 미시작 · 5h 시작으로 타이머 개시", "Idle · Tap Start 5h to begin clock")
+                        ch.sessionIdle -> if (startLabel != null) tr("‘$startLabel’ 버튼을 누르세요", "Idle · Tap $startLabel")
                         else tr("5시간 타이머 미시작", "5h clock not started")
                         else -> ch.session?.resetsAt?.let {
                             humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")"
@@ -580,6 +582,7 @@ internal fun SelectedChannelInspector(
                     value = pct(ch.weeklyLeft),
                     valueColor = if (ch.weeklyLeft.isExhausted()) dangerInk else tokens.ink,
                     detail = listOfNotNull(
+                        if (ch.account?.subscriptionEnded() == true) tr("구독 종료", "Ended") else null,
                         if (ch.syncFailed) tr("이전 캐시", "Cached") else null,
                         ch.weekly?.resetsAt?.let { humanTime(it, now) + " (" + VerticalQuotaFormatting.compactCountdown(it, now) + ")" },
                         if (behindPace) tr("기준 $weeklyPin%", "pace $weeklyPin%") else null,

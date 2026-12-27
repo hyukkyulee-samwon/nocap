@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -25,16 +26,27 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nocap.mobile.core.PairingUriParser
 import com.nocap.mobile.ui.*
-import java.security.MessageDigest
+
+internal fun shouldOpenPairLink(
+    digest: String, lastConsumed: String?, lastRedeemed: String?, rootTask: Int?, lastRootTask: Int?,
+) = when {
+    digest == lastRedeemed -> false
+    rootTask == null || digest != lastConsumed -> true
+    // Before task tracking, even a redeemed link left only its consumed digest.
+    lastRedeemed == null && (lastRootTask == null || lastRootTask == -1) -> false
+    else -> rootTask != lastRootTask
+}
 
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_APPROVAL_ID = "approval_id"
+        const val EXTRA_THREAD_EPOCH = "thread_epoch"
+        const val EXTRA_APPROVAL_OPENED_SEQ = "approval_opened_seq"
         const val EXTRA_BOT_ID = "bot_id"
         const val EXTRA_NEEDS_YOU_ID = "needs_you_id"
-        private const val STUDIO = "studio"
     }
 
     private val studio by lazy { ViewModelProvider(this)[NocapViewModel::class.java] }
@@ -78,15 +90,17 @@ class MainActivity : ComponentActivity() {
                 }
                 // Above the branches below, so a detour through the pairing screen returns to the studio as it was.
                 val screens = rememberSaveableStateHolder()
-                LaunchedEffect(session.ready, session.paired) {
-                    if (session.ready && !session.paired) screens.removeState(STUDIO)
+                // A stopped screen can miss the whole unpaired interval. Each redemption gets a fresh device ID.
+                val studioKey = session.pairedDeviceId
+                DisposableEffect(studioKey) {
+                    onDispose { if (studioKey != null) screens.removeState(studioKey) }
                 }
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                         when {
                             !session.ready -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                            !session.paired || session.openPairing -> PairingScreen(session, state.connection.status, studio)
-                            else -> screens.SaveableStateProvider(STUDIO) { MainStudioScreen(state, session, studio) }
+                            studioKey == null || session.openPairing -> PairingScreen(session, state.connection.status, studio)
+                            else -> screens.SaveableStateProvider(studioKey) { MainStudioScreen(state, session, studio) }
                         }
                     }
                 }
@@ -101,10 +115,10 @@ class MainActivity : ComponentActivity() {
         networkWatcher.start(this)
         val available = networkWatcher.isAvailable
         val networkId = networkWatcher.activeNetworkId
-        studio.syncNetworkAvailability(available, networkId)
+        val sameNetwork = studio.syncNetworkAvailability(available, networkId)
         val reconnected = studio.setForeground(true)
         if (!reconnected && available && studio.state.value.connection.status != "connecting") {
-            studio.onNetworkChanged(true, networkId)
+            studio.onNetworkChanged(true, networkId, sameNetworkResume = sameNetwork)
         }
     }
 
@@ -125,7 +139,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        consumeLink(intent)
+        consumeLink(intent, newIntent = true)
     }
 
     private fun maybePromptNotificationPermissionOnce() {
@@ -163,14 +177,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun consumeLink(intent: Intent) {
+    private fun consumeLink(intent: Intent, newIntent: Boolean = false) {
         // Reopening the app from Recents, process death, or an app update can redeliver the
         // task's root ACTION_VIEW intent without FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY.
         val replayed = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (!replayed) {
             val targetTab = intent.getStringExtra(MobileAlertNotifier.EXTRA_TARGET_TAB)
             val viewUri = intent.dataString.takeIf { intent.action == Intent.ACTION_VIEW }
-            val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri)
+            val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri,
+                intent.getStringExtra(EXTRA_THREAD_EPOCH), intent.getStringExtra(EXTRA_APPROVAL_OPENED_SEQ)?.toULongOrNull())
             when {
                 thread != null -> studio.openThreadLink(thread)
                 targetTab == "bots" -> {
@@ -183,13 +198,18 @@ class MainActivity : ComponentActivity() {
                 targetTab == "quotas" -> studio.openHomeTab(2)
                 targetTab == "inbox" -> studio.openHomeTab(0)
                 viewUri != null && intent.data?.host == "pair" -> {
-                    val digest = MessageDigest.getInstance("SHA-256")
-                        .digest(viewUri.toByteArray(Charsets.UTF_8))
-                        .joinToString("") { "%02x".format(it) }
-                    if (alertPrefs.getString("lastConsumedPairUriHash", null) != digest) {
-                        alertPrefs.edit().putString("lastConsumedPairUriHash", digest).apply()
-                        studio.openInvite(viewUri)
+                    val digest = PairingUriParser.digest(viewUri)
+                    // A warm tap must not overwrite the replay guard for the task's original intent.
+                    val rootTask = if (!newIntent && isTaskRoot) taskId else null
+                    val lastConsumed = alertPrefs.getString("lastConsumedPairUriHash", null)
+                    val lastRedeemed = alertPrefs.getString("lastRedeemedPairUriHash", null)
+                    val lastRootTask = alertPrefs.getInt("lastPairRootTask", -1)
+                    val open = shouldOpenPairLink(digest, lastConsumed, lastRedeemed, rootTask, lastRootTask)
+                    // Bind a suppressed legacy replay to this task so a later new task can retry an unused link.
+                    if (rootTask != null && digest != lastRedeemed && (open || lastRootTask == -1)) {
+                        alertPrefs.edit().putString("lastConsumedPairUriHash", digest).putInt("lastPairRootTask", rootTask).apply()
                     }
+                    if (open) studio.openInvite(viewUri)
                 }
             }
         }

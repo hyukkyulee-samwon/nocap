@@ -25,6 +25,8 @@
     <string name="command_declined">Mac에서 명령을 거부했습니다.</string>
     <string name="composer_hint">%1$s에 메시지 보내기…</string>
     <string name="composer_steer_hint">실행 중 방향 조정…</string>
+    <string name="composer_steer_attachments">현재 작업이 끝나면 메시지와 첨부 파일을 함께 보낼 수 있어요.</string>
+    <string name="composer_codex_permissions">승인 권한 없이 메시지를 보내려면 Mac에서 이 대화의 샌드박스를 ‘읽기 전용’으로, 승인을 ‘신뢰하지 않음’으로 설정해 주세요.</string>
     <string name="connection">연결</string>
     <string name="connection_connected">연결됨</string>
     <string name="connection_connecting">연결 중…</string>
@@ -185,6 +187,7 @@
     <string name="vm_core_failed">앱 코어를 시작하지 못했습니다. 앱을 다시 열어 주세요.</string>
     <string name="vm_not_allowed">이 페어링에서는 허용되지 않는 작업입니다.</string>
     <string name="vm_not_queued">전송하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.</string>
+    <string name="error_command_too_large">메시지가 너무 길어 보낼 수 없습니다. 내용을 줄인 뒤 다시 시도해 주세요.</string>
     <string name="vm_pair_again">다시 연결하려면 이 휴대폰을 다시 페어링하세요.</string>
     <string name="vm_pairing_declined">Mac에서 페어링을 거부했습니다.</string>
     <string name="vm_pairing_failed">페어링을 완료하지 못했습니다. Mac에서 QR 코드를 새로 만들어 다시 시도해 주세요.</string>
@@ -211,6 +214,7 @@
     <string name="search_clear">검색 지우기</string>
     <string name="search_retry">다시 시도</string>
     <string name="close_chat">대화 닫기</string>
+    <string name="close_chat_warning">이 대화를 닫으면 Mac에서 진행 중인 작업이 중단될 수 있습니다.</string>
     <string name="desktop_only_badge">Mac 앱</string>
     <string name="desktop_only_banner">휴대폰에서는 이 Antigravity 데스크톱 대화의 기록만 볼 수 있습니다.</string>
     <string name="codex_active_writer_banner">Mac Codex에서 열려 있는 대화입니다 · 실시간 보기 중</string>
@@ -347,6 +351,7 @@
     <string name="side_hint_claude">메인 작업을 멈추지 않고 별도 대화로 질문합니다 · 권한은 메인 대화와 같습니다</string>
     <string name="side_hint_agy">현재 작업 중단 없이 별도 대화로 질문합니다</string>
     <string name="side_full_screen">전체 화면으로 열기</string>
+    <string name="side_review_draft">전체 화면에서 첨부 파일이나 설정을 확인한 뒤 보내세요.</string>
     <string name="side_insert">메인 입력창에 삽입</string>
     <string name="side_context">현재 대화의 맥락을 이어서 질문하세요.</string>
     <string name="side_question">사이드 질문하기</string>
@@ -464,7 +469,7 @@
     <string name="recovery_loading">작업공간 및 마지막 턴 확인 중…</string>
     <string name="recovery_last_prompt">마지막 프롬프트</string>
     <string name="recovery_workspace_label">작업공간 Git 상태</string>
-    <string name="recovery_workspace_clean">변경 사항 없음</string>
+    <string name="recovery_workspace_clean">표시할 변경 사항 없음</string>
     <string name="recovery_workspace_dirty">변경 파일 %1$d개</string>
     <string name="recovery_prompt_label">재개 프롬프트</string>
     <string name="recovery_edit_prompt">프롬프트 편집</string>

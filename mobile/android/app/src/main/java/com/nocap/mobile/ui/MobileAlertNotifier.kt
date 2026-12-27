@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -20,6 +21,7 @@ import com.nocap.mobile.R
 import com.nocap.mobile.core.AlertCursor
 import com.nocap.mobile.core.MobileAlert
 import com.nocap.mobile.core.MobileAlertCategory
+import com.nocap.mobile.core.MobileUiState
 import com.nocap.mobile.core.WireJson
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -45,6 +47,13 @@ data class MobileAlertSettings(
     val bankedResetReminderMinutes: List<Int> = BankedResetReminderRules.DEFAULT_LEAD_MINUTES,
 )
 
+// An open settings dialog may predate Stop on the notification or a change in another screen.
+internal fun MobileAlertSettings.withAlertSwitches(notifyDone: Boolean?, notifyReset: Boolean?, keepAlive: Boolean?) = copy(
+    notifySessionDone = notifyDone ?: notifySessionDone,
+    notifyQuotaReset = notifyReset ?: notifyQuotaReset,
+    backgroundKeepAlive = keepAlive ?: backgroundKeepAlive,
+)
+
 object MobileAlertRules {
     private const val DEFAULT_FRESHNESS_MS = 30 * 60 * 1000L
     private const val APPROVAL_FRESHNESS_MS = 24 * 60 * 60 * 1000L
@@ -62,11 +71,28 @@ object MobileAlertRules {
     internal fun enteredAuthRevoked(previous: String, current: String) =
         previous != "auth_revoked" && current == "auth_revoked"
 
+    internal fun sensitive(alert: MobileAlert) =
+        alert.target.kind == "bots" || alert.category == MobileAlertCategory.QuotaReset
+
+    internal fun notificationText(alert: MobileAlert, korean: Boolean, privacy: Boolean): Pair<String, String> {
+        if (!privacy || !sensitive(alert)) return alertText(alert, korean)
+        return when {
+            alert.target.kind != "bots" -> if (korean) "사용 한도 알림" to "앱에서 사용 한도를 확인하세요."
+                else "Quota update" to "Check your usage limits in the app."
+            alert.category == MobileAlertCategory.ApprovalNeeded -> if (korean) "봇 작업 검토 요청" to "앱에서 봇 실행 결과를 확인하세요."
+                else "Bot needs your attention" to "A bot task is waiting for your review."
+            else -> if (korean) "봇 작업 완료" to "앱에서 실행 결과를 확인하세요."
+                else "Bot finished" to "View the run details in the app."
+        }
+    }
+
+    internal fun completionText(korean: Boolean) = if (korean) "작업 완료" to "응답이 완료되었습니다."
+        else "Task finished" to "The reply is ready."
+
     internal fun alertText(alert: MobileAlert, korean: Boolean): Pair<String, String> {
         if (alert.target.kind != "thread" && alert.target.kind != "inbox") return alert.title to alert.body
         return when (alert.category) {
-            MobileAlertCategory.SessionDone -> if (korean) "작업 완료" to "응답이 완료되었습니다."
-                else "Task finished" to "The reply is ready."
+            MobileAlertCategory.SessionDone -> completionText(korean)
             MobileAlertCategory.ApprovalNeeded -> if (korean) "승인 요청" to "승인할 요청이 있습니다."
                 else "Approval needed" to "A request is waiting for your approval."
             MobileAlertCategory.QuotaReset -> alert.title to alert.body
@@ -122,10 +148,38 @@ object MobileAlertRules {
         return AlertPrefsState(prev.streamId, committed, seen.toList().takeLast(128), handled) to toPost
     }
 
-    private const val NEEDS_YOU_TAG = "needs_you/"
+    internal const val NEEDS_YOU_TAG = "needs_you/"
+
+    internal fun approvalLink(alert: MobileAlert): ThreadLink? {
+        val target = alert.target
+        if (target.kind != "thread" || target.threadId == null || target.approvalId == null) return null
+        return ThreadLink(target.threadId, target.approvalId, target.threadEpoch, alert.approvalOpenedSeq)
+    }
+
+    internal fun reconcileApprovals(
+        posted: MutableMap<String, ThreadLink>, state: MobileUiState, deviceId: String? = null, cancel: (String) -> Unit,
+    ) {
+        val entries = posted.entries.iterator()
+        while (entries.hasNext()) {
+            val entry = entries.next()
+            val link = entry.value
+            if (link.deviceId != deviceId) continue
+            if (link.resolvedBy(state)) {
+                cancel(entry.key)
+                entries.remove()
+            } else if (link.approvalOpenedSeq == null) {
+                // On older Macs the first snapshot containing the request gives us a safe lower bound.
+                link.readySnapshot(state)?.let { entry.setValue(link.copy(threadEpoch = it.epoch, approvalOpenedSeq = it.seq)) }
+            }
+        }
+    }
 
     /** One notification per decision, so it can be found again once the decision is made elsewhere. */
     internal fun notificationTag(alert: MobileAlert): String {
+        approvalLink(alert)?.let {
+            val epoch = it.threadEpoch.orEmpty()
+            return "approval/${epoch.length}:$epoch${it.threadId.length}:${it.threadId}/${it.approvalId}"
+        }
         val needsYouId = alert.target.needsYouId?.takeIf { alert.target.kind == "bots" && it.isNotBlank() }
         return if (needsYouId != null) NEEDS_YOU_TAG + needsYouId else "alert/${alert.streamId}/${alert.seq}"
     }
@@ -161,9 +215,21 @@ class MobileAlertNotifier(context: Context) {
         private const val CONNECTION_ALERTS = "nocap_connection_alerts"
         private const val REPAIR_ID = 2
         private const val ALERT_ID = 1000
+        private const val SENSITIVE = "nocap_sensitive"
+        private const val APPROVAL_LINK = "nocap_approval_link"
         private const val KEEP_ALIVE = "backgroundKeepAlive"
         private const val BATTERY_MIGRATED_V2 = "batteryModeMigratedV2"
         private const val PENDING_FLAGS = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+
+        internal fun legacySensitive(channel: String?, tag: String?, title: CharSequence?, body: CharSequence?): Boolean = when (channel) {
+            APPROVALS -> tag?.startsWith(MobileAlertRules.NEEDS_YOU_TAG) == true
+            SESSION_DONE -> {
+                // Chat and inbox completions share the bot channel. The locale may have changed since posting.
+                val text = title?.toString() to body?.toString()
+                text != MobileAlertRules.completionText(false) && text != MobileAlertRules.completionText(true)
+            }
+            else -> true
+        }
     }
 
     private val context = context.applicationContext
@@ -254,7 +320,7 @@ class MobileAlertNotifier(context: Context) {
                 prev, alertHead, recentAlerts, settings, System.currentTimeMillis(), activeVisibleThreadKey,
             )
             if (next != prev) prefs.edit().putString(key, WireJson.encodeToString(next)).apply()
-            alerts.forEach(::post)
+            alerts.forEach { post(it, deviceId) }
             drained = DrainedAlerts(key, alertHead, recentAlerts)
         }
     }
@@ -269,6 +335,8 @@ class MobileAlertNotifier(context: Context) {
                 "thread" -> {
                     putExtra(MainActivity.EXTRA_THREAD_ID, alert.target.threadId)
                     putExtra(MainActivity.EXTRA_APPROVAL_ID, alert.target.approvalId)
+                    putExtra(MainActivity.EXTRA_THREAD_EPOCH, alert.target.threadEpoch)
+                    putExtra(MainActivity.EXTRA_APPROVAL_OPENED_SEQ, alert.approvalOpenedSeq?.toString())
                 }
                 "quotas", "inbox" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
                 "bots" -> {
@@ -290,7 +358,38 @@ class MobileAlertNotifier(context: Context) {
         for (tag in MobileAlertRules.resolvedNeedsYouTags(active, pendingIds, asOfMs)) manager.cancel(tag, ALERT_ID)
     }
 
-    private fun post(alert: MobileAlert) {
+    // Recover posted requests after process death without querying Android on every streamed token.
+    private val postedApprovals by lazy {
+        val active = runCatching { context.getSystemService(NotificationManager::class.java)?.activeNotifications }.getOrNull()
+        val links = mutableMapOf<String, ThreadLink>()
+        for (item in active.orEmpty()) {
+            if (item.id != ALERT_ID) continue
+            val tag = item.tag ?: continue
+            val raw = item.notification.extras.getString(APPROVAL_LINK) ?: continue
+            links[tag] = runCatching { WireJson.decodeFromString<ThreadLink>(raw) }.getOrNull() ?: continue
+        }
+        links
+    }
+
+    internal fun retractResolvedApprovals(state: MobileUiState, deviceId: String) {
+        if (state.connection.status != "connected" || postedApprovals.isEmpty()) return
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        MobileAlertRules.reconcileApprovals(postedApprovals, state, deviceId) { manager.cancel(it, ALERT_ID) }
+    }
+
+    internal fun clearSensitiveAlerts() {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        for (item in runCatching { manager.activeNotifications }.getOrNull().orEmpty()) {
+            if (item.id != ALERT_ID) continue
+            val extras = item.notification.extras
+            val sensitive = if (extras.containsKey(SENSITIVE)) extras.getBoolean(SENSITIVE) else legacySensitive(
+                item.notification.channelId, item.tag, extras.getCharSequence(Notification.EXTRA_TITLE), extras.getCharSequence(Notification.EXTRA_TEXT),
+            )
+            if (sensitive) manager.cancel(item.tag, ALERT_ID)
+        }
+    }
+
+    private fun post(alert: MobileAlert, deviceId: String) {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
@@ -300,9 +399,17 @@ class MobileAlertNotifier(context: Context) {
             MobileAlertCategory.ApprovalNeeded -> APPROVALS
             MobileAlertCategory.QuotaReset -> QUOTA_RESETS
         }
-        val (title, body) = MobileAlertRules.alertText(alert, context.resources.configuration.locales[0].language == "ko")
+        val privacy = prefs.getBoolean("quotasPrivacy", false)
+        val korean = context.resources.configuration.locales[0].language == "ko"
+        val (title, body) = MobileAlertRules.notificationText(alert, korean, privacy)
+        val link = MobileAlertRules.approvalLink(alert)?.copy(deviceId = deviceId)
+        val tag = MobileAlertRules.notificationTag(alert)
         val notification = NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_nocap)
+            .addExtras(Bundle().apply {
+                putBoolean(SENSITIVE, !privacy && MobileAlertRules.sensitive(alert))
+                if (link != null) putString(APPROVAL_LINK, WireJson.encodeToString(link))
+            })
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -311,7 +418,8 @@ class MobileAlertNotifier(context: Context) {
             .setOnlyAlertOnce(true)
             .setContentIntent(tapIntent(alert))
             .build()
-        NotificationManagerCompat.from(context).notify(MobileAlertRules.notificationTag(alert), ALERT_ID, notification)
+        NotificationManagerCompat.from(context).notify(tag, ALERT_ID, notification)
+        if (link != null) postedApprovals[tag] = link
     }
 
     private fun openAppIntent(): PendingIntent {

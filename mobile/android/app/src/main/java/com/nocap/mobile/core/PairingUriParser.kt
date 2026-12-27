@@ -3,11 +3,13 @@ package com.nocap.mobile.core
 import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
 
 class PairingInvite(
     val endpoint: String,
     val code: String,
     val alternateEndpoints: List<String> = emptyList(),
+    val uriHash: String? = null,
 )
 
 /** Why a link or endpoint was rejected, so the UI can explain it in the user's language. */
@@ -23,6 +25,10 @@ private inline fun demand(condition: Boolean, problem: PairingProblem, message: 
 }
 
 object PairingUriParser {
+    internal fun digest(value: String) = MessageDigest.getInstance("SHA-256")
+        .digest(value.trim().toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
     fun parse(value: String): PairingInvite {
         val uri = parseUri(value, PairingProblem.MalformedLink, "Malformed pairing link")
         demand(uri.scheme.equals("nocap", true) && uri.rawAuthority.equals("pair", true) &&
@@ -44,7 +50,7 @@ object PairingUriParser {
             .mapNotNull(::validEndpointOrNull)
             .filterNot { it == endpoint }
             .distinct()
-        return PairingInvite(endpoint, code, alternates)
+        return PairingInvite(endpoint, code, alternates, digest(value))
     }
 
     fun validateEndpoint(value: String): String {

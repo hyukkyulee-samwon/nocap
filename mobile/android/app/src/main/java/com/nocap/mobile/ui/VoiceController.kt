@@ -44,6 +44,21 @@ private const val MAX_DICTATION_MS = 180_000L
 /** The language dictation listens for. [Auto] follows the app's locale. */
 internal enum class VoiceLanguage(val tag: String?) { Auto(null), Korean("ko-KR"), English("en-US") }
 
+/** A late partial may buy one extension, but an early one must leave the original grace period intact. */
+internal class VoiceStopDeadline(nowMs: Long, hasPartial: Boolean) {
+    var atMs = nowMs + if (hasPartial) 260L else 450L
+        private set
+    private var extended = false
+
+    fun extend(nowMs: Long): Boolean {
+        val candidate = nowMs + 140L
+        if (extended || candidate <= atMs) return false
+        atMs = candidate
+        extended = true
+        return true
+    }
+}
+
 internal class VoiceController(
     private val context: Context,
     private val requestPermission: () -> Unit,
@@ -104,6 +119,7 @@ internal class VoiceController(
         var accumulatedText = ""
         /** What the running recognizer session has heard so far. */
         var currentPartial = ""
+        var stopDeadline: VoiceStopDeadline? = null
         /** Sessions in a row that heard nothing. */
         var silentRestarts = 0
         /** Busy/client errors in a row, retried with backoff before the dictation gives up. */
@@ -126,7 +142,6 @@ internal class VoiceController(
     private var finishing: Runnable? = null
     /** The next recognizer session of a dictation that is still running. */
     private var restartPending: Runnable? = null
-    private var extendedStopOnce = false
 
     fun startListening(onResult: (text: String, isFinal: Boolean) -> Unit) = startListening(emptyList(), onResult)
 
@@ -285,9 +300,9 @@ internal class VoiceController(
             val heard = session.transcript()
             val changed = heard != partialText
             partialText = heard
-            if (changed && finishing != null && !extendedStopOnce) {
-                extendedStopOnce = true
-                scheduleStopDeadline(session, 140L)
+            val deadline = session.stopDeadline
+            if (changed && deadline != null && deadline.extend(SystemClock.uptimeMillis())) {
+                scheduleStopDeadline(session, deadline.atMs)
             }
         }
         override fun onResults(results: Bundle?) {
@@ -364,10 +379,10 @@ internal class VoiceController(
         }
     }
 
-    private fun scheduleStopDeadline(session: Dictation, delayMs: Long) {
+    private fun scheduleStopDeadline(session: Dictation, atMs: Long) {
         finishing?.let(main::removeCallbacks)
         finishing = Runnable { if (request === session) finishInput(partialText, isFinal = true) }
-            .also { main.postDelayed(it, delayMs) }
+            .also { main.postAtTime(it, atMs) }
     }
 
     fun stopListening() {
@@ -379,11 +394,11 @@ internal class VoiceController(
             if (restartPending != null) finishInput(session.transcript(), isFinal = true)
             return
         }
-        extendedStopOnce = false
         // Give the engine a brief window to finalize its last word, even if it never sent a partial.
-        val graceMs = if (session.currentPartial.isNotBlank()) 260L else 450L
+        val deadline = VoiceStopDeadline(SystemClock.uptimeMillis(), session.currentPartial.isNotBlank())
+        session.stopDeadline = deadline
         // While this is set, no further session is started: the next result or error ends the dictation.
-        scheduleStopDeadline(session, graceMs)
+        scheduleStopDeadline(session, deadline.atMs)
         service.stopListening()
     }
 
@@ -415,7 +430,6 @@ internal class VoiceController(
         finishing = null
         restartPending?.let(main::removeCallbacks)
         restartPending = null
-        extendedStopOnce = false
         releaseRecognizer()
         isListening = false
         partialText = ""

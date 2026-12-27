@@ -25,6 +25,8 @@
     <string name="command_declined">The Mac declined the command.</string>
     <string name="composer_hint">Message %1$s…</string>
     <string name="composer_steer_hint">Steer this turn…</string>
+    <string name="composer_steer_attachments">You can send this message with its files when the current turn ends.</string>
+    <string name="composer_codex_permissions">To send without approval access, set this chat to Read-only and Untrusted on your Mac.</string>
     <string name="connection">Connection</string>
     <string name="connection_connected">Connected</string>
     <string name="connection_connecting">Connecting…</string>
@@ -186,6 +188,7 @@
     <string name="vm_core_failed">Could not start the app core. Reopen the app to try again.</string>
     <string name="vm_not_allowed">This pairing does not allow that action.</string>
     <string name="vm_not_queued">Could not send that. Check the connection and try again.</string>
+    <string name="error_command_too_large">This message is too long to send. Shorten it and try again.</string>
     <string name="vm_pair_again">Pair this phone again to reconnect.</string>
     <string name="vm_pairing_declined">The Mac declined pairing.</string>
     <string name="vm_pairing_failed">Pairing did not finish. Create a new QR code on your Mac and try again.</string>
@@ -212,6 +215,7 @@
     <string name="search_clear">Clear search</string>
     <string name="search_retry">Retry</string>
     <string name="close_chat">Close chat</string>
+    <string name="close_chat_warning">Closing this chat may stop work in progress on your Mac.</string>
     <string name="desktop_only_badge">Desktop app</string>
     <string name="desktop_only_banner">This Antigravity desktop chat is read-only on your phone.</string>
     <string name="codex_active_writer_banner">Open in Codex on your Mac · watching live</string>
@@ -349,6 +353,7 @@
     <string name="side_hint_claude">Asks in a separate chat while the main task goes on · same access as this chat</string>
     <string name="side_hint_agy">Asks in a separate chat without interrupting the current task</string>
     <string name="side_full_screen">Open full screen</string>
+    <string name="side_review_draft">Open full screen to review files or settings before sending.</string>
     <string name="side_insert">Insert into main draft</string>
     <string name="side_context">Ask a question using this chat’s context.</string>
     <string name="side_question">Ask a side question</string>
@@ -472,7 +477,7 @@
     <string name="recovery_loading">Inspecting workspace &amp; last turn…</string>
     <string name="recovery_last_prompt">Last prompt</string>
     <string name="recovery_workspace_label">Workspace git state</string>
-    <string name="recovery_workspace_clean">Clean working tree</string>
+    <string name="recovery_workspace_clean">No visible changes</string>
     <string name="recovery_workspace_dirty">%1$d modified</string>
     <string name="recovery_prompt_label">Resume prompt</string>
     <string name="recovery_edit_prompt">Edit prompt</string>

@@ -38,6 +38,7 @@ data class MobileAlert(
     val title: String,
     val body: String,
     val target: MobileAlertTarget,
+    @SerialName("approval_opened_seq") val approvalOpenedSeq: ULong? = null,
 )
 
 @Serializable

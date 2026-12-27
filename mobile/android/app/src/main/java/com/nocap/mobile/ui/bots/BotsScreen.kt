@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +67,12 @@ internal fun botsFocusIndex(ui: BotsUiState, leadingItems: Int): Int? {
         BotsSubTab.Bots -> ui.focusedBotId?.let { id -> ui.bots.indexOfFirst { it.id == id } }
     }
     return row?.takeIf { it >= 0 }?.let { it + leadingItems }
+}
+
+internal fun BotsUiState.detachedNoteIds(ids: Set<String>): List<String> {
+    if (ids.isEmpty()) return emptyList()
+    val pending = pendingNeedsYou.mapTo(HashSet()) { it.id }
+    return ids.filter { it !in pending && it !in respondingItemIds }
 }
 
 /** Which bot asks and where it works. That is all that tells two decisions with the same wording apart. */
@@ -128,7 +135,7 @@ fun BotsScreen(
         )
     }
     LaunchedEffect(controller, online) {
-        if (online) controller.onTabVisible()
+        if (online) controller.refreshForDecisionRevision(state.botDecisionRevision, openingTab = true)
     }
     BotsScreen(
         controller = controller,
@@ -175,6 +182,11 @@ fun BotsScreen(
 
     val showScopeStrip = !permissions.online || permissions.scopeMode != BotScopeMode.FullAccess
     val showFeedback = ui.error != null || ui.notice != null
+    // Keep drafts above the lazy cards, under the activity's per-device saved state.
+    val notes = rememberSaveable(controller, saver = Saver<MutableMap<String, String>, HashMap<String, String>>(
+        save = { HashMap(it) },
+        restore = { saved -> controller.decisionNotes.apply { putAll(saved) } },
+    )) { controller.decisionNotes }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val showSearchBar = !(ui.loading && ui.snapshot == null) &&
         (ui.bots.isNotEmpty() || ui.pendingNeedsYou.isNotEmpty() || ui.resolvedNeedsYou.isNotEmpty() || searchQuery.isNotEmpty())
@@ -314,14 +326,15 @@ fun BotsScreen(
                 }
 
                 BotsSubTab.NeedsYou -> {
-                    if (ui.pendingNeedsYou.isEmpty() && ui.resolvedNeedsYou.isEmpty()) {
+                    val drafts = ui.detachedNoteIds(notes.keys)
+                    if (drafts.isEmpty() && ui.pendingNeedsYou.isEmpty() && ui.resolvedNeedsYou.isEmpty()) {
                         item(key = "needs_you_empty") {
                             BotsEmptyModule(
                                 title = strings.emptyNeedsYouTitle,
                                 body = strings.emptyNeedsYouBody,
                             )
                         }
-                    } else if (shownPending.isEmpty() && shownResolved.isEmpty()) {
+                    } else if (drafts.isEmpty() && shownPending.isEmpty() && shownResolved.isEmpty()) {
                         item(key = "needs_you_no_match") {
                             BotsNoMatchesModule(searchQuery, strings.korean) { searchQuery = "" }
                         }
@@ -338,6 +351,8 @@ fun BotsScreen(
                                 expiryText = expiryText,
                                 isResponding = item.id in ui.respondingItemIds,
                                 highlighted = item.id == ui.focusedNeedsYouId,
+                                note = notes[item.id].orEmpty(),
+                                onNoteChange = { if (it.isEmpty()) notes.remove(item.id) else notes[item.id] = it },
                                 onRespond = { actionId, note ->
                                     controller.respondNeedsYou(item.id, actionId, note)
                                 },
@@ -357,6 +372,17 @@ fun BotsScreen(
                                 )
                             }
                         }
+                        items(drafts, key = { "note:$it" }) { id ->
+                            val note = notes[id] ?: return@items
+                            InstrumentWell {
+                                Text(strings.noteDraft, style = MaterialTheme.typography.labelLarge)
+                                if (!privacy) Text(note, style = MaterialTheme.typography.bodySmall)
+                                FlowRow {
+                                    CopyButton(note)
+                                    TextButton(onClick = { notes.remove(id) }) { Text(strings.discardNote) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -372,6 +398,7 @@ fun BotsScreen(
             runs = ui.runsByBotId[sheetBot.id],
             loadingDryRun = sheetBot.id in ui.dryRunningBotIds,
             loadingRuns = sheetBot.id in ui.loadingRunsBotIds,
+            runsFailed = sheetBot.id in ui.failedRunsBotIds,
             triggeringRun = sheetBot.id in ui.triggeringBotIds,
             permissions = permissions,
             strings = strings,
@@ -888,11 +915,12 @@ private fun NeedsYouDecisionCard(
     expiryText: String?,
     isResponding: Boolean,
     highlighted: Boolean,
+    note: String = "",
+    onNoteChange: (String) -> Unit = {},
     onRespond: (actionId: String, note: String) -> Unit,
 ) {
     val tokens = LocalInstrumentTokens.current
     val colors = MaterialTheme.colorScheme
-    var note by rememberSaveable(item.id) { mutableStateOf("") }
     val pending = item.isPending
     val maskedProject = remember(item.project, privacy) {
         item.project?.takeIf { it.isNotBlank() }?.let { QuotasFormatting.maskLabel(it, privacy) }
@@ -1008,7 +1036,7 @@ private fun NeedsYouDecisionCard(
                     }
                     BasicTextField(
                         value = note,
-                        onValueChange = { if (it.length <= 500) note = it },
+                        onValueChange = { if (it.length <= 500) onNoteChange(it) },
                         enabled = permissions.canRespondNeedsYou && !isResponding,
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodySmall.copy(color = tokens.ink),
