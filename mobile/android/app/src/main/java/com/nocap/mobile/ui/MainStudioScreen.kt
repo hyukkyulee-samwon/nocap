@@ -593,9 +593,13 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                 }
                             }
                         } else if (thread != null) {
-                            key(thread.threadId) {
-                                ChatCanvas(displaySnapshot, skin, Modifier.weight(1f), externalWorking = externalMacWorking,
-                                    live = live, loadAttachment = studio.attachmentFiles)
+                            // The box keeps the key apart from what follows. After a changed key, Compose 1.8 no longer updates
+                            // the content of an AnimatedVisibility beside it: the session button kept the numbers of the switch.
+                            Box(Modifier.weight(1f), propagateMinConstraints = true) {
+                                key(thread.threadId) {
+                                    ChatCanvas(displaySnapshot, skin, externalWorking = externalMacWorking, live = live,
+                                        loadAttachment = studio.attachmentFiles)
+                                }
                             }
                             UnavailableBanner(capability)
                             if (showRecoveryCard && recoveryState != null) {
