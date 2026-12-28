@@ -1758,6 +1758,8 @@ struct Inner {
     threads: RwLock<HashMap<String, ThreadRuntime>>,
     protected_worktrees: RwLock<Option<ProtectedWorktreesProvider>>,
     publication: Mutex<()>,
+    /// Moves whenever a phone's list of chats is out of date.
+    roster: watch::Sender<u64>,
     approvals: ApprovalRegistry,
     global_commands: Mutex<Commands>,
     children: Mutex<HashMap<String, Arc<Pipe>>>,
@@ -1828,6 +1830,7 @@ impl HarnessManager {
             threads: RwLock::default(),
             protected_worktrees: RwLock::default(),
             publication: Mutex::default(),
+            roster: watch::Sender::new(0),
             approvals: ApprovalRegistry::default(),
             global_commands: Mutex::default(),
             children: Mutex::default(),
@@ -2180,6 +2183,11 @@ impl HarnessManager {
         self.inner.threads.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Has the phones load their list again. What happens in a chat that is not shared with them does not concern them.
+    fn roster_changed(&self, shared: bool) {
+        if shared { self.inner.roster.send_modify(|n| *n = n.wrapping_add(1)); }
+    }
+
     pub fn remote_only(&self) -> Self { self.with_remote_scope(false, false) }
     pub fn with_remote_scope(&self, write: bool, approvals: bool) -> Self {
         Self { inner: self.inner.clone(), remote_scope: Some(RemoteScope { write, approvals }) }
@@ -2504,6 +2512,7 @@ impl HarnessManager {
     fn publish(&self, id: &str, turn: Option<&str>, make: impl FnOnce(&mut ThreadRuntime) -> Option<Payload>) {
         let _order = lock(&self.inner.publication);
         let (mut finished, mut retired) = (None, false);
+        let listed;
         let (local_tx, remote_tx, ws_tx, remote_ws_tx, epoch_arc, tid_arc, event, should_persist) = {
             let mut threads = self.threads_mut();
             let Some(r) = threads.get_mut(id) else { return };
@@ -2593,7 +2602,11 @@ impl HarnessManager {
             if !r.closing {
                 self.mobile_alerts().publish_thread_event(&r.state.snapshot.thread, &mut r.alerted_turns, &event.payload);
             }
+            let was_shared = r.state.snapshot.thread.remote_shared;
             r.state.apply_event_ref(&event);
+            listed = r.ready && !r.closing && (was_shared || r.state.snapshot.thread.remote_shared)
+                && matches!(&event.payload, Payload::ThreadUpdated { .. } | Payload::TurnStarted { .. } | Payload::TurnCompleted { .. }
+                    | Payload::ApprovalOpened { .. } | Payload::ApprovalResolved { .. });
             r.last_activity = Instant::now();
             // Deltas reach disk with the next non-delta event or the shutdown flush, not with a rewrite of their own.
             let is_delta = matches!(&event.payload, Payload::TextDelta { .. } | Payload::ReasoningDelta { .. } | Payload::CommandOutputDelta { .. });
@@ -2636,6 +2649,7 @@ impl HarnessManager {
         }
         if let Some(tx) = local_tx { let _ = tx.send(HarnessEvent::clone(&event)); }
         drop(_order);
+        self.roster_changed(listed);
         if should_persist {
             self.schedule_persist();
         }
@@ -3003,7 +3017,7 @@ impl HarnessManager {
             self.modify_summary(&id, |t| t.remote_shared = false);
         }
         if let Some(prior) = &prior { self.seed_history(&id, prior); }
-        {
+        let shared = {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(&id).filter(|r| !r.closing).ok_or("thread_not_found")?;
             // A failed Claude resume can also leave a fresh CLI waiting for history.
@@ -3012,7 +3026,9 @@ impl HarnessManager {
             r.native_unstarted = r.waiting_for_prompt;
             r.preamble = preamble;
             r.ready = true;
-        }
+            r.state.snapshot.thread.remote_shared
+        };
+        self.roster_changed(shared);
         self.schedule_persist();
         drop(codex_guard);
         if let Some(prompt) = prompt && let Err(e) = self.send_turn(&id, &prompt, None, &uid()).await {
@@ -3049,6 +3065,7 @@ impl HarnessManager {
             r.native_history = Default::default();
             pipe
         };
+        self.roster_changed(current.remote_shared);
         lock(&self.inner.approvals.pending).retain(|_, a| {
             if a.thread == id { a.cancelled.store(true, Ordering::Release); }
             a.thread != id
@@ -3822,7 +3839,9 @@ impl HarnessManager {
             }
         }
         self.schedule_persist();
-        self.summary(&child_id)
+        let child = self.summary(&child_id)?;
+        self.roster_changed(child.remote_shared);
+        Ok(child)
     }
 
     pub async fn side_question_command(&self, id: &str, question: &str, history: &[SideExchange], cmd: &str) -> Result<SideQuestionResponse> {

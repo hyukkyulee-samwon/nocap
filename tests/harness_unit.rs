@@ -1220,14 +1220,20 @@ async fn ws_send(ws: &mut Client, v: Value) {
     let frame = tokio_tungstenite::tungstenite::Message::Text(v.to_string().into());
     ws.send(frame).await.unwrap();
 }
+/// The next message. A phone also gets a note whenever its list of chats has changed, which can come in between at any time.
 async fn ws_recv(ws: &mut Client) -> Value {
     use futures_util::StreamExt;
-    let msg = timeout(Duration::from_secs(4), ws.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    loop {
+        let msg = timeout(Duration::from_secs(4), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let msg: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        if msg["op"] != "threads_changed" {
+            return msg;
+        }
+    }
 }
 /// Serve one socket through the real upgrade. `device` is `None` for the desktop.
 async fn ws_connect(

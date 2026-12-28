@@ -476,6 +476,8 @@ pub enum WsServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")] turn_id: Option<String>,
     },
     CookOrderUpdated { cook_order: Vec<CookOrderProjection> },
+    /// A shared chat was opened, closed or changed its state. A phone loads the list again. Older ones pass over it.
+    ThreadsChanged,
     SessionSnapshot { transcript: RemoteSessionTranscript },
     SessionDelta { delta: RemoteSessionDelta },
     MobileAlert { alert: MobileAlert },

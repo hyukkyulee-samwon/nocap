@@ -343,7 +343,7 @@ async fn next_update(
 ) -> WsServerMsg {
     loop {
         match next_message(ws, deadline, phase).await {
-            WsServerMsg::MobileAlert { .. } => continue,
+            WsServerMsg::MobileAlert { .. } | WsServerMsg::ThreadsChanged => continue,
             // A capability probe finishing after the handshake can refresh Hello.
             WsServerMsg::Hello { epoch, .. } => assert_eq!(epoch, gateway_epoch),
             msg => return msg,

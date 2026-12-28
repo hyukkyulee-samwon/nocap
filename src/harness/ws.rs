@@ -41,6 +41,8 @@ impl WsHeartbeat {
     }
 }
 pub(super) const HELLO_BUDGET: Duration = Duration::from_millis(750);
+/// Between two notes that the list of chats has changed. Each makes the phone load it.
+const ROSTER_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 });
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const WATCH_ACTIVE_RECHECK_TICKS: u32 = 5;
 const REMOTE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(1_500);
@@ -211,6 +213,7 @@ pub async fn serve_ws_with_heartbeat(
         None => manager.clone(),
     };
     let mut alerts = device_id.as_ref().map(|_| manager.mobile_alerts().subscribe());
+    let (mut roster, mut roster_due) = (device_id.as_ref().map(|_| manager.inner.roster.subscribe()), Instant::now());
     let (mut sink, mut source) = socket.split();
     let (tx, mut rx) = mpsc::channel::<Outgoing>(256);
     let (control_tx, mut control_rx) = mpsc::channel::<Box<WsServerMsg>>(8);
@@ -276,6 +279,15 @@ pub async fn serve_ws_with_heartbeat(
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
+                    continue;
+                }
+                res = async {
+                    tokio::time::sleep_until(roster_due).await;
+                    roster.as_mut().unwrap().changed().await
+                }, if roster.is_some() => {
+                    if res.is_err() { break; }
+                    roster_due = Instant::now() + ROSTER_INTERVAL;
+                    if tx.send(Outgoing::Msg(Box::new(WsServerMsg::ThreadsChanged))).await.is_err() { break; }
                     continue;
                 }
                 frame = source.next() => match frame { Some(Ok(f)) => f, _ => break },
@@ -710,19 +722,21 @@ mod mobile_alert_tests {
         serving.abort();
     }
 
-    #[tokio::test]
-    async fn remote_quotas_alerts_stream_shared_events_after_hello() {
-        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
-        *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
+    fn add_chat(manager: &HarnessManager, id: &str, shared: bool) {
         let chat: HarnessThreadSummary = serde_json::from_value(json!({
-            "thread_id":"chat", "native_resume_id":"native-id", "epoch":"epoch",
+            "thread_id":id, "native_resume_id":format!("native-{id}"), "epoch":"epoch",
             "provider":"claude", "title":"private prompt", "status":"idle",
             "settings":ProviderSettings::default_for(Provider::Claude),
-            "pending_approval_count":0, "last_seq":0, "updated_at":"now", "remote_shared":true
+            "pending_approval_count":0, "last_seq":0, "updated_at":"now", "remote_shared":shared
         }))
         .unwrap();
-        manager.insert(chat, "fixture".into()).unwrap();
-        manager.threads_mut().get_mut("chat").unwrap().ready = true;
+        manager.insert(chat, format!("fixture-{id}")).unwrap();
+        manager.threads_mut().get_mut(id).unwrap().ready = true;
+    }
+
+    /// A phone that is connected to `manager`, after the greeting.
+    async fn phone(manager: &HarnessManager) -> (tokio_tungstenite::WebSocketStream<DuplexStream>, tokio::task::JoinHandle<()>) {
+        *lock(&manager.inner.capability_cache) = Some((Instant::now(), vec![]));
         let (revoke, _) = broadcast::channel::<String>(8);
         let app = Router::new().route("/ws/chat", get({
             let m = manager.clone();
@@ -739,23 +753,64 @@ mod mobile_alert_tests {
         let (client, server) = tokio::io::duplex(8192);
         let serving = tokio::spawn(async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() });
         let (mut socket, _) = tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client).await.unwrap();
-        let next = async |s: &mut tokio_tungstenite::WebSocketStream<DuplexStream>| -> WsServerMsg {
-            let f = timeout(Duration::from_secs(2), s.next()).await.unwrap().unwrap().unwrap();
-            serde_json::from_str(f.to_text().unwrap()).unwrap()
-        };
-        assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
-        assert!(manager.has_native_session(Provider::Claude, "transcript", Some("native-id")));
+        assert!(matches!(told(&mut socket).await, WsServerMsg::Hello { .. }));
+        (socket, serving)
+    }
+
+    async fn told(phone: &mut tokio_tungstenite::WebSocketStream<DuplexStream>) -> WsServerMsg {
+        let frame = timeout(Duration::from_secs(5), phone.next()).await.unwrap().unwrap().unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_phone_is_told_that_its_list_of_chats_has_changed() {
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        add_chat(&manager, "chat", true);
+        add_chat(&manager, "own", false);
+        let (mut phone, serving) = phone(&manager).await;
+        let quiet = async |phone: &mut tokio_tungstenite::WebSocketStream<DuplexStream>| timeout(ROSTER_INTERVAL * 2, phone.next()).await.is_err();
+        assert!(quiet(&mut phone).await, "nothing has happened");
+
+        // All changes that follow right after the first are told together.
+        let started = Instant::now();
+        manager.publish_event("chat", Some("turn"), Payload::TurnStarted { turn_id: "turn".into(), model: None });
+        assert_eq!(told(&mut phone).await, WsServerMsg::ThreadsChanged);
+        for title in ["a", "b", "c"] { manager.modify_summary("chat", |t| t.title = title.into()); }
+        assert_eq!(told(&mut phone).await, WsServerMsg::ThreadsChanged);
+        assert!(started.elapsed() >= ROSTER_INTERVAL && quiet(&mut phone).await);
+
+        // Neither what a chat says nor what happens in one that is not shared.
+        manager.publish_event("chat", Some("turn"), Payload::TextDelta { item_id: "i".into(), delta: "word".into() });
+        manager.modify_summary("own", |t| t.title = "secret".into());
+        assert!(quiet(&mut phone).await);
+        for shared in [true, false] {
+            manager.set_remote_shared("own", shared).unwrap();
+            assert_eq!(told(&mut phone).await, WsServerMsg::ThreadsChanged, "shared: {shared}");
+        }
+        manager.discard("chat", "epoch", false).await.unwrap();
+        assert_eq!(told(&mut phone).await, WsServerMsg::ThreadsChanged);
+        assert!(manager.remote_only().list_threads().is_empty());
+        serving.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_quotas_alerts_stream_shared_events_after_hello() {
+        let manager = HarnessManager::with_binaries("unused", "unused", "unused");
+        add_chat(&manager, "chat", true);
+        let (mut socket, serving) = phone(&manager).await;
+        let next = async |s: &mut _| loop { match told(s).await { WsServerMsg::ThreadsChanged => {} msg => break msg } };
+        assert!(manager.has_native_session(Provider::Claude, "transcript", Some("native-chat")));
         manager.finish("chat", "fast", "completed", None);
         assert!(matches!(next(&mut socket).await,
             WsServerMsg::MobileAlert { alert } if alert.category == MobileAlertCategory::SessionDone && alert.seq == 1));
 
         let frame = WsServerMsg::SessionSnapshot { transcript: fixture_transcript(Provider::Claude, "transcript", 2).transcript };
         let remote = manager.remote_only();
-        assert!(watch_frame_visible(&remote, 2, 2, Some("native-id"), &frame));
-        assert!(!watch_frame_visible(&remote, 2, 1, Some("native-id"), &frame));
+        assert!(watch_frame_visible(&remote, 2, 2, Some("native-chat"), &frame));
+        assert!(!watch_frame_visible(&remote, 2, 1, Some("native-chat"), &frame));
         manager.set_remote_shared("chat", false).unwrap();
-        assert!(!watch_frame_visible(&remote, 2, 2, Some("native-id"), &frame));
-        assert!(watch_frame_visible(&manager, 2, 2, Some("native-id"), &frame));
+        assert!(!watch_frame_visible(&remote, 2, 2, Some("native-chat"), &frame));
+        assert!(watch_frame_visible(&manager, 2, 2, Some("native-chat"), &frame));
         manager.finish("chat", "private", "completed", None);
         manager.mobile_alerts().publish(
             MobileAlertCategory::ApprovalNeeded, None, "private", "",
@@ -840,7 +895,7 @@ mod mobile_alert_tests {
         let (client, server) = tokio::io::duplex(8192);
         let serving = tokio::spawn(async move { axum::serve(OneConnection(Some(server)), app).await.unwrap() });
         let (mut socket, _) = tokio_tungstenite::client_async("ws://fixture.invalid/ws/chat", client).await.unwrap();
-        assert!(matches!(next(&mut socket).await, WsServerMsg::Hello { .. }));
+        assert!(matches!(told(&mut socket).await, WsServerMsg::Hello { .. }));
         (socket, serving)
     }
 

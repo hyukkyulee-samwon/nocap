@@ -781,6 +781,8 @@ impl MobileStateStore {
                 inner.ui.cook_order = cook_order;
             }
             WsServerMsg::MobileAlert { alert } => if !inner.ui.merge_alert(alert) { return Vec::new(); },
+            // The connection loads the list again.
+            WsServerMsg::ThreadsChanged => return Vec::new(),
             WsServerMsg::Error { code, .. } if code == "session_not_found" => {
                 inner.ui.watched_session_ended = true;
             }

@@ -1154,11 +1154,12 @@ impl Shared {
                     }
                     let recv_at = Instant::now();
                     for f in &frames { if liveness.received(f, recv_at) { self.reset_backoff.store(false, Ordering::Release); } }
-                    let (targets, deselects, epoch_changed, ack_seen, has_gaps) = self.current(generation, |_| {
-                        let (mut targets, mut deselects, mut epoch_changed, mut ack_seen) = (Vec::new(), false, false, false);
+                    let (targets, deselects, epoch_changed, ack_seen, list_changed, has_gaps) = self.current(generation, |_| {
+                        let (mut targets, mut deselects, mut epoch_changed, mut ack_seen, mut list_changed) = (Vec::new(), false, false, false, false);
                         for f in frames {
                             match f {
                                 Frame::Msg(WsServerMsg::Pong { .. }) | Frame::Skip => {}
+                                Frame::Msg(WsServerMsg::ThreadsChanged) => list_changed = true,
                                 Frame::Msg(msg) if matches!(&msg, WsServerMsg::Error { code, .. } if code == "session_not_found") => {
                                     if let Some(previous) = watched.take() && Some(previous) == self.state.watch_subscription() {
                                         self.state.apply_server_msg(msg);
@@ -1182,7 +1183,7 @@ impl Shared {
                                 }
                             }
                         }
-                        (targets, deselects, epoch_changed, ack_seen, self.state.has_gap_buffered())
+                        (targets, deselects, epoch_changed, ack_seen, list_changed, self.state.has_gap_buffered())
                     })?;
                     if has_gaps {
                         gap_repair_deadline.get_or_insert_with(|| Instant::now() + GAP_REPAIR_DELAY);
@@ -1190,6 +1191,8 @@ impl Shared {
                         gap_repair_deadline = None;
                     }
                     if ack_seen { next_poll = Instant::now(); repoll = fetch.is_some(); bg_bootstrap_pending = true; }
+                    // In the background nobody looks at the list, and coming back loads it. A load on its way can be from before the change.
+                    if list_changed && (!mode.background || fetch.is_some()) { next_poll = Instant::now(); repoll = fetch.is_some(); }
                     if let Some(err) = trailing_err { return Err(err); }
                     if !mode.background {
                         self.subscribe(&mut sock, subscribed.as_deref(), targets).await?;
@@ -3408,6 +3411,41 @@ mod tests {
             Box::pin(async move { pending.await.unwrap() })
         });
         (source, polls)
+    }
+
+    #[tokio::test]
+    async fn a_changed_list_is_loaded_at_once_but_not_in_the_background() {
+        let engine = MobileCoreEngine::new(Arc::new(|_| {})).unwrap();
+        let (source, mut polls) = controlled_bootstrap();
+        let (mut peer, task) = link(&engine, source).await;
+        push(&mut peer, hello(vec![])).await;
+        let next = async |polls: &mut mpsc::UnboundedReceiver<oneshot::Sender<Polled>>| timeout(Duration::from_secs(2), polls.recv()).await.unwrap().unwrap();
+        let none = async |polls: &mut mpsc::UnboundedReceiver<oneshot::Sender<Polled>>| timeout(Duration::from_millis(100), polls.recv()).await.is_err();
+        next(&mut polls).await.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+        assert!(none(&mut polls).await, "idle");
+        push(&mut peer, WsServerMsg::ThreadsChanged).await;
+        let held = next(&mut polls).await;
+        // The answer on its way can be from before the change.
+        push(&mut peer, WsServerMsg::ThreadsChanged).await;
+        assert!(none(&mut polls).await, "one at a time");
+        held.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+        let index = serde_json::from_value(json!({"threads": [snapshot("new").thread]})).unwrap();
+        next(&mut polls).await.send(Ok(BootstrapOutcome::Updated(Box::new(index)))).unwrap();
+        eventually(&engine, |u| u["threads"][0]["thread_id"] == "new").await;
+        engine.set_background(true);
+        sleep(Duration::from_millis(50)).await;
+        push(&mut peer, WsServerMsg::ThreadsChanged).await;
+        assert!(none(&mut polls).await, "nobody looks at it");
+        engine.set_background(false);
+        let held = next(&mut polls).await;
+        engine.set_background(true);
+        sleep(Duration::from_millis(50)).await;
+        push(&mut peer, WsServerMsg::ThreadsChanged).await;
+        assert!(none(&mut polls).await, "one at a time");
+        engine.set_background(false);
+        held.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+        next(&mut polls).await.send(Ok(BootstrapOutcome::Unchanged)).unwrap();
+        task.abort();
     }
 
     #[tokio::test]

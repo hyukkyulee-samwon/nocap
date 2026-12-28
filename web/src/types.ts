@@ -542,7 +542,7 @@ export type WsServerMsg =
   | { op: 'snapshot'; snapshot: ThreadSnapshot } | { op: 'session_snapshot'; transcript: RemoteSessionTranscript } | { op: 'session_delta'; delta: RemoteSessionDelta } | { op: 'event'; event: HarnessEvent }
   | { op: 'history_expired'; thread_id: string; epoch: string; earliest_seq: number }
   | { op: 'command_ack'; command_id: string; ok: boolean; error?: string; thread_id?: string; turn_id?: string }
-  | { op: 'cook_order_updated'; cook_order: CookOrderProjection[] } | { op: 'mobile_alert'; alert: MobileAlert }
+  | { op: 'cook_order_updated'; cook_order: CookOrderProjection[] } | { op: 'threads_changed' } | { op: 'mobile_alert'; alert: MobileAlert }
   | { op: 'pong'; ts: number } | { op: 'error'; code: string; message: string; thread_id?: string };
 
 export type RecapRange = 'year' | '30d' | '90d' | '365d' | 'all';
