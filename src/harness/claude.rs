@@ -609,6 +609,7 @@ impl Stream {
             match e["type"].as_str() {
                 Some("content_block_delta") if !matches!(e["delta"]["type"].as_str(), Some("text_delta" | "thinking_delta")) => return,
                 Some("message_start" | "content_block_start" | "content_block_delta") => {}
+                Some("message_delta") if e["delta"]["stop_reason"] == "tool_use" => {}
                 _ => return,
             }
         }
@@ -784,6 +785,13 @@ impl Stream {
                 let ev = if is_text { Payload::TextDelta { item_id, delta } } else { Payload::ReasoningDelta { item_id, delta } };
                 m.publish_event(id, turn, ev);
             }
+            // Claude runs a call as soon as it is written, so another can follow in the same response when all have their
+            // results. What the user sends meanwhile is read only after the last one.
+            Some("message_delta") if matches!(lane, Lane::Main) => m.publish(id, turn, |r| {
+                let mut i = r.state.snapshot.items.iter().rev().find(|i| self.main.ids.values().any(|k| *k == i.id)).cloned()?;
+                i.metadata["response_ended"] = json!(true);
+                Some(Payload::ItemUpserted { item: i })
+            }),
             _ => {}
         }
     }
@@ -1638,6 +1646,36 @@ done
         let copied = handover(&done, None).unwrap();
         assert!(copied.contains("[User]\nhi\n\n[Assistant]\nHello\n--- end"));
         assert_eq!(models_shown(&m, &id), ["haiku", HAIKU, SONNET]);
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_last_call_of_a_response_says_that_no_other_follows() {
+        let stream = |parent: Option<&str>, event: Value| emit(json!({"type":"stream_event","parent_tool_use_id":parent,"event":event}));
+        let over = |parent: Option<&str>, why: &str| stream(parent, json!({"type":"message_delta","delta":{"stop_reason":why}}));
+        let call = |parent: Option<&str>, index: u32, id: &str| {
+            let block = json!({"type":"tool_use","id":id,"name":"Bash","input":{}});
+            stream(parent, json!({"type":"content_block_start","index":index,"content_block":block}))
+                + &emit(json!({"type":"assistant","parent_tool_use_id":parent,"message":{"id":"m1","model":HAIKU,"content":[block]}}))
+        };
+        let result = |id: &str| emit(json!({"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}}));
+        let body = [
+            initialized(json!({})), "read -r _\n".into(), init(HAIKU), starts(None, "m1", HAIKU), call(None, 0, "first"), result("first"),
+            "read -r _\n".into(), call(None, 1, "last"), starts(Some("first"), "s1", HAIKU), call(Some("first"), 0, "helper"), over(Some("first"), "tool_use"),
+            over(None, "tool_use"), result("last"), starts(None, "m2", HAIKU), says(None, "m2", HAIKU), over(None, "end_turn"),
+            ends(), "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let id = cli.create(&m, Some("hi")).await.unwrap();
+        let ended = |s: &ThreadSnapshot| s.items.iter().filter(|i| i.metadata["response_ended"] == true).map(|i| i.id.clone()).collect::<Vec<_>>();
+        let back = |s: &ThreadSnapshot, id: &str| s.items.iter().any(|i| i.id == id && i.metadata["tool_result"].is_object());
+        let running = until(&m, &id, |s| back(s, "first")).await;
+        assert!(ended(&running).is_empty());
+        m.steer_turn(&id, running.thread.active_turn_id.as_deref().unwrap(), "wait", "steer").await.unwrap();
+        let done = until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        assert!(back(&done, "last"));
+        assert_eq!(ended(&done), ["last"]);
         m.shutdown().await;
     }
 

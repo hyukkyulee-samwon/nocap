@@ -8,6 +8,12 @@ const kindKo: Record<ChatItem['kind'], string> = {
   message: '메시지', reasoning: '추론', command: '명령', file_change: '파일 변경', tool_call: '도구 호출',
   plan: '계획', subagent: '하위 에이전트', diff: '변경 사항', artifact: '결과물', error: '오류',
 };
+/** Codex names its requests after its own protocol, which tells the user nothing. */
+const CODEX_ASKS: Partial<Record<ApprovalRequest['kind'], [string, string]>> = {
+  command_execution: ['Run a command', '명령 실행'], file_change: ['Change files', '파일 변경'], permissions: ['Grant permissions', '권한 요청'],
+  user_input: ['Answer a question', '질문에 답변'], mcp_elicitation: ['Input for an MCP server', 'MCP 서버의 입력 요청'],
+};
+export const approvalTitle = (a: ApprovalRequest, ko?: boolean) => (a.provider === 'codex' && CODEX_ASKS[a.kind]?.[ko ? 1 : 0]) || a.title;
 const toolPhase = (it: ChatItem): Phase | undefined => {
   if (it.kind === 'message') return it.role === 'assistant' ? 'REPLY' : undefined;
   if (it.kind === 'plan') return it.plan_steps?.length || it.text.trim() ? 'PLAN' : undefined;
@@ -133,7 +139,7 @@ export default memo(function PunchedTapeStrip({ items, approvals = [], status, p
     </div>
     {approvals.length > 0 && <div className="flex max-w-[55%] gap-1 overflow-x-auto">
       {approvals.map((a, i) => <button key={a.approval_id} type="button" onClick={() => onSelectItem(a.approval_id)}
-        title={presentationMode ? undefined : a.title} aria-label={`${ko ? '승인' : 'Approval'} ${i + 1}`}
+        title={presentationMode ? undefined : approvalTitle(a, ko)} aria-label={`${ko ? '승인' : 'Approval'} ${i + 1}`}
         className={cell + ' inline-flex items-center gap-1 border-[var(--signal)] text-[var(--ink)]'}>
         <span aria-hidden="true" className="text-[var(--signal,#ef641f)]">◆</span>{ko ? '승인' : 'APPROVE'}
       </button>)}

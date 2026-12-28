@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Brain, ChevronDown, CircleStop, MessageSquareText, type LucideIcon } from 'lucide-react';
 import type { ChatItem, PlanStep, ProviderKind } from '../../types';
 import { useNow } from '../../utils';
-import { briefOf, cliSwitch, closingSentence, doingLabel, durationLabel, isActivePhase, isFocus, isLocal, isPrompt, isSubagentCall, PlanCard, pulse, rec, statusOf, stepKinds, toolSummary } from './ChatItemRenderer';
+import { awaitsResult, briefOf, cliSwitch, closingSentence, doingLabel, durationLabel, isActivePhase, isFocus, isLocal, isPrompt, isSubagentCall, PlanCard, pulse, rec, statusOf, stepKinds, toolSummary } from './ChatItemRenderer';
 import { phaseOf } from './itemPhase';
 
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
@@ -49,18 +49,19 @@ function runningTurn(items: ChatItem[], activeTurnId?: string): { turn: ChatItem
   return { turn: turn.slice(lastIndex(turn, it => !!cliSwitch(it)) + 1), since: time(start) || undefined };
 }
 
-/** Claude gets a message sent during the turn together with the next results of its tools. What it was busy with until then still lands below the message: where its answer to it begins. */
-function claudeHeard(turn: ChatItem[], asked: number) {
+/** Claude gets a message sent during the turn together with the next results of its tools. What it was busy with until then still lands below the message: where its answer to it begins, and whether it has the message by now. */
+function claudeHeard(turn: ChatItem[], asked: number): [from: number, got: boolean] {
   const response = (it?: ChatItem) => rec(rec(it?.metadata)?.message)?.id, above = response(last(turn.slice(0, asked), it => !!response(it)));
   const busy = response(turn.find((it, i) => (i > asked || response(it) === above) && !!rec(it.metadata)?.tool_result && time(it) >= time(turn[asked])));
   const heard = busy ? turn.findIndex((it, i) => i > asked && !!response(it) && response(it) !== busy) : -1;
-  return heard < 0 ? turn.length : heard;
+  const own = busy ? turn.filter(it => response(it) === busy) : [];
+  return heard < 0 ? [turn.length, own.some(it => rec(it.metadata)?.response_ended === true) && !own.some(awaitsResult)] : [heard, true];
 }
 
 /** What the running turn is about, read only from what the CLI reports by itself. */
 export function liveDirection({ items, provider, activeTurnId, plan = [], stopping, activity, unread, still, ko }: LiveTurn): Direction {
   const { turn, since } = runningTurn(items, activeTurnId), asked = lastIndex(turn, isPrompt), steered = turn.slice(0, Math.max(0, asked)).some(it => !isPrompt(it)), claude = provider === 'claude';
-  const after = turn.slice(steered && claude ? claudeHeard(turn, asked) : asked + 1), waits = unread || (steered && claude && !after.length);
+  const [from, got] = steered && claude ? claudeHeard(turn, asked) : [asked + 1, true], after = turn.slice(from), waits = unread || !got;
   // Claude's items have no status while they are written, which only the newest can be. In restored chats finished ones lack it too.
   const newest = last(turn, it => !isPrompt(it)), isOpen = (it: ChatItem) => (it.status ? isActivePhase(phaseOf(statusOf(it))) : it === newest);
   // A message sent during the turn cuts Antigravity's step off. The others finish theirs, which stands above the message.

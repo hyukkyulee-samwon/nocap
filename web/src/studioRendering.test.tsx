@@ -155,6 +155,15 @@ test('a Codex question named constructor starts unanswered', () => {
   expect(html).toContain('disabled="">Answer');
 });
 
+test('an approval of Codex is named after what it asks for', () => {
+  const card = (provider: 'codex' | 'claude', kind: 'command_execution' | 'tool_use', title: string) => renderToStaticMarkup(<ApprovalCard ko resolve={async () => {}}
+    approval={{ approval_id: 'a', thread_id: 't', provider, kind, title, command: 'npm publish', options: [], revision: 1, created_at: '' }}/>);
+  const codex = card('codex', 'command_execution', 'item/commandExecution/requestApproval');
+  expect(codex).toContain('명령 실행</h3>');
+  expect(codex).not.toContain('requestApproval');
+  expect(card('claude', 'tool_use', 'Bash')).toContain('Bash</h3>');
+});
+
 test('a side question is shown once, before and after its thread has the message', () => {
   const hook = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read()), none = () => {}, later = async () => {};
   const shown = (items: ChatItem[]) => renderToStaticMarkup(<SideChatPanel ko={false} privacy={false} mainTitle="Main" provider="codex" session={{ provider: 'codex', threadId: 'child', exchanges: [], asking: 'what is this?' }}

@@ -6,6 +6,8 @@ import java.io.File
 import java.time.Instant
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -259,7 +261,14 @@ class LiveDirectionTest {
         val early = look(ask, first.copy(status = null, metadata = null), steer, provider = Provider.Claude)
         assertEquals(waits to LiveState.Thinking, early.notice to early.state)
         assertEquals(waits, said(ask, first, steer, late, by("r1", call("c", 12), done = false)))
+        assertEquals(waits, said(ask, first, steer, late, by("r1", call("c", 250)), by("r1", call("d", 12), done = false)))
+        // A call runs as soon as it is written. When it is done, the same response can still go on.
         assertEquals(waits, said(ask, first, steer, late, by("r1", call("c", 250))))
+        // With the last result of a response that has ended Claude has the message, also before its next word.
+        fun ended(item: ChatItem) = item.copy(metadata = JsonObject(item.metadata as JsonObject + ("response_ended" to JsonPrimitive(true))))
+        val had = look(ask, first, steer, late, ended(by("r1", call("c", 250))), provider = Provider.Claude)
+        assertEquals(reads to LiveState.Thinking, had.notice to had.state)
+        assertEquals(waits, said(ask, first, steer, late, by("r1", call("c", 12), done = false), ended(by("r1", call("d", 250)))))
         assertEquals(reads, said(ask, first, steer, late, by("r1", call("c", 250)), by("r2", call("d", 260), done = false)))
         assertEquals("Taking it back.", said(ask, first, steer, late, by("r1", call("c", 250)), by("r2", words("x", "Taking it back."))))
         // Sent while a step ran: the next response has the message.
@@ -270,7 +279,10 @@ class LiveDirectionTest {
         val answer = look(ask, by("r1", call("c", 20)), steer, word, provider = Provider.Claude)
         assertEquals(reads to LiveState.Writing, answer.notice to answer.state)
         // Sent when the results were on their way already: the response to them does not.
+        assertEquals(waits, said(ask, by("r1", call("c", 5)), steer))
+        assertEquals(waits, said(ask, by("r1", call("c", 5)), steer, by("r2", call("d", 30), done = false)))
         assertEquals(waits, said(ask, by("r1", call("c", 5)), steer, by("r2", call("d", 30))))
+        assertEquals(reads, said(ask, by("r1", call("c", 5)), steer, ended(by("r2", call("d", 30)))))
         assertEquals(reads, said(ask, by("r1", call("c", 5)), steer, by("r2", call("d", 30)), by("r3", call("e", 40), done = false)))
     }
 

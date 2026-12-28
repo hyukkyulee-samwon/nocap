@@ -158,7 +158,8 @@ internal fun ApprovalBottomSheet(
             }
             choices.rejected?.let { failed ->
                 val reason = errorText(ack?.error ?: stringResource(R.string.approval_declined_by_mac))
-                Text("${failed.title} — $reason", color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val title = approvalTitle(failed)?.let { stringResource(it) } ?: failed.title
+                Text("$title — $reason", color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             if (request == null && choices.remaining.isNotEmpty()) Text(stringResource(R.string.approval_choose_next))
             if (choices.remaining.size > 1 || (request == null && choices.remaining.isNotEmpty())) {
@@ -191,7 +192,8 @@ internal fun ApprovalBottomSheet(
                     .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     // Claude sends only a tool name and its JSON input. The command or edit inside is what is being approved.
                     val derived = remember(request.toolName, request.toolInput) { ToolCallRules.approvalView(request.toolName, request.toolInput) }
-                    Text(request.title, style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
+                    Text(approvalTitle(request)?.let { stringResource(it) } ?: request.title,
+                        style = MaterialTheme.typography.headlineSmall, fontFamily = skin?.titleFont)
                     (request.description ?: derived?.note)?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     (request.cwd ?: workspace)?.let {
                         Text(stringResource(R.string.workspace), style = MaterialTheme.typography.labelMedium,

@@ -1128,6 +1128,10 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
     match kind {
         ApprovalKind::Permissions => a.tool_input = v.get("permissions").cloned(),
         ApprovalKind::CommandExecution => a.tool_input = Some(v.clone()),
+        ApprovalKind::McpElicitation => {
+            a.tool_name = string(v, "serverName");
+            a.description = Some(["message", "url"].iter().filter_map(|k| v[k].as_str()).collect::<Vec<_>>().join("\n")).filter(|s| !s.is_empty());
+        }
         _ => {}
     }
     a.questions = array(&v["questions"]).filter_map(|q| Some(UserInputQuestion {
@@ -1438,6 +1442,18 @@ done
             }
             assert!(!p.alive());
         }
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_of_an_mcp_server_says_who_asks_and_for_what() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+        approval(&f.m, &p, &json!(7), "mcpServer/elicitation/request", &json!({
+            "threadId":id,"serverName":"calendar","mode":"url","message":"Sign in to go on","url":"https://example.com/in","elicitationId":"e",
+        }));
+        let a = &f.m.get_snapshot(&id).unwrap().pending_approvals[0];
+        assert_eq!((a.tool_name.as_deref(), a.description.as_deref()), (Some("calendar"), Some("Sign in to go on\nhttps://example.com/in")));
         f.m.shutdown().await;
     }
 

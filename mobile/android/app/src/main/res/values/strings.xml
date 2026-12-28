@@ -8,6 +8,11 @@
     <string name="approval_choose_many">Choose one or more</string>
     <string name="approval_declined_by_mac">The Mac did not accept this response.</string>
     <string name="approval_needed_for">Needs approval · %1$s</string>
+    <string name="approval_run_command">Run a command</string>
+    <string name="approval_change_files">Change files</string>
+    <string name="approval_permissions">Grant permissions</string>
+    <string name="approval_question">Answer a question</string>
+    <string name="approval_mcp_input">Input for an MCP server</string>
     <string name="approval_request_n">Request %1$d</string>
     <string name="approval_waiting_elsewhere">"Needs approval · %1$s  ›"</string>
     <string name="approvals_only">Approvals only</string>

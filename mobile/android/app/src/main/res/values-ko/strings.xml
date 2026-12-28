@@ -8,6 +8,11 @@
     <string name="approval_choose_many">하나 이상 선택하세요</string>
     <string name="approval_declined_by_mac">Mac에서 이 응답을 받아들이지 않았습니다.</string>
     <string name="approval_needed_for">승인 필요 · %1$s</string>
+    <string name="approval_run_command">명령 실행</string>
+    <string name="approval_change_files">파일 변경</string>
+    <string name="approval_permissions">권한 요청</string>
+    <string name="approval_question">질문에 답변</string>
+    <string name="approval_mcp_input">MCP 서버의 입력 요청</string>
     <string name="approval_request_n">요청 %1$d</string>
     <string name="approval_waiting_elsewhere">"승인 필요 · %1$s  ›"</string>
     <string name="approvals_only">승인 전용</string>

@@ -164,7 +164,13 @@ test('Claude has read a message once it answers to results that came after it', 
   const first = by('r1', think('t', '', { timestamp: at(1e6 + 5) })), late = by('r1', words('w', 'Deploying it now.'));
   expect(look([ask, { ...first, status: undefined, metadata: {} }, steer], { provider: 'claude' })).toMatchObject({ goal: waits, state: 'thinking' });
   expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 12), false))).toBe(waits);
+  expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 250)), by('r1', call('d', 1e6 + 12), false))).toBe(waits);
+  // A call runs as soon as it is written. When it is done, the same response can still go on.
   expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 250)))).toBe(waits);
+  // With the last result of a response that has ended Claude has the message, also before its next word.
+  const ended = (item: ChatItem): ChatItem => ({ ...item, metadata: { ...(item.metadata as object), response_ended: true } });
+  expect(look([ask, first, steer, late, ended(by('r1', call('c', 1e6 + 250)))], { provider: 'claude' })).toMatchObject({ goal: reads, state: 'thinking' });
+  expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 12), false), ended(by('r1', call('d', 1e6 + 250))))).toBe(waits);
   expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 250)), by('r2', call('d', 1e6 + 260), false))).toBe(reads);
   expect(goal(ask, first, steer, late, by('r1', call('c', 1e6 + 250)), by('r2', words('x', 'Taking it back.')))).toBe('Taking it back.');
   // Sent while a step ran: the next response has the message.
@@ -174,7 +180,10 @@ test('Claude has read a message once it answers to results that came after it', 
   const answer = say('x', 'Taking it', { status: undefined, metadata: { type: 'text', message: { id: 'r2' } }, timestamp: at(1e6 + 30) });
   expect(look([ask, by('r1', call('c', 1e6 + 20)), steer, answer], { provider: 'claude' })).toMatchObject({ goal: reads, state: 'writing' });
   // Sent when the results were on their way already: the response to them does not.
+  expect(goal(ask, by('r1', call('c', 1e6 + 5)), steer)).toBe(waits);
+  expect(goal(ask, by('r1', call('c', 1e6 + 5)), steer, by('r2', call('d', 1e6 + 30), false))).toBe(waits);
   expect(goal(ask, by('r1', call('c', 1e6 + 5)), steer, by('r2', call('d', 1e6 + 30)))).toBe(waits);
+  expect(goal(ask, by('r1', call('c', 1e6 + 5)), steer, ended(by('r2', call('d', 1e6 + 30))))).toBe(reads);
   expect(goal(ask, by('r1', call('c', 1e6 + 5)), steer, by('r2', call('d', 1e6 + 30)), by('r3', call('e', 1e6 + 40), false))).toBe(reads);
 });
 

@@ -10,6 +10,7 @@ import com.nocap.mobile.ui.MobileAlertSettings
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.ThreadLink
 import com.nocap.mobile.ui.UnreadRules
+import com.nocap.mobile.ui.approvalTitle
 import com.nocap.mobile.ui.bots.BotsController
 import com.nocap.mobile.ui.bots.BotsCredentials
 import com.nocap.mobile.ui.bots.BotsTransport
@@ -48,6 +49,12 @@ class AlertsAndApprovalsTest {
         category = MobileAlertCategory.ApprovalNeeded, title = "Account-Orchid", body = "Run-Secret",
         target = MobileAlertTarget("thread", "chat", "epoch", id), approvalOpenedSeq = opened.toULong(),
     )
+
+    @Test fun `an approval of Codex is named after what it asks for`() {
+        val asked = request("a").copy(kind = "command_execution", title = "item/commandExecution/requestApproval")
+        assertEquals(R.string.approval_run_command, approvalTitle(asked))
+        assertNull(approvalTitle(asked.copy(provider = Provider.Claude, kind = "tool_use", title = "Bash")))
+    }
 
     @Test fun tappingBWaitsThroughTheCachedZeroAndTheReplayOfA() {
         val b = alert("B", 12)

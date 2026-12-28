@@ -5,6 +5,7 @@ import { sendKeyLabel, useComposerGuard } from './composerInput';
 import { UnifiedDiff } from './DiffDrawer';
 import { watchWidth } from './paneScroll';
 import { ProviderMark } from './ProviderControlsBar';
+import { approvalTitle } from './PunchedTapeStrip';
 
 type Rank = 'allow' | 'allow_session' | 'decline' | 'cancel' | 'other';
 const RANKS: Record<string, Rank> = { allow: 'allow', accept: 'allow', answer: 'allow', allow_session: 'allow_session', accept_session: 'allow_session', decline: 'decline', deny: 'decline', cancel: 'cancel' };
@@ -117,7 +118,7 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
     <div className={'min-h-16 overflow-y-auto ' + (roomy ? 'space-y-3 p-4' : 'space-y-2 p-2.5')}>
       <header className="space-y-1.5 border-b border-dashed border-[var(--border)] pb-2.5">
         <p className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--chat-accent-ink)]"><ProviderMark provider={approval.provider} size={15}/>{planning ? t('Claude’s plan', 'Claude의 플랜') : (asking ? skin.input : skin.ask)[ko ? 1 : 0]}</p>
-        <h3 className={`text-[15px] font-semibold ${approval.provider === 'claude' ? 'font-serif' : ''}`}>{planning ? t('Ready to code?', '코드 작성을 시작할까요?') : approval.title}</h3>
+        <h3 className={`text-[15px] font-semibold ${approval.provider === 'claude' ? 'font-serif' : ''}`}>{planning ? t('Ready to code?', '코드 작성을 시작할까요?') : approvalTitle(approval, ko)}</h3>
       </header>
       {planning ? plan && <div className="chat-prose rounded-[7px] border border-[var(--chat-card-border)] bg-[var(--chat-card-bg)] px-3.5 py-2.5 text-[13px]"><LazyMarkdownContent compact text={plan} ko={ko}/></div> : <>
         {approval.description && <p className="whitespace-pre-wrap text-[var(--ink-secondary)]">{approval.description}</p>}

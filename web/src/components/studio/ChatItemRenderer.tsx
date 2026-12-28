@@ -385,7 +385,7 @@ export function durationLabel(sec: number, ko: boolean) {
   return h ? L(ko, `${h}h ${m}m`, `${h}시간 ${m}분`) : L(ko, `${m}m ${n % 60}s`, `${m}분 ${n % 60}초`);
 }
 /** Live Claude marks a call completed when it is sent; only `tool_result` means it ended. A search on Claude's own servers never gets one. */
-const awaitsResult = (it: ChatItem) => { const m = rec(it.metadata); return rec(m?.block)?.type === 'tool_use' && !m?.tool_result; };
+export const awaitsResult = (it: ChatItem) => { const m = rec(it.metadata); return rec(m?.block)?.type === 'tool_use' && !m?.tool_result; };
 /** The status to show. A call without a result is in progress, and once its turn is over nothing is claimed about it. */
 export const statusOf = (it: ChatItem) => (phaseOf(it.status) === 'done' && awaitsResult(it) ? 'in_progress' : it.status);
 const subagentTools = new Set(['invoke_subagent', 'Task', 'Agent']);

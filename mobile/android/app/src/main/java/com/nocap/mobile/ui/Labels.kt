@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import com.nocap.mobile.R
+import com.nocap.mobile.core.ApprovalRequest
 import com.nocap.mobile.core.ConnectionStatus
 import com.nocap.mobile.core.PairingFormatException
 import com.nocap.mobile.core.PairingProblem
@@ -54,6 +55,17 @@ internal fun dangerNote(value: String): String = stringResource(
         else -> R.string.danger_dont_ask
     }
 )
+
+/** Codex names its requests after its own protocol, which tells the user nothing. The others say what they ask for. */
+@StringRes
+internal fun approvalTitle(request: ApprovalRequest): Int? = if (request.provider != Provider.Codex) null else when (request.kind) {
+    "command_execution" -> R.string.approval_run_command
+    "file_change" -> R.string.approval_change_files
+    "permissions" -> R.string.approval_permissions
+    "user_input" -> R.string.approval_question
+    "mcp_elicitation" -> R.string.approval_mcp_input
+    else -> null
+}
 
 private val runningStatuses = setOf("in_progress", "inprogress", "running", "active")
 internal fun isRunningStatus(status: String?) = status?.lowercase() in runningStatuses

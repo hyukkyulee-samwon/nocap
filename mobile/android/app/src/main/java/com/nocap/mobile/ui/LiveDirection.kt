@@ -171,6 +171,14 @@ internal object StepRules {
         }
     }
 
+    /** The kind of step. Where the item's own kind leaves it open, the name of its [tool] tells. */
+    fun workOf(item: ChatItem, tool: String? = ToolCallRules.toolName(item)): StepWork = when (item.kind) {
+        "command" -> StepWork.Command
+        "subagent" -> StepWork.Agent
+        "file_change", "diff" -> StepWork.Edit
+        else -> works[tool?.lowercase()] ?: StepWork.Tool
+    }
+
     /** What [item] did, or does, and on what. A title that only repeats the tool or the command says nothing. */
     fun summary(item: ChatItem): StepSummary {
         val root = item.metadata as? JsonObject
@@ -179,13 +187,7 @@ internal object StepRules {
         val call = ToolCallRules.details(item)
         val title = item.title?.trim()?.takeUnless { it == tool || it == call.command?.trim() || it.equals(item.kind, ignoreCase = true) }
         val path = call.path?.let(ToolCallRules::shortPath)
-        val work = when (item.kind) {
-            "command" -> StepWork.Command
-            "subagent" -> StepWork.Agent
-            "file_change", "diff" -> StepWork.Edit
-            else -> works[tool?.lowercase()] ?: StepWork.Tool
-        }
-        return when (work) {
+        return when (val work = workOf(item, tool)) {
             StepWork.Command -> line(work, call.summary ?: title, call.command?.let(::bareCommand))
             StepWork.Read, StepWork.Edit ->
                 line(work, null, changedFiles(root) ?: path?.plus(lines(call)) ?: title?.let(ToolCallRules::shortPath))
@@ -327,17 +329,20 @@ internal object LiveDirectionRules {
 
     /**
      * Claude gets a message sent during the turn together with the next results of its tools. What it was busy with until then
-     * still lands below the message. This is where its answer to the message begins.
+     * still lands below the message. This is where its answer to the message begins, and whether it has the message by now.
      */
-    private fun claudeHeard(turn: List<ChatItem>, asked: Int): Int {
+    private fun claudeHeard(turn: List<ChatItem>, asked: Int): Pair<Int, Boolean> {
         fun response(item: ChatItem) = (item.metadata as? JsonObject)?.get("message").text("id")
         val above = turn.take(asked).asReversed().firstNotNullOfOrNull(::response)
         val sent = time(turn[asked])
         val busy = turn.withIndex().firstOrNull { (index, item) ->
             (index > asked || response(item) == above) && (item.metadata as? JsonObject)?.get("tool_result") is JsonObject && time(item) >= sent
-        }?.let { response(it.value) } ?: return turn.size
+        }?.let { response(it.value) } ?: return turn.size to false
         val heard = turn.withIndex().firstOrNull { (index, item) -> index > asked && response(item).let { it != null && it != busy } }
-        return heard?.index ?: turn.size
+        if (heard != null) return heard.index to true
+        val own = turn.filter { response(it) == busy }
+        return turn.size to (own.any { (it.metadata as? JsonObject)?.get("response_ended") == JsonPrimitive(true) } &&
+            own.none { ToolCallRules.awaitsResult(it.metadata) })
     }
 
     /**
@@ -353,8 +358,9 @@ internal object LiveDirectionRules {
         val claude = provider == Provider.Claude
         val asked = turn.indexOfLast { it.isFromUser }
         val steered = turn.take(asked.coerceAtLeast(0)).any { !it.isFromUser }
-        val after = turn.drop(if (steered && claude) claudeHeard(turn, asked) else asked + 1)
-        val waits = unread || (steered && claude && after.isEmpty())
+        val (from, got) = if (steered && claude) claudeHeard(turn, asked) else asked + 1 to true
+        val after = turn.drop(from)
+        val waits = unread || !got
         // Claude's items have no status while they are written, which only the newest can be. In restored chats finished ones lack it too.
         val newest = turn.lastOrNull { !it.isFromUser }
         fun isOpen(item: ChatItem) = StepRules.isOpen(item, unmarked = item === newest)
