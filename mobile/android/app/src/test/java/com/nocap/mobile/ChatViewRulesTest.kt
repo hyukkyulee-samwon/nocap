@@ -162,6 +162,7 @@ class ChatViewRulesTest {
                 assertTrue(TurnChangedFilesRules.extractFromItems(listOf(stopped)).isEmpty())
                 assertEquals(stopped.diff, ToolCallRules.itemDiff(stopped))
                 assertEquals(R.string.status_stopped, changeLabelRes(style, stopped.status))
+                assertEquals("not made before it is allowed", R.string.status_pending, changeLabelRes(style, "pending"))
             }
         }
     }
@@ -202,6 +203,22 @@ class ChatViewRulesTest {
                 assertEquals(file.additions to file.deletions, summary.added to summary.removed)
             }
         }
+    }
+
+    @Test fun `a change is headed by its file once`() {
+        val metadata = Json.parseToJsonElement("""{"changes":[{"path":"/w/shop/src/a.ts","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b"}]}""")
+        val inline = ToolCallRules.itemDiff(ChatItem("patch", "t1", "tool", "file_change", status = "completed", metadata = metadata, timestamp = time))
+        assertEquals("--- /w/shop/src/a.ts\n+++ /w/shop/src/a.ts\n@@ -1 +1 @@\n-a\n+b", inline)
+        val (path, patch) = DiffRules.files(inline!!).single()
+        assertEquals("src/a.ts" to "@@ -1 +1 @@\n-a\n+b", ToolCallRules.within("/w/shop", path!!) to DiffRules.withoutFileNames(patch))
+        assertEquals("new file mode 100644\n@@ -0,0 +1 @@\n+x", DiffRules.withoutFileNames(
+            "diff --git a/n b/n\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x"))
+        assertEquals("rename from a\nrename to b\n@@ -1 +1 @@\n-x\n+y", DiffRules.withoutFileNames(
+            "diff --git a/a b/b\nrename from a\nrename to b\n--- a/a\n+++ b/b\n@@ -1 +1 @@\n-x\n+y"))
+        // Nothing else says what happened to the file, or it is a removed `-- comment`.
+        for (whole in listOf("diff --git a/a b/b\nrename from a\nrename to b", "--- a\n+++ a", "--- old.ts\n+++ new.ts\n@@\n-a\n+b",
+            "--- comment\n-select 1;", "+++ i;\n+x", "-a\n--- b\n+++ c", ""))
+            assertEquals(whole, DiffRules.withoutFileNames(whole))
     }
 
     @Test fun `mixed Codex metadata keeps named hunks without paths or bodies and unmatched files once`() {

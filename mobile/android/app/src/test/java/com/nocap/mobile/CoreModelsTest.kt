@@ -1133,6 +1133,15 @@ class CoreModelsTest {
         assertNull(ToolCallRules.argument(null, null))
         assertEquals("Main.kt", ToolCallRules.shortPath("Main.kt"))
         assertEquals("ui/Theme.kt", ToolCallRules.shortPath("/a/b/ui/Theme.kt"))
+        for ((folder, path, shown) in listOf(
+            Triple("/w/shop", "/w/shop/src/a.ts", "src/a.ts"), Triple("/w/shop/", "/w/shop/a.ts", "a.ts"),
+            Triple("/w/shop", "/w/shopping/a.ts", "/w/shopping/a.ts"), Triple("/w/shop", "/w/shop", "/w/shop"),
+            // Antigravity leaves the first slash out.
+            Triple("/w/shop", "w/shop/src/a.ts", "src/a.ts"), Triple("/app", "app/main.py", "app/main.py"),
+            Triple("/app", "/app/main.py", "main.py"), Triple("/", "/etc/hosts", "/etc/hosts"), Triple(null, "/w/a.ts", "/w/a.ts"),
+            // The chat has the folder as macOS spells it, and the CLI names the file in composed Hangul.
+            Triple(java.text.Normalizer.normalize("/w/가게", java.text.Normalizer.Form.NFD), "/w/가게/a.ts", "a.ts"),
+        )) assertEquals(shown, ToolCallRules.within(folder, path))
         assertEquals("first" to 2, ToolCallRules.firstLine("\n  first  \n\nsecond\nthird\n"))
         assertNull(ToolCallRules.firstLine(" \n "))
         // Claude nests a finished call under `block`.
@@ -1211,11 +1220,12 @@ class CoreModelsTest {
             chatItem("bash", "assistant", "tool_call", toolName = "Bash"),
             chatItem("patch", "assistant", "file_change", diff = "--- a/a\n+++ b/a\n--- a/b\n+++ b/b"),
             chatItem("read", "assistant", "tool_call", metadata = """{"input":{"file_path":"a"}}"""),
+            chatItem("search", "assistant", "tool_call", toolName = "Grep", metadata = """{"input":{"pattern":"x","path":"src"}}"""),
             chatItem("thought", "assistant", "reasoning"),
         )
         assertEquals(ToolCallRules.StepCounts(commands = 3, files = 2), ToolCallRules.countSteps(items))
         // Every one of them but the thought is a step.
-        assertEquals(5, StepRules.group(items, running = false, newest = true).count)
+        assertEquals(6, StepRules.group(items, running = false, newest = true).count)
     }
 
     @Test fun subagentsStayInsideTheStepGroupTheyRunIn() {

@@ -2159,7 +2159,7 @@ private fun CodexQueueComposer(
                 // The same recessed well as the live chat's composer.
                 val wellShape = RoundedCornerShape(12.dp)
                 Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp).clip(wellShape)
-                    .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0))
+                    .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0), wellShape)
                     .border(1.dp, skin.composerBorder.copy(alpha = .55f), wellShape)
                     .padding(horizontal = 12.dp, vertical = 10.dp).heightIn(min = 44.dp),
                     contentAlignment = Alignment.CenterStart) {
@@ -2293,6 +2293,8 @@ internal fun ChatRuntimeBanner(
     // Null follows the runtime: open while working or waiting, closed while idle. A tap pins it either way.
     var userExpanded by rememberSaveable(thread?.threadId) { mutableStateOf<Boolean?>(null) }
     val expanded = !imeVisible && (userExpanded ?: (working || needsApproval))
+    // Whether the total time and the plan get a line of their own.
+    val below = goal == null || LiveDirectionRules.progressBelow(LocalDensity.current.fontScale)
     val lastActive = if (runtime == RuntimeStatus.Idle) relativeTime(lastUpdated, now) else null
     val tokens = tokenCount(usage)
     AnimatedVisibility(!(imeVisible && runtime == RuntimeStatus.Idle),
@@ -2316,22 +2318,24 @@ internal fun ChatRuntimeBanner(
                         if (!expanded && lastActive != null) Text("· $lastActive", color = skin.inkMuted,
                             style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false)
                     }
+                    // Up here it cannot be taken for the time of the running step.
+                    if (expanded && !below) direction?.since?.let { Elapsed(it, skin.inkMuted) }
                     if (!expanded && tokens != null && direction == null) Pill(tokens, skin.inkMuted)
                     if (!imeVisible) Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
                         toggleLabel, Modifier.size(18.dp), tint = skin.inkMuted)
                 }
                 if (expanded) Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    val below = goal == null || LiveDirectionRules.progressBelow(LocalDensity.current.fontScale)
                     if (direction != null && goal != null) Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
                         Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) { NowLine(direction, step, skin) }
-                        if (!below) TurnProgress(direction, skin)
+                        if (!below) PlanCount(direction, skin)
                     }
                     if (direction != null && below && (direction.since != null || direction.plan != null)) Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TurnProgress(direction, skin)
+                        direction.since?.let { Elapsed(it, skin.inkMuted) }
+                        PlanCount(direction, skin)
                     }
                     if (macLive && working) Text(stringResource(R.string.chat_banner_working_mac), color = skin.inkMuted,
                         style = MaterialTheme.typography.labelSmall)
@@ -2380,10 +2384,9 @@ private fun RowScope.NowLine(direction: LiveDirection, step: RunningStep?, skin:
     if (step != null) key(step.id) { Elapsed(step.since, skin.inkMuted, from = 10) }
 }
 
-/** How long the turn has been running, and how far its plan is. */
+/** How far the plan is. */
 @Composable
-private fun TurnProgress(direction: LiveDirection, skin: ProviderChatSkin) {
-    direction.since?.let { Elapsed(it, skin.inkMuted) }
+private fun PlanCount(direction: LiveDirection, skin: ProviderChatSkin) {
     direction.plan?.let {
         Text(stringResource(R.string.live_plan, it.done, it.total), color = skin.inkMuted,
             style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)

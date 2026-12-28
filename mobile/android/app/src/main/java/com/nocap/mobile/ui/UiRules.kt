@@ -529,11 +529,20 @@ internal object ToolCallRules {
             val path = args.field("Path", "file_path", "notebook_path", "path")
             when {
                 changed.isNotEmpty() -> paths.addAll(changed)
-                path != null -> paths.add(path)
+                // A search names the place where it looks.
+                path != null && StepRules.workOf(item) != StepWork.Search -> paths.add(path)
                 item.kind == "file_change" -> unnamedFiles++
             }
         }
         return StepCounts(commands, paths.size + unnamedFiles)
+    }
+
+    /** [path] as seen from [folder], or as it is when it lies somewhere else. */
+    fun within(folder: String?, path: String): String {
+        val home = folder?.let(GroupingText::nfc)?.trim('/')?.takeIf(String::isNotEmpty) ?: return path
+        // Antigravity's changes name a file without the first slash. A short folder such as `/app` can have an `app/` of its own.
+        val whole = GroupingText.nfc(if (path.startsWith('/')) path.drop(1) else path.takeIf { '/' in home } ?: return path)
+        return whole.removePrefix("$home/").takeUnless { it == whole || it.isEmpty() } ?: path
     }
 
     /** The file name and its folder: enough to recognise a path without filling the row. */
@@ -665,6 +674,20 @@ internal object DiffRules {
             val name = summarize(chunk).files.firstOrNull() ?: lines[start].substringAfter(" File: ", "").ifBlank { title }
             name to chunk
         }
+    }
+
+    /**
+     * [patch] without the lines at its top that only name its file. A removed SQL comment looks just like one of them, and
+     * Codex's log says only there that a file was moved.
+     */
+    fun withoutFileNames(patch: String): String {
+        val lines = patch.split('\n')
+        val names = lines.indexOfFirst { it.startsWith("--- ") }
+        if (names < 0 || lines.getOrNull(names + 1)?.startsWith("+++ ") != true) return patch
+        val top = lines.take(names).filterNot { it.startsWith("diff --git ") || it.startsWith("index ") }
+        if (top.any { line -> HEADER_PREFIXES.none(line::startsWith) }) return patch
+        if (top.isEmpty() && path(lines[names])?.let { it != path(lines[names + 1]) } == true) return patch
+        return (top + lines.drop(names + 2)).joinToString("\n").ifBlank { patch }
     }
 
     private val gitHeader = Regex("^diff --git a/(.+) b/(.+)$")

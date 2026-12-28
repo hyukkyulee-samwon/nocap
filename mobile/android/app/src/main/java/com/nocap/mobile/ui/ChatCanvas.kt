@@ -172,7 +172,7 @@ internal fun ChatCanvas(
     val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
         val pending = snapshot?.pendingApprovals.orEmpty()
         rowMemory.settle(ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
-            val waiting = item.kind == "command" && pending.any { request ->
+            val waiting = item.kind in stepKinds && pending.any { request ->
                 request.itemId == item.id || (request.itemId == null && request.command != null &&
                     request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
             }
@@ -249,7 +249,7 @@ internal fun ChatCanvas(
     }
     val awayFromEnd by remember { derivedStateOf { list.canScrollForward } }
     Box(modifier.fillMaxWidth()) {
-        CompositionLocalProvider(LocalChatSkin provides skin, LocalContentColor provides skin.ink) {
+        CompositionLocalProvider(LocalChatSkin provides skin, LocalChatFolder provides snapshot?.thread?.cwd, LocalContentColor provides skin.ink) {
             LazyColumn(Modifier.fillMaxSize(), state = list,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -471,7 +471,8 @@ internal object TurnChangedFilesRules {
             for ((index, edit) in edits.withIndex()) {
                 if (index > 0 && last() != '\n') append('\n')
                 if (!edit.diff.startsWith("--- ") && !edit.diff.startsWith("diff --git ")) {
-                    append("--- a/${edit.path}\n+++ b/${edit.path}\n")
+                    if (edit.path.startsWith('/')) append("--- ${edit.path}\n+++ ${edit.path}\n")
+                    else append("--- a/${edit.path}\n+++ b/${edit.path}\n")
                 }
                 append(edit.diff)
             }
@@ -1958,6 +1959,16 @@ private fun InlineBody(skin: ProviderChatSkin, content: @Composable ColumnScope.
     }
 }
 
+/** What a step is and, in a quieter tone, what it is about: one text, so that neither part keeps room the other needs. */
+@Composable
+private fun RowScope.StepLine(title: String, detail: String?, style: TextStyle, detailStyle: TextStyle, skin: ProviderChatSkin) {
+    val line = buildAnnotatedString {
+        append(title)
+        if (!detail.isNullOrEmpty()) withStyle(detailStyle.toSpanStyle().copy(color = skin.inkMuted)) { append("  $detail") }
+    }
+    Text(line, Modifier.weight(1f), style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
 /** An outlined Antigravity step: pulse dot, title, detail, status, and the body below a rule once opened. */
 @Composable
 private fun StepCard(
@@ -1973,10 +1984,9 @@ private fun StepCard(
                     in failedStatuses -> MaterialTheme.colorScheme.error
                     else -> skin.pulse
                 }, active = isWorking && isRunningStatus(status))
-                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Text(detail.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium, fontFamily = if (monoDetail) FontFamily.Monospace else null)
+                val about = MaterialTheme.typography.labelMedium
+                StepLine(title, detail, MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    if (monoDetail) about.copy(fontFamily = FontFamily.Monospace) else about, skin)
                 StepStatus(status, skin, isWorking, spinner = false)
                 if (expanded != null) Chevron(expanded, skin.inkMuted)
             }
@@ -2082,8 +2092,14 @@ private fun ReasoningStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boo
 
 @Composable
 private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean, loadAttachment: AttachmentLoader) {
-    val name = item.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(item)
-        ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
+    val summary = remember(item) { StepRules.summary(item) }
+    // Antigravity calls a step by the whole path it is about. What it does there, and the end of the path, say more.
+    val pathOnly = item.title?.startsWith('/') == true
+    val name = when {
+        pathOnly -> summary.tool ?: stringResource(if (isRunningStatus(item.status)) summary.work.doing else summary.work.did)
+        else -> item.title?.takeIf(String::isNotBlank) ?: ToolCallRules.toolName(item)
+            ?: stringResource(if (item.kind == "subagent") R.string.subagent else R.string.tool_call)
+    }
     // Claude reports an edit as a tool call. It reads as the change it made, like any other provider's diff.
     val patch = remember(item) { ToolCallRules.itemDiff(item) }
     val details = remember(item) { ToolCallRules.details(item) }
@@ -2092,8 +2108,8 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
         return
     }
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    val argument = remember(item) {
-        StepRules.summary(item).say?.takeIf { it != name } ?: ToolCallRules.argument(details.command, item.metadata)
+    val argument = remember(item, name) {
+        summary.detail.takeIf { pathOnly } ?: summary.say?.takeIf { it != name } ?: ToolCallRules.argument(details.command, item.metadata)
     }
     val expanded = open.takeIf { item.hasStepBody }
     val body: @Composable ColumnScope.() -> Unit = {
@@ -2105,10 +2121,8 @@ private fun ToolStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolean,
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = expanded != null) { open = !open }
                 .padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 Text(stringResource(R.string.history_called), color = skin.inkMuted, style = MaterialTheme.typography.bodyMedium)
-                Text(name, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Text(argument.orEmpty(), Modifier.weight(1f), color = skin.inkMuted, fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                StepLine(name, argument, MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), skin)
                 StepStatus(item.status, skin, isWorking)
                 if (expanded != null) Chevron(expanded, skin.inkMuted)
             }
@@ -2163,14 +2177,15 @@ private fun ChangeStep(item: ChatItem, skin: ProviderChatSkin, isWorking: Boolea
 
 @StringRes
 internal fun changeLabelRes(style: StepStyle, status: String?): Int? =
-    unsuccessfulStatusRes(status) ?: R.string.history_edited.takeIf { style == StepStyle.Inline }
+    unsuccessfulStatusRes(status) ?: R.string.status_pending.takeIf { status?.lowercase() == "pending" }
+        ?: R.string.history_edited.takeIf { style == StepStyle.Inline }
 
 /** A change in the active skin's form. [treeVerb] is Claude Code's word for it: "Update" for an edit, "Write" for a new file. */
 @Composable
 private fun ChangeBlock(diff: String, title: String, status: String?, skin: ProviderChatSkin, isWorking: Boolean, treeVerb: String = "Update") {
     val label = changeLabelRes(skin.stepStyle, status)?.let { stringResource(it) }
     when (skin.stepStyle) {
-        StepStyle.Inline, StepStyle.Card -> ChatCard(skin) { DiffView(diff, title, verb = label) }
+        StepStyle.Inline, StepStyle.Card -> ChatCard(skin) { DiffView(diff, title, verb = label, inChat = true) }
         StepStyle.Tree -> {
             val summary = remember(diff) { DiffRules.summarize(diff) }
             val file = when (summary.files.size) {
@@ -2180,7 +2195,7 @@ private fun ChangeBlock(diff: String, title: String, status: String?, skin: Prov
             }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 TreeStep(skin, treeVerb, file, status ?: "completed", label ?: "+${summary.added} −${summary.removed}", null, {}, isWorking) {}
-                Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffView(diff, title) } }
+                Box(Modifier.padding(start = 25.dp)) { ChatCard(skin) { DiffView(diff, title, inChat = true) } }
             }
         }
     }
@@ -2361,26 +2376,39 @@ internal fun DiffFileChips(files: List<Pair<String?, String>>, selected: Int, on
     }
 }
 
+/**
+ * The changes of one file at a time. [inChat] it names the file from the chat's folder, with the folder on a line of its own
+ * where both do not fit on one, and leaves out the lines that would repeat it. Elsewhere it has room for the whole path.
+ */
 @Composable
-internal fun DiffView(diff: String, title: String? = null, verb: String? = null, wrapOverride: Boolean? = null) {
+internal fun DiffView(diff: String, title: String? = null, verb: String? = null, wrapOverride: Boolean? = null, inChat: Boolean = false) {
     val files = remember(diff, title) { DiffRules.files(diff, title) }
     var selected by remember(files) { mutableIntStateOf(0) }
     var wrap by rememberSaveable { mutableStateOf(true) }
     val (path, patch) = files[selected]
-    val summary = remember(patch) { DiffRules.summarize(patch) }
+    val body = remember(patch, inChat) { if (inChat && path != null) DiffRules.withoutFileNames(patch) else patch }
+    val summary = remember(body) { DiffRules.summarize(body) }
+    val folder = LocalChatFolder.current
+    val name = path?.let { if (inChat) ToolCallRules.within(folder, it) else it } ?: stringResource(R.string.diff)
+    // Cut off, it would not say which file this is.
+    var split by remember(name, LocalConfiguration.current) { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             verb?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge) }
-            Text(path ?: stringResource(R.string.diff), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (split) name.substringAfterLast('/') else name, Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                maxLines = if (inChat && !split) 1 else Int.MAX_VALUE, overflow = TextOverflow.StartEllipsis,
+                onTextLayout = { if (inChat && it.isLineEllipsized(0)) split = true })
             DiffCount(summary)
             CopyButton(patch, compact = true)
         }
+        if (split && '/' in name) Text(name.substringBeforeLast('/'), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium)
         if (wrapOverride == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             WrapToggle(wrap) { wrap = !wrap }
             DiffFileChips(files, selected) { selected = it }
         }
-        key(selected) { DiffText(patch, summary, wrapOverride ?: wrap) }
+        key(selected) { DiffText(body, summary, wrapOverride ?: wrap) }
     }
 }
 

@@ -124,6 +124,9 @@ internal data class ProviderChatSkin(
 /** The skin of the chat on screen, or null on neutral screens. Leaf composables read it to tint code, quotes and links. */
 internal val LocalChatSkin = staticCompositionLocalOf<ProviderChatSkin?> { null }
 
+/** The folder that the open chat works in. */
+internal val LocalChatFolder = staticCompositionLocalOf<String?> { null }
+
 private val Terracotta = Color(0xFFD96638)
 private val TerracottaDark = Color(0xFFE87A4F)
 private val GeminiBlue = Color(0xFF2362DB)

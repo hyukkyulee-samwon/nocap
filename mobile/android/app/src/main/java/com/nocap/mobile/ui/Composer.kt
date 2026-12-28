@@ -482,8 +482,9 @@ internal fun Composer(
                 // A well of its own, set off from both the composer card and the transcript behind it.
                 val wellShape = RoundedCornerShape(12.dp)
                 // Measure the controls first. A long draft scrolls within the height left above them.
+                // The colour takes the shape itself: inside the rounded card, the phone does not always apply a second rounded clip.
                 Row(Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = 10.dp, vertical = outerInset.dp).clip(wellShape)
-                    .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0))
+                    .background(if (skin.dark) Color(0xFF171715) else Color(0xFFF6F5F0), wellShape)
                     .border(1.dp, skin.composerBorder.copy(alpha = .55f), wellShape)
                     // The margin around the text opens the keyboard too.
                     .pointerInput(dictating) {
